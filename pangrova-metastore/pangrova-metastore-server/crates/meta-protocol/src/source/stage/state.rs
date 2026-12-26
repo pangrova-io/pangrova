@@ -8,8 +8,8 @@ use super::{
     OriginalStageIssue, StageWorker, MAX_PREFIX,
 };
 use crate::{
-    index::Hash,
     command::opaque,
+    index::Hash,
     object::{ImmutableObjectRef, ImmutableObjectTarget},
     storage::{CodecError, Cursor},
 };
@@ -510,10 +510,7 @@ impl SourceStageAction {
             11 => Self::FrameStart,
             12 => Self::FrameAck {
                 start_sha256: read_digest(r)?,
-                revision: ImmutableObjectRef::read(
-                    r,
-                    crate::source::input::MAX_INPUT_FRAME_BYTES,
-                )?,
+                revision: ImmutableObjectRef::read(r, crate::source::input::MAX_INPUT_FRAME_BYTES)?,
             },
             13 => Self::FrameVerify {
                 start_sha256: read_digest(r)?,

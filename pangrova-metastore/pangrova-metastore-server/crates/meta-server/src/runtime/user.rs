@@ -259,18 +259,17 @@ impl RunningHost {
             cfg.admission.worker_scan_bytes,
             seal.clone(),
         )?;
-        let coordinators =
-            meta_service::registry::CoordinatorMembershipService::new(
-                root.clone(),
-                clock.clone(),
-                ordinary,
-                seal.clone(),
-                cfg.admission.catalog_sessions,
-                cfg.admission.catalog_capture_records,
-                cfg.admission.catalog_capture_bytes,
-                cfg.admission.catalog_total_bytes,
-                cfg.admission.catalog_workflow_millis,
-            )?;
+        let coordinators = meta_service::registry::CoordinatorMembershipService::new(
+            root.clone(),
+            clock.clone(),
+            ordinary,
+            seal.clone(),
+            cfg.admission.catalog_sessions,
+            cfg.admission.catalog_capture_records,
+            cfg.admission.catalog_capture_bytes,
+            cfg.admission.catalog_total_bytes,
+            cfg.admission.catalog_workflow_millis,
+        )?;
         let journal = meta_service::query::QueryJournalService::new(
             root.clone(),
             clock.clone(),

@@ -120,7 +120,10 @@ fn explicit(tag: u8, content: &[u8]) -> Vec<u8> {
 }
 
 fn name(common_name: &str) -> Vec<u8> {
-    seq(&[set(&[seq(&[oid(OID_COMMON_NAME), utf8_string(common_name)])])])
+    seq(&[set(&[seq(&[
+        oid(OID_COMMON_NAME),
+        utf8_string(common_name),
+    ])])])
 }
 
 fn subject_public_key_info(uncompressed_point: &[u8]) -> Vec<u8> {
@@ -173,23 +176,11 @@ fn certificate(
             seq(&[boolean(true)]),
         ));
         // keyCertSign (bit 5) and cRLSign (bit 6), one unused trailing bit.
-        extensions.push(extension(
-            OID_KEY_USAGE,
-            true,
-            bit_string(&[0x06], 1),
-        ));
+        extensions.push(extension(OID_KEY_USAGE, true, bit_string(&[0x06], 1)));
     } else {
-        extensions.push(extension(
-            OID_BASIC_CONSTRAINTS,
-            true,
-            seq(&[]),
-        ));
+        extensions.push(extension(OID_BASIC_CONSTRAINTS, true, seq(&[])));
         // digitalSignature (bit 0), seven unused trailing bits.
-        extensions.push(extension(
-            OID_KEY_USAGE,
-            true,
-            bit_string(&[0x80], 7),
-        ));
+        extensions.push(extension(OID_KEY_USAGE, true, bit_string(&[0x80], 7)));
         extensions.push(extension(
             OID_EXT_KEY_USAGE,
             false,
@@ -213,11 +204,7 @@ fn certificate(
         explicit(3, &seq(&extensions)),
     ]);
     let signature = signer.sign(&SystemRandom::new(), &tbs).unwrap();
-    seq(&[
-        tbs,
-        algorithm,
-        bit_string(signature.as_ref(), 0),
-    ])
+    seq(&[tbs, algorithm, bit_string(signature.as_ref(), 0)])
 }
 
 fn base64(data: &[u8]) -> String {
@@ -280,7 +267,10 @@ pub fn issue_cert(dir: &Path, name: &str) -> [u8; 32] {
     let (key, pkcs8) = ec_key_pkcs8();
     let cert = certificate(LEAF_CN, key.public_key().as_ref(), false, CA_CN, &ca);
     let leaf_sha: [u8; 32] = Sha256::digest(&cert).into();
-    write_private(&dir.join(format!("{name}.key")), &pem("PRIVATE KEY", &pkcs8));
+    write_private(
+        &dir.join(format!("{name}.key")),
+        &pem("PRIVATE KEY", &pkcs8),
+    );
     write_private(&dir.join(format!("{name}.pem")), &pem("CERTIFICATE", &cert));
     leaf_sha
 }

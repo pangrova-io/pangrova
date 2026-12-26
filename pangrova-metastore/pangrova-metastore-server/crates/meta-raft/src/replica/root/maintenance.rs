@@ -1,35 +1,76 @@
 //! Exactly one next action from a fully authorized current root ReadIndex.
 //! No user-supplied authority, separate durable state or remote I/O.
-use crate::ActualRaft;
-use std::{io,sync::Arc};
-use meta_storage::Family;
-use meta_protocol::{
- command::TypedCommand,
- group::floor::advance::{FloorAdvanceAction,FloorAdvanceAttempt,FloorAdvanceCommand,GroupRecoveryPending,PriorRecoveryFloor},
- group::floor::GroupRecoveryFloor,
- root::directory::{ROOT_DIRECTORY_SCOPE,RootActorRole},
- root::genesis::{ROOT_GENESIS_KEY,RootGenesisCommitment},
- root::scope::scope_recovery_pending_key,
- scope::recovery::slots::{RecoveryRoleSlots,RecoveryGrantSlots,RecoveryVersionUse},
- snapshot::role::{self,RoleAction,GrantAction,RoleIntent,GrantIntent,ScopedAdminRoleCommand,GrantSnapshotInstallCommand,INSTALL,RETENTION},
- snapshot::grant,state::{self,AnchorState},storage::PersistedLogId,
- receipt::archive::transfer::ArchiveAuthority,
+use crate::replica::{
+    authority::selection::decode_scope,
+    read::deadline::{ReadDeadline, RecoveryMaintenanceWindow},
+    read::with_verified_view,
+    root::control::load_root_actor,
+    TrustedReadClock,
 };
-use crate::replica::{TrustedReadClock,read::deadline::{ReadDeadline,RecoveryMaintenanceWindow},read::with_verified_view,root::control::load_root_actor,authority::selection::decode_scope};
-fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
+use crate::ActualRaft;
+use meta_protocol::{
+    command::TypedCommand,
+    group::floor::advance::{
+        FloorAdvanceAction, FloorAdvanceAttempt, FloorAdvanceCommand, GroupRecoveryPending,
+        PriorRecoveryFloor,
+    },
+    group::floor::GroupRecoveryFloor,
+    receipt::archive::transfer::ArchiveAuthority,
+    root::directory::{RootActorRole, ROOT_DIRECTORY_SCOPE},
+    root::genesis::{RootGenesisCommitment, ROOT_GENESIS_KEY},
+    root::scope::scope_recovery_pending_key,
+    scope::recovery::slots::{RecoveryGrantSlots, RecoveryRoleSlots, RecoveryVersionUse},
+    snapshot::grant,
+    snapshot::role::{
+        self, GrantAction, GrantIntent, GrantSnapshotInstallCommand, RoleAction, RoleIntent,
+        ScopedAdminRoleCommand, INSTALL, RETENTION,
+    },
+    state::{self, AnchorState},
+    storage::PersistedLogId,
+};
+use meta_storage::Family;
+use std::{io, sync::Arc};
+fn err(e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(e.to_string())
+}
 /// Local construction is permitted only for the exact selected empty root.
- /// This helper accepts no external proof or arbitrary provider address.
- fn renewal_evidence(archive:&meta_protocol::receipt::archive::ArchiveRoot,limits:meta_protocol::receipt::archive::ArchiveLimits)->io::Result<meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence>{
-  if archive.scope_id!=ROOT_DIRECTORY_SCOPE||archive.count!=0{return Err(err("root maintenance renewal requires actual immutable archive nonmembership evidence"))}
-  archive.empty_admission_evidence(limits).map_err(err)
- }
- pub(in crate::replica) fn selected_renewal_evidence(inner:&crate::replica::apply::Inner,view:&meta_storage::ReadView<'_>,selected:&crate::replica::apply::Selected,applied:PersistedLogId)->io::Result<meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence>{
-  let(archive,limits)=crate::replica::root::control::archive_cut(inner,view,selected,applied)?;
-  renewal_evidence(&archive,limits)
- }
- pub(crate) enum NextFloorMaintenance{NoFloor,NotDue,Ready,Submit(TypedCommand)}
-pub(crate) async fn next(raft:&ActualRaft,credential:[u8;32],force:bool,window:RecoveryMaintenanceWindow,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->io::Result<NextFloorMaintenance>{
- let cut=with_verified_view(raft,deadline,clock,move|inner,view,selected,cluster,group,applied,now|{
+/// This helper accepts no external proof or arbitrary provider address.
+fn renewal_evidence(
+    archive: &meta_protocol::receipt::archive::ArchiveRoot,
+    limits: meta_protocol::receipt::archive::ArchiveLimits,
+) -> io::Result<meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence> {
+    if archive.scope_id != ROOT_DIRECTORY_SCOPE || archive.count != 0 {
+        return Err(err(
+            "root maintenance renewal requires actual immutable archive nonmembership evidence",
+        ));
+    }
+    archive.empty_admission_evidence(limits).map_err(err)
+}
+pub(in crate::replica) fn selected_renewal_evidence(
+    inner: &crate::replica::apply::Inner,
+    view: &meta_storage::ReadView<'_>,
+    selected: &crate::replica::apply::Selected,
+    applied: PersistedLogId,
+) -> io::Result<meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence> {
+    let (archive, limits) =
+        crate::replica::root::control::archive_cut(inner, view, selected, applied)?;
+    renewal_evidence(&archive, limits)
+}
+pub(crate) enum NextFloorMaintenance {
+    NoFloor,
+    NotDue,
+    Ready,
+    Submit(TypedCommand),
+}
+pub(crate) async fn next(
+    raft: &ActualRaft,
+    credential: [u8; 32],
+    force: bool,
+    window: RecoveryMaintenanceWindow,
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> io::Result<NextFloorMaintenance> {
+    let cut=with_verified_view(raft,deadline,clock,move|inner,view,selected,cluster,group,applied,now|{
   let g=selected.generation;
   let need=|family,key:&[u8]|view.read(family,key).map_err(err)?.ok_or_else(||err("exact maintenance state absent"));
   let Some(d)=decode_scope(inner,view,selected,ROOT_DIRECTORY_SCOPE,cluster,applied)?else{return Err(err("current root route absent"))};
@@ -115,19 +156,26 @@ pub(crate) async fn next(raft:&ActualRaft,credential:[u8;32],force:bool,window:R
   }
   Ok(Ok(NextFloorMaintenance::Ready))
  }).await.map_err(|e|err(format!("current floor maintenance ReadIndex unavailable: {e:?}")))?;
- Ok(cut.value)
+    Ok(cut.value)
 }
 
-#[cfg(test)]mod renewal_tests{
- use super::*;
- #[test]fn original_root_renewal_refuses_nonempty_local_shortcut(){
-  use meta_protocol::receipt::archive::{ArchiveRoot,ArchiveLimits};
-  let limits=ArchiveLimits{max_object_bytes:1024*1024,max_receipt_payload:32768,max_roster_anchors:4,max_leaf_bytes:65536};
-  let mut root=ArchiveRoot::empty(ROOT_DIRECTORY_SCOPE.to_vec()).unwrap();
-  assert!(renewal_evidence(&root,limits).is_ok());
-  // Deliberately malformed claimed nonempty root: never turn even this
-  // unqualified nonempty cut into an inferred local empty proof.
-  root.count=1;
-  assert!(renewal_evidence(&root,limits).is_err());
- }
+#[cfg(test)]
+mod renewal_tests {
+    use super::*;
+    #[test]
+    fn original_root_renewal_refuses_nonempty_local_shortcut() {
+        use meta_protocol::receipt::archive::{ArchiveLimits, ArchiveRoot};
+        let limits = ArchiveLimits {
+            max_object_bytes: 1024 * 1024,
+            max_receipt_payload: 32768,
+            max_roster_anchors: 4,
+            max_leaf_bytes: 65536,
+        };
+        let mut root = ArchiveRoot::empty(ROOT_DIRECTORY_SCOPE.to_vec()).unwrap();
+        assert!(renewal_evidence(&root, limits).is_ok());
+        // Deliberately malformed claimed nonempty root: never turn even this
+        // unqualified nonempty cut into an inferred local empty proof.
+        root.count = 1;
+        assert!(renewal_evidence(&root, limits).is_err());
+    }
 }

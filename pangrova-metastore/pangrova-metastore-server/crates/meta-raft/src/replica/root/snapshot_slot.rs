@@ -1,19 +1,86 @@
 //! Exact read-only selected root administrator's role/grant slot observation.
 //! No role is minted, no missing observation proves an earlier proposal can
 //! never commit, and a pending recovery attempt must be named exactly.
+use crate::replica::{
+    authority::selection::{decode_group, decode_scope, exact_membership},
+    read::deadline::ReadDeadline,
+    read::{exact_scope, with_verified_view, ReadFailure, TrustedReadClock},
+    root::control::load_root_actor,
+};
 use crate::ActualRaft;
-use std::{io,sync::Arc};
-use meta_protocol::{command::{InstantValue,MetaScopeRoute},root::directory::{self,RootActorRole,RouteState},root::scope::scope_recovery_pending_key,group::floor::advance::{GroupRecoveryPending,FloorAdvanceAttempt},scope::recovery::slots::{RecoveryRoleSlots,RecoveryGrantSlots,RecoveryAttemptIdentity,RecoveryVersionUse},snapshot::role,snapshot::grant,state::GroupPlacementIdentity,storage::PersistedLogId};
+use meta_protocol::{
+    command::{InstantValue, MetaScopeRoute},
+    group::floor::advance::{FloorAdvanceAttempt, GroupRecoveryPending},
+    root::directory::{self, RootActorRole, RouteState},
+    root::scope::scope_recovery_pending_key,
+    scope::recovery::slots::{
+        RecoveryAttemptIdentity, RecoveryGrantSlots, RecoveryRoleSlots, RecoveryVersionUse,
+    },
+    snapshot::grant,
+    snapshot::role,
+    state::GroupPlacementIdentity,
+    storage::PersistedLogId,
+};
 use meta_storage::Family;
-use crate::replica::{authority::selection::{decode_scope,decode_group,exact_membership},read::{with_verified_view,exact_scope,ReadFailure,TrustedReadClock},read::deadline::ReadDeadline,root::control::load_root_actor};
-fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
-#[derive(Clone,Debug,Eq,PartialEq)]pub enum RootSnapshotPendingAttempt{Scope(RecoveryAttemptIdentity),Floor(FloorAdvanceAttempt)}
-#[derive(Clone,Debug,Eq,PartialEq)]pub enum RootSnapshotSlot{Role,Grant(GroupPlacementIdentity)}
-#[derive(Clone,Debug,Eq,PartialEq)]pub enum RootSnapshotVersionDetails{Role{capabilities:u8},Grant{target:GroupPlacementIdentity,maximum_target:PersistedLogId,role_sha256:[u8;32]}}
-#[derive(Clone,Debug,Eq,PartialEq)]pub struct RootSnapshotSlotVersion{pub sha256:[u8;32],pub issued:PersistedLogId,pub changed:PersistedLogId,pub expires_at:InstantValue,pub active:bool,pub credential:[u8;32],pub usage:RecoveryVersionUse,pub details:RootSnapshotVersionDetails}
-#[derive(Clone,Debug,Eq,PartialEq)]pub struct RootSnapshotSlotObservation{pub route:MetaScopeRoute,pub applied:PersistedLogId,pub observed:InstantValue,pub slot:RootSnapshotSlot,pub current:Option<RootSnapshotSlotVersion>,pub pending:Option<RootSnapshotSlotVersion>,pub ordinary_scoped:Option<RootSnapshotSlotVersion>,pub scoped_archive:Option<meta_state_machine::snapshot::ScopedArchiveSelection>}
-pub(crate) async fn read_slot(root:&ActualRaft,root_route:MetaScopeRoute,target:MetaScopeRoute,slot:RootSnapshotSlot,expected_attempt:Option<RootSnapshotPendingAttempt>,include_archive_selection:bool,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<RootSnapshotSlotObservation,ReadFailure>{
- let cut=with_verified_view(root,deadline,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{
+use std::{io, sync::Arc};
+fn err(e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(e.to_string())
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RootSnapshotPendingAttempt {
+    Scope(RecoveryAttemptIdentity),
+    Floor(FloorAdvanceAttempt),
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RootSnapshotSlot {
+    Role,
+    Grant(GroupPlacementIdentity),
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RootSnapshotVersionDetails {
+    Role {
+        capabilities: u8,
+    },
+    Grant {
+        target: GroupPlacementIdentity,
+        maximum_target: PersistedLogId,
+        role_sha256: [u8; 32],
+    },
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RootSnapshotSlotVersion {
+    pub sha256: [u8; 32],
+    pub issued: PersistedLogId,
+    pub changed: PersistedLogId,
+    pub expires_at: InstantValue,
+    pub active: bool,
+    pub credential: [u8; 32],
+    pub usage: RecoveryVersionUse,
+    pub details: RootSnapshotVersionDetails,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RootSnapshotSlotObservation {
+    pub route: MetaScopeRoute,
+    pub applied: PersistedLogId,
+    pub observed: InstantValue,
+    pub slot: RootSnapshotSlot,
+    pub current: Option<RootSnapshotSlotVersion>,
+    pub pending: Option<RootSnapshotSlotVersion>,
+    pub ordinary_scoped: Option<RootSnapshotSlotVersion>,
+    pub scoped_archive: Option<meta_state_machine::snapshot::ScopedArchiveSelection>,
+}
+pub(crate) async fn read_slot(
+    root: &ActualRaft,
+    root_route: MetaScopeRoute,
+    target: MetaScopeRoute,
+    slot: RootSnapshotSlot,
+    expected_attempt: Option<RootSnapshotPendingAttempt>,
+    include_archive_selection: bool,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<RootSnapshotSlotObservation, ReadFailure> {
+    let cut=with_verified_view(root,deadline,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{
   if let Err(e)=load_root_actor(inner,view,selected,cluster,group,applied,observed,&root_route,certificate,RootActorRole::Administrator)?{return Ok(Err(e))}
   if target.cluster_incarnation!=root_route.cluster_incarnation||target.group_id!=root_route.group_id{return Ok(Err(ReadFailure::StaleRoute))}
   let Some(route)=decode_scope(inner,view,selected,&target.scope_id,cluster,applied)?else{return Ok(Err(ReadFailure::StaleRoute))};if route.binding().map_err(err)?!=target||route.transfer_id.is_some()||!matches!(route.state,RouteState::Active|RouteState::Provisioning){return Ok(Err(ReadFailure::StaleRoute))}
@@ -64,7 +131,9 @@ pub(crate) async fn read_slot(root:&ActualRaft,root_route:MetaScopeRoute,target:
   if pending_version.as_ref().is_some_and(|v|match &v.usage{RecoveryVersionUse::Pending(a)=>attempt.as_ref()!=Some(&RootSnapshotPendingAttempt::Scope(a.clone())),RecoveryVersionUse::PendingAdvance(a)=>attempt.as_ref()!=Some(&RootSnapshotPendingAttempt::Floor(a.clone())),_=>true}){return inner.corrupt("snapshot slot pending attempt mismatch")}
   Ok(Ok((RootSnapshotSlotObservation{route:target,applied,observed,slot,current,pending:pending_version,ordinary_scoped,scoped_archive},expires)))
  }).await?;
- let (value,expires)=cut.value;
- if let Some(until)=expires{crate::replica::read::check_publication(deadline,clock.as_ref(),cut.observed,until)?}
- Ok(value)
+    let (value, expires) = cut.value;
+    if let Some(until) = expires {
+        crate::replica::read::check_publication(deadline, clock.as_ref(), cut.observed, until)?
+    }
+    Ok(value)
 }

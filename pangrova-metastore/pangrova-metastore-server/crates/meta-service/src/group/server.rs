@@ -1,6 +1,6 @@
 //! Separate bounded typed group admin service, same root listener/authentication.
 //! No public activation proof or general directory mutation.
-use super::{MAX_RESPONSE_BYTES, hash};
+use super::{hash, MAX_RESPONSE_BYTES};
 use crate::{
     codec::{invalid, required, route, time, wire_log, wire_time},
     transport::certificate,
@@ -8,15 +8,15 @@ use crate::{
 use meta_protocol::{
     command::{MetaScopeRoute, TypedResponse},
     group::provision::{
-        GroupBootstrapRefresh, GroupProvisionWitness, MAX_ROOT_GROUP_RPC_BYTES, RootGroupAction,
-        RootGroupIntent, RootGroupOutcome, RootGroupReceipt, SignedGroupBootstrap,
+        GroupBootstrapRefresh, GroupProvisionWitness, RootGroupAction, RootGroupIntent,
+        RootGroupOutcome, RootGroupReceipt, SignedGroupBootstrap, MAX_ROOT_GROUP_RPC_BYTES,
     },
     root::actor::RootActorRejection,
     rpc as wire,
 };
 use meta_raft::{
     node::RunningGroup,
-    replica::{ReadFailure, RootGroupStatus, TrustedReadClock, ReadDeadline},
+    replica::{ReadDeadline, ReadFailure, RootGroupStatus, TrustedReadClock},
 };
 use std::sync::Arc;
 use tokio::sync::Semaphore;

@@ -186,11 +186,11 @@ mod tests {
     use meta_protocol::{
         command::{InstantValue, MetaScopeRoute},
         storage::PersistedLogId,
-        worker::{WORKER_REGISTRY_SCOPE, WorkerFence, WorkerIdentity},
         worker::telemetry::{
             WorkerMemoryPressure, WorkerSoftTelemetrySample, WorkerSoftTelemetryStamp,
             WorkerTenantUsage,
         },
+        worker::{WorkerFence, WorkerIdentity, WORKER_REGISTRY_SCOPE},
     };
 
     fn instant(second: i64) -> InstantValue {

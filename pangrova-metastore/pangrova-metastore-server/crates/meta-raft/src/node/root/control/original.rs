@@ -5,8 +5,8 @@ use super::{
 };
 use meta_protocol::{
     root::actor::{RootActorChange, RootActorIntent},
-    root::directory::RootActorEnrollment,
     root::anchor::RootRecoveryAnchorIntent,
+    root::directory::RootActorEnrollment,
     root::scope::RootScopeIntent,
 };
 

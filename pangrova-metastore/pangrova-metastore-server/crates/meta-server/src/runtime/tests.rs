@@ -5,7 +5,10 @@ const LIMIT: Duration = Duration::from_secs(5);
 
 #[test]
 fn target_readiness_requires_activation_and_stays_closed_after_stop() {
-    for terminal in [HostState::Draining, HostState::Failed("peer_listener_exited")] {
+    for terminal in [
+        HostState::Draining,
+        HostState::Failed("peer_listener_exited"),
+    ] {
         let monitor = HostMonitor::new();
         let ready = monitor.remote_ready();
         assert!(!ready());

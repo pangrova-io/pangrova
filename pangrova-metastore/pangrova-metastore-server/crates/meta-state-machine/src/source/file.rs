@@ -3,20 +3,18 @@
 //! no provider I/O, credentials or per-object facts are recorded here.
 use super::{err, Selected};
 pub(super) mod registry;
-use registry::{by_name, current_profile, scan};
 use meta_protocol::{
     command::InstantValue,
     source::file::{
         external_locations_overlap, file_space_id, file_space_key, file_space_name_key,
-        managed_root, require_canonical_location, storage_profile_incarnation,
-        storage_profile_current_key, storage_profile_key, FileSpaceAction, FileSpaceIntent,
+        managed_root, require_canonical_location, storage_profile_current_key,
+        storage_profile_incarnation, storage_profile_key, FileSpaceAction, FileSpaceIntent,
         FileSpaceMutation, FileSpaceNameIndex, FileSpaceState, FileSpaceType, StorageProfileAction,
         StorageProfileCurrentIndex, StorageProfileIntent, StorageProfileState,
     },
-    source::publication::{
-        SourceAuthorityRejection, SourceCell, SourceIntent, SourceOutcome,
-    },
+    source::publication::{SourceAuthorityRejection, SourceCell, SourceIntent, SourceOutcome},
 };
+use registry::{by_name, current_profile, scan};
 use std::io;
 
 pub(super) struct FileRegistryPlan {
@@ -33,7 +31,9 @@ fn require_location_available(
 ) -> io::Result<Result<(), SourceAuthorityRejection>> {
     let mut overlap = false;
     let scanned = scan(selected.view, generation, selected.previous, |cell| {
-        let SourceCell::FileSpace(state) = cell else { return Ok(()); };
+        let SourceCell::FileSpace(state) = cell else {
+            return Ok(());
+        };
         if state.external
             && Some(state.id) != excluded
             && external_locations_overlap(location, &state.location)
@@ -70,7 +70,9 @@ fn plan_file_space(
             if_not_exists,
         } => {
             if let Some(existing) =
-                by_name(generation, *space_type, catalog, schema, name, |key| selected.source(key))?
+                by_name(generation, *space_type, catalog, schema, name, |key| {
+                    selected.source(key)
+                })?
             {
                 if *if_not_exists {
                     return Ok(Ok(FileRegistryPlan {
@@ -88,7 +90,9 @@ fn plan_file_space(
             let id = file_space_id(operation_id);
             let state_key = file_space_key(generation, &id).map_err(err)?;
             if selected.get(state_key)?.is_some() {
-                return Err(err("derived file space identity collides with existing state"));
+                return Err(err(
+                    "derived file space identity collides with existing state",
+                ));
             }
             if *external {
                 if require_canonical_location(location).is_err() {
@@ -156,13 +160,18 @@ fn plan_file_space(
             mutation,
         } => {
             let Some(mut current) =
-                by_name(generation, *space_type, catalog, schema, name, |key| selected.source(key))?
+                by_name(generation, *space_type, catalog, schema, name, |key| {
+                    selected.source(key)
+                })?
             else {
                 return Ok(Err(SourceAuthorityRejection::Conflict));
             };
             match mutation {
                 FileSpaceMutation::SetStorageProfile(profile) => {
-                    if *space_type == FileSpaceType::Volume && current.external && profile.trim().is_empty() {
+                    if *space_type == FileSpaceType::Volume
+                        && current.external
+                        && profile.trim().is_empty()
+                    {
                         return Ok(Err(SourceAuthorityRejection::Conflict));
                     }
                     current.storage_profile = profile.clone();
@@ -216,14 +225,17 @@ fn plan_file_space(
             new_name,
         } => {
             let Some(mut current) =
-                by_name(generation, *space_type, catalog, schema, name, |key| selected.source(key))?
+                by_name(generation, *space_type, catalog, schema, name, |key| {
+                    selected.source(key)
+                })?
             else {
                 return Ok(Err(SourceAuthorityRejection::Conflict));
             };
             let old_name_key =
                 file_space_name_key(generation, *space_type, catalog, schema, name).map_err(err)?;
-            let new_name_key = file_space_name_key(generation, *space_type, catalog, schema, new_name)
-                .map_err(err)?;
+            let new_name_key =
+                file_space_name_key(generation, *space_type, catalog, schema, new_name)
+                    .map_err(err)?;
             if selected.source(new_name_key.clone())?.is_some() {
                 return Ok(Err(SourceAuthorityRejection::Conflict));
             }
@@ -266,8 +278,9 @@ fn plan_file_space(
             name,
             if_exists,
         } => {
-            let Some(current) =
-                by_name(generation, *space_type, catalog, schema, name, |key| selected.source(key))?
+            let Some(current) = by_name(generation, *space_type, catalog, schema, name, |key| {
+                selected.source(key)
+            })?
             else {
                 if *if_exists {
                     return Ok(Ok(FileRegistryPlan {
@@ -316,7 +329,9 @@ fn plan_storage_profile(
             }
             let current_key =
                 storage_profile_current_key(generation, &definition.name).map_err(err)?;
-            if let Some(state) = current_profile(generation, &definition.name, |key| selected.source(key))? {
+            if let Some(state) =
+                current_profile(generation, &definition.name, |key| selected.source(key))?
+            {
                 return Ok(Ok(FileRegistryPlan {
                     cells: Vec::new(),
                     deletes: Vec::new(),
@@ -337,10 +352,13 @@ fn plan_storage_profile(
             if state.validate().is_err() {
                 return Ok(Err(SourceAuthorityRejection::PermissionDenied));
             }
-            let state_key = storage_profile_key(generation, &definition.name, &incarnation_id, revision)
-                .map_err(err)?;
+            let state_key =
+                storage_profile_key(generation, &definition.name, &incarnation_id, revision)
+                    .map_err(err)?;
             if selected.get(state_key)?.is_some() {
-                return Err(err("derived storage profile incarnation collides with existing revision"));
+                return Err(err(
+                    "derived storage profile incarnation collides with existing revision",
+                ));
             }
             let index = StorageProfileCurrentIndex {
                 name: definition.name.clone(),
@@ -408,7 +426,9 @@ pub(super) fn plan_new(
             let StorageProfileIntent { action, .. } = &**i;
             plan_storage_profile(selected, generation, operation_id, action)
         }
-        _ => Err(err("non file-registry intent entered file registry planner")),
+        _ => Err(err(
+            "non file-registry intent entered file registry planner",
+        )),
     }
 }
 
@@ -431,7 +451,11 @@ pub(super) fn require_authority(
             i.coordinator_id.as_str(),
             i.coordinator_incarnation.as_str(),
         ),
-        _ => return Err(err("non file-registry intent entered file registry authority")),
+        _ => {
+            return Err(err(
+                "non file-registry intent entered file registry authority",
+            ))
+        }
     };
     selected.coordinator_owner_purpose(
         certificate,

@@ -5,8 +5,8 @@ use super::{
     nonzero, OriginalStageIssue, StageWorker, MAX_OBJECT_BYTES, MAX_PACK_BYTES, MAX_PREFIX,
 };
 use crate::{
-    index::Hash,
     command::{framed, read_frame, text},
+    index::Hash,
     object::{ImmutableObjectRef, ImmutableObjectTarget},
     storage::{CodecError, Cursor},
     worker::{WorkerFence, WorkerIdentity},

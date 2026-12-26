@@ -36,17 +36,17 @@ use crate::{
     runtime::{self, RootStart},
 };
 use meta_protocol::{
-    root::bootstrap::{RootBootstrapManifest, VerifiedRootBootstrap},
     command::InstantValue,
     coordinator::{
         CoordinatorFence, CoordinatorIdentity, CoordinatorMembershipAction,
         CoordinatorMembershipIntent, CoordinatorRegistration, COORDINATOR_REGISTRY_SCOPE,
     },
     execution::owner::{ExecutionAction, ExecutionOwnerIntent},
-    object::{ImmutableObjectRef, ObjectProvider},
     journal::command::{QueryJournalCommand, QueryJournalIntent},
     journal::provider::QueryJournalProviderPolicy,
+    object::{ImmutableObjectRef, ObjectProvider},
     receipt::archive::transfer::ArchiveNamespace,
+    root::bootstrap::{RootBootstrapManifest, VerifiedRootBootstrap},
     root::directory::{
         DirectoryBudget, GroupDescriptor, ReplicaNode, RootActorEnrollment, RootActorRole,
         ROOT_DIRECTORY_SCOPE, SECURITY_SOURCE_PUBLICATION_SCOPE,
@@ -63,10 +63,10 @@ use meta_protocol::{
     },
     source::bootstrap::receipt::SourceBootstrapEvidence,
     source::input::FrameProviderPolicy,
-    source::qualification::{InstallCatalogConfigQualification, SignedOriginalReleaseRole},
     source::policy::{
         CatalogConfigProviderPolicy, InitialSourceAuthority, InitialSourceRoster, SourceScopePolicy,
     },
+    source::qualification::{InstallCatalogConfigQualification, SignedOriginalReleaseRole},
     source::session::{SqlSessionCell, SqlTenantRoster},
     state::{GroupPlacementIdentity, ReceiptBudget},
     storage::PersistedLogId,
@@ -74,9 +74,7 @@ use meta_protocol::{
         TaskWindowAction, TaskWindowDrainState, TaskWindowIdentity, TaskWindowIntent,
         TaskWindowOutcome, TaskWindowScopeFence, TaskWindowSinkContract,
     },
-    worker::{
-        RegisterMode, WorkerAction, WorkerFence, WorkerIdentity, WORKER_REGISTRY_SCOPE,
-    },
+    worker::{RegisterMode, WorkerAction, WorkerFence, WorkerIdentity, WORKER_REGISTRY_SCOPE},
 };
 use meta_raft::replica::{ReadDeadline, TrustedReadClock};
 use sha2::{Digest, Sha256};
@@ -283,8 +281,8 @@ async fn worker_publication_boundaries(
     start: InstantValue,
 ) {
     use meta_raft::replica::{
-        ReadFailure, WorkerListLimits, WorkerListRequest, WorkerPointAuthorization,
-        WorkerPointRequest, ReadPublication, WorkerReadRevision, WorkerWatchRequest,
+        ReadFailure, ReadPublication, WorkerListLimits, WorkerListRequest,
+        WorkerPointAuthorization, WorkerPointRequest, WorkerReadRevision, WorkerWatchRequest,
     };
     use std::sync::atomic::AtomicU32;
 
@@ -297,14 +295,20 @@ async fn worker_publication_boundaries(
         fn change_last(&self, value: InstantValue) -> Arc<Self> {
             let n = self.count.load(Ordering::Acquire);
             assert!(n > 1);
-            Arc::new(Self { start: self.start, count: AtomicU32::new(0), last: Some((n, value)) })
+            Arc::new(Self {
+                start: self.start,
+                count: AtomicU32::new(0),
+                last: Some((n, value)),
+            })
         }
     }
     impl TrustedReadClock for TraceClock {
         fn now(&self) -> std::io::Result<InstantValue> {
             let n = self.count.fetch_add(1, Ordering::AcqRel) + 1;
             if let Some((i, value)) = self.last {
-                if n == i { return Ok(value); }
+                if n == i {
+                    return Ok(value);
+                }
             }
             Ok(meta_protocol::state::plus_millis(self.start, i64::from(n)).unwrap())
         }
@@ -328,32 +332,62 @@ async fn worker_publication_boundaries(
         );
         now
     }
-    let trace = || Arc::new(TraceClock { start, count: AtomicU32::new(0), last: None });
+    let trace = || {
+        Arc::new(TraceClock {
+            start,
+            count: AtomicU32::new(0),
+            last: None,
+        })
+    };
     let deadline = || ReadDeadline::start(start, shift(start, 20)).unwrap();
     let id = &fence.identity.worker_id;
-    let point = |clock: Arc<TraceClock>| group.read_worker_point(
-        group, group,
-        WorkerPointRequest { route: route.clone(), worker_id: id.clone(), expected: None, minimum: None },
-        worker, deadline(), clock,
-    );
+    let point = |clock: Arc<TraceClock>| {
+        group.read_worker_point(
+            group,
+            group,
+            WorkerPointRequest {
+                route: route.clone(),
+                worker_id: id.clone(),
+                expected: None,
+                minimum: None,
+            },
+            worker,
+            deadline(),
+            clock,
+        )
+    };
     let point_clock = trace();
     let selected = point(point_clock.clone()).await.unwrap();
-    assert!(matches!(selected.authorization, WorkerPointAuthorization::WorkerSelf(_)));
+    assert!(matches!(
+        selected.authorization,
+        WorkerPointAuthorization::WorkerSelf(_)
+    ));
     // Equal to the original selection, but earlier than reauthorization.
     assert_eq!(
-        point(point_clock.change_last(selected.revision.observed_at)).await.unwrap_err(),
+        point(point_clock.change_last(selected.revision.observed_at))
+            .await
+            .unwrap_err(),
         ReadFailure::Unavailable,
     );
     delivery(selected.publication, &selected.revision, &point_clock);
 
     let clock = trace();
-    let selected = group.read_worker_point(
-        group, group,
-        WorkerPointRequest {
-            route: route.clone(), worker_id: id.clone(), expected: Some(fence.clone()), minimum: None,
-        },
-        coordinator, deadline(), clock.clone(),
-    ).await.unwrap();
+    let selected = group
+        .read_worker_point(
+            group,
+            group,
+            WorkerPointRequest {
+                route: route.clone(),
+                worker_id: id.clone(),
+                expected: Some(fence.clone()),
+                minimum: None,
+            },
+            coordinator,
+            deadline(),
+            clock.clone(),
+        )
+        .await
+        .unwrap();
     let WorkerPointAuthorization::Coordinator(actor) = selected.authorization else {
         panic!("Coordinator point was not authorized as Coordinator");
     };
@@ -362,17 +396,25 @@ async fn worker_publication_boundaries(
     // Drain the actual pinned List one member at a time. A later page
     // cannot reuse the first page's authorization or widen the List cut.
     let slots = Arc::new(tokio::sync::Semaphore::new(1));
-    let open = |clock: Arc<dyn TrustedReadClock>| group.open_worker_list(
-        group, group,
-        WorkerListRequest {
-            route: route.clone(),
-            minimum: Some(selected.revision.applied),
-            limits: WorkerListLimits {
-                max_members: 1, max_response_bytes: 1024 * 1024 - 16 * 1024, scan_bytes: 8 * 1024 * 1024,
+    let open = |clock: Arc<dyn TrustedReadClock>| {
+        group.open_worker_list(
+            group,
+            group,
+            WorkerListRequest {
+                route: route.clone(),
+                minimum: Some(selected.revision.applied),
+                limits: WorkerListLimits {
+                    max_members: 1,
+                    max_response_bytes: 1024 * 1024 - 16 * 1024,
+                    scan_bytes: 8 * 1024 * 1024,
+                },
             },
-        },
-        coordinator, deadline(), clock, slots.clone().try_acquire_owned().unwrap(),
-    );
+            coordinator,
+            deadline(),
+            clock,
+            slots.clone().try_acquire_owned().unwrap(),
+        )
+    };
 
     // A canceled request cannot leave a retained handle able to resume
     // a cursor that might already have advanced. Keep that handle alive
@@ -384,14 +426,20 @@ async fn worker_publication_boundaries(
     }
     impl TrustedReadClock for CancelClock {
         fn now(&self) -> std::io::Result<InstantValue> {
-            if self.caller.get().is_some_and(|id| *id != std::thread::current().id()) {
+            if self
+                .caller
+                .get()
+                .is_some_and(|id| *id != std::thread::current().id())
+            {
                 drop(self.release.lock().unwrap());
             }
             self.source.now()
         }
     }
     let canceled_clock = Arc::new(CancelClock {
-        source: trace(), caller: std::sync::OnceLock::new(), release: std::sync::Mutex::new(()),
+        source: trace(),
+        caller: std::sync::OnceLock::new(),
+        release: std::sync::Mutex::new(()),
     });
     let mut canceled = open(canceled_clock.clone()).await.unwrap();
     {
@@ -399,47 +447,89 @@ async fn worker_publication_boundaries(
         // owner needs a clock sample on its own blocking thread. There is
         // no await or wall-clock sleep while the test holds this gate.
         let _blocked = canceled_clock.release.lock().unwrap();
-        canceled_clock.caller.set(std::thread::current().id()).unwrap();
+        canceled_clock
+            .caller
+            .set(std::thread::current().id())
+            .unwrap();
         let mut pending = Box::pin(group.next_worker_list(
-            group, group, coordinator, &mut canceled, canceled_clock.clone(),
+            group,
+            group,
+            coordinator,
+            &mut canceled,
+            canceled_clock.clone(),
         ));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(std::future::Future::poll(pending.as_mut(), &mut cx).is_pending());
     }
     let end = canceled.cursor_deadline().monotonic_end();
-    drop(tokio::time::timeout_at(end, slots.acquire()).await.unwrap().unwrap());
-    assert_eq!(group.next_worker_list(
-        group, group, coordinator, &mut canceled, canceled_clock,
-    ).await.unwrap_err(), ReadFailure::StaleRoute);
+    drop(
+        tokio::time::timeout_at(end, slots.acquire())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(
+        group
+            .next_worker_list(group, group, coordinator, &mut canceled, canceled_clock,)
+            .await
+            .unwrap_err(),
+        ReadFailure::StaleRoute
+    );
 
     // Regress only the last sample after the real pin returned page one.
     let probe_clock = trace();
     let mut probe = open(probe_clock.clone()).await.unwrap();
-    let page = group.next_worker_list(
-        group, group, coordinator, &mut probe, probe_clock.clone(),
-    ).await.unwrap();
+    let page = group
+        .next_worker_list(group, group, coordinator, &mut probe, probe_clock.clone())
+        .await
+        .unwrap();
     assert!(page.page.has_more);
     let rollback_clock = probe_clock.change_last(page.page.revision.observed_at);
     let end = probe.cursor_deadline().monotonic_end();
     drop(probe);
-    drop(tokio::time::timeout_at(end, slots.acquire()).await.unwrap().unwrap());
+    drop(
+        tokio::time::timeout_at(end, slots.acquire())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
     let mut failed = open(rollback_clock.clone()).await.unwrap();
-    assert_eq!(group.next_worker_list(
-        group, group, coordinator, &mut failed, rollback_clock.clone(),
-    ).await.unwrap_err(), ReadFailure::Unavailable);
+    assert_eq!(
+        group
+            .next_worker_list(
+                group,
+                group,
+                coordinator,
+                &mut failed,
+                rollback_clock.clone(),
+            )
+            .await
+            .unwrap_err(),
+        ReadFailure::Unavailable
+    );
     let end = failed.cursor_deadline().monotonic_end();
-    drop(tokio::time::timeout_at(end, slots.acquire()).await.unwrap().unwrap());
-    assert_eq!(group.next_worker_list(
-        group, group, coordinator, &mut failed, rollback_clock,
-    ).await.unwrap_err(), ReadFailure::StaleRoute);
+    drop(
+        tokio::time::timeout_at(end, slots.acquire())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(
+        group
+            .next_worker_list(group, group, coordinator, &mut failed, rollback_clock,)
+            .await
+            .unwrap_err(),
+        ReadFailure::StaleRoute
+    );
 
     let mut session = open(clock.clone()).await.unwrap();
     assert_eq!(session.identity(), actor);
     let mut previous = None;
     let (cursor, activation_version) = loop {
-        let page = group.next_worker_list(
-            group, group, coordinator, &mut session, clock.clone(),
-        ).await.unwrap();
+        let page = group
+            .next_worker_list(group, group, coordinator, &mut session, clock.clone())
+            .await
+            .unwrap();
         let revision = &page.page.revision;
         assert_eq!(revision.expires_at, session.absolute_deadline());
         assert_eq!(page.page.members.len(), 1);
@@ -461,53 +551,110 @@ async fn worker_publication_boundaries(
     };
     let end = session.cursor_deadline().monotonic_end();
     drop(session);
-    drop(tokio::time::timeout_at(end, slots.acquire()).await.unwrap().unwrap());
+    drop(
+        tokio::time::timeout_at(end, slots.acquire())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
 
     let watch_request = WorkerWatchRequest {
-        route: route.clone(), cursor, activation_version, max_events: 128,
+        route: route.clone(),
+        cursor,
+        activation_version,
+        max_events: 128,
         max_bytes: 1024 * 1024 - 16 * 1024,
     };
     let mut stale = watch_request.clone();
     stale.activation_version = activation_version.checked_add(1).unwrap();
     for (request, valid) in [(stale, true), (watch_request.clone(), false)] {
-        assert_eq!(group.read_worker_watch(
-            group, group, request, coordinator, deadline(), clock.clone(),
-            |current| valid && current == &actor,
-        ).await.unwrap_err(), ReadFailure::StaleRoute);
+        assert_eq!(
+            group
+                .read_worker_watch(
+                    group,
+                    group,
+                    request,
+                    coordinator,
+                    deadline(),
+                    clock.clone(),
+                    |current| valid && current == &actor,
+                )
+                .await
+                .unwrap_err(),
+            ReadFailure::StaleRoute
+        );
     }
-    let watch = group.read_worker_watch(
-        group, group, watch_request, coordinator, deadline(), clock.clone(), |current| current == &actor,
-    ).await.unwrap();
+    let watch = group
+        .read_worker_watch(
+            group,
+            group,
+            watch_request,
+            coordinator,
+            deadline(),
+            clock.clone(),
+            |current| current == &actor,
+        )
+        .await
+        .unwrap();
     assert_eq!(watch.actor, actor);
-    assert_eq!(watch.deadline.absolute_deadline(), watch.revision.expires_at);
+    assert_eq!(
+        watch.deadline.absolute_deadline(),
+        watch.revision.expires_at
+    );
     delivery(watch.publication, &watch.revision, &clock);
 
-    let report = |clock: Arc<TraceClock>| group.report_worker_soft_telemetry(
-        group, route.clone(), id.clone(), fence.clone(), worker, deadline(), clock,
-    );
+    let report = |clock: Arc<TraceClock>| {
+        group.report_worker_soft_telemetry(
+            group,
+            route.clone(),
+            id.clone(),
+            fence.clone(),
+            worker,
+            deadline(),
+            clock,
+        )
+    };
     let report_clock = trace();
     let binding = report(report_clock.clone()).await.unwrap();
     let expiry = binding.lease_expires_at;
     assert!(expiry < shift(start, 5));
     assert_eq!(binding.expires_at, expiry);
-    assert_eq!(report(report_clock.change_last(expiry)).await.unwrap_err(), ReadFailure::PermissionDenied);
-
-    let read = |clock: Arc<TraceClock>| group.read_worker_soft_telemetry(
-        group, group, route.clone(), id.clone(), coordinator, deadline(), clock,
+    assert_eq!(
+        report(report_clock.change_last(expiry)).await.unwrap_err(),
+        ReadFailure::PermissionDenied
     );
+
+    let read = |clock: Arc<TraceClock>| {
+        group.read_worker_soft_telemetry(
+            group,
+            group,
+            route.clone(),
+            id.clone(),
+            coordinator,
+            deadline(),
+            clock,
+        )
+    };
     let read_clock = trace();
     let auth = read(read_clock.clone()).await.unwrap();
     assert_eq!(auth.member.unwrap().lease.fence, *fence);
     assert_eq!(auth.revision.expires_at, expiry);
     assert!(auth.reauthorized_at > auth.revision.observed_at);
-    assert_eq!(read(read_clock.change_last(expiry)).await.unwrap_err(), ReadFailure::PermissionDenied);
     assert_eq!(
-        read(read_clock.change_last(auth.revision.observed_at)).await.unwrap_err(),
+        read(read_clock.change_last(expiry)).await.unwrap_err(),
+        ReadFailure::PermissionDenied
+    );
+    assert_eq!(
+        read(read_clock.change_last(auth.revision.observed_at))
+            .await
+            .unwrap_err(),
         ReadFailure::Unavailable,
     );
 }
 
-fn observation(response: wire::ReadWorkerSoftTelemetryResponse) -> wire::WorkerSoftTelemetryObservation {
+fn observation(
+    response: wire::ReadWorkerSoftTelemetryResponse,
+) -> wire::WorkerSoftTelemetryObservation {
     match response.result {
         Some(wire::read_worker_soft_telemetry_response::Result::Observation(o)) => o,
         other => panic!("expected Worker soft telemetry observation: {other:?}"),
@@ -546,7 +693,7 @@ struct ProviderStub {
 }
 
 impl ProviderStub {
-    async fn authority(&self) -> Result<wire::meta_backup_operation_authority_service_client::MetaBackupOperationAuthorityServiceClient<Channel>, Status> {
+    async fn authority(&self) -> Result<wire::meta_backup_operation_authority_service_client::MetaBackupOperationAuthorityServiceClient<Channel>, Status>{
         let tls = ClientTlsConfig::new()
             .domain_name("127.0.0.1")
             .ca_certificate(Certificate::from_pem(
@@ -603,7 +750,12 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
             .await?;
         let now = self.clock.now().unwrap();
         let available = shift(now, 3600);
-        let requested = from_wire_time(req.claim.as_ref().and_then(|c| c.required_through.as_ref()).ok_or_else(|| Status::invalid_argument("claim horizon"))?);
+        let requested = from_wire_time(
+            req.claim
+                .as_ref()
+                .and_then(|c| c.required_through.as_ref())
+                .ok_or_else(|| Status::invalid_argument("claim horizon"))?,
+        );
         if available < requested || requested <= now {
             return Err(Status::permission_denied("provider protection horizon"));
         }
@@ -640,7 +792,10 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
             .map_err(|_| Status::invalid_argument("target size"))?;
         let mut data = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
         while let Some(frame) = stream.message().await? {
-            match frame.value.ok_or_else(|| Status::invalid_argument("empty frame"))? {
+            match frame
+                .value
+                .ok_or_else(|| Status::invalid_argument("empty frame"))?
+            {
                 wire::meta_backup_put_frame::Value::Chunk(chunk) => {
                     if chunk.offset != Some(data.len() as u64)
                         || chunk.data.is_empty()
@@ -738,16 +893,14 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
         }))
     }
 
-    type ReadExactBackupRangeStream =
-        ReceiverStream<Result<wire::MetaBackupReadFrame, Status>>;
+    type ReadExactBackupRangeStream = ReceiverStream<Result<wire::MetaBackupReadFrame, Status>>;
 
     async fn read_exact_backup_range(
         &self,
         request: Request<wire::MetaBackupReadClaim>,
     ) -> Result<Response<Self::ReadExactBackupRangeStream>, Status> {
         let req = request.into_inner();
-        if req.offset.unwrap_or(0) == 0 {
-        }
+        if req.offset.unwrap_or(0) == 0 {}
         // The root session independently reauthorizes the provider role and
         // current grants before and after every range; the provider stub
         // keeps the production reverse protocol on Preflight/Admit/Verify.
@@ -771,7 +924,9 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
             }
             let start = usize::try_from(offset).map_err(|_| Status::invalid_argument("offset"))?;
             let end = start
-                .checked_add(usize::try_from(length).map_err(|_| Status::invalid_argument("length"))?)
+                .checked_add(
+                    usize::try_from(length).map_err(|_| Status::invalid_argument("length"))?,
+                )
                 .ok_or_else(|| Status::invalid_argument("range overflow"))?;
             obj.bytes
                 .get(start..end)
@@ -818,28 +973,33 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
         Ok(Response::new(ReceiverStream::new(rx)))
     }
 
-    type ReadCapturedArchiveRangeStream =
-        ReceiverStream<Result<wire::MetaBackupReadFrame, Status>>;
+    type ReadCapturedArchiveRangeStream = ReceiverStream<Result<wire::MetaBackupReadFrame, Status>>;
 
     async fn read_captured_archive_range(
         &self,
         _request: Request<tonic::Streaming<wire::MetaBackupCapturedReadFrame>>,
     ) -> Result<Response<Self::ReadCapturedArchiveRangeStream>, Status> {
-        Err(Status::unimplemented("qualification captures no archive member"))
+        Err(Status::unimplemented(
+            "qualification captures no archive member",
+        ))
     }
 
     async fn extend_exact_coverage_retention(
         &self,
         _request: Request<wire::MetaCoverageExtensionStart>,
     ) -> Result<Response<wire::MetaCoverageExtensionAck>, Status> {
-        Err(Status::unimplemented("qualification extends no archive retention"))
+        Err(Status::unimplemented(
+            "qualification extends no archive retention",
+        ))
     }
 
     async fn reconcile_exact_coverage_retention(
         &self,
         _request: Request<wire::MetaCoverageExtensionReconcile>,
     ) -> Result<Response<wire::MetaCoverageExtensionReconciled>, Status> {
-        Err(Status::unimplemented("qualification reconciles no archive retention"))
+        Err(Status::unimplemented(
+            "qualification reconciles no archive retention",
+        ))
     }
 }
 
@@ -847,7 +1007,8 @@ type SourceClient = wire::source_bootstrap_service_client::SourceBootstrapServic
 
 async fn recover_once(serving: &runtime::RunningUserHost, clock: Arc<dyn TrustedReadClock>) {
     let now = clock.now().unwrap();
-    let deadline = ReadDeadline::start_recovery(now, shift(now, 140), Duration::from_secs(140)).unwrap();
+    let deadline =
+        ReadDeadline::start_recovery(now, shift(now, 140), Duration::from_secs(140)).unwrap();
     let result = serving.run_root_recovery(deadline).await.unwrap();
     assert!(result.released_at.index > 0);
     result.floor_hydration.unwrap();
@@ -893,10 +1054,7 @@ async fn provision_scope(
     archive_scope: [u8; 32],
     operation_id: &[u8],
     now: InstantValue,
-) -> (
-    meta_protocol::command::MetaScopeRoute,
-    ScopeRecoveryPending,
-) {
+) -> (meta_protocol::command::MetaScopeRoute, ScopeRecoveryPending) {
     let request = wire::RootRecoveryMutationRequest {
         route: Some(wire_route(root_route)),
         operation_id: Some(operation_id.to_vec()),
@@ -1109,12 +1267,15 @@ fn coord_retire(
 }
 
 fn live_execution_owner_request(
-    route: &meta_protocol::command::MetaScopeRoute, intent: &ExecutionOwnerIntent,
+    route: &meta_protocol::command::MetaScopeRoute,
+    intent: &ExecutionOwnerIntent,
 ) -> wire::ExecutionOwnerMutationRequest {
     use wire::execution_owner_mutation_request::Action as A;
     let action = match &intent.action {
         ExecutionAction::AcquireFresh { lease_millis } => {
-            A::AcquireFresh(wire::ExecutionAcquireFresh { lease_millis: Some(*lease_millis) })
+            A::AcquireFresh(wire::ExecutionAcquireFresh {
+                lease_millis: Some(*lease_millis),
+            })
         }
         ExecutionAction::YieldOwned => A::YieldOwned(wire::ExecutionYieldOwned {}),
         ExecutionAction::ReplaceExpired { old, lease_millis } => {

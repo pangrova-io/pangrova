@@ -7,9 +7,9 @@ use crate::config::ValidatedHost;
 use meta_protocol::{rpc as wire, storage::PersistedStoredMembership};
 use meta_raft::{
     codec::{log_from_library, stored_from_library, MetaConfig},
+    log_store::CanonicalLogCodec,
     node::{PeerTransportLimits, RunningGroup},
     peer::PeerFrameGuard,
-    log_store::CanonicalLogCodec,
 };
 use meta_service::{
     peer::{PeerConnection, PeerEndpointResolver, PeerNetworkFactory},

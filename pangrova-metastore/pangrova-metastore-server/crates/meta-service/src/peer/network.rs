@@ -19,9 +19,7 @@ use meta_protocol::{
     root::genesis::RootGenesisRecoveryAck,
     scope::recovery::release::ScopeRecoveryVoterAck,
 };
-use meta_protocol::{
-    rpc as wire, state::GroupPlacementIdentity, storage::PersistedLogId,
-};
+use meta_protocol::{rpc as wire, state::GroupPlacementIdentity, storage::PersistedLogId};
 use meta_raft::replica::ReadDeadline;
 use meta_raft::{
     codec::{encode_entry, stored_from_library, MetaConfig},

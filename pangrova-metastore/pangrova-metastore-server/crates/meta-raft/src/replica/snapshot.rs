@@ -128,9 +128,8 @@ impl SnapshotOwner {
             }
         }
         if let RelativeValue::Directory(directory) = &rec.value {
-            if let meta_protocol::root::directory::DirectoryRelativeValue::GenesisHistory(
-                history,
-            ) = &directory.value
+            if let meta_protocol::root::directory::DirectoryRelativeValue::GenesisHistory(history) =
+                &directory.value
             {
                 history.require_applied(manifest.last_applied.ok_or(CodecError::Inconsistent)?)?;
             }

@@ -173,8 +173,8 @@ fn actual_original_session_open_replay_set_close_freeze_and_subject_issuer() {
     let set_admission = set_admission.unwrap();
     let property = SqlProperty::Schema("raw".into());
     use meta_protocol::journal::acceptance::{
-        AcceptedQueryEvent, CurrentAcceptedSessionAssignment, QueryJournalAcceptance,
-        QueryJournalIdempotency, session_assignment_statement_sha256,
+        session_assignment_statement_sha256, AcceptedQueryEvent, CurrentAcceptedSessionAssignment,
+        QueryJournalAcceptance, QueryJournalIdempotency,
     };
     let accepted = QueryJournalAcceptance {
         original_owner: set_owner.clone(),

@@ -15,9 +15,8 @@ use meta_protocol::{
 use meta_raft::{
     node::RunningGroup,
     replica::{
-        CatalogBaselineCapture, CatalogCacheActor, ReadFailure, TrustedReadClock,
-        WorkerReadRevision,
-        DeadlineFailure, ReadDeadline,
+        CatalogBaselineCapture, CatalogCacheActor, DeadlineFailure, ReadDeadline, ReadFailure,
+        TrustedReadClock, WorkerReadRevision,
     },
 };
 use prost::Message;
@@ -301,7 +300,9 @@ impl CatalogBaselineService {
             _ => return Ok(seal.is_none()),
         };
         // A mutation checks the original signed cut. It issues no new page.
-        let Some((actor, _)) = actor else { return Ok(false) };
+        let Some((actor, _)) = actor else {
+            return Ok(false);
+        };
         let Some(seal) = seal else { return Ok(false) };
         let now = self.clock.now().map_err(|_| ReadFailure::Unavailable)?;
         Ok(self.seal.verify_bytes(

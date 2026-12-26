@@ -95,12 +95,10 @@ fn original_reserve_precedes_selected_independent_stage_and_is_exactly_replayabl
         allocation: Some(allocation),
         ..current
     };
-    assert!(
-        plan_prepare(&cmd, &retained, Some(&receipt), 11, 1)
-            .unwrap()
-            .0
-            .is_empty()
-    );
+    assert!(plan_prepare(&cmd, &retained, Some(&receipt), 11, 1)
+        .unwrap()
+        .0
+        .is_empty());
     let stage = OriginalQualifiedStageSeal {
         allocation_sha256: allocation.commitment().unwrap(),
         source: allocation.source.clone(),

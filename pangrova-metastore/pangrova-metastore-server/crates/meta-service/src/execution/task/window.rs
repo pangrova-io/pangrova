@@ -19,9 +19,7 @@ use meta_protocol::{
 };
 use meta_raft::{
     node::RunningGroup,
-    replica::{
-        ReadDeadline, ReadFailure, TaskWindowOperationStatus, TrustedReadClock,
-    },
+    replica::{ReadDeadline, ReadFailure, TaskWindowOperationStatus, TrustedReadClock},
 };
 use std::{io, sync::Arc};
 use tokio::sync::{Semaphore, SemaphorePermit};

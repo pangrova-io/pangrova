@@ -3,12 +3,12 @@
 use super::*;
 use meta_protocol::{
     command::TypedCommand,
-    storage::entry::{EntryBody, EntryLimits, PersistedEntry},
     root::actor::{RootActorChange, RootActorIntent, RootActorReceipt},
     root::directory::{actor_enrollment_key, RootActorProcess},
     root::genesis::{RootGenesisCommitment, ROOT_GENESIS_KEY},
     snapshot::{SnapshotLimits, SnapshotManifest},
     state,
+    storage::entry::{EntryBody, EntryLimits, PersistedEntry},
     storage::{self, MembershipLimits, PersistedStoredMembership, STORAGE_FORMAT},
 };
 use meta_storage::{BatchLimits, Family, GroupDb, GroupDirectory, StorageIdentity};
@@ -569,9 +569,7 @@ impl<'a> Campaign<'a> {
         for n in 0..self.users.len() {
             let (db, entries, snapshots) = self.open_stopped(n);
             let hard = |key| db.read(Family::HardState, key).unwrap().unwrap();
-            let g =
-                state::decode_active_generation(&hard(state::ACTIVE_GENERATION_KEY))
-                    .unwrap();
+            let g = state::decode_active_generation(&hard(state::ACTIVE_GENERATION_KEY)).unwrap();
             let applied = PersistedLogId::decode(&hard(state::LAST_APPLIED_KEY)).unwrap();
             assert!(
                 applied.index >= self.last_ack(),
@@ -594,7 +592,10 @@ impl<'a> Campaign<'a> {
                     // Matching command bytes at a given index are insufficient.
                     // Compare the complete committed leader and index on every node.
                     let first = committed.entry(revision).or_insert(entry.log_id);
-                    assert_eq!(*first, entry.log_id, "node {n} LogId at revision {revision}");
+                    assert_eq!(
+                        *first, entry.log_id,
+                        "node {n} LogId at revision {revision}"
+                    );
                     let EntryBody::Normal(TypedCommand::RootActor(command)) = entry.body else {
                         panic!("node {n} has the wrong retained command at revision {revision}")
                     };
@@ -603,8 +604,7 @@ impl<'a> Campaign<'a> {
                 }
                 let actor_key = actor_enrollment_key(g, actor.certificate_sha256).unwrap();
                 let receipt_key =
-                    state::receipt_key(g, ROOT_DIRECTORY_SCOPE, &intent.operation_id)
-                        .unwrap();
+                    state::receipt_key(g, ROOT_DIRECTORY_SCOPE, &intent.operation_id).unwrap();
                 assert_eq!(
                     db.read(Family::State, &actor_key).unwrap(),
                     rev.map(|r| actor.encode(r).unwrap()),

@@ -1,40 +1,114 @@
 //! Existing original root ReadIndex and exact local role/grant recheck,
 //! followed by the same physical SnapshotOwner capture without selection.
+use crate::replica::{
+    read::deadline::{ReadDeadline, RecoveryMaintenanceWindow},
+    read::with_verified_view,
+    RootRecoveryCapture, TrustedReadClock,
+};
 use crate::ActualRaft;
-use crate::replica::{RootRecoveryCapture,TrustedReadClock,read::with_verified_view,read::deadline::{ReadDeadline,RecoveryMaintenanceWindow}};
 use meta_protocol::state::GroupPlacementIdentity;
-use std::{io,sync::Arc};
-pub(crate) async fn capture_ready_root(raft:&ActualRaft,placement:&GroupPlacementIdentity,credential:[u8;32],
- clock:Arc<dyn TrustedReadClock>,window:RecoveryMaintenanceWindow,deadline:ReadDeadline,chunk:usize)->io::Result<RootRecoveryCapture>{
- let local=placement.clone();let observed=with_verified_view(raft,deadline,clock.clone(),move|inner,view,selected,_,_,_,now|{
-    let facts=crate::replica::root::recovery::read_root_capture_authority(inner,view,selected,&local,credential,now,inner.entry_limits.membership)?;
-    Ok(Ok(facts))
- }).await.map_err(|e|io::Error::other(format!("actual root recovery ReadIndex authority unavailable: {e:?}")))?;
- let local=placement.clone();let retained_clock=clock.clone();
- let result=tokio::time::timeout_at(deadline.end,raft.with_state_machine(move|sm|Box::pin(async move{
-    sm.capture_root_recovery(local,credential,observed.value,retained_clock,window,deadline,chunk).await
- }))).await.map_err(|_|io::Error::other("actual root recovery capture deadline"))?
-   .map_err(|e|io::Error::other(e.to_string()))??;
- let now=clock.now()?;deadline.check(now,None).map_err(|_|io::Error::other("root recovery capture reply deadline"))?;
- if now>=result.expires_at(){return Err(io::Error::other("root recovery capture authority expired before reply"))}
- Ok(result)
+use std::{io, sync::Arc};
+pub(crate) async fn capture_ready_root(
+    raft: &ActualRaft,
+    placement: &GroupPlacementIdentity,
+    credential: [u8; 32],
+    clock: Arc<dyn TrustedReadClock>,
+    window: RecoveryMaintenanceWindow,
+    deadline: ReadDeadline,
+    chunk: usize,
+) -> io::Result<RootRecoveryCapture> {
+    let local = placement.clone();
+    let observed = with_verified_view(
+        raft,
+        deadline,
+        clock.clone(),
+        move |inner, view, selected, _, _, _, now| {
+            let facts = crate::replica::root::recovery::read_root_capture_authority(
+                inner,
+                view,
+                selected,
+                &local,
+                credential,
+                now,
+                inner.entry_limits.membership,
+            )?;
+            Ok(Ok(facts))
+        },
+    )
+    .await
+    .map_err(|e| {
+        io::Error::other(format!(
+            "actual root recovery ReadIndex authority unavailable: {e:?}"
+        ))
+    })?;
+    let local = placement.clone();
+    let retained_clock = clock.clone();
+    let result = tokio::time::timeout_at(
+        deadline.end,
+        raft.with_state_machine(move |sm| {
+            Box::pin(async move {
+                sm.capture_root_recovery(
+                    local,
+                    credential,
+                    observed.value,
+                    retained_clock,
+                    window,
+                    deadline,
+                    chunk,
+                )
+                .await
+            })
+        }),
+    )
+    .await
+    .map_err(|_| io::Error::other("actual root recovery capture deadline"))?
+    .map_err(|e| io::Error::other(e.to_string()))??;
+    let now = clock.now()?;
+    deadline
+        .check(now, None)
+        .map_err(|_| io::Error::other("root recovery capture reply deadline"))?;
+    if now >= result.expires_at() {
+        return Err(io::Error::other(
+            "root recovery capture authority expired before reply",
+        ));
+    }
+    Ok(result)
 }
 
 /// Actual durable status for explicit restart. A completed backup or released
 /// floor is never replaced with a new captured operation.
 #[derive(Clone)]
-pub enum RootBackupRecoveryStatus{
- Idle,
- Active(crate::replica::RootBackupPlan),
- Completed{completed:meta_protocol::receipt::archive::backup::CompletedRootBackup,route:meta_protocol::command::MetaScopeRoute,
-     group:meta_protocol::root::directory::GroupDescriptor,ready:meta_protocol::storage::PersistedLogId,expires:meta_protocol::command::InstantValue,floor_authorization:meta_protocol::command::InstantValue,pending:Option<meta_protocol::group::floor::advance::GroupRecoveryPending>,owner:meta_protocol::receipt::archive::transfer::ArchiveAuthority},
- Released(meta_protocol::storage::PersistedLogId),
+pub enum RootBackupRecoveryStatus {
+    Idle,
+    Active(crate::replica::RootBackupPlan),
+    Completed {
+        completed: meta_protocol::receipt::archive::backup::CompletedRootBackup,
+        route: meta_protocol::command::MetaScopeRoute,
+        group: meta_protocol::root::directory::GroupDescriptor,
+        ready: meta_protocol::storage::PersistedLogId,
+        expires: meta_protocol::command::InstantValue,
+        floor_authorization: meta_protocol::command::InstantValue,
+        pending: Option<meta_protocol::group::floor::advance::GroupRecoveryPending>,
+        owner: meta_protocol::receipt::archive::transfer::ArchiveAuthority,
+    },
+    Released(meta_protocol::storage::PersistedLogId),
 }
-pub(crate) async fn recovery_status(raft:&ActualRaft,placement:GroupPlacementIdentity,credential:[u8;32],
- clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline,limits:meta_protocol::snapshot::SnapshotLimits)->io::Result<RootBackupRecoveryStatus>{
- use meta_storage::Family;
- use meta_protocol::{root::genesis::{ROOT_GENESIS_KEY,RootGenesisCommitment},receipt::archive::backup::{RootBackupTransfer,root_backup_key},root::directory::ROOT_DIRECTORY_SCOPE,state};
- let cut=with_verified_view(raft,deadline,clock,move|inner,view,selected,_,_,applied,now|{
+pub(crate) async fn recovery_status(
+    raft: &ActualRaft,
+    placement: GroupPlacementIdentity,
+    credential: [u8; 32],
+    clock: Arc<dyn TrustedReadClock>,
+    deadline: ReadDeadline,
+    limits: meta_protocol::snapshot::SnapshotLimits,
+) -> io::Result<RootBackupRecoveryStatus> {
+    use meta_protocol::{
+        receipt::archive::backup::{root_backup_key, RootBackupTransfer},
+        root::directory::ROOT_DIRECTORY_SCOPE,
+        root::genesis::{RootGenesisCommitment, ROOT_GENESIS_KEY},
+        state,
+    };
+    use meta_storage::Family;
+    let cut=with_verified_view(raft,deadline,clock,move|inner,view,selected,_,_,applied,now|{
   let need=|family,key:&[u8]|view.read(family,key).map_err(io::Error::other)?.ok_or_else(||io::Error::other("original root backup status state absent"));
   let marker=RootGenesisCommitment::decode(&need(Family::HardState,ROOT_GENESIS_KEY)?).map_err(io::Error::other)?;
   let pending=view.read(Family::State,&meta_protocol::root::scope::scope_recovery_pending_key(selected.generation).map_err(io::Error::other)?).map_err(io::Error::other)?.map(|raw|meta_protocol::group::floor::advance::GroupRecoveryPending::decode(&raw).map_err(io::Error::other)).transpose()?;
@@ -74,5 +148,5 @@ pub(crate) async fn recovery_status(raft:&ActualRaft,placement:GroupPlacementIde
   // capture-side role/grant validation. Never reuse or erase prior floor.
   Ok(Ok(RootBackupRecoveryStatus::Idle))
  }).await.map_err(|e|io::Error::other(format!("actual original root backup status unavailable: {e:?}")))?;
- Ok(cut.value)
+    Ok(cut.value)
 }

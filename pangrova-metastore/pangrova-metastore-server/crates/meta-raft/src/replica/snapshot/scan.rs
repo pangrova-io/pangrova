@@ -7,7 +7,10 @@ use meta_protocol::{
     watch::{self, WatchClosure, WatchEvent, WatchRelativeValue, WatchWatermark},
     worker::{self, WorkerLeaseRecord, WorkerRegistryBudget, WorkerRelativeValue},
 };
-use meta_state_machine::{worker::{require_member, WorkerSnapshotProof}, ApplyLimits};
+use meta_state_machine::{
+    worker::{require_member, WorkerSnapshotProof},
+    ApplyLimits,
+};
 use meta_storage::{Family, ReadView, ScanStart, StateFamily};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -152,8 +155,7 @@ impl SnapshotOwner {
         let mut executions = BTreeSet::new();
         let mut parents = BTreeSet::new();
         let mut tokens = BTreeSet::new();
-        let token_key =
-            meta_protocol::execution::owner::token_key(generation).map_err(ioerr)?;
+        let token_key = meta_protocol::execution::owner::token_key(generation).map_err(ioerr)?;
         let global_token = view
             .read(Family::State, &token_key)
             .map_err(ioerr)?
@@ -238,12 +240,11 @@ impl SnapshotOwner {
                             ..
                         } = &event.change
                         {
-                            let actor_key =
-                                meta_protocol::root::directory::actor_enrollment_key(
-                                    generation,
-                                    *certificate_sha256,
-                                )
-                                .map_err(ioerr)?;
+                            let actor_key = meta_protocol::root::directory::actor_enrollment_key(
+                                generation,
+                                *certificate_sha256,
+                            )
+                            .map_err(ioerr)?;
                             let process_key=meta_protocol::root::directory::RootActorProcess::worker_identity_key(generation,&lease.fence.identity).map_err(ioerr)?;
                             let actor=view.read(Family::State,&actor_key).map_err(ioerr)?.ok_or_else(||err("transport-fenced watch event lacks durable root enrollment"))?;
                             let process=view.read(Family::State,&process_key).map_err(ioerr)?.ok_or_else(||err("transport-fenced watch event lacks permanent process identity"))?;
@@ -472,7 +473,11 @@ impl SnapshotOwner {
                             future_hot = future_hot
                                 .checked_add(budget.max_count)
                                 .ok_or_else(|| err("committed hot proof roster overflow"))?;
-                            if future_hot>meta_protocol::receipt::archive::snapshot::MAX_HOT_PROOF_ROWS{return Err(err("complete group hot proof roster exceeds qualification capacity"))}
+                            if future_hot
+                                > meta_protocol::receipt::archive::snapshot::MAX_HOT_PROOF_ROWS
+                            {
+                                return Err(err("complete group hot proof roster exceeds qualification capacity"));
+                            }
                             future_records = future_records
                                 .checked_add(budget.max_count)
                                 .ok_or_else(|| err("committed scope quota record sum overflow"))?;
@@ -589,12 +594,9 @@ impl SnapshotOwner {
                                             "snapshot Worker original capability inventory invalid",
                                         ));
                                     }
-                                    let key = worker::lease_key(
-                                        generation,
-                                        scope,
-                                        &v.fence.identity,
-                                    )
-                                    .map_err(ioerr)?;
+                                    let key =
+                                        worker::lease_key(generation, scope, &v.fence.identity)
+                                            .map_err(ioerr)?;
                                     let lease = WorkerLeaseRecord::decode(&Self::get(
                                         view,
                                         Family::State,
@@ -620,7 +622,11 @@ impl SnapshotOwner {
                                     workers.lease(scope, amount)?;
                                     let process_key=meta_protocol::root::directory::RootActorProcess::worker_identity_key(generation,&lease.fence.identity).map_err(ioerr)?;
                                     let raw_process=view.read(Family::State,&process_key).map_err(ioerr)?.ok_or_else(||err("current worker lease lacks permanent root identity"))?;
-                                    let(_,process)=meta_protocol::root::directory::RootActorProcess::decode(&raw_process).map_err(ioerr)?;
+                                    let (_, process) =
+                                        meta_protocol::root::directory::RootActorProcess::decode(
+                                            &raw_process,
+                                        )
+                                        .map_err(ioerr)?;
                                     let actor_key =
                                         meta_protocol::root::directory::actor_enrollment_key(
                                             generation,
@@ -646,8 +652,7 @@ impl SnapshotOwner {
                             *count = count
                                 .checked_add(1)
                                 .ok_or_else(|| err("snapshot install grant slots overflow"))?;
-                            if *count > meta_protocol::snapshot::grant::MAX_SCOPE_GRANT_SLOTS
-                            {
+                            if *count > meta_protocol::snapshot::grant::MAX_SCOPE_GRANT_SLOTS {
                                 return Err(err("snapshot original install grant slots exceed bounded scope policy"));
                             }
                         }
@@ -696,8 +701,7 @@ impl SnapshotOwner {
         }
         if let Some(source) = source {
             let (n, b) = source.finish()?;
-            let (fixed_n, fixed_b) =
-                crate::replica::source::snapshot::future_fixed(generation)?;
+            let (fixed_n, fixed_b) = crate::replica::source::snapshot::future_fixed(generation)?;
             future_records = future_records
                 .checked_add(n)
                 .and_then(|v| v.checked_add(fixed_n))

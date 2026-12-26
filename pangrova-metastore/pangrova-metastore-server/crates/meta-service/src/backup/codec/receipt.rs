@@ -124,9 +124,7 @@ mod tests {
         deadline: Option<InstantValue>,
     ) -> wire::MetaBackupReadClaim {
         wire::MetaBackupReadClaim {
-            route: Some(route(
-                meta_protocol::root::directory::ROOT_DIRECTORY_SCOPE,
-            )),
+            route: Some(route(meta_protocol::root::directory::ROOT_DIRECTORY_SCOPE)),
             canonical_snapshot_manifest_sha256: Vec::new(),
             original: Some(wire::MetaBackupObjectRevision {
                 target: Some(wire::MetaBackupObjectTarget {

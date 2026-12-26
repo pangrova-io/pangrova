@@ -1,8 +1,8 @@
 //! Execution anchor selection at a verified, pinned group revision.
 use crate::replica::{
     apply::Selected,
-    read::{exact_scope, with_verified_view, ReadFailure, TrustedReadClock},
     read::deadline::ReadDeadline,
+    read::{exact_scope, with_verified_view, ReadFailure, TrustedReadClock},
 };
 use crate::ActualRaft;
 use meta_protocol::{

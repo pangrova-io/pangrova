@@ -1,6 +1,6 @@
 //! Capture and select a snapshot from the current physical owner. Floor recovery
 //! performs provider I/O before publication under the serialized state gate.
-use super::{err, ioerr, SnapshotData, SnapshotGrantIdentity, SnapshotOwner, RaftReplica};
+use super::{err, ioerr, RaftReplica, SnapshotData, SnapshotGrantIdentity, SnapshotOwner};
 use crate::{
     codec::{log_from_library, stored_from_library, MetaConfig},
     recovery_floor::{self, Gate as RecoveryGate, GroupRecoveryRuntime},
@@ -21,9 +21,7 @@ use meta_protocol::{
 };
 use meta_state_machine::ApplyLimits;
 use meta_storage::{AtomicBatch, CommitOutcome, Family, SnapshotData as PhysicalSnapshot};
-use openraft::{
-    type_config::alias::SnapshotOf, RaftSnapshotBuilder,
-};
+use openraft::{type_config::alias::SnapshotOf, RaftSnapshotBuilder};
 use std::{io, sync::Arc};
 
 struct FloorArtifact {
@@ -141,9 +139,8 @@ impl SnapshotOwner {
             .map_err(ioerr)?
             .is_some()
         {
-            let key =
-                meta_protocol::receipt::archive::backup::root_backup_key(state.generation)
-                    .map_err(ioerr)?;
+            let key = meta_protocol::receipt::archive::backup::root_backup_key(state.generation)
+                .map_err(ioerr)?;
             // A fresh not-yet-Genesis root may have no root backup row. It
             // cannot own any durable active capture yet.
             if let Some(raw) = view.read(Family::State, &key).map_err(ioerr)? {

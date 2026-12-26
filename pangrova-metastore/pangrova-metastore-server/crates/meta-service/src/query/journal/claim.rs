@@ -12,10 +12,9 @@ use meta_protocol::{
     storage::PersistedLogId,
 };
 use meta_raft::replica::{
-    JournalClaimIdentity, JournalReadCut, QueryJournalAcceptanceReadIntent,
-    QueryJournalAcceptedFrameIdentity, SelectedJournalClaim,
-    DeadlineFailure, ReadDeadline,
-    ReadFailure, TrustedReadClock,
+    DeadlineFailure, JournalClaimIdentity, JournalReadCut, QueryJournalAcceptanceReadIntent,
+    QueryJournalAcceptedFrameIdentity, ReadDeadline, ReadFailure, SelectedJournalClaim,
+    TrustedReadClock,
 };
 use tonic::Status;
 

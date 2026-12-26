@@ -14,8 +14,7 @@ pub(super) async fn read_config_transfer(
     request: wire::ReadCatalogConfigTransferRequest,
 ) -> Result<Response<wire::ReadCatalogConfigTransferResponse>, Status> {
     use meta_protocol::{
-        source::catalog::CatalogConfigReadPurpose as P,
-        source::input::FrameTransferPhase as F,
+        source::catalog::CatalogConfigReadPurpose as P, source::input::FrameTransferPhase as F,
     };
     use wire::read_catalog_config_transfer_response::Result as R;
 

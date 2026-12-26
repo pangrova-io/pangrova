@@ -7,14 +7,12 @@ use meta_protocol::{
 };
 use meta_raft::{
     node::RunningGroup,
-    replica::{
-        CoordinatorOperationStatus, ReadFailure, TrustedReadClock, ReadDeadline,
-    },
+    replica::{CoordinatorOperationStatus, ReadDeadline, ReadFailure, TrustedReadClock},
 };
-use wire::coordinator_membership_service_server::CoordinatorMembershipServiceServer;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status};
+use wire::coordinator_membership_service_server::CoordinatorMembershipServiceServer;
 mod baseline;
 use crate::{
     codec::{invalid, require_sha256_bytes, required, route, time, wire_route, wire_time},

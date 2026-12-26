@@ -1,12 +1,10 @@
 //! Test-only capture and inspection through the production scanner.
 pub(crate) mod admin;
 pub(crate) mod install;
-use super::{err, ioerr, SnapshotData, RaftReplica};
+use super::{err, ioerr, RaftReplica, SnapshotData};
 use crate::codec::{log_from_library, stored_from_library, MetaConfig};
 use meta_protocol::{
-    snapshot::{
-        read_snapshot, SnapshotContent, SnapshotFamily, SnapshotManifest, SnapshotWriter,
-    },
+    snapshot::{read_snapshot, SnapshotContent, SnapshotFamily, SnapshotManifest, SnapshotWriter},
     state::GroupPlacementIdentity,
 };
 use openraft::type_config::alias::{LogIdOf, SnapshotOf, StoredMembershipOf};

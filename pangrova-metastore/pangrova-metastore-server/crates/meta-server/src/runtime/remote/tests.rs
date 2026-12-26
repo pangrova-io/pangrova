@@ -45,12 +45,16 @@ async fn role_selection_precedes_io_and_denials_never_try_another_role_or_seed()
     };
     // The fixture actively denies pending enrollment. Consulting its
     // qualified endpoint would grant a different role.
-    assert!(PeerEndpointResolver::resolve_endpoint(&authority, &local, 3)
-        .await
-        .is_err());
-    assert!(CommittedPeerResolver::resolve_peer(&authority, [3; 32], &local)
-        .await
-        .is_err());
+    assert!(
+        PeerEndpointResolver::resolve_endpoint(&authority, &local, 3)
+            .await
+            .is_err()
+    );
+    assert!(
+        CommittedPeerResolver::resolve_peer(&authority, [3; 32], &local)
+            .await
+            .is_err()
+    );
     assert_eq!(host.counts(), (2, 0, 2));
 
     authority
@@ -68,26 +72,34 @@ async fn role_selection_precedes_io_and_denials_never_try_another_role_or_seed()
     assert_eq!(host.counts(), (3, 2, 2));
 
     host.calls.deny.store(true, SeqCst);
-    assert!(PeerEndpointResolver::resolve_endpoint(&authority, &local, 3)
-        .await
-        .is_err());
+    assert!(
+        PeerEndpointResolver::resolve_endpoint(&authority, &local, 3)
+            .await
+            .is_err()
+    );
     assert_eq!(host.counts(), (3, 3, 2));
     host.calls.deny.store(false, SeqCst);
     host.calls.malformed.store(true, SeqCst);
-    assert!(CommittedPeerResolver::resolve_peer(&authority, [3; 32], &local)
-        .await
-        .is_err());
+    assert!(
+        CommittedPeerResolver::resolve_peer(&authority, [3; 32], &local)
+            .await
+            .is_err()
+    );
     assert_eq!(host.counts(), (4, 4, 2));
     host.calls.malformed.store(false, SeqCst);
     host.calls.disconnect.store(true, SeqCst);
     // Do not trigger a discovery failover in the stopped phase.
     authority.monitor.stop(HostState::Draining);
-    assert!(PeerEndpointResolver::resolve_endpoint(&authority, &local, 3)
-        .await
-        .is_err());
-    assert!(CommittedPeerResolver::resolve_peer(&authority, [3; 32], &local)
-        .await
-        .is_err());
+    assert!(
+        PeerEndpointResolver::resolve_endpoint(&authority, &local, 3)
+            .await
+            .is_err()
+    );
+    assert!(
+        CommittedPeerResolver::resolve_peer(&authority, [3; 32], &local)
+            .await
+            .is_err()
+    );
     assert_eq!(host.counts(), (4, 4, 2));
     assert_eq!(
         alternate.accept().unwrap_err().kind(),
@@ -178,8 +190,7 @@ async fn local_startup_rechecks_the_active_enrollment_on_each_observation() {
 #[tokio::test]
 async fn unbound_colocated_root_cannot_authorize_a_local_open() {
     use crate::{
-        authority::LocalRootAuthority, authority::require_placement,
-        clock::SystemReadClock,
+        authority::require_placement, authority::LocalRootAuthority, clock::SystemReadClock,
     };
 
     let root = LocalRootAuthority::new(Arc::new(SystemReadClock::default()));

@@ -55,18 +55,16 @@ fn no_matching_insert_preserves_acl_row_revisions_and_records_exact_outcome() {
     assert!(replay.acl_changes.is_empty() && replay.removed_grant_child_cells.is_empty());
     assert!(plan_revoke(&cmd, &actual, None, 0).is_err());
     let unrelated = [security.owner_children.clone()];
-    assert!(
-        plan_revoke(
-            &cmd,
-            &CurrentSourceRevoke {
-                selected_parent_children: &unrelated,
-                ..actual
-            },
-            None,
-            13
-        )
-        .is_err()
-    );
+    assert!(plan_revoke(
+        &cmd,
+        &CurrentSourceRevoke {
+            selected_parent_children: &unrelated,
+            ..actual
+        },
+        None,
+        13
+    )
+    .is_err());
 }
 
 #[test]
@@ -119,15 +117,13 @@ fn publication_before_revoke_keeps_exact_prior_result_but_public_replay_denied()
     assert_eq!(receipt, exact.receipt);
     security.revoke(&revoke_command());
     let roles = [&security.writer_grants];
-    assert!(
-        plan_accept(
-            &cmd,
-            &original.current(&cmd, &security, &roles),
-            Some(&receipt),
-            11
-        )
-        .is_err()
-    );
+    assert!(plan_accept(
+        &cmd,
+        &original.current(&cmd, &security, &roles),
+        Some(&receipt),
+        11
+    )
+    .is_err());
     assert_eq!(original.head.version, 1);
     assert_eq!(original.reservation.state, WriteState::Accepted);
     assert_eq!(original.journal.state, WriteState::Accepted);

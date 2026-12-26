@@ -136,14 +136,12 @@ impl<'a, 'b> Selected<'a, 'b> {
         &mut self,
         scope: &[u8],
     ) -> io::Result<Option<(MetaScopeRoute, u64)>> {
-        let Some(raw) = self.get(state::route_key(self.generation, scope).map_err(err)?)?
-        else {
+        let Some(raw) = self.get(state::route_key(self.generation, scope).map_err(err)?)? else {
             return Ok(None);
         };
         let (rev, route, activation) = state::decode_route(&raw).map_err(err)?;
         prior(rev, self.previous)?;
-        let Some(raw) =
-            self.get(directory::scope_key(self.generation, scope).map_err(err)?)?
+        let Some(raw) = self.get(directory::scope_key(self.generation, scope).map_err(err)?)?
         else {
             return Ok(None);
         };
@@ -173,8 +171,8 @@ impl<'a, 'b> Selected<'a, 'b> {
                 return Ok(None);
             }
         }
-        let Some(raw) = self
-            .get(directory::group_key(self.generation, &route.group_id).map_err(err)?)?
+        let Some(raw) =
+            self.get(directory::group_key(self.generation, &route.group_id).map_err(err)?)?
         else {
             return Ok(None);
         };
@@ -221,8 +219,8 @@ impl<'a, 'b> Selected<'a, 'b> {
         let Some((root, _)) = self.active_route(ROOT_DIRECTORY_SCOPE)? else {
             return Ok(None);
         };
-        let Some(raw) = self
-            .get(directory::actor_enrollment_key(self.generation, cert).map_err(err)?)?
+        let Some(raw) =
+            self.get(directory::actor_enrollment_key(self.generation, cert).map_err(err)?)?
         else {
             return Ok(None);
         };
@@ -270,8 +268,8 @@ impl<'a, 'b> Selected<'a, 'b> {
         let Some((registry, _)) = self.active_route(scope)? else {
             return Ok(false);
         };
-        let Some(raw) = self
-            .get(directory::actor_enrollment_key(self.generation, cert).map_err(err)?)?
+        let Some(raw) =
+            self.get(directory::actor_enrollment_key(self.generation, cert).map_err(err)?)?
         else {
             return Ok(false);
         };
@@ -366,11 +364,8 @@ impl<'a, 'b> Selected<'a, 'b> {
             return Ok(false);
         }
         let Some(raw) = self.get(
-            directory::actor_enrollment_key(
-                self.generation,
-                expected.certificate_sha256,
-            )
-            .map_err(err)?,
+            directory::actor_enrollment_key(self.generation, expected.certificate_sha256)
+                .map_err(err)?,
         )?
         else {
             return Ok(false);
@@ -419,7 +414,11 @@ impl<'a, 'b> Selected<'a, 'b> {
         purpose: CoordinatorPurpose,
     ) -> io::Result<Option<meta_protocol::command::InstantValue>> {
         self.coordinator_lease(
-            cert, Some((expected_revision, owner, incarnation)), target, now, purpose,
+            cert,
+            Some((expected_revision, owner, incarnation)),
+            target,
+            now,
+            purpose,
         )
     }
 
@@ -443,8 +442,8 @@ impl<'a, 'b> Selected<'a, 'b> {
         if root.group_id != target.group_id || registry.group_id != target.group_id {
             return Ok(None);
         }
-        let Some(raw) = self
-            .get(directory::actor_enrollment_key(self.generation, cert).map_err(err)?)?
+        let Some(raw) =
+            self.get(directory::actor_enrollment_key(self.generation, cert).map_err(err)?)?
         else {
             return Ok(None);
         };
@@ -459,8 +458,7 @@ impl<'a, 'b> Selected<'a, 'b> {
         {
             return Ok(None);
         }
-        let Some(raw) =
-            self.get(coordinator::member_key(self.generation, owner).map_err(err)?)?
+        let Some(raw) = self.get(coordinator::member_key(self.generation, owner).map_err(err)?)?
         else {
             return Ok(None);
         };
@@ -475,9 +473,8 @@ impl<'a, 'b> Selected<'a, 'b> {
         };
         let (rev, index) = CoordinatorCredentialIndex::decode(&raw).map_err(err)?;
         prior(rev, self.previous)?;
-        let Some(raw) = self.get(
-            state::clock_key(self.generation, COORDINATOR_REGISTRY_SCOPE).map_err(err)?,
-        )?
+        let Some(raw) =
+            self.get(state::clock_key(self.generation, COORDINATOR_REGISTRY_SCOPE).map_err(err)?)?
         else {
             return Ok(None);
         };
@@ -508,8 +505,8 @@ impl<'a, 'b> Selected<'a, 'b> {
         {
             return Ok(None);
         }
-        let Some(raw) = self
-            .get(state::authoritative_anchor_key(self.generation, execution).map_err(err)?)?
+        let Some(raw) =
+            self.get(state::authoritative_anchor_key(self.generation, execution).map_err(err)?)?
         else {
             return Ok(None);
         };
@@ -524,13 +521,8 @@ impl<'a, 'b> Selected<'a, 'b> {
         }
         let Some(raw) = self.get_family(
             Family::Auxiliary,
-            state::authoritative_owner_index_key(
-                self.generation,
-                owner,
-                incarnation,
-                execution,
-            )
-            .map_err(err)?,
+            state::authoritative_owner_index_key(self.generation, owner, incarnation, execution)
+                .map_err(err)?,
         )?
         else {
             return Ok(None);
@@ -556,8 +548,7 @@ impl<'a, 'b> Selected<'a, 'b> {
         provider: &rustls::crypto::CryptoProvider,
     ) -> io::Result<Option<SignedSourceQualification>> {
         let Some(SourceCell::SourceQualification(evidence)) = self.source(
-            published::original_source_qualification_key(self.generation, &stable)
-                .map_err(err)?,
+            published::original_source_qualification_key(self.generation, &stable).map_err(err)?,
         )?
         else {
             return Ok(None);
@@ -595,11 +586,8 @@ impl<'a, 'b> Selected<'a, 'b> {
             return Ok(None);
         }
         let Some(raw) = self.get(
-            directory::actor_enrollment_key(
-                self.generation,
-                expected.certificate_sha256,
-            )
-            .map_err(err)?,
+            directory::actor_enrollment_key(self.generation, expected.certificate_sha256)
+                .map_err(err)?,
         )?
         else {
             return Ok(None);
@@ -662,8 +650,8 @@ impl<'a, 'b> Selected<'a, 'b> {
         }))
     }
     pub(super) fn subject(&mut self, query: &[u8]) -> io::Result<Option<SourceSubjectAttestation>> {
-        let Some(raw) = self
-            .get(subject::source_subject_key(self.generation, query).map_err(err)?)?
+        let Some(raw) =
+            self.get(subject::source_subject_key(self.generation, query).map_err(err)?)?
         else {
             return Ok(None);
         };

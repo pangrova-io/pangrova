@@ -11,7 +11,7 @@ use std::{
 };
 use tonic::{
     body::Body as TonicBody,
-    codegen::{Body, BoxFuture, Service, StdError, http},
+    codegen::{http, Body, BoxFuture, Service, StdError},
     server::NamedService,
 };
 pub const SOFT_TELEMETRY_BYTES: usize = 128 * 1024;

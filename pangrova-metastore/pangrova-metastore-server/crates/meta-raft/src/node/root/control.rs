@@ -15,8 +15,8 @@ use meta_protocol::{
     command::{InstantValue, MetaScopeRoute, TypedCommand, TypedResponse},
     receipt::archive::transfer::ArchiveActor,
     root::actor::RootActorCommand,
-    root::directory::{RootActorRole, ROOT_DIRECTORY_SCOPE},
     root::anchor::{RootRecoveryAnchorAction, RootRecoveryAnchorCommand},
+    root::directory::{RootActorRole, ROOT_DIRECTORY_SCOPE},
     snapshot::role::{
         GrantAction, GrantIntent, GrantSnapshotInstallCommand, RoleAction, RoleIntent,
         ScopedAdminRoleCommand,

@@ -19,8 +19,8 @@ use meta_protocol::{
 use meta_raft::{
     node::RunningGroup,
     replica::{
-        ReadDeadline, CatalogConfigQualificationOriginal, ReadFailure,
-        SourceBootstrapStatus, TrustedReadClock,
+        CatalogConfigQualificationOriginal, ReadDeadline, ReadFailure, SourceBootstrapStatus,
+        TrustedReadClock,
     },
 };
 use std::sync::Arc;

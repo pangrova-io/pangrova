@@ -2,155 +2,300 @@
 //! Provisioning. Same current root actor, pending route and shared operation
 //! receipt are owned by the caller's sole ApplyCore. This module accepts
 //! only independently signed exact original typed rows; no generic KV.
-use std::io;
 use meta_protocol::{
- root::scope::ScopeRecoveryPending,
- source::bootstrap::import::{SourceBootstrapImportPage,SourceBootstrapImportProgress,source_bootstrap_import_progress_key,
-  MAX_SOURCE_BOOTSTRAP_PAGE_BYTES,MAX_SOURCE_BOOTSTRAP_PAGE_ROWS},
- source::bootstrap::receipt::source_bootstrap_receipt_key,
- source::policy::{SourceScopePolicy,source_scope_policy_key},
- source::budget::{SourceDomainBudget,source_domain_budget_key},
- storage::PersistedLogId,
+    root::scope::ScopeRecoveryPending,
+    source::bootstrap::import::{
+        source_bootstrap_import_progress_key, SourceBootstrapImportPage,
+        SourceBootstrapImportProgress, MAX_SOURCE_BOOTSTRAP_PAGE_BYTES,
+        MAX_SOURCE_BOOTSTRAP_PAGE_ROWS,
+    },
+    source::bootstrap::receipt::source_bootstrap_receipt_key,
+    source::budget::{source_domain_budget_key, SourceDomainBudget},
+    source::policy::{source_scope_policy_key, SourceScopePolicy},
+    storage::PersistedLogId,
 };
-use meta_storage::{ReadView,AtomicBatch,Family};
-fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
-
-pub struct SourceBootstrapPageAdmission{
- selected:Vec<(Family,Vec<u8>,Option<Vec<u8>>)>,
- writes:Vec<(Vec<u8>,Vec<u8>)>,
- pub progress:SourceBootstrapImportProgress,
+use meta_storage::{AtomicBatch, Family, ReadView};
+use std::io;
+fn err(e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(e.to_string())
 }
-impl SourceBootstrapPageAdmission{
- pub fn is_new(&self)->bool{!self.writes.is_empty()}
- pub fn append_to(self,batch:&mut AtomicBatch)->io::Result<()>{
-  for(family,key,raw)in self.selected{batch.compare(family,&key,raw.as_deref()).map_err(err)?;}
-  for(key,raw)in self.writes{batch.put(Family::State,&key,&raw).map_err(err)?;}
-  Ok(())
- }
+
+pub struct SourceBootstrapPageAdmission {
+    selected: Vec<(Family, Vec<u8>, Option<Vec<u8>>)>,
+    writes: Vec<(Vec<u8>, Vec<u8>)>,
+    pub progress: SourceBootstrapImportProgress,
+}
+impl SourceBootstrapPageAdmission {
+    pub fn is_new(&self) -> bool {
+        !self.writes.is_empty()
+    }
+    pub fn append_to(self, batch: &mut AtomicBatch) -> io::Result<()> {
+        for (family, key, raw) in self.selected {
+            batch.compare(family, &key, raw.as_deref()).map_err(err)?;
+        }
+        for (key, raw) in self.writes {
+            batch.put(Family::State, &key, &raw).map_err(err)?;
+        }
+        Ok(())
+    }
 }
 
 /// The actual original root pending producer calls this with exact selected
 /// current pending/actor/group proof, after original shared operation gate.
 /// This function never promotes the scope or returns a serving grant.
 pub fn prepare_source_bootstrap_page(
- view:&ReadView<'_>,generation:u64,previous:PersistedLogId,applied:PersistedLogId,
- policy:&SourceScopePolicy,pending:&ScopeRecoveryPending,page:&SourceBootstrapImportPage,
- provider:&rustls::crypto::CryptoProvider,
-)->io::Result<SourceBootstrapPageAdmission>{
- if generation==0||!previous.at_or_before(applied)||previous.index>=applied.index{return Err(err("invalid source bootstrap apply position"))}
- page.verify(pending,policy,previous,provider).map_err(err)?;
- if page.ordinal>=policy.initial_authority.pages{return Err(err("source import page exceeds exact signed page count"))}
- let mut selected=Vec::new();
- let policy_key=source_scope_policy_key(generation).map_err(err)?;
- let policy_raw=read_only_primary(view,&policy_key)?.ok_or_else(||err("source policy unavailable"))?;
- let(policy_rev,current_policy)=SourceScopePolicy::decode(&policy_raw).map_err(err)?;
- if policy_rev>previous.index||&current_policy!=policy{return Err(err("source bootstrap policy mismatch"))}
- selected.push((Family::Auxiliary,policy_key.clone(),None));
- selected.push((Family::State,policy_key,Some(policy_raw)));
- let config_key=meta_protocol::source::qualification::catalog_config_qualification_key(generation).map_err(err)?;
- let config_raw=read_only_primary(view,&config_key)?.ok_or_else(||err("independent catalog config qualification absent"))?;
- let(config_rev,config)=meta_protocol::source::qualification::InstallCatalogConfigQualification::decode(&config_raw).map_err(err)?;
- if config_rev>previous.index{return Err(err("future catalog config qualification"))}
- config.verify(policy,provider).map_err(err)?;
- selected.push((Family::Auxiliary,config_key.clone(),None));selected.push((Family::State,config_key,Some(config_raw)));
- let receipt_key=source_bootstrap_receipt_key(generation).map_err(err)?;
- let receipt_raw=read_only_primary(view,&receipt_key)?;
- let progress_key=source_bootstrap_import_progress_key(generation).map_err(err)?;
- let progress_raw=read_only_primary(view,&progress_key)?;
- let budget_key=source_domain_budget_key(generation).map_err(err)?;
- let budget_raw=read_only_primary(view,&budget_key)?.ok_or_else(||err("source domain budget absent"))?;
- let(budget_rev,budget)=SourceDomainBudget::decode(&budget_raw).map_err(err)?;
- if budget_rev>previous.index||budget.max_records!=policy.maximum_records||budget.max_bytes!=policy.maximum_bytes||
-    budget.max_catalog_records!=policy.catalog_baseline_max_records||budget.max_catalog_bytes!=policy.catalog_baseline_max_bytes{
-  return Err(err("source import budget differs from committed policy"))
- }
- let current_progress=if let Some(raw)=progress_raw.as_ref(){
-  let(revision,progress)=SourceBootstrapImportProgress::decode(raw).map_err(err)?;
-  progress.require_current(pending,policy).map_err(err)?;
-  if revision>previous.index||progress.records!=budget.used_records||progress.bytes!=budget.used_bytes{
-   return Err(err("source import progress differs from exact selected occupancy"))
-  }Some(progress)
- }else{
-  if budget.used_records!=0||budget.used_bytes!=0||budget.used_catalog_records!=0||budget.used_catalog_bytes!=0{
-   return Err(err("source import without original zero occupancy"))
-  }None
- };
- selected.push((Family::Auxiliary,receipt_key.clone(),None));
- selected.push((Family::State,receipt_key,receipt_raw.clone()));
- selected.push((Family::Auxiliary,budget_key.clone(),None));
- selected.push((Family::State,budget_key.clone(),Some(budget_raw)));
- selected.push((Family::Auxiliary,progress_key.clone(),None));
- selected.push((Family::State,progress_key.clone(),progress_raw));
- let page_sha=page.commitment().map_err(err)?;
- if let Some(progress)=&current_progress{
-  if page.ordinal.checked_add(1)==Some(progress.next_ordinal)&&page_sha==progress.last_page_sha256{
-   // The original shared receipt has already been checked by the root
-   // owner. Reconsidering the very last exact page never repeats mutation.
-   return Ok(SourceBootstrapPageAdmission{selected,writes:Vec::new(),progress:progress.clone()})
-  }
- }
- if receipt_raw.is_some(){return Err(err("original source import already positively sealed"))}
- if page.ordinal!=current_progress.as_ref().map_or(0,|p|p.next_ordinal){return Err(err("source import page is not the exact next ordinal"))}
- if page.rows.is_empty()||page.rows.len()>MAX_SOURCE_BOOTSTRAP_PAGE_ROWS{return Err(err("source import page capacity"))}
- let mut writes=Vec::with_capacity(page.rows.len()+2);
- let mut deltas=Vec::with_capacity(page.rows.len());
- let mut last=current_progress.as_ref().map_or_else(Vec::new,|p|p.last_relative_key.clone());
- let mut selected_bytes=0usize;
- for cell in &page.rows{
-  if let meta_protocol::source::bootstrap::import::SourceBootstrapCell::Catalog(c)=cell{
-   use meta_protocol::source::catalog::CatalogCell;
-   let d=match c{CatalogCell::Current(v)|CatalogCell::Revision(v)=>v,CatalogCell::ConfigTransfer(_)=>return Err(err("initial source bootstrap cannot contain live catalog provider transfer"))};
-   policy.catalog_config_provider.require_descriptor(d).map_err(err)?;
-  }
-  let(key,raw)=cell.encode_selected(generation,applied.index).map_err(err)?;
-  let relative=key.get(9..).ok_or_else(||err("invalid canonical source import key"))?;
-  if last.as_slice()>=relative{return Err(err("source import relative key order or duplicate"))}
-  let a=&policy.initial_authority;
-  if key.len()>usize::try_from(a.max_key_bytes).map_err(err)?||raw.len()>usize::try_from(a.max_value_bytes).map_err(err)?{
-   return Err(err("source import exceeds exact original signed physical row bounds"))
-  }
-  let size=key.len().checked_add(raw.len()).ok_or_else(||err("source import row size overflow"))?;
-  selected_bytes=selected_bytes.checked_add(size).ok_or_else(||err("source import bytes overflow"))?;
-  if selected_bytes>MAX_SOURCE_BOOTSTRAP_PAGE_BYTES{return Err(err("source import page bytes exceeded"))}
-  if read_only_primary(view,&key)?.is_some(){return Err(err("source import canonical key already exists"))}
-  selected.push((Family::State,key.clone(),None));
-  selected.push((Family::Auxiliary,key.clone(),None));
-  last=relative.to_vec();
-  deltas.push((None,Some(u64::try_from(size).map_err(err)?),cell.is_current_catalog()));
-  writes.push((key,raw));
- }
- let next=budget.apply(&deltas).map_err(err)?.ok_or_else(||err("source import domain capacity exhausted"))?;
- let remaining_pages=u64::from(policy.initial_authority.pages.checked_sub(page.ordinal.checked_add(1).ok_or_else(||err("source page ordinal overflow"))?).ok_or_else(||err("source page count exceeded"))?);
- let remaining_rows=policy.initial_authority.records.checked_sub(next.used_records).ok_or_else(||err("source signed row count exceeded"))?;
- if remaining_rows<remaining_pages||remaining_rows>remaining_pages.checked_mul(MAX_SOURCE_BOOTSTRAP_PAGE_ROWS as u64).ok_or_else(||err("source page capacity overflow"))?||
-    (remaining_pages==0&&next.used_bytes!=policy.initial_authority.bytes){return Err(err("source import cannot close exact signed remaining pages/rows/bytes"))}
- if next.used_records>policy.initial_authority.records||next.used_bytes>policy.initial_authority.bytes{
-  return Err(err("source import exceeds signed initial authority count/bytes"))
- }
- let progress=SourceBootstrapImportProgress{pending_sha256:SourceBootstrapImportProgress::pending_sha256(pending).map_err(err)?,
-   policy_sha256:page.policy_sha256,next_ordinal:page.ordinal.checked_add(1).ok_or_else(||err("source import ordinal exhausted"))?,
-   records:next.used_records,bytes:next.used_bytes,last_relative_key:last,last_page_sha256:page_sha};
- progress.require_current(pending,policy).map_err(err)?;
- writes.push((budget_key,next.encode(applied.index).map_err(err)?));
- writes.push((progress_key,progress.encode(applied.index).map_err(err)?));
- Ok(SourceBootstrapPageAdmission{selected,writes,progress})
+    view: &ReadView<'_>,
+    generation: u64,
+    previous: PersistedLogId,
+    applied: PersistedLogId,
+    policy: &SourceScopePolicy,
+    pending: &ScopeRecoveryPending,
+    page: &SourceBootstrapImportPage,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<SourceBootstrapPageAdmission> {
+    if generation == 0 || !previous.at_or_before(applied) || previous.index >= applied.index {
+        return Err(err("invalid source bootstrap apply position"));
+    }
+    page.verify(pending, policy, previous, provider)
+        .map_err(err)?;
+    if page.ordinal >= policy.initial_authority.pages {
+        return Err(err("source import page exceeds exact signed page count"));
+    }
+    let mut selected = Vec::new();
+    let policy_key = source_scope_policy_key(generation).map_err(err)?;
+    let policy_raw =
+        read_only_primary(view, &policy_key)?.ok_or_else(|| err("source policy unavailable"))?;
+    let (policy_rev, current_policy) = SourceScopePolicy::decode(&policy_raw).map_err(err)?;
+    if policy_rev > previous.index || &current_policy != policy {
+        return Err(err("source bootstrap policy mismatch"));
+    }
+    selected.push((Family::Auxiliary, policy_key.clone(), None));
+    selected.push((Family::State, policy_key, Some(policy_raw)));
+    let config_key =
+        meta_protocol::source::qualification::catalog_config_qualification_key(generation)
+            .map_err(err)?;
+    let config_raw = read_only_primary(view, &config_key)?
+        .ok_or_else(|| err("independent catalog config qualification absent"))?;
+    let (config_rev, config) =
+        meta_protocol::source::qualification::InstallCatalogConfigQualification::decode(
+            &config_raw,
+        )
+        .map_err(err)?;
+    if config_rev > previous.index {
+        return Err(err("future catalog config qualification"));
+    }
+    config.verify(policy, provider).map_err(err)?;
+    selected.push((Family::Auxiliary, config_key.clone(), None));
+    selected.push((Family::State, config_key, Some(config_raw)));
+    let receipt_key = source_bootstrap_receipt_key(generation).map_err(err)?;
+    let receipt_raw = read_only_primary(view, &receipt_key)?;
+    let progress_key = source_bootstrap_import_progress_key(generation).map_err(err)?;
+    let progress_raw = read_only_primary(view, &progress_key)?;
+    let budget_key = source_domain_budget_key(generation).map_err(err)?;
+    let budget_raw =
+        read_only_primary(view, &budget_key)?.ok_or_else(|| err("source domain budget absent"))?;
+    let (budget_rev, budget) = SourceDomainBudget::decode(&budget_raw).map_err(err)?;
+    if budget_rev > previous.index
+        || budget.max_records != policy.maximum_records
+        || budget.max_bytes != policy.maximum_bytes
+        || budget.max_catalog_records != policy.catalog_baseline_max_records
+        || budget.max_catalog_bytes != policy.catalog_baseline_max_bytes
+    {
+        return Err(err("source import budget differs from committed policy"));
+    }
+    let current_progress = if let Some(raw) = progress_raw.as_ref() {
+        let (revision, progress) = SourceBootstrapImportProgress::decode(raw).map_err(err)?;
+        progress.require_current(pending, policy).map_err(err)?;
+        if revision > previous.index
+            || progress.records != budget.used_records
+            || progress.bytes != budget.used_bytes
+        {
+            return Err(err(
+                "source import progress differs from exact selected occupancy",
+            ));
+        }
+        Some(progress)
+    } else {
+        if budget.used_records != 0
+            || budget.used_bytes != 0
+            || budget.used_catalog_records != 0
+            || budget.used_catalog_bytes != 0
+        {
+            return Err(err("source import without original zero occupancy"));
+        }
+        None
+    };
+    selected.push((Family::Auxiliary, receipt_key.clone(), None));
+    selected.push((Family::State, receipt_key, receipt_raw.clone()));
+    selected.push((Family::Auxiliary, budget_key.clone(), None));
+    selected.push((Family::State, budget_key.clone(), Some(budget_raw)));
+    selected.push((Family::Auxiliary, progress_key.clone(), None));
+    selected.push((Family::State, progress_key.clone(), progress_raw));
+    let page_sha = page.commitment().map_err(err)?;
+    if let Some(progress) = &current_progress {
+        if page.ordinal.checked_add(1) == Some(progress.next_ordinal)
+            && page_sha == progress.last_page_sha256
+        {
+            // The original shared receipt has already been checked by the root
+            // owner. Reconsidering the very last exact page never repeats mutation.
+            return Ok(SourceBootstrapPageAdmission {
+                selected,
+                writes: Vec::new(),
+                progress: progress.clone(),
+            });
+        }
+    }
+    if receipt_raw.is_some() {
+        return Err(err("original source import already positively sealed"));
+    }
+    if page.ordinal != current_progress.as_ref().map_or(0, |p| p.next_ordinal) {
+        return Err(err("source import page is not the exact next ordinal"));
+    }
+    if page.rows.is_empty() || page.rows.len() > MAX_SOURCE_BOOTSTRAP_PAGE_ROWS {
+        return Err(err("source import page capacity"));
+    }
+    let mut writes = Vec::with_capacity(page.rows.len() + 2);
+    let mut deltas = Vec::with_capacity(page.rows.len());
+    let mut last = current_progress
+        .as_ref()
+        .map_or_else(Vec::new, |p| p.last_relative_key.clone());
+    let mut selected_bytes = 0usize;
+    for cell in &page.rows {
+        if let meta_protocol::source::bootstrap::import::SourceBootstrapCell::Catalog(c) = cell {
+            use meta_protocol::source::catalog::CatalogCell;
+            let d =
+                match c {
+                    CatalogCell::Current(v) | CatalogCell::Revision(v) => v,
+                    CatalogCell::ConfigTransfer(_) => return Err(err(
+                        "initial source bootstrap cannot contain live catalog provider transfer",
+                    )),
+                };
+            policy
+                .catalog_config_provider
+                .require_descriptor(d)
+                .map_err(err)?;
+        }
+        let (key, raw) = cell
+            .encode_selected(generation, applied.index)
+            .map_err(err)?;
+        let relative = key
+            .get(9..)
+            .ok_or_else(|| err("invalid canonical source import key"))?;
+        if last.as_slice() >= relative {
+            return Err(err("source import relative key order or duplicate"));
+        }
+        let a = &policy.initial_authority;
+        if key.len() > usize::try_from(a.max_key_bytes).map_err(err)?
+            || raw.len() > usize::try_from(a.max_value_bytes).map_err(err)?
+        {
+            return Err(err(
+                "source import exceeds exact original signed physical row bounds",
+            ));
+        }
+        let size = key
+            .len()
+            .checked_add(raw.len())
+            .ok_or_else(|| err("source import row size overflow"))?;
+        selected_bytes = selected_bytes
+            .checked_add(size)
+            .ok_or_else(|| err("source import bytes overflow"))?;
+        if selected_bytes > MAX_SOURCE_BOOTSTRAP_PAGE_BYTES {
+            return Err(err("source import page bytes exceeded"));
+        }
+        if read_only_primary(view, &key)?.is_some() {
+            return Err(err("source import canonical key already exists"));
+        }
+        selected.push((Family::State, key.clone(), None));
+        selected.push((Family::Auxiliary, key.clone(), None));
+        last = relative.to_vec();
+        deltas.push((
+            None,
+            Some(u64::try_from(size).map_err(err)?),
+            cell.is_current_catalog(),
+        ));
+        writes.push((key, raw));
+    }
+    let next = budget
+        .apply(&deltas)
+        .map_err(err)?
+        .ok_or_else(|| err("source import domain capacity exhausted"))?;
+    let remaining_pages = u64::from(
+        policy
+            .initial_authority
+            .pages
+            .checked_sub(
+                page.ordinal
+                    .checked_add(1)
+                    .ok_or_else(|| err("source page ordinal overflow"))?,
+            )
+            .ok_or_else(|| err("source page count exceeded"))?,
+    );
+    let remaining_rows = policy
+        .initial_authority
+        .records
+        .checked_sub(next.used_records)
+        .ok_or_else(|| err("source signed row count exceeded"))?;
+    if remaining_rows < remaining_pages
+        || remaining_rows
+            > remaining_pages
+                .checked_mul(MAX_SOURCE_BOOTSTRAP_PAGE_ROWS as u64)
+                .ok_or_else(|| err("source page capacity overflow"))?
+        || (remaining_pages == 0 && next.used_bytes != policy.initial_authority.bytes)
+    {
+        return Err(err(
+            "source import cannot close exact signed remaining pages/rows/bytes",
+        ));
+    }
+    if next.used_records > policy.initial_authority.records
+        || next.used_bytes > policy.initial_authority.bytes
+    {
+        return Err(err(
+            "source import exceeds signed initial authority count/bytes",
+        ));
+    }
+    let progress = SourceBootstrapImportProgress {
+        pending_sha256: SourceBootstrapImportProgress::pending_sha256(pending).map_err(err)?,
+        policy_sha256: page.policy_sha256,
+        next_ordinal: page
+            .ordinal
+            .checked_add(1)
+            .ok_or_else(|| err("source import ordinal exhausted"))?,
+        records: next.used_records,
+        bytes: next.used_bytes,
+        last_relative_key: last,
+        last_page_sha256: page_sha,
+    };
+    progress.require_current(pending, policy).map_err(err)?;
+    writes.push((budget_key, next.encode(applied.index).map_err(err)?));
+    writes.push((progress_key, progress.encode(applied.index).map_err(err)?));
+    Ok(SourceBootstrapPageAdmission {
+        selected,
+        writes,
+        progress,
+    })
 }
-fn read_only_primary(view:&ReadView<'_>,key:&[u8])->io::Result<Option<Vec<u8>>>{
- if view.read(Family::Auxiliary,key).map_err(err)?.is_some(){return Err(err("source bootstrap canonical primary in wrong family"))}
- view.read(Family::State,key).map_err(err)
+fn read_only_primary(view: &ReadView<'_>, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    if view.read(Family::Auxiliary, key).map_err(err)?.is_some() {
+        return Err(err("source bootstrap canonical primary in wrong family"));
+    }
+    view.read(Family::State, key).map_err(err)
 }
-
 
 #[cfg(test)]
-mod restart_qualification{
- use super::*;
- use meta_protocol::{command::InstantValue,source::acl::AclCell,
-  source::bootstrap::receipt::{SourceBootstrapEvidence,VerifiedSourceBootstrap,SourceBootstrapReceipt},
-  source::policy::SourceScopePolicy};
- use meta_storage::{BatchLimits,CommitOutcome,GroupDb,GroupDirectory,StorageIdentity};
- // Real Ed25519 signatures over the original typed model golden bodies,
- // generated with the public RFC8032 test-only key (not a deployed signer).
- const POLICY:&str=concat!(
+mod restart_qualification {
+    use super::*;
+    use meta_protocol::{
+        command::InstantValue,
+        source::acl::AclCell,
+        source::bootstrap::receipt::{
+            SourceBootstrapEvidence, SourceBootstrapReceipt, VerifiedSourceBootstrap,
+        },
+        source::policy::SourceScopePolicy,
+    };
+    use meta_storage::{BatchLimits, CommitOutcome, GroupDb, GroupDirectory, StorageIdentity};
+    // Real Ed25519 signatures over the original typed model golden bodies,
+    // generated with the public RFC8032 test-only key (not a deployed signer).
+    const POLICY:&str=concat!(
   "0041000000000000000001000000000000000002000002860100000000000002000000000000800000000000000000001000",
   "0000000000002000000000000800000122222222222222222222222222222222222222222222222222222222222222220f00",
   "15707269766174652f736f757263652d6672616d657301444444444444444444444444444444444444444444444444444444",
@@ -167,7 +312,7 @@ mod restart_qualification{
   "00000000000001000000000000010000000000011b17fc043c8e28aacb84299917d577856b6bb045552f8e7ef14b849511e8",
   "e21c",
 );
- const PAGE:&str=concat!(
+    const PAGE:&str=concat!(
   "00d80035000000000000000000400000000000000002000000a0000c746573742d636c757374657200010100257379737465",
   "6d2f73656375726974792d736f757263652d7075626c69636174696f6e2f7631000000000000000100000000000000020000",
   "0000000000010000000000000001000000000000000100000000000000020000000000000001000000000000000100000000",
@@ -217,7 +362,7 @@ mod restart_qualification{
   "1c18c4cdcad9c171ec80407b76116a40b99973f9935a1b2617660bc1f1cf11ad8f3349b4ac3defa7838b4f435cef3ac2fa71",
   "1493883debd3a309",
 );
- const COMPLETE:&str=concat!(
+    const COMPLETE:&str=concat!(
   "00d80035000000000000000000400000000000000002000000a0000c746573742d636c757374657200010100257379737465",
   "6d2f73656375726974792d736f757263652d7075626c69636174696f6e2f7631000000000000000100000000000000020000",
   "0000000000010000000000000001000000000000000100000000000000020000000000000001000000000000000100000000",
@@ -235,7 +380,7 @@ mod restart_qualification{
   "e811b717bb9834da3a5476a89f730b3fc8a63c9d6fcc85c28c034255a960959309",
 );
 
- const CONFIG:&str=concat!(
+    const CONFIG:&str=concat!(
   "0041000000000000000001000000000000000003000002f0047d0ae8bdd31d111282bba894f118f4afdbc915af8a9fee0718",
   "7209da0809a7560d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0000000000000002d75a98",
   "0182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a0245002770616e67726f76612d696e646570656e64",
@@ -255,179 +400,577 @@ mod restart_qualification{
   "4581b58c730aeeda",
 );
 
- fn decode(s:&str)->Vec<u8>{
-  s.as_bytes().chunks_exact(2).map(|b|u8::from_str_radix(std::str::from_utf8(b).unwrap(),16).unwrap()).collect()
- }
- #[test]
- fn signed_original_initial_roster_same_after_two_independent_physical_generations_and_reopen(){
-  let(_,policy)=SourceScopePolicy::decode(&decode(POLICY)).unwrap();
-  let page=SourceBootstrapImportPage::decode(&decode(PAGE)).unwrap();
-  let evidence=SourceBootstrapEvidence::decode(&decode(COMPLETE)).unwrap();
-  let config=meta_protocol::source::qualification::InstallCatalogConfigQualification::decode(&decode(CONFIG)).unwrap().1;
-  let pending=&page.pending;let provider=rustls::crypto::aws_lc_rs::default_provider();
-  let id=|index|PersistedLogId{term:1,node_id:1,index};
-  let clock=InstantValue{epoch_second:2,nano:0};
-  let root=std::env::temp_dir().join(format!("meta-source-bootstrap-restart-{}",std::process::id()));
-  let mut dir=std::fs::DirBuilder::new();
-  #[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;dir.mode(0o700);}
-  dir.create(&root).unwrap();let root=std::fs::canonicalize(root).unwrap();
-  let limits=BatchLimits::new(2048,16*1024,2*1024*1024,32*1024*1024).unwrap();
-  let mut receipts=Vec::new();
-  for generation in [7,19]{
-   let name=format!("db-{generation}");let path=GroupDirectory::new(&root,std::ffi::OsStr::new(&name)).unwrap();
-   let identity=StorageIdentity::new(b"test-source-bootstrap",b"test-format",128).unwrap();
-   let db=GroupDb::create_new(&path,&identity,limits).unwrap();
-   let mut b=AtomicBatch::new(limits);
-   b.put(Family::State,&source_scope_policy_key(generation).unwrap(),&policy.encode(2).unwrap()).unwrap();
-   b.put(Family::State,&source_domain_budget_key(generation).unwrap(),&policy.domain_budget().unwrap().encode(2).unwrap()).unwrap();
-   assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
-   {let view=db.read_view().unwrap();
-    assert!(crate::source::activation::prepare_source_bootstrap_receipt(&view,generation,id(10),id(11),clock,&policy,pending,&evidence,&provider).is_err());
-    assert!(prepare_source_bootstrap_page(&view,generation,id(9),id(10),&policy,pending,&page,&provider).is_err());
-    config.verify(&policy,&provider).unwrap();
-    let mut b=AtomicBatch::new(limits);
-    b.put(Family::State,&meta_protocol::source::qualification::catalog_config_qualification_key(generation).unwrap(),&config.encode(3).unwrap()).unwrap();
-    drop(view);assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
-    let view=db.read_view().unwrap();
-    let mut wrong=page.clone();wrong.signature[0]^=1;
-    assert!(prepare_source_bootstrap_page(&view,generation,id(9),id(10),&policy,pending,&wrong,&provider).is_err());
-    let plan=prepare_source_bootstrap_page(&view,generation,id(9),id(10),&policy,pending,&page,&provider).unwrap();
-    assert_eq!(plan.progress.records,policy.initial_authority.records);
-    let mut b=AtomicBatch::new(limits);plan.append_to(&mut b).unwrap();drop(view);
-    assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
-   }
-   // The complete selected tenant roster is positive original signed material.
-   // Physical loss, cross-tenant substitution, and unmatched active custody
-   // must not be treated as a new empty SQL session population.
-   {
-    use meta_protocol::source::session::{SqlSessionCell,SqlTenantRoster,SqlActiveMember,sql_tenant_roster_key,sql_roster_principal_commitment};
-    let key=sql_tenant_roster_key(generation,"tenant-a").unwrap();
-    let raw=db.read_view().unwrap().read(Family::State,&key).unwrap().unwrap();
-    assert!(matches!(SqlSessionCell::decode(&raw).unwrap().1,SqlSessionCell::TenantRoster(r) if r.require_tenant("tenant-a").is_ok() && r.active.is_empty()));
-    let foreign=SqlSessionCell::TenantRoster(SqlTenantRoster::empty("tenant-b").unwrap()).encode(10).unwrap();
-    let unknown=SqlSessionCell::TenantRoster(SqlTenantRoster{active:vec![SqlActiveMember{principal_sha256:sql_roster_principal_commitment("alice").unwrap(),session_id:[23;16],expires_at:InstantValue{epoch_second:20,nano:0}}],..SqlTenantRoster::empty("tenant-a").unwrap()}).encode(10).unwrap();
-    for replacement in [None,Some(foreign),Some(unknown)]{
-     let mut b=AtomicBatch::new(limits);
-     match replacement{Some(ref cell)=>b.put(Family::State,&key,cell).unwrap(),None=>b.delete(Family::State,&key).unwrap()};
-     assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
-     {let view=db.read_view().unwrap();assert!(crate::source::activation::prepare_source_bootstrap_receipt(&view,generation,id(10),id(11),clock,&policy,pending,&evidence,&provider).is_err());}
-     let mut b=AtomicBatch::new(limits);b.put(Family::State,&key,&raw).unwrap();assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
+    fn decode(s: &str) -> Vec<u8> {
+        s.as_bytes()
+            .chunks_exact(2)
+            .map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap())
+            .collect()
     }
-   }
-   drop(db);
-   let db=GroupDb::open_existing(&path,&identity,limits).unwrap();
-   {let view=db.read_view().unwrap();
-    let exact=prepare_source_bootstrap_page(&view,generation,id(10),id(11),&policy,pending,&page,&provider).unwrap();
-    assert!(exact.writes.is_empty());
-    let completed=crate::source::activation::prepare_source_bootstrap_receipt(&view,generation,id(10),id(11),clock,&policy,pending,&evidence,&provider).unwrap();
-    receipts.push(completed.receipt.encode().unwrap());
-    let mut b=AtomicBatch::new(limits);completed.append_to(&mut b).unwrap();drop(view);
-    assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
-   }
-   drop(db);
-   let db=GroupDb::open_existing(&path,&identity,limits).unwrap();
-   {let view=db.read_view().unwrap();
-    let raw=view.read(Family::State,&source_bootstrap_receipt_key(generation).unwrap()).unwrap().unwrap();
-    let receipt=SourceBootstrapReceipt::decode(&raw).unwrap();
-    let proof=VerifiedSourceBootstrap::qualify(receipt,pending,&policy,id(11),&provider).unwrap();
-    let plan=crate::source::activation::prepare_source_scope_activation(&view,generation,id(11),clock,&policy,pending,&proof,&provider).unwrap();
-    let mut b=AtomicBatch::new(limits);plan.compare_selected(&mut b).unwrap();
-    // Test-only idempotent physical write forces native CAS evaluation;
-    // real root promotion owns its own same-batch directory mutations.
-    b.put(Family::State,&source_scope_policy_key(generation).unwrap(),&policy.encode(2).unwrap()).unwrap();drop(view);
-    assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
-    // Same receipt, same physical byte occupancy, altered original ACL
-    // logical revision must deny activation despite valid original signature.
-    let changed=AclCell::AuthorizationRevision(6);
-    let mut b=AtomicBatch::new(limits);b.put(Family::State,&changed.identity().key(generation).unwrap(),&changed.encode(12).unwrap()).unwrap();
-    assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);
-    let view=db.read_view().unwrap();
-    assert!(crate::source::activation::prepare_source_scope_activation(&view,generation,id(12),clock,&policy,pending,&proof,&provider).is_err());
-   }
-   drop(db);
-  }
-  assert_eq!(receipts[0],receipts[1]);
-  std::fs::remove_dir_all(root).unwrap();
- }
+    #[test]
+    fn signed_original_initial_roster_same_after_two_independent_physical_generations_and_reopen() {
+        let (_, policy) = SourceScopePolicy::decode(&decode(POLICY)).unwrap();
+        let page = SourceBootstrapImportPage::decode(&decode(PAGE)).unwrap();
+        let evidence = SourceBootstrapEvidence::decode(&decode(COMPLETE)).unwrap();
+        let config =
+            meta_protocol::source::qualification::InstallCatalogConfigQualification::decode(
+                &decode(CONFIG),
+            )
+            .unwrap()
+            .1;
+        let pending = &page.pending;
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let id = |index| PersistedLogId {
+            term: 1,
+            node_id: 1,
+            index,
+        };
+        let clock = InstantValue {
+            epoch_second: 2,
+            nano: 0,
+        };
+        let root = std::env::temp_dir().join(format!(
+            "meta-source-bootstrap-restart-{}",
+            std::process::id()
+        ));
+        let mut dir = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dir.mode(0o700);
+        }
+        dir.create(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let limits = BatchLimits::new(2048, 16 * 1024, 2 * 1024 * 1024, 32 * 1024 * 1024).unwrap();
+        let mut receipts = Vec::new();
+        for generation in [7, 19] {
+            let name = format!("db-{generation}");
+            let path = GroupDirectory::new(&root, std::ffi::OsStr::new(&name)).unwrap();
+            let identity =
+                StorageIdentity::new(b"test-source-bootstrap", b"test-format", 128).unwrap();
+            let db = GroupDb::create_new(&path, &identity, limits).unwrap();
+            let mut b = AtomicBatch::new(limits);
+            b.put(
+                Family::State,
+                &source_scope_policy_key(generation).unwrap(),
+                &policy.encode(2).unwrap(),
+            )
+            .unwrap();
+            b.put(
+                Family::State,
+                &source_domain_budget_key(generation).unwrap(),
+                &policy.domain_budget().unwrap().encode(2).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+            {
+                let view = db.read_view().unwrap();
+                assert!(crate::source::activation::prepare_source_bootstrap_receipt(
+                    &view,
+                    generation,
+                    id(10),
+                    id(11),
+                    clock,
+                    &policy,
+                    pending,
+                    &evidence,
+                    &provider
+                )
+                .is_err());
+                assert!(prepare_source_bootstrap_page(
+                    &view,
+                    generation,
+                    id(9),
+                    id(10),
+                    &policy,
+                    pending,
+                    &page,
+                    &provider
+                )
+                .is_err());
+                config.verify(&policy, &provider).unwrap();
+                let mut b = AtomicBatch::new(limits);
+                b.put(
+                    Family::State,
+                    &meta_protocol::source::qualification::catalog_config_qualification_key(
+                        generation,
+                    )
+                    .unwrap(),
+                    &config.encode(3).unwrap(),
+                )
+                .unwrap();
+                drop(view);
+                assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+                let view = db.read_view().unwrap();
+                let mut wrong = page.clone();
+                wrong.signature[0] ^= 1;
+                assert!(prepare_source_bootstrap_page(
+                    &view,
+                    generation,
+                    id(9),
+                    id(10),
+                    &policy,
+                    pending,
+                    &wrong,
+                    &provider
+                )
+                .is_err());
+                let plan = prepare_source_bootstrap_page(
+                    &view,
+                    generation,
+                    id(9),
+                    id(10),
+                    &policy,
+                    pending,
+                    &page,
+                    &provider,
+                )
+                .unwrap();
+                assert_eq!(plan.progress.records, policy.initial_authority.records);
+                let mut b = AtomicBatch::new(limits);
+                plan.append_to(&mut b).unwrap();
+                drop(view);
+                assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+            }
+            // The complete selected tenant roster is positive original signed material.
+            // Physical loss, cross-tenant substitution, and unmatched active custody
+            // must not be treated as a new empty SQL session population.
+            {
+                use meta_protocol::source::session::{
+                    sql_roster_principal_commitment, sql_tenant_roster_key, SqlActiveMember,
+                    SqlSessionCell, SqlTenantRoster,
+                };
+                let key = sql_tenant_roster_key(generation, "tenant-a").unwrap();
+                let raw = db
+                    .read_view()
+                    .unwrap()
+                    .read(Family::State, &key)
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    matches!(SqlSessionCell::decode(&raw).unwrap().1,SqlSessionCell::TenantRoster(r) if r.require_tenant("tenant-a").is_ok() && r.active.is_empty())
+                );
+                let foreign =
+                    SqlSessionCell::TenantRoster(SqlTenantRoster::empty("tenant-b").unwrap())
+                        .encode(10)
+                        .unwrap();
+                let unknown = SqlSessionCell::TenantRoster(SqlTenantRoster {
+                    active: vec![SqlActiveMember {
+                        principal_sha256: sql_roster_principal_commitment("alice").unwrap(),
+                        session_id: [23; 16],
+                        expires_at: InstantValue {
+                            epoch_second: 20,
+                            nano: 0,
+                        },
+                    }],
+                    ..SqlTenantRoster::empty("tenant-a").unwrap()
+                })
+                .encode(10)
+                .unwrap();
+                for replacement in [None, Some(foreign), Some(unknown)] {
+                    let mut b = AtomicBatch::new(limits);
+                    match replacement {
+                        Some(ref cell) => b.put(Family::State, &key, cell).unwrap(),
+                        None => b.delete(Family::State, &key).unwrap(),
+                    };
+                    assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+                    {
+                        let view = db.read_view().unwrap();
+                        assert!(crate::source::activation::prepare_source_bootstrap_receipt(
+                            &view,
+                            generation,
+                            id(10),
+                            id(11),
+                            clock,
+                            &policy,
+                            pending,
+                            &evidence,
+                            &provider
+                        )
+                        .is_err());
+                    }
+                    let mut b = AtomicBatch::new(limits);
+                    b.put(Family::State, &key, &raw).unwrap();
+                    assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+                }
+            }
+            drop(db);
+            let db = GroupDb::open_existing(&path, &identity, limits).unwrap();
+            {
+                let view = db.read_view().unwrap();
+                let exact = prepare_source_bootstrap_page(
+                    &view,
+                    generation,
+                    id(10),
+                    id(11),
+                    &policy,
+                    pending,
+                    &page,
+                    &provider,
+                )
+                .unwrap();
+                assert!(exact.writes.is_empty());
+                let completed = crate::source::activation::prepare_source_bootstrap_receipt(
+                    &view,
+                    generation,
+                    id(10),
+                    id(11),
+                    clock,
+                    &policy,
+                    pending,
+                    &evidence,
+                    &provider,
+                )
+                .unwrap();
+                receipts.push(completed.receipt.encode().unwrap());
+                let mut b = AtomicBatch::new(limits);
+                completed.append_to(&mut b).unwrap();
+                drop(view);
+                assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+            }
+            drop(db);
+            let db = GroupDb::open_existing(&path, &identity, limits).unwrap();
+            {
+                let view = db.read_view().unwrap();
+                let raw = view
+                    .read(
+                        Family::State,
+                        &source_bootstrap_receipt_key(generation).unwrap(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                let receipt = SourceBootstrapReceipt::decode(&raw).unwrap();
+                let proof =
+                    VerifiedSourceBootstrap::qualify(receipt, pending, &policy, id(11), &provider)
+                        .unwrap();
+                let plan = crate::source::activation::prepare_source_scope_activation(
+                    &view,
+                    generation,
+                    id(11),
+                    clock,
+                    &policy,
+                    pending,
+                    &proof,
+                    &provider,
+                )
+                .unwrap();
+                let mut b = AtomicBatch::new(limits);
+                plan.compare_selected(&mut b).unwrap();
+                // Test-only idempotent physical write forces native CAS evaluation;
+                // real root promotion owns its own same-batch directory mutations.
+                b.put(
+                    Family::State,
+                    &source_scope_policy_key(generation).unwrap(),
+                    &policy.encode(2).unwrap(),
+                )
+                .unwrap();
+                drop(view);
+                assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+                // Same receipt, same physical byte occupancy, altered original ACL
+                // logical revision must deny activation despite valid original signature.
+                let changed = AclCell::AuthorizationRevision(6);
+                let mut b = AtomicBatch::new(limits);
+                b.put(
+                    Family::State,
+                    &changed.identity().key(generation).unwrap(),
+                    &changed.encode(12).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+                let view = db.read_view().unwrap();
+                assert!(crate::source::activation::prepare_source_scope_activation(
+                    &view,
+                    generation,
+                    id(12),
+                    clock,
+                    &policy,
+                    pending,
+                    &proof,
+                    &provider
+                )
+                .is_err());
+            }
+            drop(db);
+        }
+        assert_eq!(receipts[0], receipts[1]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
- #[test]
- fn correctly_signed_and_charged_foreign_empty_roster_cannot_complete_activation(){
-  use meta_protocol::{source::bootstrap::import::SourceBootstrapCell,source::session::{SqlSessionCell,SqlTenantRoster},source::policy::InitialSourceRoster};
-  use sha2::{Digest,Sha256};
-  let mut policy=SourceScopePolicy::decode(&decode(POLICY)).unwrap().1;
-  let mut page=SourceBootstrapImportPage::decode(&decode(PAGE)).unwrap();
-  page.rows.push(SourceBootstrapCell::Session(SqlSessionCell::TenantRoster(SqlTenantRoster::empty("tenant-b").unwrap())));
-  page.rows.sort_by_key(|r|r.encode_selected(1,1).unwrap().0);
-  let mut roster=InitialSourceRoster::new();let(mut max_key,mut max_value)=(0,0);let mut manifest=b"PANGROVA-CONTROLLED-ORIGINAL-SOURCE-FIXTURE-V17\0".to_vec();manifest.extend((page.rows.len()as u64).to_be_bytes());
-  for row in &page.rows{let(key,raw)=row.encode_selected(1,1).unwrap();let relative=&key[9..];roster.observe(relative,&raw).unwrap();max_key=max_key.max(key.len());max_value=max_value.max(raw.len());
-   manifest.extend((relative.len()as u32).to_be_bytes());manifest.extend(relative);manifest.extend((raw.len()as u32).to_be_bytes());manifest.extend(raw);}
-  let(hash,records,bytes)=roster.finish();let sha:[u8;32]=Sha256::digest(&manifest).into();let hex=sha.iter().map(|b|format!("{b:02x}")).collect::<String>();
-  let a=&mut policy.initial_authority;a.semantic_roster_sha256=hash;a.records=records;a.bytes=bytes;a.max_key_bytes=max_key as u64;a.max_value_bytes=max_value as u64;
-  a.exact_manifest.object_key=format!("private/import/fixture/{hex}.pb");a.exact_manifest.version_id=format!("fixture-{hex}");a.exact_manifest.size_bytes=i64::try_from(manifest.len()).unwrap();a.exact_manifest.content_sha256=sha;
-  let provider=rustls::crypto::aws_lc_rs::default_provider();let key=rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(decode("302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")));
-  let signing=provider.key_provider.load_private_key(key).unwrap().choose_scheme(&[rustls::SignatureScheme::ED25519]).unwrap();
-  page.verified_original_authority=policy.initial_authority.clone();page.policy_sha256=policy.commitment().unwrap();page.signature=signing.sign(&page.canonical_signed_body().unwrap()).unwrap().try_into().unwrap();
-  let mut evidence=SourceBootstrapEvidence::decode(&decode(COMPLETE)).unwrap();evidence.policy_sha256=page.policy_sha256;evidence.verified_original_authority=page.verified_original_authority.clone();evidence.signature=signing.sign(&evidence.canonical_signed_body().unwrap()).unwrap().try_into().unwrap();
-  let mut config=meta_protocol::source::qualification::InstallCatalogConfigQualification::decode(&decode(CONFIG)).unwrap().1;config.scope_policy_sha256=page.policy_sha256;config.verify(&policy,&provider).unwrap();
-  let pending=&page.pending;let id=|index|PersistedLogId{term:1,node_id:1,index};page.verify(pending,&policy,id(10),&provider).unwrap();evidence.verify(pending,&policy,id(10),&provider).unwrap();
-  let root=std::env::temp_dir().join(format!("meta-source-bootstrap-orphan-roster-{}",std::process::id()));let mut dir=std::fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;dir.mode(0o700);}dir.create(&root).unwrap();let root=std::fs::canonicalize(root).unwrap();
-  let limits=BatchLimits::new(2048,16*1024,2*1024*1024,32*1024*1024).unwrap();let path=GroupDirectory::new(&root,std::ffi::OsStr::new("db")).unwrap();let identity=StorageIdentity::new(b"test-source-orphan",b"test-format",128).unwrap();let generation=7;
-  let db=GroupDb::create_new(&path,&identity,limits).unwrap();let mut batch=AtomicBatch::new(limits);
-  batch.put(Family::State,&source_scope_policy_key(generation).unwrap(),&policy.encode(2).unwrap()).unwrap();batch.put(Family::State,&source_domain_budget_key(generation).unwrap(),&policy.domain_budget().unwrap().encode(2).unwrap()).unwrap();
-  batch.put(Family::State,&meta_protocol::source::qualification::catalog_config_qualification_key(generation).unwrap(),&config.encode(3).unwrap()).unwrap();assert_eq!(db.commit(batch).unwrap(),CommitOutcome::Applied);
-  {let view=db.read_view().unwrap();let admission=prepare_source_bootstrap_page(&view,generation,id(9),id(10),&policy,pending,&page,&provider).unwrap();assert_eq!(admission.progress.records,records);let mut b=AtomicBatch::new(limits);admission.append_to(&mut b).unwrap();drop(view);assert_eq!(db.commit(b).unwrap(),CommitOutcome::Applied);}
-  {let view=db.read_view().unwrap();let result=crate::source::activation::prepare_source_bootstrap_receipt(&view,generation,id(10),id(11),InstantValue{epoch_second:2,nano:0},&policy,pending,&evidence,&provider);
-   let error=result.err().expect("otherwise canonical signed foreign roster must not qualify");assert!(error.to_string().contains("source tenant/SQL session roster set mismatch"),"{error}");
-   assert!(view.read(Family::State,&source_bootstrap_receipt_key(generation).unwrap()).unwrap().is_none());}
-  drop(db);std::fs::remove_dir_all(root).unwrap();
- }
+    #[test]
+    fn correctly_signed_and_charged_foreign_empty_roster_cannot_complete_activation() {
+        use meta_protocol::{
+            source::bootstrap::import::SourceBootstrapCell,
+            source::policy::InitialSourceRoster,
+            source::session::{SqlSessionCell, SqlTenantRoster},
+        };
+        use sha2::{Digest, Sha256};
+        let mut policy = SourceScopePolicy::decode(&decode(POLICY)).unwrap().1;
+        let mut page = SourceBootstrapImportPage::decode(&decode(PAGE)).unwrap();
+        page.rows
+            .push(SourceBootstrapCell::Session(SqlSessionCell::TenantRoster(
+                SqlTenantRoster::empty("tenant-b").unwrap(),
+            )));
+        page.rows
+            .sort_by_key(|r| r.encode_selected(1, 1).unwrap().0);
+        let mut roster = InitialSourceRoster::new();
+        let (mut max_key, mut max_value) = (0, 0);
+        let mut manifest = b"PANGROVA-CONTROLLED-ORIGINAL-SOURCE-FIXTURE-V17\0".to_vec();
+        manifest.extend((page.rows.len() as u64).to_be_bytes());
+        for row in &page.rows {
+            let (key, raw) = row.encode_selected(1, 1).unwrap();
+            let relative = &key[9..];
+            roster.observe(relative, &raw).unwrap();
+            max_key = max_key.max(key.len());
+            max_value = max_value.max(raw.len());
+            manifest.extend((relative.len() as u32).to_be_bytes());
+            manifest.extend(relative);
+            manifest.extend((raw.len() as u32).to_be_bytes());
+            manifest.extend(raw);
+        }
+        let (hash, records, bytes) = roster.finish();
+        let sha: [u8; 32] = Sha256::digest(&manifest).into();
+        let hex = sha.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let a = &mut policy.initial_authority;
+        a.semantic_roster_sha256 = hash;
+        a.records = records;
+        a.bytes = bytes;
+        a.max_key_bytes = max_key as u64;
+        a.max_value_bytes = max_value as u64;
+        a.exact_manifest.object_key = format!("private/import/fixture/{hex}.pb");
+        a.exact_manifest.version_id = format!("fixture-{hex}");
+        a.exact_manifest.size_bytes = i64::try_from(manifest.len()).unwrap();
+        a.exact_manifest.content_sha256 = sha;
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let key=rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(decode("302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")));
+        let signing = provider
+            .key_provider
+            .load_private_key(key)
+            .unwrap()
+            .choose_scheme(&[rustls::SignatureScheme::ED25519])
+            .unwrap();
+        page.verified_original_authority = policy.initial_authority.clone();
+        page.policy_sha256 = policy.commitment().unwrap();
+        page.signature = signing
+            .sign(&page.canonical_signed_body().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let mut evidence = SourceBootstrapEvidence::decode(&decode(COMPLETE)).unwrap();
+        evidence.policy_sha256 = page.policy_sha256;
+        evidence.verified_original_authority = page.verified_original_authority.clone();
+        evidence.signature = signing
+            .sign(&evidence.canonical_signed_body().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let mut config =
+            meta_protocol::source::qualification::InstallCatalogConfigQualification::decode(
+                &decode(CONFIG),
+            )
+            .unwrap()
+            .1;
+        config.scope_policy_sha256 = page.policy_sha256;
+        config.verify(&policy, &provider).unwrap();
+        let pending = &page.pending;
+        let id = |index| PersistedLogId {
+            term: 1,
+            node_id: 1,
+            index,
+        };
+        page.verify(pending, &policy, id(10), &provider).unwrap();
+        evidence
+            .verify(pending, &policy, id(10), &provider)
+            .unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "meta-source-bootstrap-orphan-roster-{}",
+            std::process::id()
+        ));
+        let mut dir = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dir.mode(0o700);
+        }
+        dir.create(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let limits = BatchLimits::new(2048, 16 * 1024, 2 * 1024 * 1024, 32 * 1024 * 1024).unwrap();
+        let path = GroupDirectory::new(&root, std::ffi::OsStr::new("db")).unwrap();
+        let identity = StorageIdentity::new(b"test-source-orphan", b"test-format", 128).unwrap();
+        let generation = 7;
+        let db = GroupDb::create_new(&path, &identity, limits).unwrap();
+        let mut batch = AtomicBatch::new(limits);
+        batch
+            .put(
+                Family::State,
+                &source_scope_policy_key(generation).unwrap(),
+                &policy.encode(2).unwrap(),
+            )
+            .unwrap();
+        batch
+            .put(
+                Family::State,
+                &source_domain_budget_key(generation).unwrap(),
+                &policy.domain_budget().unwrap().encode(2).unwrap(),
+            )
+            .unwrap();
+        batch
+            .put(
+                Family::State,
+                &meta_protocol::source::qualification::catalog_config_qualification_key(generation)
+                    .unwrap(),
+                &config.encode(3).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+        {
+            let view = db.read_view().unwrap();
+            let admission = prepare_source_bootstrap_page(
+                &view,
+                generation,
+                id(9),
+                id(10),
+                &policy,
+                pending,
+                &page,
+                &provider,
+            )
+            .unwrap();
+            assert_eq!(admission.progress.records, records);
+            let mut b = AtomicBatch::new(limits);
+            admission.append_to(&mut b).unwrap();
+            drop(view);
+            assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+        }
+        {
+            let view = db.read_view().unwrap();
+            let result = crate::source::activation::prepare_source_bootstrap_receipt(
+                &view,
+                generation,
+                id(10),
+                id(11),
+                InstantValue {
+                    epoch_second: 2,
+                    nano: 0,
+                },
+                &policy,
+                pending,
+                &evidence,
+                &provider,
+            );
+            let error = result
+                .err()
+                .expect("otherwise canonical signed foreign roster must not qualify");
+            assert!(
+                error
+                    .to_string()
+                    .contains("source tenant/SQL session roster set mismatch"),
+                "{error}"
+            );
+            assert!(view
+                .read(
+                    Family::State,
+                    &source_bootstrap_receipt_key(generation).unwrap()
+                )
+                .unwrap()
+                .is_none());
+        }
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 /// Root pending command31/inner2. Caller owns same selected current mTLS
 /// RootActorEnrollment/process and shared original operation gate; append
 /// this exact plan to that sole batch, never invoke outside Provisioning.
-pub struct CatalogConfigQualificationAdmission{
- selected:Vec<(Family,Vec<u8>,Option<Vec<u8>>)>,
- new:Option<(Vec<u8>,Vec<u8>)>,
- pub acceptance_sha256:[u8;32],
+pub struct CatalogConfigQualificationAdmission {
+    selected: Vec<(Family, Vec<u8>, Option<Vec<u8>>)>,
+    new: Option<(Vec<u8>, Vec<u8>)>,
+    pub acceptance_sha256: [u8; 32],
 }
-impl CatalogConfigQualificationAdmission{
- pub fn is_new(&self)->bool{self.new.is_some()}
- pub fn append_to(self,batch:&mut AtomicBatch)->io::Result<()>{
-  for(family,key,raw)in self.selected{batch.compare(family,&key,raw.as_deref()).map_err(err)?;}
-  if let Some((key,raw))=self.new{batch.put(Family::State,&key,&raw).map_err(err)?;}Ok(())
- }
+impl CatalogConfigQualificationAdmission {
+    pub fn is_new(&self) -> bool {
+        self.new.is_some()
+    }
+    pub fn append_to(self, batch: &mut AtomicBatch) -> io::Result<()> {
+        for (family, key, raw) in self.selected {
+            batch.compare(family, &key, raw.as_deref()).map_err(err)?;
+        }
+        if let Some((key, raw)) = self.new {
+            batch.put(Family::State, &key, &raw).map_err(err)?;
+        }
+        Ok(())
+    }
 }
 pub fn prepare_catalog_config_qualification(
- view:&ReadView<'_>,generation:u64,previous:PersistedLogId,applied:PersistedLogId,
- policy:&SourceScopePolicy,pending:&ScopeRecoveryPending,
- command:&meta_protocol::source::publication::SourceAuthorityCommand,
- administrator:&meta_protocol::root::directory::RootActorEnrollment,administrator_revision:u64,
- provider:&rustls::crypto::CryptoProvider,
-)->io::Result<CatalogConfigQualificationAdmission>{
- use meta_protocol::{source::qualification::{InstallCatalogConfigQualification,catalog_config_qualification_key},
-  source::publication::SourceIntent,root::directory::{RootActorRole,ROOT_DIRECTORY_SCOPE}};
- let SourceIntent::QualifyCatalogConfig(intent)=&command.intent else{return Err(err("not catalog config qualification"))};
- command.validate().map_err(err)?;
- if generation==0||!previous.at_or_before(applied)||previous.index>=applied.index||
-    command.route!=pending.route||!administrator.active||administrator.role!=RootActorRole::Administrator||
-    administrator.cluster_incarnation!=pending.route.cluster_incarnation||
-    !administrator.allowed_scopes.contains(&ROOT_DIRECTORY_SCOPE.to_vec())||
-    administrator.certificate_sha256!=intent.administrator_certificate_sha256||administrator_revision!=intent.administrator_enrollment_revision||
-    administrator_revision>previous.index{return Err(err("catalog config qualifier administrator/pending mismatch"))}
- let acceptance=intent.verify(policy,provider).map_err(err)?;
- let policy_key=source_scope_policy_key(generation).map_err(err)?;
- let policy_raw=read_only_primary(view,&policy_key)?.ok_or_else(||err("source policy unavailable"))?;
- let(revision,actual)=SourceScopePolicy::decode(&policy_raw).map_err(err)?;
- if revision>previous.index||&actual!=policy{return Err(err("catalog config qualifier policy mismatch"))}
- let key=catalog_config_qualification_key(generation).map_err(err)?;
- let raw=read_only_primary(view,&key)?;
- let new=if let Some(raw)=&raw{
-  let(rev,current)=InstallCatalogConfigQualification::decode(raw).map_err(err)?;
-  if rev>previous.index||current!=*intent{return Err(err("different catalog config qualification already selected"))}
-  None
- }else{Some((key.clone(),intent.encode(applied.index).map_err(err)?))};
- let selected=vec![(Family::State,policy_key.clone(),Some(policy_raw)),(Family::Auxiliary,policy_key,None),
-    (Family::State,key.clone(),raw),(Family::Auxiliary,key,None)];
- Ok(CatalogConfigQualificationAdmission{selected,new,acceptance_sha256:acceptance})
+    view: &ReadView<'_>,
+    generation: u64,
+    previous: PersistedLogId,
+    applied: PersistedLogId,
+    policy: &SourceScopePolicy,
+    pending: &ScopeRecoveryPending,
+    command: &meta_protocol::source::publication::SourceAuthorityCommand,
+    administrator: &meta_protocol::root::directory::RootActorEnrollment,
+    administrator_revision: u64,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<CatalogConfigQualificationAdmission> {
+    use meta_protocol::{
+        root::directory::{RootActorRole, ROOT_DIRECTORY_SCOPE},
+        source::publication::SourceIntent,
+        source::qualification::{
+            catalog_config_qualification_key, InstallCatalogConfigQualification,
+        },
+    };
+    let SourceIntent::QualifyCatalogConfig(intent) = &command.intent else {
+        return Err(err("not catalog config qualification"));
+    };
+    command.validate().map_err(err)?;
+    if generation == 0
+        || !previous.at_or_before(applied)
+        || previous.index >= applied.index
+        || command.route != pending.route
+        || !administrator.active
+        || administrator.role != RootActorRole::Administrator
+        || administrator.cluster_incarnation != pending.route.cluster_incarnation
+        || !administrator
+            .allowed_scopes
+            .contains(&ROOT_DIRECTORY_SCOPE.to_vec())
+        || administrator.certificate_sha256 != intent.administrator_certificate_sha256
+        || administrator_revision != intent.administrator_enrollment_revision
+        || administrator_revision > previous.index
+    {
+        return Err(err(
+            "catalog config qualifier administrator/pending mismatch",
+        ));
+    }
+    let acceptance = intent.verify(policy, provider).map_err(err)?;
+    let policy_key = source_scope_policy_key(generation).map_err(err)?;
+    let policy_raw =
+        read_only_primary(view, &policy_key)?.ok_or_else(|| err("source policy unavailable"))?;
+    let (revision, actual) = SourceScopePolicy::decode(&policy_raw).map_err(err)?;
+    if revision > previous.index || &actual != policy {
+        return Err(err("catalog config qualifier policy mismatch"));
+    }
+    let key = catalog_config_qualification_key(generation).map_err(err)?;
+    let raw = read_only_primary(view, &key)?;
+    let new = if let Some(raw) = &raw {
+        let (rev, current) = InstallCatalogConfigQualification::decode(raw).map_err(err)?;
+        if rev > previous.index || current != *intent {
+            return Err(err(
+                "different catalog config qualification already selected",
+            ));
+        }
+        None
+    } else {
+        Some((key.clone(), intent.encode(applied.index).map_err(err)?))
+    };
+    let selected = vec![
+        (Family::State, policy_key.clone(), Some(policy_raw)),
+        (Family::Auxiliary, policy_key, None),
+        (Family::State, key.clone(), raw),
+        (Family::Auxiliary, key, None),
+    ];
+    Ok(CatalogConfigQualificationAdmission {
+        selected,
+        new,
+        acceptance_sha256: acceptance,
+    })
 }

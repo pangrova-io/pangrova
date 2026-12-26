@@ -50,7 +50,9 @@ pub(super) async fn mutate(
         }?;
         // A late response may follow a committed append. Never report
         // a definite denial that would let the caller issue a second write.
-        publication.check(clock.as_ref()).map_err(|_| ReadFailure::Unavailable)?;
+        publication
+            .check(clock.as_ref())
+            .map_err(|_| ReadFailure::Unavailable)?;
         Ok(reply)
     }
     .await

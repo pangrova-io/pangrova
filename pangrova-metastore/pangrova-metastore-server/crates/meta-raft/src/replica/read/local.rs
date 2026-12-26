@@ -214,9 +214,7 @@ impl LocalReplicaReader {
     ) -> io::Result<Option<meta_protocol::group::provision::GroupBootstrapMarker>> {
         self.0
             .run(move |inner| {
-                use meta_protocol::group::provision::{
-                    GroupBootstrapMarker, GROUP_BOOTSTRAP_KEY,
-                };
+                use meta_protocol::group::provision::{GroupBootstrapMarker, GROUP_BOOTSTRAP_KEY};
                 if !inner.db.same_instance(&expected) {
                     return Err(err("state and log owners differ"));
                 }
@@ -265,9 +263,7 @@ impl LocalReplicaReader {
     ) -> io::Result<bool> {
         self.0
             .run(move |inner| {
-                use meta_protocol::root::directory::{
-                    self, RootActorEnrollment, RootActorRole,
-                };
+                use meta_protocol::root::directory::{self, RootActorEnrollment, RootActorRole};
                 if !inner.db.same_instance(&expected) {
                     return Err(err("state and log owners differ"));
                 }
@@ -276,9 +272,8 @@ impl LocalReplicaReader {
                 let Some(applied) = selected.applied.0.as_ref().map(log_from_library) else {
                     return Ok(false);
                 };
-                let key =
-                    directory::actor_enrollment_key(selected.generation, certificate)
-                        .map_err(ioerr)?;
+                let key = directory::actor_enrollment_key(selected.generation, certificate)
+                    .map_err(ioerr)?;
                 let Some(raw) = view.read(Family::State, &key).map_err(ioerr)? else {
                     return Ok(false);
                 };
@@ -369,8 +364,10 @@ impl LocalReplicaReader {
                 let history = view
                     .read(
                         Family::State,
-                        &meta_protocol::root::genesis::root_genesis_history_key(selected.generation)
-                            .map_err(ioerr)?,
+                        &meta_protocol::root::genesis::root_genesis_history_key(
+                            selected.generation,
+                        )
+                        .map_err(ioerr)?,
                     )
                     .map_err(ioerr)?;
                 let Some(raw) = view

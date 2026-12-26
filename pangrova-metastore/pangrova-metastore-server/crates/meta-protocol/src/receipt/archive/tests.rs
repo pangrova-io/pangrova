@@ -62,8 +62,7 @@ fn exact_archive_root_and_original_receipt_roundtrip() {
     let known = leaf.encode(limits()).unwrap();
     assert_eq!(ArchiveLeaf::decode(&known, limits()).unwrap(), leaf);
     leaf.verify_receipt_bytes(&raw, limits()).unwrap();
-    let empty =
-        ArchiveRoot::empty(crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
+    let empty = ArchiveRoot::empty(crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
     let p = ArchiveLookupProof {
         expected_root: empty.commitment(limits()).unwrap(),
         path: Proof::for_empty_tree(DOMAIN),
@@ -290,9 +289,7 @@ fn explicit_nonmembership_then_historical_conflict_and_stale_proof() {
 }
 #[test]
 fn correctly_checksummed_worker_receipt_cannot_cross_original_singleton_scope() {
-    use crate::worker::{
-        WorkerOutcome, WorkerReceipt, WorkerRejection, WORKER_REGISTRY_SCOPE,
-    };
+    use crate::worker::{WorkerOutcome, WorkerReceipt, WorkerRejection, WORKER_REGISTRY_SCOPE};
     let receipt = OperationReceipt::Worker(WorkerReceipt {
         identity: crate::worker::WorkerIdentity {
             worker_id: "worker".into(),
@@ -361,8 +358,7 @@ fn correctly_checksummed_worker_receipt_cannot_cross_original_singleton_scope() 
 #[test]
 fn malformed_identity_version_range_receipt_and_proof_never_admit() {
     let (leaf, mut raw) = original(b"op", [7; 32]);
-    let empty =
-        ArchiveRoot::empty(crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
+    let empty = ArchiveRoot::empty(crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
     let p = ArchiveLookupProof {
         expected_root: empty.commitment(limits()).unwrap(),
         path: Proof::for_empty_tree(DOMAIN),

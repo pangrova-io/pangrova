@@ -4,7 +4,8 @@ use super::*;
 use meta_protocol::{
     index::pages::OriginalIndexReader,
     receipt::archive::index::{
-        prepare_page, read_path, traversal::read_original_path, OriginalPath, WitnessedArchiveReader,
+        prepare_page, read_path, traversal::read_original_path, OriginalPath,
+        WitnessedArchiveReader,
     },
     storage::CodecError,
 };

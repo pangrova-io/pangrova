@@ -1,9 +1,7 @@
 //! Root-to-target bootstrap proof request and signed pending authorization.
 use super::{remaining, required, Client};
 use crate::transport::PinnedPeerVerifier;
-use meta_protocol::{
-    rpc as wire, state::GroupPlacementIdentity, storage::PersistedLogId,
-};
+use meta_protocol::{rpc as wire, state::GroupPlacementIdentity, storage::PersistedLogId};
 use rustls::{crypto::CryptoProvider, RootCertStore};
 use std::{future::Future, io, sync::Arc, time::Duration};
 use tonic::{

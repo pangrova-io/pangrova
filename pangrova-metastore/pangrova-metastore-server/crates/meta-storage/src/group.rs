@@ -5,7 +5,10 @@ use crate::{
 use rocksdb::{ColumnFamily, DBRecoveryMode, Options, WriteBatch, WriteOptions, DB};
 use std::{
     fmt, fs, io,
-    sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
 };
 
 mod view;
@@ -31,7 +34,10 @@ pub enum GroupError {
     CommitAdmissionRejected,
     CommitOutcomeUnknown,
     IoUncertain(rocksdb::Error),
-    IoRollbackFailed { write: rocksdb::Error, rollback: io::Error },
+    IoRollbackFailed {
+        write: rocksdb::Error,
+        rollback: io::Error,
+    },
     DirectoryIo(io::Error),
 }
 impl fmt::Display for GroupError {
@@ -63,13 +69,19 @@ impl fmt::Display for GroupError {
 }
 impl std::error::Error for GroupError {}
 impl From<IdentityError> for GroupError {
-    fn from(value: IdentityError) -> Self { Self::Identity(value) }
+    fn from(value: IdentityError) -> Self {
+        Self::Identity(value)
+    }
 }
 impl From<BatchError> for GroupError {
-    fn from(value: BatchError) -> Self { Self::Batch(value) }
+    fn from(value: BatchError) -> Self {
+        Self::Batch(value)
+    }
 }
 impl From<rocksdb::Error> for GroupError {
-    fn from(value: rocksdb::Error) -> Self { Self::IoUncertain(value) }
+    fn from(value: rocksdb::Error) -> Self {
+        Self::IoUncertain(value)
+    }
 }
 
 struct Inner {
@@ -120,12 +132,17 @@ fn synchronous_write_options() -> WriteOptions {
 
 fn require_roster(directory: &GroupDirectory) -> Result<(), GroupError> {
     let mut actual = DB::list_cf(&Options::default(), directory.path())?;
-    let mut expected: Vec<String> = Family::NAMES.iter().map(|name| (*name).to_owned()).collect();
+    let mut expected: Vec<String> = Family::NAMES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
     // RocksDB has a mandatory default CF; the internal authority API cannot access it.
     expected.push("default".to_owned());
     actual.sort_unstable();
     expected.sort_unstable();
-    if actual != expected { return Err(GroupError::ColumnFamilies); }
+    if actual != expected {
+        return Err(GroupError::ColumnFamilies);
+    }
     Ok(())
 }
 
@@ -149,9 +166,13 @@ fn verify_identity(db: &DB, expected: &StorageIdentity) -> Result<(), GroupError
 impl GroupDb {
     /// True only for the same live physical owner handle. Placement equality alone
     /// is not proof two independently opened handles share one state/log owner.
-    pub fn same_instance(&self,other:&Self)->bool { Arc::ptr_eq(&self.0,&other.0) }
+    pub fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     /// Quarantine this same physical handle after a verified typed invariant failure.
-    pub fn quarantine(&self) { self.0.failed.store(true, Ordering::Release); }
+    pub fn quarantine(&self) {
+        self.0.failed.store(true, Ordering::Release);
+    }
 
     /// One opaque log writer lifecycle per physical handle; reader clones do not
     /// reacquire it. Failure or shutdown must reopen through the recovery owner.
@@ -177,18 +198,22 @@ impl GroupDb {
     /// owner construction must reopen through original group recovery.
     pub(crate) fn claim_artifact_owner(&self) -> Result<(), GroupError> {
         self.require_healthy()?;
-        if self.0.artifact_owner_claimed.swap(true,Ordering::AcqRel){
-            return Err(GroupError::ArtifactOwnerClaimed)
+        if self.0.artifact_owner_claimed.swap(true, Ordering::AcqRel) {
+            return Err(GroupError::ArtifactOwnerClaimed);
         }
         self.require_healthy()
     }
 
-    pub fn check_healthy(&self) -> Result<(), GroupError> { self.require_healthy() }
+    pub fn check_healthy(&self) -> Result<(), GroupError> {
+        self.require_healthy()
+    }
     /// The typed log/state adapters must share the exact physically
     /// admitted limits rather than discovering a mismatch after a write.
     pub fn require_limits(&self, limits: BatchLimits) -> Result<(), GroupError> {
         self.require_healthy()?;
-        if limits != self.0.limits { return Err(GroupError::Batch(BatchError::InvalidLimits)); }
+        if limits != self.0.limits {
+            return Err(GroupError::Batch(BatchError::InvalidLimits));
+        }
         Ok(())
     }
 
@@ -198,8 +223,10 @@ impl GroupDb {
     /// actual reserved identity after successful open quarantines the handle.
     pub fn require_identity(&self, expected: &StorageIdentity) -> Result<(), GroupError> {
         self.require_healthy()?;
-        if expected != &self.0.identity {return Err(GroupError::IdentityMismatch);}
-        if let Err(e)=verify_identity(&self.0.db,&self.0.identity) {
+        if expected != &self.0.identity {
+            return Err(GroupError::IdentityMismatch);
+        }
+        if let Err(e) = verify_identity(&self.0.db, &self.0.identity) {
             self.quarantine();
             return Err(e);
         }
@@ -208,9 +235,16 @@ impl GroupDb {
 
     /// Trusted path is derived solely from the owned verified placement.
     /// A missing/changed child on a live group fails closed, not recreated.
-    pub fn snapshot_directory(&self)->Result<std::path::PathBuf,GroupError> {
+    pub fn snapshot_directory(&self) -> Result<std::path::PathBuf, GroupError> {
         self.require_healthy()?;
-        let path=self.0.directory.validate_snapshot_directory().map_err(|e|{self.quarantine();GroupError::Identity(e)})?;
+        let path = self
+            .0
+            .directory
+            .validate_snapshot_directory()
+            .map_err(|e| {
+                self.quarantine();
+                GroupError::Identity(e)
+            })?;
         self.require_healthy()?;
         Ok(path)
     }
@@ -250,19 +284,21 @@ impl GroupDb {
             return Err(GroupError::InvalidCurrent);
         }
         require_roster(directory)?;
-        let manifest = wal::manifest::Manifest::open(directory.path()).map_err(GroupError::DirectoryIo)?;
+        let manifest =
+            wal::manifest::Manifest::open(directory.path()).map_err(GroupError::DirectoryIo)?;
         // Validate identity through the selected library's read-only open
         // before allowing any writable recovery on a mistakenly selected
         // operator group path. This may require replaying WAL into a private
         // read view; it is not an assertion of zero filesystem diagnostics.
         {
-            let read_only = DB::open_cf_for_read_only(
-                &options(false), directory.path(), Family::NAMES, false,
-            )?;
+            let read_only =
+                DB::open_cf_for_read_only(&options(false), directory.path(), Family::NAMES, false)?;
             verify_identity(&read_only, identity)?;
         }
         // Check before writable recovery can create a replacement WAL.
-        let closed = manifest.max_closed_wal(directory.path()).map_err(GroupError::DirectoryIo)?;
+        let closed = manifest
+            .max_closed_wal(directory.path())
+            .map_err(GroupError::DirectoryIo)?;
         if wal::Wal::newest(directory.path())?.number <= closed {
             return Err(GroupError::MissingWal);
         }
@@ -302,7 +338,11 @@ impl GroupDb {
         if self.0.writer.is_poisoned() {
             self.0.failed.store(true, Ordering::Release);
         }
-        if self.0.failed.load(Ordering::Acquire) { Err(GroupError::Poisoned) } else { Ok(()) }
+        if self.0.failed.load(Ordering::Acquire) {
+            Err(GroupError::Poisoned)
+        } else {
+            Ok(())
+        }
     }
 
     fn mark_io(&self, err: rocksdb::Error) -> GroupError {
@@ -320,7 +360,7 @@ impl GroupDb {
     /// A RocksDB I/O failure may be uncertain, so poison this live handle.
     /// Its owner may recover only using the actual durable state.
     pub fn commit(&self, batch: AtomicBatch) -> Result<CommitOutcome, GroupError> {
-        self.commit_checked(batch,||Ok(()))
+        self.commit_checked(batch, || Ok(()))
     }
 
     /// Narrow internal use: validate the already authorized local deadline
@@ -328,8 +368,11 @@ impl GroupDb {
     /// No provider/network I/O, storage operation, mutation, or blocking
     /// work is legal in this callback. CompareFailed never invokes it.
     /// A failed validation is a known pre-write rejection, not I/O unknown.
-    pub fn commit_checked(&self,batch:AtomicBatch,before_write:impl FnOnce()->Result<(),GroupError>)->Result<CommitOutcome,GroupError>{
-
+    pub fn commit_checked(
+        &self,
+        batch: AtomicBatch,
+        before_write: impl FnOnce() -> Result<(), GroupError>,
+    ) -> Result<CommitOutcome, GroupError> {
         batch.validate_for_commit(self.0.limits)?;
         let mut writer = self.0.writer.lock().map_err(|_| {
             self.0.failed.store(true, Ordering::Release);
@@ -337,10 +380,16 @@ impl GroupDb {
         })?;
         self.require_healthy()?;
         for compare in &batch.comparisons {
-            let found = self.0.db.get_pinned_cf(family(&self.0.db, compare.family)?, &compare.key)
+            let found = self
+                .0
+                .db
+                .get_pinned_cf(family(&self.0.db, compare.family)?, &compare.key)
                 .map_err(|err| self.mark_io(err))?;
             if let Some(bytes) = &found {
-                self.0.limits.validate_value(bytes.as_ref()).map_err(|err| self.mark_invalid_value(err))?;
+                self.0
+                    .limits
+                    .validate_value(bytes.as_ref())
+                    .map_err(|err| self.mark_invalid_value(err))?;
             }
             if found.as_ref().map(|v| v.as_ref()) != compare.expected.as_deref() {
                 self.require_healthy()?;
@@ -352,15 +401,17 @@ impl GroupDb {
             match mutation {
                 Mutation::Put(cf, key, value) => native.put_cf(family(&self.0.db, cf)?, key, value),
                 Mutation::Delete(cf, key) => native.delete_cf(family(&self.0.db, cf)?, key),
-                Mutation::DeleteLogRange(start, end) => native.delete_range_cf(
-                    family(&self.0.db, Family::RaftLog)?, start, end,
-                ),
+                Mutation::DeleteLogRange(start, end) => {
+                    native.delete_range_cf(family(&self.0.db, Family::RaftLog)?, start, end)
+                }
             }
         }
         self.require_healthy()?;
         // Directory enumeration and stat may block on a slow disk. Finish
         // rollback preparation before sampling the selector/purge deadline.
-        let wal_before = writer.prepare(self.0.directory.path()).inspect_err(|_| self.quarantine())?;
+        let wal_before = writer
+            .prepare(self.0.directory.path())
+            .inspect_err(|_| self.quarantine())?;
         let options = synchronous_write_options();
         self.require_healthy()?;
         if before_write().is_err() {
@@ -372,7 +423,10 @@ impl GroupDb {
             // Quarantine readers immediately, before any blocking cleanup.
             self.quarantine();
             if let Err(rollback) = wal::rollback(self.0.directory.path(), &wal_before) {
-                return Err(GroupError::IoRollbackFailed { write: err, rollback });
+                return Err(GroupError::IoRollbackFailed {
+                    write: err,
+                    rollback,
+                });
             }
             return Err(GroupError::IoUncertain(err));
         }

@@ -161,16 +161,14 @@ fn actual_source_global_execution_anchor_requires_exact_owner_index_never_target
     assert_eq!(check("query", "owner", "inc", 3).unwrap(), Some(anchor));
     assert!(check("query", "owner", "inc", 2).unwrap().is_none());
     assert!(check("query", "other", "inc", 3).unwrap().is_none());
-    assert!(
-        check(
-            meta_protocol::root::anchor::ROOT_RECOVERY_EXECUTION_ID,
-            "owner",
-            "inc",
-            3
-        )
-        .unwrap()
-        .is_none()
-    );
+    assert!(check(
+        meta_protocol::root::anchor::ROOT_RECOVERY_EXECUTION_ID,
+        "owner",
+        "inc",
+        3
+    )
+    .unwrap()
+    .is_none());
     drop(db);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -307,8 +305,7 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
         ),
         baseline_applied_revision: 3,
     };
-    let member =
-        coordinator::mark_ready(&registered, &registered.fence, t(2), &baseline).unwrap();
+    let member = coordinator::mark_ready(&registered, &registered.fence, t(2), &baseline).unwrap();
     let cell = CoordinatorMembershipCell {
         member: member.clone(),
         enrollment: CoordinatorEnrollment {
@@ -354,8 +351,7 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
             };
             b.put(
                 Family::State,
-                &release::scope_recovery_qualified_key(1, &scope.stable_scope_id)
-                    .unwrap(),
+                &release::scope_recovery_qualified_key(1, &scope.stable_scope_id).unwrap(),
                 &q.encode().unwrap(),
             )
             .unwrap();
@@ -533,11 +529,11 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
     let source_key = state::receipt_key(1, &target.scope_id, &command.operation_id).unwrap();
     let source_raw = source_receipt.encode(32768).unwrap();
     use meta_protocol::{
-        object::{ImmutableObjectTarget, ObjectProvider},
         journal::acceptance::QueryJournalDraft,
         journal::command::{
             QueryJournalCommand, QueryJournalIntent, QueryJournalOutcome, QueryJournalReceipt,
         },
+        object::{ImmutableObjectTarget, ObjectProvider},
     };
     let intent = QueryJournalIntent::Reserve(QueryJournalDraft {
         owner: owner.clone(),
@@ -586,12 +582,13 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
             primary_sha256: [19; 32],
         },
     });
-    let journal_key =
-        state::receipt_key(1, &execution.scope_id, &journal.operation_id).unwrap();
+    let journal_key = state::receipt_key(1, &execution.scope_id, &journal.operation_id).unwrap();
     let journal_raw = journal_receipt.encode(32768).unwrap();
-    let jqkey =
-        meta_protocol::scope::recovery::release::scope_recovery_qualified_key(1, &execution.scope_id)
-            .unwrap();
+    let jqkey = meta_protocol::scope::recovery::release::scope_recovery_qualified_key(
+        1,
+        &execution.scope_id,
+    )
+    .unwrap();
     let original_jq = db
         .read_view()
         .unwrap()
@@ -692,19 +689,17 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
             view.read(Family::Auxiliary, &journal_key).unwrap(),
             Some(journal_raw)
         );
-        assert!(
-            view.read(
+        assert!(view
+            .read(
                 Family::State,
                 &meta_protocol::journal::acceptance::query_acceptance_key(1, "query").unwrap()
             )
             .unwrap()
-            .is_none()
-        );
-        assert!(
-            view.read(Family::State, &source_domain_budget_key(1).unwrap())
-                .unwrap()
-                .is_none()
-        );
+            .is_none());
+        assert!(view
+            .read(Family::State, &source_domain_budget_key(1).unwrap())
+            .unwrap()
+            .is_none());
     }
     let mut b = AtomicBatch::new(limits);
     b.put(Family::State, &qkey, &genuine).unwrap();
@@ -967,13 +962,13 @@ fn original_task_selection_preflight_fails_closed_without_exact_current_source_s
     use meta_protocol::{
         object::{ImmutableObjectRef, ObjectProvider},
         original_v2::pangrova::protocol::v2::{
-            AcceptedSourceSnapshotRef, CatalogExecutionBinding, ExecutionOwnerIdentity,
-            LanceWriteBinding, OriginalArrowInputAllocation, OriginalArrowInputTaskIssuance,
-            SecurityContext, TaskAdmissionSealRequest, TaskAttemptId, TaskExecutionOptions,
-            TaskRequest, WorkerExecutionIdentity, WriteOutputBinding, WriteTaskOptions,
-            write_output_binding::Binding,
+            write_output_binding::Binding, AcceptedSourceSnapshotRef, CatalogExecutionBinding,
+            ExecutionOwnerIdentity, LanceWriteBinding, OriginalArrowInputAllocation,
+            OriginalArrowInputTaskIssuance, SecurityContext, TaskAdmissionSealRequest,
+            TaskAttemptId, TaskExecutionOptions, TaskRequest, WorkerExecutionIdentity,
+            WriteOutputBinding, WriteTaskOptions,
         },
-        source::task::{OriginalTaskSelectionRequest, frames},
+        source::task::{frames, OriginalTaskSelectionRequest},
         source::transport::SourceTransportActor,
     };
     use sha2::{Digest, Sha256};

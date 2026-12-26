@@ -98,7 +98,8 @@ impl CommittedPeerResolver for RootPeerTransition {
             return Err(denied());
         }
         if let Some(current) = self.committed().await? {
-            return CommittedPeerResolver::resolve_peer(current, verified_leaf_sha256, target).await;
+            return CommittedPeerResolver::resolve_peer(current, verified_leaf_sha256, target)
+                .await;
         }
         let descriptor = &self.verified.manifest().descriptor;
         let peer = descriptor
@@ -119,7 +120,8 @@ impl CommittedPeerResolver for RootPeerTransition {
         // If genesis committed while reading the signed roster, discard
         // the old answer and resolve only actual current directory.
         if let Some(current) = self.committed().await? {
-            return CommittedPeerResolver::resolve_peer(current, verified_leaf_sha256, target).await;
+            return CommittedPeerResolver::resolve_peer(current, verified_leaf_sha256, target)
+                .await;
         }
         Ok(result)
     }

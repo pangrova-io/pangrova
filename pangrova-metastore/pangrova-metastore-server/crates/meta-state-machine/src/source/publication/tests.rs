@@ -2,7 +2,6 @@ use meta_protocol as protocol;
 #[path = "../../../../testing/source_actor.rs"]
 mod source_actor;
 use super::*;
-use source_actor::test_transport_actor;
 use meta_protocol::command::AnchorReceipt;
 use meta_protocol::source::acl::{
     DirectRoleAssignments, OriginalGrant, TenantAuthority, TenantMembership,
@@ -17,6 +16,7 @@ use meta_protocol::{
     source::catalog::CatalogMutationIntent, source::policy::CatalogConfigProviderPolicy,
     source::session::SqlProperties,
 };
+use source_actor::test_transport_actor;
 fn at(s: i64) -> InstantValue {
     InstantValue {
         epoch_second: s,
@@ -293,18 +293,13 @@ impl OriginalSource {
                 incarnation: "catalog-inc".into(),
                 revision: 2,
                 allowed_tenants: vec!["tenant".into()],
-                storage: Some(
-                    meta_protocol::source::catalog::CatalogStorageContract {
-                        provider: "lance".into(),
-                        revision: 1,
-                        s3:
-                            meta_protocol::source::catalog::RoutePolicy::RequireStandardBinding,
-                        oss:
-                            meta_protocol::source::catalog::RoutePolicy::RequireStandardBinding,
-                        other:
-                            meta_protocol::source::catalog::RoutePolicy::RequireStandardBinding,
-                    },
-                ),
+                storage: Some(meta_protocol::source::catalog::CatalogStorageContract {
+                    provider: "lance".into(),
+                    revision: 1,
+                    s3: meta_protocol::source::catalog::RoutePolicy::RequireStandardBinding,
+                    oss: meta_protocol::source::catalog::RoutePolicy::RequireStandardBinding,
+                    other: meta_protocol::source::catalog::RoutePolicy::RequireStandardBinding,
+                }),
                 content: ImmutableObjectRef {
                     provider: ObjectProvider::S3,
                     scope_sha256: [20; 32],
@@ -541,8 +536,8 @@ fn non_microsecond_accepted_source_clock_is_never_encoded() {
     assert!(c.validate().is_err());
     assert!(c.encode_payload(MAX_SOURCE_COMMAND_BYTES).is_err());
 }
-mod task_registration;
 mod stage;
+mod task_registration;
 fn revoke_command() -> SourceAuthorityCommand {
     command(
         SourceIntent::RevokeInsertRestrict(RevokeSourceIntent {

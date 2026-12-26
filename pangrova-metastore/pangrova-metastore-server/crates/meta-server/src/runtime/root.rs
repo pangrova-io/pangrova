@@ -1,12 +1,9 @@
 //! Root genesis, committed restart and activation of verified target groups.
-use super::{
-    end_after, fail,
-    remaining, startup_error, trust, HostMonitor, RunningHost,
-};
+use super::{end_after, fail, remaining, startup_error, trust, HostMonitor, RunningHost};
 use crate::{
     authority::{expected_membership, require_placement},
-    config::ValidatedHost,
     authority::{LocalRootAuthority, RootPeerTransition},
+    config::ValidatedHost,
 };
 use meta_raft::node::{PreparedGroup, RunningGroup};
 use meta_service::peer::{PeerNetworkFactory, PeerService};
@@ -89,7 +86,9 @@ impl BootstrappingHost {
                     RootBootstrapStatus::Pending if self.proposer.is_some() => {
                         // The one-use handle remains available only before
                         // actual proposal submission. Unknown is not retried.
-                        if let Ok(Err(error)) = timeout_at(end, self.propose_genesis_until(end)).await {
+                        if let Ok(Err(error)) =
+                            timeout_at(end, self.propose_genesis_until(end)).await
+                        {
                             last_error = Some(error.to_string())
                         }
                     }
@@ -120,7 +119,8 @@ impl BootstrappingHost {
     pub(crate) async fn propose_genesis(
         &mut self,
     ) -> io::Result<meta_protocol::command::TypedResponse> {
-        self.propose_genesis_until(end_after(self.operation_timeout)?).await
+        self.propose_genesis_until(end_after(self.operation_timeout)?)
+            .await
     }
 
     async fn propose_genesis_until(

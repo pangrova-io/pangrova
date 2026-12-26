@@ -104,10 +104,7 @@ mod tests {
         assert_eq!(invalid.checked_add_millis(0), Err(CodecError::Bounds));
         assert_eq!(invalid.validate_micros(), Err(CodecError::Bounds));
         for n in [-1, 0] {
-            assert_eq!(
-                crate::state::plus_millis(last, n),
-                Err(CodecError::Bounds)
-            );
+            assert_eq!(crate::state::plus_millis(last, n), Err(CodecError::Bounds));
         }
     }
 }

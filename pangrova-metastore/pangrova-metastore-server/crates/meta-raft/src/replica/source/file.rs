@@ -30,13 +30,18 @@ pub(crate) async fn read_file_registry(
         deadline,
         clock,
         move |inner, view, selected, applied, _, _, _| {
-            meta_state_machine::source::read_file_registry(view, selected.generation, applied, &query)
-                .inspect_err(|failure| {
-                    if failure.kind() == io::ErrorKind::InvalidData {
-                        inner.db.quarantine();
-                    }
-                })
-                .map(Some)
+            meta_state_machine::source::read_file_registry(
+                view,
+                selected.generation,
+                applied,
+                &query,
+            )
+            .inspect_err(|failure| {
+                if failure.kind() == io::ErrorKind::InvalidData {
+                    inner.db.quarantine();
+                }
+            })
+            .map(Some)
         },
     )
     .await

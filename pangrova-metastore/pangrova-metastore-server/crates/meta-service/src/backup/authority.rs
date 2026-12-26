@@ -65,8 +65,7 @@ impl BackupAuthorityService {
         absolute: InstantValue,
     ) -> Result<(ReadDeadline, Arc<meta_raft::replica::OperationClock>), Status> {
         let deadline = ReadDeadline::for_request(self.clock.as_ref(), absolute).map_err(status)?;
-        let clock =
-            meta_raft::replica::OperationClock::tracking(self.clock.clone(), deadline);
+        let clock = meta_raft::replica::OperationClock::tracking(self.clock.clone(), deadline);
         Ok((deadline, clock))
     }
 }

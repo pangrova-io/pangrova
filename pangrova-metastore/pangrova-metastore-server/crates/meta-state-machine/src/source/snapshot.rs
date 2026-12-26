@@ -1,661 +1,2085 @@
 //! Original source/security snapshot closure. Each record links to exact
 //! selected canonical records from the same inactive/pinned generation.
 //! No provider IO, current ACL replay override, or compatibility row parser.
-use std::{collections::{BTreeMap,BTreeSet},io};
 use meta_protocol::{
- command::InstantValue,
- root::directory::{self,RootActorEnrollment,RootActorRole,RootActorProcess,SECURITY_SOURCE_PUBLICATION_SCOPE},
- source::acl::{AclCell,AclIdentity},
- source::publication::{self as source,SourceCell,SourceIdentity,SourceRelativeRecord,SourceRelativeValue,WriteState,NativeWriteFinalization},
- source::session::{self as sql,SqlSessionCell},
- source::catalog::{self as catalog,CatalogCell},
- managed::format::{ManagedFormat,ManagedFormatHead,ManagedFormatIdentity,ManagedFormatJournalPhase,NativeNameIndex,PaimonReferenceRevision},
+    command::InstantValue,
+    managed::format::{
+        ManagedFormat, ManagedFormatHead, ManagedFormatIdentity, ManagedFormatJournalPhase,
+        NativeNameIndex, PaimonReferenceRevision,
+    },
+    root::directory::{
+        self, RootActorEnrollment, RootActorProcess, RootActorRole,
+        SECURITY_SOURCE_PUBLICATION_SCOPE,
+    },
+    source::acl::{AclCell, AclIdentity},
+    source::catalog::{self as catalog, CatalogCell},
+    source::publication::{
+        self as source, NativeWriteFinalization, SourceCell, SourceIdentity, SourceRelativeRecord,
+        SourceRelativeValue, WriteState,
+    },
+    source::session::{self as sql, SqlSessionCell},
 };
-use meta_storage::{ReadView,Family};
-fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
-fn original_native_phase_precedes_revocation(active:bool,revision:u64,at:meta_protocol::storage::PersistedLogId)->bool{active||revision>at.index}
+use meta_storage::{Family, ReadView};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
+fn err(e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(e.to_string())
+}
+fn original_native_phase_precedes_revocation(
+    active: bool,
+    revision: u64,
+    at: meta_protocol::storage::PersistedLogId,
+) -> bool {
+    active || revision > at.index
+}
 /// All per-record checks are bounded independently. Global uniqueness and
 /// grant-child index equality are streamed separately by the aggregate below.
-pub struct SourceSnapshotContext<'a,'b>{
- view:&'a ReadView<'b>,generation:u64,applied:u64,applied_log:meta_protocol::storage::PersistedLogId,clock:InstantValue,provider:&'a rustls::crypto::CryptoProvider,
- remaining_records:usize,remaining_bytes:usize,
- catalog_provider:Option<meta_protocol::source::policy::CatalogConfigProviderPolicy>,
- catalog_acceptance:Option<[u8;32]>,
+pub struct SourceSnapshotContext<'a, 'b> {
+    view: &'a ReadView<'b>,
+    generation: u64,
+    applied: u64,
+    applied_log: meta_protocol::storage::PersistedLogId,
+    clock: InstantValue,
+    provider: &'a rustls::crypto::CryptoProvider,
+    remaining_records: usize,
+    remaining_bytes: usize,
+    catalog_provider: Option<meta_protocol::source::policy::CatalogConfigProviderPolicy>,
+    catalog_acceptance: Option<[u8; 32]>,
 }
-impl<'a,'b> SourceSnapshotContext<'a,'b>{
- pub fn new(view:&'a ReadView<'b>,generation:u64,applied:meta_protocol::storage::PersistedLogId,clock:InstantValue,provider:&'a rustls::crypto::CryptoProvider,records:usize,bytes:usize)->io::Result<Self>{
-  if generation==0||applied.index==0||records==0||bytes==0{return Err(err("source snapshot proof bounds"))}
-  clock.validate().map_err(err)?;Ok(Self{view,generation,applied:applied.index,applied_log:applied,clock,provider,remaining_records:records,remaining_bytes:bytes,catalog_provider:None,catalog_acceptance:None})
- }
- fn optional_raw(&mut self,key:&[u8])->io::Result<Option<Vec<u8>>>{
-  self.remaining_records=self.remaining_records.checked_sub(1).ok_or_else(||err("source snapshot reference count exhausted"))?;
-  let raw=self.view.read(Family::State,key).map_err(err)?;
-  self.remaining_bytes=self.remaining_bytes.checked_sub(key.len()).and_then(|n|n.checked_sub(raw.as_ref().map_or(0,Vec::len))).ok_or_else(||err("source snapshot reference bytes exhausted"))?;Ok(raw)
- }
- fn raw(&mut self,key:&[u8])->io::Result<Vec<u8>>{self.optional_raw(key)?.ok_or_else(||err("source snapshot missing referenced primary"))}
- fn optional_related(&mut self,key:Vec<u8>)->io::Result<Option<SourceRelativeValue>>{
-  let Some(raw)=self.optional_raw(&key)?else{return Ok(None)};
-  let v=source::validate_source_relative_record(false,key.get(9..).ok_or_else(||err("invalid source relative key"))?,&raw).map_err(err)?;
-  if v.revision>self.applied||v.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE{return Err(err("source snapshot related record outside selected boundary"))}Ok(Some(v.value))
- }
- fn related(&mut self,key:Vec<u8>)->io::Result<SourceRelativeValue>{self.optional_related(key)?.ok_or_else(||err("source snapshot missing referenced primary"))}
- fn acl(&mut self,id:AclIdentity)->io::Result<AclCell>{
-  let SourceRelativeValue::Acl(v)=self.related(id.key(self.generation).map_err(err)?)?else{return Err(err("source snapshot ACL kind mismatch"))};Ok(v)
- }
- fn session(&mut self,key:Vec<u8>)->io::Result<SqlSessionCell>{
-  let SourceRelativeValue::Session(v)=self.related(key)?else{return Err(err("source snapshot session kind mismatch"))};Ok(v)
- }
- fn source(&mut self,key:Vec<u8>)->io::Result<SourceCell>{
-  let SourceRelativeValue::Source(v)=self.related(key)?else{return Err(err("source snapshot publication kind mismatch"))};Ok(v)
- }
- fn require_catalog_configuration(&mut self,c:Option<&catalog::CatalogDescriptor>)->io::Result<()>{
-  if self.catalog_provider.is_none(){
-   use meta_protocol::{source::policy::{SourceScopePolicy,source_scope_policy_key},source::qualification::{InstallCatalogConfigQualification,catalog_config_qualification_key}};
-   let policy_key=source_scope_policy_key(self.generation).map_err(err)?;
-   let qualifier_key=catalog_config_qualification_key(self.generation).map_err(err)?;
-   let(policy_revision,policy)=SourceScopePolicy::decode(&self.raw(&policy_key)?).map_err(err)?;
-   let(qualifier_revision,qualifier)=InstallCatalogConfigQualification::decode(&self.raw(&qualifier_key)?).map_err(err)?;
-   if policy_revision>self.applied||qualifier_revision>self.applied{return Err(err("future catalog configuration qualification"))}
-   self.catalog_acceptance=Some(qualifier.verify(&policy,self.provider).map_err(err)?);
-   self.catalog_provider=Some(policy.catalog_config_provider);
-  }
-  if let Some(c)=c{self.catalog_provider.as_ref().ok_or_else(||err("missing catalog provider"))?.require_descriptor(c).map_err(err)?;}
-  Ok(())
- }
- fn catalog_revision(&mut self,identity:&SourceIdentity)->io::Result<()>{
-  let SourceRelativeValue::Catalog(CatalogCell::Revision(c))=self.related(catalog::catalog_revision_key(self.generation,
-    &identity.table.catalog,&identity.deployment_incarnation,identity.deployment_revision).map_err(err)?)?else{return Err(err("source snapshot missing immutable catalog revision"))};
-  self.require_catalog_configuration(Some(&c))?;c.require_lance_source(&identity.table,&identity.deployment_incarnation,identity.deployment_revision,&identity.dataset_uri).map_err(err)
- }
- fn native_historical_actor(&mut self,actor:&meta_protocol::managed::slots::NativeSlotActor,at:meta_protocol::storage::PersistedLogId)->io::Result<RootActorEnrollment>{
-  use sha2::{Digest,Sha256};
-  let raw=self.raw(&directory::actor_enrollment_key(self.generation,actor.certificate_sha256).map_err(err)?)?;
-  let(revision,enrollment)=RootActorEnrollment::decode(&raw).map_err(err)?;
-  let expected=RootActorProcess::for_actor(&enrollment).map_err(err)?;
-  let process_raw=self.raw(&expected.key(self.generation).map_err(err)?)?;
-  let(process_revision,process)=RootActorProcess::decode(&process_raw).map_err(err)?;
-  if revision>self.applied||revision<actor.enrollment_revision||actor.enrollment_revision>at.index||!original_native_phase_precedes_revocation(enrollment.active,revision,at)||
-   enrollment.certificate_sha256!=actor.certificate_sha256||process_revision!=actor.enrollment_revision||process_revision>revision||process!=expected||
-   <[u8;32]>::from(Sha256::digest(&process_raw))!=actor.permanent_process_sha256{return Err(err("native historical actor/process evidence differs"))}
-  Ok(enrollment)
- }
- fn native_slot_actor_history(&mut self,write:&meta_protocol::managed::format::ManagedFormatWrite,slot:&meta_protocol::managed::slots::NativeSlot)->io::Result<()>{
-  use meta_protocol::managed::slots::NativeSlotPhase;
-  let(start,admission,ack,verified)=match &slot.phase{
-   NativeSlotPhase::Reserved=>return Ok(()),NativeSlotPhase::Started(v)=>(v,None,None,None),
-   NativeSlotPhase::Admitted(v)=>(&v.start,Some(v),None,None),
-   NativeSlotPhase::Acknowledged(v)=>(&v.admission.start,Some(&v.admission),Some(v),None),
-   NativeSlotPhase::Verified(v)=>(&v.ack.admission.start,Some(&v.ack.admission),Some(&v.ack),Some(v)),
-  };
-  let producer=self.native_historical_actor(&start.actor,start.at)?;
-  if producer.role!=RootActorRole::Coordinator||producer.logical_id!=write.owner.owner_id||producer.process_incarnation!=write.owner.owner_incarnation{return Err(err("native original START historical owner differs"))}
-  let provider=if let Some(a)=admission{Some(self.native_historical_actor(&a.provider,a.at)?)}else{None};
-  if let Some(a)=ack{self.native_historical_actor(&a.admission.provider,a.at)?;}
-  if let Some(v)=verified{
-   let observer=self.native_historical_actor(&v.observer,v.at)?;
-   if observer.process_incarnation==producer.process_incarnation||provider.as_ref().is_some_and(|p|p.process_incarnation==observer.process_incarnation){return Err(err("native independent observer physical process differs"))}
-  }Ok(())
- }
- fn managed_head(&mut self,id:&ManagedFormatIdentity,format:ManagedFormat)->io::Result<ManagedFormatHead>{
-  let key=source::source_head_identity_key(self.generation,&id.table,&id.deployment_incarnation).map_err(err)?;
-  let head=match self.source(key)?{SourceCell::IcebergHead(v)=>ManagedFormatHead::Iceberg(*v),SourceCell::PaimonHead(v)=>ManagedFormatHead::Paimon(*v),_=>return Err(err("managed format head kind differs"))};
-  if head.format()!=format||head.identity()!=id{return Err(err("managed format head identity differs"))}Ok(head)
- }
- fn managed_identity(&mut self,id:&ManagedFormatIdentity,format:ManagedFormat)->io::Result<()>{
-  let SourceRelativeValue::Catalog(CatalogCell::Revision(c))=self.related(catalog::catalog_revision_key(self.generation,&id.table.catalog,&id.deployment_incarnation,id.deployment_revision).map_err(err)?)?else{return Err(err("managed format missing immutable catalog revision"))};
-  self.require_catalog_configuration(Some(&c))?;id.require_catalog_projection(format,&c).map_err(err)
- }
- fn managed_indexes(&mut self,id:&ManagedFormatIdentity,format:ManagedFormat)->io::Result<()>{
-  self.managed_identity(id,format)?;
-  for expected in NativeNameIndex::for_head(id,format).map_err(err)?{
-   let SourceCell::NativeNameIndex(actual)=self.source(source::native_name_index_key(self.generation,&expected).map_err(err)?)?else{return Err(err("managed format missing original native uniqueness index"))};
-   if actual!=expected{return Err(err("native uniqueness index differs"))}
-  }Ok(())
- }
- pub fn check(&mut self,record:&SourceRelativeRecord)->io::Result<()>{
-  if record.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE||record.revision>self.applied{return Err(err("source snapshot scope/revision mismatch"))}
-  // No actual original native external provider qualification has been
-  // installed in this source-only batch. A checksum-valid isolated head,
-  // journal or derived index must not bypass the denied global custody row.
-  if matches!(&record.value,SourceRelativeValue::Source(SourceCell::IcebergHead(_)|SourceCell::PaimonHead(_)|SourceCell::NativeNameIndex(_)|SourceCell::ManagedFormatJournal(_)|SourceCell::NativeNameCustody(_))){return Err(err("managed native authority requires qualified original SDK and external recovery proof"))}
-  match &record.value{
-   SourceRelativeValue::Budget(b)=>{
-    self.require_catalog_configuration(None)?;
-    let key=meta_protocol::source::policy::source_scope_policy_key(self.generation).map_err(err)?;
-    let raw=self.raw(&key)?;
-    let(revision,policy)=meta_protocol::source::policy::SourceScopePolicy::decode(&raw).map_err(err)?;
-    if revision>self.applied||b.max_records!=policy.maximum_records||b.max_bytes!=policy.maximum_bytes||
-       b.max_catalog_records!=policy.catalog_baseline_max_records||b.max_catalog_bytes!=policy.catalog_baseline_max_bytes{
-        return Err(err("source snapshot domain budget differs from exact committed scope policy"))
+impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
+    pub fn new(
+        view: &'a ReadView<'b>,
+        generation: u64,
+        applied: meta_protocol::storage::PersistedLogId,
+        clock: InstantValue,
+        provider: &'a rustls::crypto::CryptoProvider,
+        records: usize,
+        bytes: usize,
+    ) -> io::Result<Self> {
+        if generation == 0 || applied.index == 0 || records == 0 || bytes == 0 {
+            return Err(err("source snapshot proof bounds"));
+        }
+        clock.validate().map_err(err)?;
+        Ok(Self {
+            view,
+            generation,
+            applied: applied.index,
+            applied_log: applied,
+            clock,
+            provider,
+            remaining_records: records,
+            remaining_bytes: bytes,
+            catalog_provider: None,
+            catalog_acceptance: None,
+        })
     }
-   },
-   SourceRelativeValue::Acl(cell)=>match cell{
-    AclCell::AuthorizationRevision(_)|AclCell::GrantChildren(_)|AclCell::RoleGrants(_)=>{},
-    AclCell::Tenant(t)=>{
-     let SqlSessionCell::TenantRoster(roster)=self.session(sql::sql_tenant_roster_key(self.generation,&t.tenant).map_err(err)?)?else{return Err(err("source tenant missing exact SQL session roster"))};
-     roster.require_tenant(&t.tenant).map_err(err)?;
-    },
-    AclCell::Membership(m)=>{self.acl(AclIdentity::Tenant(m.tenant.clone()))?;},
-    AclCell::DirectRoles(r)=>{for role in &r.roles{self.acl(AclIdentity::RoleGrants(role.clone()))?;}},
-   },
-   SourceRelativeValue::Session(cell)=>match cell{
-    SqlSessionCell::Head(h)=>{
-     let SqlSessionCell::Revision(r)=self.session(sql::sql_revision_key(self.generation,h.session_id,h.current_revision).map_err(err)?)?else{return Err(err("session head missing current revision"))};
-     let SqlSessionCell::OpenIndex(i)=self.session(sql::sql_open_index_key(self.generation,&h.owner,&h.open_key_sha256).map_err(err)?)?else{return Err(err("session head missing exact open index"))};
-     let SqlSessionCell::TenantRoster(roster)=self.session(sql::sql_tenant_roster_key(self.generation,&h.owner.tenant).map_err(err)?)?else{return Err(err("session head missing original tenant roster"))};
-     self.acl(AclIdentity::Tenant(h.owner.tenant.clone()))?;
-     roster.require_tenant(&h.owner.tenant).map_err(err)?;
-     let member=roster.active.iter().find(|m|m.session_id==h.session_id);
-     if r.revision!=h.current_revision||i.owner!=h.owner||i.key_sha256!=h.open_key_sha256||i.session_id!=h.session_id
-       ||member.is_some_and(|m|m.require_head(&h).is_err())
-       ||(h.closed_at.is_none()&&h.expires_at>self.clock&&member.is_none()){return Err(err("session head/index/roster mismatch"))}
-    },
-    SqlSessionCell::Revision(r)=>{
-     let SqlSessionCell::Head(h)=self.session(sql::sql_head_key(self.generation,r.session_id).map_err(err)?)?else{return Err(err("session revision missing head"))};
-     if r.revision>h.current_revision{return Err(err("session revision beyond current head"))}
-     if r.revision>0{self.session(sql::sql_revision_key(self.generation,r.session_id,r.revision-1).map_err(err)?)?;}
-    },
-    SqlSessionCell::OpenIndex(i)=>{
-     let SqlSessionCell::Head(h)=self.session(sql::sql_head_key(self.generation,i.session_id).map_err(err)?)?else{return Err(err("session open index missing head"))};
-     if h.owner!=i.owner||h.open_key_sha256!=i.key_sha256{return Err(err("session open index identity mismatch"))}
-    },
-    SqlSessionCell::TenantRoster(r)=>{
-     let mut counts=BTreeMap::<[u8;32],usize>::new();
-     for m in &r.active{
-      let SqlSessionCell::Head(h)=self.session(sql::sql_head_key(self.generation,m.session_id).map_err(err)?)?else{return Err(err("session roster member missing head"))};
-      self.acl(AclIdentity::Tenant(h.owner.tenant.clone()))?;
-      r.require_tenant(&h.owner.tenant).map_err(err)?;m.require_head(&h).map_err(err)?;
-      if m.expires_at>self.clock{let n=counts.entry(m.principal_sha256).or_default();*n+=1;if *n>8{return Err(err("session principal quota exceeded"))}}
-     }
-    },
-   },
-   SourceRelativeValue::Admission(a)=>{
-    let SqlSessionCell::Head(h)=self.session(sql::sql_head_key(self.generation,a.session_id).map_err(err)?)?else{return Err(err("query admission missing session head"))};
-    self.session(sql::sql_revision_key(self.generation,a.session_id,a.session_revision).map_err(err)?)?;
-    if h.owner!=a.owner||a.session_revision>h.current_revision||a.admitted_at<h.opened_at||a.expires_at>h.expires_at
-       ||h.closed_at.is_some_and(|closed|closed<a.admitted_at){return Err(err("query admission original selected session mismatch"))}
-   },
-   SourceRelativeValue::Subject(s)=>{
-    let admission_key=sql::sql_query_admission_key(self.generation,&s.query_operation_id).map_err(err)?;
-    let admission_raw=self.raw(&admission_key)?;let admission=source::validate_source_relative_record(false,&admission_key[9..],&admission_raw).map_err(err)?;
-    if admission.revision>=record.revision{return Err(err("subject predates original query admission"))}
-    let SourceRelativeValue::Admission(a)=admission.value else{return Err(err("subject missing original query admission"))};
-    let original=a.evidence().map_err(err)?;
-    let raw=self.raw(&directory::actor_enrollment_key(self.generation,s.issuer_certificate_sha256).map_err(err)?)?;
-    let(revision,issuer)=RootActorEnrollment::decode(&raw).map_err(err)?;
-    let process=RootActorProcess::for_actor(&issuer).map_err(err)?;
-    let(pr,index)=RootActorProcess::decode(&self.raw(&process.key(self.generation).map_err(err)?)?).map_err(err)?;
-    // Historical admitted subject remains valid evidence when the original
-    // issuer is revoked; current use still rechecks the active issuer.
-    if revision>self.applied||revision<s.issuer_enrollment_revision||pr!=s.issuer_enrollment_revision||pr>=record.revision||index!=process||(if issuer.active {revision!=pr}else{revision<=record.revision})
-      ||issuer.certificate_sha256!=s.issuer_certificate_sha256||issuer.role!=RootActorRole::AuthenticationIssuer
-      ||original.tenant!=s.tenant||original.principal!=s.principal||original.session_id!=s.session_id||original.session_revision!=s.session_revision
-      ||original.admitted_at!=s.admitted_at||s.expires_at>original.expires_at||s.original_query_admission_sha256!=original.original_query_admission_sha256{
-      return Err(err("subject historical original admission/issuer mismatch"))
+    fn optional_raw(&mut self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        self.remaining_records = self
+            .remaining_records
+            .checked_sub(1)
+            .ok_or_else(|| err("source snapshot reference count exhausted"))?;
+        let raw = self.view.read(Family::State, key).map_err(err)?;
+        self.remaining_bytes = self
+            .remaining_bytes
+            .checked_sub(key.len())
+            .and_then(|n| n.checked_sub(raw.as_ref().map_or(0, Vec::len)))
+            .ok_or_else(|| err("source snapshot reference bytes exhausted"))?;
+        Ok(raw)
     }
-   },
-   SourceRelativeValue::Catalog(CatalogCell::Current(c))=>{
-    self.require_catalog_configuration(Some(c))?;
-    let SourceRelativeValue::Catalog(CatalogCell::Revision(r))=self.related(catalog::catalog_revision_key(self.generation,&c.name,&c.incarnation,c.revision).map_err(err)?)?else{return Err(err("catalog current missing exact immutable revision"))};
-    if &r!=c{return Err(err("catalog current differs from immutable revision"))}
-   },
-   SourceRelativeValue::Catalog(CatalogCell::Revision(c))=>{self.require_catalog_configuration(Some(c))?;},
-   SourceRelativeValue::Catalog(CatalogCell::ConfigTransfer(p))=>{
-    self.require_catalog_configuration(None)?;
-    let current_policy=self.catalog_provider.as_ref().ok_or_else(||err("missing catalog provider"))?;
-    current_policy.require_draft(&p.draft).map_err(err)?;
-    if current_policy.commitment().map_err(err)?!=p.provider_policy_sha256||self.catalog_acceptance!=Some(p.provider_acceptance_sha256){
-      return Err(err("catalog pending original provider qualification mismatch"))
+    fn raw(&mut self, key: &[u8]) -> io::Result<Vec<u8>> {
+        self.optional_raw(key)?
+            .ok_or_else(|| err("source snapshot missing referenced primary"))
     }
-    let subject_key=meta_protocol::source::subject::source_subject_key(self.generation,&p.query_operation_id).map_err(err)?;
-    let subject_raw=self.raw(&subject_key)?;let subject=source::validate_source_relative_record(false,&subject_key[9..],&subject_raw).map_err(err)?;
-    if subject.revision>=p.reserved_at.index||p.owner.coordinator_enrollment_revision>=p.reserved_at.index{return Err(err("catalog reserve before original subject or owner"))}
-    let SourceRelativeValue::Subject(s)=subject.value else{return Err(err("catalog preparation missing original subject"))};
-    let draft_intent=catalog::CatalogMutationIntent{query_operation_id:p.query_operation_id.clone(),owner:p.owner.clone(),tenant:s.tenant.clone(),actor_principal:s.principal.clone(),
-      subject_attestation_sha256:p.subject_sha256,expected_previous_sha256:p.expected_previous_sha256,action:catalog::CatalogMutation::Reserve(p.draft.clone())};
-    if s.commitment().map_err(err)?!=p.subject_sha256||s.statement_sha256!=draft_intent.statement_sha256(&p.query_operation_id).map_err(err)?{return Err(err("catalog preparation subject mismatch"))}
-    p.owner.require_query(&p.query_operation_id).map_err(err)?;
-    let raw=self.raw(&directory::actor_enrollment_key(self.generation,p.owner.coordinator_certificate_sha256).map_err(err)?)?;
-    let(revision,enrollment)=RootActorEnrollment::decode(&raw).map_err(err)?;
-    let process=RootActorProcess::for_actor(&enrollment).map_err(err)?;
-    let raw=self.raw(&process.key(self.generation).map_err(err)?)?;
-    let(process_revision,selected_process)=RootActorProcess::decode(&raw).map_err(err)?;
-    let live_cut=p.cuts.verified_cut().or(p.cuts.start_cut());
-    let owner_effect=live_cut.map_or(record.revision,|v|v.index);
-    p.require_at(self.applied_log).map_err(err)?;
-    if revision>self.applied||p.owner.coordinator_enrollment_revision>owner_effect||process_revision!=p.owner.coordinator_enrollment_revision||process!=selected_process
-      ||enrollment.active&&revision!=process_revision||!enrollment.active&&revision<=owner_effect||
-      enrollment.certificate_sha256!=p.owner.coordinator_certificate_sha256||enrollment.role!=RootActorRole::Coordinator||
-      enrollment.logical_id!=p.owner.owner_id||enrollment.process_incarnation!=p.owner.owner_incarnation{
-      return Err(err("catalog pending original DDL owner historical custody mismatch"))
+    fn optional_related(&mut self, key: Vec<u8>) -> io::Result<Option<SourceRelativeValue>> {
+        let Some(raw) = self.optional_raw(&key)? else {
+            return Ok(None);
+        };
+        let v = source::validate_source_relative_record(
+            false,
+            key.get(9..)
+                .ok_or_else(|| err("invalid source relative key"))?,
+            &raw,
+        )
+        .map_err(err)?;
+        if v.revision > self.applied || v.scope_id != SECURITY_SOURCE_PUBLICATION_SCOPE {
+            return Err(err(
+                "source snapshot related record outside selected boundary",
+            ));
+        }
+        Ok(Some(v.value))
     }
-    for cut in [p.cuts.start_cut(),live_cut].into_iter().flatten(){
-     meta_protocol::object::transfer::require_historical_actor(cut,self.applied_log,p.owner.coordinator_enrollment_revision,RootActorRole::Coordinator,p.owner.coordinator_certificate_sha256,revision,&enrollment,process_revision,&selected_process).map_err(err)?;
+    fn related(&mut self, key: Vec<u8>) -> io::Result<SourceRelativeValue> {
+        self.optional_related(key)?
+            .ok_or_else(|| err("source snapshot missing referenced primary"))
     }
-    for (actor,cut) in [(&p.start_actor,p.cuts.start_cut()),(&p.start_actor,p.cuts.ack_cut()),(&p.verified_actor,p.cuts.verified_cut())]{
-     if let Some(cut)=cut{
-      let actor=actor.as_ref().ok_or_else(||err("catalog original phase actor absent"))?;
-      let raw=self.raw(&directory::actor_enrollment_key(self.generation,actor.certificate_sha256).map_err(err)?)?;
-      let(revision,enrollment)=RootActorEnrollment::decode(&raw).map_err(err)?;
-      let process=RootActorProcess::for_actor(&enrollment).map_err(err)?;
-      let(process_revision,selected_process)=RootActorProcess::decode(&self.raw(&process.key(self.generation).map_err(err)?)?).map_err(err)?;
-      meta_protocol::object::transfer::require_historical_actor(cut,self.applied_log,actor.enrollment_revision,RootActorRole::CatalogConfigProvider,actor.certificate_sha256,revision,&enrollment,process_revision,&selected_process).map_err(err)?;
-     }
+    fn acl(&mut self, id: AclIdentity) -> io::Result<AclCell> {
+        let SourceRelativeValue::Acl(v) = self.related(id.key(self.generation).map_err(err)?)?
+        else {
+            return Err(err("source snapshot ACL kind mismatch"));
+        };
+        Ok(v)
     }
-   },
-   SourceRelativeValue::Source(SourceCell::IcebergHead(h))=>{self.managed_indexes(&h.identity,ManagedFormat::Iceberg)?;},
-   SourceRelativeValue::Source(SourceCell::PaimonHead(h))=>{self.managed_indexes(&h.identity,ManagedFormat::Paimon)?;},
-   SourceRelativeValue::Source(SourceCell::NativeNameIndex(i))=>{
-    let format=i.format();let h=self.managed_head(&i.identity,format)?;
-    i.require_head(h.identity(),h.format()).map_err(err)?;
-   },
-   SourceRelativeValue::Source(SourceCell::NativeNameCustody(_))=>return Err(err("native global name custody requires qualified original provider closure")),
-   SourceRelativeValue::Source(SourceCell::ManagedFormatJournal(j))=>{
-    let w=&j.write;self.managed_identity(&w.identity,w.format)?;
-    let head=self.managed_head(&w.identity,w.format)?;
-    if j.current_applied().index!=record.revision||w.base_head_revision>head.revision(){return Err(err("managed format journal revision/head mismatch"))}
-    let SourceRelativeValue::Admission(a)=self.related(sql::sql_query_admission_key(self.generation,w.owner.execution_id.as_bytes()).map_err(err)?)?else{return Err(err("managed format journal missing original query admission"))};
-    if a.commitment().map_err(err)?!=w.query_admission_sha256{return Err(err("managed format query admission mismatch"))}
-    let SourceRelativeValue::Subject(subject)=self.related(meta_protocol::source::subject::source_subject_key(self.generation,w.owner.execution_id.as_bytes()).map_err(err)?)?else{return Err(err("managed format journal missing exact subject"))};
-    if subject.commitment().map_err(err)?!=w.subject_attestation_sha256||subject.principal!=w.principal||subject.tenant!=w.identity.table.tenant{return Err(err("managed format historical subject mismatch"))}
-    let raw=self.raw(&directory::actor_enrollment_key(self.generation,w.owner.coordinator_certificate_sha256).map_err(err)?)?;
-    let (actor_revision,actor)=RootActorEnrollment::decode(&raw).map_err(err)?;
-    let process=RootActorProcess::for_actor(&actor).map_err(err)?;
-    let (process_revision,actual_process)=RootActorProcess::decode(&self.raw(&process.key(self.generation).map_err(err)?)?).map_err(err)?;
-    if actor_revision>self.applied||actor_revision<w.owner.coordinator_enrollment_revision||actor.certificate_sha256!=w.owner.coordinator_certificate_sha256||actor.role!=RootActorRole::Coordinator||actor.logical_id!=w.owner.owner_id||actor.process_incarnation!=w.owner.owner_incarnation||process_revision>actor_revision||actual_process!=process{return Err(err("managed format journal historical coordinator mismatch"))}
-    if let ManagedFormatJournalPhase::Staging{window,fold,changed_at}=&j.phase{
-      window.validate(w).map_err(err)?;
-      if window.checkpoint.completed_at.is_some_and(|at|!at.at_or_before(*changed_at))||window.active.iter().any(|s|!s.current_applied().at_or_before(*changed_at)){return Err(err("managed active slot beyond selected applied cut"))}
-      for slot in &window.active{self.native_slot_actor_history(w,slot)?;}
-      if let Some(fold)=fold{let mut raw=Vec::new();fold.append(&mut raw,w,window).map_err(err)?;if !fold.begun_at.at_or_before(*changed_at)||fold.last_confirmed.is_some_and(|at|!at.at_or_before(*changed_at))||fold.pending_page.as_ref().is_some_and(|s|!s.current_applied().at_or_before(*changed_at)){return Err(err("managed fold checkpoint beyond selected applied cut"))}if let Some(slot)=&fold.pending_page{self.native_slot_actor_history(w,slot)?;}}
+    fn session(&mut self, key: Vec<u8>) -> io::Result<SqlSessionCell> {
+        let SourceRelativeValue::Session(v) = self.related(key)? else {
+            return Err(err("source snapshot session kind mismatch"));
+        };
+        Ok(v)
     }
-    if let ManagedFormatJournalPhase::Prepared(preparation)|ManagedFormatJournalPhase::Accepted{preparation,..}=&j.phase{
-      let producer=self.native_historical_actor(&preparation.producer,preparation.prepared_at)?;
-      let observer=self.native_historical_actor(&preparation.observer,preparation.prepared_at)?;
-      if producer.role!=RootActorRole::Coordinator||producer.logical_id!=w.owner.owner_id||producer.process_incarnation!=w.owner.owner_incarnation||observer.process_incarnation==producer.process_incarnation{return Err(err("native original SDK preparation historical process differs"))}
+    fn source(&mut self, key: Vec<u8>) -> io::Result<SourceCell> {
+        let SourceRelativeValue::Source(v) = self.related(key)? else {
+            return Err(err("source snapshot publication kind mismatch"));
+        };
+        Ok(v)
     }
-    if let ManagedFormatJournalPhase::Accepted{head_sha256,preparation,published_reference,..}=&j.phase{
-      let next=w.base_head_revision.checked_add(1).ok_or_else(||err("managed head revision overflow"))?;
-      if head.revision()<next{return Err(err("managed accepted journal beyond current head"))}
-      if head.revision()==next{if head.commitment().map_err(err)?!=*head_sha256{return Err(err("managed accepted journal/current pointer mismatch"))}preparation.require_published_head(w,&head,*published_reference).map_err(err)?;}
+    fn require_catalog_configuration(
+        &mut self,
+        c: Option<&catalog::CatalogDescriptor>,
+    ) -> io::Result<()> {
+        if self.catalog_provider.is_none() {
+            use meta_protocol::{
+                source::policy::{source_scope_policy_key, SourceScopePolicy},
+                source::qualification::{
+                    catalog_config_qualification_key, InstallCatalogConfigQualification,
+                },
+            };
+            let policy_key = source_scope_policy_key(self.generation).map_err(err)?;
+            let qualifier_key = catalog_config_qualification_key(self.generation).map_err(err)?;
+            let (policy_revision, policy) =
+                SourceScopePolicy::decode(&self.raw(&policy_key)?).map_err(err)?;
+            let (qualifier_revision, qualifier) =
+                InstallCatalogConfigQualification::decode(&self.raw(&qualifier_key)?)
+                    .map_err(err)?;
+            if policy_revision > self.applied || qualifier_revision > self.applied {
+                return Err(err("future catalog configuration qualification"));
+            }
+            self.catalog_acceptance = Some(qualifier.verify(&policy, self.provider).map_err(err)?);
+            self.catalog_provider = Some(policy.catalog_config_provider);
+        }
+        if let Some(c) = c {
+            self.catalog_provider
+                .as_ref()
+                .ok_or_else(|| err("missing catalog provider"))?
+                .require_descriptor(c)
+                .map_err(err)?;
+        }
+        Ok(())
     }
-   },
-   SourceRelativeValue::Source(SourceCell::ManagedIcebergNamespace(n))=>{
-    let _=n;
-   },
-   SourceRelativeValue::Source(SourceCell::ManagedIcebergTable(t))=>{
-    let key=meta_protocol::managed::iceberg::namespace_key(self.generation,&t.tenant,&t.catalog,&t.namespace).map_err(err)?;
-    let SourceCell::ManagedIcebergNamespace(namespace)=self.source(key)?else{return Err(err("managed Iceberg table lacks selected namespace binding"))};
-    if namespace.tenant!=t.tenant||namespace.catalog!=t.catalog||namespace.namespace!=t.namespace{return Err(err("managed Iceberg table namespace differs from selected binding"))}
-   },
-   SourceRelativeValue::Source(SourceCell::Head(h))=>{
-    self.catalog_revision(&h.source)?;
-    if let Some(root)=&h.accepted{
-     let SourceCell::Reservation(r)=self.source(source::original_reservation_key(self.generation,&root.membership_id).map_err(err)?)?else{return Err(err("source head missing original accepted reservation"))};
-     if r.state!=WriteState::Accepted||!same_source(&r.source,&h.source)||&r.candidate!=root{return Err(err("source head differs from original accepted root"))}
+    fn catalog_revision(&mut self, identity: &SourceIdentity) -> io::Result<()> {
+        let SourceRelativeValue::Catalog(CatalogCell::Revision(c)) = self.related(
+            catalog::catalog_revision_key(
+                self.generation,
+                &identity.table.catalog,
+                &identity.deployment_incarnation,
+                identity.deployment_revision,
+            )
+            .map_err(err)?,
+        )?
+        else {
+            return Err(err("source snapshot missing immutable catalog revision"));
+        };
+        self.require_catalog_configuration(Some(&c))?;
+        c.require_lance_source(
+            &identity.table,
+            &identity.deployment_incarnation,
+            identity.deployment_revision,
+            &identity.dataset_uri,
+        )
+        .map_err(err)
     }
-   },
-   SourceRelativeValue::Source(SourceCell::Allocated(a))=>{
-    self.catalog_revision(&a.source)?;
-    let SourceCell::Head(h)=self.source(source::source_head_key(self.generation,&a.source).map_err(err)?)?else{return Err(err("allocation lacks original table head"))};
-    let SourceCell::Journal(j)=self.source(source::original_journal_key(self.generation,&a.execution_id).map_err(err)?)?else{return Err(err("allocation lacks original elected journal"))};
-    if !same_source(&h.source,&a.source)||j.source!=a.source||j.fingerprint!=a.fingerprint||j.state!=WriteState::Pending
-      ||j.commitment().map_err(err)?!=a.exact_elected_journal_sha256||a.base_head_revision>h.head_revision||a.base_version>h.version{return Err(err("allocation original source/head/journal mismatch"))}
-   },
-   SourceRelativeValue::Source(SourceCell::SourceQualification(evidence))=>{
-    let key=meta_protocol::source::policy::source_scope_policy_key(self.generation).map_err(err)?;
-    let raw=self.raw(&key)?;
-    let(revision,policy)=meta_protocol::source::policy::SourceScopePolicy::decode(&raw).map_err(err)?;
-    if revision>self.applied{return Err(err("source qualification policy outside selected boundary"))}
-    evidence.verify(&policy,self.provider).map_err(err)?;
-    // The immutable signed release is still not a current source grant.
-   },
-   SourceRelativeValue::Source(SourceCell::TaskPlan(plan))=>{
-    let lance=plan.source.lance().map_err(|_|err("native task plan unqualified"))?;
-    let SourceCell::Head(head)=self.source(source::source_head_key(self.generation,lance).map_err(err)?)?else{return Err(err("original task plan lacks source head"))};
-    if !same_source(&head.source,lance)||plan.base_head_revision>head.head_revision||plan.base_version>head.version{return Err(err("original task plan differs from selected source"))}
-    let SourceRelativeValue::Admission(admission)=self.related(sql::sql_query_admission_key(self.generation,plan.execution.as_bytes()).map_err(err)?)?else{return Err(err("original task plan lacks source query admission"))};
-    if admission.commitment().map_err(err)?!=plan.query_admission_sha256{return Err(err("original task plan lacks admitted query identity"))}
-    let role=meta_protocol::source::task::TaskFrameRole::Logical;
-    let SourceCell::TaskFrame(frame)=self.source(source::original_task_frame_key(self.generation,&plan.execution,&role).map_err(err)?)?else{return Err(err("original task plan lacks verified logical frame"))};
-    frame.require_verified(&plan.authority,&role,&plan.original_write_binding).map_err(err)?;
-   },
-   SourceRelativeValue::Source(SourceCell::Task(task))=>{
-    let SourceCell::TaskPlan(plan)=self.source(source::original_task_plan_key(self.generation,&task.execution).map_err(err)?)?else{return Err(err("original task lacks elected plan"))};
-    task.require_plan(&plan).map_err(err)?;
-    let SourceCell::TaskPartition(index)=self.source(source::original_task_partition_key(self.generation,&task.execution,task.stage,task.partition).map_err(err)?)?else{return Err(err("original task lacks exact partition index"))};
-    index.require_task(task).map_err(err)?;
-    let role=meta_protocol::source::task::TaskFrameRole::Request{stage:task.stage,partition:task.partition,task:task.task_id.clone()};
-    let SourceCell::TaskFrame(frame)=self.source(source::original_task_frame_key(self.generation,&task.execution,&role).map_err(err)?)?else{return Err(err("original task lacks verified request frame"))};
-    frame.require_verified(&plan.authority,&role,&task.exact_request).map_err(err)?;
-    if let Some(terminal)=&task.terminal{
-     let role=meta_protocol::source::task::TaskFrameRole::Winner{stage:task.stage,partition:task.partition,task:task.task_id.clone()};
-     let SourceCell::TaskFrame(frame)=self.source(source::original_task_frame_key(self.generation,&task.execution,&role).map_err(err)?)?else{return Err(err("original terminal task lacks verified winner"))};
-     frame.require_verified(&plan.authority,&role,&terminal.winner).map_err(err)?;
+    fn native_historical_actor(
+        &mut self,
+        actor: &meta_protocol::managed::slots::NativeSlotActor,
+        at: meta_protocol::storage::PersistedLogId,
+    ) -> io::Result<RootActorEnrollment> {
+        use sha2::{Digest, Sha256};
+        let raw = self.raw(
+            &directory::actor_enrollment_key(self.generation, actor.certificate_sha256)
+                .map_err(err)?,
+        )?;
+        let (revision, enrollment) = RootActorEnrollment::decode(&raw).map_err(err)?;
+        let expected = RootActorProcess::for_actor(&enrollment).map_err(err)?;
+        let process_raw = self.raw(&expected.key(self.generation).map_err(err)?)?;
+        let (process_revision, process) = RootActorProcess::decode(&process_raw).map_err(err)?;
+        if revision > self.applied
+            || revision < actor.enrollment_revision
+            || actor.enrollment_revision > at.index
+            || !original_native_phase_precedes_revocation(enrollment.active, revision, at)
+            || enrollment.certificate_sha256 != actor.certificate_sha256
+            || process_revision != actor.enrollment_revision
+            || process_revision > revision
+            || process != expected
+            || <[u8; 32]>::from(Sha256::digest(&process_raw)) != actor.permanent_process_sha256
+        {
+            return Err(err("native historical actor/process evidence differs"));
+        }
+        Ok(enrollment)
     }
-   },
-   SourceRelativeValue::Source(SourceCell::TaskPartition(index))=>{
-    if index.issued{
-     let SourceCell::Task(task)=self.source(source::original_task_key(self.generation,&index.execution,&index.task_id).map_err(err)?)?else{return Err(err("original task index lacks issued task"))};
-     index.require_task(&task).map_err(err)?;
-    }else{
-     if self.optional_related(source::original_task_key(self.generation,&index.execution,&index.task_id).map_err(err)?)?.is_some(){return Err(err("unissued original partition has task primary"))}
-     let role=meta_protocol::source::task::TaskFrameRole::Request{stage:index.stage,partition:index.partition,task:index.task_id.clone()};
-     let SourceCell::TaskFrame(frame)=self.source(source::original_task_frame_key(self.generation,&index.execution,&role).map_err(err)?)?else{return Err(err("reserved original task partition has no frame"))};
-     if frame.owner.execution!=index.execution||frame.role!=role{return Err(err("reserved partition/frame identity mismatch"))}
+    fn native_slot_actor_history(
+        &mut self,
+        write: &meta_protocol::managed::format::ManagedFormatWrite,
+        slot: &meta_protocol::managed::slots::NativeSlot,
+    ) -> io::Result<()> {
+        use meta_protocol::managed::slots::NativeSlotPhase;
+        let (start, admission, ack, verified) = match &slot.phase {
+            NativeSlotPhase::Reserved => return Ok(()),
+            NativeSlotPhase::Started(v) => (v, None, None, None),
+            NativeSlotPhase::Admitted(v) => (&v.start, Some(v), None, None),
+            NativeSlotPhase::Acknowledged(v) => {
+                (&v.admission.start, Some(&v.admission), Some(v), None)
+            }
+            NativeSlotPhase::Verified(v) => (
+                &v.ack.admission.start,
+                Some(&v.ack.admission),
+                Some(&v.ack),
+                Some(v),
+            ),
+        };
+        let producer = self.native_historical_actor(&start.actor, start.at)?;
+        if producer.role != RootActorRole::Coordinator
+            || producer.logical_id != write.owner.owner_id
+            || producer.process_incarnation != write.owner.owner_incarnation
+        {
+            return Err(err("native original START historical owner differs"));
+        }
+        let provider = if let Some(a) = admission {
+            Some(self.native_historical_actor(&a.provider, a.at)?)
+        } else {
+            None
+        };
+        if let Some(a) = ack {
+            self.native_historical_actor(&a.admission.provider, a.at)?;
+        }
+        if let Some(v) = verified {
+            let observer = self.native_historical_actor(&v.observer, v.at)?;
+            if observer.process_incarnation == producer.process_incarnation
+                || provider
+                    .as_ref()
+                    .is_some_and(|p| p.process_incarnation == observer.process_incarnation)
+            {
+                return Err(err("native independent observer physical process differs"));
+            }
+        }
+        Ok(())
     }
-   },
-   SourceRelativeValue::Source(SourceCell::TaskFrame(frame))=>{
-    let lance=frame.owner.source.lance().map_err(|_|err("native task frame unqualified"))?;
-    let SourceCell::Head(head)=self.source(source::source_head_key(self.generation,lance).map_err(err)?)?else{return Err(err("original task frame lacks source head"))};
-    if !same_source(&head.source,lance)||frame.owner.base_head_revision>head.head_revision||frame.owner.base_version>head.version{return Err(err("original task frame differs from source history"))}
-    let SourceRelativeValue::Admission(admission)=self.related(sql::sql_query_admission_key(self.generation,frame.owner.execution.as_bytes()).map_err(err)?)?else{return Err(err("original task frame lacks source query admission"))};
-    if admission.commitment().map_err(err)?!=frame.owner.query_admission_sha256{return Err(err("original task frame admission mismatch"))}
-    if let Some((stage,partition,task))=frame.role.task(){
-     let SourceCell::TaskPartition(index)=self.source(source::original_task_partition_key(self.generation,&frame.owner.execution,stage,partition).map_err(err)?)?else{return Err(err("original task frame lacks exact partition"))};
-     let SourceCell::TaskPlan(plan)=self.source(source::original_task_plan_key(self.generation,&frame.owner.execution).map_err(err)?)?else{return Err(err("original task frame lacks exact plan"))};
-     if index.task_id!=task||plan.authority!=frame.owner||index.plan_sha256!=plan.commitment().map_err(err)?||plan.partitions.binary_search(&(stage,partition)).is_err(){return Err(err("original task frame differs from plan/index"))}
-     if matches!(frame.role,meta_protocol::source::task::TaskFrameRole::Winner{..})&&!index.issued{return Err(err("winner frame precedes original task issuance"))}
+    fn managed_head(
+        &mut self,
+        id: &ManagedFormatIdentity,
+        format: ManagedFormat,
+    ) -> io::Result<ManagedFormatHead> {
+        let key = source::source_head_identity_key(
+            self.generation,
+            &id.table,
+            &id.deployment_incarnation,
+        )
+        .map_err(err)?;
+        let head = match self.source(key)? {
+            SourceCell::IcebergHead(v) => ManagedFormatHead::Iceberg(*v),
+            SourceCell::PaimonHead(v) => ManagedFormatHead::Paimon(*v),
+            _ => return Err(err("managed format head kind differs")),
+        };
+        if head.format() != format || head.identity() != id {
+            return Err(err("managed format head identity differs"));
+        }
+        Ok(head)
     }
-   },
-   SourceRelativeValue::Source(SourceCell::FrameTransfer(transfer))=>{
-    let reservation=self.source(source::original_reservation_key(self.generation,&transfer.fingerprint).map_err(err)?)?;
-    match reservation{
-     SourceCell::Allocated(a)=>transfer.require_allocation(&a).map_err(err)?,
-     SourceCell::Reservation(r) if transfer.allocation_sha256==r.original_allocation_sha256=>{},
-     _=>return Err(err("frame transfer lacks exact original allocation")),
+    fn managed_identity(
+        &mut self,
+        id: &ManagedFormatIdentity,
+        format: ManagedFormat,
+    ) -> io::Result<()> {
+        let SourceRelativeValue::Catalog(CatalogCell::Revision(c)) = self.related(
+            catalog::catalog_revision_key(
+                self.generation,
+                &id.table.catalog,
+                &id.deployment_incarnation,
+                id.deployment_revision,
+            )
+            .map_err(err)?,
+        )?
+        else {
+            return Err(err("managed format missing immutable catalog revision"));
+        };
+        self.require_catalog_configuration(Some(&c))?;
+        id.require_catalog_projection(format, &c).map_err(err)
     }
-    if let meta_protocol::source::input::FrameTransferPhase::Verified{revision,..}=&transfer.phase{
-     let SourceCell::StageInputFrame(frame)=self.source(source::original_stage_input_frame_key(self.generation,&transfer.fingerprint).map_err(err)?)?else{return Err(err("verified transfer lacks exact immutable stage frame"))};
-     if &frame.exact_frame!=revision||frame.allocation_sha256!=transfer.allocation_sha256||frame.cohort_sha256!=transfer.cohort_sha256{return Err(err("verified frame transfer differs from original frame"))}
+    fn managed_indexes(
+        &mut self,
+        id: &ManagedFormatIdentity,
+        format: ManagedFormat,
+    ) -> io::Result<()> {
+        self.managed_identity(id, format)?;
+        for expected in NativeNameIndex::for_head(id, format).map_err(err)? {
+            let SourceCell::NativeNameIndex(actual) = self
+                .source(source::native_name_index_key(self.generation, &expected).map_err(err)?)?
+            else {
+                return Err(err(
+                    "managed format missing original native uniqueness index",
+                ));
+            };
+            if actual != expected {
+                return Err(err("native uniqueness index differs"));
+            }
+        }
+        Ok(())
     }
-   },
-   SourceRelativeValue::Source(SourceCell::StageInputFrame(frame))=>{
-    let SourceCell::FrameTransfer(transfer)=self.source(source::original_frame_transfer_key(self.generation,&frame.fingerprint).map_err(err)?)?else{return Err(err("immutable stage frame lacks original durable transfer"))};
-    if !matches!(&transfer.phase,meta_protocol::source::input::FrameTransferPhase::Verified{revision,..} if revision==&frame.exact_frame){return Err(err("immutable frame transfer is not verified"))}
-    match self.source(source::original_reservation_key(self.generation,&frame.fingerprint).map_err(err)?)?{
-     SourceCell::Allocated(a) if frame.allocation_sha256==a.commitment().map_err(err)?&&frame.cohort_sha256==a.elected_cohort_sha256&&frame.rows==a.elected_rows=>{},
-     SourceCell::Reservation(r) if frame.allocation_sha256==r.original_allocation_sha256=>{},
-     _=>return Err(err("immutable stage frame lacks original allocation")),
-    }
-   },
-   SourceRelativeValue::Source(SourceCell::Stage(stage))=>{
-    let SourceCell::StageInputFrame(frame)=self.source(source::original_stage_input_frame_key(self.generation,&stage.fingerprint).map_err(err)?)?else{return Err(err("stage lacks verified immutable original frame"))};
-    if frame.allocation_sha256!=stage.issue.allocation_sha256||frame.exact_frame.content_sha256!=stage.issue.request_sha256||frame.producer!=stage.issue.producer
-     ||frame.transaction_uuid!=stage.issue.transaction_uuid||frame.timestamp_nanos!=stage.issue.timestamp_nanos||frame.stage_bytes!=stage.issue.stage_bytes||frame.metadata_bytes!=stage.issue.metadata_bytes{
-      return Err(err("stage differs from verified immutable frame"))
-    }
-    let reservation=self.source(source::original_reservation_key(self.generation,&stage.fingerprint).map_err(err)?)?;
-    match reservation{
-     SourceCell::Allocated(a)=>{
-      if stage.issue.allocation_sha256!=a.commitment().map_err(err)?{return Err(err("stage differs from original allocation"))}
-      if matches!(stage.phase(),2..=5){
-       let initial=stage.initial.as_ref().ok_or_else(||err("source stage missing initial inventory"))?;
-       let count=initial.count.checked_add(u16::from(stage.terminal.is_some())).ok_or_else(||err("source stage roster overflow"))?;
-       let mut slots=Vec::with_capacity(usize::from(count));
-       for ordinal in 0..count{
-        let SourceCell::StageSlot(slot)=self.source(source::original_stage_slot_key(self.generation,&stage.fingerprint,ordinal).map_err(err)?)?else{return Err(err("missing exact original stage slot"))};
-        if slot.target!=slot.member.target(&a).map_err(err)?{return Err(err("stage slot target differs from original source"))}
-        slots.push(slot);
-       }
-       let prefix=&slots[..usize::from(initial.count)];
-       let members=prefix.iter().map(|s|s.member.clone()).collect::<Vec<_>>();
-       if meta_protocol::source::stage::inventory::original_inventory_digest(&members,false).map_err(err)?!=initial.inventory_sha256{
-        return Err(err("original stage inventory differs from selected transient roster"))
-       }
-       if let Some(terminal)=&stage.terminal{
-        if meta_protocol::source::stage::inventory::verified_prefix_digest(&a,initial,prefix).map_err(err)?!=terminal.verified_prefix_sha256{return Err(err("original finalized prefix receipt digest mismatch"))}
-        let mut complete=members;complete.push(slots.last().ok_or_else(||err("missing original pack slot"))?.member.clone());
-        if meta_protocol::source::stage::inventory::original_inventory_digest(&complete,true).map_err(err)?!=terminal.terminal_inventory_sha256{
+    pub fn check(&mut self, record: &SourceRelativeRecord) -> io::Result<()> {
+        if record.scope_id != SECURITY_SOURCE_PUBLICATION_SCOPE || record.revision > self.applied {
+            return Err(err("source snapshot scope/revision mismatch"));
+        }
+        // No actual original native external provider qualification has been
+        // installed in this source-only batch. A checksum-valid isolated head,
+        // journal or derived index must not bypass the denied global custody row.
+        if matches!(
+            &record.value,
+            SourceRelativeValue::Source(
+                SourceCell::IcebergHead(_)
+                    | SourceCell::PaimonHead(_)
+                    | SourceCell::NativeNameIndex(_)
+                    | SourceCell::ManagedFormatJournal(_)
+                    | SourceCell::NativeNameCustody(_)
+            )
+        ) {
+            return Err(err("managed native authority requires qualified original SDK and external recovery proof"));
+        }
+        match &record.value {
+            SourceRelativeValue::Budget(b) => {
+                self.require_catalog_configuration(None)?;
+                let key = meta_protocol::source::policy::source_scope_policy_key(self.generation)
+                    .map_err(err)?;
+                let raw = self.raw(&key)?;
+                let (revision, policy) =
+                    meta_protocol::source::policy::SourceScopePolicy::decode(&raw).map_err(err)?;
+                if revision > self.applied
+                    || b.max_records != policy.maximum_records
+                    || b.max_bytes != policy.maximum_bytes
+                    || b.max_catalog_records != policy.catalog_baseline_max_records
+                    || b.max_catalog_bytes != policy.catalog_baseline_max_bytes
+                {
+                    return Err(err(
+                        "source snapshot domain budget differs from exact committed scope policy",
+                    ));
+                }
+            }
+            SourceRelativeValue::Acl(cell) => match cell {
+                AclCell::AuthorizationRevision(_)
+                | AclCell::GrantChildren(_)
+                | AclCell::RoleGrants(_) => {}
+                AclCell::Tenant(t) => {
+                    let SqlSessionCell::TenantRoster(roster) = self.session(
+                        sql::sql_tenant_roster_key(self.generation, &t.tenant).map_err(err)?,
+                    )?
+                    else {
+                        return Err(err("source tenant missing exact SQL session roster"));
+                    };
+                    roster.require_tenant(&t.tenant).map_err(err)?;
+                }
+                AclCell::Membership(m) => {
+                    self.acl(AclIdentity::Tenant(m.tenant.clone()))?;
+                }
+                AclCell::DirectRoles(r) => {
+                    for role in &r.roles {
+                        self.acl(AclIdentity::RoleGrants(role.clone()))?;
+                    }
+                }
+            },
+            SourceRelativeValue::Session(cell) => match cell {
+                SqlSessionCell::Head(h) => {
+                    let SqlSessionCell::Revision(r) = self.session(
+                        sql::sql_revision_key(self.generation, h.session_id, h.current_revision)
+                            .map_err(err)?,
+                    )?
+                    else {
+                        return Err(err("session head missing current revision"));
+                    };
+                    let SqlSessionCell::OpenIndex(i) = self.session(
+                        sql::sql_open_index_key(self.generation, &h.owner, &h.open_key_sha256)
+                            .map_err(err)?,
+                    )?
+                    else {
+                        return Err(err("session head missing exact open index"));
+                    };
+                    let SqlSessionCell::TenantRoster(roster) = self.session(
+                        sql::sql_tenant_roster_key(self.generation, &h.owner.tenant)
+                            .map_err(err)?,
+                    )?
+                    else {
+                        return Err(err("session head missing original tenant roster"));
+                    };
+                    self.acl(AclIdentity::Tenant(h.owner.tenant.clone()))?;
+                    roster.require_tenant(&h.owner.tenant).map_err(err)?;
+                    let member = roster.active.iter().find(|m| m.session_id == h.session_id);
+                    if r.revision != h.current_revision
+                        || i.owner != h.owner
+                        || i.key_sha256 != h.open_key_sha256
+                        || i.session_id != h.session_id
+                        || member.is_some_and(|m| m.require_head(&h).is_err())
+                        || (h.closed_at.is_none() && h.expires_at > self.clock && member.is_none())
+                    {
+                        return Err(err("session head/index/roster mismatch"));
+                    }
+                }
+                SqlSessionCell::Revision(r) => {
+                    let SqlSessionCell::Head(h) = self
+                        .session(sql::sql_head_key(self.generation, r.session_id).map_err(err)?)?
+                    else {
+                        return Err(err("session revision missing head"));
+                    };
+                    if r.revision > h.current_revision {
+                        return Err(err("session revision beyond current head"));
+                    }
+                    if r.revision > 0 {
+                        self.session(
+                            sql::sql_revision_key(self.generation, r.session_id, r.revision - 1)
+                                .map_err(err)?,
+                        )?;
+                    }
+                }
+                SqlSessionCell::OpenIndex(i) => {
+                    let SqlSessionCell::Head(h) = self
+                        .session(sql::sql_head_key(self.generation, i.session_id).map_err(err)?)?
+                    else {
+                        return Err(err("session open index missing head"));
+                    };
+                    if h.owner != i.owner || h.open_key_sha256 != i.key_sha256 {
+                        return Err(err("session open index identity mismatch"));
+                    }
+                }
+                SqlSessionCell::TenantRoster(r) => {
+                    let mut counts = BTreeMap::<[u8; 32], usize>::new();
+                    for m in &r.active {
+                        let SqlSessionCell::Head(h) = self.session(
+                            sql::sql_head_key(self.generation, m.session_id).map_err(err)?,
+                        )?
+                        else {
+                            return Err(err("session roster member missing head"));
+                        };
+                        self.acl(AclIdentity::Tenant(h.owner.tenant.clone()))?;
+                        r.require_tenant(&h.owner.tenant).map_err(err)?;
+                        m.require_head(&h).map_err(err)?;
+                        if m.expires_at > self.clock {
+                            let n = counts.entry(m.principal_sha256).or_default();
+                            *n += 1;
+                            if *n > 8 {
+                                return Err(err("session principal quota exceeded"));
+                            }
+                        }
+                    }
+                }
+            },
+            SourceRelativeValue::Admission(a) => {
+                let SqlSessionCell::Head(h) =
+                    self.session(sql::sql_head_key(self.generation, a.session_id).map_err(err)?)?
+                else {
+                    return Err(err("query admission missing session head"));
+                };
+                self.session(
+                    sql::sql_revision_key(self.generation, a.session_id, a.session_revision)
+                        .map_err(err)?,
+                )?;
+                if h.owner != a.owner
+                    || a.session_revision > h.current_revision
+                    || a.admitted_at < h.opened_at
+                    || a.expires_at > h.expires_at
+                    || h.closed_at.is_some_and(|closed| closed < a.admitted_at)
+                {
+                    return Err(err("query admission original selected session mismatch"));
+                }
+            }
+            SourceRelativeValue::Subject(s) => {
+                let admission_key =
+                    sql::sql_query_admission_key(self.generation, &s.query_operation_id)
+                        .map_err(err)?;
+                let admission_raw = self.raw(&admission_key)?;
+                let admission = source::validate_source_relative_record(
+                    false,
+                    &admission_key[9..],
+                    &admission_raw,
+                )
+                .map_err(err)?;
+                if admission.revision >= record.revision {
+                    return Err(err("subject predates original query admission"));
+                }
+                let SourceRelativeValue::Admission(a) = admission.value else {
+                    return Err(err("subject missing original query admission"));
+                };
+                let original = a.evidence().map_err(err)?;
+                let raw = self.raw(
+                    &directory::actor_enrollment_key(self.generation, s.issuer_certificate_sha256)
+                        .map_err(err)?,
+                )?;
+                let (revision, issuer) = RootActorEnrollment::decode(&raw).map_err(err)?;
+                let process = RootActorProcess::for_actor(&issuer).map_err(err)?;
+                let (pr, index) = RootActorProcess::decode(
+                    &self.raw(&process.key(self.generation).map_err(err)?)?,
+                )
+                .map_err(err)?;
+                // Historical admitted subject remains valid evidence when the original
+                // issuer is revoked; current use still rechecks the active issuer.
+                if revision > self.applied
+                    || revision < s.issuer_enrollment_revision
+                    || pr != s.issuer_enrollment_revision
+                    || pr >= record.revision
+                    || index != process
+                    || (if issuer.active {
+                        revision != pr
+                    } else {
+                        revision <= record.revision
+                    })
+                    || issuer.certificate_sha256 != s.issuer_certificate_sha256
+                    || issuer.role != RootActorRole::AuthenticationIssuer
+                    || original.tenant != s.tenant
+                    || original.principal != s.principal
+                    || original.session_id != s.session_id
+                    || original.session_revision != s.session_revision
+                    || original.admitted_at != s.admitted_at
+                    || s.expires_at > original.expires_at
+                    || s.original_query_admission_sha256 != original.original_query_admission_sha256
+                {
+                    return Err(err("subject historical original admission/issuer mismatch"));
+                }
+            }
+            SourceRelativeValue::Catalog(CatalogCell::Current(c)) => {
+                self.require_catalog_configuration(Some(c))?;
+                let SourceRelativeValue::Catalog(CatalogCell::Revision(r)) = self.related(
+                    catalog::catalog_revision_key(
+                        self.generation,
+                        &c.name,
+                        &c.incarnation,
+                        c.revision,
+                    )
+                    .map_err(err)?,
+                )?
+                else {
+                    return Err(err("catalog current missing exact immutable revision"));
+                };
+                if &r != c {
+                    return Err(err("catalog current differs from immutable revision"));
+                }
+            }
+            SourceRelativeValue::Catalog(CatalogCell::Revision(c)) => {
+                self.require_catalog_configuration(Some(c))?;
+            }
+            SourceRelativeValue::Catalog(CatalogCell::ConfigTransfer(p)) => {
+                self.require_catalog_configuration(None)?;
+                let current_policy = self
+                    .catalog_provider
+                    .as_ref()
+                    .ok_or_else(|| err("missing catalog provider"))?;
+                current_policy.require_draft(&p.draft).map_err(err)?;
+                if current_policy.commitment().map_err(err)? != p.provider_policy_sha256
+                    || self.catalog_acceptance != Some(p.provider_acceptance_sha256)
+                {
+                    return Err(err(
+                        "catalog pending original provider qualification mismatch",
+                    ));
+                }
+                let subject_key = meta_protocol::source::subject::source_subject_key(
+                    self.generation,
+                    &p.query_operation_id,
+                )
+                .map_err(err)?;
+                let subject_raw = self.raw(&subject_key)?;
+                let subject =
+                    source::validate_source_relative_record(false, &subject_key[9..], &subject_raw)
+                        .map_err(err)?;
+                if subject.revision >= p.reserved_at.index
+                    || p.owner.coordinator_enrollment_revision >= p.reserved_at.index
+                {
+                    return Err(err("catalog reserve before original subject or owner"));
+                }
+                let SourceRelativeValue::Subject(s) = subject.value else {
+                    return Err(err("catalog preparation missing original subject"));
+                };
+                let draft_intent = catalog::CatalogMutationIntent {
+                    query_operation_id: p.query_operation_id.clone(),
+                    owner: p.owner.clone(),
+                    tenant: s.tenant.clone(),
+                    actor_principal: s.principal.clone(),
+                    subject_attestation_sha256: p.subject_sha256,
+                    expected_previous_sha256: p.expected_previous_sha256,
+                    action: catalog::CatalogMutation::Reserve(p.draft.clone()),
+                };
+                if s.commitment().map_err(err)? != p.subject_sha256
+                    || s.statement_sha256
+                        != draft_intent
+                            .statement_sha256(&p.query_operation_id)
+                            .map_err(err)?
+                {
+                    return Err(err("catalog preparation subject mismatch"));
+                }
+                p.owner.require_query(&p.query_operation_id).map_err(err)?;
+                let raw = self.raw(
+                    &directory::actor_enrollment_key(
+                        self.generation,
+                        p.owner.coordinator_certificate_sha256,
+                    )
+                    .map_err(err)?,
+                )?;
+                let (revision, enrollment) = RootActorEnrollment::decode(&raw).map_err(err)?;
+                let process = RootActorProcess::for_actor(&enrollment).map_err(err)?;
+                let raw = self.raw(&process.key(self.generation).map_err(err)?)?;
+                let (process_revision, selected_process) =
+                    RootActorProcess::decode(&raw).map_err(err)?;
+                let live_cut = p.cuts.verified_cut().or(p.cuts.start_cut());
+                let owner_effect = live_cut.map_or(record.revision, |v| v.index);
+                p.require_at(self.applied_log).map_err(err)?;
+                if revision > self.applied
+                    || p.owner.coordinator_enrollment_revision > owner_effect
+                    || process_revision != p.owner.coordinator_enrollment_revision
+                    || process != selected_process
+                    || enrollment.active && revision != process_revision
+                    || !enrollment.active && revision <= owner_effect
+                    || enrollment.certificate_sha256 != p.owner.coordinator_certificate_sha256
+                    || enrollment.role != RootActorRole::Coordinator
+                    || enrollment.logical_id != p.owner.owner_id
+                    || enrollment.process_incarnation != p.owner.owner_incarnation
+                {
+                    return Err(err(
+                        "catalog pending original DDL owner historical custody mismatch",
+                    ));
+                }
+                for cut in [p.cuts.start_cut(), live_cut].into_iter().flatten() {
+                    meta_protocol::object::transfer::require_historical_actor(
+                        cut,
+                        self.applied_log,
+                        p.owner.coordinator_enrollment_revision,
+                        RootActorRole::Coordinator,
+                        p.owner.coordinator_certificate_sha256,
+                        revision,
+                        &enrollment,
+                        process_revision,
+                        &selected_process,
+                    )
+                    .map_err(err)?;
+                }
+                for (actor, cut) in [
+                    (&p.start_actor, p.cuts.start_cut()),
+                    (&p.start_actor, p.cuts.ack_cut()),
+                    (&p.verified_actor, p.cuts.verified_cut()),
+                ] {
+                    if let Some(cut) = cut {
+                        let actor = actor
+                            .as_ref()
+                            .ok_or_else(|| err("catalog original phase actor absent"))?;
+                        let raw = self.raw(
+                            &directory::actor_enrollment_key(
+                                self.generation,
+                                actor.certificate_sha256,
+                            )
+                            .map_err(err)?,
+                        )?;
+                        let (revision, enrollment) =
+                            RootActorEnrollment::decode(&raw).map_err(err)?;
+                        let process = RootActorProcess::for_actor(&enrollment).map_err(err)?;
+                        let (process_revision, selected_process) = RootActorProcess::decode(
+                            &self.raw(&process.key(self.generation).map_err(err)?)?,
+                        )
+                        .map_err(err)?;
+                        meta_protocol::object::transfer::require_historical_actor(
+                            cut,
+                            self.applied_log,
+                            actor.enrollment_revision,
+                            RootActorRole::CatalogConfigProvider,
+                            actor.certificate_sha256,
+                            revision,
+                            &enrollment,
+                            process_revision,
+                            &selected_process,
+                        )
+                        .map_err(err)?;
+                    }
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::IcebergHead(h)) => {
+                self.managed_indexes(&h.identity, ManagedFormat::Iceberg)?;
+            }
+            SourceRelativeValue::Source(SourceCell::PaimonHead(h)) => {
+                self.managed_indexes(&h.identity, ManagedFormat::Paimon)?;
+            }
+            SourceRelativeValue::Source(SourceCell::NativeNameIndex(i)) => {
+                let format = i.format();
+                let h = self.managed_head(&i.identity, format)?;
+                i.require_head(h.identity(), h.format()).map_err(err)?;
+            }
+            SourceRelativeValue::Source(SourceCell::NativeNameCustody(_)) => {
+                return Err(err(
+                    "native global name custody requires qualified original provider closure",
+                ))
+            }
+            SourceRelativeValue::Source(SourceCell::ManagedFormatJournal(j)) => {
+                let w = &j.write;
+                self.managed_identity(&w.identity, w.format)?;
+                let head = self.managed_head(&w.identity, w.format)?;
+                if j.current_applied().index != record.revision
+                    || w.base_head_revision > head.revision()
+                {
+                    return Err(err("managed format journal revision/head mismatch"));
+                }
+                let SourceRelativeValue::Admission(a) = self.related(
+                    sql::sql_query_admission_key(self.generation, w.owner.execution_id.as_bytes())
+                        .map_err(err)?,
+                )?
+                else {
+                    return Err(err(
+                        "managed format journal missing original query admission",
+                    ));
+                };
+                if a.commitment().map_err(err)? != w.query_admission_sha256 {
+                    return Err(err("managed format query admission mismatch"));
+                }
+                let SourceRelativeValue::Subject(subject) = self.related(
+                    meta_protocol::source::subject::source_subject_key(
+                        self.generation,
+                        w.owner.execution_id.as_bytes(),
+                    )
+                    .map_err(err)?,
+                )?
+                else {
+                    return Err(err("managed format journal missing exact subject"));
+                };
+                if subject.commitment().map_err(err)? != w.subject_attestation_sha256
+                    || subject.principal != w.principal
+                    || subject.tenant != w.identity.table.tenant
+                {
+                    return Err(err("managed format historical subject mismatch"));
+                }
+                let raw = self.raw(
+                    &directory::actor_enrollment_key(
+                        self.generation,
+                        w.owner.coordinator_certificate_sha256,
+                    )
+                    .map_err(err)?,
+                )?;
+                let (actor_revision, actor) = RootActorEnrollment::decode(&raw).map_err(err)?;
+                let process = RootActorProcess::for_actor(&actor).map_err(err)?;
+                let (process_revision, actual_process) = RootActorProcess::decode(
+                    &self.raw(&process.key(self.generation).map_err(err)?)?,
+                )
+                .map_err(err)?;
+                if actor_revision > self.applied
+                    || actor_revision < w.owner.coordinator_enrollment_revision
+                    || actor.certificate_sha256 != w.owner.coordinator_certificate_sha256
+                    || actor.role != RootActorRole::Coordinator
+                    || actor.logical_id != w.owner.owner_id
+                    || actor.process_incarnation != w.owner.owner_incarnation
+                    || process_revision > actor_revision
+                    || actual_process != process
+                {
+                    return Err(err(
+                        "managed format journal historical coordinator mismatch",
+                    ));
+                }
+                if let ManagedFormatJournalPhase::Staging {
+                    window,
+                    fold,
+                    changed_at,
+                } = &j.phase
+                {
+                    window.validate(w).map_err(err)?;
+                    if window
+                        .checkpoint
+                        .completed_at
+                        .is_some_and(|at| !at.at_or_before(*changed_at))
+                        || window
+                            .active
+                            .iter()
+                            .any(|s| !s.current_applied().at_or_before(*changed_at))
+                    {
+                        return Err(err("managed active slot beyond selected applied cut"));
+                    }
+                    for slot in &window.active {
+                        self.native_slot_actor_history(w, slot)?;
+                    }
+                    if let Some(fold) = fold {
+                        let mut raw = Vec::new();
+                        fold.append(&mut raw, w, window).map_err(err)?;
+                        if !fold.begun_at.at_or_before(*changed_at)
+                            || fold
+                                .last_confirmed
+                                .is_some_and(|at| !at.at_or_before(*changed_at))
+                            || fold
+                                .pending_page
+                                .as_ref()
+                                .is_some_and(|s| !s.current_applied().at_or_before(*changed_at))
+                        {
+                            return Err(err("managed fold checkpoint beyond selected applied cut"));
+                        }
+                        if let Some(slot) = &fold.pending_page {
+                            self.native_slot_actor_history(w, slot)?;
+                        }
+                    }
+                }
+                if let ManagedFormatJournalPhase::Prepared(preparation)
+                | ManagedFormatJournalPhase::Accepted { preparation, .. } = &j.phase
+                {
+                    let producer = self
+                        .native_historical_actor(&preparation.producer, preparation.prepared_at)?;
+                    let observer = self
+                        .native_historical_actor(&preparation.observer, preparation.prepared_at)?;
+                    if producer.role != RootActorRole::Coordinator
+                        || producer.logical_id != w.owner.owner_id
+                        || producer.process_incarnation != w.owner.owner_incarnation
+                        || observer.process_incarnation == producer.process_incarnation
+                    {
+                        return Err(err(
+                            "native original SDK preparation historical process differs",
+                        ));
+                    }
+                }
+                if let ManagedFormatJournalPhase::Accepted {
+                    head_sha256,
+                    preparation,
+                    published_reference,
+                    ..
+                } = &j.phase
+                {
+                    let next = w
+                        .base_head_revision
+                        .checked_add(1)
+                        .ok_or_else(|| err("managed head revision overflow"))?;
+                    if head.revision() < next {
+                        return Err(err("managed accepted journal beyond current head"));
+                    }
+                    if head.revision() == next {
+                        if head.commitment().map_err(err)? != *head_sha256 {
+                            return Err(err("managed accepted journal/current pointer mismatch"));
+                        }
+                        preparation
+                            .require_published_head(w, &head, *published_reference)
+                            .map_err(err)?;
+                    }
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::ManagedIcebergNamespace(n)) => {
+                let _ = n;
+            }
+            SourceRelativeValue::Source(SourceCell::ManagedIcebergTable(t)) => {
+                let key = meta_protocol::managed::iceberg::namespace_key(
+                    self.generation,
+                    &t.tenant,
+                    &t.catalog,
+                    &t.namespace,
+                )
+                .map_err(err)?;
+                let SourceCell::ManagedIcebergNamespace(namespace) = self.source(key)? else {
+                    return Err(err(
+                        "managed Iceberg table lacks selected namespace binding",
+                    ));
+                };
+                if namespace.tenant != t.tenant
+                    || namespace.catalog != t.catalog
+                    || namespace.namespace != t.namespace
+                {
+                    return Err(err(
+                        "managed Iceberg table namespace differs from selected binding",
+                    ));
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::Head(h)) => {
+                self.catalog_revision(&h.source)?;
+                if let Some(root) = &h.accepted {
+                    let SourceCell::Reservation(r) = self.source(
+                        source::original_reservation_key(self.generation, &root.membership_id)
+                            .map_err(err)?,
+                    )?
+                    else {
+                        return Err(err("source head missing original accepted reservation"));
+                    };
+                    if r.state != WriteState::Accepted
+                        || !same_source(&r.source, &h.source)
+                        || &r.candidate != root
+                    {
+                        return Err(err("source head differs from original accepted root"));
+                    }
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::Allocated(a)) => {
+                self.catalog_revision(&a.source)?;
+                let SourceCell::Head(h) =
+                    self.source(source::source_head_key(self.generation, &a.source).map_err(err)?)?
+                else {
+                    return Err(err("allocation lacks original table head"));
+                };
+                let SourceCell::Journal(j) = self.source(
+                    source::original_journal_key(self.generation, &a.execution_id).map_err(err)?,
+                )?
+                else {
+                    return Err(err("allocation lacks original elected journal"));
+                };
+                if !same_source(&h.source, &a.source)
+                    || j.source != a.source
+                    || j.fingerprint != a.fingerprint
+                    || j.state != WriteState::Pending
+                    || j.commitment().map_err(err)? != a.exact_elected_journal_sha256
+                    || a.base_head_revision > h.head_revision
+                    || a.base_version > h.version
+                {
+                    return Err(err("allocation original source/head/journal mismatch"));
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::SourceQualification(evidence)) => {
+                let key = meta_protocol::source::policy::source_scope_policy_key(self.generation)
+                    .map_err(err)?;
+                let raw = self.raw(&key)?;
+                let (revision, policy) =
+                    meta_protocol::source::policy::SourceScopePolicy::decode(&raw).map_err(err)?;
+                if revision > self.applied {
+                    return Err(err("source qualification policy outside selected boundary"));
+                }
+                evidence.verify(&policy, self.provider).map_err(err)?;
+                // The immutable signed release is still not a current source grant.
+            }
+            SourceRelativeValue::Source(SourceCell::TaskPlan(plan)) => {
+                let lance = plan
+                    .source
+                    .lance()
+                    .map_err(|_| err("native task plan unqualified"))?;
+                let SourceCell::Head(head) =
+                    self.source(source::source_head_key(self.generation, lance).map_err(err)?)?
+                else {
+                    return Err(err("original task plan lacks source head"));
+                };
+                if !same_source(&head.source, lance)
+                    || plan.base_head_revision > head.head_revision
+                    || plan.base_version > head.version
+                {
+                    return Err(err("original task plan differs from selected source"));
+                }
+                let SourceRelativeValue::Admission(admission) = self.related(
+                    sql::sql_query_admission_key(self.generation, plan.execution.as_bytes())
+                        .map_err(err)?,
+                )?
+                else {
+                    return Err(err("original task plan lacks source query admission"));
+                };
+                if admission.commitment().map_err(err)? != plan.query_admission_sha256 {
+                    return Err(err("original task plan lacks admitted query identity"));
+                }
+                let role = meta_protocol::source::task::TaskFrameRole::Logical;
+                let SourceCell::TaskFrame(frame) = self.source(
+                    source::original_task_frame_key(self.generation, &plan.execution, &role)
+                        .map_err(err)?,
+                )?
+                else {
+                    return Err(err("original task plan lacks verified logical frame"));
+                };
+                frame
+                    .require_verified(&plan.authority, &role, &plan.original_write_binding)
+                    .map_err(err)?;
+            }
+            SourceRelativeValue::Source(SourceCell::Task(task)) => {
+                let SourceCell::TaskPlan(plan) = self.source(
+                    source::original_task_plan_key(self.generation, &task.execution)
+                        .map_err(err)?,
+                )?
+                else {
+                    return Err(err("original task lacks elected plan"));
+                };
+                task.require_plan(&plan).map_err(err)?;
+                let SourceCell::TaskPartition(index) = self.source(
+                    source::original_task_partition_key(
+                        self.generation,
+                        &task.execution,
+                        task.stage,
+                        task.partition,
+                    )
+                    .map_err(err)?,
+                )?
+                else {
+                    return Err(err("original task lacks exact partition index"));
+                };
+                index.require_task(task).map_err(err)?;
+                let role = meta_protocol::source::task::TaskFrameRole::Request {
+                    stage: task.stage,
+                    partition: task.partition,
+                    task: task.task_id.clone(),
+                };
+                let SourceCell::TaskFrame(frame) = self.source(
+                    source::original_task_frame_key(self.generation, &task.execution, &role)
+                        .map_err(err)?,
+                )?
+                else {
+                    return Err(err("original task lacks verified request frame"));
+                };
+                frame
+                    .require_verified(&plan.authority, &role, &task.exact_request)
+                    .map_err(err)?;
+                if let Some(terminal) = &task.terminal {
+                    let role = meta_protocol::source::task::TaskFrameRole::Winner {
+                        stage: task.stage,
+                        partition: task.partition,
+                        task: task.task_id.clone(),
+                    };
+                    let SourceCell::TaskFrame(frame) = self.source(
+                        source::original_task_frame_key(self.generation, &task.execution, &role)
+                            .map_err(err)?,
+                    )?
+                    else {
+                        return Err(err("original terminal task lacks verified winner"));
+                    };
+                    frame
+                        .require_verified(&plan.authority, &role, &terminal.winner)
+                        .map_err(err)?;
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::TaskPartition(index)) => {
+                if index.issued {
+                    let SourceCell::Task(task) = self.source(
+                        source::original_task_key(
+                            self.generation,
+                            &index.execution,
+                            &index.task_id,
+                        )
+                        .map_err(err)?,
+                    )?
+                    else {
+                        return Err(err("original task index lacks issued task"));
+                    };
+                    index.require_task(&task).map_err(err)?;
+                } else {
+                    if self
+                        .optional_related(
+                            source::original_task_key(
+                                self.generation,
+                                &index.execution,
+                                &index.task_id,
+                            )
+                            .map_err(err)?,
+                        )?
+                        .is_some()
+                    {
+                        return Err(err("unissued original partition has task primary"));
+                    }
+                    let role = meta_protocol::source::task::TaskFrameRole::Request {
+                        stage: index.stage,
+                        partition: index.partition,
+                        task: index.task_id.clone(),
+                    };
+                    let SourceCell::TaskFrame(frame) = self.source(
+                        source::original_task_frame_key(self.generation, &index.execution, &role)
+                            .map_err(err)?,
+                    )?
+                    else {
+                        return Err(err("reserved original task partition has no frame"));
+                    };
+                    if frame.owner.execution != index.execution || frame.role != role {
+                        return Err(err("reserved partition/frame identity mismatch"));
+                    }
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::TaskFrame(frame)) => {
+                let lance = frame
+                    .owner
+                    .source
+                    .lance()
+                    .map_err(|_| err("native task frame unqualified"))?;
+                let SourceCell::Head(head) =
+                    self.source(source::source_head_key(self.generation, lance).map_err(err)?)?
+                else {
+                    return Err(err("original task frame lacks source head"));
+                };
+                if !same_source(&head.source, lance)
+                    || frame.owner.base_head_revision > head.head_revision
+                    || frame.owner.base_version > head.version
+                {
+                    return Err(err("original task frame differs from source history"));
+                }
+                let SourceRelativeValue::Admission(admission) = self.related(
+                    sql::sql_query_admission_key(self.generation, frame.owner.execution.as_bytes())
+                        .map_err(err)?,
+                )?
+                else {
+                    return Err(err("original task frame lacks source query admission"));
+                };
+                if admission.commitment().map_err(err)? != frame.owner.query_admission_sha256 {
+                    return Err(err("original task frame admission mismatch"));
+                }
+                if let Some((stage, partition, task)) = frame.role.task() {
+                    let SourceCell::TaskPartition(index) = self.source(
+                        source::original_task_partition_key(
+                            self.generation,
+                            &frame.owner.execution,
+                            stage,
+                            partition,
+                        )
+                        .map_err(err)?,
+                    )?
+                    else {
+                        return Err(err("original task frame lacks exact partition"));
+                    };
+                    let SourceCell::TaskPlan(plan) = self.source(
+                        source::original_task_plan_key(self.generation, &frame.owner.execution)
+                            .map_err(err)?,
+                    )?
+                    else {
+                        return Err(err("original task frame lacks exact plan"));
+                    };
+                    if index.task_id != task
+                        || plan.authority != frame.owner
+                        || index.plan_sha256 != plan.commitment().map_err(err)?
+                        || plan.partitions.binary_search(&(stage, partition)).is_err()
+                    {
+                        return Err(err("original task frame differs from plan/index"));
+                    }
+                    if matches!(
+                        frame.role,
+                        meta_protocol::source::task::TaskFrameRole::Winner { .. }
+                    ) && !index.issued
+                    {
+                        return Err(err("winner frame precedes original task issuance"));
+                    }
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::FrameTransfer(transfer)) => {
+                let reservation = self.source(
+                    source::original_reservation_key(self.generation, &transfer.fingerprint)
+                        .map_err(err)?,
+                )?;
+                match reservation {
+                    SourceCell::Allocated(a) => transfer.require_allocation(&a).map_err(err)?,
+                    SourceCell::Reservation(r)
+                        if transfer.allocation_sha256 == r.original_allocation_sha256 => {}
+                    _ => return Err(err("frame transfer lacks exact original allocation")),
+                }
+                if let meta_protocol::source::input::FrameTransferPhase::Verified {
+                    revision, ..
+                } = &transfer.phase
+                {
+                    let SourceCell::StageInputFrame(frame) = self.source(
+                        source::original_stage_input_frame_key(
+                            self.generation,
+                            &transfer.fingerprint,
+                        )
+                        .map_err(err)?,
+                    )?
+                    else {
+                        return Err(err("verified transfer lacks exact immutable stage frame"));
+                    };
+                    if &frame.exact_frame != revision
+                        || frame.allocation_sha256 != transfer.allocation_sha256
+                        || frame.cohort_sha256 != transfer.cohort_sha256
+                    {
+                        return Err(err("verified frame transfer differs from original frame"));
+                    }
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::StageInputFrame(frame)) => {
+                let SourceCell::FrameTransfer(transfer) = self.source(
+                    source::original_frame_transfer_key(self.generation, &frame.fingerprint)
+                        .map_err(err)?,
+                )?
+                else {
+                    return Err(err("immutable stage frame lacks original durable transfer"));
+                };
+                if !matches!(&transfer.phase,meta_protocol::source::input::FrameTransferPhase::Verified{revision,..} if revision==&frame.exact_frame)
+                {
+                    return Err(err("immutable frame transfer is not verified"));
+                }
+                match self.source(
+                    source::original_reservation_key(self.generation, &frame.fingerprint)
+                        .map_err(err)?,
+                )? {
+                    SourceCell::Allocated(a)
+                        if frame.allocation_sha256 == a.commitment().map_err(err)?
+                            && frame.cohort_sha256 == a.elected_cohort_sha256
+                            && frame.rows == a.elected_rows => {}
+                    SourceCell::Reservation(r)
+                        if frame.allocation_sha256 == r.original_allocation_sha256 => {}
+                    _ => return Err(err("immutable stage frame lacks original allocation")),
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::Stage(stage)) => {
+                let SourceCell::StageInputFrame(frame) = self.source(
+                    source::original_stage_input_frame_key(self.generation, &stage.fingerprint)
+                        .map_err(err)?,
+                )?
+                else {
+                    return Err(err("stage lacks verified immutable original frame"));
+                };
+                if frame.allocation_sha256 != stage.issue.allocation_sha256
+                    || frame.exact_frame.content_sha256 != stage.issue.request_sha256
+                    || frame.producer != stage.issue.producer
+                    || frame.transaction_uuid != stage.issue.transaction_uuid
+                    || frame.timestamp_nanos != stage.issue.timestamp_nanos
+                    || frame.stage_bytes != stage.issue.stage_bytes
+                    || frame.metadata_bytes != stage.issue.metadata_bytes
+                {
+                    return Err(err("stage differs from verified immutable frame"));
+                }
+                let reservation = self.source(
+                    source::original_reservation_key(self.generation, &stage.fingerprint)
+                        .map_err(err)?,
+                )?;
+                match reservation {
+                    SourceCell::Allocated(a) => {
+                        if stage.issue.allocation_sha256 != a.commitment().map_err(err)? {
+                            return Err(err("stage differs from original allocation"));
+                        }
+                        if matches!(stage.phase(), 2..=5) {
+                            let initial = stage
+                                .initial
+                                .as_ref()
+                                .ok_or_else(|| err("source stage missing initial inventory"))?;
+                            let count = initial
+                                .count
+                                .checked_add(u16::from(stage.terminal.is_some()))
+                                .ok_or_else(|| err("source stage roster overflow"))?;
+                            let mut slots = Vec::with_capacity(usize::from(count));
+                            for ordinal in 0..count {
+                                let SourceCell::StageSlot(slot) = self.source(
+                                    source::original_stage_slot_key(
+                                        self.generation,
+                                        &stage.fingerprint,
+                                        ordinal,
+                                    )
+                                    .map_err(err)?,
+                                )?
+                                else {
+                                    return Err(err("missing exact original stage slot"));
+                                };
+                                if slot.target != slot.member.target(&a).map_err(err)? {
+                                    return Err(err(
+                                        "stage slot target differs from original source",
+                                    ));
+                                }
+                                slots.push(slot);
+                            }
+                            let prefix = &slots[..usize::from(initial.count)];
+                            let members =
+                                prefix.iter().map(|s| s.member.clone()).collect::<Vec<_>>();
+                            if meta_protocol::source::stage::inventory::original_inventory_digest(
+                                &members, false,
+                            )
+                            .map_err(err)?
+                                != initial.inventory_sha256
+                            {
+                                return Err(err("original stage inventory differs from selected transient roster"));
+                            }
+                            if let Some(terminal) = &stage.terminal {
+                                if meta_protocol::source::stage::inventory::verified_prefix_digest(
+                                    &a, initial, prefix,
+                                )
+                                .map_err(err)?
+                                    != terminal.verified_prefix_sha256
+                                {
+                                    return Err(err(
+                                        "original finalized prefix receipt digest mismatch",
+                                    ));
+                                }
+                                let mut complete = members;
+                                complete.push(
+                                    slots
+                                        .last()
+                                        .ok_or_else(|| err("missing original pack slot"))?
+                                        .member
+                                        .clone(),
+                                );
+                                if meta_protocol::source::stage::inventory::original_inventory_digest(&complete,true).map_err(err)?!=terminal.terminal_inventory_sha256{
          return Err(err("original terminal inventory differs from exact selected roster"))
         }
-        if stage.phase()>=4{meta_protocol::source::stage::observation::stage_verified_objects(&a,initial,terminal,&slots).map_err(err)?;}
-       }
-      }
-     },
-     SourceCell::Reservation(r)=>if stage.phase()!=6||stage.issue.allocation_sha256!=r.original_allocation_sha256{return Err(err("sealed reservation differs from original stage"))},
-     _=>return Err(err("stage lacks original allocation/retained reservation")),
-    }
-    if stage.phase()==6{
-     let SourceCell::ObservedStage(sealed)=self.source(source::original_stage_seal_key(self.generation,&stage.fingerprint).map_err(err)?)?else{return Err(err("observed stage lacks original independent seal"))};
-     if stage.observed_seal_sha256!=Some(sealed.commitment().map_err(err)?){return Err(err("observed stage digest mismatch"))}
-    }
-   },
-   SourceRelativeValue::Source(SourceCell::StageSlot(slot))=>{
-    let SourceCell::Allocated(a)=self.source(source::original_reservation_key(self.generation,&slot.fingerprint).map_err(err)?)?else{return Err(err("transient stage slot lacks original allocation"))};
-    let SourceCell::Stage(stage)=self.source(source::original_stage_key(self.generation,&slot.fingerprint).map_err(err)?)?else{return Err(err("transient slot lacks original stage"))};
-    if stage.phase()<2||stage.phase()==6||slot.target!=slot.member.target(&a).map_err(err)?{return Err(err("transient stage slot differs from original typed source"))}
-    let initial=stage.initial.as_ref().ok_or_else(||err("transient slot has no original inventory"))?;
-    if slot.ordinal>=initial.count.checked_add(u16::from(stage.terminal.is_some())).ok_or_else(||err("invalid stage roster count"))?{
-     return Err(err("transient slot outside original stage roster"))
-    }
-    if slot.ordinal==initial.count&&stage.terminal.as_ref().is_none_or(|t|t.pack!=slot.member){return Err(err("transient pack slot differs from original terminal member"))}
-    if stage.phase()>=4&&!matches!(slot.state,meta_protocol::source::stage::inventory::SlotState::Verified{..}){return Err(err("retired stage has unverified original slot"))}
-   },
-   SourceRelativeValue::Source(SourceCell::ObservedStage(s))=>{
-    let SourceCell::Stage(stage)=self.source(source::original_stage_key(self.generation,&s.fingerprint).map_err(err)?)?else{return Err(err("observed seal lacks complete original stage"))};
-    if stage.phase()!=6||stage.observed_seal_sha256!=Some(s.commitment().map_err(err)?){return Err(err("observed stage seal not joined by original lifecycle"))}
+                                if stage.phase() >= 4 {
+                                    meta_protocol::source::stage::observation::stage_verified_objects(&a,initial,terminal,&slots).map_err(err)?;
+                                }
+                            }
+                        }
+                    }
+                    SourceCell::Reservation(r) => {
+                        if stage.phase() != 6
+                            || stage.issue.allocation_sha256 != r.original_allocation_sha256
+                        {
+                            return Err(err("sealed reservation differs from original stage"));
+                        }
+                    }
+                    _ => return Err(err("stage lacks original allocation/retained reservation")),
+                }
+                if stage.phase() == 6 {
+                    let SourceCell::ObservedStage(sealed) = self.source(
+                        source::original_stage_seal_key(self.generation, &stage.fingerprint)
+                            .map_err(err)?,
+                    )?
+                    else {
+                        return Err(err("observed stage lacks original independent seal"));
+                    };
+                    if stage.observed_seal_sha256 != Some(sealed.commitment().map_err(err)?) {
+                        return Err(err("observed stage digest mismatch"));
+                    }
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::StageSlot(slot)) => {
+                let SourceCell::Allocated(a) = self.source(
+                    source::original_reservation_key(self.generation, &slot.fingerprint)
+                        .map_err(err)?,
+                )?
+                else {
+                    return Err(err("transient stage slot lacks original allocation"));
+                };
+                let SourceCell::Stage(stage) = self.source(
+                    source::original_stage_key(self.generation, &slot.fingerprint).map_err(err)?,
+                )?
+                else {
+                    return Err(err("transient slot lacks original stage"));
+                };
+                if stage.phase() < 2
+                    || stage.phase() == 6
+                    || slot.target != slot.member.target(&a).map_err(err)?
+                {
+                    return Err(err(
+                        "transient stage slot differs from original typed source",
+                    ));
+                }
+                let initial = stage
+                    .initial
+                    .as_ref()
+                    .ok_or_else(|| err("transient slot has no original inventory"))?;
+                if slot.ordinal
+                    >= initial
+                        .count
+                        .checked_add(u16::from(stage.terminal.is_some()))
+                        .ok_or_else(|| err("invalid stage roster count"))?
+                {
+                    return Err(err("transient slot outside original stage roster"));
+                }
+                if slot.ordinal == initial.count
+                    && stage
+                        .terminal
+                        .as_ref()
+                        .is_none_or(|t| t.pack != slot.member)
+                {
+                    return Err(err(
+                        "transient pack slot differs from original terminal member",
+                    ));
+                }
+                if stage.phase() >= 4
+                    && !matches!(
+                        slot.state,
+                        meta_protocol::source::stage::inventory::SlotState::Verified { .. }
+                    )
+                {
+                    return Err(err("retired stage has unverified original slot"));
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::ObservedStage(s)) => {
+                let SourceCell::Stage(stage) = self.source(
+                    source::original_stage_key(self.generation, &s.fingerprint).map_err(err)?,
+                )?
+                else {
+                    return Err(err("observed seal lacks complete original stage"));
+                };
+                if stage.phase() != 6
+                    || stage.observed_seal_sha256 != Some(s.commitment().map_err(err)?)
+                {
+                    return Err(err("observed stage seal not joined by original lifecycle"));
+                }
 
-    let r=self.source(source::original_reservation_key(self.generation,&s.fingerprint).map_err(err)?)?;
-    match r{
-     SourceCell::Allocated(a)=>{s.prepare(&a).map_err(err)?;},
-     SourceCell::Reservation(r)=>if r.original_allocation_sha256!=s.allocation_sha256||r.seal_receipt_sha256!=s.commitment().map_err(err)?
-       ||r.candidate!=s.candidate||r.source!=s.source||r.execution_id!=s.execution_id{return Err(err("sealed candidate differs from original independent stage"))},
-     _=>return Err(err("observed stage missing original reservation")),
+                let r = self.source(
+                    source::original_reservation_key(self.generation, &s.fingerprint)
+                        .map_err(err)?,
+                )?;
+                match r {
+                    SourceCell::Allocated(a) => {
+                        s.prepare(&a).map_err(err)?;
+                    }
+                    SourceCell::Reservation(r) => {
+                        if r.original_allocation_sha256 != s.allocation_sha256
+                            || r.seal_receipt_sha256 != s.commitment().map_err(err)?
+                            || r.candidate != s.candidate
+                            || r.source != s.source
+                            || r.execution_id != s.execution_id
+                        {
+                            return Err(err(
+                                "sealed candidate differs from original independent stage",
+                            ));
+                        }
+                    }
+                    _ => return Err(err("observed stage missing original reservation")),
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::Reservation(r)) => {
+                self.catalog_revision(&r.source)?;
+                let SourceCell::Head(h) =
+                    self.source(source::source_head_key(self.generation, &r.source).map_err(err)?)?
+                else {
+                    return Err(err("source reservation missing original table head"));
+                };
+                let SourceCell::Journal(j) = self.source(
+                    source::original_journal_key(self.generation, &r.execution_id).map_err(err)?,
+                )?
+                else {
+                    return Err(err("source reservation missing original elected journal"));
+                };
+                let SourceCell::ObservedStage(s) = self.source(
+                    source::original_stage_seal_key(self.generation, &r.fingerprint)
+                        .map_err(err)?,
+                )?
+                else {
+                    return Err(err("sealed reservation missing observed stage"));
+                };
+                if r.original_allocation_sha256 != s.allocation_sha256
+                    || r.seal_receipt_sha256 != s.commitment().map_err(err)?
+                    || r.candidate != s.candidate
+                    || r.elected_objects_sha256 != s.elected_objects_sha256
+                    || r.original_preparation_sha256 != s.original_preparation_sha256
+                {
+                    return Err(err("reservation independent observed stage mismatch"));
+                }
+                if !same_source(&h.source, &r.source)
+                    || j.source != r.source
+                    || j.fingerprint != r.fingerprint
+                    || j.state != r.state
+                    || r.base_head_revision > h.head_revision
+                    || r.base_version > h.version
+                    || r.original_source_hold_sha256 != j.source_hold_sha256
+                    || r.state == WriteState::Accepted
+                        && (r.candidate.version > h.version
+                            || j.finalization
+                                != Some(NativeWriteFinalization {
+                                    published_version: r.candidate.version,
+                                    manifest_sha256: r.candidate.manifest.content_sha256,
+                                }))
+                {
+                    return Err(err("source reservation/head/journal relationship mismatch"));
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::Journal(j)) => {
+                self.catalog_revision(&j.source)?;
+                let SourceCell::TaskPlan(plan) = self.source(
+                    source::original_task_plan_key(self.generation, &j.execution_id)
+                        .map_err(err)?,
+                )?
+                else {
+                    return Err(err("elected journal lacks original task plan"));
+                };
+                if plan.source.lance().map_err(err)? != &j.source
+                    || plan.principal != j.principal
+                    || plan.owner != j.owner_id
+                    || plan.owner_incarnation != j.owner_incarnation
+                    || plan.fence != j.fence
+                    || plan.authorization_receipt_sha256 != j.authorization_receipt_sha256
+                {
+                    return Err(err(
+                        "original elected journal differs from source task plan",
+                    ));
+                }
+                let mut tasks = Vec::with_capacity(plan.partitions.len());
+                for &(stage, partition) in &plan.partitions {
+                    let SourceCell::TaskPartition(index) = self.source(
+                        source::original_task_partition_key(
+                            self.generation,
+                            &j.execution_id,
+                            stage,
+                            partition,
+                        )
+                        .map_err(err)?,
+                    )?
+                    else {
+                        return Err(err(
+                            "elected journal lacks complete original partition index",
+                        ));
+                    };
+                    let SourceCell::Task(task) = self.source(
+                        source::original_task_key(self.generation, &j.execution_id, &index.task_id)
+                            .map_err(err)?,
+                    )?
+                    else {
+                        return Err(err("elected journal lacks exact terminal task"));
+                    };
+                    index.require_task(&task).map_err(err)?;
+                    tasks.push(task);
+                }
+                let cohort = meta_protocol::source::task::elect_original_cohort(&plan, &tasks)
+                    .map_err(err)?;
+                if cohort.commitment().map_err(err)? != j.elected_cohort_sha256
+                    || cohort.fragments_sha256().map_err(err)? != j.elected_fragments_sha256
+                    || cohort.rows().map_err(err)? != j.elected_rows
+                {
+                    return Err(err("elected journal digest/rows differs from complete original terminal roster"));
+                }
+                match self.optional_related(
+                    source::original_reservation_key(self.generation, &j.fingerprint)
+                        .map_err(err)?,
+                )? {
+                    None if j.state == WriteState::Pending && j.finalization.is_none() => {} // original journal precedes reservation
+                    Some(SourceRelativeValue::Source(SourceCell::Allocated(a)))
+                        if j.state == WriteState::Pending
+                            && a.source == j.source
+                            && a.execution_id == j.execution_id
+                            && a.exact_elected_journal_sha256 == j.commitment().map_err(err)? => {}
+                    Some(SourceRelativeValue::Source(SourceCell::Reservation(r)))
+                        if j.source == r.source
+                            && j.execution_id == r.execution_id
+                            && j.state == r.state => {}
+                    _ => return Err(err("source journal reservation mismatch")),
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::FileSpace(v)) => {
+                v.validate().map_err(err)?;
+                let key = meta_protocol::source::file::file_space_name_key(
+                    self.generation,
+                    v.space_type,
+                    &v.catalog,
+                    &v.schema,
+                    &v.name,
+                )
+                .map_err(err)?;
+                let SourceCell::FileSpaceName(index) = self.source(key)? else {
+                    return Err(err("file space state lacks canonical name index"));
+                };
+                if index.file_space_id != v.id
+                    || index.space_type != v.space_type
+                    || index.catalog != v.catalog
+                    || index.schema != v.schema
+                    || index.name != v.name
+                {
+                    return Err(err("file space state/name index mismatch"));
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::FileSpaceName(index)) => {
+                if index.file_space_id == [0; 16] {
+                    return Err(err("file space name index lacks identity"));
+                }
+                let SourceCell::FileSpace(state) = self.source(
+                    meta_protocol::source::file::file_space_key(
+                        self.generation,
+                        &index.file_space_id,
+                    )
+                    .map_err(err)?,
+                )?
+                else {
+                    return Err(err("file space name index lacks canonical state"));
+                };
+                if state.id != index.file_space_id
+                    || state.space_type != index.space_type
+                    || state.catalog != index.catalog
+                    || state.schema != index.schema
+                    || state.name != index.name
+                {
+                    return Err(err("file space name index/state mismatch"));
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::StorageProfile(v)) => {
+                v.validate().map_err(err)?;
+            }
+            SourceRelativeValue::Source(SourceCell::StorageProfileCurrent(index)) => {
+                let SourceCell::StorageProfile(state) = self.source(
+                    meta_protocol::source::file::storage_profile_key(
+                        self.generation,
+                        &index.name,
+                        &index.incarnation_id,
+                        index.revision,
+                    )
+                    .map_err(err)?,
+                )?
+                else {
+                    return Err(err("storage profile current index lacks exact revision"));
+                };
+                if state.definition.name != index.name
+                    || state.incarnation_id != index.incarnation_id
+                    || state.revision != index.revision
+                {
+                    return Err(err("storage profile current revision mismatch"));
+                }
+            }
+        }
+        Ok(())
     }
-   },
-   SourceRelativeValue::Source(SourceCell::Reservation(r))=>{
-    self.catalog_revision(&r.source)?;
-    let SourceCell::Head(h)=self.source(source::source_head_key(self.generation,&r.source).map_err(err)?)?else{return Err(err("source reservation missing original table head"))};
-    let SourceCell::Journal(j)=self.source(source::original_journal_key(self.generation,&r.execution_id).map_err(err)?)?else{return Err(err("source reservation missing original elected journal"))};
-    let SourceCell::ObservedStage(s)=self.source(source::original_stage_seal_key(self.generation,&r.fingerprint).map_err(err)?)?else{return Err(err("sealed reservation missing observed stage"))};
-    if r.original_allocation_sha256!=s.allocation_sha256||r.seal_receipt_sha256!=s.commitment().map_err(err)?||r.candidate!=s.candidate
-      ||r.elected_objects_sha256!=s.elected_objects_sha256||r.original_preparation_sha256!=s.original_preparation_sha256{return Err(err("reservation independent observed stage mismatch"))}
-    if !same_source(&h.source,&r.source)||j.source!=r.source||j.fingerprint!=r.fingerprint||j.state!=r.state
-      ||r.base_head_revision>h.head_revision||r.base_version>h.version||r.original_source_hold_sha256!=j.source_hold_sha256
-      ||r.state==WriteState::Accepted&&(r.candidate.version>h.version||j.finalization!=Some(NativeWriteFinalization{
-       published_version:r.candidate.version,manifest_sha256:r.candidate.manifest.content_sha256})){
-      return Err(err("source reservation/head/journal relationship mismatch"))
-    }
-   },
-   SourceRelativeValue::Source(SourceCell::Journal(j))=>{
-    self.catalog_revision(&j.source)?;
-    let SourceCell::TaskPlan(plan)=self.source(source::original_task_plan_key(self.generation,&j.execution_id).map_err(err)?)?else{return Err(err("elected journal lacks original task plan"))};
-    if plan.source.lance().map_err(err)?!=&j.source||plan.principal!=j.principal||plan.owner!=j.owner_id||plan.owner_incarnation!=j.owner_incarnation||plan.fence!=j.fence||plan.authorization_receipt_sha256!=j.authorization_receipt_sha256{
-     return Err(err("original elected journal differs from source task plan"))
-    }
-    let mut tasks=Vec::with_capacity(plan.partitions.len());
-    for &(stage,partition) in &plan.partitions{
-     let SourceCell::TaskPartition(index)=self.source(source::original_task_partition_key(self.generation,&j.execution_id,stage,partition).map_err(err)?)?else{return Err(err("elected journal lacks complete original partition index"))};
-     let SourceCell::Task(task)=self.source(source::original_task_key(self.generation,&j.execution_id,&index.task_id).map_err(err)?)?else{return Err(err("elected journal lacks exact terminal task"))};
-     index.require_task(&task).map_err(err)?;tasks.push(task);
-    }
-    let cohort=meta_protocol::source::task::elect_original_cohort(&plan,&tasks).map_err(err)?;
-    if cohort.commitment().map_err(err)?!=j.elected_cohort_sha256||cohort.fragments_sha256().map_err(err)?!=j.elected_fragments_sha256||cohort.rows().map_err(err)?!=j.elected_rows{
-     return Err(err("elected journal digest/rows differs from complete original terminal roster"))
-    }
-    match self.optional_related(source::original_reservation_key(self.generation,&j.fingerprint).map_err(err)?)?{
-     None if j.state==WriteState::Pending&&j.finalization.is_none()=>{}, // original journal precedes reservation
-     Some(SourceRelativeValue::Source(SourceCell::Allocated(a))) if j.state==WriteState::Pending&&a.source==j.source&&a.execution_id==j.execution_id&&a.exact_elected_journal_sha256==j.commitment().map_err(err)?=>{},
-     Some(SourceRelativeValue::Source(SourceCell::Reservation(r))) if j.source==r.source&&j.execution_id==r.execution_id&&j.state==r.state=>{},
-     _=>return Err(err("source journal reservation mismatch")),
-    }
-   },
-   SourceRelativeValue::Source(SourceCell::FileSpace(v))=>{
-    v.validate().map_err(err)?;
-    let key=meta_protocol::source::file::file_space_name_key(self.generation,v.space_type,&v.catalog,&v.schema,&v.name).map_err(err)?;
-    let SourceCell::FileSpaceName(index)=self.source(key)? else{return Err(err("file space state lacks canonical name index"))};
-    if index.file_space_id!=v.id||index.space_type!=v.space_type||index.catalog!=v.catalog||index.schema!=v.schema||index.name!=v.name{return Err(err("file space state/name index mismatch"))}
-   },
-   SourceRelativeValue::Source(SourceCell::FileSpaceName(index))=>{
-    if index.file_space_id==[0;16]{return Err(err("file space name index lacks identity"))}
-    let SourceCell::FileSpace(state)=self.source(meta_protocol::source::file::file_space_key(self.generation,&index.file_space_id).map_err(err)?)? else{return Err(err("file space name index lacks canonical state"))};
-    if state.id!=index.file_space_id||state.space_type!=index.space_type||state.catalog!=index.catalog||state.schema!=index.schema||state.name!=index.name{return Err(err("file space name index/state mismatch"))}
-   },
-   SourceRelativeValue::Source(SourceCell::StorageProfile(v))=>{v.validate().map_err(err)?;},
-   SourceRelativeValue::Source(SourceCell::StorageProfileCurrent(index))=>{
-    let SourceCell::StorageProfile(state)=self.source(meta_protocol::source::file::storage_profile_key(self.generation,&index.name,&index.incarnation_id,index.revision).map_err(err)?)? else{return Err(err("storage profile current index lacks exact revision"))};
-    if state.definition.name!=index.name||state.incarnation_id!=index.incarnation_id||state.revision!=index.revision{return Err(err("storage profile current revision mismatch"))}
-   },
-  }
-  Ok(())
- }
 }
-fn same_source(a:&SourceIdentity,b:&SourceIdentity)->bool{
- a.table==b.table&&a.table_id==b.table_id&&a.generation==b.generation&&a.dataset_uri==b.dataset_uri&&a.deployment_incarnation==b.deployment_incarnation
+fn same_source(a: &SourceIdentity, b: &SourceIdentity) -> bool {
+    a.table == b.table
+        && a.table_id == b.table_id
+        && a.generation == b.generation
+        && a.dataset_uri == b.dataset_uri
+        && a.deployment_incarnation == b.deployment_incarnation
 }
 /// Explicit bounded global grant identity/lineage proof. An arbitrary subset
 /// cannot be accepted as a full roster: the sole snapshot generation scanner
 /// must observe every canonical source ACL row before finish.
-pub struct SourceSnapshotProof{
- max_records:usize,max_bytes:usize,records:usize,bytes:usize,catalog_records:usize,catalog_bytes:usize,
- grants:BTreeMap<u64,Option<u64>>,children:BTreeMap<u64,Vec<u64>>,authorization_revision:bool,
- budget:Option<meta_protocol::source::budget::SourceDomainBudget>,
- native_heads:BTreeSet<[u8;32]>,native_accepted:BTreeSet<[u8;32]>,native_active_sequences:BTreeSet<u64>,native_highwater:u64,native_reserved_bytes:u64,paimon_sequences:BTreeMap<PaimonReferenceRevision,[u8;32]>,
- stage_counts:BTreeMap<[u8;32],u16>,stage_slots:BTreeMap<[u8;32],BTreeSet<u16>>,
- tenant_commitments:BTreeSet<[u8;32]>,session_rosters:BTreeSet<[u8;32]>,
+pub struct SourceSnapshotProof {
+    max_records: usize,
+    max_bytes: usize,
+    records: usize,
+    bytes: usize,
+    catalog_records: usize,
+    catalog_bytes: usize,
+    grants: BTreeMap<u64, Option<u64>>,
+    children: BTreeMap<u64, Vec<u64>>,
+    authorization_revision: bool,
+    budget: Option<meta_protocol::source::budget::SourceDomainBudget>,
+    native_heads: BTreeSet<[u8; 32]>,
+    native_accepted: BTreeSet<[u8; 32]>,
+    native_active_sequences: BTreeSet<u64>,
+    native_highwater: u64,
+    native_reserved_bytes: u64,
+    paimon_sequences: BTreeMap<PaimonReferenceRevision, [u8; 32]>,
+    stage_counts: BTreeMap<[u8; 32], u16>,
+    stage_slots: BTreeMap<[u8; 32], BTreeSet<u16>>,
+    tenant_commitments: BTreeSet<[u8; 32]>,
+    session_rosters: BTreeSet<[u8; 32]>,
 }
-impl SourceSnapshotProof{
- pub fn new(max_records:usize,max_bytes:usize)->io::Result<Self>{
-  if max_records==0||max_bytes==0{return Err(err("source snapshot aggregate bounds"))}
-  Ok(Self{max_records,max_bytes,records:0,bytes:0,catalog_records:0,catalog_bytes:0,grants:BTreeMap::new(),children:BTreeMap::new(),authorization_revision:false,budget:None,native_heads:BTreeSet::new(),native_accepted:BTreeSet::new(),native_active_sequences:BTreeSet::new(),native_highwater:0,native_reserved_bytes:0,paimon_sequences:BTreeMap::new(),stage_counts:BTreeMap::new(),stage_slots:BTreeMap::new(),tenant_commitments:BTreeSet::new(),session_rosters:BTreeSet::new()})
- }
- fn observe_reference(&mut self,reference:PaimonReferenceRevision,identity:[u8;32])->io::Result<()>{
-  reference.sequence().map_err(err)?;
-  if self.paimon_sequences.insert(reference,identity).is_some_and(|old|old!=identity){return Err(err("duplicate original Paimon reference revision"))}Ok(())
- }
- pub fn observe(&mut self,r:&SourceRelativeRecord,encoded_bytes:usize)->io::Result<()>{
-  if r.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE{return Err(err("source snapshot aggregate foreign scope"))}
-  if let SourceRelativeValue::Budget(v)=r.value{
-   v.validate().map_err(err)?;if self.budget.replace(v).is_some(){return Err(err("duplicate source-domain budget"))}return Ok(())
-  }
-  self.records=self.records.checked_add(1).ok_or_else(||err("source aggregate record overflow"))?;
-  self.bytes=self.bytes.checked_add(encoded_bytes).ok_or_else(||err("source aggregate byte overflow"))?;
-  if self.records>self.max_records||self.bytes>self.max_bytes{return Err(err("source aggregate capacity exhausted"))}
-  if matches!(&r.value,SourceRelativeValue::Catalog(CatalogCell::Current(_))){
-   self.catalog_records=self.catalog_records.checked_add(1).ok_or_else(||err("source catalog count overflow"))?;
-   self.catalog_bytes=self.catalog_bytes.checked_add(encoded_bytes).ok_or_else(||err("source catalog byte overflow"))?;
-  }
-  match &r.value{
-   SourceRelativeValue::Acl(AclCell::Tenant(t))=>{
-    let commitment=sql::sql_roster_tenant_commitment(&t.tenant).map_err(err)?;
-    if !self.tenant_commitments.insert(commitment){return Err(err("duplicate original tenant roster commitment"))}
-   },
-   SourceRelativeValue::Session(SqlSessionCell::TenantRoster(r))=>{
-    if !self.session_rosters.insert(r.tenant_sha256){return Err(err("duplicate original SQL session roster"))}
-   },
-   SourceRelativeValue::Acl(AclCell::RoleGrants(v))=>{for grant in &v.grants{
-    if grant.parent_grant_id.is_some_and(|parent|parent>=grant.id){return Err(err("non-forward original grant lineage"))}
-    if self.grants.insert(grant.id,grant.parent_grant_id).is_some(){return Err(err("duplicate original grant identity"))}
-   }},
-   SourceRelativeValue::Acl(AclCell::GrantChildren(v))=>{if self.children.insert(v.parent,v.children.clone()).is_some(){return Err(err("duplicate original grant children row"))}},
-   SourceRelativeValue::Source(SourceCell::IcebergHead(h))=>{if h.accepted.is_some(){self.native_heads.insert(h.commitment().map_err(err)?);}},
-   SourceRelativeValue::Source(SourceCell::PaimonHead(h))=>{
-    let sha=h.commitment().map_err(err)?;if h.accepted.is_some(){self.native_heads.insert(sha);}self.observe_reference(h.reference_revision,sha)?;
-   },
-   SourceRelativeValue::Source(SourceCell::NativeNameCustody(v))=>{self.native_highwater=self.native_highwater.max(v.issued_highwater().map_err(err)?);self.native_reserved_bytes=self.native_reserved_bytes.checked_add(v.future_domain_reserve().map_err(err)?).ok_or_else(||err("native global reserve overflow"))?;if let Some(f)=&v.active{for slot in f.first_verified_slot.iter().chain(f.pending_page.iter()){let seq=slot.plan.reservation.sequence().map_err(err)?.ok_or_else(||err("global native page lacks original sequence"))?;if !self.native_active_sequences.insert(seq){return Err(err("duplicate active global native page identity"))}self.native_highwater=self.native_highwater.max(seq);}}},
-   SourceRelativeValue::Source(SourceCell::ManagedFormatJournal(j))=>{
-    self.native_highwater=self.native_highwater.max(j.native_issued_highwater().map_err(err)?);
-    self.native_reserved_bytes=self.native_reserved_bytes.checked_add(j.future_domain_reserve().map_err(err)?).ok_or_else(||err("native future reserve overflow"))?;
-    if let ManagedFormatJournalPhase::Staging{window,fold,..}=&j.phase{
-     for slot in window.active.iter().chain(fold.iter().flat_map(|f|f.pending_page.iter())){
-      let seq=slot.plan.reservation.sequence().map_err(err)?.ok_or_else(||err("native active slot lacks original issued sequence"))?;
-      if !self.native_active_sequences.insert(seq){return Err(err("duplicate active original native identity sequence"))}
-     }
+impl SourceSnapshotProof {
+    pub fn new(max_records: usize, max_bytes: usize) -> io::Result<Self> {
+        if max_records == 0 || max_bytes == 0 {
+            return Err(err("source snapshot aggregate bounds"));
+        }
+        Ok(Self {
+            max_records,
+            max_bytes,
+            records: 0,
+            bytes: 0,
+            catalog_records: 0,
+            catalog_bytes: 0,
+            grants: BTreeMap::new(),
+            children: BTreeMap::new(),
+            authorization_revision: false,
+            budget: None,
+            native_heads: BTreeSet::new(),
+            native_accepted: BTreeSet::new(),
+            native_active_sequences: BTreeSet::new(),
+            native_highwater: 0,
+            native_reserved_bytes: 0,
+            paimon_sequences: BTreeMap::new(),
+            stage_counts: BTreeMap::new(),
+            stage_slots: BTreeMap::new(),
+            tenant_commitments: BTreeSet::new(),
+            session_rosters: BTreeSet::new(),
+        })
     }
-    if let ManagedFormatJournalPhase::Accepted{head_sha256,published_reference,..}=j.phase{
-     if !self.native_accepted.insert(head_sha256){return Err(err("duplicate original accepted format journal"))}
-     if let Some(reference)=published_reference{self.observe_reference(reference,head_sha256)?;}
+    fn observe_reference(
+        &mut self,
+        reference: PaimonReferenceRevision,
+        identity: [u8; 32],
+    ) -> io::Result<()> {
+        reference.sequence().map_err(err)?;
+        if self
+            .paimon_sequences
+            .insert(reference, identity)
+            .is_some_and(|old| old != identity)
+        {
+            return Err(err("duplicate original Paimon reference revision"));
+        }
+        Ok(())
     }
-   },
-   SourceRelativeValue::Source(SourceCell::Stage(s))=>{
-    let count=if matches!(s.phase(),1|6){0}else{s.initial.as_ref().ok_or_else(||err("stage missing initial count"))?.count
-      .checked_add(u16::from(s.terminal.is_some())).ok_or_else(||err("source stage slot count overflow"))?};
-    if self.stage_counts.insert(s.fingerprint,count).is_some(){return Err(err("duplicate source stage control"))}
-   },
-   SourceRelativeValue::Source(SourceCell::StageSlot(s))=>{
-    if !self.stage_slots.entry(s.fingerprint).or_default().insert(s.ordinal){return Err(err("duplicate original transient ordinal"))}
-   },
-   SourceRelativeValue::Acl(AclCell::AuthorizationRevision(_))=>{if self.authorization_revision{return Err(err("duplicate original authorization revision"))}self.authorization_revision=true;},
-   _=>{},
-  }Ok(())
- }
- pub fn finish(self)->io::Result<Option<(u64,u64)>>{
-  if self.records==0&&self.budget.is_none(){return Ok(None)}
-  let budget=self.budget.ok_or_else(||err("missing committed source-domain budget"))?;
-  if budget.used_records!=u64::try_from(self.records).map_err(err)?||budget.used_bytes!=u64::try_from(self.bytes).map_err(err)?||budget.used_catalog_records!=u64::try_from(self.catalog_records).map_err(err)?||budget.used_catalog_bytes!=u64::try_from(self.catalog_bytes).map_err(err)?{
-   return Err(err("source-domain budget differs from exact selected primary occupancy"))
-  }
-  if !self.native_heads.is_subset(&self.native_accepted){return Err(err("managed format current accepted head missing original journal"))}
-  if self.native_highwater>budget.native_identity_highwater||self.native_reserved_bytes!=budget.reserved_native_bytes{return Err(err("native checkpoint issued highwater/future-byte reserve differs from selected source budget"))}
-  for reference in self.paimon_sequences.keys(){if reference.sequence().map_err(err)?.is_some_and(|seq|seq>budget.native_identity_highwater||self.native_active_sequences.contains(&seq)){return Err(err("Paimon reference conflicts with original global native identity sequence"))}}
-  if !self.authorization_revision{return Err(err("missing original authorization revision"))}
-  if self.tenant_commitments!=self.session_rosters{return Err(err("source tenant/SQL session roster set mismatch"))}
-  let mut derived=BTreeMap::<u64,BTreeSet<u64>>::new();
-  for (&id,&parent) in &self.grants{
-   derived.entry(id).or_default();
-   if let Some(parent)=parent{if !self.grants.contains_key(&parent){return Err(err("orphan original grant parent"))}derived.entry(parent).or_default().insert(id);}
-  }
-  if self.children.len()!=derived.len(){return Err(err("incomplete original grant child roster"))}
-  for (parent,expected) in derived{
-   let Some(actual)=self.children.get(&parent)else{return Err(err("missing original grant child row"))};
-   if !actual.iter().copied().eq(expected){return Err(err("original grant child roster differs from complete grants"))}
-  }
-  let mut slots=self.stage_slots;
-  for (fingerprint,count) in self.stage_counts{
-   let actual=slots.remove(&fingerprint).unwrap_or_default();
-   if actual.len()!=usize::from(count)||!actual.into_iter().eq(0..count){return Err(err("original transient stage roster incomplete or extra"))}
-  }
-  if !slots.is_empty(){return Err(err("orphan original transient stage slots"))}
-  Ok(Some((budget.max_records,budget.max_bytes)))
- }
+    pub fn observe(&mut self, r: &SourceRelativeRecord, encoded_bytes: usize) -> io::Result<()> {
+        if r.scope_id != SECURITY_SOURCE_PUBLICATION_SCOPE {
+            return Err(err("source snapshot aggregate foreign scope"));
+        }
+        if let SourceRelativeValue::Budget(v) = r.value {
+            v.validate().map_err(err)?;
+            if self.budget.replace(v).is_some() {
+                return Err(err("duplicate source-domain budget"));
+            }
+            return Ok(());
+        }
+        self.records = self
+            .records
+            .checked_add(1)
+            .ok_or_else(|| err("source aggregate record overflow"))?;
+        self.bytes = self
+            .bytes
+            .checked_add(encoded_bytes)
+            .ok_or_else(|| err("source aggregate byte overflow"))?;
+        if self.records > self.max_records || self.bytes > self.max_bytes {
+            return Err(err("source aggregate capacity exhausted"));
+        }
+        if matches!(
+            &r.value,
+            SourceRelativeValue::Catalog(CatalogCell::Current(_))
+        ) {
+            self.catalog_records = self
+                .catalog_records
+                .checked_add(1)
+                .ok_or_else(|| err("source catalog count overflow"))?;
+            self.catalog_bytes = self
+                .catalog_bytes
+                .checked_add(encoded_bytes)
+                .ok_or_else(|| err("source catalog byte overflow"))?;
+        }
+        match &r.value {
+            SourceRelativeValue::Acl(AclCell::Tenant(t)) => {
+                let commitment = sql::sql_roster_tenant_commitment(&t.tenant).map_err(err)?;
+                if !self.tenant_commitments.insert(commitment) {
+                    return Err(err("duplicate original tenant roster commitment"));
+                }
+            }
+            SourceRelativeValue::Session(SqlSessionCell::TenantRoster(r)) => {
+                if !self.session_rosters.insert(r.tenant_sha256) {
+                    return Err(err("duplicate original SQL session roster"));
+                }
+            }
+            SourceRelativeValue::Acl(AclCell::RoleGrants(v)) => {
+                for grant in &v.grants {
+                    if grant
+                        .parent_grant_id
+                        .is_some_and(|parent| parent >= grant.id)
+                    {
+                        return Err(err("non-forward original grant lineage"));
+                    }
+                    if self
+                        .grants
+                        .insert(grant.id, grant.parent_grant_id)
+                        .is_some()
+                    {
+                        return Err(err("duplicate original grant identity"));
+                    }
+                }
+            }
+            SourceRelativeValue::Acl(AclCell::GrantChildren(v)) => {
+                if self.children.insert(v.parent, v.children.clone()).is_some() {
+                    return Err(err("duplicate original grant children row"));
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::IcebergHead(h)) => {
+                if h.accepted.is_some() {
+                    self.native_heads.insert(h.commitment().map_err(err)?);
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::PaimonHead(h)) => {
+                let sha = h.commitment().map_err(err)?;
+                if h.accepted.is_some() {
+                    self.native_heads.insert(sha);
+                }
+                self.observe_reference(h.reference_revision, sha)?;
+            }
+            SourceRelativeValue::Source(SourceCell::NativeNameCustody(v)) => {
+                self.native_highwater = self
+                    .native_highwater
+                    .max(v.issued_highwater().map_err(err)?);
+                self.native_reserved_bytes = self
+                    .native_reserved_bytes
+                    .checked_add(v.future_domain_reserve().map_err(err)?)
+                    .ok_or_else(|| err("native global reserve overflow"))?;
+                if let Some(f) = &v.active {
+                    for slot in f.first_verified_slot.iter().chain(f.pending_page.iter()) {
+                        let seq = slot
+                            .plan
+                            .reservation
+                            .sequence()
+                            .map_err(err)?
+                            .ok_or_else(|| err("global native page lacks original sequence"))?;
+                        if !self.native_active_sequences.insert(seq) {
+                            return Err(err("duplicate active global native page identity"));
+                        }
+                        self.native_highwater = self.native_highwater.max(seq);
+                    }
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::ManagedFormatJournal(j)) => {
+                self.native_highwater = self
+                    .native_highwater
+                    .max(j.native_issued_highwater().map_err(err)?);
+                self.native_reserved_bytes = self
+                    .native_reserved_bytes
+                    .checked_add(j.future_domain_reserve().map_err(err)?)
+                    .ok_or_else(|| err("native future reserve overflow"))?;
+                if let ManagedFormatJournalPhase::Staging { window, fold, .. } = &j.phase {
+                    for slot in window
+                        .active
+                        .iter()
+                        .chain(fold.iter().flat_map(|f| f.pending_page.iter()))
+                    {
+                        let seq =
+                            slot.plan
+                                .reservation
+                                .sequence()
+                                .map_err(err)?
+                                .ok_or_else(|| {
+                                    err("native active slot lacks original issued sequence")
+                                })?;
+                        if !self.native_active_sequences.insert(seq) {
+                            return Err(err("duplicate active original native identity sequence"));
+                        }
+                    }
+                }
+                if let ManagedFormatJournalPhase::Accepted {
+                    head_sha256,
+                    published_reference,
+                    ..
+                } = j.phase
+                {
+                    if !self.native_accepted.insert(head_sha256) {
+                        return Err(err("duplicate original accepted format journal"));
+                    }
+                    if let Some(reference) = published_reference {
+                        self.observe_reference(reference, head_sha256)?;
+                    }
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::Stage(s)) => {
+                let count = if matches!(s.phase(), 1 | 6) {
+                    0
+                } else {
+                    s.initial
+                        .as_ref()
+                        .ok_or_else(|| err("stage missing initial count"))?
+                        .count
+                        .checked_add(u16::from(s.terminal.is_some()))
+                        .ok_or_else(|| err("source stage slot count overflow"))?
+                };
+                if self.stage_counts.insert(s.fingerprint, count).is_some() {
+                    return Err(err("duplicate source stage control"));
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::StageSlot(s)) => {
+                if !self
+                    .stage_slots
+                    .entry(s.fingerprint)
+                    .or_default()
+                    .insert(s.ordinal)
+                {
+                    return Err(err("duplicate original transient ordinal"));
+                }
+            }
+            SourceRelativeValue::Acl(AclCell::AuthorizationRevision(_)) => {
+                if self.authorization_revision {
+                    return Err(err("duplicate original authorization revision"));
+                }
+                self.authorization_revision = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    pub fn finish(self) -> io::Result<Option<(u64, u64)>> {
+        if self.records == 0 && self.budget.is_none() {
+            return Ok(None);
+        }
+        let budget = self
+            .budget
+            .ok_or_else(|| err("missing committed source-domain budget"))?;
+        if budget.used_records != u64::try_from(self.records).map_err(err)?
+            || budget.used_bytes != u64::try_from(self.bytes).map_err(err)?
+            || budget.used_catalog_records != u64::try_from(self.catalog_records).map_err(err)?
+            || budget.used_catalog_bytes != u64::try_from(self.catalog_bytes).map_err(err)?
+        {
+            return Err(err(
+                "source-domain budget differs from exact selected primary occupancy",
+            ));
+        }
+        if !self.native_heads.is_subset(&self.native_accepted) {
+            return Err(err(
+                "managed format current accepted head missing original journal",
+            ));
+        }
+        if self.native_highwater > budget.native_identity_highwater
+            || self.native_reserved_bytes != budget.reserved_native_bytes
+        {
+            return Err(err("native checkpoint issued highwater/future-byte reserve differs from selected source budget"));
+        }
+        for reference in self.paimon_sequences.keys() {
+            if reference.sequence().map_err(err)?.is_some_and(|seq| {
+                seq > budget.native_identity_highwater
+                    || self.native_active_sequences.contains(&seq)
+            }) {
+                return Err(err(
+                    "Paimon reference conflicts with original global native identity sequence",
+                ));
+            }
+        }
+        if !self.authorization_revision {
+            return Err(err("missing original authorization revision"));
+        }
+        if self.tenant_commitments != self.session_rosters {
+            return Err(err("source tenant/SQL session roster set mismatch"));
+        }
+        let mut derived = BTreeMap::<u64, BTreeSet<u64>>::new();
+        for (&id, &parent) in &self.grants {
+            derived.entry(id).or_default();
+            if let Some(parent) = parent {
+                if !self.grants.contains_key(&parent) {
+                    return Err(err("orphan original grant parent"));
+                }
+                derived.entry(parent).or_default().insert(id);
+            }
+        }
+        if self.children.len() != derived.len() {
+            return Err(err("incomplete original grant child roster"));
+        }
+        for (parent, expected) in derived {
+            let Some(actual) = self.children.get(&parent) else {
+                return Err(err("missing original grant child row"));
+            };
+            if !actual.iter().copied().eq(expected) {
+                return Err(err(
+                    "original grant child roster differs from complete grants",
+                ));
+            }
+        }
+        let mut slots = self.stage_slots;
+        for (fingerprint, count) in self.stage_counts {
+            let actual = slots.remove(&fingerprint).unwrap_or_default();
+            if actual.len() != usize::from(count) || !actual.into_iter().eq(0..count) {
+                return Err(err("original transient stage roster incomplete or extra"));
+            }
+        }
+        if !slots.is_empty() {
+            return Err(err("orphan original transient stage slots"));
+        }
+        Ok(Some((budget.max_records, budget.max_bytes)))
+    }
 }
 
 #[cfg(test)]
-mod tests{
- use super::*;
- use meta_protocol::source::acl::{OriginalGrant,RoleGrants,GrantChildren};
- fn row(value:AclCell)->SourceRelativeRecord{SourceRelativeRecord{revision:5,scope_id:SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),value:SourceRelativeValue::Acl(value)}}
- fn grant(id:u64,parent:Option<u64>)->OriginalGrant{OriginalGrant{id,privilege:"INSERT".into(),object_type:"TABLE".into(),
-  catalog:Some("lake".into()),schema:Some("raw".into()),table:Some("events".into()),column:None,
-  with_grant_option:true,cascade_revoke:false,granted_by:Some("owner".into()),granted_at:InstantValue{epoch_second:1,nano:0},parent_grant_id:parent}}
- #[test]fn every_exact_selected_tenant_requires_one_positive_roster_even_when_empty(){
-  let tenant=row(AclCell::Tenant(meta_protocol::source::acl::TenantAuthority{tenant:"tenant-a".into(),active:true,allowed_catalogs:vec![],allowed_schemas:vec![]}));
-  let auth=row(AclCell::AuthorizationRevision(9));
-  let make_roster=|name:&str|SourceRelativeRecord{revision:5,scope_id:SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),value:SourceRelativeValue::Session(SqlSessionCell::TenantRoster(sql::SqlTenantRoster::empty(name).unwrap()))};
-  let roster=make_roster("tenant-a");let foreign=make_roster("tenant-b");
-  let check=|rows:&[&SourceRelativeRecord]|->io::Result<_>{
-   let budget=SourceRelativeRecord{revision:5,scope_id:SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),value:SourceRelativeValue::Budget(meta_protocol::source::budget::SourceDomainBudget{max_records:10,max_bytes:8192,used_records:rows.len()as u64,used_bytes:64*rows.len()as u64,max_catalog_records:5,max_catalog_bytes:4096,used_catalog_records:0,used_catalog_bytes:0,native_identity_highwater:0,reserved_native_bytes:0})};
-   let mut proof=SourceSnapshotProof::new(10,8192)?;proof.observe(&budget,64)?;for r in rows{proof.observe(r,64)?}proof.finish()
-  };
-  assert!(check(&[&auth,&tenant,&roster]).is_ok());
-  assert!(check(&[&auth,&tenant]).is_err());
-  assert!(check(&[&auth,&tenant,&foreign]).is_err());
-  assert!(check(&[&auth,&tenant,&roster,&foreign]).is_err());
-  assert!(check(&[&auth,&tenant,&tenant,&roster]).is_err());
-  assert!(check(&[&auth,&tenant,&roster,&roster]).is_err());
- }
- #[test]fn exact_complete_grant_children_and_global_identity(){
-  let rows=[row(AclCell::AuthorizationRevision(9)),row(AclCell::RoleGrants(RoleGrants{role:"parent".into(),grants:vec![grant(1,None)]})),
-    row(AclCell::RoleGrants(RoleGrants{role:"child".into(),grants:vec![grant(2,Some(1))]})),
-    row(AclCell::GrantChildren(GrantChildren{parent:1,children:vec![2]})),
-    row(AclCell::GrantChildren(GrantChildren{parent:2,children:vec![]}))];
-  let budget=SourceRelativeRecord{revision:5,scope_id:SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),value:SourceRelativeValue::Budget(
-   meta_protocol::source::budget::SourceDomainBudget{max_records:10,max_bytes:8192,used_records:5,used_bytes:320,max_catalog_records:5,max_catalog_bytes:4096,used_catalog_records:0,used_catalog_bytes:0,native_identity_highwater:0,reserved_native_bytes:0})};
-  let mut proof=SourceSnapshotProof::new(5,4096).unwrap();proof.observe(&budget,100).unwrap();for r in &rows{proof.observe(r,64).unwrap()}assert_eq!(proof.finish().unwrap(),Some((10,8192)));
-  let mut missing=SourceSnapshotProof::new(5,4096).unwrap();missing.observe(&budget,100).unwrap();for r in &rows[..4]{missing.observe(r,64).unwrap()}assert!(missing.finish().is_err());
-  let mut duplicate=SourceSnapshotProof::new(5,4096).unwrap();duplicate.observe(&rows[1],64).unwrap();assert!(duplicate.observe(&rows[1],64).is_err());
-  let mut cyclic=SourceSnapshotProof::new(5,4096).unwrap();assert!(cyclic.observe(&row(AclCell::RoleGrants(RoleGrants{role:"cycle".into(),grants:vec![grant(1,Some(2))]})),64).is_err());
-  let mut capacity=SourceSnapshotProof::new(1,4096).unwrap();capacity.observe(&rows[0],64).unwrap();assert!(capacity.observe(&rows[1],64).is_err());
- }
+mod tests {
+    use super::*;
+    use meta_protocol::source::acl::{GrantChildren, OriginalGrant, RoleGrants};
+    fn row(value: AclCell) -> SourceRelativeRecord {
+        SourceRelativeRecord {
+            revision: 5,
+            scope_id: SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),
+            value: SourceRelativeValue::Acl(value),
+        }
+    }
+    fn grant(id: u64, parent: Option<u64>) -> OriginalGrant {
+        OriginalGrant {
+            id,
+            privilege: "INSERT".into(),
+            object_type: "TABLE".into(),
+            catalog: Some("lake".into()),
+            schema: Some("raw".into()),
+            table: Some("events".into()),
+            column: None,
+            with_grant_option: true,
+            cascade_revoke: false,
+            granted_by: Some("owner".into()),
+            granted_at: InstantValue {
+                epoch_second: 1,
+                nano: 0,
+            },
+            parent_grant_id: parent,
+        }
+    }
+    #[test]
+    fn every_exact_selected_tenant_requires_one_positive_roster_even_when_empty() {
+        let tenant = row(AclCell::Tenant(
+            meta_protocol::source::acl::TenantAuthority {
+                tenant: "tenant-a".into(),
+                active: true,
+                allowed_catalogs: vec![],
+                allowed_schemas: vec![],
+            },
+        ));
+        let auth = row(AclCell::AuthorizationRevision(9));
+        let make_roster = |name: &str| SourceRelativeRecord {
+            revision: 5,
+            scope_id: SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),
+            value: SourceRelativeValue::Session(SqlSessionCell::TenantRoster(
+                sql::SqlTenantRoster::empty(name).unwrap(),
+            )),
+        };
+        let roster = make_roster("tenant-a");
+        let foreign = make_roster("tenant-b");
+        let check = |rows: &[&SourceRelativeRecord]| -> io::Result<_> {
+            let budget = SourceRelativeRecord {
+                revision: 5,
+                scope_id: SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),
+                value: SourceRelativeValue::Budget(
+                    meta_protocol::source::budget::SourceDomainBudget {
+                        max_records: 10,
+                        max_bytes: 8192,
+                        used_records: rows.len() as u64,
+                        used_bytes: 64 * rows.len() as u64,
+                        max_catalog_records: 5,
+                        max_catalog_bytes: 4096,
+                        used_catalog_records: 0,
+                        used_catalog_bytes: 0,
+                        native_identity_highwater: 0,
+                        reserved_native_bytes: 0,
+                    },
+                ),
+            };
+            let mut proof = SourceSnapshotProof::new(10, 8192)?;
+            proof.observe(&budget, 64)?;
+            for r in rows {
+                proof.observe(r, 64)?
+            }
+            proof.finish()
+        };
+        assert!(check(&[&auth, &tenant, &roster]).is_ok());
+        assert!(check(&[&auth, &tenant]).is_err());
+        assert!(check(&[&auth, &tenant, &foreign]).is_err());
+        assert!(check(&[&auth, &tenant, &roster, &foreign]).is_err());
+        assert!(check(&[&auth, &tenant, &tenant, &roster]).is_err());
+        assert!(check(&[&auth, &tenant, &roster, &roster]).is_err());
+    }
+    #[test]
+    fn exact_complete_grant_children_and_global_identity() {
+        let rows = [
+            row(AclCell::AuthorizationRevision(9)),
+            row(AclCell::RoleGrants(RoleGrants {
+                role: "parent".into(),
+                grants: vec![grant(1, None)],
+            })),
+            row(AclCell::RoleGrants(RoleGrants {
+                role: "child".into(),
+                grants: vec![grant(2, Some(1))],
+            })),
+            row(AclCell::GrantChildren(GrantChildren {
+                parent: 1,
+                children: vec![2],
+            })),
+            row(AclCell::GrantChildren(GrantChildren {
+                parent: 2,
+                children: vec![],
+            })),
+        ];
+        let budget = SourceRelativeRecord {
+            revision: 5,
+            scope_id: SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),
+            value: SourceRelativeValue::Budget(meta_protocol::source::budget::SourceDomainBudget {
+                max_records: 10,
+                max_bytes: 8192,
+                used_records: 5,
+                used_bytes: 320,
+                max_catalog_records: 5,
+                max_catalog_bytes: 4096,
+                used_catalog_records: 0,
+                used_catalog_bytes: 0,
+                native_identity_highwater: 0,
+                reserved_native_bytes: 0,
+            }),
+        };
+        let mut proof = SourceSnapshotProof::new(5, 4096).unwrap();
+        proof.observe(&budget, 100).unwrap();
+        for r in &rows {
+            proof.observe(r, 64).unwrap()
+        }
+        assert_eq!(proof.finish().unwrap(), Some((10, 8192)));
+        let mut missing = SourceSnapshotProof::new(5, 4096).unwrap();
+        missing.observe(&budget, 100).unwrap();
+        for r in &rows[..4] {
+            missing.observe(r, 64).unwrap()
+        }
+        assert!(missing.finish().is_err());
+        let mut duplicate = SourceSnapshotProof::new(5, 4096).unwrap();
+        duplicate.observe(&rows[1], 64).unwrap();
+        assert!(duplicate.observe(&rows[1], 64).is_err());
+        let mut cyclic = SourceSnapshotProof::new(5, 4096).unwrap();
+        assert!(cyclic
+            .observe(
+                &row(AclCell::RoleGrants(RoleGrants {
+                    role: "cycle".into(),
+                    grants: vec![grant(1, Some(2))]
+                })),
+                64
+            )
+            .is_err());
+        let mut capacity = SourceSnapshotProof::new(1, 4096).unwrap();
+        capacity.observe(&rows[0], 64).unwrap();
+        assert!(capacity.observe(&rows[1], 64).is_err());
+    }
 }
 
 #[cfg(test)]
 #[test]
-fn historical_native_phase_cannot_follow_exact_revocation(){
- let at=meta_protocol::storage::PersistedLogId{term:1,node_id:1,index:12};
- assert!(original_native_phase_precedes_revocation(true,12,at));
- assert!(!original_native_phase_precedes_revocation(false,11,at));
- assert!(!original_native_phase_precedes_revocation(false,12,at));
- assert!(original_native_phase_precedes_revocation(false,13,at));
+fn historical_native_phase_cannot_follow_exact_revocation() {
+    let at = meta_protocol::storage::PersistedLogId {
+        term: 1,
+        node_id: 1,
+        index: 12,
+    };
+    assert!(original_native_phase_precedes_revocation(true, 12, at));
+    assert!(!original_native_phase_precedes_revocation(false, 11, at));
+    assert!(!original_native_phase_precedes_revocation(false, 12, at));
+    assert!(original_native_phase_precedes_revocation(false, 13, at));
 }

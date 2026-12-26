@@ -50,39 +50,80 @@ impl BatchLimits {
     /// Check a typed state adapter's precomputed worst-case physical
     /// compare/mutation count and byte bounds before it claims ownership.
     /// Does not reserve or mutate any data.
-    pub fn covers(&self, entries: usize, key_bytes: usize, value_bytes: usize, total_bytes: usize) -> bool {
-        entries > 0 && key_bytes > 0 && total_bytes > 0
-            && entries <= self.max_entries && key_bytes <= self.max_key_bytes
-            && value_bytes <= self.max_value_bytes && total_bytes <= self.max_total_bytes
+    pub fn covers(
+        &self,
+        entries: usize,
+        key_bytes: usize,
+        value_bytes: usize,
+        total_bytes: usize,
+    ) -> bool {
+        entries > 0
+            && key_bytes > 0
+            && total_bytes > 0
+            && entries <= self.max_entries
+            && key_bytes <= self.max_key_bytes
+            && value_bytes <= self.max_value_bytes
+            && total_bytes <= self.max_total_bytes
     }
 
     /// Validate the complete worst-case actual log write (including canonical
     /// hard-state markers) and the full encoded record/read-page boundary.
     /// Marker order: vote, committed, purged, first-present, last-present.
-    pub fn validate_log_adapter_limits(&self, encoded_entry: usize, encoded_id: usize,
-        encoded_vote: usize, keys: [&[u8];5], log_key_bytes: usize, log_end_bytes: usize,
-        max_entries: usize, max_bytes: usize, page_entries: usize, page_bytes: usize) -> Result<(), BatchError> {
-        if encoded_entry == 0 || encoded_id == 0 || encoded_vote == 0
-            || log_key_bytes == 0 || log_end_bytes <= log_key_bytes
+    pub fn validate_log_adapter_limits(
+        &self,
+        encoded_entry: usize,
+        encoded_id: usize,
+        encoded_vote: usize,
+        keys: [&[u8]; 5],
+        log_key_bytes: usize,
+        log_end_bytes: usize,
+        max_entries: usize,
+        max_bytes: usize,
+        page_entries: usize,
+        page_bytes: usize,
+    ) -> Result<(), BatchError> {
+        if encoded_entry == 0
+            || encoded_id == 0
+            || encoded_vote == 0
+            || log_key_bytes == 0
+            || log_end_bytes <= log_key_bytes
             || log_end_bytes > self.max_key_bytes
             || encoded_entry.max(encoded_id).max(encoded_vote) > self.max_value_bytes
-            || encoded_entry.checked_add(log_key_bytes).is_none_or(|n| n > page_bytes)
-            || max_entries.checked_add(2).is_none_or(|n| n.max(4) > self.max_entries) {
+            || encoded_entry
+                .checked_add(log_key_bytes)
+                .is_none_or(|n| n > page_bytes)
+            || max_entries
+                .checked_add(2)
+                .is_none_or(|n| n.max(4) > self.max_entries)
+        {
             return Err(BatchError::InvalidLimits);
         }
-        for key in keys { self.validate_key(Family::HardState,key)?; }
-        let [vote,committed,purged,first,last]=keys.map(|k|k.len());
-        let marker=|k:usize,n:usize|k.checked_add(n).ok_or(BatchError::InvalidLimits);
-        let first=marker(first,encoded_id)?;
-        let last=marker(last,encoded_id)?;
-        let anchors=first.checked_add(last).ok_or(BatchError::InvalidLimits)?;
-        let append=max_bytes.checked_add(anchors).ok_or(BatchError::InvalidLimits)?;
-        let range=log_key_bytes.checked_add(log_end_bytes).ok_or(BatchError::InvalidLimits)?;
-        let purge=range.checked_add(anchors).and_then(|n|n.checked_add(marker(purged,encoded_id).ok()?))
+        for key in keys {
+            self.validate_key(Family::HardState, key)?;
+        }
+        let [vote, committed, purged, first, last] = keys.map(|k| k.len());
+        let marker = |k: usize, n: usize| k.checked_add(n).ok_or(BatchError::InvalidLimits);
+        let first = marker(first, encoded_id)?;
+        let last = marker(last, encoded_id)?;
+        let anchors = first.checked_add(last).ok_or(BatchError::InvalidLimits)?;
+        let append = max_bytes
+            .checked_add(anchors)
             .ok_or(BatchError::InvalidLimits)?;
-        let worst=append.max(purge).max(marker(vote,encoded_vote)?).max(marker(committed,encoded_id)?);
-        if worst>self.max_total_bytes {return Err(BatchError::InvalidLimits);}
-        self.validate_page_limits(page_entries,page_bytes)
+        let range = log_key_bytes
+            .checked_add(log_end_bytes)
+            .ok_or(BatchError::InvalidLimits)?;
+        let purge = range
+            .checked_add(anchors)
+            .and_then(|n| n.checked_add(marker(purged, encoded_id).ok()?))
+            .ok_or(BatchError::InvalidLimits)?;
+        let worst = append
+            .max(purge)
+            .max(marker(vote, encoded_vote)?)
+            .max(marker(committed, encoded_id)?);
+        if worst > self.max_total_bytes {
+            return Err(BatchError::InvalidLimits);
+        }
+        self.validate_page_limits(page_entries, page_bytes)
     }
 
     pub(crate) fn validate_key(&self, family: Family, key: &[u8]) -> Result<(), BatchError> {
@@ -95,8 +136,13 @@ impl BatchLimits {
         Ok(())
     }
 
-    pub(crate) fn validate_page_limits(&self, records: usize, bytes: usize) -> Result<(), BatchError> {
-        if records == 0 || bytes == 0 || records > self.max_entries || bytes > self.max_total_bytes {
+    pub(crate) fn validate_page_limits(
+        &self,
+        records: usize,
+        bytes: usize,
+    ) -> Result<(), BatchError> {
+        if records == 0 || bytes == 0 || records > self.max_entries || bytes > self.max_total_bytes
+        {
             return Err(BatchError::Bounds);
         }
         Ok(())
@@ -159,7 +205,9 @@ pub struct AtomicBatch {
 impl AtomicBatch {
     /// Existing fixed physical admission configuration, not an allocator or
     /// mutable policy. Typed scopes use it before accepting bounded work.
-    pub fn limits(&self) -> BatchLimits { self.limits }
+    pub fn limits(&self) -> BatchLimits {
+        self.limits
+    }
     pub fn new(limits: BatchLimits) -> Self {
         Self {
             limits,
@@ -181,16 +229,28 @@ impl AtomicBatch {
     }
 
     fn next_size_parts(&self, first: usize, second: usize) -> Result<usize, BatchError> {
-        let count = self.comparisons.len().checked_add(self.mutations.len()).ok_or(BatchError::Bounds)?;
-        let size = self.total_bytes.checked_add(first)
-            .and_then(|n| n.checked_add(second)).ok_or(BatchError::Bounds)?;
+        let count = self
+            .comparisons
+            .len()
+            .checked_add(self.mutations.len())
+            .ok_or(BatchError::Bounds)?;
+        let size = self
+            .total_bytes
+            .checked_add(first)
+            .and_then(|n| n.checked_add(second))
+            .ok_or(BatchError::Bounds)?;
         if count >= self.limits.max_entries || size > self.limits.max_total_bytes {
             return Err(BatchError::Bounds);
         }
         Ok(size)
     }
 
-    pub fn compare(&mut self, family: Family, key: &[u8], expected: Option<&[u8]>) -> Result<(), BatchError> {
+    pub fn compare(
+        &mut self,
+        family: Family,
+        key: &[u8],
+        expected: Option<&[u8]>,
+    ) -> Result<(), BatchError> {
         if self.invalidated {
             return Err(BatchError::Invalidated);
         }
@@ -222,7 +282,12 @@ impl AtomicBatch {
         self.mutate(family, key, None)
     }
 
-    fn mutate(&mut self, family: Family, key: &[u8], value: Option<&[u8]>) -> Result<(), BatchError> {
+    fn mutate(
+        &mut self,
+        family: Family,
+        key: &[u8],
+        value: Option<&[u8]>,
+    ) -> Result<(), BatchError> {
         if self.invalidated {
             return Err(BatchError::Invalidated);
         }
@@ -264,12 +329,16 @@ impl AtomicBatch {
                 return Err(BatchError::InvalidLogRange);
             }
             if self.log_range
-                || self.mutations_seen.iter().any(|(cf, _)| *cf != Family::HardState)
+                || self
+                    .mutations_seen
+                    .iter()
+                    .any(|(cf, _)| *cf != Family::HardState)
             {
                 return Err(BatchError::AmbiguousLogRange);
             }
             let size = self.next_size_parts(start.len(), end.len())?;
-            self.mutations.push(Mutation::DeleteLogRange(start.to_vec(), end.to_vec()));
+            self.mutations
+                .push(Mutation::DeleteLogRange(start.to_vec(), end.to_vec()));
             self.log_range = true;
             self.total_bytes = size;
             Ok(())
@@ -303,18 +372,36 @@ mod tests {
         let limits = BatchLimits::new(2, 8, 8, 8).unwrap();
         let mut rejected = AtomicBatch::new(limits);
         rejected.compare(Family::State, b"k", Some(b"abc")).unwrap();
-        assert_eq!(rejected.put(Family::State, b"k", b"12345"), Err(BatchError::Bounds));
-        assert_eq!(rejected.put(Family::State, b"k", b"123"), Err(BatchError::Invalidated));
-        assert_eq!(rejected.validate_for_commit(limits), Err(BatchError::Invalidated));
+        assert_eq!(
+            rejected.put(Family::State, b"k", b"12345"),
+            Err(BatchError::Bounds)
+        );
+        assert_eq!(
+            rejected.put(Family::State, b"k", b"123"),
+            Err(BatchError::Invalidated)
+        );
+        assert_eq!(
+            rejected.validate_for_commit(limits),
+            Err(BatchError::Invalidated)
+        );
 
         let mut valid = AtomicBatch::new(limits);
         valid.compare(Family::State, b"k", Some(b"abc")).unwrap();
         valid.put(Family::State, b"k", b"123").unwrap();
         valid.validate_for_commit(limits).unwrap();
-        assert_eq!(valid.validate_for_commit(BatchLimits::new(3, 8, 8, 8).unwrap()), Err(BatchError::InvalidLimits));
-        assert_eq!(AtomicBatch::new(limits).validate_for_commit(limits), Err(BatchError::NoMutation));
+        assert_eq!(
+            valid.validate_for_commit(BatchLimits::new(3, 8, 8, 8).unwrap()),
+            Err(BatchError::InvalidLimits)
+        );
+        assert_eq!(
+            AtomicBatch::new(limits).validate_for_commit(limits),
+            Err(BatchError::NoMutation)
+        );
         assert_eq!(valid.delete(Family::State, b"k"), Err(BatchError::Bounds));
-        assert_eq!(valid.validate_for_commit(limits), Err(BatchError::Invalidated));
+        assert_eq!(
+            valid.validate_for_commit(limits),
+            Err(BatchError::Invalidated)
+        );
     }
 
     #[test]
@@ -323,22 +410,48 @@ mod tests {
         for key in [IDENTITY_KEY, FORMAT_KEY] {
             let mut batch = AtomicBatch::new(limits);
             batch.put(Family::State, b"valid-prefix", b"x").unwrap();
-            assert_eq!(batch.put(Family::HardState, key, b"bad"), Err(BatchError::ReservedIdentity));
-            assert_eq!(batch.validate_for_commit(limits), Err(BatchError::Invalidated));
+            assert_eq!(
+                batch.put(Family::HardState, key, b"bad"),
+                Err(BatchError::ReservedIdentity)
+            );
+            assert_eq!(
+                batch.validate_for_commit(limits),
+                Err(BatchError::Invalidated)
+            );
         }
         let mut empty = AtomicBatch::new(limits);
-        assert_eq!(empty.compare(Family::State, b"", None), Err(BatchError::Bounds));
-        assert_eq!(empty.validate_for_commit(limits), Err(BatchError::Invalidated));
+        assert_eq!(
+            empty.compare(Family::State, b"", None),
+            Err(BatchError::Bounds)
+        );
+        assert_eq!(
+            empty.validate_for_commit(limits),
+            Err(BatchError::Invalidated)
+        );
 
         let mut duplicate_compare = AtomicBatch::new(limits);
-        duplicate_compare.compare(Family::HardState, b"vote", None).unwrap();
-        assert_eq!(duplicate_compare.compare(Family::HardState, b"vote", None), Err(BatchError::DuplicateCompare));
-        assert_eq!(duplicate_compare.validate_for_commit(limits), Err(BatchError::Invalidated));
+        duplicate_compare
+            .compare(Family::HardState, b"vote", None)
+            .unwrap();
+        assert_eq!(
+            duplicate_compare.compare(Family::HardState, b"vote", None),
+            Err(BatchError::DuplicateCompare)
+        );
+        assert_eq!(
+            duplicate_compare.validate_for_commit(limits),
+            Err(BatchError::Invalidated)
+        );
 
         let mut duplicate_mutation = AtomicBatch::new(limits);
         duplicate_mutation.put(Family::State, b"key", b"x").unwrap();
-        assert_eq!(duplicate_mutation.delete(Family::State, b"key"), Err(BatchError::DuplicateMutation));
-        assert_eq!(duplicate_mutation.validate_for_commit(limits), Err(BatchError::Invalidated));
+        assert_eq!(
+            duplicate_mutation.delete(Family::State, b"key"),
+            Err(BatchError::DuplicateMutation)
+        );
+        assert_eq!(
+            duplicate_mutation.validate_for_commit(limits),
+            Err(BatchError::Invalidated)
+        );
 
         let mut valid = AtomicBatch::new(limits);
         valid.put(Family::State, b"key", b"x").unwrap();
@@ -352,39 +465,70 @@ mod tests {
 
     #[test]
     fn state_adapter_worst_case_physical_coverage_is_exact() {
-        let limits=BatchLimits::new(10,16,32,256).unwrap();
-        assert!(limits.covers(10,16,32,256));
-        assert!(limits.covers(1,1,0,1));
-        assert!(!limits.covers(11,16,32,256));
-        assert!(!limits.covers(10,17,32,256));
-        assert!(!limits.covers(10,16,33,256));
-        assert!(!limits.covers(10,16,32,257));
-        assert!(!limits.covers(0,16,32,256));
+        let limits = BatchLimits::new(10, 16, 32, 256).unwrap();
+        assert!(limits.covers(10, 16, 32, 256));
+        assert!(limits.covers(1, 1, 0, 1));
+        assert!(!limits.covers(11, 16, 32, 256));
+        assert!(!limits.covers(10, 17, 32, 256));
+        assert!(!limits.covers(10, 16, 33, 256));
+        assert!(!limits.covers(10, 16, 32, 257));
+        assert!(!limits.covers(0, 16, 32, 256));
     }
 
     #[test]
     fn actual_log_entry_bound_fits_native_page_and_anchor_capacity() {
-        let keys=[b"vote".as_slice(),b"comm",b"purge",b"first",b"last"];
-        let limits=BatchLimits::new(10,9,100,1033).unwrap();
-        let check=|limits:BatchLimits, entry, count, bytes, page| {
-            limits.validate_log_adapter_limits(entry,12,10,keys,8,9,count,bytes,1,page)
+        let keys = [b"vote".as_slice(), b"comm", b"purge", b"first", b"last"];
+        let limits = BatchLimits::new(10, 9, 100, 1033).unwrap();
+        let check = |limits: BatchLimits, entry, count, bytes, page| {
+            limits.validate_log_adapter_limits(entry, 12, 10, keys, 8, 9, count, bytes, 1, page)
         };
-        assert!(check(limits,100,8,1000,108).is_ok());
-        assert!(check(limits,100,9,1000,108).is_err());
-        assert!(check(limits,100,8,1000,107).is_err());
-        assert!(check(limits,101,8,1000,109).is_err());
-        assert!(check(limits,100,8,1001,108).is_err());
-        assert!(check(BatchLimits::new(10,9,100,1032).unwrap(),100,8,1000,108).is_err());
-        assert!(check(BatchLimits::new(10,8,100,1033).unwrap(),100,8,1000,108).is_err());
+        assert!(check(limits, 100, 8, 1000, 108).is_ok());
+        assert!(check(limits, 100, 9, 1000, 108).is_err());
+        assert!(check(limits, 100, 8, 1000, 107).is_err());
+        assert!(check(limits, 101, 8, 1000, 109).is_err());
+        assert!(check(limits, 100, 8, 1001, 108).is_err());
+        assert!(check(
+            BatchLimits::new(10, 9, 100, 1032).unwrap(),
+            100,
+            8,
+            1000,
+            108
+        )
+        .is_err());
+        assert!(check(
+            BatchLimits::new(10, 8, 100, 1033).unwrap(),
+            100,
+            8,
+            1000,
+            108
+        )
+        .is_err());
         // Four mutations are required for purge (range and 3 ID markers),
         // even where a single-entry append would use only three.
-        assert!(check(BatchLimits::new(3,9,100,1033).unwrap(),100,1,1000,108).is_err());
-        let oversized_key=[b"vote".as_slice(),b"comm",b"purge",b"first012345",b"last"];
-        assert!(limits.validate_log_adapter_limits(100,12,10,oversized_key,8,9,8,1000,1,108).is_err());
+        assert!(check(
+            BatchLimits::new(3, 9, 100, 1033).unwrap(),
+            100,
+            1,
+            1000,
+            108
+        )
+        .is_err());
+        let oversized_key = [
+            b"vote".as_slice(),
+            b"comm",
+            b"purge",
+            b"first012345",
+            b"last",
+        ];
+        assert!(limits
+            .validate_log_adapter_limits(100, 12, 10, oversized_key, 8, 9, 8, 1000, 1, 108)
+            .is_err());
         // A low append payload budget still needs room for the full purge
         // range and all three independently encoded full IDs.
-        let tight=BatchLimits::new(4,9,40,80).unwrap();
-        assert!(tight.validate_log_adapter_limits(20,20,20,keys,8,9,1,28,1,28).is_err());
+        let tight = BatchLimits::new(4, 9, 40, 80).unwrap();
+        assert!(tight
+            .validate_log_adapter_limits(20, 20, 20, keys, 8, 9, 1, 28, 1, 28)
+            .is_err());
     }
 
     #[test]
@@ -398,23 +542,47 @@ mod tests {
         for cf in [Family::RaftLog, Family::State, Family::Auxiliary] {
             let mut earlier = AtomicBatch::new(limits);
             earlier.put(cf, b"a", b"v").unwrap();
-            assert_eq!(earlier.delete_log_range(b"a", b"d"), Err(BatchError::AmbiguousLogRange));
-            assert_eq!(earlier.validate_for_commit(limits), Err(BatchError::Invalidated));
+            assert_eq!(
+                earlier.delete_log_range(b"a", b"d"),
+                Err(BatchError::AmbiguousLogRange)
+            );
+            assert_eq!(
+                earlier.validate_for_commit(limits),
+                Err(BatchError::Invalidated)
+            );
 
             let mut later = AtomicBatch::new(limits);
             later.delete_log_range(b"a", b"d").unwrap();
-            assert_eq!(later.put(cf, b"a", b"v"), Err(BatchError::AmbiguousLogRange));
-            assert_eq!(later.validate_for_commit(limits), Err(BatchError::Invalidated));
+            assert_eq!(
+                later.put(cf, b"a", b"v"),
+                Err(BatchError::AmbiguousLogRange)
+            );
+            assert_eq!(
+                later.validate_for_commit(limits),
+                Err(BatchError::Invalidated)
+            );
         }
         let mut reversed = AtomicBatch::new(limits);
-        assert_eq!(reversed.delete_log_range(b"d", b"a"), Err(BatchError::InvalidLogRange));
+        assert_eq!(
+            reversed.delete_log_range(b"d", b"a"),
+            Err(BatchError::InvalidLogRange)
+        );
         let mut equal = AtomicBatch::new(limits);
-        assert_eq!(equal.delete_log_range(b"a", b"a"), Err(BatchError::InvalidLogRange));
+        assert_eq!(
+            equal.delete_log_range(b"a", b"a"),
+            Err(BatchError::InvalidLogRange)
+        );
         let mut repeated = AtomicBatch::new(limits);
         repeated.delete_log_range(b"a", b"b").unwrap();
-        assert_eq!(repeated.delete_log_range(b"c", b"d"), Err(BatchError::AmbiguousLogRange));
+        assert_eq!(
+            repeated.delete_log_range(b"c", b"d"),
+            Err(BatchError::AmbiguousLogRange)
+        );
         let mut oversized = AtomicBatch::new(limits);
-        assert_eq!(oversized.delete_log_range(b"a", b"123456789"), Err(BatchError::Bounds));
+        assert_eq!(
+            oversized.delete_log_range(b"a", b"123456789"),
+            Err(BatchError::Bounds)
+        );
         assert_eq!(limits.validate_page_limits(0, 1), Err(BatchError::Bounds));
         assert_eq!(limits.validate_page_limits(1, 25), Err(BatchError::Bounds));
         assert_eq!(limits.validate_page_limits(6, 24), Ok(()));

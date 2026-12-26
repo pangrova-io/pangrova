@@ -2,24 +2,28 @@
 //! Accepts only public identities and explicit bounded budgets; never reads
 //! or generates private signing keys. Operators sign the output manifest body
 //! externally with their Ed25519 key before invoking `meta-server fresh-root`.
-use std::{fs::{self, File, OpenOptions}, io::{self, Write}, path::Path};
+use crate::{
+    bootstrap::require_root_budget,
+    config::input::{hex, invalid, read_local, require_local_parent, sha32, CONFIG_MAX},
+};
 use meta_protocol::{
-    root::bootstrap::RootBootstrapManifest,
     command::InstantValue,
     object::ObjectProvider,
     receipt::archive::transfer::ArchiveNamespace,
+    root::bootstrap::RootBootstrapManifest,
     root::directory::{
-        DirectoryBudget, GroupDescriptor, ROOT_DIRECTORY_SCOPE, ReplicaNode, RootActorEnrollment,
-        RootActorRole,
+        DirectoryBudget, GroupDescriptor, ReplicaNode, RootActorEnrollment, RootActorRole,
+        ROOT_DIRECTORY_SCOPE,
     },
     root::genesis::{RootGenesisBody, RootGenesisCommand},
     state::{GroupPlacementIdentity, ReceiptBudget},
     storage::PersistedLogId,
 };
 use serde::Deserialize;
-use crate::{
-    bootstrap::require_root_budget,
-    config::input::{CONFIG_MAX, hex, invalid, read_local, require_local_parent, sha32},
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    path::Path,
 };
 
 pub const USAGE: &str = "meta-server prepare-genesis <spec.json> <genesis-out> <manifest-body-out>";
@@ -80,7 +84,9 @@ struct AdminSpec {
     process_incarnation: String,
 }
 
-fn one() -> u64 { 1 }
+fn one() -> u64 {
+    1
+}
 
 fn ioerr(e: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
@@ -91,7 +97,10 @@ fn check_output(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
-        Ok(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists, "genesis output already exists")),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "genesis output already exists",
+        )),
     }
 }
 
@@ -119,7 +128,9 @@ fn discard_output(path: &Path, file: &File) -> io::Result<()> {
 
 fn write_bundle(genesis: &Path, body: &[u8], manifest: &Path, unsigned: &[u8]) -> io::Result<()> {
     if genesis == manifest {
-        return Err(invalid("genesis and manifest require distinct output paths"));
+        return Err(invalid(
+            "genesis and manifest require distinct output paths",
+        ));
     }
     check_output(genesis)?;
     check_output(manifest)?;
@@ -135,7 +146,10 @@ fn write_bundle(genesis: &Path, body: &[u8], manifest: &Path, unsigned: &[u8]) -
         output.sync_all()
     })();
     if let Err(cause) = write {
-        let files = [Some((genesis, &first)), second.as_ref().map(|file| (manifest, file))];
+        let files = [
+            Some((genesis, &first)),
+            second.as_ref().map(|file| (manifest, file)),
+        ];
         let mut cleanup_failed = false;
         for (path, file) in files.into_iter().flatten() {
             if discard_output(path, file).is_err() {
@@ -143,7 +157,10 @@ fn write_bundle(genesis: &Path, body: &[u8], manifest: &Path, unsigned: &[u8]) -
             }
         }
         if cleanup_failed {
-            return Err(io::Error::new(cause.kind(), format!("{cause}; genesis output cleanup incomplete")));
+            return Err(io::Error::new(
+                cause.kind(),
+                format!("{cause}; genesis output cleanup incomplete"),
+            ));
         }
         return Err(cause);
     }
@@ -157,9 +174,18 @@ pub fn build_bundle(spec_bytes: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>, [u8; 32]
     let spec: GenesisSpec = serde_json::from_slice(spec_bytes).map_err(ioerr)?;
     let cluster = hex(&spec.cluster_incarnation_hex)?;
     let group_id = hex(&spec.group_id_hex)?;
-    let operator_signer_sha256 = sha32(&spec.operator_signer_sha256_hex, "exact operator signer SHA-256")?;
-    let admin_cert = sha32(&spec.admin.certificate_sha256_hex, "exact admin certificate SHA-256")?;
-    let archive_scope = sha32(&spec.archive_scope_sha256_hex, "exact archive scope SHA-256")?;
+    let operator_signer_sha256 = sha32(
+        &spec.operator_signer_sha256_hex,
+        "exact operator signer SHA-256",
+    )?;
+    let admin_cert = sha32(
+        &spec.admin.certificate_sha256_hex,
+        "exact admin certificate SHA-256",
+    )?;
+    let archive_scope = sha32(
+        &spec.archive_scope_sha256_hex,
+        "exact archive scope SHA-256",
+    )?;
     let provider = match spec.archive_provider.as_str() {
         "s3" => ObjectProvider::S3,
         "oss" => ObjectProvider::Oss,
@@ -179,7 +205,10 @@ pub fn build_bundle(spec_bytes: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>, [u8; 32]
             voter: true,
             failure_domain: r.failure_domain,
             peer_endpoint: r.peer_endpoint,
-            peer_certificate_sha256: sha32(&r.peer_certificate_sha256_hex, "exact peer certificate SHA-256")?,
+            peer_certificate_sha256: sha32(
+                &r.peer_certificate_sha256_hex,
+                "exact peer certificate SHA-256",
+            )?,
             process_incarnation: hex(&r.process_incarnation_hex)?,
         });
     }
@@ -239,7 +268,10 @@ pub fn build_bundle(spec_bytes: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>, [u8; 32]
         max_group_bytes: spec.max_group_bytes,
         unreleased_max_log_entries: spec.unreleased_max_log_entries,
         unreleased_max_log_bytes: spec.unreleased_max_log_bytes,
-        clock: InstantValue { epoch_second: spec.clock_epoch_second, nano: 0 },
+        clock: InstantValue {
+            epoch_second: spec.clock_epoch_second,
+            nano: 0,
+        },
         archive_namespace: ArchiveNamespace {
             provider,
             scope_sha256: archive_scope,
@@ -259,8 +291,14 @@ pub fn build_bundle(spec_bytes: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>, [u8; 32]
         root_genesis_sha256: digest,
         unreleased_max_log_entries: body.unreleased_max_log_entries,
         unreleased_max_log_bytes: body.unreleased_max_log_bytes,
-        not_before: InstantValue { epoch_second: spec.not_before_epoch_second, nano: 0 },
-        expires_at: InstantValue { epoch_second: spec.expires_at_epoch_second, nano: 0 },
+        not_before: InstantValue {
+            epoch_second: spec.not_before_epoch_second,
+            nano: 0,
+        },
+        expires_at: InstantValue {
+            epoch_second: spec.expires_at_epoch_second,
+            nano: 0,
+        },
     };
     let manifest_bytes = manifest.canonical_bytes().map_err(ioerr)?;
     Ok((command.canonical_body, manifest_bytes, digest))
@@ -272,7 +310,12 @@ pub fn run(args: &[String]) -> io::Result<[u8; 32]> {
     }
     let spec = read_local(Path::new(&args[1]), CONFIG_MAX, false)?;
     let (genesis, manifest, digest) = build_bundle(&spec)?;
-    write_bundle(Path::new(&args[2]), &genesis, Path::new(&args[3]), &manifest)?;
+    write_bundle(
+        Path::new(&args[2]),
+        &genesis,
+        Path::new(&args[3]),
+        &manifest,
+    )?;
     Ok(digest)
 }
 
@@ -329,7 +372,8 @@ mod tests {
     #[test]
     fn canonical_genesis_bundle_validates_and_rejects_unknown_fields() {
         let spec = spec();
-        let (genesis, manifest, digest) = build_bundle(&serde_json::to_vec(&spec).unwrap()).unwrap();
+        let (genesis, manifest, digest) =
+            build_bundle(&serde_json::to_vec(&spec).unwrap()).unwrap();
         assert!(!genesis.is_empty() && !manifest.is_empty() && digest != [0; 32]);
         let decoded = RootGenesisBody::decode(&genesis).unwrap();
         assert_eq!(decoded.directory_budget.max_scopes, 8);
@@ -342,11 +386,23 @@ mod tests {
             build_bundle(&serde_json::to_vec(&explicit).unwrap()).unwrap(),
             (genesis.clone(), manifest.clone(), digest)
         );
-        assert_eq!(RootGenesisCommand::from_body(&decoded).unwrap().digest().unwrap(), digest);
+        assert_eq!(
+            RootGenesisCommand::from_body(&decoded)
+                .unwrap()
+                .digest()
+                .unwrap(),
+            digest
+        );
         let mut legacy = spec.clone();
         legacy.as_object_mut().unwrap().remove("max_scopes");
         let (legacy_genesis, _, _) = build_bundle(&serde_json::to_vec(&legacy).unwrap()).unwrap();
-        assert_eq!(RootGenesisBody::decode(&legacy_genesis).unwrap().directory_budget.max_scopes, 1);
+        assert_eq!(
+            RootGenesisBody::decode(&legacy_genesis)
+                .unwrap()
+                .directory_budget
+                .max_scopes,
+            1
+        );
         let mut zero = spec.clone();
         zero["max_scopes"] = serde_json::json!(0);
         assert!(build_bundle(&serde_json::to_vec(&zero).unwrap()).is_err());
@@ -376,15 +432,20 @@ mod tests {
         let mut policy = spec();
         let (raw, _, _) = build_bundle(&serde_json::to_vec(&policy).unwrap()).unwrap();
         let mut body = RootGenesisBody::decode(&raw).unwrap();
-        let rows = body.directory_budget.max_directory_records().unwrap() + body.receipt_budget.max_count;
+        let rows =
+            body.directory_budget.max_directory_records().unwrap() + body.receipt_budget.max_count;
         let bytes = body.directory_budget.max_bytes + body.receipt_budget.max_bytes;
         body.max_group_records = rows;
         body.max_group_bytes = bytes;
         require_root_budget(&body).unwrap();
         for (field, bound) in [("max_group_records", rows), ("max_group_bytes", bytes)] {
             policy[field] = (bound - 1).into();
-            assert_eq!(build_bundle(&serde_json::to_vec(&policy).unwrap()).unwrap_err().kind(),
-                io::ErrorKind::InvalidInput);
+            assert_eq!(
+                build_bundle(&serde_json::to_vec(&policy).unwrap())
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
             policy = spec();
         }
         body.max_group_bytes = u64::MAX;
@@ -392,7 +453,8 @@ mod tests {
         assert!(require_root_budget(&body).is_err());
         body.directory_budget.max_bytes = bytes;
         body.max_group_records = u64::MAX;
-        body.receipt_budget.max_count = meta_protocol::receipt::archive::snapshot::MAX_HOT_PROOF_ROWS;
+        body.receipt_budget.max_count =
+            meta_protocol::receipt::archive::snapshot::MAX_HOT_PROOF_ROWS;
         require_root_budget(&body).unwrap();
         body.receipt_budget.max_count += 1;
         assert!(require_root_budget(&body).is_err());
@@ -401,7 +463,8 @@ mod tests {
     #[test]
     fn signed_input_requires_the_same_signer_and_budget_as_offline_generation() {
         use meta_protocol::root::bootstrap::MAX_SIGNED_ROOT_BOOTSTRAP_BYTES;
-        let dir = fs::canonicalize(std::env::temp_dir()).unwrap()
+        let dir = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
             .join(format!("meta-signed-input-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let digest = Sha256::digest(pki::operator_key(&dir));
@@ -418,10 +481,20 @@ mod tests {
             proposal.root_genesis_sha256 = body.digest().unwrap();
             let mut bytes = proposal.canonical_bytes().unwrap();
             bytes.extend(pki::sign_operator(&dir, &bytes));
-            create_output(&genesis).unwrap().write_all(&body.canonical_bytes().unwrap()).unwrap();
+            create_output(&genesis)
+                .unwrap()
+                .write_all(&body.canonical_bytes().unwrap())
+                .unwrap();
             create_output(&signed).unwrap().write_all(&bytes).unwrap();
-            VerifiedBootstrapInput::load(&signed, &genesis, &dir.join("operator.pub"), digest.into(),
-                &provider, body.clock, MAX_SIGNED_ROOT_BOOTSTRAP_BYTES)
+            VerifiedBootstrapInput::load(
+                &signed,
+                &genesis,
+                &dir.join("operator.pub"),
+                digest.into(),
+                &provider,
+                body.clock,
+                MAX_SIGNED_ROOT_BOOTSTRAP_BYTES,
+            )
         };
         let original = check("original", &body).unwrap();
         assert_eq!(original.command.canonical_body, raw);
@@ -433,14 +506,18 @@ mod tests {
         assert!(check("wrong-signer", &wrong).is_err());
         let mut underfunded = body;
         underfunded.max_group_bytes = underfunded.directory_budget.max_bytes;
-        assert_eq!(check("too-small", &underfunded).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            check("too-small", &underfunded).err().unwrap().kind(),
+            io::ErrorKind::InvalidInput
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn prepare_genesis_reserves_both_outputs_and_binds_the_full_directory_policy() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-        let dir = fs::canonicalize(std::env::temp_dir()).unwrap()
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
             .join(format!("meta-genesis-bundle-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let spec_path = dir.join("spec.json");
@@ -451,12 +528,14 @@ mod tests {
         policy["max_transfers"] = 4.into();
         let raw = serde_json::to_vec(&policy).unwrap();
         create_output(&spec_path).unwrap().write_all(&raw).unwrap();
-        let prepare = |first: &Path, second: &Path| run(&[
-            "prepare-genesis".into(),
-            spec_path.to_str().unwrap().into(),
-            first.to_str().unwrap().into(),
-            second.to_str().unwrap().into(),
-        ]);
+        let prepare = |first: &Path, second: &Path| {
+            run(&[
+                "prepare-genesis".into(),
+                spec_path.to_str().unwrap().into(),
+                first.to_str().unwrap().into(),
+                second.to_str().unwrap().into(),
+            ])
+        };
 
         assert!(prepare(&genesis, &genesis).is_err());
         assert!(prepare(&genesis, Path::new("relative")).is_err());
@@ -469,8 +548,14 @@ mod tests {
         assert!(!genesis.exists());
 
         // An existing object at either destination remains untouched.
-        assert_eq!(prepare(&genesis, &spec_path).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(prepare(&spec_path, &manifest).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            prepare(&genesis, &spec_path).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            prepare(&spec_path, &manifest).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
         assert_eq!(fs::read(&spec_path).unwrap(), raw);
         symlink(&spec_path, &manifest).unwrap();
         assert!(prepare(&genesis, &manifest).is_err());
@@ -486,7 +571,10 @@ mod tests {
         let unsigned = RootBootstrapManifest::decode(&fs::read(&manifest).unwrap()).unwrap();
         assert_eq!(unsigned.root_genesis_sha256, digest);
         assert_eq!(unsigned.descriptor, decoded.group);
-        assert_eq!(prepare(&genesis, &manifest).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            prepare(&genesis, &manifest).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
         for path in [genesis, manifest, spec_path] {
             assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
             fs::remove_file(path).unwrap();

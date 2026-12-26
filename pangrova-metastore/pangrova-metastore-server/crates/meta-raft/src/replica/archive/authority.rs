@@ -1,14 +1,13 @@
 //! Capabilities consumed by the three archive paths. The host injects one
 //! provider instance. Holding a permit alone never authorizes an object read.
+use crate::peer::VerifiedPeer;
 use crate::replica::{
     read::deadline::ReadDeadline, LocalRootRecoveryIdentity, OperationClock,
     ReceiptAdmissionSelection, RootRecoveryArchiveSession, SnapshotArchiveSession,
 };
-use crate::peer::VerifiedPeer;
 use meta_protocol::{
-    group::floor::GroupRecoveryFloor,
-    receipt::archive::index::WitnessedArchiveReader, snapshot::SnapshotManifest,
-    state::GroupPlacementIdentity,
+    group::floor::GroupRecoveryFloor, receipt::archive::index::WitnessedArchiveReader,
+    snapshot::SnapshotManifest, state::GroupPlacementIdentity,
 };
 use std::{io, sync::Arc};
 use tokio::sync::Semaphore;

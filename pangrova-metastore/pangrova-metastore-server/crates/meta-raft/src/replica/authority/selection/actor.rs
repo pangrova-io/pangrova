@@ -3,7 +3,7 @@
 //! A second, role-specific authorization still encloses the domain cut.
 use super::enrollment::{select_root, Request, Selection};
 use super::{
-    read_coordinator_lease, exact_membership, exact_scope, with_verified_view, ActualRaft, Arc,
+    exact_membership, exact_scope, read_coordinator_lease, with_verified_view, ActualRaft, Arc,
     CoordinatorPurpose, DirectoryCut, InstantValue, MetaScopeRoute, PersistedLogId, ReadDeadline,
     ReadFailure, TrustedReadClock, VerifiedActorContext, VerifiedWorkerSelfContext, WorkerSelfCut,
 };

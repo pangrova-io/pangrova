@@ -5,8 +5,8 @@ use super::*;
 use meta_protocol::{snapshot::SnapshotLimits, storage::PersistedLogId};
 
 mod catalog_mutation;
-mod managed;
 mod file_registry;
+mod managed;
 mod session;
 mod task;
 mod write;

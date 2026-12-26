@@ -1,8 +1,8 @@
 //! Generation keys, bounded slot scans and canonical relative record checks for snapshot
 //! restore.
 use super::identity::TaskWindowIdentity;
-use super::slot::TaskWindowSlot;
 use super::roster::TaskWindowRoot;
+use super::slot::TaskWindowSlot;
 use super::MAX_TASK_WINDOW_SLOTS;
 use crate::codec::{CodecError, Cursor};
 use crate::command::{framed, read_frame};

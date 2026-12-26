@@ -12,13 +12,13 @@ use crate::codec::{
 use meta_protocol::rpc as wire;
 use meta_raft::{
     node::RunningGroup,
-    replica::{ReadDeadline, AnchorRequest, ReadFailure, TrustedReadClock},
+    replica::{AnchorRequest, ReadDeadline, ReadFailure, TrustedReadClock},
 };
 use std::{collections::BTreeMap, io, sync::Arc};
 pub use task::window::TaskWindowService;
-use transport::ExecutionOwnerTransport;
 use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status};
+use transport::ExecutionOwnerTransport;
 
 pub struct ExecutionOwnerService {
     root: Arc<RunningGroup>,
@@ -100,8 +100,7 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
             minimum_applied_revision: w.minimum_applied_revision,
         };
         if request.minimum_applied_revision == Some(0)
-            || meta_protocol::state::anchor_key(1, &route.scope_id, &request.execution_id)
-                .is_err()
+            || meta_protocol::state::anchor_key(1, &route.scope_id, &request.execution_id).is_err()
         {
             return Err(invalid("invalid exact anchor identity or revision"));
         }
@@ -164,9 +163,7 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
         &self,
         request: Request<wire::ExecutionOwnerMutationRequest>,
     ) -> Result<Response<wire::ExecutionOwnerMutationResponse>, Status> {
-        use meta_protocol::{
-            command::TypedResponse, execution::owner::ExecutionOwnerRejection,
-        };
+        use meta_protocol::{command::TypedResponse, execution::owner::ExecutionOwnerRejection};
 
         use wire::execution_owner_mutation_response::Result as W;
         let certificate = crate::transport::certificate(&request)?;

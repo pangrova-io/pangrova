@@ -68,7 +68,9 @@ impl StorageIdentity {
             || storage_format.is_empty()
             || total.is_none_or(|size| size > max_identity_bytes)
         {
-            return Err(IdentityError::Invalid("missing or oversized storage identity"));
+            return Err(IdentityError::Invalid(
+                "missing or oversized storage identity",
+            ));
         }
         Ok(Self {
             canonical: canonical_identity.to_vec(),
@@ -100,10 +102,16 @@ impl GroupDirectory {
         let mut components = Path::new(component).components();
         match (components.next(), components.next()) {
             (Some(Component::Normal(name)), None) if name == component => {}
-            _ => return Err(IdentityError::Invalid("group directory must be a single component")),
+            _ => {
+                return Err(IdentityError::Invalid(
+                    "group directory must be a single component",
+                ))
+            }
         }
         if !root.is_absolute() {
-            return Err(IdentityError::Invalid("operator storage root must be absolute"));
+            return Err(IdentityError::Invalid(
+                "operator storage root must be absolute",
+            ));
         }
         let value = Self {
             root: root.to_owned(),
@@ -117,7 +125,9 @@ impl GroupDirectory {
         for ancestor in self.root.ancestors() {
             let meta = fs::symlink_metadata(ancestor)?;
             if !meta.is_dir() || meta.file_type().is_symlink() {
-                return Err(IdentityError::Invalid("storage root has non-directory or symlink component"));
+                return Err(IdentityError::Invalid(
+                    "storage root has non-directory or symlink component",
+                ));
             }
         }
         if fs::canonicalize(&self.root)? != self.root {
@@ -128,7 +138,9 @@ impl GroupDirectory {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&self.root)?.permissions().mode();
             if mode & 0o022 != 0 {
-                return Err(IdentityError::Invalid("operator storage root is writable by another principal"));
+                return Err(IdentityError::Invalid(
+                    "operator storage root is writable by another principal",
+                ));
             }
         }
         Ok(())
@@ -150,16 +162,21 @@ impl GroupDirectory {
     pub(crate) fn validate_existing_directory(&self) -> Result<(), IdentityError> {
         self.validate_root()?;
         let meta = fs::symlink_metadata(&self.path)?;
-        if !meta.is_dir() || meta.file_type().is_symlink()
+        if !meta.is_dir()
+            || meta.file_type().is_symlink()
             || fs::canonicalize(&self.path)? != self.path
         {
-            return Err(IdentityError::Invalid("group directory is not an exact local directory"));
+            return Err(IdentityError::Invalid(
+                "group directory is not an exact local directory",
+            ));
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             if meta.permissions().mode() & 0o022 != 0 {
-                return Err(IdentityError::Invalid("group directory is writable by another principal"));
+                return Err(IdentityError::Invalid(
+                    "group directory is writable by another principal",
+                ));
             }
         }
         Ok(())
@@ -169,23 +186,30 @@ impl GroupDirectory {
     /// Only fresh group provisioning calls this; never repair on reopen.
     pub(crate) fn create_snapshot_directory(&self) -> Result<(), IdentityError> {
         self.validate_existing_directory()?;
-        let path=self.path.join("meta-snapshots");
-        let mut builder=fs::DirBuilder::new();
-        #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;builder.mode(0o700);}
+        let path = self.path.join("meta-snapshots");
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
         builder.create(&path)?;
         self.validate_snapshot_directory()?;
         fs::File::open(&self.path)?.sync_all()?;
         Ok(())
     }
 
-    pub(crate) fn validate_snapshot_directory(&self)->Result<PathBuf,IdentityError> {
+    pub(crate) fn validate_snapshot_directory(&self) -> Result<PathBuf, IdentityError> {
         self.validate_existing_directory()?;
-        let path=self.path.join("meta-snapshots");
-        let meta=fs::symlink_metadata(&path)?;
-        if !meta.is_dir() || meta.file_type().is_symlink() || fs::canonicalize(&path)?!=path {
-            return Err(IdentityError::Invalid("snapshot directory is not an exact local group child"));
+        let path = self.path.join("meta-snapshots");
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.is_dir() || meta.file_type().is_symlink() || fs::canonicalize(&path)? != path {
+            return Err(IdentityError::Invalid(
+                "snapshot directory is not an exact local group child",
+            ));
         }
-        #[cfg(unix)] {
+        #[cfg(unix)]
+        {
             use std::os::unix::fs::PermissionsExt;
             if meta.permissions().mode() & 0o077 != 0 {
                 return Err(IdentityError::Invalid("snapshot directory is not private"));
@@ -223,25 +247,31 @@ mod tests {
 
     #[test]
     fn snapshot_child_is_private_exclusive_and_never_repaired_on_open() {
-        let root=std::env::temp_dir().join(format!("v17-snapshot-path-test-{}",std::process::id()));
-        let mut builder=fs::DirBuilder::new();
-        #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;builder.mode(0o700);}
+        let root =
+            std::env::temp_dir().join(format!("v17-snapshot-path-test-{}", std::process::id()));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
         builder.create(&root).unwrap();
-        let root=fs::canonicalize(root).unwrap();
-        let d=GroupDirectory::new(&root,OsStr::new("a")).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let d = GroupDirectory::new(&root, OsStr::new("a")).unwrap();
         d.create_new_directory().unwrap();
         assert!(d.validate_snapshot_directory().is_err());
         d.create_snapshot_directory().unwrap();
-        let snapshots=d.validate_snapshot_directory().unwrap();
-        assert_eq!(snapshots,d.path().join("meta-snapshots"));
+        let snapshots = d.validate_snapshot_directory().unwrap();
+        assert_eq!(snapshots, d.path().join("meta-snapshots"));
         assert!(d.create_snapshot_directory().is_err());
-        #[cfg(unix)] {
-            use std::os::unix::fs::{symlink,PermissionsExt};
-            fs::set_permissions(&snapshots,fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            fs::set_permissions(&snapshots, fs::Permissions::from_mode(0o755)).unwrap();
             assert!(d.validate_snapshot_directory().is_err());
-            fs::set_permissions(&snapshots,fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&snapshots, fs::Permissions::from_mode(0o700)).unwrap();
             fs::remove_dir(&snapshots).unwrap();
-            symlink(&root,&snapshots).unwrap();
+            symlink(&root, &snapshots).unwrap();
             assert!(d.validate_snapshot_directory().is_err());
             assert!(d.create_snapshot_directory().is_err());
             fs::remove_file(&snapshots).unwrap();
@@ -250,7 +280,8 @@ mod tests {
         fs::remove_dir(&snapshots).unwrap();
         assert!(d.validate_snapshot_directory().is_err());
         assert!(!snapshots.exists());
-        fs::remove_dir(d.path()).unwrap();fs::remove_dir(root).unwrap();
+        fs::remove_dir(d.path()).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]

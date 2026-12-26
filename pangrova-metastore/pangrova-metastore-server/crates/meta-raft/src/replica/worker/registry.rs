@@ -12,9 +12,12 @@ pub(crate) use watch::read_worker_watch;
 
 use crate::replica::{
     authority::selection::{VerifiedActorContext, VerifiedWorkerSelfContext},
-    read::{ReadFailure, TrustedReadClock},
     read::deadline::ReadDeadline,
-    worker::view::{WorkerListLimits, WorkerPage, WorkerPoint, WorkerReadError, WorkerReadRevision, WorkerWatchPage},
+    read::{ReadFailure, TrustedReadClock},
+    worker::view::{
+        WorkerListLimits, WorkerPage, WorkerPoint, WorkerReadError, WorkerReadRevision,
+        WorkerWatchPage,
+    },
     ReadPublication,
 };
 use meta_protocol::{
@@ -35,18 +38,23 @@ fn map_read(db: &GroupDb, e: WorkerReadError) -> ReadFailure {
             db.quarantine();
             ReadFailure::Unavailable
         }
-        WorkerReadError::NotApplied | WorkerReadError::Capacity | WorkerReadError::Unavailable(_) => {
-            ReadFailure::Unavailable
-        }
+        WorkerReadError::NotApplied
+        | WorkerReadError::Capacity
+        | WorkerReadError::Unavailable(_) => ReadFailure::Unavailable,
     }
 }
 
 // A local page, point or Watch read can involve several samples in one pin.
 // Its last sample is the lower bound for the subsequent authorization.
-fn now(clock: &dyn TrustedReadClock, latest: &mut InstantValue) -> Result<InstantValue, WorkerReadError> {
+fn now(
+    clock: &dyn TrustedReadClock,
+    latest: &mut InstantValue,
+) -> Result<InstantValue, WorkerReadError> {
     let value = clock.now().map_err(WorkerReadError::Unavailable)?;
     if value < *latest || value.validate_micros().is_err() {
-        return Err(WorkerReadError::Unavailable(std::io::Error::other("invalid or regressed Worker read clock")));
+        return Err(WorkerReadError::Unavailable(std::io::Error::other(
+            "invalid or regressed Worker read clock",
+        )));
     }
     *latest = value;
     Ok(value)
@@ -78,7 +86,10 @@ impl WorkerReadActorIdentity {
         p.extend(self.root_enrollment_revision.to_be_bytes());
         p.extend(self.root_authority_epoch.to_be_bytes());
         p.extend(self.registry_authority_epoch.to_be_bytes());
-        for value in [&self.fence.identity.coordinator_id, &self.fence.identity.incarnation] {
+        for value in [
+            &self.fence.identity.coordinator_id,
+            &self.fence.identity.incarnation,
+        ] {
             p.extend((value.len() as u16).to_be_bytes());
             p.extend(value.as_bytes())
         }

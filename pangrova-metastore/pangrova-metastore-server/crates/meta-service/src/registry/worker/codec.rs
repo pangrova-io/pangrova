@@ -7,10 +7,10 @@ use meta_protocol::{
     command::MetaScopeRoute,
     rpc as wire,
     watch::{WatchCursor, WatchPosition},
-    worker::*,
     worker::telemetry::{
         self as telemetry, WorkerMemoryPressure, WorkerSoftTelemetrySample, WorkerTenantUsage,
     },
+    worker::*,
 };
 use meta_raft::replica::WorkerReadRevision;
 use tonic::Status;

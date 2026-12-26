@@ -114,12 +114,10 @@ impl RunningGroup {
                 deadline
                     .check(now, *latest)
                     .map_err(|failure| match failure {
-                        crate::replica::DeadlineFailure::Exceeded => {
-                            io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "root control deadline before submission",
-                            )
-                        }
+                        crate::replica::DeadlineFailure::Exceeded => io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "root control deadline before submission",
+                        ),
                         crate::replica::DeadlineFailure::ClockRegressed => {
                             err("trusted root control clock regressed")
                         }

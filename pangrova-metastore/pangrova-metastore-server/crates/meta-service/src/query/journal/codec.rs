@@ -10,10 +10,7 @@ use meta_protocol::{
     source::transport::SourceTransportActor,
     storage::PersistedLogId,
 };
-use meta_raft::replica::{
-    QueryJournalOriginal, SelectedJournalClaim,
-    ReadFailure,
-};
+use meta_raft::replica::{QueryJournalOriginal, ReadFailure, SelectedJournalClaim};
 use tonic::Status;
 pub(super) fn failure(f: ReadFailure) -> wire::SourceAuthorityUnavailable {
     wire::SourceAuthorityUnavailable {

@@ -9,15 +9,16 @@ enum Scenario {
 
 #[test]
 fn actual_user_listener_worker_registry_and_coordinator_membership() {
-    run_qualification(
-        "meta-user-listener-qualification",
-        || exercise_listener(Scenario::RegistryLifecycle),
-    );
+    run_qualification("meta-user-listener-qualification", || {
+        exercise_listener(Scenario::RegistryLifecycle)
+    });
 }
 
 #[test]
 fn actual_user_listener_resolves_principal_with_513_signed_memberships() {
-    run_qualification("meta-signed-membership-513", || exercise_listener(Scenario::Principal513));
+    run_qualification("meta-signed-membership-513", || {
+        exercise_listener(Scenario::Principal513)
+    });
 }
 
 async fn exercise_listener(scenario: Scenario) {
@@ -56,7 +57,9 @@ async fn exercise_listener(scenario: Scenario) {
     let catalog_pub = signer_key(dir, "catalog-signer");
     let journal_pub = signer_key(dir, "journal-signer");
     let crypto = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let advancing = Arc::new(AdvancingClock::new(SystemReadClock::default().now().unwrap()));
+    let advancing = Arc::new(AdvancingClock::new(
+        SystemReadClock::default().now().unwrap(),
+    ));
     let clock: Arc<dyn TrustedReadClock> = advancing.clone();
     let base_now = clock.now().unwrap();
 
@@ -146,7 +149,10 @@ async fn exercise_listener(scenario: Scenario) {
         command.canonical_body
     );
     let genesis_archive = body.archive().unwrap();
-    genesis_archive.retention.limits(&body.receipt_budget).unwrap();
+    genesis_archive
+        .retention
+        .limits(&body.receipt_budget)
+        .unwrap();
     genesis_archive.retention.encode(1).unwrap();
     meta_protocol::state::encode_clock(body.clock, 1).unwrap();
     body.receipt_budget.encode(1).unwrap();
@@ -160,16 +166,31 @@ async fn exercise_listener(scenario: Scenario) {
     body.admin.encode(1).unwrap();
     body.directory_budget.encode(0).unwrap();
     body.receipt_budget.encode(0).unwrap();
-    genesis_archive.transfer.encode(0, body.max_object_bytes).unwrap();
-    genesis_archive.barrier.encode(0, body.max_object_bytes).unwrap();
+    genesis_archive
+        .transfer
+        .encode(0, body.max_object_bytes)
+        .unwrap();
+    genesis_archive
+        .barrier
+        .encode(0, body.max_object_bytes)
+        .unwrap();
     meta_protocol::receipt::archive::backup::max_encoded_bytes().unwrap();
     let root_scope = body.route(1).unwrap();
     let root_binding = root_scope.binding().unwrap();
     meta_protocol::state::encode_route(&root_binding, 1, 1).unwrap();
-    let limits = genesis_archive.retention.limits(&body.receipt_budget).unwrap();
+    let limits = genesis_archive
+        .retention
+        .limits(&body.receipt_budget)
+        .unwrap();
     genesis_archive.root.encode(1, limits).unwrap();
-    genesis_archive.transfer.encode(1, limits.max_object_bytes).unwrap();
-    genesis_archive.barrier.encode(1, limits.max_object_bytes).unwrap();
+    genesis_archive
+        .transfer
+        .encode(1, limits.max_object_bytes)
+        .unwrap();
+    genesis_archive
+        .barrier
+        .encode(1, limits.max_object_bytes)
+        .unwrap();
     let marker = meta_protocol::root::genesis::RootGenesisCommitment {
         operator_signer_sha256: body.operator_signer_sha256,
         signed_manifest_sha256: [1; 32],
@@ -177,7 +198,11 @@ async fn exercise_listener(scenario: Scenario) {
         initial_membership_sha256: [2; 32],
         unreleased_max_log_entries: body.unreleased_max_log_entries,
         unreleased_max_log_bytes: body.unreleased_max_log_bytes,
-        committed_at: Some(PersistedLogId { term: 1, node_id: 0, index: 1 }),
+        committed_at: Some(PersistedLogId {
+            term: 1,
+            node_id: 0,
+            index: 1,
+        }),
         ready: None,
         retention_released: None,
     };
@@ -213,7 +238,9 @@ async fn exercise_listener(scenario: Scenario) {
         .unwrap(),
     );
     verified.require_current(clock.now().unwrap()).unwrap();
-    verified.require_process(&placement, peer_leaf, b"proc-0").unwrap();
+    verified
+        .require_process(&placement, peer_leaf, b"proc-0")
+        .unwrap();
     let membership_limits = meta_protocol::storage::MembershipLimits {
         max_configs: 4,
         max_voters_per_config: 16,
@@ -221,7 +248,10 @@ async fn exercise_listener(scenario: Scenario) {
         max_endpoint_bytes: 256,
         max_payload_bytes: 4096,
     };
-    verified.manifest().expected_membership(membership_limits).unwrap();
+    verified
+        .manifest()
+        .expected_membership(membership_limits)
+        .unwrap();
 
     private(&dir.join("node-root"));
     let validated = config(dir, peer_addr, user_addr, provider_addr, provider_leaf)
@@ -274,15 +304,23 @@ async fn exercise_listener(scenario: Scenario) {
                     fs::read(provider_dir.join("provider.pem")).unwrap(),
                     fs::read(provider_dir.join("provider.key")).unwrap(),
                 ))
-                .client_ca_root(Certificate::from_pem(fs::read(provider_dir.join("ca.pem")).unwrap()))
+                .client_ca_root(Certificate::from_pem(
+                    fs::read(provider_dir.join("ca.pem")).unwrap(),
+                ))
                 .client_auth_optional(false);
             Server::builder()
                 .tls_config(tls)
                 .unwrap()
-                .add_service(wire::meta_backup_provider_service_server::MetaBackupProviderServiceServer::new(service))
+                .add_service(
+                    wire::meta_backup_provider_service_server::MetaBackupProviderServiceServer::new(
+                        service,
+                    ),
+                )
                 .serve_with_incoming_shutdown(
                     TcpListenerStream::new(provider_listener),
-                    async move { let _ = provider_stopped.await; },
+                    async move {
+                        let _ = provider_stopped.await;
+                    },
                 )
                 .await
                 .unwrap();
@@ -292,7 +330,9 @@ async fn exercise_listener(scenario: Scenario) {
     let admin_channel = mtls_channel(dir, user_addr, "admin").await;
     let admin_target = admin_channel.clone();
     let mut admin =
-        wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(admin_target);
+        wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(
+            admin_target,
+        );
 
     // The base time is captured once; all test deadlines are relative with microsecond precision.
     let deadline = |secs: i64| wire_time(shift(clock.now().unwrap(), secs));
@@ -327,10 +367,16 @@ async fn exercise_listener(scenario: Scenario) {
     };
 
     async fn mutate_root(
-        client: &mut wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<Channel>,
+        client: &mut wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<
+            Channel,
+        >,
         request: wire::RootRecoveryMutationRequest,
     ) -> wire::root_recovery_mutation_response::Result {
-        let response = client.mutate_root_recovery(request).await.unwrap().into_inner();
+        let response = client
+            .mutate_root_recovery(request)
+            .await
+            .unwrap()
+            .into_inner();
         response.result.expect("root recovery response result")
     }
 
@@ -419,43 +465,47 @@ async fn exercise_listener(scenario: Scenario) {
     };
     let role_issue = |expected_role: Option<Vec<u8>>,
                       target_route: &meta_protocol::command::MetaScopeRoute,
-                      action: wire::root_snapshot_role_change::Action| wire::RootRecoveryMutationRequest {
-        route: Some(wire_route(&root_route)),
-        operation_id: None,
-        absolute_deadline: Some(deadline(30)),
-        action: Some(wire::root_recovery_mutation_request::Action::Role(
-            wire::RootSnapshotRoleChange {
-                expected_role_sha256: expected_role,
-                action: Some(action),
-                target_route: Some(wire_route(target_route)),
-            },
-        )),
-        original_admin_certificate_sha256: None,
-        original_admin_enrollment_revision: None,
+                      action: wire::root_snapshot_role_change::Action| {
+        wire::RootRecoveryMutationRequest {
+            route: Some(wire_route(&root_route)),
+            operation_id: None,
+            absolute_deadline: Some(deadline(30)),
+            action: Some(wire::root_recovery_mutation_request::Action::Role(
+                wire::RootSnapshotRoleChange {
+                    expected_role_sha256: expected_role,
+                    action: Some(action),
+                    target_route: Some(wire_route(target_route)),
+                },
+            )),
+            original_admin_certificate_sha256: None,
+            original_admin_enrollment_revision: None,
+        }
     };
     let grant_issue = |target_route: &meta_protocol::command::MetaScopeRoute,
                        role_sha: &[u8],
-                       action: wire::root_snapshot_grant_change::Action| wire::RootRecoveryMutationRequest {
-        route: Some(wire_route(&root_route)),
-        operation_id: None,
-        absolute_deadline: Some(deadline(30)),
-        action: Some(wire::root_recovery_mutation_request::Action::Grant(
-            wire::RootSnapshotGrantChange {
-                target: Some(wire::RootSnapshotTarget {
-                    cluster_incarnation: CLUSTER.to_vec(),
-                    group_id: GROUP.to_vec(),
-                    node_id: Some(0),
-                    storage_generation: Some(1),
-                }),
-                anchor: Some(anchor.clone()),
-                expected_role_sha256: role_sha.to_vec(),
-                expected_grant_sha256: None,
-                action: Some(action),
-                target_route: Some(wire_route(target_route)),
-            },
-        )),
-        original_admin_certificate_sha256: None,
-        original_admin_enrollment_revision: None,
+                       action: wire::root_snapshot_grant_change::Action| {
+        wire::RootRecoveryMutationRequest {
+            route: Some(wire_route(&root_route)),
+            operation_id: None,
+            absolute_deadline: Some(deadline(30)),
+            action: Some(wire::root_recovery_mutation_request::Action::Grant(
+                wire::RootSnapshotGrantChange {
+                    target: Some(wire::RootSnapshotTarget {
+                        cluster_incarnation: CLUSTER.to_vec(),
+                        group_id: GROUP.to_vec(),
+                        node_id: Some(0),
+                        storage_generation: Some(1),
+                    }),
+                    anchor: Some(anchor.clone()),
+                    expected_role_sha256: role_sha.to_vec(),
+                    expected_grant_sha256: None,
+                    action: Some(action),
+                    target_route: Some(wire_route(target_route)),
+                },
+            )),
+            original_admin_certificate_sha256: None,
+            original_admin_enrollment_revision: None,
+        }
     };
     let root_role_sha = match mutate_root(
         &mut admin,
@@ -524,23 +574,35 @@ async fn exercise_listener(scenario: Scenario) {
             allowed_schemas: vec![],
         })),
         SourceBootstrapCell::Acl(AclCell::Membership(TenantMembership {
-            tenant: "tenant-a".into(), principal: "alice".into(), role: "MEMBER".into(),
+            tenant: "tenant-a".into(),
+            principal: "alice".into(),
+            role: "MEMBER".into(),
         })),
         SourceBootstrapCell::Acl(AclCell::DirectRoles(DirectRoleAssignments {
-            principal: "alice".into(), roles: vec!["reader".into()],
+            principal: "alice".into(),
+            roles: vec!["reader".into()],
         })),
         SourceBootstrapCell::Acl(AclCell::RoleGrants(RoleGrants {
             role: "reader".into(),
             grants: vec![OriginalGrant {
-                id: 1, privilege: "VIEW_STORAGE_PROFILE".into(), object_type: "STORAGE_PROFILE".into(),
-                catalog: Some("media".into()), schema: None, table: None, column: None,
-                with_grant_option: false, cascade_revoke: false, granted_by: Some("admin".into()),
-                granted_at: base_now, parent_grant_id: None,
+                id: 1,
+                privilege: "VIEW_STORAGE_PROFILE".into(),
+                object_type: "STORAGE_PROFILE".into(),
+                catalog: Some("media".into()),
+                schema: None,
+                table: None,
+                column: None,
+                with_grant_option: false,
+                cascade_revoke: false,
+                granted_by: Some("admin".into()),
+                granted_at: base_now,
+                parent_grant_id: None,
             }],
         })),
         // Imported grants require a complete child index, including leaves.
         SourceBootstrapCell::Acl(AclCell::GrantChildren(GrantChildren {
-            parent: 1, children: vec![],
+            parent: 1,
+            children: vec![],
         })),
         SourceBootstrapCell::Session(SqlSessionCell::TenantRoster(
             SqlTenantRoster::empty("tenant-a").unwrap(),
@@ -616,9 +678,9 @@ async fn exercise_listener(scenario: Scenario) {
         &root_route,
         admin_leaf,
         admin_rev,
-        wire::provision_root_scope::Policy::SecuritySourcePublication(
-            wire_source_policy(&source_policy),
-        ),
+        wire::provision_root_scope::Policy::SecuritySourcePublication(wire_source_policy(
+            &source_policy,
+        )),
         "archive/source",
         [21; 32],
         b"provision-source",
@@ -641,8 +703,14 @@ async fn exercise_listener(scenario: Scenario) {
     };
     let cat_op = b"catalog-config-qualification".to_vec();
     let cat_deadline = shift(clock.now().unwrap(), 30);
-    let cat_digest =
-        catalog_intent_digest(&root_route, &source_pending.route, &cat_op, cat_deadline, &qualification, clock.now().unwrap());
+    let cat_digest = catalog_intent_digest(
+        &root_route,
+        &source_pending.route,
+        &cat_op,
+        cat_deadline,
+        &qualification,
+        clock.now().unwrap(),
+    );
     let cat_reply = source_client
         .install_catalog_config_qualification(wire::InstallCatalogConfigQualificationRequest {
             root_route: Some(wire_route(&root_route)),
@@ -753,11 +821,13 @@ async fn exercise_listener(scenario: Scenario) {
             original_admin_enrollment_revision: Some(admin_rev),
             absolute_deadline: Some(wire_time(complete_deadline)),
             intent_sha256: complete_digest.to_vec(),
-            action: Some(wire::source_bootstrap_mutation_request::Action::VerifyComplete(
-                wire::SourceBootstrapComplete {
-                    signed_canonical_evidence: evidence_bytes,
-                },
-            )),
+            action: Some(
+                wire::source_bootstrap_mutation_request::Action::VerifyComplete(
+                    wire::SourceBootstrapComplete {
+                        signed_canonical_evidence: evidence_bytes,
+                    },
+                ),
+            ),
         })
         .await
         .unwrap()
@@ -998,22 +1068,26 @@ async fn exercise_listener(scenario: Scenario) {
             operation_id: qualify_intent.operation_id().unwrap(),
             absolute_deadline: Some(wire_time(qualify_deadline)),
             intent_sha256: qualify_digest.to_vec(),
-            action: Some(wire::query_journal_mutation_request::Action::QualifyProvider(
-                wire::JournalQualifyProviderIntent {
-                    canonical_original_body: qualify_body,
-                },
-            )),
+            action: Some(
+                wire::query_journal_mutation_request::Action::QualifyProvider(
+                    wire::JournalQualifyProviderIntent {
+                        canonical_original_body: qualify_body,
+                    },
+                ),
+            ),
         })
         .await
         .unwrap()
         .into_inner();
     match qualify_reply.result {
-        Some(wire::query_journal_mutation_response::Result::Receipt(receipt)) => match receipt.outcome {
-            Some(wire::query_journal_mutation_receipt::Outcome::Qualified(outcome)) => {
-                assert_eq!(outcome.scope_policy_sha256, execution_policy_sha.to_vec());
+        Some(wire::query_journal_mutation_response::Result::Receipt(receipt)) => {
+            match receipt.outcome {
+                Some(wire::query_journal_mutation_receipt::Outcome::Qualified(outcome)) => {
+                    assert_eq!(outcome.scope_policy_sha256, execution_policy_sha.to_vec());
+                }
+                other => panic!("journal provider qualification outcome differs: {other:?}"),
             }
-            other => panic!("journal provider qualification outcome differs: {other:?}"),
-        },
+        }
         other => panic!("journal provider qualification failed: {other:?}"),
     }
     let mut staging_routes = active_nonroot.clone();
@@ -1111,7 +1185,9 @@ async fn exercise_listener(scenario: Scenario) {
     for (leaf, role, logical, process, admission, scopes, op) in actor_plans {
         match mutate_root(
             &mut admin,
-            enroll(leaf, role, logical, process, admission, scopes, op, admin_rev),
+            enroll(
+                leaf, role, logical, process, admission, scopes, op, admin_rev,
+            ),
         )
         .await
         {
@@ -1251,10 +1327,7 @@ async fn exercise_listener(scenario: Scenario) {
         w_deadline(),
     )
     .await;
-    assert_eq!(
-        worker_member(&ready).lease.as_ref().unwrap().lifecycle,
-        2
-    );
+    assert_eq!(worker_member(&ready).lease.as_ref().unwrap().lifecycle, 2);
     let renewed = worker_mutate(
         &mut worker_a1_client,
         false,
@@ -1283,8 +1356,9 @@ async fn exercise_listener(scenario: Scenario) {
         .unwrap()
         .into_inner();
     let self_applied = match &self_predecessor.result {
-        Some(wire::get_worker_response::Result::Observation(obs)) =>
-            obs.cut.as_ref().unwrap().applied.clone().unwrap(),
+        Some(wire::get_worker_response::Result::Observation(obs)) => {
+            obs.cut.as_ref().unwrap().applied.clone().unwrap()
+        }
         other => panic!("self-read has no original applied revision: {other:?}"),
     };
     let denied_minimum = worker_a2_client
@@ -1304,7 +1378,10 @@ async fn exercise_listener(scenario: Scenario) {
     match self_predecessor.result {
         Some(wire::get_worker_response::Result::Observation(obs)) => match obs.value {
             Some(wire::worker_point_observation::Value::Member(m)) => {
-                assert_eq!(m.lease.as_ref().unwrap().fence, Some(wire_worker_fence(&fence_a1)));
+                assert_eq!(
+                    m.lease.as_ref().unwrap().fence,
+                    Some(wire_worker_fence(&fence_a1))
+                );
                 assert_eq!(m.lease.as_ref().unwrap().lifecycle, 2);
             }
             other => panic!("replacement process predecessor read failed: {other:?}"),
@@ -1463,7 +1540,10 @@ async fn exercise_listener(scenario: Scenario) {
     match self_current.result {
         Some(wire::get_worker_response::Result::Observation(obs)) => match obs.value {
             Some(wire::worker_point_observation::Value::Member(m)) => {
-                assert_eq!(m.lease.as_ref().unwrap().fence, Some(wire_worker_fence(&fence_a2)));
+                assert_eq!(
+                    m.lease.as_ref().unwrap().fence,
+                    Some(wire_worker_fence(&fence_a2))
+                );
                 assert_eq!(m.lease.as_ref().unwrap().lifecycle, 2);
             }
             other => panic!("Worker current self-read failed: {other:?}"),
@@ -1541,10 +1621,7 @@ async fn exercise_listener(scenario: Scenario) {
         w_deadline(),
     )
     .await;
-    assert_eq!(
-        worker_member(&b_drain).lease.as_ref().unwrap().lifecycle,
-        3
-    );
+    assert_eq!(worker_member(&b_drain).lease.as_ref().unwrap().lifecycle, 3);
     let b_unregister = worker_mutate(
         &mut worker_b_client,
         false,
@@ -1558,7 +1635,11 @@ async fn exercise_listener(scenario: Scenario) {
     )
     .await;
     assert_eq!(
-        worker_member(&b_unregister).lease.as_ref().unwrap().lifecycle,
+        worker_member(&b_unregister)
+            .lease
+            .as_ref()
+            .unwrap()
+            .lifecycle,
         4
     );
     // Short lease used later for real clock-expiry rejection.
@@ -1674,7 +1755,7 @@ async fn exercise_listener(scenario: Scenario) {
         .await,
     );
     assert_eq!(wrong_renew, 6); // INVALID_TRANSITION
-    // BeginDrain -> Retire on the exact fence, then reject post-retire renew.
+                                // BeginDrain -> Retire on the exact fence, then reject post-retire renew.
     let (action, wire_action) = coord_drain(fence1.clone());
     let drained = coord_receipt(
         coord_mutate(
@@ -1721,7 +1802,7 @@ async fn exercise_listener(scenario: Scenario) {
         .await,
     );
     assert_eq!(retired_renew, 5); // FENCED
-    // Replacement by a new enrolled process of the same coordinator id.
+                                  // Replacement by a new enrolled process of the same coordinator id.
     let coord2_reg = CoordinatorRegistration {
         identity: CoordinatorIdentity {
             coordinator_id: "coordinator-a".into(),
@@ -1764,7 +1845,7 @@ async fn exercise_listener(scenario: Scenario) {
         .await,
     );
     assert_eq!(old_fence_renew, 5); // FENCED
-    // Resolve exact original receipt and a known-missing operation.
+                                    // Resolve exact original receipt and a known-missing operation.
     let resolve_reply = coord1_client
         .resolve_coordinator_membership(wire::ResolveCoordinatorMembershipRequest {
             original: Some(coord1_register_request.clone()),
@@ -1831,9 +1912,11 @@ async fn exercise_listener(scenario: Scenario) {
             absolute_deadline: Some(wire_time(w_deadline())),
             max_page_records: Some(16),
             max_response_bytes: Some(1024 * 1024),
-            start: Some(wire::read_coordinator_catalog_baseline_request::Start::Fresh(
-                wire::StartWorkerList {},
-            )),
+            start: Some(
+                wire::read_coordinator_catalog_baseline_request::Start::Fresh(
+                    wire::StartWorkerList {},
+                ),
+            ),
         })
         .await
         .unwrap()
@@ -1903,17 +1986,24 @@ async fn exercise_listener(scenario: Scenario) {
         absolute_deadline: Some(wire_time(w_deadline())),
         max_members: Some(1),
         max_response_bytes: Some(1024 * 1024),
-        start: Some(wire::list_workers_request::Start::Fresh(wire::StartWorkerList {})),
+        start: Some(wire::list_workers_request::Start::Fresh(
+            wire::StartWorkerList {},
+        )),
         minimum_applied: None,
     };
     let mut prior = fresh_worker_list();
-    let first = registry_client.list_workers(prior.clone()).await.unwrap().into_inner();
+    let first = registry_client
+        .list_workers(prior.clone())
+        .await
+        .unwrap()
+        .into_inner();
     let Some(wire::list_workers_response::Result::Page(first)) = first.result else {
         panic!("expected a Worker page before renewal");
     };
     assert_eq!(first.members.len(), 1);
     let prior_expiry = from_wire_time(first.cut.as_ref().unwrap().expires_at.as_ref().unwrap());
-    let Some(wire::worker_list_page::Continuation::NextPageToken(token)) = first.continuation else {
+    let Some(wire::worker_list_page::Continuation::NextPageToken(token)) = first.continuation
+    else {
         panic!("expected a retained Worker pin before renewal");
     };
     prior.start = Some(wire::list_workers_request::Start::PageToken(token));
@@ -1933,31 +2023,64 @@ async fn exercise_listener(scenario: Scenario) {
     );
     assert_eq!(ready_renew.lifecycle, 2);
     assert_eq!(ready_renew.fence, ready_coord.fence);
-    assert_eq!(ready_renew.member_version.unwrap(), ready_coord.member_version.unwrap() + 1);
-    let invalidated = registry_client.list_workers(prior).await.unwrap().into_inner();
+    assert_eq!(
+        ready_renew.member_version.unwrap(),
+        ready_coord.member_version.unwrap() + 1
+    );
+    let invalidated = registry_client
+        .list_workers(prior)
+        .await
+        .unwrap()
+        .into_inner();
     assert!(clock.now().unwrap() < prior_expiry);
     assert!(matches!(
         invalidated.result,
         Some(wire::list_workers_response::Result::ResyncRequired(_))
     ));
     if scenario == Scenario::Principal513 {
-        metadata::check_memberships(&coord2_channel, &source_route, w_deadline(), &ready_renew).await;
+        metadata::check_memberships(&coord2_channel, &source_route, w_deadline(), &ready_renew)
+            .await;
         drop((registry_client, denied_coord, coord1_client, coord2_client));
-        drop((worker_a1_client, worker_a2_client, worker_a3_client, worker_foreign_client,
-              worker_b_client, worker_c_client));
-        drop((worker_a1_channel, worker_a2_channel, worker_a3_channel, worker_foreign_channel,
-              worker_b_channel, worker_c_channel, coord1_channel, coord2_channel));
+        drop((
+            worker_a1_client,
+            worker_a2_client,
+            worker_a3_client,
+            worker_foreign_client,
+            worker_b_client,
+            worker_c_client,
+        ));
+        drop((
+            worker_a1_channel,
+            worker_a2_channel,
+            worker_a3_channel,
+            worker_foreign_channel,
+            worker_b_channel,
+            worker_c_channel,
+            coord1_channel,
+            coord2_channel,
+        ));
         drop((journal_admin, admin, source_client, admin_channel));
         serving.shutdown().await.unwrap();
         provider_stop.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), provider_task).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), provider_task)
+            .await
+            .unwrap()
+            .unwrap();
         return;
     }
     metadata::ready(&coord2_channel, &source_route, w_deadline(), &ready_renew).await;
     metadata::denied(&coord1_channel, &source_route, w_deadline()).await;
     metadata::denied(&worker_c_channel, &source_route, w_deadline()).await;
-    let last_binding = iceberg::create_bindings(&coord2_channel, coord2_leaf, &source_route, w_deadline()).await;
-    iceberg::verify(&coord2_channel, &source_route, w_deadline(), &ready_renew, last_binding).await;
+    let last_binding =
+        iceberg::create_bindings(&coord2_channel, coord2_leaf, &source_route, w_deadline()).await;
+    iceberg::verify(
+        &coord2_channel,
+        &source_route,
+        w_deadline(),
+        &ready_renew,
+        last_binding,
+    )
+    .await;
     iceberg::denied(&worker_c_channel, &source_route, w_deadline()).await;
 
     // Real generated Worker Registry List/Get/Watch on the same listener,
@@ -2038,7 +2161,9 @@ async fn exercise_listener(scenario: Scenario) {
             absolute_deadline: Some(wire_time(w_deadline())),
             max_members: Some(8),
             max_response_bytes: Some(1024 * 1024),
-            start: Some(wire::list_workers_request::Start::Fresh(wire::StartWorkerList {})),
+            start: Some(wire::list_workers_request::Start::Fresh(
+                wire::StartWorkerList {},
+            )),
             minimum_applied: None,
         })
         .await
@@ -2157,7 +2282,14 @@ async fn exercise_listener(scenario: Scenario) {
             last_sequence = sequence;
             let lease = event.lease.as_ref().expect("lease");
             assert_eq!(
-                lease.fence.as_ref().unwrap().identity.as_ref().unwrap().worker_id,
+                lease
+                    .fence
+                    .as_ref()
+                    .unwrap()
+                    .identity
+                    .as_ref()
+                    .unwrap()
+                    .worker_id,
                 "worker-a"
             );
             watched += 1;
@@ -2185,7 +2317,11 @@ async fn exercise_listener(scenario: Scenario) {
         .await
         .unwrap()
         .into_inner();
-    let tampered_watch = tampered_stream.message().await.unwrap().expect("watch response");
+    let tampered_watch = tampered_stream
+        .message()
+        .await
+        .unwrap()
+        .expect("watch response");
     assert!(matches!(
         tampered_watch.result,
         Some(wire::watch_workers_response::Result::ResyncRequired(_))
@@ -2240,7 +2376,10 @@ async fn exercise_listener(scenario: Scenario) {
     match self_retired.result {
         Some(wire::get_worker_response::Result::Observation(obs)) => match obs.value {
             Some(wire::worker_point_observation::Value::Member(m)) => {
-                assert_eq!(m.lease.as_ref().unwrap().fence, Some(wire_worker_fence(&fence_b)));
+                assert_eq!(
+                    m.lease.as_ref().unwrap().fence,
+                    Some(wire_worker_fence(&fence_b))
+                );
                 assert_eq!(m.lease.as_ref().unwrap().lifecycle, 4);
             }
             other => panic!("retired Worker self-read failed: {other:?}"),
@@ -2261,7 +2400,10 @@ async fn exercise_listener(scenario: Scenario) {
     match self_registered.result {
         Some(wire::get_worker_response::Result::Observation(obs)) => match obs.value {
             Some(wire::worker_point_observation::Value::Member(m)) => {
-                assert_eq!(m.lease.as_ref().unwrap().fence, Some(wire_worker_fence(&fence_c)));
+                assert_eq!(
+                    m.lease.as_ref().unwrap().fence,
+                    Some(wire_worker_fence(&fence_c))
+                );
                 assert_eq!(m.lease.as_ref().unwrap().lifecycle, 1);
             }
             other => panic!("non-Ready Worker self-read failed: {other:?}"),
@@ -2274,7 +2416,9 @@ async fn exercise_listener(scenario: Scenario) {
             absolute_deadline: Some(wire_time(w_deadline())),
             max_members: Some(1),
             max_response_bytes: Some(1024 * 1024),
-            start: Some(wire::list_workers_request::Start::Fresh(wire::StartWorkerList {})),
+            start: Some(wire::list_workers_request::Start::Fresh(
+                wire::StartWorkerList {},
+            )),
             minimum_applied: None,
         })
         .await
@@ -2295,7 +2439,11 @@ async fn exercise_listener(scenario: Scenario) {
         .await
         .unwrap()
         .into_inner();
-    let denied_watch = denied_watch_stream.message().await.unwrap().expect("watch response");
+    let denied_watch = denied_watch_stream
+        .message()
+        .await
+        .unwrap()
+        .expect("watch response");
     match denied_watch.result {
         Some(wire::watch_workers_response::Result::Unavailable(u)) => assert_eq!(u.reason, 4),
         other => panic!("Worker TLS Watch must be denied: {other:?}"),
@@ -2379,15 +2527,30 @@ async fn exercise_listener(scenario: Scenario) {
         w_deadline(),
     )
     .await;
-    assert!(report_accepted(&accepted), "Worker telemetry report rejected: {accepted:?}");
+    assert!(
+        report_accepted(&accepted),
+        "Worker telemetry report rejected: {accepted:?}"
+    );
     let read_a2 = observation(
-        worker_read_soft(&mut registry_client, &worker_route, "worker-a", w_deadline()).await,
+        worker_read_soft(
+            &mut registry_client,
+            &worker_route,
+            "worker-a",
+            w_deadline(),
+        )
+        .await,
     );
     assert_eq!(read_a2.worker_id, "worker-a");
-    assert_eq!(read_a2.lease.as_ref().unwrap().fence, Some(wire_worker_fence(&fence_a2)));
+    assert_eq!(
+        read_a2.lease.as_ref().unwrap().fence,
+        Some(wire_worker_fence(&fence_a2))
+    );
     assert_eq!(read_a2.lease.as_ref().unwrap().lifecycle, 2);
     assert_eq!(read_a2.sample, Some(sample_a2_seq1.clone()));
-    assert_eq!(read_a2.cut.as_ref().unwrap().applied, Some(applied_before.clone()));
+    assert_eq!(
+        read_a2.cut.as_ref().unwrap().applied,
+        Some(applied_before.clone())
+    );
     assert_eq!(
         read_a2.cut.as_ref().unwrap().expires_at,
         Some(wire_time(shift(advancing.current(), 5))),
@@ -2409,7 +2572,10 @@ async fn exercise_listener(scenario: Scenario) {
             assert_eq!(obs.cut.expect("cut").applied, Some(applied_before.clone()));
             match obs.value {
                 Some(wire::worker_point_observation::Value::Member(m)) => {
-                    assert_eq!(m.lease.as_ref().unwrap().fence, Some(wire_worker_fence(&fence_a2)))
+                    assert_eq!(
+                        m.lease.as_ref().unwrap().fence,
+                        Some(wire_worker_fence(&fence_a2))
+                    )
                 }
                 other => panic!("post-telemetry Coordinator GetWorker changed: {other:?}"),
             }
@@ -2430,7 +2596,16 @@ async fn exercise_listener(scenario: Scenario) {
         Some(wire::report_worker_soft_telemetry_response::Result::Unavailable(_))
     ));
     assert_eq!(
-        observation(worker_read_soft(&mut registry_client, &worker_route, "worker-a", w_deadline()).await).sample,
+        observation(
+            worker_read_soft(
+                &mut registry_client,
+                &worker_route,
+                "worker-a",
+                w_deadline()
+            )
+            .await
+        )
+        .sample,
         Some(sample_a2_seq1.clone())
     );
     let sample_a2_seq2 = wire_soft_sample(2, 8192);
@@ -2444,7 +2619,16 @@ async fn exercise_listener(scenario: Scenario) {
     .await;
     assert!(report_accepted(&accepted));
     assert_eq!(
-        observation(worker_read_soft(&mut registry_client, &worker_route, "worker-a", w_deadline()).await).sample,
+        observation(
+            worker_read_soft(
+                &mut registry_client,
+                &worker_route,
+                "worker-a",
+                w_deadline()
+            )
+            .await
+        )
+        .sample,
         Some(sample_a2_seq2.clone())
     );
     // Negative authorization: wrong fence, foreign admission domain, stale
@@ -2503,13 +2687,25 @@ async fn exercise_listener(scenario: Scenario) {
     assert_eq!(report_reason(&coordinator_report), 4);
     assert_eq!(
         read_unavailable_reason(
-            &worker_read_soft(&mut worker_a2_client, &worker_route, "worker-b", w_deadline()).await
+            &worker_read_soft(
+                &mut worker_a2_client,
+                &worker_route,
+                "worker-b",
+                w_deadline()
+            )
+            .await
         ),
         4
     );
     assert_eq!(
         read_unavailable_reason(
-            &worker_read_soft(&mut worker_a2_client, &worker_route, "worker-a", w_deadline()).await
+            &worker_read_soft(
+                &mut worker_a2_client,
+                &worker_route,
+                "worker-a",
+                w_deadline()
+            )
+            .await
         ),
         4
     );
@@ -2524,7 +2720,9 @@ async fn exercise_listener(scenario: Scenario) {
             ..wire_soft_sample(7, 1024)
         },
         wire::WorkerSoftTelemetry {
-            cached_file_paths: (0..256).map(|i| format!("{i:02}-{}", "x".repeat(180))).collect(),
+            cached_file_paths: (0..256)
+                .map(|i| format!("{i:02}-{}", "x".repeat(180)))
+                .collect(),
             ..wire_soft_sample(7, 1024)
         },
         wire_soft_sample(0, 1024),
@@ -2541,7 +2739,16 @@ async fn exercise_listener(scenario: Scenario) {
         assert_eq!(rejected.code(), Code::InvalidArgument);
     }
     assert_eq!(
-        observation(worker_read_soft(&mut registry_client, &worker_route, "worker-a", w_deadline()).await).sample,
+        observation(
+            worker_read_soft(
+                &mut registry_client,
+                &worker_route,
+                "worker-a",
+                w_deadline()
+            )
+            .await
+        )
+        .sample,
         Some(sample_a2_seq2.clone())
     );
     // Replacement process reads exact predecessor fence, then removes the old
@@ -2564,7 +2771,12 @@ async fn exercise_listener(scenario: Scenario) {
     let a3_member = worker_member(&a3_register);
     let fence_a3 = member_fence(a3_member);
     assert_eq!(fence_a3.generation, 3);
-    let a3_registration_revision = a3_member.lease.as_ref().unwrap().registration_revision.unwrap();
+    let a3_registration_revision = a3_member
+        .lease
+        .as_ref()
+        .unwrap()
+        .registration_revision
+        .unwrap();
     let a3_record_sha: [u8; 32] = a3_member
         .lease
         .as_ref()
@@ -2574,7 +2786,13 @@ async fn exercise_listener(scenario: Scenario) {
         .try_into()
         .unwrap();
     assert_absent(
-        worker_read_soft(&mut registry_client, &worker_route, "worker-a", w_deadline()).await,
+        worker_read_soft(
+            &mut registry_client,
+            &worker_route,
+            "worker-a",
+            w_deadline(),
+        )
+        .await,
         "worker-a",
     );
     let a3_ready = worker_mutate(
@@ -2591,9 +2809,18 @@ async fn exercise_listener(scenario: Scenario) {
         w_deadline(),
     )
     .await;
-    assert_eq!(worker_member(&a3_ready).lease.as_ref().unwrap().lifecycle, 2);
+    assert_eq!(
+        worker_member(&a3_ready).lease.as_ref().unwrap().lifecycle,
+        2
+    );
     assert_absent(
-        worker_read_soft(&mut registry_client, &worker_route, "worker-a", w_deadline()).await,
+        worker_read_soft(
+            &mut registry_client,
+            &worker_route,
+            "worker-a",
+            w_deadline(),
+        )
+        .await,
         "worker-a",
     );
     let sample_a3 = wire_soft_sample(1, 2048);
@@ -2607,9 +2834,18 @@ async fn exercise_listener(scenario: Scenario) {
     .await;
     assert!(report_accepted(&accepted));
     let read_a3 = observation(
-        worker_read_soft(&mut registry_client, &worker_route, "worker-a", w_deadline()).await,
+        worker_read_soft(
+            &mut registry_client,
+            &worker_route,
+            "worker-a",
+            w_deadline(),
+        )
+        .await,
     );
-    assert_eq!(read_a3.lease.as_ref().unwrap().fence, Some(wire_worker_fence(&fence_a3)));
+    assert_eq!(
+        read_a3.lease.as_ref().unwrap().fence,
+        Some(wire_worker_fence(&fence_a3))
+    );
     assert_eq!(read_a3.sample, Some(sample_a3.clone()));
     // Revocation of the enrolled Worker certificate denies the next report.
     let a3_revision = enrollment_revisions[&worker_a3_leaf];
@@ -2648,7 +2884,12 @@ async fn exercise_listener(scenario: Scenario) {
     assert_eq!(report_reason(&revoked_report), 4);
     // Ready worker-c reports on its short lease, then real expiry removes it.
     let c_member = worker_member(&c_register);
-    let c_registration_revision = c_member.lease.as_ref().unwrap().registration_revision.unwrap();
+    let c_registration_revision = c_member
+        .lease
+        .as_ref()
+        .unwrap()
+        .registration_revision
+        .unwrap();
     let c_record_sha: [u8; 32] = c_member
         .lease
         .as_ref()
@@ -2682,35 +2923,96 @@ async fn exercise_listener(scenario: Scenario) {
     )
     .await;
     assert!(report_accepted(&accepted));
-    let read_c = observation(worker_read_soft(&mut registry_client, &worker_route, "worker-c", w_deadline()).await);
+    let read_c = observation(
+        worker_read_soft(
+            &mut registry_client,
+            &worker_route,
+            "worker-c",
+            w_deadline(),
+        )
+        .await,
+    );
     assert_eq!(read_c.sample, Some(sample_c.clone()));
     let original_expiry = read_c.lease.unwrap().committed_expires_at.unwrap();
     assert_eq!(read_c.cut.unwrap().expires_at.unwrap(), original_expiry);
     worker_publication_boundaries(
-        &worker_group.upgrade().unwrap(), &worker_route, &fence_c,
-        worker_c_leaf, coord2_leaf, advancing.current(),
-    ).await;
+        &worker_group.upgrade().unwrap(),
+        &worker_route,
+        &fence_c,
+        worker_c_leaf,
+        coord2_leaf,
+        advancing.current(),
+    )
+    .await;
     // The same Ready fence renews from 1.5s to 3s. The old sample still
     // expires at 1.5s even though the committed Worker lease is now longer.
     let renewed = worker_mutate(
-        &mut worker_c_client, false, &worker_route, b"w-c-renew", &w_c,
-        WorkerAction::Renew { expected: fence_c.clone(), lease_millis: 3000 },
+        &mut worker_c_client,
+        false,
+        &worker_route,
+        b"w-c-renew",
+        &w_c,
+        WorkerAction::Renew {
+            expected: fence_c.clone(),
+            lease_millis: 3000,
+        },
         w_deadline(),
-    ).await;
+    )
+    .await;
     let renewed_expiry = wire_time(shift(advancing.current(), 3));
-    assert_eq!(worker_member(&renewed).lease.as_ref().unwrap().committed_expires_at, Some(renewed_expiry));
-    let retained = observation(worker_read_soft(&mut registry_client, &worker_route, "worker-c", w_deadline()).await);
+    assert_eq!(
+        worker_member(&renewed)
+            .lease
+            .as_ref()
+            .unwrap()
+            .committed_expires_at,
+        Some(renewed_expiry)
+    );
+    let retained = observation(
+        worker_read_soft(
+            &mut registry_client,
+            &worker_route,
+            "worker-c",
+            w_deadline(),
+        )
+        .await,
+    );
     assert_eq!(retained.sample, Some(sample_c));
-    assert_eq!(retained.lease.unwrap().committed_expires_at, Some(renewed_expiry));
+    assert_eq!(
+        retained.lease.unwrap().committed_expires_at,
+        Some(renewed_expiry)
+    );
     assert_eq!(retained.cut.unwrap().expires_at, Some(original_expiry));
     advancing.set_offset(2);
-    assert_absent(worker_read_soft(&mut registry_client, &worker_route, "worker-c", w_deadline()).await, "worker-c");
+    assert_absent(
+        worker_read_soft(
+            &mut registry_client,
+            &worker_route,
+            "worker-c",
+            w_deadline(),
+        )
+        .await,
+        "worker-c",
+    );
     let fresh = wire_soft_sample(2, 1024);
     let accepted = worker_report_soft(
-        &mut worker_c_client, &worker_route, &fence_c, fresh.clone(), w_deadline(),
-    ).await;
+        &mut worker_c_client,
+        &worker_route,
+        &fence_c,
+        fresh.clone(),
+        w_deadline(),
+    )
+    .await;
     assert!(report_accepted(&accepted));
-    let observed = observation(worker_read_soft(&mut registry_client, &worker_route, "worker-c", w_deadline()).await);
+    let observed = observation(
+        worker_read_soft(
+            &mut registry_client,
+            &worker_route,
+            "worker-c",
+            w_deadline(),
+        )
+        .await,
+    );
     assert_eq!(observed.sample, Some(fresh));
     assert_eq!(observed.cut.unwrap().expires_at, Some(renewed_expiry));
     // At 5s the renewed lease has also expired while the root floor is live.
@@ -2746,7 +3048,13 @@ async fn exercise_listener(scenario: Scenario) {
         Some(wire::report_worker_soft_telemetry_response::Result::Unavailable(_))
     ));
     assert_absent(
-        worker_read_soft(&mut registry_client, &worker_route, "worker-c", w_deadline()).await,
+        worker_read_soft(
+            &mut registry_client,
+            &worker_route,
+            "worker-c",
+            w_deadline(),
+        )
+        .await,
         "worker-c",
     );
 
@@ -2760,28 +3068,33 @@ async fn exercise_listener(scenario: Scenario) {
     let execution_route_live = execution_route.clone();
     let execution_id = "live-task-window-execution";
     let tw_deadline = || shift(clock.now().unwrap(), 20);
-    let acquire_anchor = |operation: &[u8], deadline: InstantValue| {
-        ExecutionOwnerIntent {
-            operation_id: operation.to_vec(),
-            execution_id: execution_id.into(),
-            owner: fence2.clone(),
-            absolute_deadline: deadline,
-            action: ExecutionAction::AcquireFresh { lease_millis: 60_000 },
-        }
+    let acquire_anchor = |operation: &[u8], deadline: InstantValue| ExecutionOwnerIntent {
+        operation_id: operation.to_vec(),
+        execution_id: execution_id.into(),
+        owner: fence2.clone(),
+        absolute_deadline: deadline,
+        action: ExecutionAction::AcquireFresh {
+            lease_millis: 60_000,
+        },
     };
     let anchor_intent = acquire_anchor(b"tw-anchor-acquire", tw_deadline());
     let anchor_reply = execution_client
-        .mutate_execution_owner(live_execution_owner_request(&execution_route_live, &anchor_intent))
+        .mutate_execution_owner(live_execution_owner_request(
+            &execution_route_live,
+            &anchor_intent,
+        ))
         .await
         .unwrap()
         .into_inner();
     let anchor = match anchor_reply.result {
-        Some(wire::execution_owner_mutation_response::Result::Receipt(receipt)) => match receipt.outcome {
-            Some(wire::execution_owner_mutation_receipt::Outcome::Anchor(ownership)) => {
-                ownership.anchor.expect("live execution anchor")
+        Some(wire::execution_owner_mutation_response::Result::Receipt(receipt)) => {
+            match receipt.outcome {
+                Some(wire::execution_owner_mutation_receipt::Outcome::Anchor(ownership)) => {
+                    ownership.anchor.expect("live execution anchor")
+                }
+                other => panic!("live execution anchor outcome differs: {other:?}"),
             }
-            other => panic!("live execution anchor outcome differs: {other:?}"),
-        },
+        }
         other => panic!("live execution anchor failed: {other:?}"),
     };
     let owner_fence = live_owner_fence(&anchor);
@@ -2797,7 +3110,14 @@ async fn exercise_listener(scenario: Scenario) {
         identity: live_window.clone(),
         owner: fence2.clone(),
         absolute_deadline: tw_deadline(),
-        action: live_open_action(&execution_route_live, &owner_fence, 4, 4, 8, shift(clock.now().unwrap(), 60)),
+        action: live_open_action(
+            &execution_route_live,
+            &owner_fence,
+            4,
+            4,
+            8,
+            shift(clock.now().unwrap(), 60),
+        ),
     };
     let opened = live_window_mutate(&mut task_client, &execution_route_live, &open_intent)
         .await
@@ -2812,14 +3132,20 @@ async fn exercise_listener(scenario: Scenario) {
             owner: fence2.clone(),
             absolute_deadline: tw_deadline(),
             action: live_reserve_action(
-                &owner_fence, slot, TaskWindowSinkContract::ExternalWrites,
-                live_attempt_id(slot), 1,
+                &owner_fence,
+                slot,
+                TaskWindowSinkContract::ExternalWrites,
+                live_attempt_id(slot),
+                1,
             ),
         };
         let receipt = live_window_mutate(&mut task_client, &execution_route_live, &reserve)
             .await
             .expect("live TaskWindow reserve");
-        assert!(matches!(receipt.outcome, Some(wire::task_window_mutation_receipt::Outcome::Reserved(_))));
+        assert!(matches!(
+            receipt.outcome,
+            Some(wire::task_window_mutation_receipt::Outcome::Reserved(_))
+        ));
     }
     for slot in [2u32, 0, 3, 1] {
         let dispatch = TaskWindowIntent {
@@ -2832,7 +3158,10 @@ async fn exercise_listener(scenario: Scenario) {
         let receipt = live_window_mutate(&mut task_client, &execution_route_live, &dispatch)
             .await
             .expect("live TaskWindow dispatch");
-        assert!(matches!(receipt.outcome, Some(wire::task_window_mutation_receipt::Outcome::Dispatched(_))));
+        assert!(matches!(
+            receipt.outcome,
+            Some(wire::task_window_mutation_receipt::Outcome::Dispatched(_))
+        ));
     }
     // Out-of-order completion of slot 2: max index 2 cannot advance frontier.
     let complete_slot2 = TaskWindowIntent {
@@ -2841,15 +3170,22 @@ async fn exercise_listener(scenario: Scenario) {
         owner: fence2.clone(),
         absolute_deadline: tw_deadline(),
         action: live_complete_action(
-            &live_window, &owner_fence, 2, 1, live_attempt_id(2),
-            TaskWindowOutcome::Finished, vec![wire_interval(2, 2)],
-            TaskWindowDrainState::Drained, Some(1),
+            &live_window,
+            &owner_fence,
+            2,
+            1,
+            live_attempt_id(2),
+            TaskWindowOutcome::Finished,
+            vec![wire_interval(2, 2)],
+            TaskWindowDrainState::Drained,
+            Some(1),
             Some(live_window_manifest("task-window/live-output-2")),
         ),
     };
-    let first_complete = live_window_mutate(&mut task_client, &execution_route_live, &complete_slot2)
-        .await
-        .expect("live TaskWindow complete slot 2");
+    let first_complete =
+        live_window_mutate(&mut task_client, &execution_route_live, &complete_slot2)
+            .await
+            .expect("live TaskWindow complete slot 2");
     assert_eq!(first_complete.state, 1);
     assert_eq!(first_complete.confirmed_frontier, Some(0));
     assert_eq!(first_complete.released, Some(false));
@@ -2859,7 +3195,9 @@ async fn exercise_listener(scenario: Scenario) {
         ..complete_slot2.clone()
     };
     assert_eq!(
-        live_window_mutate(&mut task_client, &execution_route_live, &duplicate).await.unwrap_err(),
+        live_window_mutate(&mut task_client, &execution_route_live, &duplicate)
+            .await
+            .unwrap_err(),
         3
     );
     let overlap = TaskWindowIntent {
@@ -2868,14 +3206,22 @@ async fn exercise_listener(scenario: Scenario) {
         owner: fence2.clone(),
         absolute_deadline: tw_deadline(),
         action: live_complete_action(
-            &live_window, &owner_fence, 0, 1, live_attempt_id(0),
-            TaskWindowOutcome::Finished, vec![wire_interval(0, 2)],
-            TaskWindowDrainState::Drained, Some(1),
+            &live_window,
+            &owner_fence,
+            0,
+            1,
+            live_attempt_id(0),
+            TaskWindowOutcome::Finished,
+            vec![wire_interval(0, 2)],
+            TaskWindowDrainState::Drained,
+            Some(1),
             Some(live_window_manifest("task-window/live-output-0")),
         ),
     };
     assert_eq!(
-        live_window_mutate(&mut task_client, &execution_route_live, &overlap).await.unwrap_err(),
+        live_window_mutate(&mut task_client, &execution_route_live, &overlap)
+            .await
+            .unwrap_err(),
         3
     );
     // Slot 0 advances the strict prefix to 1; slot 3 blocks on the hole at 1.
@@ -2886,10 +3232,18 @@ async fn exercise_listener(scenario: Scenario) {
             owner: fence2.clone(),
             absolute_deadline: tw_deadline(),
             action: live_complete_action(
-                &live_window, &owner_fence, slot, 1, live_attempt_id(slot),
-                TaskWindowOutcome::Finished, vec![wire_interval(slot, slot)],
-                TaskWindowDrainState::Drained, Some(1),
-                Some(live_window_manifest(&format!("task-window/live-output-{slot}"))),
+                &live_window,
+                &owner_fence,
+                slot,
+                1,
+                live_attempt_id(slot),
+                TaskWindowOutcome::Finished,
+                vec![wire_interval(slot, slot)],
+                TaskWindowDrainState::Drained,
+                Some(1),
+                Some(live_window_manifest(&format!(
+                    "task-window/live-output-{slot}"
+                ))),
             ),
         };
         let receipt = live_window_mutate(&mut task_client, &execution_route_live, &complete)
@@ -2899,9 +3253,14 @@ async fn exercise_listener(scenario: Scenario) {
         assert_eq!(receipt.state, expected_state);
     }
     let window_deadline = || shift(SystemReadClock::default().now().unwrap(), 30);
-    let hole = live_window_read(&mut task_client, &execution_route_live, &live_window, window_deadline())
-        .await
-        .expect("live TaskWindow read hole");
+    let hole = live_window_read(
+        &mut task_client,
+        &execution_route_live,
+        &live_window,
+        window_deadline(),
+    )
+    .await
+    .expect("live TaskWindow read hole");
     assert_eq!(hole.confirmed_frontier, Some(1));
     assert_eq!(hole.state, 1);
     let hole_bits: u64 = u64::from_be_bytes(hole.coverage_bitmap.clone().try_into().unwrap());
@@ -2913,9 +3272,15 @@ async fn exercise_listener(scenario: Scenario) {
         owner: fence2.clone(),
         absolute_deadline: tw_deadline(),
         action: live_complete_action(
-            &live_window, &owner_fence, 1, 1, live_attempt_id(1),
-            TaskWindowOutcome::Finished, vec![wire_interval(1, 1)],
-            TaskWindowDrainState::Drained, Some(1),
+            &live_window,
+            &owner_fence,
+            1,
+            1,
+            live_attempt_id(1),
+            TaskWindowOutcome::Finished,
+            vec![wire_interval(1, 1)],
+            TaskWindowDrainState::Drained,
+            Some(1),
             Some(live_window_manifest("task-window/live-output-1")),
         ),
     };
@@ -2937,17 +3302,34 @@ async fn exercise_listener(scenario: Scenario) {
         identity: cancel_window.clone(),
         owner: fence2.clone(),
         absolute_deadline: tw_deadline(),
-        action: live_open_action(&execution_route_live, &owner_fence, 2, 2, 4, shift(clock.now().unwrap(), 60)),
+        action: live_open_action(
+            &execution_route_live,
+            &owner_fence,
+            2,
+            2,
+            4,
+            shift(clock.now().unwrap(), 60),
+        ),
     };
-    live_window_mutate(&mut task_client, &execution_route_live, &cancel_open).await.unwrap();
+    live_window_mutate(&mut task_client, &execution_route_live, &cancel_open)
+        .await
+        .unwrap();
     let reserve_c = TaskWindowIntent {
         operation_id: b"live-cancel-reserve".to_vec(),
         identity: cancel_window.clone(),
         owner: fence2.clone(),
         absolute_deadline: tw_deadline(),
-        action: live_reserve_action(&owner_fence, 0, TaskWindowSinkContract::ExternalWrites, [0x51; 16], 1),
+        action: live_reserve_action(
+            &owner_fence,
+            0,
+            TaskWindowSinkContract::ExternalWrites,
+            [0x51; 16],
+            1,
+        ),
     };
-    live_window_mutate(&mut task_client, &execution_route_live, &reserve_c).await.unwrap();
+    live_window_mutate(&mut task_client, &execution_route_live, &reserve_c)
+        .await
+        .unwrap();
     let replace_c = TaskWindowIntent {
         operation_id: b"live-cancel-replace".to_vec(),
         identity: cancel_window.clone(),
@@ -2966,7 +3348,10 @@ async fn exercise_listener(scenario: Scenario) {
     let replaced = live_window_mutate(&mut task_client, &execution_route_live, &replace_c)
         .await
         .expect("live never-dispatched replacement");
-    assert!(matches!(replaced.outcome, Some(wire::task_window_mutation_receipt::Outcome::Replaced(_))));
+    assert!(matches!(
+        replaced.outcome,
+        Some(wire::task_window_mutation_receipt::Outcome::Replaced(_))
+    ));
     let dispatch_c = TaskWindowIntent {
         operation_id: b"live-cancel-dispatch".to_vec(),
         identity: cancel_window.clone(),
@@ -2974,7 +3359,9 @@ async fn exercise_listener(scenario: Scenario) {
         absolute_deadline: tw_deadline(),
         action: live_dispatch_action(&owner_fence, 0, 2, [0x52; 16]),
     };
-    live_window_mutate(&mut task_client, &execution_route_live, &dispatch_c).await.unwrap();
+    live_window_mutate(&mut task_client, &execution_route_live, &dispatch_c)
+        .await
+        .unwrap();
     let cancel_unproven = TaskWindowIntent {
         operation_id: b"live-cancel-unproven".to_vec(),
         identity: cancel_window.clone(),
@@ -2992,7 +3379,9 @@ async fn exercise_listener(scenario: Scenario) {
         },
     };
     assert_eq!(
-        live_window_mutate(&mut task_client, &execution_route_live, &cancel_unproven).await.unwrap_err(),
+        live_window_mutate(&mut task_client, &execution_route_live, &cancel_unproven)
+            .await
+            .unwrap_err(),
         8
     );
     let cancel_wrong_request = TaskWindowIntent {
@@ -3012,7 +3401,13 @@ async fn exercise_listener(scenario: Scenario) {
         },
     };
     assert_eq!(
-        live_window_mutate(&mut task_client, &execution_route_live, &cancel_wrong_request).await.unwrap_err(),
+        live_window_mutate(
+            &mut task_client,
+            &execution_route_live,
+            &cancel_wrong_request
+        )
+        .await
+        .unwrap_err(),
         3
     );
     let cancel_proven = TaskWindowIntent {
@@ -3045,7 +3440,11 @@ async fn exercise_listener(scenario: Scenario) {
     match mutate_root(
         &mut admin,
         enroll(
-            coord3_leaf, 1, "coordinator-b", "inc-three", None,
+            coord3_leaf,
+            1,
+            "coordinator-b",
+            "inc-three",
+            None,
             coord_scopes.clone(),
             b"enroll-coord-3",
             admin_rev,
@@ -3060,7 +3459,8 @@ async fn exercise_listener(scenario: Scenario) {
     }
     let coord3_rev = read_enrollment(&mut coord3_client, &coord_route, w_deadline())
         .await
-        .enrollment_revision.unwrap();
+        .enrollment_revision
+        .unwrap();
     let coord3_registration = CoordinatorRegistration {
         identity: CoordinatorIdentity {
             coordinator_id: "coordinator-b".into(),
@@ -3073,9 +3473,16 @@ async fn exercise_listener(scenario: Scenario) {
     let (action, wire_action) = coord_register(coord3_registration, None, 60_000);
     let register3 = coord_receipt(
         coord_mutate(
-            &mut coord3_client, &coord_route, coord3_leaf, coord3_rev,
-            b"coord3-register", w_deadline(), action, wire_action,
-        ).await,
+            &mut coord3_client,
+            &coord_route,
+            coord3_leaf,
+            coord3_rev,
+            b"coord3-register",
+            w_deadline(),
+            action,
+            wire_action,
+        )
+        .await,
     );
     let fence3 = fence_from_wire(register3.fence.as_ref().unwrap());
     let baseline_reply3 = coord3_client
@@ -3085,30 +3492,44 @@ async fn exercise_listener(scenario: Scenario) {
             absolute_deadline: Some(wire_time(w_deadline())),
             max_page_records: Some(16),
             max_response_bytes: Some(1024 * 1024),
-            start: Some(wire::read_coordinator_catalog_baseline_request::Start::Fresh(
-                wire::StartWorkerList {},
-            )),
+            start: Some(
+                wire::read_coordinator_catalog_baseline_request::Start::Fresh(
+                    wire::StartWorkerList {},
+                ),
+            ),
         })
         .await
         .unwrap()
         .into_inner();
     let complete3 = match baseline_reply3.result {
-        Some(wire::read_coordinator_catalog_baseline_response::Result::Page(page)) => match page.continuation {
-            Some(wire::coordinator_catalog_baseline_page::Continuation::Complete(c)) => c,
-            other => panic!("coord3 baseline did not complete: {other:?}"),
-        },
+        Some(wire::read_coordinator_catalog_baseline_response::Result::Page(page)) => {
+            match page.continuation {
+                Some(wire::coordinator_catalog_baseline_page::Continuation::Complete(c)) => c,
+                other => panic!("coord3 baseline did not complete: {other:?}"),
+            }
+        }
         other => panic!("coord3 baseline failed: {other:?}"),
     };
     let baseline3_wire = complete3.baseline.clone().expect("baseline");
     let baseline3 = baseline_from_wire(&baseline3_wire);
     let (action, wire_action) = coord_mark_ready(
-        fence3.clone(), baseline3, baseline3_wire, complete3.completed_seal.clone(),
+        fence3.clone(),
+        baseline3,
+        baseline3_wire,
+        complete3.completed_seal.clone(),
     );
     let ready3 = coord_receipt(
         coord_mutate(
-            &mut coord3_client, &coord_route, coord3_leaf, coord3_rev,
-            b"coord3-ready", w_deadline(), action, wire_action,
-        ).await,
+            &mut coord3_client,
+            &coord_route,
+            coord3_leaf,
+            coord3_rev,
+            b"coord3-ready",
+            w_deadline(),
+            action,
+            wire_action,
+        )
+        .await,
     );
     assert_eq!(ready3.lifecycle, 2);
     advancing.set_offset(6);
@@ -3121,11 +3542,17 @@ async fn exercise_listener(scenario: Scenario) {
         action: ExecutionAction::YieldOwned,
     };
     let yield_reply = execution_client
-        .mutate_execution_owner(live_execution_owner_request(&execution_route_live, &yield_intent))
+        .mutate_execution_owner(live_execution_owner_request(
+            &execution_route_live,
+            &yield_intent,
+        ))
         .await
         .unwrap()
         .into_inner();
-    assert!(matches!(yield_reply.result, Some(wire::execution_owner_mutation_response::Result::Receipt(_))));
+    assert!(matches!(
+        yield_reply.result,
+        Some(wire::execution_owner_mutation_response::Result::Receipt(_))
+    ));
     let ownership_reply = execution_client
         .read_execution_ownership(wire::ReadExecutionOwnershipRequest {
             route: Some(wire_route(&execution_route_live)),
@@ -3136,13 +3563,15 @@ async fn exercise_listener(scenario: Scenario) {
         .unwrap()
         .into_inner();
     let (old_anchor, old_version) = match ownership_reply.result {
-        Some(wire::read_execution_ownership_response::Result::Observation(observation)) => match observation.value {
-            Some(wire::execution_ownership_observation::Value::Owner(owner)) => (
-                owner.anchor.expect("old live anchor"),
-                owner.version.expect("old live anchor version"),
-            ),
-            other => panic!("old execution ownership differs: {other:?}"),
-        },
+        Some(wire::read_execution_ownership_response::Result::Observation(observation)) => {
+            match observation.value {
+                Some(wire::execution_ownership_observation::Value::Owner(owner)) => (
+                    owner.anchor.expect("old live anchor"),
+                    owner.version.expect("old live anchor version"),
+                ),
+                other => panic!("old execution ownership differs: {other:?}"),
+            }
+        }
         other => panic!("old execution ownership read failed: {other:?}"),
     };
     let replace_deadline = tw_deadline();
@@ -3163,17 +3592,22 @@ async fn exercise_listener(scenario: Scenario) {
     };
     let mut execution3_client = ExecutionClient::new(coord3_channel.clone());
     let replaced_anchor_reply = execution3_client
-        .mutate_execution_owner(live_execution_owner_request(&execution_route_live, &replace_intent))
+        .mutate_execution_owner(live_execution_owner_request(
+            &execution_route_live,
+            &replace_intent,
+        ))
         .await
         .unwrap()
         .into_inner();
     let new_anchor = match replaced_anchor_reply.result {
-        Some(wire::execution_owner_mutation_response::Result::Receipt(receipt)) => match receipt.outcome {
-            Some(wire::execution_owner_mutation_receipt::Outcome::Anchor(ownership)) => {
-                ownership.anchor.expect("new live execution anchor")
+        Some(wire::execution_owner_mutation_response::Result::Receipt(receipt)) => {
+            match receipt.outcome {
+                Some(wire::execution_owner_mutation_receipt::Outcome::Anchor(ownership)) => {
+                    ownership.anchor.expect("new live execution anchor")
+                }
+                other => panic!("new anchor outcome differs: {other:?}"),
             }
-            other => panic!("new anchor outcome differs: {other:?}"),
-        },
+        }
         other => panic!("new anchor replace failed: {other:?}"),
     };
     let new_owner_fence = live_owner_fence(&new_anchor);
@@ -3199,10 +3633,19 @@ async fn exercise_listener(scenario: Scenario) {
         },
         owner: fence3.clone(),
         absolute_deadline: tw_deadline(),
-        action: live_open_action(&execution_route_live, &owner_fence, 1, 1, 2, shift(clock.now().unwrap(), 60)),
+        action: live_open_action(
+            &execution_route_live,
+            &owner_fence,
+            1,
+            1,
+            2,
+            shift(clock.now().unwrap(), 60),
+        ),
     };
     assert_eq!(
-        live_window_mutate(&mut task_client3, &execution_route_live, &stale_old_owner).await.unwrap_err(),
+        live_window_mutate(&mut task_client3, &execution_route_live, &stale_old_owner)
+            .await
+            .unwrap_err(),
         5
     );
     let after_change = TaskWindowIdentity {
@@ -3215,7 +3658,14 @@ async fn exercise_listener(scenario: Scenario) {
         identity: after_change.clone(),
         owner: fence3.clone(),
         absolute_deadline: tw_deadline(),
-        action: live_open_action(&execution_route_live, &new_owner_fence, 2, 2, 4, shift(clock.now().unwrap(), 60)),
+        action: live_open_action(
+            &execution_route_live,
+            &new_owner_fence,
+            2,
+            2,
+            4,
+            shift(clock.now().unwrap(), 60),
+        ),
     };
     live_window_mutate(&mut task_client3, &execution_route_live, &open_after)
         .await
@@ -3225,9 +3675,17 @@ async fn exercise_listener(scenario: Scenario) {
         identity: after_change.clone(),
         owner: fence3.clone(),
         absolute_deadline: tw_deadline(),
-        action: live_reserve_action(&new_owner_fence, 0, TaskWindowSinkContract::PureIdempotent, live_attempt_id(0), 1),
+        action: live_reserve_action(
+            &new_owner_fence,
+            0,
+            TaskWindowSinkContract::PureIdempotent,
+            live_attempt_id(0),
+            1,
+        ),
     };
-    live_window_mutate(&mut task_client3, &execution_route_live, &reserve_after).await.unwrap();
+    live_window_mutate(&mut task_client3, &execution_route_live, &reserve_after)
+        .await
+        .unwrap();
     let dispatch_after = TaskWindowIntent {
         operation_id: b"live-dispatch-after-coordinator".to_vec(),
         identity: after_change.clone(),
@@ -3235,27 +3693,41 @@ async fn exercise_listener(scenario: Scenario) {
         absolute_deadline: tw_deadline(),
         action: live_dispatch_action(&new_owner_fence, 0, 1, live_attempt_id(0)),
     };
-    live_window_mutate(&mut task_client3, &execution_route_live, &dispatch_after).await.unwrap();
+    live_window_mutate(&mut task_client3, &execution_route_live, &dispatch_after)
+        .await
+        .unwrap();
     let complete_after = TaskWindowIntent {
         operation_id: b"live-complete-after-coordinator".to_vec(),
         identity: after_change.clone(),
         owner: fence3.clone(),
         absolute_deadline: tw_deadline(),
         action: live_complete_action(
-            &after_change, &new_owner_fence, 0, 1, live_attempt_id(0),
-            TaskWindowOutcome::Finished, vec![wire_interval(0, 0)],
-            TaskWindowDrainState::Drained, Some(1),
+            &after_change,
+            &new_owner_fence,
+            0,
+            1,
+            live_attempt_id(0),
+            TaskWindowOutcome::Finished,
+            vec![wire_interval(0, 0)],
+            TaskWindowDrainState::Drained,
+            Some(1),
             Some(live_window_manifest("task-window/live-after-output")),
         ),
     };
-    let after_receipt = live_window_mutate(&mut task_client3, &execution_route_live, &complete_after)
-        .await
-        .expect("complete after coordinator change");
+    let after_receipt =
+        live_window_mutate(&mut task_client3, &execution_route_live, &complete_after)
+            .await
+            .expect("complete after coordinator change");
     assert_eq!(after_receipt.state, 1);
     assert_eq!(after_receipt.confirmed_frontier, Some(1));
-    let before_restart = live_window_read(&mut task_client3, &execution_route_live, &after_change, window_deadline())
-        .await
-        .expect("read before restart");
+    let before_restart = live_window_read(
+        &mut task_client3,
+        &execution_route_live,
+        &after_change,
+        window_deadline(),
+    )
+    .await
+    .expect("read before restart");
     assert_eq!(before_restart.confirmed_frontier, Some(1));
     assert_eq!(before_restart.state, 1);
 
@@ -3291,8 +3763,12 @@ async fn exercise_listener(scenario: Scenario) {
         .unwrap();
     let restarted_current = Arc::new(LocalRootAuthority::new(clock.clone()));
     let restarted_host = runtime::start_existing_root(
-        restarted_config, GROUP, b"proc-0", restarted_current,
-        crypto.clone(), clock.clone(),
+        restarted_config,
+        GROUP,
+        b"proc-0",
+        restarted_current,
+        crypto.clone(),
+        clock.clone(),
     )
     .await
     .expect("restart existing production root host");
@@ -3307,14 +3783,29 @@ async fn exercise_listener(scenario: Scenario) {
         .expect("restart production user listener");
     let restarted_channel = mtls_channel(dir, user_addr, "coord-3").await;
     metadata::ready(&restarted_channel, &source_route, w_deadline(), &ready3).await;
-    iceberg::verify(&restarted_channel, &source_route, w_deadline(), &ready3, last_binding).await;
+    iceberg::verify(
+        &restarted_channel,
+        &source_route,
+        w_deadline(),
+        &ready3,
+        last_binding,
+    )
+    .await;
     let mut task_client_restarted = TaskWindowClient::new(restarted_channel.clone());
-    let after_restart = live_window_read(&mut task_client_restarted, &execution_route_live, &after_change, window_deadline())
-        .await
-        .expect("read after restart");
+    let after_restart = live_window_read(
+        &mut task_client_restarted,
+        &execution_route_live,
+        &after_change,
+        window_deadline(),
+    )
+    .await
+    .expect("read after restart");
     assert_eq!(after_restart.confirmed_frontier, Some(1));
     assert_eq!(after_restart.state, before_restart.state);
-    assert_eq!(after_restart.coverage_bitmap, before_restart.coverage_bitmap);
+    assert_eq!(
+        after_restart.coverage_bitmap,
+        before_restart.coverage_bitmap
+    );
     assert_eq!(after_restart.credits_used, before_restart.credits_used);
     let resolve_restarted = task_client_restarted
         .resolve_task_window(wire::ResolveTaskWindowRequest {
@@ -3340,7 +3831,14 @@ async fn exercise_listener(scenario: Scenario) {
     assert!(expires_in > advancing.offset() + 2);
     advancing.set_offset(expires_in - 2);
     metadata::ready(&restarted_channel, &source_route, w_deadline(), &ready3).await;
-    iceberg::verify(&restarted_channel, &source_route, w_deadline(), &ready3, last_binding).await;
+    iceberg::verify(
+        &restarted_channel,
+        &source_route,
+        w_deadline(),
+        &ready3,
+        last_binding,
+    )
+    .await;
     advancing.set_offset(expires_in + 1);
     metadata::denied(&restarted_channel, &source_route, w_deadline()).await;
     iceberg::denied(&restarted_channel, &source_route, w_deadline()).await;

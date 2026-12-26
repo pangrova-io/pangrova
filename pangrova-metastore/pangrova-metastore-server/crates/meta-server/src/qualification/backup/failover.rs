@@ -13,7 +13,10 @@ async fn actual_three_voter_root_backup_recovery_failover_and_quorum_denial_inne
     let path = std::env::temp_dir().join(format!(
         "pangrova-three-voter-root-backup-qual-{}-{}",
         std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     ));
     private(&path);
     let root = Fixture(fs::canonicalize(path).unwrap());
@@ -24,7 +27,11 @@ async fn actual_three_voter_root_backup_recovery_failover_and_quorum_denial_inne
     let operator_pub = pki::operator_key(dir);
     let operator_pin: [u8; 32] = Sha256::digest(operator_pub).into();
     let storage_names = vec!["node-0", "node-1", "node-2"];
-    let processes = vec![b"root-proc-0".to_vec(), b"root-proc-1".to_vec(), b"root-proc-2".to_vec()];
+    let processes = vec![
+        b"root-proc-0".to_vec(),
+        b"root-proc-1".to_vec(),
+        b"root-proc-2".to_vec(),
+    ];
     let mut peer_leaves = Vec::with_capacity(3);
     for node in 0..3u64 {
         private(&dir.join(storage_names[node as usize]));
@@ -65,7 +72,11 @@ async fn actual_three_voter_root_backup_recovery_failover_and_quorum_denial_inne
         group_id: ROOT_GROUP.to_vec(),
         replica_nodes,
         voter_configs: vec![vec![0, 1, 2]],
-        membership_log_id: PersistedLogId { term: 0, node_id: 0, index: 0 },
+        membership_log_id: PersistedLogId {
+            term: 0,
+            node_id: 0,
+            index: 0,
+        },
         minimum_distinct_voter_domains: 3,
         capability_set: FEATURES,
     };
@@ -224,7 +235,9 @@ async fn actual_three_voter_root_backup_recovery_failover_and_quorum_denial_inne
     let mut ready_tasks = tokio::task::JoinSet::new();
     for (node, mut boot) in boots {
         ready_tasks.spawn(async move {
-            boot.await_initial_ready(Duration::from_secs(45)).await.unwrap();
+            boot.await_initial_ready(Duration::from_secs(45))
+                .await
+                .unwrap();
             let host = boot.into_committed().await.unwrap();
             (node, host)
         });
@@ -237,7 +250,10 @@ async fn actual_three_voter_root_backup_recovery_failover_and_quorum_denial_inne
     let mut groups: Vec<Option<Arc<RunningGroup>>> = (0..3).map(|_| None).collect();
     for node in 0..3usize {
         groups[node] = hosts[node].as_ref().unwrap().group(ROOT_GROUP);
-        assert!(groups[node].is_some(), "signed root voter {node} owner absent");
+        assert!(
+            groups[node].is_some(),
+            "signed root voter {node} owner absent"
+        );
     }
     let first_leader = wait_root_leader(&groups, admin_leaf, clock.clone()).await;
 
@@ -289,17 +305,17 @@ async fn actual_three_voter_root_backup_recovery_failover_and_quorum_denial_inne
         provider_leaf,
     )
     .await;
-    let anchor = acquire_root_anchor(
+    let anchor =
+        acquire_root_anchor(&mut admin, &advancing, &root_route, admin_leaf, admin_rev).await;
+    let authority_expiry = shift(clock.now().unwrap(), 295);
+    let root_role_sha = issue_root_role(
         &mut admin,
         &advancing,
         &root_route,
-        admin_leaf,
-        admin_rev,
+        &anchor,
+        authority_expiry,
     )
     .await;
-    let authority_expiry = shift(clock.now().unwrap(), 295);
-    let root_role_sha =
-        issue_root_role(&mut admin, &advancing, &root_route, &anchor, authority_expiry).await;
     for node in 0..3u64 {
         let grant_sha = issue_root_grant(
             &mut admin,
@@ -326,11 +342,12 @@ async fn actual_three_voter_root_backup_recovery_failover_and_quorum_denial_inne
         .unwrap()
         .run_root_recovery(recovery_deadline(clock.as_ref()))
         .await;
-    assert!(failed.is_err(), "simulated provider Verify outage was ignored");
     assert!(
-        !counters
-            .fail_next_content_verify
-            .load(Ordering::Acquire),
+        failed.is_err(),
+        "simulated provider Verify outage was ignored"
+    );
+    assert!(
+        !counters.fail_next_content_verify.load(Ordering::Acquire),
         "content verify failure injection was not exercised"
     );
     assert_eq!(
@@ -372,14 +389,15 @@ async fn actual_three_voter_root_backup_recovery_failover_and_quorum_denial_inne
     let new_leader = wait_root_leader(&groups, admin_leaf, clock.clone()).await;
     assert_ne!(new_leader, old_leader, "stopped leader was not replaced");
     provider.set_root_addr(user_addrs[new_leader]);
-    let failed_actor = RecoveryControl::new(mtls_channel(dir, user_addrs[new_leader], "admin").await)
-        .read_root_recovery_actor(wire::ReadRootRecoveryActorRequest {
-            route: Some(wire_route(&root_route)),
-            absolute_deadline: Some(wire_deadline(&advancing, 10)),
-        })
-        .await
-        .unwrap()
-        .into_inner();
+    let failed_actor =
+        RecoveryControl::new(mtls_channel(dir, user_addrs[new_leader], "admin").await)
+            .read_root_recovery_actor(wire::ReadRootRecoveryActorRequest {
+                route: Some(wire_route(&root_route)),
+                absolute_deadline: Some(wire_deadline(&advancing, 10)),
+            })
+            .await
+            .unwrap()
+            .into_inner();
     assert!(
         matches!(
             failed_actor.result,
@@ -464,9 +482,15 @@ async fn actual_three_voter_root_backup_recovery_failover_and_quorum_denial_inne
     );
     {
         let stored = counters.objects.lock().unwrap();
-        assert_eq!(stored.len(), 2, "resumed capture did not retain manifest plus content");
+        assert_eq!(
+            stored.len(),
+            2,
+            "resumed capture did not retain manifest plus content"
+        );
         for (key, sha, bytes) in &stored_before_failover {
-            let original = stored.get(key).expect("original manifest object lost across failover");
+            let original = stored
+                .get(key)
+                .expect("original manifest object lost across failover");
             assert_eq!(original.content_sha256, *sha);
             assert_eq!(original.bytes, *bytes);
         }
@@ -574,8 +598,7 @@ async fn actual_three_voter_root_backup_recovery_failover_and_quorum_denial_inne
         denied_status.is_err(),
         "root backup status was served without an actual root quorum"
     );
-    let mut lone_admin =
-        RecoveryControl::new(mtls_channel(dir, user_addrs[keep], "admin").await);
+    let mut lone_admin = RecoveryControl::new(mtls_channel(dir, user_addrs[keep], "admin").await);
     let actor_reply = lone_admin
         .read_root_recovery_actor(wire::ReadRootRecoveryActorRequest {
             route: Some(wire_route(&root_route)),
@@ -595,12 +618,9 @@ async fn actual_three_voter_root_backup_recovery_failover_and_quorum_denial_inne
     let lone_serving = servings[keep].as_ref().unwrap();
     let now = clock.now().unwrap();
     let denied_recovery = lone_serving
-        .run_root_recovery(ReadDeadline::start_recovery(
-            now,
-            shift(now, 3),
-            Duration::from_secs(3),
+        .run_root_recovery(
+            ReadDeadline::start_recovery(now, shift(now, 3), Duration::from_secs(3)).unwrap(),
         )
-        .unwrap())
         .await;
     assert!(
         denied_recovery.is_err(),
@@ -636,7 +656,10 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
     let path = std::env::temp_dir().join(format!(
         "pangrova-three-voter-root-before-ack-qual-{}-{}",
         std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     ));
     private(&path);
     let root = Fixture(fs::canonicalize(path).unwrap());
@@ -647,7 +670,11 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
     let operator_pub = pki::operator_key(dir);
     let operator_pin: [u8; 32] = Sha256::digest(operator_pub).into();
     let storage_names = vec!["node-0", "node-1", "node-2"];
-    let processes = vec![b"root-proc-0".to_vec(), b"root-proc-1".to_vec(), b"root-proc-2".to_vec()];
+    let processes = vec![
+        b"root-proc-0".to_vec(),
+        b"root-proc-1".to_vec(),
+        b"root-proc-2".to_vec(),
+    ];
     let mut peer_leaves = Vec::with_capacity(3);
     for node in 0..3u64 {
         private(&dir.join(storage_names[node as usize]));
@@ -688,7 +715,11 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
         group_id: ROOT_GROUP.to_vec(),
         replica_nodes,
         voter_configs: vec![vec![0, 1, 2]],
-        membership_log_id: PersistedLogId { term: 0, node_id: 0, index: 0 },
+        membership_log_id: PersistedLogId {
+            term: 0,
+            node_id: 0,
+            index: 0,
+        },
         minimum_distinct_voter_domains: 3,
         capability_set: FEATURES,
     };
@@ -760,12 +791,17 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
                     break;
                 }
                 Ok(other) => panic!("unexpected signed root Genesis result: {other:?}"),
-                Err(error) if error.to_string() == "root peer listener inactive or not current local leader" => {}
+                Err(error)
+                    if error.to_string()
+                        == "root peer listener inactive or not current local leader" => {}
                 Err(error) => panic!("signed root Genesis outcome unavailable: {error}"),
             }
         }
         if !genesis_committed {
-            assert!(tokio::time::Instant::now() < genesis_deadline, "signed 3-voter root Genesis proposal deadline");
+            assert!(
+                tokio::time::Instant::now() < genesis_deadline,
+                "signed 3-voter root Genesis proposal deadline"
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -777,12 +813,18 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
                 meta_raft::node::RootBootstrapStatus::Committed(_) => {}
                 meta_raft::node::RootBootstrapStatus::Pending => all_committed = false,
             }
-            assert!(!boot.is_ready().await.unwrap(), "root Ready committed before all committed Genesis was observed");
+            assert!(
+                !boot.is_ready().await.unwrap(),
+                "root Ready committed before all committed Genesis was observed"
+            );
         }
         if all_committed {
             break;
         }
-        assert!(tokio::time::Instant::now() < committed_deadline, "all three root voters did not commit Genesis");
+        assert!(
+            tokio::time::Instant::now() < committed_deadline,
+            "all three root voters did not commit Genesis"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
@@ -833,7 +875,9 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
     let mut ready_tasks = tokio::task::JoinSet::new();
     for (node, mut boot) in boots {
         ready_tasks.spawn(async move {
-            boot.await_initial_ready(Duration::from_secs(45)).await.unwrap();
+            boot.await_initial_ready(Duration::from_secs(45))
+                .await
+                .unwrap();
             let host = boot.into_committed().await.unwrap();
             (node, host)
         });
@@ -846,7 +890,10 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
     let mut groups: Vec<Option<Arc<RunningGroup>>> = (0..3).map(|_| None).collect();
     for node in 0..3usize {
         groups[node] = hosts[node].as_ref().unwrap().group(ROOT_GROUP);
-        assert!(groups[node].is_some(), "signed root voter {node} owner absent");
+        assert!(
+            groups[node].is_some(),
+            "signed root voter {node} owner absent"
+        );
     }
     let first_leader = wait_root_leader(&groups, admin_leaf, clock.clone()).await;
     let mut servings: Vec<Option<runtime::RunningUserHost>> = (0..3).map(|_| None).collect();
@@ -882,12 +929,30 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
         counters.clone(),
     )
     .await;
-    let mut admin = RecoveryControl::new(mtls_channel(dir, user_addrs[first_leader], "admin").await);
-    let (root_route, admin_rev) = find_root_route_and_admin(&mut admin, &advancing, admin_leaf).await;
-    enroll_provider(&mut admin, &advancing, &root_route, admin_leaf, admin_rev, provider_leaf).await;
-    let anchor = acquire_root_anchor(&mut admin, &advancing, &root_route, admin_leaf, admin_rev).await;
+    let mut admin =
+        RecoveryControl::new(mtls_channel(dir, user_addrs[first_leader], "admin").await);
+    let (root_route, admin_rev) =
+        find_root_route_and_admin(&mut admin, &advancing, admin_leaf).await;
+    enroll_provider(
+        &mut admin,
+        &advancing,
+        &root_route,
+        admin_leaf,
+        admin_rev,
+        provider_leaf,
+    )
+    .await;
+    let anchor =
+        acquire_root_anchor(&mut admin, &advancing, &root_route, admin_leaf, admin_rev).await;
     let authority_expiry = shift(clock.now().unwrap(), 295);
-    let root_role_sha = issue_root_role(&mut admin, &advancing, &root_route, &anchor, authority_expiry).await;
+    let root_role_sha = issue_root_role(
+        &mut admin,
+        &advancing,
+        &root_route,
+        &anchor,
+        authority_expiry,
+    )
+    .await;
     for node in 0..3u64 {
         let grant_sha = issue_root_grant(
             &mut admin,
@@ -914,10 +979,16 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
         .unwrap()
         .run_root_recovery(recovery_deadline(clock.as_ref()))
         .await;
-    assert!(failed.is_err(), "simulated post-Begin preflight outage was ignored");
+    assert!(
+        failed.is_err(),
+        "simulated post-Begin preflight outage was ignored"
+    );
     assert_eq!(counters.preflight_calls.load(Ordering::Acquire), 3);
-    assert_eq!(counters.connections.load(Ordering::Acquire), 1,
-        "three administrator preflights must share one mutual TLS connection");
+    assert_eq!(
+        counters.connections.load(Ordering::Acquire),
+        1,
+        "three administrator preflights must share one mutual TLS connection"
+    );
     assert_eq!(counters.put_calls.load(Ordering::Acquire), 0);
     assert_eq!(counters.admits.load(Ordering::Acquire), 0);
     assert_eq!(counters.verify_calls.load(Ordering::Acquire), 0);
@@ -936,7 +1007,11 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
         RootBackupRecoveryStatus::Active(plan) => plan,
         _ => panic!("post-Begin preflight failure did not leave an active durable capture"),
     };
-    assert_eq!(plan.sequence(), 1, "initial capture did not reserve its first sequence");
+    assert_eq!(
+        plan.sequence(),
+        1,
+        "initial capture did not reserve its first sequence"
+    );
     assert!(matches!(
         plan.active().unwrap().manifest.phase,
         SlotPhase::Reserved
@@ -945,8 +1020,15 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
         plan.active().unwrap().content.phase,
         SlotPhase::Reserved
     ));
-    let first_artifact = snapshot_artifact_path(dir, &storage_names[old_leader], &plan.capture().manifest_sha256);
-    assert!(first_artifact.is_file(), "old leader did not retain the exact captured artifact");
+    let first_artifact = snapshot_artifact_path(
+        dir,
+        &storage_names[old_leader],
+        &plan.capture().manifest_sha256,
+    );
+    assert!(
+        first_artifact.is_file(),
+        "old leader did not retain the exact captured artifact"
+    );
     let original_artifact = fs::read(&first_artifact).unwrap();
     assert!(!original_artifact.is_empty());
 
@@ -956,15 +1038,25 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
     let mut corrupted = original_artifact.clone();
     let last = corrupted.len() - 1;
     corrupted[last] ^= 0x5a;
-    for bad in [corrupted, original_artifact[..original_artifact.len() / 2].to_vec()] {
+    for bad in [
+        corrupted,
+        original_artifact[..original_artifact.len() / 2].to_vec(),
+    ] {
         fs::write(&first_artifact, &bad).unwrap();
         let denied = servings[old_leader]
             .as_ref()
             .unwrap()
             .run_root_recovery(recovery_deadline(clock.as_ref()))
             .await;
-        assert!(denied.is_err(), "corrupt or partial local capture artifact was accepted");
-        assert_eq!(counters.preflight_calls.load(Ordering::Acquire), 3, "corrupt capture dispatched new provider work");
+        assert!(
+            denied.is_err(),
+            "corrupt or partial local capture artifact was accepted"
+        );
+        assert_eq!(
+            counters.preflight_calls.load(Ordering::Acquire),
+            3,
+            "corrupt capture dispatched new provider work"
+        );
         assert_eq!(counters.put_calls.load(Ordering::Acquire), 0);
         assert_eq!(counters.admits.load(Ordering::Acquire), 0);
         assert_eq!(counters.verify_calls.load(Ordering::Acquire), 0);
@@ -980,8 +1072,15 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
             .unwrap();
         match status {
             RootBackupRecoveryStatus::Active(actual) => {
-                assert_eq!(actual.sequence(), 1, "corrupt artifact abandoned the active attempt");
-                assert_eq!(actual.capture().manifest_sha256, plan.capture().manifest_sha256);
+                assert_eq!(
+                    actual.sequence(),
+                    1,
+                    "corrupt artifact abandoned the active attempt"
+                );
+                assert_eq!(
+                    actual.capture().manifest_sha256,
+                    plan.capture().manifest_sha256
+                );
             }
             _ => panic!("corrupt artifact changed the selected active attempt"),
         }
@@ -1001,11 +1100,24 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
     // Leader failover: quorum 2/3 rejects the old leader and elects a node
     // that never held the node-local artifact.
     groups[old_leader] = None;
-    servings[old_leader].take().unwrap().shutdown().await.unwrap();
+    servings[old_leader]
+        .take()
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
     let second_leader = wait_root_leader(&groups, admin_leaf, clock.clone()).await;
-    assert_ne!(second_leader, old_leader, "stopped root leader was not replaced");
+    assert_ne!(
+        second_leader, old_leader,
+        "stopped root leader was not replaced"
+    );
     assert!(
-        !snapshot_artifact_path(dir, &storage_names[second_leader], &plan.capture().manifest_sha256).exists(),
+        !snapshot_artifact_path(
+            dir,
+            &storage_names[second_leader],
+            &plan.capture().manifest_sha256
+        )
+        .exists(),
         "new leader unexpectedly already held the old node-local capture artifact"
     );
     provider.set_root_addr(user_addrs[second_leader]);
@@ -1013,7 +1125,9 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
     // Phase 2: the new leader commits an explicit abandon for sequence 1
     // (missing node-local artifact), recaptures sequence 2, and the provider
     // admits plus writes content but loses the ACK response.
-    counters.fail_next_content_put_ack.store(true, Ordering::Release);
+    counters
+        .fail_next_content_put_ack
+        .store(true, Ordering::Release);
     let failed = servings[second_leader]
         .as_ref()
         .unwrap()
@@ -1021,9 +1135,17 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
         .await;
     assert!(failed.is_err(), "simulated lost content ACK was ignored");
     assert!(!counters.fail_next_content_put_ack.load(Ordering::Acquire));
-    assert_eq!(counters.put_calls.load(Ordering::Acquire), 2, "new capture did not PUT manifest and content once");
+    assert_eq!(
+        counters.put_calls.load(Ordering::Acquire),
+        2,
+        "new capture did not PUT manifest and content once"
+    );
     assert_eq!(counters.admits.load(Ordering::Acquire), 2);
-    assert_eq!(counters.verify_calls.load(Ordering::Acquire), 1, "only the manifest verify preceded lost content ACK");
+    assert_eq!(
+        counters.verify_calls.load(Ordering::Acquire),
+        1,
+        "only the manifest verify preceded lost content ACK"
+    );
     assert_eq!(counters.objects.lock().unwrap().len(), 2);
     let now = clock.now().unwrap();
     let active = groups[second_leader]
@@ -1040,13 +1162,27 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
         RootBackupRecoveryStatus::Active(plan) => plan,
         _ => panic!("lost content ACK did not leave an active durable capture"),
     };
-    assert_eq!(plan2.sequence(), 2, "first abandoned sequence was reused or not consumed");
+    assert_eq!(
+        plan2.sequence(),
+        2,
+        "first abandoned sequence was reused or not consumed"
+    );
     let attempt2 = plan2.active().unwrap();
     assert!(matches!(attempt2.manifest.phase, SlotPhase::Verified(..)));
     assert!(matches!(attempt2.content.phase, SlotPhase::Started(_)));
-    assert!(matches!(attempt2.content.dispatch, ProviderDispatch::ProviderAdmitted(_)));
-    let second_artifact = snapshot_artifact_path(dir, &storage_names[second_leader], &plan2.capture().manifest_sha256);
-    assert!(second_artifact.is_file(), "second leader did not retain its node-local capture artifact");
+    assert!(matches!(
+        attempt2.content.dispatch,
+        ProviderDispatch::ProviderAdmitted(_)
+    ));
+    let second_artifact = snapshot_artifact_path(
+        dir,
+        &storage_names[second_leader],
+        &plan2.capture().manifest_sha256,
+    );
+    assert!(
+        second_artifact.is_file(),
+        "second leader did not retain its node-local capture artifact"
+    );
     let old_objects: Vec<(String, [u8; 32], Vec<u8>)> = counters
         .objects
         .lock()
@@ -1084,16 +1220,32 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
         .run_root_recovery(recovery_deadline(clock.as_ref()))
         .await
         .unwrap();
-    assert!(resumed.released_at.index > 0, "abandon and recapture did not release root recovery");
-    assert!(resumed.floor_hydration.unwrap(), "release did not hydrate the proven floor");
-    assert_eq!(counters.put_calls.load(Ordering::Acquire), 4, "old acknowledged attempt was re-PUT or recapture skipped slots");
+    assert!(
+        resumed.released_at.index > 0,
+        "abandon and recapture did not release root recovery"
+    );
+    assert!(
+        resumed.floor_hydration.unwrap(),
+        "release did not hydrate the proven floor"
+    );
+    assert_eq!(
+        counters.put_calls.load(Ordering::Acquire),
+        4,
+        "old acknowledged attempt was re-PUT or recapture skipped slots"
+    );
     assert_eq!(counters.admits.load(Ordering::Acquire), 4);
     assert_eq!(counters.verify_calls.load(Ordering::Acquire), 3);
     {
         let stored = counters.objects.lock().unwrap();
-        assert_eq!(stored.len(), 4, "abandoned objects were overwritten instead of retained under their old keys");
+        assert_eq!(
+            stored.len(),
+            4,
+            "abandoned objects were overwritten instead of retained under their old keys"
+        );
         for (key, sha, bytes) in &old_objects {
-            let preserved = stored.get(key).expect("abandoned acknowledged/unknown object was lost");
+            let preserved = stored
+                .get(key)
+                .expect("abandoned acknowledged/unknown object was lost");
             assert_eq!(preserved.content_sha256, *sha);
             assert_eq!(preserved.bytes, *bytes);
         }
@@ -1101,7 +1253,10 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
             .keys()
             .filter(|key| !old_objects.iter().any(|(old, _, _)| old == *key))
             .count();
-        assert_eq!(new_keys, 2, "recapture did not use two fresh immutable object keys");
+        assert_eq!(
+            new_keys, 2,
+            "recapture did not use two fresh immutable object keys"
+        );
     }
     assert!(counters.authorized_read_calls.load(Ordering::Acquire) > 0);
     assert!(counters.reverse_reads.load(Ordering::Acquire) > 0);
@@ -1121,9 +1276,17 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
     let admits_after_release = counters.admits.load(Ordering::Acquire);
     let verifies_after_release = counters.verify_calls.load(Ordering::Acquire);
     groups[release_leader] = None;
-    servings[release_leader].take().unwrap().shutdown().await.unwrap();
+    servings[release_leader]
+        .take()
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
     let failover_leader = wait_root_leader(&groups, admin_leaf, clock.clone()).await;
-    assert_ne!(failover_leader, release_leader, "stopped released leader was not replaced");
+    assert_ne!(
+        failover_leader, release_leader,
+        "stopped released leader was not replaced"
+    );
     provider.set_root_addr(user_addrs[failover_leader]);
     let (restarted_serving, restarted_group) = start_existing_serving_node(
         dir,
@@ -1151,9 +1314,21 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
         .unwrap();
     assert_eq!(repeated.released_at, released_at);
     repeated.floor_hydration.unwrap();
-    assert_eq!(counters.put_calls.load(Ordering::Acquire), put_after_release, "released failover replayed provider PUT");
-    assert_eq!(counters.admits.load(Ordering::Acquire), admits_after_release, "released failover replayed admission");
-    assert_eq!(counters.verify_calls.load(Ordering::Acquire), verifies_after_release, "released failover replayed verification");
+    assert_eq!(
+        counters.put_calls.load(Ordering::Acquire),
+        put_after_release,
+        "released failover replayed provider PUT"
+    );
+    assert_eq!(
+        counters.admits.load(Ordering::Acquire),
+        admits_after_release,
+        "released failover replayed admission"
+    );
+    assert_eq!(
+        counters.verify_calls.load(Ordering::Acquire),
+        verifies_after_release,
+        "released failover replayed verification"
+    );
 
     // Insufficient quorum still fails closed for status and recovery.
     let keep = restarted_leader;
@@ -1174,17 +1349,21 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
             ReadDeadline::start(now, shift(now, 2)).unwrap(),
         )
         .await;
-    assert!(denied_status.is_err(), "root backup status was served without an actual root quorum");
+    assert!(
+        denied_status.is_err(),
+        "root backup status was served without an actual root quorum"
+    );
     let lone_serving = servings[keep].as_ref().unwrap();
     let now = clock.now().unwrap();
     let denied_recovery = lone_serving
-        .run_root_recovery(ReadDeadline::start_recovery(
-            now,
-            shift(now, 3),
-            Duration::from_secs(3),
-        ).unwrap())
+        .run_root_recovery(
+            ReadDeadline::start_recovery(now, shift(now, 3), Duration::from_secs(3)).unwrap(),
+        )
         .await;
-    assert!(denied_recovery.is_err(), "root recovery proceeded without an actual root quorum");
+    assert!(
+        denied_recovery.is_err(),
+        "root recovery proceeded without an actual root quorum"
+    );
     drop(lone_group);
     groups[keep] = None;
     servings[keep].take().unwrap().shutdown().await.unwrap();

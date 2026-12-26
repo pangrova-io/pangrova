@@ -11,7 +11,6 @@
 //! SIGTERM plus `resume-target` durable restart, active SIGTERM plus `serve`
 //! restart, and fail-closed denials.
 use meta_protocol::{
-    root::bootstrap::{RootBootstrapManifest, VerifiedRootBootstrap},
     command::{InstantValue, MetaScopeRoute},
     group::provision::{
         GroupBootstrapBody, GroupBootstrapManifest, RootGroupAction, RootGroupIntent,
@@ -19,6 +18,7 @@ use meta_protocol::{
     },
     object::ObjectProvider,
     receipt::archive::transfer::ArchiveNamespace,
+    root::bootstrap::{RootBootstrapManifest, VerifiedRootBootstrap},
     root::directory::{
         DirectoryBudget, GroupDescriptor, ReplicaNode, RootActorEnrollment, RootActorRole,
         ROOT_DIRECTORY_SCOPE,
@@ -28,18 +28,16 @@ use meta_protocol::{
     state::{GroupPlacementIdentity, ReceiptBudget},
     storage::{MembershipLimits, PersistedLogId, PersistedMembership, PersistedStoredMembership},
 };
-use meta_raft::replica::{
-    ReadDeadline, TrustedReadClock,
-};
+use meta_raft::replica::{ReadDeadline, TrustedReadClock};
 use meta_server::{
-    config::OperatorConfig,
     authority::LocalRootAuthority,
-    runtime::{self, RootStart},
     clock::SystemReadClock,
+    config::OperatorConfig,
+    runtime::{self, RootStart},
 };
 use meta_service::peer::{RemoteDirectoryClient, RootDirectorySeed};
 use rustls::{
-    pki_types::{CertificateDer, pem::PemObject},
+    pki_types::{pem::PemObject, CertificateDer},
     RootCertStore,
 };
 use sha2::{Digest, Sha256};
@@ -60,18 +58,20 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{
-    transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity, Server, ServerTlsConfig},
+    transport::{
+        Certificate, Channel, ClientTlsConfig, Endpoint, Identity, Server, ServerTlsConfig,
+    },
     Request, Response, Status,
 };
 
 #[path = "../../testing/backup_observation.rs"]
 mod backup_observation;
-#[path = "../../testing/pki.rs"]
-mod pki;
 #[path = "support/denied.rs"]
 mod denied;
 #[path = "support/group.rs"]
 mod group;
+#[path = "../../testing/pki.rs"]
+mod pki;
 use denied::run_expect_denied;
 
 const DEFAULT_BIN: &str = env!("CARGO_BIN_EXE_meta-server");
@@ -96,9 +96,16 @@ fn process_executable(pid: u32) -> PathBuf {
             .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
             .output()
             .expect("query running process command");
-        assert!(out.status.success(), "ps command failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "ps command failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let text = String::from_utf8_lossy(&out.stdout);
-        let command = text.split_whitespace().next().expect("running process command path");
+        let command = text
+            .split_whitespace()
+            .next()
+            .expect("running process command path");
         fs::canonicalize(command).expect("canonical running process executable")
     }
 }
@@ -199,13 +206,25 @@ fn prepare_root_bundle(
     private_file(&input, &serde_json::to_vec(&spec).unwrap());
     let prepare = |output: &Path| {
         let mut cli = Command::new(bin);
-        cli.arg("prepare-genesis").arg(&input).arg(output).arg(&unsigned);
+        cli.arg("prepare-genesis")
+            .arg(&input)
+            .arg(output)
+            .arg(&unsigned);
         cli
     };
     let result = prepare(&genesis).output().expect("run prepare-genesis");
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-    assert_eq!(result.stdout, format!("{}\n", hex(&body.digest().unwrap())).as_bytes());
-    let command = RootGenesisCommand { canonical_body: fs::read(&genesis).unwrap() };
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        result.stdout,
+        format!("{}\n", hex(&body.digest().unwrap())).as_bytes()
+    );
+    let command = RootGenesisCommand {
+        canonical_body: fs::read(&genesis).unwrap(),
+    };
     let unsigned_bytes = fs::read(&unsigned).unwrap();
     assert_eq!(command, RootGenesisCommand::from_body(body).unwrap());
     assert_eq!(unsigned_bytes, manifest.canonical_bytes().unwrap());
@@ -514,7 +533,9 @@ fn target_config_json(
 async fn admin_channel(root: &Path, address: SocketAddr, cert_name: &str) -> Channel {
     let tls = ClientTlsConfig::new()
         .domain_name("127.0.0.1")
-        .ca_certificate(Certificate::from_pem(fs::read(root.join("ca.pem")).unwrap()))
+        .ca_certificate(Certificate::from_pem(
+            fs::read(root.join("ca.pem")).unwrap(),
+        ))
         .identity(Identity::from_pem(
             fs::read(root.join(format!("{cert_name}.pem"))).unwrap(),
             fs::read(root.join(format!("{cert_name}.key"))).unwrap(),
@@ -550,7 +571,9 @@ impl ProviderStub {
     {
         let tls = ClientTlsConfig::new()
             .domain_name("127.0.0.1")
-            .ca_certificate(Certificate::from_pem(fs::read(self.root.join("ca.pem")).unwrap()))
+            .ca_certificate(Certificate::from_pem(
+                fs::read(self.root.join("ca.pem")).unwrap(),
+            ))
             .identity(Identity::from_pem(
                 fs::read(self.root.join("provider.pem")).unwrap(),
                 fs::read(self.root.join("provider.key")).unwrap(),
@@ -585,7 +608,6 @@ impl ProviderStub {
     }
 }
 
-
 #[tonic::async_trait]
 impl wire::meta_backup_provider_service_server::MetaBackupProviderService for ProviderStub {
     async fn preflight_backup_target(
@@ -599,7 +621,10 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
                 &self.admin_leaf,
             )
             .await?;
-        let now = self.clock.now().map_err(|_| Status::unavailable("provider clock unavailable"))?;
+        let now = self
+            .clock
+            .now()
+            .map_err(|_| Status::unavailable("provider clock unavailable"))?;
         let available = shift(now, 3600);
         let requested = from_wire_time(
             req.claim
@@ -643,7 +668,10 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
             .map_err(|_| Status::invalid_argument("target size"))?;
         let mut data = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
         while let Some(frame) = stream.message().await? {
-            match frame.value.ok_or_else(|| Status::invalid_argument("empty frame"))? {
+            match frame
+                .value
+                .ok_or_else(|| Status::invalid_argument("empty frame"))?
+            {
                 wire::meta_backup_put_frame::Value::Chunk(chunk) => {
                     if chunk.offset != Some(data.len() as u64)
                         || chunk.data.is_empty()
@@ -731,7 +759,10 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
         if stored.as_slice() != object.content_sha256.as_slice() {
             return Err(Status::data_loss("provider object digest differs"));
         }
-        let now = self.clock.now().map_err(|_| Status::unavailable("provider clock unavailable"))?;
+        let now = self
+            .clock
+            .now()
+            .map_err(|_| Status::unavailable("provider clock unavailable"))?;
         let retained = shift(now, 3600);
         Ok(Response::new(wire::MetaBackupVerifyResponse {
             request: Some(req),
@@ -768,7 +799,9 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
             }
             let start = usize::try_from(offset).map_err(|_| Status::invalid_argument("offset"))?;
             let end = start
-                .checked_add(usize::try_from(length).map_err(|_| Status::invalid_argument("length"))?)
+                .checked_add(
+                    usize::try_from(length).map_err(|_| Status::invalid_argument("length"))?,
+                )
                 .ok_or_else(|| Status::invalid_argument("range overflow"))?;
             obj.bytes
                 .get(start..end)
@@ -777,7 +810,10 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
         };
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         let range_sha: [u8; 32] = Sha256::digest(&stored_bytes).into();
-        let now = self.clock.now().map_err(|_| Status::unavailable("provider clock unavailable"))?;
+        let now = self
+            .clock
+            .now()
+            .map_err(|_| Status::unavailable("provider clock unavailable"))?;
         let retained = shift(now, 3600);
         let payload = stored_bytes;
         let next_offset = offset + length;
@@ -821,21 +857,27 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
         &self,
         _request: Request<tonic::Streaming<wire::MetaBackupCapturedReadFrame>>,
     ) -> Result<Response<Self::ReadCapturedArchiveRangeStream>, Status> {
-        Err(Status::unimplemented("qualification captures no archive member"))
+        Err(Status::unimplemented(
+            "qualification captures no archive member",
+        ))
     }
 
     async fn extend_exact_coverage_retention(
         &self,
         _request: Request<wire::MetaCoverageExtensionStart>,
     ) -> Result<Response<wire::MetaCoverageExtensionAck>, Status> {
-        Err(Status::unimplemented("qualification extends no archive retention"))
+        Err(Status::unimplemented(
+            "qualification extends no archive retention",
+        ))
     }
 
     async fn reconcile_exact_coverage_retention(
         &self,
         _request: Request<wire::MetaCoverageExtensionReconcile>,
     ) -> Result<Response<wire::MetaCoverageExtensionReconciled>, Status> {
-        Err(Status::unimplemented("qualification reconciles no archive retention"))
+        Err(Status::unimplemented(
+            "qualification reconciles no archive retention",
+        ))
     }
 }
 
@@ -878,7 +920,9 @@ fn enroll_request(
 }
 
 async fn mutate_root(
-    client: &mut wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<Channel>,
+    client: &mut wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<
+        Channel,
+    >,
     request: wire::RootRecoveryMutationRequest,
 ) -> wire::root_recovery_mutation_response::Result {
     client
@@ -891,7 +935,9 @@ async fn mutate_root(
 }
 
 async fn find_admin_route(
-    client: &mut wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<Channel>,
+    client: &mut wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<
+        Channel,
+    >,
     clock: &Arc<dyn TrustedReadClock>,
     admin_leaf: [u8; 32],
 ) -> (MetaScopeRoute, u64) {
@@ -922,7 +968,9 @@ async fn find_admin_route(
 }
 
 async fn read_group_status(
-    client: &mut wire::root_group_provision_service_client::RootGroupProvisionServiceClient<Channel>,
+    client: &mut wire::root_group_provision_service_client::RootGroupProvisionServiceClient<
+        Channel,
+    >,
     route: &MetaScopeRoute,
     group: &[u8],
     clock: &Arc<dyn TrustedReadClock>,
@@ -938,7 +986,9 @@ async fn read_group_status(
         .unwrap()
         .into_inner();
     match reply.result {
-        Some(wire::read_root_group_status_response::Result::Observation(observation)) => observation,
+        Some(wire::read_root_group_status_response::Result::Observation(observation)) => {
+            observation
+        }
         other => panic!("root group status unavailable: {other:?}"),
     }
 }
@@ -951,11 +1001,15 @@ fn assert_pending(observation: &wire::RootGroupObservation, context: &str) {
 }
 
 fn directory_bytes(path: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(path) else { return 0 };
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
     let mut total = 0u64;
     for entry in entries.flatten() {
         let child = entry.path();
-        let Ok(metadata) = fs::symlink_metadata(&child) else { continue };
+        let Ok(metadata) = fs::symlink_metadata(&child) else {
+            continue;
+        };
         if metadata.is_dir() {
             total = total.saturating_add(directory_bytes(&child));
         } else if metadata.is_file() {
@@ -1001,7 +1055,10 @@ fn remote_client(
     let chain = CertificateDer::pem_slice_iter(&certificate)
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    assert_eq!(<[u8; 32]>::from(Sha256::digest(chain[0].as_ref())), certificate_leaf);
+    assert_eq!(
+        <[u8; 32]>::from(Sha256::digest(chain[0].as_ref())),
+        certificate_leaf
+    );
     RemoteDirectoryClient::new(
         vec![seed],
         Identity::from_pem(certificate, key),
@@ -1048,25 +1105,37 @@ fn check_seed_discovery(dir: &Path, config: &Path, process: &[u8]) {
     seed["https_uri"] = serde_json::json!(format!("https://{}", stalled.local_addr().unwrap()));
     seed["certificate_sha256_hex"] = serde_json::json!(hex(&pki::issue_cert(dir, "stalled-seed")));
     seed["process_incarnation_hex"] = serde_json::json!(hex(b"stalled-root"));
-    json["authority"]["root_seeds"].as_array_mut().unwrap().insert(0, seed);
+    json["authority"]["root_seeds"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, seed);
     let first = dir.join("probe-stalled-first.json");
     private_file(&first, &serde_json::to_vec(&json).unwrap());
     let probe = run_probe_remote_ready(&first, process, 3000);
     drop(stalled.accept().expect("first root seed was not contacted"));
-    assert!(probe.status.success(), "second root seed was starved: {}",
-        String::from_utf8_lossy(&probe.stderr));
+    assert!(
+        probe.status.success(),
+        "second root seed was starved: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
     let proof: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
     assert_eq!(proof["ready"], true);
     assert_eq!(proof["group_id_hex"], hex(TARGET_GROUP));
 
     // A current authenticated refusal is final, even with time remaining.
-    json["authority"]["root_seeds"].as_array_mut().unwrap().reverse();
+    json["authority"]["root_seeds"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
     let second = dir.join("probe-denial-first.json");
     private_file(&second, &serde_json::to_vec(&json).unwrap());
     let denied = run_probe_remote_ready(&second, b"foreign-proc", 3000);
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("placement authority denied"));
-    assert_eq!(stalled.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(
+        stalled.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 fn target_args(
@@ -1146,7 +1215,10 @@ impl ObservedProcess {
     }
 
     fn is_alive(&mut self) -> bool {
-        matches!(self.child.as_mut().expect("running process").try_wait(), Ok(None))
+        matches!(
+            self.child.as_mut().expect("running process").try_wait(),
+            Ok(None)
+        )
     }
 
     fn transcript_text(&self) -> String {
@@ -1190,7 +1262,9 @@ impl ObservedProcess {
         let deadline = Instant::now() + duration;
         let mut events = Vec::new();
         loop {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()).filter(|v| !v.is_zero())
+            let Some(remaining) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|v| !v.is_zero())
             else {
                 break;
             };
@@ -1229,7 +1303,9 @@ impl ObservedProcess {
                 );
             };
             match self.events.recv_timeout(remaining) {
-                Ok(value) if value["event"] == serde_json::json!("shutdown_complete") => return value,
+                Ok(value) if value["event"] == serde_json::json!("shutdown_complete") => {
+                    return value
+                }
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => panic!(
                     "{} timed out awaiting shutdown_complete; transcript:\n{}",
@@ -1246,7 +1322,9 @@ impl ObservedProcess {
     }
 
     fn stop_gracefully(&mut self, timeout: Duration) {
-        let Some(mut child) = self.child.take() else { return };
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
         let pid = child.id().to_string();
         let signal = Command::new("kill")
             .args(["-TERM", &pid])
@@ -1344,13 +1422,19 @@ async fn three_voter_remote_target_scenario() {
     let bin = bin_path();
     let bin_bytes = fs::read(&bin).expect("read meta-server executable");
     let bin_sha = hex(&Sha256::digest(&bin_bytes));
-    let ver = Command::new(&bin).arg("--version").output().expect("run --version");
+    let ver = Command::new(&bin)
+        .arg("--version")
+        .output()
+        .expect("run --version");
     assert!(ver.status.success());
     let ver_text = String::from_utf8(ver.stdout).unwrap();
     assert!(ver_text.starts_with("meta-server "), "{ver_text}");
     let expected_release = std::env::var("PANGROVA_META_RELEASE_BINARY_SHA256").ok();
     if let Some(expected) = &expected_release {
-        assert_eq!(&bin_sha, expected, "release artifact binary digest differs from running process");
+        assert_eq!(
+            &bin_sha, expected,
+            "release artifact binary digest differs from running process"
+        );
     }
     eprintln!(
         "REMOTE_TARGET_OS_PROVENANCE bin={} sha256={bin_sha} version={}",
@@ -1363,7 +1447,10 @@ async fn three_voter_remote_target_scenario() {
     let base = std::env::temp_dir().join(format!(
         "pangrova-remote-target-os-{}-{}",
         std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     ));
     let dir = private_dir(&base);
     let _fixture = TempRoot(dir.clone());
@@ -1372,8 +1459,7 @@ async fn three_voter_remote_target_scenario() {
     let root_peer_leaf = pki::issue_cert(&dir, "peer-0");
     let root_user_leaf = pki::issue_cert(&dir, "user-0");
     let provider_leaf = pki::issue_cert(&dir, "provider");
-    let target_cert_names: Vec<String> =
-        (0..3).map(|node| format!("target-peer-{node}")).collect();
+    let target_cert_names: Vec<String> = (0..3).map(|node| format!("target-peer-{node}")).collect();
     let target_leaves: Vec<[u8; 32]> = target_cert_names
         .iter()
         .map(|name| pki::issue_cert(&dir, name))
@@ -1417,7 +1503,11 @@ async fn three_voter_remote_target_scenario() {
             process_incarnation: ROOT_PROCESS.to_vec(),
         }],
         voter_configs: vec![vec![0]],
-        membership_log_id: PersistedLogId { term: 0, node_id: 0, index: 0 },
+        membership_log_id: PersistedLogId {
+            term: 0,
+            node_id: 0,
+            index: 0,
+        },
         minimum_distinct_voter_domains: 1,
         capability_set: FEATURES,
     };
@@ -1466,7 +1556,10 @@ async fn three_voter_remote_target_scenario() {
         unreleased_max_log_bytes: 512 * 1024 * 1024,
         // The public genesis spec encodes whole seconds. Keep all live
         // probes and target windows on their original precise clock.
-        clock: InstantValue { epoch_second: base_time.epoch_second, nano: 0 },
+        clock: InstantValue {
+            epoch_second: base_time.epoch_second,
+            nano: 0,
+        },
         archive_namespace: ArchiveNamespace {
             provider: ObjectProvider::S3,
             scope_sha256: [7; 32],
@@ -1506,7 +1599,10 @@ async fn three_voter_remote_target_scenario() {
 
     let root_json = root_config_json(&dir, root_peer, root_user, provider_addr, provider_leaf);
     let root_bytes = serde_json::to_vec(&root_json).unwrap();
-    let root_validated = OperatorConfig::parse(&root_bytes).unwrap().validate().unwrap();
+    let root_validated = OperatorConfig::parse(&root_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
     let mut boot = runtime::start_root(
         root_validated,
         RootStart::Fresh,
@@ -1519,7 +1615,9 @@ async fn three_voter_remote_target_scenario() {
     )
     .await
     .unwrap();
-    boot.await_initial_ready(Duration::from_secs(30)).await.unwrap();
+    boot.await_initial_ready(Duration::from_secs(30))
+        .await
+        .unwrap();
     let host = boot.into_committed().await.unwrap();
     let user_cfg = OperatorConfig::parse(&root_bytes)
         .unwrap()
@@ -1651,9 +1749,7 @@ async fn three_voter_remote_target_scenario() {
     )
     .await
     {
-        wire::root_recovery_mutation_response::Result::Snapshot(snapshot) => {
-            snapshot.record_sha256
-        }
+        wire::root_recovery_mutation_response::Result::Snapshot(snapshot) => snapshot.record_sha256,
         other => panic!("root role issue failed: {other:?}"),
     };
     match mutate_root(
@@ -1698,14 +1794,19 @@ async fn three_voter_remote_target_scenario() {
         other => panic!("root grant issue failed: {other:?}"),
     }
     let release_now = clock.now().unwrap();
-    let recovery_deadline =
-        ReadDeadline::start_recovery(release_now, shift(release_now, 140), Duration::from_secs(140))
-            .unwrap();
+    let recovery_deadline = ReadDeadline::start_recovery(
+        release_now,
+        shift(release_now, 140),
+        Duration::from_secs(140),
+    )
+    .unwrap();
     let released = serving.run_root_recovery(recovery_deadline).await.unwrap();
     assert!(released.released_at.index > 0);
     released.floor_hydration.unwrap();
 
-    let root_raw = root_descriptor.encode(root_route.directory_revision).unwrap();
+    let root_raw = root_descriptor
+        .encode(root_route.directory_revision)
+        .unwrap();
     let root_descriptor_sha256: [u8; 32] = Sha256::digest(&root_raw).into();
     let root_membership = root_descriptor.membership_log_id;
     let target_descriptor = GroupDescriptor {
@@ -1727,7 +1828,11 @@ async fn three_voter_remote_target_scenario() {
             })
             .collect(),
         voter_configs: vec![vec![0, 1, 2]],
-        membership_log_id: PersistedLogId { term: 0, node_id: 0, index: 0 },
+        membership_log_id: PersistedLogId {
+            term: 0,
+            node_id: 0,
+            index: 0,
+        },
         minimum_distinct_voter_domains: 3,
         capability_set: FEATURES,
     };
@@ -1812,8 +1917,13 @@ async fn three_voter_remote_target_scenario() {
         administrator_revision: provider_revision,
         ..provision_intent.clone()
     };
-    let non_admin =
-        group::Operator::new(&dir, root_user, root_user_leaf, "provider", &provider_intent);
+    let non_admin = group::Operator::new(
+        &dir,
+        root_user,
+        root_user_leaf,
+        "provider",
+        &provider_intent,
+    );
     non_admin.reject("submit-root-group");
     let absent = read_group_status(&mut groups_client, &root_route, TARGET_GROUP, &clock).await;
     assert!(matches!(
@@ -1907,7 +2017,10 @@ async fn three_voter_remote_target_scenario() {
             root_created,
         )),
     );
-    assert!(!group_data(0).exists(), "denied active serve created target DB");
+    assert!(
+        !group_data(0).exists(),
+        "denied active serve created target DB"
+    );
     let mut wrong_root_mode = target_args(
         "fresh-target",
         &target_configs[0],
@@ -1941,7 +2054,10 @@ async fn three_voter_remote_target_scenario() {
             root_created,
         )),
     );
-    assert!(!group_data(0).exists(), "tampered manifest created target DB");
+    assert!(
+        !group_data(0).exists(),
+        "tampered manifest created target DB"
+    );
 
     // One target voter cannot reach the 2/3 bootstrap commit quorum and no
     // activation can occur.
@@ -2021,7 +2137,10 @@ async fn three_voter_remote_target_scenario() {
         "target-1-resume",
     );
     let resumed_pid1 = voter1_resumed.pid();
-    assert_ne!(resumed_pid1, old_pid1, "resume-target reused old OS process");
+    assert_ne!(
+        resumed_pid1, old_pid1,
+        "resume-target reused old OS process"
+    );
     voter1_resumed.wait_for_event("bootstrap_ready", Duration::from_secs(30));
     assert!(voter1_resumed.is_alive());
     assert_pending(
@@ -2069,19 +2188,33 @@ async fn three_voter_remote_target_scenario() {
         let proof: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
         assert_eq!(proof["ready"], serde_json::json!(true));
         assert_eq!(proof["group_id_hex"], serde_json::json!(hex(TARGET_GROUP)));
-        assert_eq!(proof["group_membership"], serde_json::json!(target_descriptor.membership_log_id));
+        assert_eq!(
+            proof["group_membership"],
+            serde_json::json!(target_descriptor.membership_log_id)
+        );
         assert!(proof["bootstrap_committed"]["index"].as_u64().unwrap() > 0);
-        assert!(proof["local_applied"]["index"].as_u64().unwrap()
-            >= proof["bootstrap_committed"]["index"].as_u64().unwrap());
+        assert!(
+            proof["local_applied"]["index"].as_u64().unwrap()
+                >= proof["bootstrap_committed"]["index"].as_u64().unwrap()
+        );
         assert!(proof["applied_index"].as_u64().unwrap() > 0);
         assert!(proof["observed_epoch_second"].as_i64().unwrap() > 0);
-        let expires = (proof["expires_epoch_second"].as_i64().unwrap(), proof["expires_nano"].as_u64().unwrap());
-        let observed = (proof["observed_epoch_second"].as_i64().unwrap(), proof["observed_nano"].as_u64().unwrap());
+        let expires = (
+            proof["expires_epoch_second"].as_i64().unwrap(),
+            proof["expires_nano"].as_u64().unwrap(),
+        );
+        let observed = (
+            proof["observed_epoch_second"].as_i64().unwrap(),
+            proof["observed_nano"].as_u64().unwrap(),
+        );
         assert!(expires > observed);
     }
     check_seed_discovery(&dir, &target_configs[0], &target_processes[0]);
     let foreign_probe = run_probe_remote_ready(&target_configs[0], b"foreign-proc", 1500);
-    assert!(!foreign_probe.status.success(), "foreign process passed probe-remote-ready");
+    assert!(
+        !foreign_probe.status.success(),
+        "foreign process passed probe-remote-ready"
+    );
     let wrong_group_probe = Command::new(bin_path())
         .args([
             "probe-remote-ready",
@@ -2092,7 +2225,10 @@ async fn three_voter_remote_target_scenario() {
         ])
         .output()
         .expect("execute wrong group probe");
-    assert!(!wrong_group_probe.status.success(), "wrong group passed probe-remote-ready");
+    assert!(
+        !wrong_group_probe.status.success(),
+        "wrong group passed probe-remote-ready"
+    );
 
     let (active_route, _) = find_admin_route(&mut admin, &clock, admin_leaf).await;
     let qualified_observation =
@@ -2113,9 +2249,18 @@ async fn three_voter_remote_target_scenario() {
     );
     assert_eq!(wire_qualified.descriptor_sha256, descriptor_sha256.to_vec());
     assert_eq!(wire_qualified.proof_sha256.len(), 32);
-    let activated_id = from_wire_log(wire_qualified.activated.as_ref().expect("activation log id"));
-    let bootstrap_id =
-        from_wire_log(wire_qualified.bootstrap_committed.as_ref().expect("bootstrap log id"));
+    let activated_id = from_wire_log(
+        wire_qualified
+            .activated
+            .as_ref()
+            .expect("activation log id"),
+    );
+    let bootstrap_id = from_wire_log(
+        wire_qualified
+            .bootstrap_committed
+            .as_ref()
+            .expect("bootstrap log id"),
+    );
     for ready in [&ready0, &ready1, &ready2] {
         assert!(ready["applied_index"].as_u64().unwrap() >= activated_id.index);
     }
@@ -2268,7 +2413,10 @@ async fn three_voter_remote_target_scenario() {
     let mut sibling = wire::meta_peer_service_client::MetaPeerServiceClient::new(
         admin_channel(&dir, target_peers[0], &target_cert_names[1]).await,
     );
-    let denied = sibling.read_local_group_readiness(request.clone()).await.unwrap_err();
+    let denied = sibling
+        .read_local_group_readiness(request.clone())
+        .await
+        .unwrap_err();
     assert_eq!(denied.code(), tonic::Code::PermissionDenied);
     drop(sibling);
     let mut local = wire::meta_peer_service_client::MetaPeerServiceClient::new(
@@ -2276,9 +2424,16 @@ async fn three_voter_remote_target_scenario() {
     );
     let mut incorrect = request.clone();
     incorrect.qualification_sha256[0] ^= 1;
-    let denied = local.read_local_group_readiness(incorrect).await.unwrap_err();
+    let denied = local
+        .read_local_group_readiness(incorrect)
+        .await
+        .unwrap_err();
     assert_eq!(denied.code(), tonic::Code::PermissionDenied);
-    let response = local.read_local_group_readiness(request.clone()).await.unwrap().into_inner();
+    let response = local
+        .read_local_group_readiness(request.clone())
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(response.original, Some(request));
     assert_eq!(response.bootstrap_committed, Some(wire_log(bootstrap_id)));
     assert!(bootstrap_id.at_or_before(from_wire_log(response.local_applied.as_ref().unwrap())));
@@ -2290,16 +2445,25 @@ async fn three_voter_remote_target_scenario() {
     voter2.stop_gracefully(Duration::from_secs(20));
     // Root membership persists and is still readable, but it cannot attest
     // that this particular target process is running after shutdown.
-    let still_enrolled = production_clients[2].current(
-        &target_descriptor.replica_nodes[2].placement,
-        production_clients[2].deadline().unwrap(),
-    ).await.unwrap();
+    let still_enrolled = production_clients[2]
+        .current(
+            &target_descriptor.replica_nodes[2].placement,
+            production_clients[2].deadline().unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(still_enrolled.qualified.activated, activated_id);
     let stopped = run_probe_remote_ready(&target_configs[2], &target_processes[2], 3000);
-    assert!(!stopped.status.success(), "stopped remote voter passed readiness");
+    assert!(
+        !stopped.status.success(),
+        "stopped remote voter passed readiness"
+    );
     assert!(stopped.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&stopped.stderr).contains("local target peer unavailable"),
-        "unexpected stopped-voter denial: {}", String::from_utf8_lossy(&stopped.stderr));
+    assert!(
+        String::from_utf8_lossy(&stopped.stderr).contains("local target peer unavailable"),
+        "unexpected stopped-voter denial: {}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
     assert!(voter0.is_alive(), "stopping active voter 2 killed voter 0");
     assert!(
         voter1_resumed.is_alive(),
@@ -2314,8 +2478,14 @@ async fn three_voter_remote_target_scenario() {
     );
     wrong_group[2] = hex(b"unconfigured-group");
     let denial = run_expect_denied("serve unconfigured group", cli_command(&wrong_group));
-    assert!(denial.contains("requested group is absent from the local placement roster"), "{denial}");
-    assert!(denial.contains("startup_failed") && denial.contains("invalid_input"), "{denial}");
+    assert!(
+        denial.contains("requested group is absent from the local placement roster"),
+        "{denial}"
+    );
+    assert!(
+        denial.contains("startup_failed") && denial.contains("invalid_input"),
+        "{denial}"
+    );
     assert!(!denial.contains("listener_ready"), "{denial}");
 
     // An optional, separately pinned pre-readiness executable can serve the
@@ -2323,18 +2493,30 @@ async fn three_voter_remote_target_scenario() {
     // Never include a mixed-version restart in single-artifact evidence.
     let previous_bin = std::env::var_os("PANGROVA_META_PRE_READINESS_BINARY");
     let previous_sha = std::env::var_os("PANGROVA_META_PRE_READINESS_SHA256");
-    assert_eq!(previous_bin.is_some(), previous_sha.is_some(), "incomplete mixed-version inputs");
+    assert_eq!(
+        previous_bin.is_some(),
+        previous_sha.is_some(),
+        "incomplete mixed-version inputs"
+    );
     if let (Some(path), Some(digest)) = (previous_bin, previous_sha) {
-        assert!(expected_release.is_none(), "mixed version test requires a separate run");
+        assert!(
+            expected_release.is_none(),
+            "mixed version test requires a separate run"
+        );
         let previous = fs::canonicalize(path).unwrap();
         let digest = digest.into_string().unwrap();
         assert_ne!(digest, bin_sha);
         assert_eq!(hex(&Sha256::digest(fs::read(&previous).unwrap())), digest);
         let mut command = Command::new(&previous);
         command.args(target_args(
-            "serve", &target_configs[2], &target_processes[2], &signed_path, root_created,
+            "serve",
+            &target_configs[2],
+            &target_processes[2],
+            &signed_path,
+            root_created,
         ));
-        let mut older = ObservedProcess::spawn_verified(command, "target-2-pre-readiness", &previous);
+        let mut older =
+            ObservedProcess::spawn_verified(command, "target-2-pre-readiness", &previous);
         let event = older.wait_for_event("listener_ready", Duration::from_secs(30));
         assert_eq!(event["result"], serde_json::json!("ok"));
         let result = run_probe_remote_ready(&target_configs[2], &target_processes[2], 3000);
@@ -2344,7 +2526,9 @@ async fn three_voter_remote_target_scenario() {
         assert!(error.contains("peer lacks local readiness RPC"), "{error}");
         assert!(older.is_alive());
         older.stop_gracefully(Duration::from_secs(20));
-        eprintln!("REMOTE_TARGET_MIXED_VERSION previous={digest} probe={bin_sha} rejected=unimplemented");
+        eprintln!(
+            "REMOTE_TARGET_MIXED_VERSION previous={digest} probe={bin_sha} rejected=unimplemented"
+        );
     }
 
     let mut voter2_serving = ObservedProcess::spawn(
@@ -2372,10 +2556,16 @@ async fn three_voter_remote_target_scenario() {
     assert_eq!(reopened.descriptor, target_descriptor);
     assert_eq!(reopened.qualified.activated, activated_id);
     let restarted = run_probe_remote_ready(&target_configs[2], &target_processes[2], 3000);
-    assert!(restarted.status.success(), "reopened voter readiness failed: {}",
-        String::from_utf8_lossy(&restarted.stderr));
+    assert!(
+        restarted.status.success(),
+        "reopened voter readiness failed: {}",
+        String::from_utf8_lossy(&restarted.stderr)
+    );
     let proof: serde_json::Value = serde_json::from_slice(&restarted.stdout).unwrap();
-    assert_eq!(proof["bootstrap_committed"], serde_json::json!(bootstrap_id));
+    assert_eq!(
+        proof["bootstrap_committed"],
+        serde_json::json!(bootstrap_id)
+    );
     assert!(proof["local_applied"]["index"].as_u64().unwrap() >= bootstrap_id.index);
 
     // All three active OS processes drain cleanly on SIGTERM.

@@ -4,6 +4,21 @@
 //! Single-host multi-process tests exercise process identity, mTLS transport,
 //! durability, quorum loss/rejoin, and isolation; they do not substitute for
 //! cross-physical-host HA qualification.
+use meta_protocol::{
+    command::InstantValue,
+    object::ObjectProvider,
+    receipt::archive::transfer::ArchiveNamespace,
+    root::bootstrap::RootBootstrapManifest,
+    root::directory::{
+        DirectoryBudget, GroupDescriptor, ReplicaNode, RootActorEnrollment, RootActorRole,
+        ROOT_DIRECTORY_SCOPE,
+    },
+    root::genesis::{RootGenesisBody, RootGenesisCommand},
+    rpc as wire,
+    state::{GroupPlacementIdentity, ReceiptBudget},
+    storage::PersistedLogId,
+};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -12,26 +27,11 @@ use std::{
     process::{Child, Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use meta_protocol::{
-    root::bootstrap::RootBootstrapManifest,
-    command::InstantValue,
-    object::ObjectProvider,
-    receipt::archive::transfer::ArchiveNamespace,
-    root::directory::{
-        DirectoryBudget, GroupDescriptor, ROOT_DIRECTORY_SCOPE, ReplicaNode, RootActorEnrollment,
-        RootActorRole,
-    },
-    root::genesis::{RootGenesisBody, RootGenesisCommand},
-    rpc as wire,
-    state::{GroupPlacementIdentity, ReceiptBudget},
-    storage::PersistedLogId,
-};
-use sha2::{Digest, Sha256};
 
-#[path = "../../testing/pki.rs"]
-mod pki;
 #[path = "support/denied.rs"]
 mod denied;
+#[path = "../../testing/pki.rs"]
+mod pki;
 
 const DEFAULT_BIN: &str = env!("CARGO_BIN_EXE_meta-server");
 
@@ -43,7 +43,6 @@ fn bin_path() -> PathBuf {
         None => PathBuf::from(DEFAULT_BIN),
     }
 }
-
 
 struct TempRoot(PathBuf);
 impl Drop for TempRoot {
@@ -60,19 +59,33 @@ impl ManagedProcess {
     fn spawn(mut cmd: Command, node_id: u64) -> Self {
         cmd.stdout(Stdio::null()).stderr(Stdio::piped());
         let child = cmd.spawn().expect("spawn actual meta-server process");
-        let process = Self { child: Some(child), node_id };
+        let process = Self {
+            child: Some(child),
+            node_id,
+        };
         // Check fresh, rejoined and restarted voters against the staged executable.
-        assert_eq!(process_executable(process.pid()), fs::canonicalize(bin_path()).unwrap());
+        assert_eq!(
+            process_executable(process.pid()),
+            fs::canonicalize(bin_path()).unwrap()
+        );
         process
     }
     fn pid(&self) -> u32 {
         self.child.as_ref().expect("running process").id()
     }
     fn is_alive(&mut self) -> bool {
-        matches!(self.child.as_mut().expect("running process").try_wait(), Ok(None))
+        matches!(
+            self.child.as_mut().expect("running process").try_wait(),
+            Ok(None)
+        )
     }
     fn take_stderr(&mut self) -> std::process::ChildStderr {
-        self.child.as_mut().expect("running process").stderr.take().expect("stderr piped")
+        self.child
+            .as_mut()
+            .expect("running process")
+            .stderr
+            .take()
+            .expect("stderr piped")
     }
     fn sample(&self, metrics: &std::sync::mpsc::Receiver<serde_json::Value>) -> serde_json::Value {
         let pid = self.pid();
@@ -87,14 +100,23 @@ impl ManagedProcess {
         sample
     }
     fn stop_gracefully(&mut self, timeout: Duration) {
-        let Some(mut child) = self.child.take() else { return };
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
         let pid = child.id().to_string();
-        let sig = Command::new("kill").args(["-TERM", &pid]).status().expect("send SIGTERM");
+        let sig = Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .expect("send SIGTERM");
         assert!(sig.success(), "SIGTERM failed for node {}", self.node_id);
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(status) = child.try_wait().expect("poll child exit") {
-                assert!(status.success(), "node {} exited non-zero on SIGTERM: {status:?}", self.node_id);
+                assert!(
+                    status.success(),
+                    "node {} exited non-zero on SIGTERM: {status:?}",
+                    self.node_id
+                );
                 return;
             }
             if Instant::now() >= deadline {
@@ -109,7 +131,9 @@ impl ManagedProcess {
 impl Drop for ManagedProcess {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
+            let _ = Command::new("kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status();
             let end = Instant::now() + Duration::from_secs(5);
             while Instant::now() < end {
                 if matches!(child.try_wait(), Ok(Some(_))) {
@@ -170,11 +194,16 @@ fn now_utc() -> InstantValue {
 }
 
 fn shift(t: InstantValue, secs: i64) -> InstantValue {
-    InstantValue { epoch_second: t.epoch_second + secs, nano: t.nano }
+    InstantValue {
+        epoch_second: t.epoch_second + secs,
+        nano: t.nano,
+    }
 }
 
 fn reserve_ports(count: usize) -> Vec<TcpListener> {
-    (0..count).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect()
+    (0..count)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect()
 }
 
 fn write_node_config(
@@ -187,7 +216,8 @@ fn write_node_config(
     provider_cert: [u8; 32],
 ) -> PathBuf {
     let storage_root = private_dir(&dir.join(format!("node-{node_id}")));
-    let value = meta_protocol::receipt::archive::backup::max_encoded_bytes().unwrap()
+    let value = meta_protocol::receipt::archive::backup::max_encoded_bytes()
+        .unwrap()
         .max(meta_protocol::group::floor::GroupRecoveryFloor::max_encoded_bytes().unwrap())
         .max(meta_protocol::state::max_state_value_bytes().unwrap());
     let key = meta_protocol::state::max_state_key_bytes();
@@ -357,7 +387,9 @@ fn observe_listener(
             if std::env::var_os("PANGROVA_META_TEST_CHILD_STDERR").is_some() {
                 eprintln!("[child-stderr] {line}");
             }
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
             match v.get("event").and_then(|e| e.as_str()) {
                 Some("listener_ready") if !notified => {
                     let _ = tx.send(Ok(v.get("applied_index").and_then(|i| i.as_u64())));
@@ -367,12 +399,16 @@ fn observe_listener(
                     let _ = tx.send(Err(line));
                     notified = true;
                 }
-                Some("host_metrics") => { let _ = metrics.try_send(v); }
+                Some("host_metrics") => {
+                    let _ = metrics.try_send(v);
+                }
                 _ => {}
             }
         }
     });
-    let index = rx.recv_timeout(timeout).expect("timed out awaiting listener_ready")
+    let index = rx
+        .recv_timeout(timeout)
+        .expect("timed out awaiting listener_ready")
         .expect("meta-server startup failed");
     (index, samples)
 }
@@ -407,10 +443,16 @@ fn run_probe_ready(
         .expect("execute meta-server probe-ready")
 }
 
-async fn connect_channel(dir: &Path, addr: SocketAddr, client_name: &str) -> tonic::transport::Channel {
+async fn connect_channel(
+    dir: &Path,
+    addr: SocketAddr,
+    client_name: &str,
+) -> tonic::transport::Channel {
     let tls = tonic::transport::ClientTlsConfig::new()
         .domain_name("127.0.0.1")
-        .ca_certificate(tonic::transport::Certificate::from_pem(fs::read(dir.join("ca.pem")).unwrap()))
+        .ca_certificate(tonic::transport::Certificate::from_pem(
+            fs::read(dir.join("ca.pem")).unwrap(),
+        ))
         .identity(tonic::transport::Identity::from_pem(
             fs::read(dir.join(format!("{client_name}.pem"))).unwrap(),
             fs::read(dir.join(format!("{client_name}.key"))).unwrap(),
@@ -488,9 +530,16 @@ fn process_executable(pid: u32) -> PathBuf {
             .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
             .output()
             .expect("query running process command");
-        assert!(out.status.success(), "ps command failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "ps command failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let text = String::from_utf8_lossy(&out.stdout);
-        let command = text.split_whitespace().next().expect("running process command path");
+        let command = text
+            .split_whitespace()
+            .next()
+            .expect("running process command path");
         fs::canonicalize(command).expect("canonical running process executable")
     }
 }
@@ -500,7 +549,11 @@ fn process_rss_kib(pid: u32) -> u64 {
         .args(["-o", "rss=", "-p", &pid.to_string()])
         .output()
         .expect("measure actual process RSS");
-    assert!(out.status.success(), "ps rss failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "ps rss failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout)
         .trim()
         .parse::<u64>()
@@ -508,11 +561,15 @@ fn process_rss_kib(pid: u32) -> u64 {
 }
 
 fn directory_bytes(path: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(path) else { return 0 };
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
     let mut total = 0u64;
     for entry in entries.flatten() {
         let child = entry.path();
-        let Ok(metadata) = fs::symlink_metadata(&child) else { continue };
+        let Ok(metadata) = fs::symlink_metadata(&child) else {
+            continue;
+        };
         if metadata.is_dir() {
             total = total.saturating_add(directory_bytes(&child));
         } else if metadata.is_file() {
@@ -525,19 +582,38 @@ fn directory_bytes(path: &Path) -> u64 {
 fn setup_cluster_fixture(
     name: &str,
     voters: u64,
-) -> (TempRoot, Vec<u8>, Vec<SocketAddr>, Vec<SocketAddr>, Vec<[u8; 32]>, [u8; 32], [u8; 32], PathBuf, PathBuf, PathBuf, TcpListener) {
+) -> (
+    TempRoot,
+    Vec<u8>,
+    Vec<SocketAddr>,
+    Vec<SocketAddr>,
+    Vec<[u8; 32]>,
+    [u8; 32],
+    [u8; 32],
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    TcpListener,
+) {
     let base = std::env::temp_dir().join(format!(
         "pangrova-bm-{name}-{}-{}",
         std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     ));
     let dir = private_dir(&base);
     pki::write_ca(&dir);
     let mut sockets = reserve_ports((voters as usize) * 2 + 1);
     let provider_socket = sockets.pop().unwrap();
     let provider_addr = provider_socket.local_addr().unwrap();
-    let peer_addrs: Vec<SocketAddr> = (0..voters as usize).map(|i| sockets[i].local_addr().unwrap()).collect();
-    let user_addrs: Vec<SocketAddr> = (0..voters as usize).map(|i| sockets[voters as usize + i].local_addr().unwrap()).collect();
+    let peer_addrs: Vec<SocketAddr> = (0..voters as usize)
+        .map(|i| sockets[i].local_addr().unwrap())
+        .collect();
+    let user_addrs: Vec<SocketAddr> = (0..voters as usize)
+        .map(|i| sockets[voters as usize + i].local_addr().unwrap())
+        .collect();
     drop(sockets);
 
     let cluster = format!("bm-cluster-{name}").into_bytes();
@@ -565,7 +641,15 @@ fn setup_cluster_fixture(
             peer_certificate_sha256: peer_leaf,
             process_incarnation: format!("proc-{n}").into_bytes(),
         });
-        write_node_config(&dir, &cluster, n, peer_addrs[n as usize], user_addrs[n as usize], provider_addr, provider_cert);
+        write_node_config(
+            &dir,
+            &cluster,
+            n,
+            peer_addrs[n as usize],
+            user_addrs[n as usize],
+            provider_addr,
+            provider_cert,
+        );
     }
 
     let op_key = operator_key(&dir);
@@ -576,7 +660,11 @@ fn setup_cluster_fixture(
         group_id: b"root".to_vec(),
         replica_nodes,
         voter_configs: vec![(0..voters).collect()],
-        membership_log_id: PersistedLogId { term: 0, node_id: 0, index: 0 },
+        membership_log_id: PersistedLogId {
+            term: 0,
+            node_id: 0,
+            index: 0,
+        },
         minimum_distinct_voter_domains: u8::try_from(voters).unwrap(),
         capability_set: 201,
     };
@@ -649,14 +737,35 @@ fn setup_cluster_fixture(
     let manifest_path = sign_manifest(&dir, &manifest.canonical_bytes().unwrap());
     let key_path = dir.join("operator.pub");
 
-    (TempRoot(dir), cluster, peer_addrs, user_addrs, user_leaves, admin_cert, op_key_sha, manifest_path, genesis_path, key_path, provider_socket)
+    (
+        TempRoot(dir),
+        cluster,
+        peer_addrs,
+        user_addrs,
+        user_leaves,
+        admin_cert,
+        op_key_sha,
+        manifest_path,
+        genesis_path,
+        key_path,
+        provider_socket,
+    )
 }
 
-fn spawn_fresh(dir: &Path, node_id: u64, manifest: &Path, genesis: &Path, key: &Path, key_sha: [u8; 32]) -> ManagedProcess {
+fn spawn_fresh(
+    dir: &Path,
+    node_id: u64,
+    manifest: &Path,
+    genesis: &Path,
+    key: &Path,
+    key_sha: [u8; 32],
+) -> ManagedProcess {
     let mut cmd = Command::new(bin_path());
     cmd.args([
         "fresh-root",
-        &dir.join(format!("config-{node_id}.json")).display().to_string(),
+        &dir.join(format!("config-{node_id}.json"))
+            .display()
+            .to_string(),
         &hex(b"root"),
         &hex(format!("proc-{node_id}").as_bytes()),
         &manifest.display().to_string(),
@@ -671,7 +780,9 @@ fn spawn_serve(dir: &Path, node_id: u64) -> ManagedProcess {
     let mut cmd = Command::new(bin_path());
     cmd.args([
         "serve",
-        &dir.join(format!("config-{node_id}.json")).display().to_string(),
+        &dir.join(format!("config-{node_id}.json"))
+            .display()
+            .to_string(),
         &hex(b"root"),
         &hex(format!("proc-{node_id}").as_bytes()),
     ]);
@@ -682,13 +793,22 @@ fn release_identity() -> (PathBuf, String, String) {
     let bin = bin_path();
     let bin_bytes = fs::read(&bin).expect("read compiled meta-server executable");
     let bin_sha = hex(&Sha256::digest(&bin_bytes));
-    let ver = Command::new(&bin).arg("--version").output().expect("run --version");
+    let ver = Command::new(&bin)
+        .arg("--version")
+        .output()
+        .expect("run --version");
     assert!(ver.status.success());
     let ver_text = String::from_utf8(ver.stdout).unwrap();
     assert!(ver_text.starts_with("meta-server "), "{ver_text}");
-    assert_eq!(ver_text.trim(), concat!("meta-server ", env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        ver_text.trim(),
+        concat!("meta-server ", env!("CARGO_PKG_VERSION"))
+    );
     if let Ok(expected) = std::env::var("PANGROVA_META_RELEASE_BINARY_SHA256") {
-        assert_eq!(bin_sha, expected, "release artifact binary digest differs from running process");
+        assert_eq!(
+            bin_sha, expected,
+            "release artifact binary digest differs from running process"
+        );
     }
     (bin, bin_sha, ver_text)
 }
@@ -699,8 +819,19 @@ async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1(
     // Gate 1: Provenance of exact compiled executable
     let (bin, bin_sha, ver_text) = release_identity();
 
-    let (root, cluster, _peers, users, user_leaves, admin_cert, key_sha, manifest, genesis, key_path, _prov) =
-        setup_cluster_fixture("single", 1);
+    let (
+        root,
+        cluster,
+        _peers,
+        users,
+        user_leaves,
+        admin_cert,
+        key_sha,
+        manifest,
+        genesis,
+        key_path,
+        _prov,
+    ) = setup_cluster_fixture("single", 1);
     let dir = &root.0;
     let readonly_cert = issue_cert(dir, "readonly-probe");
 
@@ -725,16 +856,31 @@ async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1(
     assert!(genesis_rev >= 1);
 
     // Unauthorized client must fail readiness probe closed
-    let unauth_out = run_probe_ready(dir, users[0], user_leaves[0], "unauthorized", &cluster, genesis_rev, 3000);
-    assert!(!unauth_out.status.success(), "unauthorized client unexpectedly passed probe-ready");
+    let unauth_out = run_probe_ready(
+        dir,
+        users[0],
+        user_leaves[0],
+        "unauthorized",
+        &cluster,
+        genesis_rev,
+        3000,
+    );
+    assert!(
+        !unauth_out.status.success(),
+        "unauthorized client unexpectedly passed probe-ready"
+    );
 
     assert!(unauth_out.stdout.is_empty());
     let denied = String::from_utf8(unauth_out.stderr).unwrap();
-    assert!(denied.contains("PermissionDenied") && denied.contains("reason=4"), "{denied}");
+    assert!(
+        denied.contains("PermissionDenied") && denied.contains("reason=4"),
+        "{denied}"
+    );
 
     // Admin enrolls a non-admin BackupProvider actor over real mTLS
     let admin_ch = connect_channel(dir, users[0], "admin").await;
-    let mut admin_client = wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(admin_ch);
+    let mut admin_client =
+        wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(admin_ch);
     let op_deadline = shift(now_utc(), 30);
     let enroll_req = enroll_backup_provider_request(
         &cluster,
@@ -746,8 +892,14 @@ async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1(
         "readonly-probe-inc",
         op_deadline,
     );
-    let enroll_resp = admin_client.mutate_root_recovery(enroll_req.clone()).await.unwrap().into_inner();
-    let Some(wire::root_recovery_mutation_response::Result::Actor(original_receipt)) = enroll_resp.result else {
+    let enroll_resp = admin_client
+        .mutate_root_recovery(enroll_req.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(wire::root_recovery_mutation_response::Result::Actor(original_receipt)) =
+        enroll_resp.result
+    else {
         panic!("expected committed RootActorMutationReceipt, got {enroll_resp:?}");
     };
     assert_eq!(original_receipt.certificate_sha256, readonly_cert.to_vec());
@@ -756,32 +908,69 @@ async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1(
     assert!(committed_rev > genesis_rev);
 
     // Gate 2: Genuine read-only readiness using non-admin certificate via actual CLI subprocess
-    let probe_out = run_probe_ready(dir, users[0], user_leaves[0], "readonly-probe", &cluster, genesis_rev, 3000);
-    assert!(probe_out.status.success(), "non-admin probe-ready failed: {}", String::from_utf8_lossy(&probe_out.stderr));
+    let probe_out = run_probe_ready(
+        dir,
+        users[0],
+        user_leaves[0],
+        "readonly-probe",
+        &cluster,
+        genesis_rev,
+        3000,
+    );
+    assert!(
+        probe_out.status.success(),
+        "non-admin probe-ready failed: {}",
+        String::from_utf8_lossy(&probe_out.stderr)
+    );
     let probe_json: serde_json::Value = serde_json::from_slice(&probe_out.stdout).unwrap();
     assert_eq!(probe_json["ready"], serde_json::json!(true));
     assert!(probe_json["applied_index"].as_u64().unwrap() >= committed_rev);
 
     assert!(probe_json["group_membership"]["index"].as_u64().unwrap() <= committed_rev);
-    let instant = |prefix: &str| (
-        probe_json[format!("{prefix}_epoch_second")].as_i64().unwrap(),
-        probe_json[format!("{prefix}_nano")].as_u64().unwrap(),
-    );
+    let instant = |prefix: &str| {
+        (
+            probe_json[format!("{prefix}_epoch_second")]
+                .as_i64()
+                .unwrap(),
+            probe_json[format!("{prefix}_nano")].as_u64().unwrap(),
+        )
+    };
     assert!(instant("observed") < instant("expires"));
-    let stale = run_probe_ready(dir, users[0], user_leaves[0], "readonly-probe", &cluster, committed_rev, 3000);
+    let stale = run_probe_ready(
+        dir,
+        users[0],
+        user_leaves[0],
+        "readonly-probe",
+        &cluster,
+        committed_rev,
+        3000,
+    );
     assert!(!stale.status.success() && stale.stdout.is_empty());
     let error = String::from_utf8(stale.stderr).unwrap();
-    assert!(error.contains("WouldBlock") && error.contains("reason=3"), "{error}");
+    assert!(
+        error.contains("WouldBlock") && error.contains("reason=3"),
+        "{error}"
+    );
 
     // Non-admin must NOT be allowed to mutate root recovery
     let ro_ch = connect_channel(dir, users[0], "readonly-probe").await;
-    let mut ro_admin_client = wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(ro_ch.clone());
-    let forbidden = ro_admin_client.mutate_root_recovery(enroll_req.clone()).await.unwrap().into_inner();
-    assert!(matches!(
-        forbidden.result,
-        Some(wire::root_recovery_mutation_response::Result::Unavailable(reason))
-            if reason.reason() == wire::RootRecoveryUnavailableReason::PermissionDenied
-    ), "{forbidden:?}");
+    let mut ro_admin_client =
+        wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(
+            ro_ch.clone(),
+        );
+    let forbidden = ro_admin_client
+        .mutate_root_recovery(enroll_req.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        matches!(
+            forbidden.result,
+            Some(wire::root_recovery_mutation_response::Result::Unavailable(reason))
+                if reason.reason() == wire::RootRecoveryUnavailableReason::PermissionDenied
+        ),
+        "{forbidden:?}"
+    );
 
     // Diagnostics use the process-local signal path and must leave its
     // existing authenticated channel usable.
@@ -791,7 +980,10 @@ async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1(
     assert_eq!(sample["group"]["state"], "Leader");
     assert_eq!(sample["group"]["node_id"], 0);
     assert!(sample["group"]["quorum_ack_age_ms"].is_u64());
-    assert_eq!(sample["group"].get("leader_contact_age_ms"), Some(&serde_json::Value::Null));
+    assert_eq!(
+        sample["group"].get("leader_contact_age_ms"),
+        Some(&serde_json::Value::Null)
+    );
     assert_eq!(sample["diagnostics"]["queue_dropped_total"], 0);
     assert_eq!(sample["diagnostics"]["coalesced_samples_total"], 0);
     let activity = &sample["group"]["activity"];
@@ -816,12 +1008,17 @@ async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1(
         assert!(sample["user"][key].as_u64().unwrap() > 0);
     }
     let status_limit = shift(now_utc(), 3);
-    let after = admin_client.resolve_root_recovery_operation(wire::ResolveRootRecoveryOperationRequest {
-        original: Some(enroll_req.clone()),
-        status_deadline: Some(wire::AnchorInstant {
-            epoch_second: Some(status_limit.epoch_second), nano: Some(status_limit.nano),
-        }),
-    }).await.unwrap().into_inner();
+    let after = admin_client
+        .resolve_root_recovery_operation(wire::ResolveRootRecoveryOperationRequest {
+            original: Some(enroll_req.clone()),
+            status_deadline: Some(wire::AnchorInstant {
+                epoch_second: Some(status_limit.epoch_second),
+                nano: Some(status_limit.nano),
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
     assert!(matches!(after.result,
         Some(wire::resolve_root_recovery_operation_response::Result::Actor(saved)) if saved == original_receipt));
     drop(ro_admin_client);
@@ -835,8 +1032,12 @@ async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1(
     // exercise the host authority check or detect an accidental disk open.
     for mode in ["fresh-target", "resume-target"] {
         let mut cmd = Command::new(bin_path());
-        cmd.arg(mode).arg(dir.join("config-0.json")).arg(hex(b"root"))
-            .arg(hex(b"proc-0")).arg(&manifest).args(["1", "0", "1"]);
+        cmd.arg(mode)
+            .arg(dir.join("config-0.json"))
+            .arg(hex(b"root"))
+            .arg(hex(b"proc-0"))
+            .arg(&manifest)
+            .args(["1", "0", "1"]);
         denied::reject_mixed_mode(mode, cmd);
     }
     let mut restarted = spawn_serve(dir, 0);
@@ -851,7 +1052,10 @@ async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1(
 
     // Read back exact original receipt WITHOUT repeating mutation (RPO=0 proof)
     let admin_ch2 = connect_channel(dir, users[0], "admin").await;
-    let mut admin_client2 = wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(admin_ch2);
+    let mut admin_client2 =
+        wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(
+            admin_ch2,
+        );
     let resolve_dl = shift(now_utc(), 10);
     let resolved = admin_client2
         .resolve_root_recovery_operation(wire::ResolveRootRecoveryOperationRequest {
@@ -864,18 +1068,36 @@ async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1(
         .await
         .unwrap()
         .into_inner();
-    let Some(wire::resolve_root_recovery_operation_response::Result::Actor(survived_receipt)) = resolved.result else {
+    let Some(wire::resolve_root_recovery_operation_response::Result::Actor(survived_receipt)) =
+        resolved.result
+    else {
         panic!("original receipt did not survive clean OS restart: {resolved:?}");
     };
-    assert_eq!(survived_receipt, original_receipt, "RPO=0 violation: post-restart receipt differs");
+    assert_eq!(
+        survived_receipt, original_receipt,
+        "RPO=0 violation: post-restart receipt differs"
+    );
 
     // Non-admin readiness still succeeds after ordinary restart
-    let probe_after = run_probe_ready(dir, users[0], user_leaves[0], "readonly-probe", &cluster, genesis_rev, 3000);
-    assert!(probe_after.status.success(), "post-restart probe-ready failed: {}", String::from_utf8_lossy(&probe_after.stderr));
+    let probe_after = run_probe_ready(
+        dir,
+        users[0],
+        user_leaves[0],
+        "readonly-probe",
+        &cluster,
+        genesis_rev,
+        3000,
+    );
+    assert!(
+        probe_after.status.success(),
+        "post-restart probe-ready failed: {}",
+        String::from_utf8_lossy(&probe_after.stderr)
+    );
 
     // S1 Single-voter ReadIndex latency/throughput benchmark (100 authorized mTLS RPCs)
     let ro_ch2 = connect_channel(dir, users[0], "readonly-probe").await;
-    let mut dir_client = wire::root_directory_read_service_client::RootDirectoryReadServiceClient::new(ro_ch2);
+    let mut dir_client =
+        wire::root_directory_read_service_client::RootDirectoryReadServiceClient::new(ro_ch2);
     let mut latencies_us = Vec::with_capacity(100);
     let bench_start = Instant::now();
     for _ in 0..100 {
@@ -893,7 +1115,10 @@ async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1(
             .await
             .unwrap()
             .into_inner();
-        assert!(matches!(resp.result, Some(wire::resolve_scope_route_response::Result::Route(_))));
+        assert!(matches!(
+            resp.result,
+            Some(wire::resolve_scope_route_response::Result::Route(_))
+        ));
         latencies_us.push(t0.elapsed().as_micros());
     }
     let total_s = bench_start.elapsed().as_secs_f64();
@@ -928,7 +1153,15 @@ async fn find_leader_index(
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         for &idx in active {
-            let out = run_probe_ready(dir, users[idx], leaves[idx], client_name, cluster, genesis_rev, 1500);
+            let out = run_probe_ready(
+                dir,
+                users[idx],
+                leaves[idx],
+                client_name,
+                cluster,
+                genesis_rev,
+                1500,
+            );
             if out.status.success() {
                 let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
                 if json["ready"] == serde_json::json!(true) {
@@ -945,8 +1178,19 @@ async fn find_leader_index(
 async fn gate_1_2_4_5_three_voter_os_processes_quorum_loss_rejoin_isolation_and_s1() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     voters::verify_release(3);
-    let (root, cluster, _peers, users, user_leaves, admin_cert, key_sha, manifest, genesis, key_path, _prov) =
-        setup_cluster_fixture("three", 3);
+    let (
+        root,
+        cluster,
+        _peers,
+        users,
+        user_leaves,
+        admin_cert,
+        key_sha,
+        manifest,
+        genesis,
+        key_path,
+        _prov,
+    ) = setup_cluster_fixture("three", 3);
     let dir = &root.0;
     let probe1_cert = issue_cert(dir, "probe-1");
     let probe2_cert = issue_cert(dir, "probe-2");
@@ -974,16 +1218,39 @@ async fn gate_1_2_4_5_three_voter_os_processes_quorum_loss_rejoin_isolation_and_
         }
     }
     let genesis_rev = genesis_rev.unwrap();
-    let mut campaign = voters::Campaign::new(dir, &cluster, genesis_rev, admin_cert, &users, &user_leaves);
+    let mut campaign =
+        voters::Campaign::new(dir, &cluster, genesis_rev, admin_cert, &users, &user_leaves);
 
     // Find current leader and commit op-1 (enroll non-admin probe-1)
-    let (leader1, _) = find_leader_index(dir, &users, &user_leaves, &[0, 1, 2], "admin", &cluster, genesis_rev, Duration::from_secs(20)).await;
+    let (leader1, _) = find_leader_index(
+        dir,
+        &users,
+        &user_leaves,
+        &[0, 1, 2],
+        "admin",
+        &cluster,
+        genesis_rev,
+        Duration::from_secs(20),
+    )
+    .await;
     let ch1 = connect_channel(dir, users[leader1], "admin").await;
-    let mut client1 = wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(ch1);
+    let mut client1 =
+        wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(ch1);
     let op1_req = enroll_backup_provider_request(
-        &cluster, genesis_rev, admin_cert, b"bm-3v-op-1", probe1_cert, "probe-1", "probe-1-inc", shift(now_utc(), 60),
+        &cluster,
+        genesis_rev,
+        admin_cert,
+        b"bm-3v-op-1",
+        probe1_cert,
+        "probe-1",
+        "probe-1-inc",
+        shift(now_utc(), 60),
     );
-    let r1 = client1.mutate_root_recovery(op1_req.clone()).await.unwrap().into_inner();
+    let r1 = client1
+        .mutate_root_recovery(op1_req.clone())
+        .await
+        .unwrap()
+        .into_inner();
     let Some(wire::root_recovery_mutation_response::Result::Actor(receipt1)) = r1.result else {
         panic!("3-voter op-1 failed: {r1:?}");
     };
@@ -991,8 +1258,20 @@ async fn gate_1_2_4_5_three_voter_os_processes_quorum_loss_rejoin_isolation_and_
     drop(client1);
 
     // Non-admin probe-1 readiness succeeds on leader1
-    let p1_out = run_probe_ready(dir, users[leader1], user_leaves[leader1], "probe-1", &cluster, genesis_rev, 3000);
-    assert!(p1_out.status.success(), "probe-1 failed on 3-voter leader: {}", String::from_utf8_lossy(&p1_out.stderr));
+    let p1_out = run_probe_ready(
+        dir,
+        users[leader1],
+        user_leaves[leader1],
+        "probe-1",
+        &cluster,
+        genesis_rev,
+        3000,
+    );
+    assert!(
+        p1_out.status.success(),
+        "probe-1 failed on 3-voter leader: {}",
+        String::from_utf8_lossy(&p1_out.stderr)
+    );
 
     // Sample after a real commit, before the failure campaign. No single
     // follower is required to have matched the leader at the sampling cut.
@@ -1018,31 +1297,68 @@ async fn gate_1_2_4_5_three_voter_os_processes_quorum_loss_rejoin_isolation_and_
     );
 
     // Gate 5 (Isolation) + Gate 4a (Quorum survival 3->2): stop the CURRENT LEADER OS process
-    procs[leader1].as_mut().unwrap().stop_gracefully(Duration::from_secs(20));
+    procs[leader1]
+        .as_mut()
+        .unwrap()
+        .stop_gracefully(Duration::from_secs(20));
     procs[leader1] = None;
     let survivors: Vec<usize> = (0..3).filter(|&i| i != leader1).collect();
     for &s in &survivors {
-        assert!(procs[s].as_mut().unwrap().is_alive(), "stopping leader {leader1} unexpectedly stopped sibling {s}");
+        assert!(
+            procs[s].as_mut().unwrap().is_alive(),
+            "stopping leader {leader1} unexpectedly stopped sibling {s}"
+        );
     }
 
     // Remaining 2/3 voters elect a new leader, preserve op-1 receipt (RPO=0), and commit op-2
-    let (leader2, proof2) = find_leader_index(dir, &users, &user_leaves, &survivors, "probe-1", &cluster, genesis_rev, Duration::from_secs(25)).await;
+    let (leader2, proof2) = find_leader_index(
+        dir,
+        &users,
+        &user_leaves,
+        &survivors,
+        "probe-1",
+        &cluster,
+        genesis_rev,
+        Duration::from_secs(25),
+    )
+    .await;
     assert_ne!(leader2, leader1);
     assert!(proof2["applied_index"].as_u64().unwrap() >= receipt1.applied_revision.unwrap());
 
     let ch2 = connect_channel(dir, users[leader2], "admin").await;
-    let mut client2 = wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(ch2);
+    let mut client2 =
+        wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(ch2);
     let dl = shift(now_utc(), 10);
-    let resolved1 = client2.resolve_root_recovery_operation(wire::ResolveRootRecoveryOperationRequest {
-        original: Some(op1_req.clone()),
-        status_deadline: Some(wire::AnchorInstant { epoch_second: Some(dl.epoch_second), nano: Some(dl.nano) }),
-    }).await.unwrap().into_inner();
-    assert!(matches!(resolved1.result, Some(wire::resolve_root_recovery_operation_response::Result::Actor(r)) if r == receipt1));
+    let resolved1 = client2
+        .resolve_root_recovery_operation(wire::ResolveRootRecoveryOperationRequest {
+            original: Some(op1_req.clone()),
+            status_deadline: Some(wire::AnchorInstant {
+                epoch_second: Some(dl.epoch_second),
+                nano: Some(dl.nano),
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        matches!(resolved1.result, Some(wire::resolve_root_recovery_operation_response::Result::Actor(r)) if r == receipt1)
+    );
 
     let op2_req = enroll_backup_provider_request(
-        &cluster, genesis_rev, admin_cert, b"bm-3v-op-2", probe2_cert, "probe-2", "probe-2-inc", shift(now_utc(), 60),
+        &cluster,
+        genesis_rev,
+        admin_cert,
+        b"bm-3v-op-2",
+        probe2_cert,
+        "probe-2",
+        "probe-2-inc",
+        shift(now_utc(), 60),
     );
-    let r2 = client2.mutate_root_recovery(op2_req.clone()).await.unwrap().into_inner();
+    let r2 = client2
+        .mutate_root_recovery(op2_req.clone())
+        .await
+        .unwrap()
+        .into_inner();
     let Some(wire::root_recovery_mutation_response::Result::Actor(receipt2)) = r2.result else {
         panic!("2/3 quorum op-2 failed: {r2:?}");
     };
@@ -1050,13 +1366,30 @@ async fn gate_1_2_4_5_three_voter_os_processes_quorum_loss_rejoin_isolation_and_
     drop(client2);
 
     // Gate 4b (Quorum loss fail-closed 2->1): stop leader2 so only 1/3 voter remains
-    procs[leader2].as_mut().unwrap().stop_gracefully(Duration::from_secs(20));
+    procs[leader2]
+        .as_mut()
+        .unwrap()
+        .stop_gracefully(Duration::from_secs(20));
     procs[leader2] = None;
     let lone = *survivors.iter().find(|&&i| i != leader2).unwrap();
-    assert!(procs[lone].as_mut().unwrap().is_alive(), "stopping node {leader2} unexpectedly stopped sibling {lone}");
+    assert!(
+        procs[lone].as_mut().unwrap().is_alive(),
+        "stopping node {leader2} unexpectedly stopped sibling {lone}"
+    );
 
-    let no_quorum_probe = run_probe_ready(dir, users[lone], user_leaves[lone], "probe-1", &cluster, genesis_rev, 1500);
-    assert!(!no_quorum_probe.status.success(), "1/3 lone voter without quorum must NOT report ready");
+    let no_quorum_probe = run_probe_ready(
+        dir,
+        users[lone],
+        user_leaves[lone],
+        "probe-1",
+        &cluster,
+        genesis_rev,
+        1500,
+    );
+    assert!(
+        !no_quorum_probe.status.success(),
+        "1/3 lone voter without quorum must NOT report ready"
+    );
     campaign.require_minority_unavailable(lone).await;
 
     // Gate 4c (Rejoin & full convergence 1->3): restart BOTH stopped nodes in ordinary `serve` mode
@@ -1066,33 +1399,61 @@ async fn gate_1_2_4_5_three_voter_os_processes_quorum_loss_rejoin_isolation_and_
         procs[stopped] = Some(p);
     }
 
-    let (leader3, proof3) = find_leader_index(dir, &users, &user_leaves, &[0, 1, 2], "probe-2", &cluster, genesis_rev, Duration::from_secs(25)).await;
+    let (leader3, proof3) = find_leader_index(
+        dir,
+        &users,
+        &user_leaves,
+        &[0, 1, 2],
+        "probe-2",
+        &cluster,
+        genesis_rev,
+        Duration::from_secs(25),
+    )
+    .await;
     assert!(proof3["applied_index"].as_u64().unwrap() >= receipt2.applied_revision.unwrap());
 
     let ch3 = connect_channel(dir, users[leader3], "admin").await;
-    let mut client3 = wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(ch3);
+    let mut client3 =
+        wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(ch3);
     for (req, expected) in [(&op1_req, &receipt1), (&op2_req, &receipt2)] {
         let dl = shift(now_utc(), 10);
-        let res = client3.resolve_root_recovery_operation(wire::ResolveRootRecoveryOperationRequest {
-            original: Some(req.clone()),
-            status_deadline: Some(wire::AnchorInstant { epoch_second: Some(dl.epoch_second), nano: Some(dl.nano) }),
-        }).await.unwrap().into_inner();
-        assert!(matches!(res.result, Some(wire::resolve_root_recovery_operation_response::Result::Actor(r)) if r == *expected));
+        let res = client3
+            .resolve_root_recovery_operation(wire::ResolveRootRecoveryOperationRequest {
+                original: Some(req.clone()),
+                status_deadline: Some(wire::AnchorInstant {
+                    epoch_second: Some(dl.epoch_second),
+                    nano: Some(dl.nano),
+                }),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            matches!(res.result, Some(wire::resolve_root_recovery_operation_response::Result::Actor(r)) if r == *expected)
+        );
     }
 
     // S1 3-voter benchmark: 50 ReadIndex RPCs + 10 committed 3-voter Raft quorum writes
     let ro_ch = connect_channel(dir, users[leader3], "probe-1").await;
-    let mut dir_client = wire::root_directory_read_service_client::RootDirectoryReadServiceClient::new(ro_ch);
+    let mut dir_client =
+        wire::root_directory_read_service_client::RootDirectoryReadServiceClient::new(ro_ch);
     let mut read_us = Vec::with_capacity(50);
     let read_start = Instant::now();
     for _ in 0..50 {
         let dl = shift(now_utc(), 5);
         let t0 = Instant::now();
-        let resp = dir_client.resolve_scope_route(wire::ResolveScopeRouteRequest {
-            root_route: Some(root_wire_route(&cluster, genesis_rev)),
-            scope_id: ROOT_DIRECTORY_SCOPE.to_vec(),
-            absolute_deadline: Some(wire::AnchorInstant { epoch_second: Some(dl.epoch_second), nano: Some(dl.nano) }),
-        }).await.unwrap().into_inner();
+        let resp = dir_client
+            .resolve_scope_route(wire::ResolveScopeRouteRequest {
+                root_route: Some(root_wire_route(&cluster, genesis_rev)),
+                scope_id: ROOT_DIRECTORY_SCOPE.to_vec(),
+                absolute_deadline: Some(wire::AnchorInstant {
+                    epoch_second: Some(dl.epoch_second),
+                    nano: Some(dl.nano),
+                }),
+            })
+            .await
+            .unwrap()
+            .into_inner();
         campaign.check_route(resp);
         read_us.push(t0.elapsed().as_micros());
     }
@@ -1108,7 +1469,9 @@ async fn gate_1_2_4_5_three_voter_os_processes_quorum_loss_rejoin_isolation_and_
     for i in 0..10u8 {
         let cert = [0x40u8 + i; 32];
         let req = enroll_backup_provider_request(
-            &cluster, genesis_rev, admin_cert,
+            &cluster,
+            genesis_rev,
+            admin_cert,
             format!("bm-s1-w-{i}").as_bytes(),
             cert,
             &format!("s1-actor-{i}"),
@@ -1116,7 +1479,11 @@ async fn gate_1_2_4_5_three_voter_os_processes_quorum_loss_rejoin_isolation_and_
             shift(now_utc(), 30),
         );
         let t0 = Instant::now();
-        let resp = client3.mutate_root_recovery(req.clone()).await.unwrap().into_inner();
+        let resp = client3
+            .mutate_root_recovery(req.clone())
+            .await
+            .unwrap()
+            .into_inner();
         write_us.push(t0.elapsed().as_micros());
         campaign.record_write(req, resp);
     }
@@ -1127,13 +1494,17 @@ async fn gate_1_2_4_5_three_voter_os_processes_quorum_loss_rejoin_isolation_and_
         10.0 / write_s
     );
     let rss_kib = process_rss_kib(procs[leader3].as_ref().unwrap().pid());
-    let disk_bytes = (0..3).map(|n| directory_bytes(&dir.join(format!("node-{n}")))).sum::<u64>();
+    let disk_bytes = (0..3)
+        .map(|n| directory_bytes(&dir.join(format!("node-{n}"))))
+        .sum::<u64>();
     assert!(rss_kib > 0 && disk_bytes > 0);
     eprintln!("S1_THREE_VOTER_RESOURCE leader_rss_kib={rss_kib} total_disk_bytes={disk_bytes}");
 
     drop(dir_client);
     drop(client3);
-    campaign.restart_and_verify(&mut procs, leader3, "probe-2").await;
+    campaign
+        .restart_and_verify(&mut procs, leader3, "probe-2")
+        .await;
     for p in procs.iter_mut() {
         if let Some(mut proc) = p.take() {
             proc.stop_gracefully(Duration::from_secs(20));
@@ -1146,8 +1517,19 @@ async fn gate_1_2_4_5_three_voter_os_processes_quorum_loss_rejoin_isolation_and_
 async fn gate_e5_five_voter_two_failure_quorum_survival_loss_and_rejoin() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     voters::verify_release(5);
-    let (root, cluster, _peers, users, user_leaves, admin_cert, key_sha, manifest, genesis, key_path, _prov) =
-        setup_cluster_fixture("five", 5);
+    let (
+        root,
+        cluster,
+        _peers,
+        users,
+        user_leaves,
+        admin_cert,
+        key_sha,
+        manifest,
+        genesis,
+        key_path,
+        _prov,
+    ) = setup_cluster_fixture("five", 5);
     let dir = &root.0;
     let probe1_cert = issue_cert(dir, "five-probe-1");
     let probe2_cert = issue_cert(dir, "five-probe-2");
@@ -1166,15 +1548,38 @@ async fn gate_e5_five_voter_two_failure_quorum_survival_loss_and_rejoin() {
         }
     }
     let genesis_rev = genesis_rev.unwrap();
-    let mut campaign = voters::Campaign::new(dir, &cluster, genesis_rev, admin_cert, &users, &user_leaves);
+    let mut campaign =
+        voters::Campaign::new(dir, &cluster, genesis_rev, admin_cert, &users, &user_leaves);
 
-    let (leader1, _) = find_leader_index(dir, &users, &user_leaves, &[0, 1, 2, 3, 4], "admin", &cluster, genesis_rev, Duration::from_secs(25)).await;
+    let (leader1, _) = find_leader_index(
+        dir,
+        &users,
+        &user_leaves,
+        &[0, 1, 2, 3, 4],
+        "admin",
+        &cluster,
+        genesis_rev,
+        Duration::from_secs(25),
+    )
+    .await;
     let ch1 = connect_channel(dir, users[leader1], "admin").await;
-    let mut client1 = wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(ch1);
+    let mut client1 =
+        wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(ch1);
     let op1_req = enroll_backup_provider_request(
-        &cluster, genesis_rev, admin_cert, b"bm-5v-op-1", probe1_cert, "five-probe-1", "five-probe-1-inc", shift(now_utc(), 60),
+        &cluster,
+        genesis_rev,
+        admin_cert,
+        b"bm-5v-op-1",
+        probe1_cert,
+        "five-probe-1",
+        "five-probe-1-inc",
+        shift(now_utc(), 60),
     );
-    let r1 = client1.mutate_root_recovery(op1_req.clone()).await.unwrap().into_inner();
+    let r1 = client1
+        .mutate_root_recovery(op1_req.clone())
+        .await
+        .unwrap()
+        .into_inner();
     let Some(wire::root_recovery_mutation_response::Result::Actor(receipt1)) = r1.result else {
         panic!("5-voter op-1 failed: {r1:?}");
     };
@@ -1184,23 +1589,53 @@ async fn gate_e5_five_voter_two_failure_quorum_survival_loss_and_rejoin() {
     // Tolerate TWO simultaneous voter losses (5 -> 3, quorum = 3)
     let first_follower = (0..5).find(|&i| i != leader1).unwrap();
     for victim in [leader1, first_follower] {
-        procs[victim].as_mut().unwrap().stop_gracefully(Duration::from_secs(20));
+        procs[victim]
+            .as_mut()
+            .unwrap()
+            .stop_gracefully(Duration::from_secs(20));
         procs[victim] = None;
     }
-    let survivors: Vec<usize> = (0..5).filter(|&i| i != leader1 && i != first_follower).collect();
+    let survivors: Vec<usize> = (0..5)
+        .filter(|&i| i != leader1 && i != first_follower)
+        .collect();
     for &s in &survivors {
-        assert!(procs[s].as_mut().unwrap().is_alive(), "stopping two voters unexpectedly stopped sibling {s}");
+        assert!(
+            procs[s].as_mut().unwrap().is_alive(),
+            "stopping two voters unexpectedly stopped sibling {s}"
+        );
     }
 
-    let (leader2, proof2) = find_leader_index(dir, &users, &user_leaves, &survivors, "five-probe-1", &cluster, genesis_rev, Duration::from_secs(25)).await;
+    let (leader2, proof2) = find_leader_index(
+        dir,
+        &users,
+        &user_leaves,
+        &survivors,
+        "five-probe-1",
+        &cluster,
+        genesis_rev,
+        Duration::from_secs(25),
+    )
+    .await;
     assert!(proof2["applied_index"].as_u64().unwrap() >= receipt1.applied_revision.unwrap());
 
     let ch2 = connect_channel(dir, users[leader2], "admin").await;
-    let mut client2 = wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(ch2);
+    let mut client2 =
+        wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(ch2);
     let op2_req = enroll_backup_provider_request(
-        &cluster, genesis_rev, admin_cert, b"bm-5v-op-2", probe2_cert, "five-probe-2", "five-probe-2-inc", shift(now_utc(), 60),
+        &cluster,
+        genesis_rev,
+        admin_cert,
+        b"bm-5v-op-2",
+        probe2_cert,
+        "five-probe-2",
+        "five-probe-2-inc",
+        shift(now_utc(), 60),
     );
-    let r2 = client2.mutate_root_recovery(op2_req.clone()).await.unwrap().into_inner();
+    let r2 = client2
+        .mutate_root_recovery(op2_req.clone())
+        .await
+        .unwrap()
+        .into_inner();
     let Some(wire::root_recovery_mutation_response::Result::Actor(receipt2)) = r2.result else {
         panic!("3/5 quorum op-2 failed: {r2:?}");
     };
@@ -1208,13 +1643,31 @@ async fn gate_e5_five_voter_two_failure_quorum_survival_loss_and_rejoin() {
     drop(client2);
 
     // Loss of a 3rd voter (3 -> 2/5) must lose quorum and fail closed
-    procs[leader2].as_mut().unwrap().stop_gracefully(Duration::from_secs(20));
+    procs[leader2]
+        .as_mut()
+        .unwrap()
+        .stop_gracefully(Duration::from_secs(20));
     procs[leader2] = None;
-    let minority: Vec<usize> = survivors.iter().copied().filter(|&i| i != leader2).collect();
+    let minority: Vec<usize> = survivors
+        .iter()
+        .copied()
+        .filter(|&i| i != leader2)
+        .collect();
     for &m in &minority {
         assert!(procs[m].as_mut().unwrap().is_alive());
-        let no_quorum = run_probe_ready(dir, users[m], user_leaves[m], "five-probe-1", &cluster, genesis_rev, 1500);
-        assert!(!no_quorum.status.success(), "2/5 minority voter {m} must NOT report ready");
+        let no_quorum = run_probe_ready(
+            dir,
+            users[m],
+            user_leaves[m],
+            "five-probe-1",
+            &cluster,
+            genesis_rev,
+            1500,
+        );
+        assert!(
+            !no_quorum.status.success(),
+            "2/5 minority voter {m} must NOT report ready"
+        );
         campaign.require_minority_unavailable(m).await;
     }
 
@@ -1224,32 +1677,62 @@ async fn gate_e5_five_voter_two_failure_quorum_survival_loss_and_rejoin() {
         let _ = await_listener_ready(p.take_stderr(), Duration::from_secs(30));
         procs[stopped] = Some(p);
     }
-    let (leader3, proof3) = find_leader_index(dir, &users, &user_leaves, &[0, 1, 2, 3, 4], "five-probe-2", &cluster, genesis_rev, Duration::from_secs(25)).await;
+    let (leader3, proof3) = find_leader_index(
+        dir,
+        &users,
+        &user_leaves,
+        &[0, 1, 2, 3, 4],
+        "five-probe-2",
+        &cluster,
+        genesis_rev,
+        Duration::from_secs(25),
+    )
+    .await;
     assert!(proof3["applied_index"].as_u64().unwrap() >= receipt2.applied_revision.unwrap());
 
     let ch3 = connect_channel(dir, users[leader3], "admin").await;
-    let mut client3 = wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(ch3.clone());
+    let mut client3 =
+        wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(
+            ch3.clone(),
+        );
     for (req, expected) in [(&op1_req, &receipt1), (&op2_req, &receipt2)] {
         let dl = shift(now_utc(), 10);
-        let res = client3.resolve_root_recovery_operation(wire::ResolveRootRecoveryOperationRequest {
-            original: Some(req.clone()),
-            status_deadline: Some(wire::AnchorInstant { epoch_second: Some(dl.epoch_second), nano: Some(dl.nano) }),
-        }).await.unwrap().into_inner();
-        assert!(matches!(res.result, Some(wire::resolve_root_recovery_operation_response::Result::Actor(r)) if r == *expected));
+        let res = client3
+            .resolve_root_recovery_operation(wire::ResolveRootRecoveryOperationRequest {
+                original: Some(req.clone()),
+                status_deadline: Some(wire::AnchorInstant {
+                    epoch_second: Some(dl.epoch_second),
+                    nano: Some(dl.nano),
+                }),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            matches!(res.result, Some(wire::resolve_root_recovery_operation_response::Result::Actor(r)) if r == *expected)
+        );
     }
 
     // S1 5-voter benchmark: ReadIndex reads and 3/5-quorum committed writes.
-    let mut directory = wire::root_directory_read_service_client::RootDirectoryReadServiceClient::new(ch3);
+    let mut directory =
+        wire::root_directory_read_service_client::RootDirectoryReadServiceClient::new(ch3);
     let mut read_us = Vec::with_capacity(25);
     let read_start = Instant::now();
     for _ in 0..25 {
         let dl = shift(now_utc(), 5);
         let t0 = Instant::now();
-        let resp = directory.resolve_scope_route(wire::ResolveScopeRouteRequest {
-            root_route: Some(root_wire_route(&cluster, genesis_rev)),
-            scope_id: ROOT_DIRECTORY_SCOPE.to_vec(),
-            absolute_deadline: Some(wire::AnchorInstant { epoch_second: Some(dl.epoch_second), nano: Some(dl.nano) }),
-        }).await.unwrap().into_inner();
+        let resp = directory
+            .resolve_scope_route(wire::ResolveScopeRouteRequest {
+                root_route: Some(root_wire_route(&cluster, genesis_rev)),
+                scope_id: ROOT_DIRECTORY_SCOPE.to_vec(),
+                absolute_deadline: Some(wire::AnchorInstant {
+                    epoch_second: Some(dl.epoch_second),
+                    nano: Some(dl.nano),
+                }),
+            })
+            .await
+            .unwrap()
+            .into_inner();
         campaign.check_route(resp);
         read_us.push(t0.elapsed().as_micros());
     }
@@ -1263,7 +1746,9 @@ async fn gate_e5_five_voter_two_failure_quorum_survival_loss_and_rejoin() {
     let write_start = Instant::now();
     for i in 0..5u8 {
         let req = enroll_backup_provider_request(
-            &cluster, genesis_rev, admin_cert,
+            &cluster,
+            genesis_rev,
+            admin_cert,
             format!("bm-5v-s1-w-{i}").as_bytes(),
             [0x70u8 + i; 32],
             &format!("five-s1-actor-{i}"),
@@ -1271,7 +1756,11 @@ async fn gate_e5_five_voter_two_failure_quorum_survival_loss_and_rejoin() {
             shift(now_utc(), 30),
         );
         let t0 = Instant::now();
-        let resp = client3.mutate_root_recovery(req.clone()).await.unwrap().into_inner();
+        let resp = client3
+            .mutate_root_recovery(req.clone())
+            .await
+            .unwrap()
+            .into_inner();
         write_us.push(t0.elapsed().as_micros());
         campaign.record_write(req, resp);
     }
@@ -1282,13 +1771,17 @@ async fn gate_e5_five_voter_two_failure_quorum_survival_loss_and_rejoin() {
         5.0 / write_s
     );
     let rss_kib = process_rss_kib(procs[leader3].as_ref().unwrap().pid());
-    let disk_bytes = (0..5).map(|n| directory_bytes(&dir.join(format!("node-{n}")))).sum::<u64>();
+    let disk_bytes = (0..5)
+        .map(|n| directory_bytes(&dir.join(format!("node-{n}"))))
+        .sum::<u64>();
     assert!(rss_kib > 0 && disk_bytes > 0);
     eprintln!("S1_FIVE_VOTER_RESOURCE leader_rss_kib={rss_kib} total_disk_bytes={disk_bytes}");
     drop(directory);
     drop(client3);
 
-    campaign.restart_and_verify(&mut procs, leader3, "five-probe-2").await;
+    campaign
+        .restart_and_verify(&mut procs, leader3, "five-probe-2")
+        .await;
     for p in procs.iter_mut() {
         if let Some(mut proc) = p.take() {
             proc.stop_gracefully(Duration::from_secs(20));
@@ -1302,7 +1795,8 @@ fn expect_mounted<T>(label: &str, result: Result<T, tonic::Status>) {
         Ok(_) => panic!("{label} accepted an empty request"),
         Err(status) => {
             assert_eq!(
-                status.code(), tonic::Code::InvalidArgument,
+                status.code(),
+                tonic::Code::InvalidArgument,
                 "{label} did not reject the malformed request at its typed boundary: {status:?}"
             );
             assert!(
@@ -1322,8 +1816,19 @@ fn expect_mounted<T>(label: &str, result: Result<T, tonic::Status>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_listener_mounts_every_meta_rpc_handler() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let (root, cluster, peers, users, _leaves, admin_cert, key_sha, manifest, genesis, key_path, _prov) =
-        setup_cluster_fixture("mount", 1);
+    let (
+        root,
+        cluster,
+        peers,
+        users,
+        _leaves,
+        admin_cert,
+        key_sha,
+        manifest,
+        genesis,
+        key_path,
+        _prov,
+    ) = setup_cluster_fixture("mount", 1);
     let dir = &root.0;
     let mut proc0 = spawn_fresh(dir, 0, &manifest, &genesis, &key_path, key_sha);
     let genesis_rev = await_listener_ready(proc0.take_stderr(), Duration::from_secs(30))
@@ -1335,102 +1840,424 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
     };
 
     // ExecutionOwnerService (5)
-    let mut execution = wire::execution_owner_service_client::ExecutionOwnerServiceClient::new(channel.clone());
-    expect_mounted("ExecutionOwnerService/ReadWorkerExecutionAuthority", execution.read_worker_execution_authority(wire::ReadWorkerExecutionAuthorityRequest::default()).await);
-    expect_mounted("ExecutionOwnerService/ReadCurrentExecutionAnchor", execution.read_current_execution_anchor(wire::ReadCurrentExecutionAnchorRequest::default()).await);
-    expect_mounted("ExecutionOwnerService/ReadExecutionOwnership", execution.read_execution_ownership(wire::ReadExecutionOwnershipRequest::default()).await);
-    expect_mounted("ExecutionOwnerService/MutateExecutionOwner", execution.mutate_execution_owner(wire::ExecutionOwnerMutationRequest::default()).await);
-    expect_mounted("ExecutionOwnerService/ResolveExecutionOwner", execution.resolve_execution_owner(wire::ResolveExecutionOwnerRequest::default()).await);
+    let mut execution =
+        wire::execution_owner_service_client::ExecutionOwnerServiceClient::new(channel.clone());
+    expect_mounted(
+        "ExecutionOwnerService/ReadWorkerExecutionAuthority",
+        execution
+            .read_worker_execution_authority(wire::ReadWorkerExecutionAuthorityRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "ExecutionOwnerService/ReadCurrentExecutionAnchor",
+        execution
+            .read_current_execution_anchor(wire::ReadCurrentExecutionAnchorRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "ExecutionOwnerService/ReadExecutionOwnership",
+        execution
+            .read_execution_ownership(wire::ReadExecutionOwnershipRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "ExecutionOwnerService/MutateExecutionOwner",
+        execution
+            .mutate_execution_owner(wire::ExecutionOwnerMutationRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "ExecutionOwnerService/ResolveExecutionOwner",
+        execution
+            .resolve_execution_owner(wire::ResolveExecutionOwnerRequest::default())
+            .await,
+    );
 
     // WorkerRegistryService (10)
-    let mut workers = wire::worker_registry_service_client::WorkerRegistryServiceClient::new(channel.clone());
-    expect_mounted("WorkerRegistryService/MutateWorker", workers.mutate_worker(wire::WorkerMutationRequest::default()).await);
-    expect_mounted("WorkerRegistryService/MutateWorkerRegistration", workers.mutate_worker_registration(wire::WorkerMutationRequest::default()).await);
-    expect_mounted("WorkerRegistryService/ResolveWorkerOperation", workers.resolve_worker_operation(wire::ResolveWorkerOperationRequest::default()).await);
-    expect_mounted("WorkerRegistryService/GetWorker", workers.get_worker(wire::GetWorkerRequest::default()).await);
-    expect_mounted("WorkerRegistryService/ReportWorkerSoftTelemetry", workers.report_worker_soft_telemetry(wire::ReportWorkerSoftTelemetryRequest::default()).await);
-    expect_mounted("WorkerRegistryService/ReadWorkerSoftTelemetry", workers.read_worker_soft_telemetry(wire::ReadWorkerSoftTelemetryRequest::default()).await);
-    expect_mounted("WorkerRegistryService/VerifyWorkerTelemetryPeer", workers.verify_worker_telemetry_peer(wire::VerifyWorkerTelemetryPeerRequest::default()).await);
-    expect_mounted("WorkerRegistryService/VerifyWorkerPrivatePeer", workers.verify_worker_private_peer(wire::VerifyWorkerPrivatePeerRequest::default()).await);
-    expect_mounted("WorkerRegistryService/ListWorkers", workers.list_workers(wire::ListWorkersRequest::default()).await);
-    expect_mounted("WorkerRegistryService/WatchWorkers", workers.watch_workers(wire::WatchWorkersRequest::default()).await);
+    let mut workers =
+        wire::worker_registry_service_client::WorkerRegistryServiceClient::new(channel.clone());
+    expect_mounted(
+        "WorkerRegistryService/MutateWorker",
+        workers
+            .mutate_worker(wire::WorkerMutationRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "WorkerRegistryService/MutateWorkerRegistration",
+        workers
+            .mutate_worker_registration(wire::WorkerMutationRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "WorkerRegistryService/ResolveWorkerOperation",
+        workers
+            .resolve_worker_operation(wire::ResolveWorkerOperationRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "WorkerRegistryService/GetWorker",
+        workers.get_worker(wire::GetWorkerRequest::default()).await,
+    );
+    expect_mounted(
+        "WorkerRegistryService/ReportWorkerSoftTelemetry",
+        workers
+            .report_worker_soft_telemetry(wire::ReportWorkerSoftTelemetryRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "WorkerRegistryService/ReadWorkerSoftTelemetry",
+        workers
+            .read_worker_soft_telemetry(wire::ReadWorkerSoftTelemetryRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "WorkerRegistryService/VerifyWorkerTelemetryPeer",
+        workers
+            .verify_worker_telemetry_peer(wire::VerifyWorkerTelemetryPeerRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "WorkerRegistryService/VerifyWorkerPrivatePeer",
+        workers
+            .verify_worker_private_peer(wire::VerifyWorkerPrivatePeerRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "WorkerRegistryService/ListWorkers",
+        workers
+            .list_workers(wire::ListWorkersRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "WorkerRegistryService/WatchWorkers",
+        workers
+            .watch_workers(wire::WatchWorkersRequest::default())
+            .await,
+    );
 
     // RootRecoveryControlService (7), including the emergency transport path.
-    let mut recovery = wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(channel.clone());
-    expect_mounted("RootRecoveryControlService/ReadRootRecoveryActor", recovery.read_root_recovery_actor(wire::ReadRootRecoveryActorRequest::default()).await);
-    expect_mounted("RootRecoveryControlService/ReadRootScopeStatus", recovery.read_root_scope_status(wire::ReadRootScopeStatusRequest::default()).await);
-    expect_mounted("RootRecoveryControlService/ReadRootSnapshotSlot", recovery.read_root_snapshot_slot(wire::ReadRootSnapshotSlotRequest::default()).await);
-    expect_mounted("RootRecoveryControlService/MutateRootRecovery", recovery.mutate_root_recovery(wire::RootRecoveryMutationRequest::default()).await);
-    expect_mounted("RootRecoveryControlService/ResolveRootRecoveryOperation", recovery.resolve_root_recovery_operation(wire::ResolveRootRecoveryOperationRequest::default()).await);
-    expect_mounted("RootRecoveryControlService/RecoverRootAdministrator", recovery.recover_root_administrator(wire::RecoverRootAdministratorRequest::default()).await);
-    expect_mounted("RootRecoveryControlService/ResolveRootAdministratorRecovery", recovery.resolve_root_administrator_recovery(wire::ResolveRootAdministratorRecoveryRequest::default()).await);
+    let mut recovery =
+        wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(
+            channel.clone(),
+        );
+    expect_mounted(
+        "RootRecoveryControlService/ReadRootRecoveryActor",
+        recovery
+            .read_root_recovery_actor(wire::ReadRootRecoveryActorRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "RootRecoveryControlService/ReadRootScopeStatus",
+        recovery
+            .read_root_scope_status(wire::ReadRootScopeStatusRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "RootRecoveryControlService/ReadRootSnapshotSlot",
+        recovery
+            .read_root_snapshot_slot(wire::ReadRootSnapshotSlotRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "RootRecoveryControlService/MutateRootRecovery",
+        recovery
+            .mutate_root_recovery(wire::RootRecoveryMutationRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "RootRecoveryControlService/ResolveRootRecoveryOperation",
+        recovery
+            .resolve_root_recovery_operation(wire::ResolveRootRecoveryOperationRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "RootRecoveryControlService/RecoverRootAdministrator",
+        recovery
+            .recover_root_administrator(wire::RecoverRootAdministratorRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "RootRecoveryControlService/ResolveRootAdministratorRecovery",
+        recovery
+            .resolve_root_administrator_recovery(
+                wire::ResolveRootAdministratorRecoveryRequest::default(),
+            )
+            .await,
+    );
 
     // MetaBackupOperationAuthorityService (5)
     let mut backup = wire::meta_backup_operation_authority_service_client::MetaBackupOperationAuthorityServiceClient::new(channel.clone());
-    expect_mounted("MetaBackupOperationAuthorityService/ReadCurrentBackupAuthority", backup.read_current_backup_authority(wire::MetaBackupAuthorityRequest::default()).await);
+    expect_mounted(
+        "MetaBackupOperationAuthorityService/ReadCurrentBackupAuthority",
+        backup
+            .read_current_backup_authority(wire::MetaBackupAuthorityRequest::default())
+            .await,
+    );
     expect_mounted(
         "MetaBackupOperationAuthorityService/ReadCurrentCapturedBackupAuthority",
         backup
-            .read_current_captured_backup_authority(tokio_stream::iter(Vec::<wire::MetaBackupCapturedAuthorityFrame>::new()))
+            .read_current_captured_backup_authority(tokio_stream::iter(Vec::<
+                wire::MetaBackupCapturedAuthorityFrame,
+            >::new()))
             .await,
     );
-    expect_mounted("MetaBackupOperationAuthorityService/AdmitBackupPut", backup.admit_backup_put(wire::MetaBackupAdmitPutRequest::default()).await);
-    expect_mounted("MetaBackupOperationAuthorityService/ReadCurrentCoverageExtension", backup.read_current_coverage_extension(wire::MetaCoverageExtensionAuthorityRequest::default()).await);
-    expect_mounted("MetaBackupOperationAuthorityService/AdmitCoverageExtension", backup.admit_coverage_extension(wire::MetaCoverageExtensionAdmitRequest::default()).await);
+    expect_mounted(
+        "MetaBackupOperationAuthorityService/AdmitBackupPut",
+        backup
+            .admit_backup_put(wire::MetaBackupAdmitPutRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "MetaBackupOperationAuthorityService/ReadCurrentCoverageExtension",
+        backup
+            .read_current_coverage_extension(wire::MetaCoverageExtensionAuthorityRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "MetaBackupOperationAuthorityService/AdmitCoverageExtension",
+        backup
+            .admit_coverage_extension(wire::MetaCoverageExtensionAdmitRequest::default())
+            .await,
+    );
 
     // CoordinatorMembershipService (6)
-    let mut coordinators = wire::coordinator_membership_service_client::CoordinatorMembershipServiceClient::new(channel.clone());
-    expect_mounted("CoordinatorMembershipService/ReadCoordinatorEnrollment", coordinators.read_coordinator_enrollment(wire::ReadCoordinatorEnrollmentRequest::default()).await);
-    expect_mounted("CoordinatorMembershipService/MutateCoordinatorMembership", coordinators.mutate_coordinator_membership(wire::CoordinatorMembershipMutationRequest::default()).await);
-    expect_mounted("CoordinatorMembershipService/ResolveCoordinatorMembership", coordinators.resolve_coordinator_membership(wire::ResolveCoordinatorMembershipRequest::default()).await);
-    expect_mounted("CoordinatorMembershipService/ReadCoordinatorCatalogBaseline", coordinators.read_coordinator_catalog_baseline(wire::ReadCoordinatorCatalogBaselineRequest::default()).await);
-    expect_mounted("CoordinatorMembershipService/ReadCoordinatorCatalogInvalidation", coordinators.read_coordinator_catalog_invalidation(wire::ReadCoordinatorCatalogInvalidationRequest::default()).await);
-    expect_mounted("CoordinatorMembershipService/ReadCoordinatorCatalogConfigPolicy", coordinators.read_coordinator_catalog_config_policy(wire::ReadCoordinatorCatalogConfigPolicyRequest::default()).await);
+    let mut coordinators =
+        wire::coordinator_membership_service_client::CoordinatorMembershipServiceClient::new(
+            channel.clone(),
+        );
+    expect_mounted(
+        "CoordinatorMembershipService/ReadCoordinatorEnrollment",
+        coordinators
+            .read_coordinator_enrollment(wire::ReadCoordinatorEnrollmentRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "CoordinatorMembershipService/MutateCoordinatorMembership",
+        coordinators
+            .mutate_coordinator_membership(wire::CoordinatorMembershipMutationRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "CoordinatorMembershipService/ResolveCoordinatorMembership",
+        coordinators
+            .resolve_coordinator_membership(wire::ResolveCoordinatorMembershipRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "CoordinatorMembershipService/ReadCoordinatorCatalogBaseline",
+        coordinators
+            .read_coordinator_catalog_baseline(
+                wire::ReadCoordinatorCatalogBaselineRequest::default(),
+            )
+            .await,
+    );
+    expect_mounted(
+        "CoordinatorMembershipService/ReadCoordinatorCatalogInvalidation",
+        coordinators
+            .read_coordinator_catalog_invalidation(
+                wire::ReadCoordinatorCatalogInvalidationRequest::default(),
+            )
+            .await,
+    );
+    expect_mounted(
+        "CoordinatorMembershipService/ReadCoordinatorCatalogConfigPolicy",
+        coordinators
+            .read_coordinator_catalog_config_policy(
+                wire::ReadCoordinatorCatalogConfigPolicyRequest::default(),
+            )
+            .await,
+    );
 
     // RootDirectoryReadService (1)
-    let mut directory = wire::root_directory_read_service_client::RootDirectoryReadServiceClient::new(channel.clone());
-    expect_mounted("RootDirectoryReadService/ResolveScopeRoute", directory.resolve_scope_route(wire::ResolveScopeRouteRequest::default()).await);
+    let mut directory =
+        wire::root_directory_read_service_client::RootDirectoryReadServiceClient::new(
+            channel.clone(),
+        );
+    expect_mounted(
+        "RootDirectoryReadService/ResolveScopeRoute",
+        directory
+            .resolve_scope_route(wire::ResolveScopeRouteRequest::default())
+            .await,
+    );
 
     // SourceBootstrapService (4)
-    let mut bootstrap = wire::source_bootstrap_service_client::SourceBootstrapServiceClient::new(channel.clone());
-    expect_mounted("SourceBootstrapService/InstallCatalogConfigQualification", bootstrap.install_catalog_config_qualification(wire::InstallCatalogConfigQualificationRequest::default()).await);
-    expect_mounted("SourceBootstrapService/ResolveCatalogConfigQualification", bootstrap.resolve_catalog_config_qualification(wire::ResolveCatalogConfigQualificationRequest::default()).await);
-    expect_mounted("SourceBootstrapService/MutateSourceBootstrap", bootstrap.mutate_source_bootstrap(wire::SourceBootstrapMutationRequest::default()).await);
-    expect_mounted("SourceBootstrapService/ResolveSourceBootstrap", bootstrap.resolve_source_bootstrap(wire::ResolveSourceBootstrapRequest::default()).await);
+    let mut bootstrap =
+        wire::source_bootstrap_service_client::SourceBootstrapServiceClient::new(channel.clone());
+    expect_mounted(
+        "SourceBootstrapService/InstallCatalogConfigQualification",
+        bootstrap
+            .install_catalog_config_qualification(
+                wire::InstallCatalogConfigQualificationRequest::default(),
+            )
+            .await,
+    );
+    expect_mounted(
+        "SourceBootstrapService/ResolveCatalogConfigQualification",
+        bootstrap
+            .resolve_catalog_config_qualification(
+                wire::ResolveCatalogConfigQualificationRequest::default(),
+            )
+            .await,
+    );
+    expect_mounted(
+        "SourceBootstrapService/MutateSourceBootstrap",
+        bootstrap
+            .mutate_source_bootstrap(wire::SourceBootstrapMutationRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "SourceBootstrapService/ResolveSourceBootstrap",
+        bootstrap
+            .resolve_source_bootstrap(wire::ResolveSourceBootstrapRequest::default())
+            .await,
+    );
 
     // RootGroupProvisionService (3)
-    let mut groups = wire::root_group_provision_service_client::RootGroupProvisionServiceClient::new(channel.clone());
-    expect_mounted("RootGroupProvisionService/MutateRootGroup", groups.mutate_root_group(wire::RootGroupMutationRequest::default()).await);
-    expect_mounted("RootGroupProvisionService/ResolveRootGroup", groups.resolve_root_group(wire::ResolveRootGroupRequest::default()).await);
-    expect_mounted("RootGroupProvisionService/ReadRootGroupStatus", groups.read_root_group_status(wire::ReadRootGroupStatusRequest::default()).await);
+    let mut groups =
+        wire::root_group_provision_service_client::RootGroupProvisionServiceClient::new(
+            channel.clone(),
+        );
+    expect_mounted(
+        "RootGroupProvisionService/MutateRootGroup",
+        groups
+            .mutate_root_group(wire::RootGroupMutationRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "RootGroupProvisionService/ResolveRootGroup",
+        groups
+            .resolve_root_group(wire::ResolveRootGroupRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "RootGroupProvisionService/ReadRootGroupStatus",
+        groups
+            .read_root_group_status(wire::ReadRootGroupStatusRequest::default())
+            .await,
+    );
 
     // SourceAuthorityService
-    let mut source = wire::source_authority_service_client::SourceAuthorityServiceClient::new(channel.clone());
-    expect_mounted("SourceAuthorityService/MutateSourceAuthority", source.mutate_source_authority(wire::SourceAuthorityMutationRequest::default()).await);
-    expect_mounted("SourceAuthorityService/ResolveSourceAuthority", source.resolve_source_authority(wire::ResolveSourceAuthorityRequest::default()).await);
-    expect_mounted("SourceAuthorityService/ReadCatalogConfigTransfer", source.read_catalog_config_transfer(wire::ReadCatalogConfigTransferRequest::default()).await);
-    expect_mounted("SourceAuthorityService/ReadSourceQueryAdmission", source.read_source_query_admission(wire::ReadSourceQueryAdmissionRequest::default()).await);
-    expect_mounted("SourceAuthorityService/ReadCurrentSourceActor", source.read_current_source_actor(wire::ReadCurrentSourceActorRequest::default()).await);
-    expect_mounted("SourceAuthorityService/ReadSourceSqlSession", source.read_source_sql_session(wire::ReadSourceSqlSessionRequest::default()).await);
-    expect_mounted("SourceAuthorityService/ReadSourceCatalogAcl", source.read_source_catalog_acl(wire::ReadSourceCatalogAclRequest::default()).await);
-    expect_mounted("SourceAuthorityService/RegisterOriginalSourceTask", source.register_original_source_task(wire::RegisterOriginalSourceTaskRequest::default()).await);
-    expect_mounted("SourceAuthorityService/ReadFileRegistry", source.read_file_registry(wire::ReadFileRegistryRequest::default()).await);
-    expect_mounted("SourceAuthorityService/ReadManagedIcebergCatalog", source.read_managed_iceberg_catalog(wire::ReadManagedIcebergCatalogRequest::default()).await);
+    let mut source =
+        wire::source_authority_service_client::SourceAuthorityServiceClient::new(channel.clone());
+    expect_mounted(
+        "SourceAuthorityService/MutateSourceAuthority",
+        source
+            .mutate_source_authority(wire::SourceAuthorityMutationRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "SourceAuthorityService/ResolveSourceAuthority",
+        source
+            .resolve_source_authority(wire::ResolveSourceAuthorityRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "SourceAuthorityService/ReadCatalogConfigTransfer",
+        source
+            .read_catalog_config_transfer(wire::ReadCatalogConfigTransferRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "SourceAuthorityService/ReadSourceQueryAdmission",
+        source
+            .read_source_query_admission(wire::ReadSourceQueryAdmissionRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "SourceAuthorityService/ReadCurrentSourceActor",
+        source
+            .read_current_source_actor(wire::ReadCurrentSourceActorRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "SourceAuthorityService/ReadSourceSqlSession",
+        source
+            .read_source_sql_session(wire::ReadSourceSqlSessionRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "SourceAuthorityService/ReadSourceCatalogAcl",
+        source
+            .read_source_catalog_acl(wire::ReadSourceCatalogAclRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "SourceAuthorityService/RegisterOriginalSourceTask",
+        source
+            .register_original_source_task(wire::RegisterOriginalSourceTaskRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "SourceAuthorityService/ReadFileRegistry",
+        source
+            .read_file_registry(wire::ReadFileRegistryRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "SourceAuthorityService/ReadManagedIcebergCatalog",
+        source
+            .read_managed_iceberg_catalog(wire::ReadManagedIcebergCatalogRequest::default())
+            .await,
+    );
 
     // QueryJournalService (6)
-    let mut journal = wire::query_journal_service_client::QueryJournalServiceClient::new(channel.clone());
-    expect_mounted("QueryJournalService/MutateQueryJournal", journal.mutate_query_journal(wire::QueryJournalMutationRequest::default()).await);
-    expect_mounted("QueryJournalService/ResolveQueryJournal", journal.resolve_query_journal(wire::ResolveQueryJournalRequest::default()).await);
-    expect_mounted("QueryJournalService/ReadQueryJournalAcceptance", journal.read_query_journal_acceptance(wire::ReadQueryJournalAcceptanceRequest::default()).await);
-    expect_mounted("QueryJournalService/ReadQueryJournalTransfer", journal.read_query_journal_transfer(wire::ReadQueryJournalTransferRequest::default()).await);
+    let mut journal =
+        wire::query_journal_service_client::QueryJournalServiceClient::new(channel.clone());
+    expect_mounted(
+        "QueryJournalService/MutateQueryJournal",
+        journal
+            .mutate_query_journal(wire::QueryJournalMutationRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "QueryJournalService/ResolveQueryJournal",
+        journal
+            .resolve_query_journal(wire::ResolveQueryJournalRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "QueryJournalService/ReadQueryJournalAcceptance",
+        journal
+            .read_query_journal_acceptance(wire::ReadQueryJournalAcceptanceRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "QueryJournalService/ReadQueryJournalTransfer",
+        journal
+            .read_query_journal_transfer(wire::ReadQueryJournalTransferRequest::default())
+            .await,
+    );
     expect_mounted("QueryJournalService/ReadQueryJournalAcceptedFrame", journal.read_query_journal_accepted_frame(wire::ReadQueryJournalAcceptedFrameRequest::default()).await);
-    expect_mounted("QueryJournalService/ReadCurrentJournalProviderActor", journal.read_current_journal_provider_actor(wire::ReadCurrentJournalProviderActorRequest::default()).await);
+    expect_mounted(
+        "QueryJournalService/ReadCurrentJournalProviderActor",
+        journal
+            .read_current_journal_provider_actor(
+                wire::ReadCurrentJournalProviderActorRequest::default(),
+            )
+            .await,
+    );
 
     // TaskWindowService (3)
-    let mut task_windows = wire::task_window_service_client::TaskWindowServiceClient::new(channel.clone());
-    expect_mounted("TaskWindowService/MutateTaskWindow", task_windows.mutate_task_window(wire::TaskWindowMutationRequest::default()).await);
-    expect_mounted("TaskWindowService/ResolveTaskWindow", task_windows.resolve_task_window(wire::ResolveTaskWindowRequest::default()).await);
-    expect_mounted("TaskWindowService/ReadTaskWindow", task_windows.read_task_window(wire::ReadTaskWindowRequest::default()).await);
+    let mut task_windows =
+        wire::task_window_service_client::TaskWindowServiceClient::new(channel.clone());
+    expect_mounted(
+        "TaskWindowService/MutateTaskWindow",
+        task_windows
+            .mutate_task_window(wire::TaskWindowMutationRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "TaskWindowService/ResolveTaskWindow",
+        task_windows
+            .resolve_task_window(wire::ResolveTaskWindowRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "TaskWindowService/ReadTaskWindow",
+        task_windows
+            .read_task_window(wire::ReadTaskWindowRequest::default())
+            .await,
+    );
 
     // Real positive read path on a non-provider family, then a real root actor read.
     let resolve = directory
@@ -1442,7 +2269,10 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
         .await
         .unwrap()
         .into_inner();
-    assert!(matches!(resolve.result, Some(wire::resolve_scope_route_response::Result::Route(_))));
+    assert!(matches!(
+        resolve.result,
+        Some(wire::resolve_scope_route_response::Result::Route(_))
+    ));
     let actor = recovery
         .read_root_recovery_actor(wire::ReadRootRecoveryActorRequest {
             route: Some(root_wire_route(&cluster, genesis_rev)),
@@ -1460,34 +2290,99 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
     }
 
     // MetaBackupProviderService belongs to the separate provider process.
-    let mut provider = wire::meta_backup_provider_service_client::MetaBackupProviderServiceClient::new(channel.clone());
-    let not_on_meta = provider.preflight_backup_target(wire::MetaBackupPreflightRequest::default()).await.unwrap_err();
+    let mut provider =
+        wire::meta_backup_provider_service_client::MetaBackupProviderServiceClient::new(
+            channel.clone(),
+        );
+    let not_on_meta = provider
+        .preflight_backup_target(wire::MetaBackupPreflightRequest::default())
+        .await
+        .unwrap_err();
     assert!(
-        matches!(not_on_meta.code(), tonic::Code::Unimplemented | tonic::Code::NotFound),
+        matches!(
+            not_on_meta.code(),
+            tonic::Code::Unimplemented | tonic::Code::NotFound
+        ),
         "MetaBackupProviderService unexpectedly exposed on MetaServer: {not_on_meta:?}"
     );
-    drop((execution, workers, recovery, backup, coordinators, directory, bootstrap, groups, source, journal, task_windows, provider));
+    drop((
+        execution,
+        workers,
+        recovery,
+        backup,
+        coordinators,
+        directory,
+        bootstrap,
+        groups,
+        source,
+        journal,
+        task_windows,
+        provider,
+    ));
 
     // MetaPeerService is mounted on the dedicated mTLS peer listener.
     let peer_channel = connect_channel(dir, peers[0], "admin").await;
     let mut peer = wire::meta_peer_service_client::MetaPeerServiceClient::new(peer_channel);
-    expect_mounted("MetaPeerService/Vote", peer.vote(wire::PeerVoteRequest::default()).await);
-    expect_mounted("MetaPeerService/PreVote", peer.pre_vote(wire::PeerVoteRequest::default()).await);
-    expect_mounted("MetaPeerService/AppendEntries", peer.append_entries(wire::PeerAppendRequest::default()).await);
+    expect_mounted(
+        "MetaPeerService/Vote",
+        peer.vote(wire::PeerVoteRequest::default()).await,
+    );
+    expect_mounted(
+        "MetaPeerService/PreVote",
+        peer.pre_vote(wire::PeerVoteRequest::default()).await,
+    );
+    expect_mounted(
+        "MetaPeerService/AppendEntries",
+        peer.append_entries(wire::PeerAppendRequest::default())
+            .await,
+    );
     let mut snapshot = tonic::Request::new(tokio_stream::empty::<wire::PeerSnapshotFrame>());
     snapshot.set_timeout(Duration::from_secs(3));
-    expect_mounted("MetaPeerService/InstallSnapshot", peer.install_snapshot(snapshot).await);
-    expect_mounted("MetaPeerService/ReadRootGenesisApplied", peer.read_root_genesis_applied(wire::PeerRootGenesisAppliedRequest::default()).await);
-    expect_mounted("MetaPeerService/ReadRootRecovery", peer.read_root_recovery(wire::PeerRootRecoveryRequest::default()).await);
-    expect_mounted("MetaPeerService/ReadScopeRecovery", peer.read_scope_recovery(wire::PeerRootRecoveryRequest::default()).await);
-    expect_mounted("MetaPeerService/ReadBackupProviderRole", peer.read_backup_provider_role(wire::PeerBackupProviderRoleRequest::default()).await);
-    expect_mounted("MetaPeerService/ReadDirectoryPlacement", peer.read_directory_placement(wire::PeerDirectoryPlacementRequest::default()).await);
-    expect_mounted("MetaPeerService/ReadPendingGroupPlacement", peer.read_pending_group_placement(wire::PeerPendingGroupPlacementRequest::default()).await);
-    expect_mounted("MetaPeerService/ReadGroupBootstrapApplied", peer.read_group_bootstrap_applied(wire::PeerGroupBootstrapAppliedRequest::default()).await);
+    expect_mounted(
+        "MetaPeerService/InstallSnapshot",
+        peer.install_snapshot(snapshot).await,
+    );
+    expect_mounted(
+        "MetaPeerService/ReadRootGenesisApplied",
+        peer.read_root_genesis_applied(wire::PeerRootGenesisAppliedRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "MetaPeerService/ReadRootRecovery",
+        peer.read_root_recovery(wire::PeerRootRecoveryRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "MetaPeerService/ReadScopeRecovery",
+        peer.read_scope_recovery(wire::PeerRootRecoveryRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "MetaPeerService/ReadBackupProviderRole",
+        peer.read_backup_provider_role(wire::PeerBackupProviderRoleRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "MetaPeerService/ReadDirectoryPlacement",
+        peer.read_directory_placement(wire::PeerDirectoryPlacementRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "MetaPeerService/ReadPendingGroupPlacement",
+        peer.read_pending_group_placement(wire::PeerPendingGroupPlacementRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "MetaPeerService/ReadGroupBootstrapApplied",
+        peer.read_group_bootstrap_applied(wire::PeerGroupBootstrapAppliedRequest::default())
+            .await,
+    );
     // This method enforces the remote-only host role before decoding a
     // placement. A root process must refuse it even for an administrator.
-    let refusal = peer.read_local_group_readiness(wire::PeerLocalGroupReadinessRequest::default())
-        .await.unwrap_err();
+    let refusal = peer
+        .read_local_group_readiness(wire::PeerLocalGroupReadinessRequest::default())
+        .await
+        .unwrap_err();
     assert_eq!(refusal.code(), tonic::Code::PermissionDenied);
     assert_eq!(refusal.message(), "local target readiness denied");
     drop(peer);

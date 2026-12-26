@@ -1,24 +1,48 @@
 //! Sole actual Meta server process. Explicit signed fresh/resume or ordinary
 //! Ready-existing root startup; no fallback creation or old service runtime.
 mod shutdown;
-use std::{io::{self,Write},path::Path,sync::Arc,time::Duration};
-use meta_server::{config::OperatorConfig,bootstrap::VerifiedBootstrapInput,authority::LocalRootAuthority,
- runtime::{self,RootStart,TargetStart},clock::SystemReadClock};
-use meta_raft::replica::{TrustedReadClock,ReadDeadline};
-use meta_protocol::{command::InstantValue,storage::PersistedLogId};
+use meta_protocol::{command::InstantValue, storage::PersistedLogId};
+use meta_raft::replica::{ReadDeadline, TrustedReadClock};
+use meta_server::{
+    authority::LocalRootAuthority,
+    bootstrap::VerifiedBootstrapInput,
+    clock::SystemReadClock,
+    config::OperatorConfig,
+    runtime::{self, RootStart, TargetStart},
+};
+use std::{
+    io::{self, Write},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::time::Instant;
-fn invalid()->io::Error{io::Error::new(io::ErrorKind::InvalidInput,
- "usage: meta-server <serve|root-recover|fresh-root|resume-root|fresh-target|resume-target|prepare-genesis|probe-ready|probe-remote-ready|submit-root-emergency|resolve-root-emergency|submit-root-group|resolve-root-group|read-root-group> ...")}
-fn end(cap:Duration)->io::Result<Instant>{Instant::now().checked_add(cap).ok_or_else(invalid)}
-fn deadline(clock:&dyn TrustedReadClock,cap:Duration)->io::Result<ReadDeadline>{
- let t=clock.now()?;let n=u64::from(t.nano)+u64::from(cap.subsec_nanos());
- let sec=cap.as_secs().checked_add(n/1_000_000_000).and_then(|v|i64::try_from(v).ok()).ok_or_else(invalid)?;
- let absolute=InstantValue{epoch_second:t.epoch_second.checked_add(sec).ok_or_else(invalid)?,nano:(n%1_000_000_000) as u32};
- ReadDeadline::start_recovery(t,absolute,cap).map_err(|_|invalid())
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput,
+ "usage: meta-server <serve|root-recover|fresh-root|resume-root|fresh-target|resume-target|prepare-genesis|probe-ready|probe-remote-ready|submit-root-emergency|resolve-root-emergency|submit-root-group|resolve-root-group|read-root-group> ...")
 }
-fn decimal_u64(text:&str)->io::Result<u64>{
- if text.is_empty()||text.len()>20||!text.bytes().all(|b|b.is_ascii_digit()){return Err(invalid())}
- text.parse().map_err(|_|invalid())
+fn end(cap: Duration) -> io::Result<Instant> {
+    Instant::now().checked_add(cap).ok_or_else(invalid)
+}
+fn deadline(clock: &dyn TrustedReadClock, cap: Duration) -> io::Result<ReadDeadline> {
+    let t = clock.now()?;
+    let n = u64::from(t.nano) + u64::from(cap.subsec_nanos());
+    let sec = cap
+        .as_secs()
+        .checked_add(n / 1_000_000_000)
+        .and_then(|v| i64::try_from(v).ok())
+        .ok_or_else(invalid)?;
+    let absolute = InstantValue {
+        epoch_second: t.epoch_second.checked_add(sec).ok_or_else(invalid)?,
+        nano: (n % 1_000_000_000) as u32,
+    };
+    ReadDeadline::start_recovery(t, absolute, cap).map_err(|_| invalid())
+}
+fn decimal_u64(text: &str) -> io::Result<u64> {
+    if text.is_empty() || text.len() > 20 || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    text.parse().map_err(|_| invalid())
 }
 /// A listener or maintenance exit is terminal even if the task returned
 /// successfully. Prefer an already reported failure over a concurrent signal.
@@ -55,9 +79,17 @@ where
     meta_server::observability::emit("shutdown_begin", mode, group, "draining", None, None);
     let outcome = signals.drain(shutdown_at(stop), stop).await.and(stopped);
     match &outcome {
-        Ok(()) => meta_server::observability::emit("shutdown_complete", mode, group, "ok", None, None),
-        Err(error) => meta_server::observability::emit("shutdown_complete", mode, group, "error",
-            Some(meta_server::observability::error_class(error)), None),
+        Ok(()) => {
+            meta_server::observability::emit("shutdown_complete", mode, group, "ok", None, None)
+        }
+        Err(error) => meta_server::observability::emit(
+            "shutdown_complete",
+            mode,
+            group,
+            "error",
+            Some(meta_server::observability::error_class(error)),
+            None,
+        ),
     }
     outcome
 }
@@ -68,7 +100,7 @@ where
 /// a stack overflow in unoptimized builds and leaves no margin for larger
 /// production frames. Virtual reservation is per worker thread; pages are
 /// committed only when used.
-const WORKER_STACK_BYTES:usize=8*1024*1024;
+const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 fn main() -> io::Result<std::process::ExitCode> {
     use meta_server::observability::{diagnostic, flush_diagnostics, start_diagnostics};
     use std::process::ExitCode;
@@ -86,7 +118,9 @@ fn main() -> io::Result<std::process::ExitCode> {
 
 fn run_process(entry: impl std::future::Future<Output = io::Result<()>>) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all().thread_stack_size(WORKER_STACK_BYTES).build()?;
+        .enable_all()
+        .thread_stack_size(WORKER_STACK_BYTES)
+        .build()?;
     let result = runtime.block_on(entry);
     if result.is_err() {
         // The host already attempted its bounded drain. Runtime::drop would
@@ -97,7 +131,8 @@ fn run_process(entry: impl std::future::Future<Output = io::Result<()>>) -> io::
     result
 }
 fn cli_arguments(args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<Vec<String>> {
-    args.map(|arg| arg.into_string().map_err(|_| invalid())).collect()
+    args.map(|arg| arg.into_string().map_err(|_| invalid()))
+        .collect()
 }
 
 fn write_hex(mut output: impl Write, bytes: &[u8]) -> io::Result<()> {
@@ -107,51 +142,92 @@ fn write_hex(mut output: impl Write, bytes: &[u8]) -> io::Result<()> {
     output.flush()
 }
 
-async fn serve()->io::Result<()>{
- let args=cli_arguments(std::env::args_os().skip(1))?;
- if args.as_slice()==["--version"]{return writeln!(io::stdout(),"meta-server {}",env!("CARGO_PKG_VERSION"))}
- if args.first().is_some_and(|v|v=="prepare-genesis"){
-  let digest=meta_server::operator::genesis::run(&args)?;
-  return write_hex(io::stdout(),&digest).map_err(|error|
-   io::Error::new(error.kind(),"genesis files created but digest output failed"))
- }
- if args.first().is_some_and(|v|v=="probe-ready"){
-  rustls::crypto::aws_lc_rs::default_provider().install_default().map_err(|_|io::Error::other("actual TLS crypto provider already installed"))?;
-  let proof=meta_server::operator::readiness::run(&args).await?;
-  return writeln!(io::stdout(),"{}",proof.to_json())
- }
- if args.first().is_some_and(|v|v=="probe-remote-ready"){
-  rustls::crypto::aws_lc_rs::default_provider().install_default().map_err(|_|io::Error::other("actual TLS crypto provider already installed"))?;
-  let proof=meta_server::operator::readiness::run_remote(&args).await?;
-  return writeln!(io::stdout(),"{}",proof.to_json())
- }
- if args.first().is_some_and(|v| matches!(v.as_str(), "submit-root-group" | "resolve-root-group" | "read-root-group")) {
-    use meta_server::operator::group::{run, Output};
-    rustls::crypto::aws_lc_rs::default_provider().install_default()
-        .map_err(|_| io::Error::other("actual TLS crypto provider already installed"))?;
-    return match run(&args).await? {
-        Output::Receipt(bytes) => write_hex(io::stdout(), &bytes).map_err(|error|
-            io::Error::new(error.kind(),"receipt output failed, use resolve-root-group with the exact original intent")),
-        Output::Observation(value) => writeln!(io::stdout(), "{value}"),
+async fn serve() -> io::Result<()> {
+    let args = cli_arguments(std::env::args_os().skip(1))?;
+    if args.as_slice() == ["--version"] {
+        return writeln!(io::stdout(), "meta-server {}", env!("CARGO_PKG_VERSION"));
     }
- }
- if args.first().is_some_and(|v|matches!(v.as_str(),"submit-root-emergency"|"resolve-root-emergency")){
-  rustls::crypto::aws_lc_rs::default_provider().install_default().map_err(|_|io::Error::other("actual TLS crypto provider already installed"))?;
-  let receipt=meta_server::operator::emergency::run(&args).await?;
-  return write_hex(io::stdout(),&receipt).map_err(|error|
-   io::Error::new(error.kind(),"receipt output failed; use resolve-root-emergency with the exact original intent"))
- }
- if ![4,8].contains(&args.len())||args.iter().any(|a|a.len()>4096){return Err(invalid())}
- let mode_arg=args[0].clone();
- let mode=mode_arg.as_str();
- if !matches!(mode,"serve"|"root-recover"|"fresh-root"|"resume-root"|"fresh-target"|"resume-target")||
-  (matches!(mode,"fresh-root"|"resume-root"|"fresh-target"|"resume-target")!=(args.len()==8)){return Err(invalid())}
- meta_server::observability::emit("startup_begin",mode,&args[2],"starting",None,None);
- let event_mode=mode_arg.clone();
- let event_group=args[2].clone();
- let ready_flag=Arc::new(std::sync::atomic::AtomicBool::new(false));
- let ready_probe=ready_flag.clone();
- let startup:io::Result<()>=async move{
+    if args.first().is_some_and(|v| v == "prepare-genesis") {
+        let digest = meta_server::operator::genesis::run(&args)?;
+        return write_hex(io::stdout(), &digest).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                "genesis files created but digest output failed",
+            )
+        });
+    }
+    if args.first().is_some_and(|v| v == "probe-ready") {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .map_err(|_| io::Error::other("actual TLS crypto provider already installed"))?;
+        let proof = meta_server::operator::readiness::run(&args).await?;
+        return writeln!(io::stdout(), "{}", proof.to_json());
+    }
+    if args.first().is_some_and(|v| v == "probe-remote-ready") {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .map_err(|_| io::Error::other("actual TLS crypto provider already installed"))?;
+        let proof = meta_server::operator::readiness::run_remote(&args).await?;
+        return writeln!(io::stdout(), "{}", proof.to_json());
+    }
+    if args.first().is_some_and(|v| {
+        matches!(
+            v.as_str(),
+            "submit-root-group" | "resolve-root-group" | "read-root-group"
+        )
+    }) {
+        use meta_server::operator::group::{run, Output};
+        rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .map_err(|_| io::Error::other("actual TLS crypto provider already installed"))?;
+        return match run(&args).await? {
+            Output::Receipt(bytes) => write_hex(io::stdout(), &bytes).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    "receipt output failed, use resolve-root-group with the exact original intent",
+                )
+            }),
+            Output::Observation(value) => writeln!(io::stdout(), "{value}"),
+        };
+    }
+    if args.first().is_some_and(|v| {
+        matches!(
+            v.as_str(),
+            "submit-root-emergency" | "resolve-root-emergency"
+        )
+    }) {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .map_err(|_| io::Error::other("actual TLS crypto provider already installed"))?;
+        let receipt = meta_server::operator::emergency::run(&args).await?;
+        return write_hex(io::stdout(), &receipt).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                "receipt output failed; use resolve-root-emergency with the exact original intent",
+            )
+        });
+    }
+    if ![4, 8].contains(&args.len()) || args.iter().any(|a| a.len() > 4096) {
+        return Err(invalid());
+    }
+    let mode_arg = args[0].clone();
+    let mode = mode_arg.as_str();
+    if !matches!(
+        mode,
+        "serve" | "root-recover" | "fresh-root" | "resume-root" | "fresh-target" | "resume-target"
+    ) || (matches!(
+        mode,
+        "fresh-root" | "resume-root" | "fresh-target" | "resume-target"
+    ) != (args.len() == 8))
+    {
+        return Err(invalid());
+    }
+    meta_server::observability::emit("startup_begin", mode, &args[2], "starting", None, None);
+    let event_mode = mode_arg.clone();
+    let event_group = args[2].clone();
+    let ready_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ready_probe = ready_flag.clone();
+    let startup:io::Result<()>=async move{
  let mode=mode_arg.as_str();
  let mut signals=shutdown::ShutdownSignals::install()?;
  // Exactly the qualified one product provider; no alternative crypto
@@ -261,12 +337,19 @@ async fn serve()->io::Result<()>{
  }.await;
  drain_host(signals,mode,&args[2],shutdown,stopped,|end|host.shutdown_at(end)).await
 }.await;
-if let Err(error)=&startup{
- if !ready_flag.load(std::sync::atomic::Ordering::Acquire){
-  meta_server::observability::emit("startup_failed",&event_mode,&event_group,"error",Some(meta_server::observability::error_class(error)),None);
- }
-}
-startup
+    if let Err(error) = &startup {
+        if !ready_flag.load(std::sync::atomic::Ordering::Acquire) {
+            meta_server::observability::emit(
+                "startup_failed",
+                &event_mode,
+                &event_group,
+                "error",
+                Some(meta_server::observability::error_class(error)),
+                None,
+            );
+        }
+    }
+    startup
 }
 
 #[cfg(test)]
@@ -277,7 +360,10 @@ mod tests {
     fn invalid_argument_encoding_and_failed_output_are_io_errors() {
         use std::os::unix::{ffi::OsStringExt, net::UnixStream};
         let arg = std::ffi::OsString::from_vec(vec![0xff]);
-        assert_eq!(cli_arguments([arg].into_iter()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            cli_arguments([arg].into_iter()).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
 
         let mut output = Vec::new();
         write_hex(&mut output, &[0, 15, 255]).unwrap();
@@ -300,7 +386,8 @@ mod tests {
                 });
                 started.await.unwrap();
                 Err(io::Error::from(io::ErrorKind::TimedOut))
-            }).unwrap_err();
+            })
+            .unwrap_err();
             done.send(error.kind()).unwrap();
         });
         let outcome = result.recv_timeout(Duration::from_secs(5));
@@ -314,12 +401,20 @@ mod tests {
     async fn failed_host_drains_once_and_does_not_exit_cleanly() {
         let signals = shutdown::ShutdownSignals::install().unwrap();
         let (joined, done) = tokio::sync::oneshot::channel();
-        let error = drain_host(signals, "serve", "67", Duration::from_secs(1),
-            Err(io::Error::other("peer_listener_exited")), |stop| async move {
+        let error = drain_host(
+            signals,
+            "serve",
+            "67",
+            Duration::from_secs(1),
+            Err(io::Error::other("peer_listener_exited")),
+            |stop| async move {
                 assert!(stop > Instant::now());
                 joined.send(()).unwrap();
                 Ok(())
-            }).await.unwrap_err();
+            },
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.to_string(), "peer_listener_exited");
         done.await.unwrap();
     }
@@ -327,9 +422,16 @@ mod tests {
     #[tokio::test]
     async fn original_drain_deadline_also_applies_after_listener_failure() {
         let signals = shutdown::ShutdownSignals::install().unwrap();
-        let error = drain_host(signals, "serve", "67", Duration::from_millis(20),
-            Err(io::Error::other("user_listener_exited")), |_| std::future::pending())
-            .await.unwrap_err();
+        let error = drain_host(
+            signals,
+            "serve",
+            "67",
+            Duration::from_millis(20),
+            Err(io::Error::other("user_listener_exited")),
+            |_| std::future::pending(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 }

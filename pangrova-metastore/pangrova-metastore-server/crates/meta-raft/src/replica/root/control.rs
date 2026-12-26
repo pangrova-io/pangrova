@@ -4,9 +4,9 @@
 //! rechecks the exact original root actor/role/process and current route.
 use crate::replica::{
     apply::{Inner, Selected},
-    authority::selection::{group_record, decode_scope, exact_membership, require_ready_root},
-    read::{exact_scope, with_verified_view, ReadFailure, TrustedReadClock},
+    authority::selection::{decode_scope, exact_membership, group_record, require_ready_root},
     read::deadline::ReadDeadline,
+    read::{exact_scope, with_verified_view, ReadFailure, TrustedReadClock},
 };
 use crate::ActualRaft;
 use meta_protocol::{
@@ -52,8 +52,18 @@ pub(in crate::replica) fn load_root_actor(
     role: RootActorRole,
 ) -> io::Result<Result<CurrentRootActor, ReadFailure>> {
     Ok(select_root_actor(
-        inner, view, selected, cluster, group, applied, observed, route, certificate, role,
-    )?.map(|selection| selection.actor))
+        inner,
+        view,
+        selected,
+        cluster,
+        group,
+        applied,
+        observed,
+        route,
+        certificate,
+        role,
+    )?
+    .map(|selection| selection.actor))
 }
 
 /// Authentication and its supporting records belong to the same pinned
@@ -115,8 +125,7 @@ pub(in crate::replica) fn select_root_actor(
     if let Err(e) = exact_membership(selected, &descriptor, cluster, group, applied) {
         return Ok(Err(e));
     }
-    let key = directory::actor_enrollment_key(selected.generation, certificate)
-        .map_err(err)?;
+    let key = directory::actor_enrollment_key(selected.generation, certificate).map_err(err)?;
     let Some(raw) = view.read(Family::State, &key).map_err(err)? else {
         return Ok(Err(ReadFailure::PermissionDenied));
     };
@@ -209,10 +218,7 @@ pub(in crate::replica) fn archive_cut(
     };
     let limits = policy.limits(&budget).map_err(err)?;
     let Some(raw) = view
-        .read(
-            Family::State,
-            &state::archive_root_key(g, s).map_err(err)?,
-        )
+        .read(Family::State, &state::archive_root_key(g, s).map_err(err)?)
         .map_err(err)?
     else {
         return inner.corrupt("root archive root missing");
@@ -298,9 +304,8 @@ pub(crate) async fn resolve_root_operation(
                 Err(denied) => return Ok(Err(denied)),
             };
             let (archive, limits) = archive_cut(inner, view, selected, applied)?;
-            let key =
-                state::receipt_key(selected.generation, ROOT_DIRECTORY_SCOPE, &operation)
-                    .map_err(err)?;
+            let key = state::receipt_key(selected.generation, ROOT_DIRECTORY_SCOPE, &operation)
+                .map_err(err)?;
             let status = match view.read(Family::Auxiliary, &key).map_err(err)? {
                 None if archive.count == 0 => RootControlOperationStatus::KnownMissing { applied },
                 None => RootControlOperationStatus::Unavailable,

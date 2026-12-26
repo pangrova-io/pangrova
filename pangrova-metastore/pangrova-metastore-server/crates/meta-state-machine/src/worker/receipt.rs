@@ -33,8 +33,7 @@ pub(super) fn resolve(
     let Some(raw) = view.read(Family::State, &route_key).map_err(ioerr)? else {
         return Ok(None);
     };
-    let (route_rev, current, current_activation) =
-        state::decode_route(&raw).map_err(ioerr)?;
+    let (route_rev, current, current_activation) = state::decode_route(&raw).map_err(ioerr)?;
     let previous =
         previous.ok_or_else(|| err("current archive scope before explicit applied baseline"))?;
     if route_rev > previous {

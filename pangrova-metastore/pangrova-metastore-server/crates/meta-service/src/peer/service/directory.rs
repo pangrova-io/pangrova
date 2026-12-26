@@ -104,7 +104,18 @@ impl<R: CommittedPeerResolver> PeerService<R> {
         } else {
             root_bound
         };
-        if result.root_descriptor.len()>root_bound||result.group_descriptor.len()>group_bound||result.qualified_witness.as_ref().is_some_and(|v|v.len()>meta_protocol::group::provision::GroupProvisionWitness::max_encoded_bytes().unwrap_or(0)){return Err(Status::internal("actual root directory descriptor bound exceeded"))}
+        if result.root_descriptor.len() > root_bound
+            || result.group_descriptor.len() > group_bound
+            || result.qualified_witness.as_ref().is_some_and(|v| {
+                v.len()
+                    > meta_protocol::group::provision::GroupProvisionWitness::max_encoded_bytes()
+                        .unwrap_or(0)
+            })
+        {
+            return Err(Status::internal(
+                "actual root directory descriptor bound exceeded",
+            ));
+        }
         Ok(result)
     }
     pub(super) async fn directory_placement_request(
@@ -165,7 +176,10 @@ impl<R: CommittedPeerResolver> PeerService<R> {
         {
             return Err(invalid("exact distinct root collector role"));
         }
-        let log=|v:Option<wire::RaftLogId>|->Result<meta_protocol::storage::PersistedLogId,Status>{crate::codec::log(required(v,"exact bootstrap full LogId")?)};
+        let log =
+            |v: Option<wire::RaftLogId>| -> Result<meta_protocol::storage::PersistedLogId, Status> {
+                crate::codec::log(required(v, "exact bootstrap full LogId")?)
+            };
         let hash = |v: &[u8]| -> Result<[u8; 32], Status> {
             let h: [u8; 32] = v
                 .try_into()

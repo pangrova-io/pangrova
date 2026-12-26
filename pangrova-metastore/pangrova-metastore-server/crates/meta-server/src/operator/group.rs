@@ -1,13 +1,13 @@
 //! Provision or refresh a group, resolve its original receipt or inspect current state.
 use super::transport::{endpoint, parse_timeout};
 use crate::{
-    config::input::{invalid, read_local},
     clock::SystemReadClock,
+    config::input::{invalid, read_local},
 };
 use meta_common::hex::encode_lower;
 use meta_protocol::group::provision::MAX_ROOT_GROUP_RPC_BYTES;
 use meta_service::group::{GroupCommand, GroupOperation, GroupReply, GroupState, GroupStatus};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{io, path::Path};
 const USAGE: &str = "meta-server <submit-root-group|resolve-root-group|read-root-group> <https-endpoint> <tls-server-name> <server-leaf-sha256-hex> <ca.pem> <admin.pem> <admin.key> <original-intent.bin> <timeout-ms>";
 

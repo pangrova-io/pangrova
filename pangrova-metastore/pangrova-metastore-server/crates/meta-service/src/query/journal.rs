@@ -22,10 +22,8 @@ use meta_protocol::{
 use meta_raft::{
     node::RunningGroup,
     replica::{
-        check_publication,
-        JournalAcceptanceRead, JournalTransferReadPurpose, QueryJournalAcceptanceReadIntent,
-        QueryJournalTransferReadIntent,
-        ReadDeadline,
+        check_publication, JournalAcceptanceRead, JournalTransferReadPurpose,
+        QueryJournalAcceptanceReadIntent, QueryJournalTransferReadIntent, ReadDeadline,
         ReadFailure, ReadPublication, TrustedReadClock,
     },
 };

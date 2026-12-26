@@ -102,9 +102,7 @@ impl RootBackupPlan {
             release_qualified,
         })
     }
-    pub fn active(
-        &self,
-    ) -> Option<&meta_protocol::receipt::archive::backup::RootBackupAttempt> {
+    pub fn active(&self) -> Option<&meta_protocol::receipt::archive::backup::RootBackupAttempt> {
         self.facts.backup.attempt.as_deref()
     }
     pub fn release_qualified(&self) -> bool {

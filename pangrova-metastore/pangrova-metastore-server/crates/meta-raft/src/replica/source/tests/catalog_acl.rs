@@ -1,26 +1,24 @@
 //! Real meta-storage + production signed source bootstrap fixture for the
 //! current catalog/ACL metadata read. The fixture state is actual canonical
 //! bootstrap state, not a synthetic derived ACL cache.
-use crate::replica::{ApplyLimits, SnapshotRuntimeLimits, RaftReplica};
-use crate::replica::execution::tests::{QualifiedExecutionFixture, qualify_execution_domain};
+use crate::replica::execution::tests::{qualify_execution_domain, QualifiedExecutionFixture};
 use crate::replica::root::recovery::tests::{self as root};
+use crate::replica::{ApplyLimits, RaftReplica, SnapshotRuntimeLimits};
 use meta_protocol::{
     command::{InstantValue, MetaScopeRoute},
-    storage::entry::EntryLimits,
     root::directory::{
         RootActorEnrollment, RootActorProcess, RootActorRole, SECURITY_SOURCE_PUBLICATION_SCOPE,
     },
     snapshot::SnapshotLimits,
     source::acl::{AclCell, OriginalGrant, RoleGrants},
-    source::catalog::{CatalogCell, CatalogDescriptor, catalog_current_key},
-    source::budget::{SourceDomainBudget, source_domain_budget_key},
-    state::{self, GroupPlacementIdentity},
-    storage::{MembershipLimits, PersistedLogId, PersistedStoredMembership},
+    source::budget::{source_domain_budget_key, SourceDomainBudget},
+    source::catalog::{catalog_current_key, CatalogCell, CatalogDescriptor},
     source::transport::SourceTransportActor,
+    state::{self, GroupPlacementIdentity},
+    storage::entry::EntryLimits,
+    storage::{MembershipLimits, PersistedLogId, PersistedStoredMembership},
 };
-use meta_storage::{
-    AtomicBatch, BatchLimits, CommitOutcome, Family, GroupDb, GroupDirectory,
-};
+use meta_storage::{AtomicBatch, BatchLimits, CommitOutcome, Family, GroupDb, GroupDirectory};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -34,7 +32,10 @@ use std::{
 static ID: AtomicU64 = AtomicU64::new(1);
 
 fn t(epoch_second: i64) -> InstantValue {
-    InstantValue { epoch_second, nano: 0 }
+    InstantValue {
+        epoch_second,
+        nano: 0,
+    }
 }
 fn sha(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
@@ -51,10 +52,8 @@ fn value(db: &GroupDb, family: Family, key: &[u8]) -> Vec<u8> {
     db.read(family, key).unwrap().unwrap()
 }
 fn generation(db: &GroupDb) -> u64 {
-    state::decode_active_generation(
-        &value(db, Family::HardState, state::ACTIVE_GENERATION_KEY),
-    )
-    .unwrap()
+    state::decode_active_generation(&value(db, Family::HardState, state::ACTIVE_GENERATION_KEY))
+        .unwrap()
 }
 
 struct Fixture {
@@ -91,7 +90,12 @@ impl Fixture {
             max_endpoint_bytes: 128,
             max_payload_bytes: 4096,
         };
-        let features = 1 | 4 | 8 | 32 | 64 | 128
+        let features = 1
+            | 4
+            | 8
+            | 32
+            | 64
+            | 128
             | meta_protocol::managed::format::MANAGED_SOURCE_FEATURES
             | meta_protocol::journal::acceptance::FEATURE_QUERY_JOURNAL;
         let entry = EntryLimits {
@@ -109,13 +113,20 @@ impl Fixture {
                 node_id: 1,
                 storage_generation: 1,
             },
-            batch: BatchLimits::new(4096, 16384, entry.max_encoded_entry_bytes().unwrap(), 128 * 1024 * 1024)
-                .unwrap(),
+            batch: BatchLimits::new(
+                4096,
+                16384,
+                entry.max_encoded_entry_bytes().unwrap(),
+                128 * 1024 * 1024,
+            )
+            .unwrap(),
             entry,
             apply: ApplyLimits {
                 max_anchors: 8,
                 max_receipt_bytes: 32768,
-                scan_records: meta_protocol::source::policy::sql_roster_required_scan_bounds().unwrap().0,
+                scan_records: meta_protocol::source::policy::sql_roster_required_scan_bounds()
+                    .unwrap()
+                    .0,
                 scan_bytes: 8 * 1024 * 1024,
             },
             snapshot: SnapshotLimits {
@@ -123,7 +134,8 @@ impl Fixture {
                 supported_features: features,
                 max_manifest_bytes: 8192,
                 max_records: 8192,
-                max_stream_bytes: crate::replica::execution::tests::FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES,
+                max_stream_bytes:
+                    crate::replica::execution::tests::FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES,
                 max_key_bytes: 16375,
                 max_value_bytes: 4 * 1024 * 1024,
             },
@@ -137,8 +149,10 @@ impl Fixture {
                 gc_records: 16,
                 gc_bytes: 8 * 1024 * 1024,
                 uniqueness_records: 8192,
-                uniqueness_bytes: usize::try_from(crate::replica::execution::tests::FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES)
-                    .unwrap(),
+                uniqueness_bytes: usize::try_from(
+                    crate::replica::execution::tests::FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES,
+                )
+                .unwrap(),
             },
             crypto: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
         }
@@ -147,7 +161,11 @@ impl Fixture {
     fn qualified(
         &self,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = (GroupDb, RaftReplica, QualifiedExecutionFixture)> + Send + '_>,
+        Box<
+            dyn std::future::Future<Output = (GroupDb, RaftReplica, QualifiedExecutionFixture)>
+                + Send
+                + '_,
+        >,
     > {
         Box::pin(async move {
             let (db, mut sm) = RaftReplica::create_new(
@@ -224,9 +242,11 @@ fn coordinator_transport(
     let process_raw = value(db, Family::State, &process.key(g).unwrap());
     let registry_scope =
         meta_protocol::source::transport::registry_scope(&RootActorRole::Coordinator).unwrap();
-    let (_, registry, _) = state::decode_route(
-        &value(db, Family::State, &state::route_key(g, registry_scope).unwrap()),
-    )
+    let (_, registry, _) = state::decode_route(&value(
+        db,
+        Family::State,
+        &state::route_key(g, registry_scope).unwrap(),
+    ))
     .unwrap();
     SourceTransportActor::from_selected(
         &RootActorRole::Coordinator,
@@ -322,7 +342,8 @@ async fn actual_source_catalog_acl_read_enforces_current_grants_revocation_and_a
     let (db, sm, f) = fixture.qualified().await;
     let g = generation(&db);
     let (source, _) = source_route(&db);
-    let applied = PersistedLogId::decode(&value(&db, Family::HardState, state::LAST_APPLIED_KEY)).unwrap();
+    let applied =
+        PersistedLogId::decode(&value(&db, Family::HardState, state::LAST_APPLIED_KEY)).unwrap();
     let membership = PersistedStoredMembership::decode(
         &value(&db, Family::HardState, state::APPLIED_MEMBERSHIP_KEY),
         fixture.entry.membership,
@@ -368,7 +389,10 @@ async fn actual_source_catalog_acl_read_enforces_current_grants_revocation_and_a
     assert_eq!(initial.catalogs.len(), 1);
     assert_eq!(initial.catalogs[0].name, "lake");
     assert_eq!(initial.catalogs[0].revision, 1);
-    assert!(!initial.checked && !initial.authorized, "unchecked read is not a grant");
+    assert!(
+        !initial.checked && !initial.authorized,
+        "unchecked read is not a grant"
+    );
     // INSERT does not satisfy SQL metadata privileges.
     let select = meta_state_machine::source::CatalogAclCheck {
         privilege: "SELECT".into(),
@@ -380,21 +404,54 @@ async fn actual_source_catalog_acl_read_enforces_current_grants_revocation_and_a
     assert!(denied.checked && !denied.authorized);
     // Foreign tenant, missing principal and wrong actor certificate fail closed.
     let foreign_tenant = meta_state_machine::source::read_catalog_acl(
-        &view, g, applied, &source, "tenant-b", "alice", None, None, &transport, now,
-        membership.clone(), fixture.apply,
-    ).unwrap();
+        &view,
+        g,
+        applied,
+        &source,
+        "tenant-b",
+        "alice",
+        None,
+        None,
+        &transport,
+        now,
+        membership.clone(),
+        fixture.apply,
+    )
+    .unwrap();
     assert!(foreign_tenant.is_none());
     let missing_principal = meta_state_machine::source::read_catalog_acl(
-        &view, g, applied, &source, "tenant-a", "bob", None, None, &transport, now,
-        membership.clone(), fixture.apply,
-    ).unwrap();
+        &view,
+        g,
+        applied,
+        &source,
+        "tenant-a",
+        "bob",
+        None,
+        None,
+        &transport,
+        now,
+        membership.clone(),
+        fixture.apply,
+    )
+    .unwrap();
     assert!(missing_principal.is_none());
     let mut wrong_actor = transport.clone();
     wrong_actor.certificate_sha256[0] ^= 1;
     let denied_actor = meta_state_machine::source::read_catalog_acl(
-        &view, g, applied, &source, "tenant-a", "alice", None, None, &wrong_actor, now,
-        membership.clone(), fixture.apply,
-    ).unwrap();
+        &view,
+        g,
+        applied,
+        &source,
+        "tenant-a",
+        "alice",
+        None,
+        None,
+        &wrong_actor,
+        now,
+        membership.clone(),
+        fixture.apply,
+    )
+    .unwrap();
     assert!(denied_actor.is_none());
     drop(view);
 
@@ -405,20 +462,37 @@ async fn actual_source_catalog_acl_read_enforces_current_grants_revocation_and_a
             original_grant(11, "SELECT", "TABLE", "lake", Some("raw"), Some("events")),
             original_grant(12, "SHOW_SCHEMAS", "CATALOG", "lake", None, None),
             original_grant(13, "SHOW_TABLES", "SCHEMA", "lake", Some("raw"), None),
-            original_grant(14, "SHOW_COLUMNS", "TABLE", "lake", Some("raw"), Some("events")),
+            original_grant(
+                14,
+                "SHOW_COLUMNS",
+                "TABLE",
+                "lake",
+                Some("raw"),
+                Some("events"),
+            ),
         ],
     };
     put_cell(&db, &fixture, &AclCell::RoleGrants(granted), applied.index);
-    put_cell(&db, &fixture, &AclCell::AuthorizationRevision(2), applied.index);
+    put_cell(
+        &db,
+        &fixture,
+        &AclCell::AuthorizationRevision(2),
+        applied.index,
+    );
     let view = db.read_view().unwrap();
     let allowed = read(&view, Some(select.clone()), Some(2)).unwrap();
     assert!(allowed.checked && allowed.authorized);
     assert_eq!(allowed.authorization_revision, 2);
     assert_eq!(allowed.catalogs, initial.catalogs);
-    let absent = read(&view, Some(meta_state_machine::source::CatalogAclCheck {
-        catalog: "missing".into(),
-        ..select.clone()
-    }), Some(2)).unwrap();
+    let absent = read(
+        &view,
+        Some(meta_state_machine::source::CatalogAclCheck {
+            catalog: "missing".into(),
+            ..select.clone()
+        }),
+        Some(2),
+    )
+    .unwrap();
     assert!(absent.checked && !absent.authorized && absent.catalogs.is_empty());
     let stale = read(&view, Some(select.clone()), Some(1));
     assert!(stale.is_none(), "stale expected ACL revision is denied");
@@ -428,7 +502,11 @@ async fn actual_source_catalog_acl_read_enforces_current_grants_revocation_and_a
         schema: None,
         table: None,
     };
-    assert!(read(&view, Some(show_schemas.clone()), Some(2)).unwrap().authorized);
+    assert!(
+        read(&view, Some(show_schemas.clone()), Some(2))
+            .unwrap()
+            .authorized
+    );
     let show_tables = meta_state_machine::source::CatalogAclCheck {
         privilege: "SHOW_TABLES".into(),
         catalog: "lake".into(),
@@ -456,15 +534,25 @@ async fn actual_source_catalog_acl_read_enforces_current_grants_revocation_and_a
     // The physical baseline visits "z" before "aa", whereas Java validates
     // ACL observations in strictly increasing UTF-8 name order.
     assert!(catalog_current_key(g, "z").unwrap() < catalog_current_key(g, "aa").unwrap());
-    append_catalogs(&db, &fixture, applied.index, ["z", "aa"].map(|name| CatalogDescriptor {
-        name: name.into(),
-        ..initial.catalogs[0].clone()
-    }));
+    append_catalogs(
+        &db,
+        &fixture,
+        applied.index,
+        ["z", "aa"].map(|name| CatalogDescriptor {
+            name: name.into(),
+            ..initial.catalogs[0].clone()
+        }),
+    );
     let view = db.read_view().unwrap();
-    let hidden = read(&view, Some(meta_state_machine::source::CatalogAclCheck {
-        catalog: "aa".into(),
-        ..select.clone()
-    }), Some(2)).unwrap();
+    let hidden = read(
+        &view,
+        Some(meta_state_machine::source::CatalogAclCheck {
+            catalog: "aa".into(),
+            ..select.clone()
+        }),
+        Some(2),
+    )
+    .unwrap();
     assert!(hidden.checked && !hidden.authorized && hidden.catalogs.is_empty());
     drop(view);
     let mut tenant = initial.tenant.clone();
@@ -473,7 +561,11 @@ async fn actual_source_catalog_acl_read_enforces_current_grants_revocation_and_a
     let view = db.read_view().unwrap();
     let roster = read(&view, None, Some(2)).unwrap();
     assert_eq!(
-        roster.catalogs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+        roster
+            .catalogs
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>(),
         ["aa", "lake", "z"],
     );
     drop(view);
@@ -482,13 +574,27 @@ async fn actual_source_catalog_acl_read_enforces_current_grants_revocation_and_a
     let revoked = RoleGrants {
         role: "writer".into(),
         grants: vec![original_grant(
-            11, "INSERT", "TABLE", "lake", Some("raw"), Some("events"),
+            11,
+            "INSERT",
+            "TABLE",
+            "lake",
+            Some("raw"),
+            Some("events"),
         )],
     };
     put_cell(&db, &fixture, &AclCell::RoleGrants(revoked), applied.index);
-    put_cell(&db, &fixture, &AclCell::AuthorizationRevision(3), applied.index);
+    put_cell(
+        &db,
+        &fixture,
+        &AclCell::AuthorizationRevision(3),
+        applied.index,
+    );
     let view = db.read_view().unwrap();
-    assert!(!read(&view, Some(select.clone()), Some(3)).unwrap().authorized);
+    assert!(
+        !read(&view, Some(select.clone()), Some(3))
+            .unwrap()
+            .authorized
+    );
     assert!(read(&view, Some(select.clone()), Some(2)).is_none());
     drop(view);
 
@@ -523,12 +629,8 @@ async fn actual_checked_acl_reads_only_its_target_under_the_committed_budget() {
     let (db, sm, f) = fixture.qualified().await;
     let g = generation(&db);
     let (source, _) = source_route(&db);
-    let applied = PersistedLogId::decode(&value(
-        &db,
-        Family::HardState,
-        state::LAST_APPLIED_KEY,
-    ))
-    .unwrap();
+    let applied =
+        PersistedLogId::decode(&value(&db, Family::HardState, state::LAST_APPLIED_KEY)).unwrap();
     let membership = PersistedStoredMembership::decode(
         &value(&db, Family::HardState, state::APPLIED_MEMBERSHIP_KEY),
         fixture.entry.membership,
@@ -706,13 +808,17 @@ async fn actual_source_file_acl_read_enforces_file_profile_grants_and_tenant_res
     let (db, sm, f) = fixture.qualified().await;
     let g = generation(&db);
     let (source, _) = source_route(&db);
-    let applied = PersistedLogId::decode(&value(&db, Family::HardState, state::LAST_APPLIED_KEY)).unwrap();
+    let applied =
+        PersistedLogId::decode(&value(&db, Family::HardState, state::LAST_APPLIED_KEY)).unwrap();
     let membership = PersistedStoredMembership::decode(
         &value(&db, Family::HardState, state::APPLIED_MEMBERSHIP_KEY),
         fixture.entry.membership,
     )
     .unwrap();
-    let now = InstantValue { epoch_second: f.root.base.epoch_second + 5, nano: f.root.base.nano };
+    let now = InstantValue {
+        epoch_second: f.root.base.epoch_second + 5,
+        nano: f.root.base.nano,
+    };
     let transport = coordinator_transport(&db, &f, &source);
     let read = |view: &meta_storage::ReadView<'_>,
                 tenant: Option<&str>,
@@ -767,25 +873,72 @@ async fn actual_source_file_acl_read_enforces_file_profile_grants_and_tenant_res
     assert_eq!(resolved.membership.principal, "alice");
     assert!(!resolved.checked && !resolved.authorized);
     assert_eq!(resolved.catalogs.len(), 1);
-    let denied = read(&view, None, Some(stage("USAGE_STAGE", "lake", "raw", Some("events")))).unwrap();
-    assert!(denied.checked && !denied.authorized, "INSERT never satisfies FILE ACL");
+    let denied = read(
+        &view,
+        None,
+        Some(stage("USAGE_STAGE", "lake", "raw", Some("events"))),
+    )
+    .unwrap();
+    assert!(
+        denied.checked && !denied.authorized,
+        "INSERT never satisfies FILE ACL"
+    );
     let unknown = meta_state_machine::source::read_file_acl(
-        &view, g, applied, &source, None, "bob", None, None, &transport, now,
-        membership.clone(), fixture.apply,
-    ).unwrap();
+        &view,
+        g,
+        applied,
+        &source,
+        None,
+        "bob",
+        None,
+        None,
+        &transport,
+        now,
+        membership.clone(),
+        fixture.apply,
+    )
+    .unwrap();
     assert!(unknown.is_none(), "missing principal membership is denied");
     drop(view);
 
     let grants = RoleGrants {
         role: "writer".into(),
         grants: vec![
-            original_grant(21, "USAGE_STAGE", "STAGE", "lake", Some("raw"), Some("events")),
+            original_grant(
+                21,
+                "USAGE_STAGE",
+                "STAGE",
+                "lake",
+                Some("raw"),
+                Some("events"),
+            ),
             original_grant(22, "READ_STAGE", "SCHEMA", "lake", Some("raw"), None),
             original_grant(23, "CREATE_STAGE", "SCHEMA", "lake", Some("raw"), None),
-            original_grant(24, "READ_VOLUME", "VOLUME", "lake", Some("raw"), Some("vol")),
+            original_grant(
+                24,
+                "READ_VOLUME",
+                "VOLUME",
+                "lake",
+                Some("raw"),
+                Some("vol"),
+            ),
             original_grant(25, "OWNER", "STAGE", "lake", Some("raw"), Some("owned")),
-            original_grant(26, "READ_STORAGE_PROFILE", "STORAGE_PROFILE", "media", None, None),
-            original_grant(27, "MANAGE_STORAGE_PROFILE", "STORAGE_PROFILE", "*", None, None),
+            original_grant(
+                26,
+                "READ_STORAGE_PROFILE",
+                "STORAGE_PROFILE",
+                "media",
+                None,
+                None,
+            ),
+            original_grant(
+                27,
+                "MANAGE_STORAGE_PROFILE",
+                "STORAGE_PROFILE",
+                "*",
+                None,
+                None,
+            ),
             original_grant(28, "READ_STAGE", "SCHEMA", "other", Some("raw"), None),
         ],
     };
@@ -793,53 +946,192 @@ async fn actual_source_file_acl_read_enforces_file_profile_grants_and_tenant_res
     tenant.allowed_catalogs.push("other".into());
     put_cell(&db, &fixture, &AclCell::Tenant(tenant), applied.index);
     put_cell(&db, &fixture, &AclCell::RoleGrants(grants), applied.index);
-    put_cell(&db, &fixture, &AclCell::AuthorizationRevision(2), applied.index);
+    put_cell(
+        &db,
+        &fixture,
+        &AclCell::AuthorizationRevision(2),
+        applied.index,
+    );
     let view = db.read_view().unwrap();
-    let allowed = read(&view, None, Some(stage("USAGE_STAGE", "lake", "raw", Some("events")))).unwrap();
+    let allowed = read(
+        &view,
+        None,
+        Some(stage("USAGE_STAGE", "lake", "raw", Some("events"))),
+    )
+    .unwrap();
     assert!(allowed.checked && allowed.authorized);
     assert_eq!(allowed.authorization_revision, 2);
     assert_eq!(allowed.tenant.tenant, "tenant-a");
     assert_eq!(allowed.catalogs, resolved.catalogs);
-    assert!(read(&view, Some("tenant-a"), Some(stage("USAGE_STAGE", "lake", "raw", Some("events")))).unwrap().authorized);
+    assert!(
+        read(
+            &view,
+            Some("tenant-a"),
+            Some(stage("USAGE_STAGE", "lake", "raw", Some("events")))
+        )
+        .unwrap()
+        .authorized
+    );
     // SCHEMA namespace grants cascade to any Stage in that schema.
-    assert!(read(&view, None, Some(stage("READ_STAGE", "lake", "raw", Some("other")))).unwrap().authorized);
+    assert!(
+        read(
+            &view,
+            None,
+            Some(stage("READ_STAGE", "lake", "raw", Some("other")))
+        )
+        .unwrap()
+        .authorized
+    );
     // FILE decisions use the grants and tenant namespace, independently
     // of whether a SQL catalog descriptor is currently serving.
-    let other = read(&view, None, Some(stage("READ_STAGE", "other", "raw", Some("x")))).unwrap();
+    let other = read(
+        &view,
+        None,
+        Some(stage("READ_STAGE", "other", "raw", Some("x"))),
+    )
+    .unwrap();
     assert!(other.checked && other.authorized && other.catalogs.is_empty());
-    assert!(read(&view, None, Some(stage("CREATE_STAGE", "lake", "raw", None))).unwrap().authorized);
-    assert!(read(&view, None, Some(volume("READ_VOLUME", "lake", "raw", Some("vol")))).unwrap().authorized);
-    assert!(read(&view, None, Some(stage("OWNER", "lake", "raw", Some("owned")))).unwrap().authorized);
+    assert!(
+        read(
+            &view,
+            None,
+            Some(stage("CREATE_STAGE", "lake", "raw", None))
+        )
+        .unwrap()
+        .authorized
+    );
+    assert!(
+        read(
+            &view,
+            None,
+            Some(volume("READ_VOLUME", "lake", "raw", Some("vol")))
+        )
+        .unwrap()
+        .authorized
+    );
+    assert!(
+        read(
+            &view,
+            None,
+            Some(stage("OWNER", "lake", "raw", Some("owned")))
+        )
+        .unwrap()
+        .authorized
+    );
     // Space kinds, schema boundaries and explicit non-owner stage grants stay isolated.
-    assert!(!read(&view, None, Some(volume("READ_VOLUME", "lake", "raw", Some("events")))).unwrap().authorized);
-    assert!(!read(&view, None, Some(stage("WRITE_STAGE", "lake", "raw", Some("events")))).unwrap().authorized);
-    assert!(!read(&view, None, Some(stage("USAGE_STAGE", "lake", "hidden", Some("events")))).unwrap().authorized);
-    assert!(!read(&view, None, Some(stage("OWNER", "lake", "raw", Some("events")))).unwrap().authorized);
+    assert!(
+        !read(
+            &view,
+            None,
+            Some(volume("READ_VOLUME", "lake", "raw", Some("events")))
+        )
+        .unwrap()
+        .authorized
+    );
+    assert!(
+        !read(
+            &view,
+            None,
+            Some(stage("WRITE_STAGE", "lake", "raw", Some("events")))
+        )
+        .unwrap()
+        .authorized
+    );
+    assert!(
+        !read(
+            &view,
+            None,
+            Some(stage("USAGE_STAGE", "lake", "hidden", Some("events")))
+        )
+        .unwrap()
+        .authorized
+    );
+    assert!(
+        !read(
+            &view,
+            None,
+            Some(stage("OWNER", "lake", "raw", Some("events")))
+        )
+        .unwrap()
+        .authorized
+    );
     assert!(meta_state_machine::source::read_file_acl(
-        &view, g, applied, &source, Some("tenant-b"), "alice", None, None, &transport, now,
-        membership.clone(), fixture.apply,
-    ).unwrap().is_none());
+        &view,
+        g,
+        applied,
+        &source,
+        Some("tenant-b"),
+        "alice",
+        None,
+        None,
+        &transport,
+        now,
+        membership.clone(),
+        fixture.apply,
+    )
+    .unwrap()
+    .is_none());
     // Storage-profile coverage is exact object type, wildcard or explicit name, and the
     // original VIEW rule admits MANAGE_STORAGE_PROFILE explicitly.
     let media = read(&view, None, Some(profile("READ_STORAGE_PROFILE", "media"))).unwrap();
     assert!(media.checked && media.authorized && media.catalogs.is_empty());
-    assert!(read(&view, None, Some(profile("VIEW_STORAGE_PROFILE", "other"))).unwrap().authorized);
-    assert!(!read(&view, None, Some(profile("READ_STORAGE_PROFILE", "other"))).unwrap().authorized);
+    assert!(
+        read(&view, None, Some(profile("VIEW_STORAGE_PROFILE", "other")))
+            .unwrap()
+            .authorized
+    );
+    assert!(
+        !read(&view, None, Some(profile("READ_STORAGE_PROFILE", "other")))
+            .unwrap()
+            .authorized
+    );
     assert!(meta_state_machine::source::read_file_acl(
-        &view, g, applied, &source, Some("tenant-b"), "alice",
-        Some(&stage("USAGE_STAGE", "lake", "raw", Some("events"))), None, &transport, now,
-        membership.clone(), fixture.apply,
-    ).unwrap().is_none());
+        &view,
+        g,
+        applied,
+        &source,
+        Some("tenant-b"),
+        "alice",
+        Some(&stage("USAGE_STAGE", "lake", "raw", Some("events"))),
+        None,
+        &transport,
+        now,
+        membership.clone(),
+        fixture.apply,
+    )
+    .unwrap()
+    .is_none());
     drop(view);
 
     // Revocation immediately removes the effective FILE grants.
-    let revoked = RoleGrants { role: "writer".into(), grants: vec![original_grant(
-        21, "INSERT", "TABLE", "lake", Some("raw"), Some("events"),
-    )] };
+    let revoked = RoleGrants {
+        role: "writer".into(),
+        grants: vec![original_grant(
+            21,
+            "INSERT",
+            "TABLE",
+            "lake",
+            Some("raw"),
+            Some("events"),
+        )],
+    };
     put_cell(&db, &fixture, &AclCell::RoleGrants(revoked), applied.index);
-    put_cell(&db, &fixture, &AclCell::AuthorizationRevision(3), applied.index);
+    put_cell(
+        &db,
+        &fixture,
+        &AclCell::AuthorizationRevision(3),
+        applied.index,
+    );
     let view = db.read_view().unwrap();
-    assert!(!read(&view, None, Some(stage("USAGE_STAGE", "lake", "raw", Some("events")))).unwrap().authorized);
+    assert!(
+        !read(
+            &view,
+            None,
+            Some(stage("USAGE_STAGE", "lake", "raw", Some("events")))
+        )
+        .unwrap()
+        .authorized
+    );
     drop(view);
     drop(sm);
     drop(db);

@@ -1,22 +1,20 @@
 //! Remote-only target placements and explicit signed target bootstrap.
 //! Readiness requires a fresh qualified root cut and local durable evidence.
 use super::{
-    absolute_after, end_after, fail,
-    remaining, startup_error, trust, HostMonitor, RunningHost, Tls,
+    absolute_after, end_after, fail, remaining, startup_error, trust, HostMonitor, RunningHost, Tls,
 };
 use crate::{
     authority::{expected_membership, require_placement},
+    authority::{RemoteHostAuthority, RemotePendingRootAuthority, RemoteRootAuthority},
     bootstrap::PendingTargetBootstrapInput,
     config::{ValidatedGroup, ValidatedHost},
-    authority::{RemoteHostAuthority, RemotePendingRootAuthority, RemoteRootAuthority},
 };
 use meta_protocol::{
-    command::TypedResponse, state::GroupPlacementIdentity,
-    storage::PersistedLogId,
+    command::TypedResponse, state::GroupPlacementIdentity, storage::PersistedLogId,
 };
 use meta_raft::{
     node::{GroupRecoveryRuntime, PreparedGroup, RunningGroup},
-    replica::{ReadDeadline, LocalRootRecoveryIdentity},
+    replica::{LocalRootRecoveryIdentity, ReadDeadline},
 };
 use meta_service::peer::{PeerService, RemoteDirectoryClient};
 use rustls::crypto::CryptoProvider;
@@ -45,9 +43,8 @@ impl meta_raft::replica::ReceiptAdmissionAuthority for RemoteNoArchiveAuthority 
         _: meta_raft::replica::ReceiptAdmissionSelection,
         _: ReadDeadline,
         _: Arc<meta_raft::replica::OperationClock>,
-    ) -> io::Result<
-        Box<dyn meta_protocol::receipt::archive::index::WitnessedArchiveReader + Send>,
-    > {
+    ) -> io::Result<Box<dyn meta_protocol::receipt::archive::index::WitnessedArchiveReader + Send>>
+    {
         Err(remote_no_archive())
     }
 }

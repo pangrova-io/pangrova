@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 
 use meta_protocol::command::InstantValue;
 use meta_protocol::source::session::{
-    SqlOwner, SqlProperties, SqlSessionCell, SqlSessionHead, SqlTenantRoster, plan_open,
-    sql_tenant_roster_key,
+    plan_open, sql_tenant_roster_key, SqlOwner, SqlProperties, SqlSessionCell, SqlSessionHead,
+    SqlTenantRoster,
 };
 
 const TENANT: &str = "tenant-main";
@@ -20,7 +20,12 @@ fn clock(second: i64) -> InstantValue {
     }
 }
 
-fn session(serial: u128, owner_index: usize, now: InstantValue, lifetime_sec: u64) -> SqlSessionHead {
+fn session(
+    serial: u128,
+    owner_index: usize,
+    now: InstantValue,
+    lifetime_sec: u64,
+) -> SqlSessionHead {
     let owner = SqlOwner {
         tenant: TENANT.into(),
         principal: format!("account-{owner_index}"),
@@ -28,16 +33,30 @@ fn session(serial: u128, owner_index: usize, now: InstantValue, lifetime_sec: u6
     let id = serial.to_be_bytes();
     let mut key = [0; 32];
     key[16..].copy_from_slice(&id);
-    plan_open(&owner, id, key, SqlProperties(vec![]), lifetime_sec * 1000, now)
-        .unwrap()
-        .0
+    plan_open(
+        &owner,
+        id,
+        key,
+        SqlProperties(vec![]),
+        lifetime_sec * 1000,
+        now,
+    )
+    .unwrap()
+    .0
 }
 
 // Reload through the original record codec, then compare identities against a plain independent ledger.
-fn reload(roster: SqlTenantRoster, expected: &Population, revision: u64) -> (SqlTenantRoster, usize) {
+fn reload(
+    roster: SqlTenantRoster,
+    expected: &Population,
+    revision: u64,
+) -> (SqlTenantRoster, usize) {
     let cell = SqlSessionCell::TenantRoster(roster);
     let bytes = cell.encode(revision).unwrap();
-    assert_eq!(cell.key(7).unwrap(), sql_tenant_roster_key(7, TENANT).unwrap());
+    assert_eq!(
+        cell.key(7).unwrap(),
+        sql_tenant_roster_key(7, TENANT).unwrap()
+    );
     let (actual_revision, SqlSessionCell::TenantRoster(decoded)) =
         SqlSessionCell::decode(&bytes).unwrap()
     else {
@@ -71,7 +90,11 @@ fn active_roster_remains_exact_through_open_close_expiry_and_record_reload() {
         let before_expiry = population.len();
         population.retain(|_, head| head.expires_at > now);
         expired += before_expiry - population.len();
-        if let Some((id, head)) = population.iter().next().map(|(id, head)| (*id, head.clone())) {
+        if let Some((id, head)) = population
+            .iter()
+            .next()
+            .map(|(id, head)| (*id, head.clone()))
+        {
             roster = roster.close(&head, now).unwrap();
             population.remove(&id);
             closed += 1;
@@ -107,12 +130,19 @@ fn active_roster_remains_exact_through_open_close_expiry_and_record_reload() {
         peak_bytes = peak_bytes.max(encoded_len);
     }
     assert_eq!(peak, TENANT_CAP);
-    assert!(peak_bytes < 8192, "a bounded active roster exceeded its existing record envelope");
+    assert!(
+        peak_bytes < 8192,
+        "a bounded active roster exceeded its existing record envelope"
+    );
     assert!(admitted > 8 * TENANT_CAP && closed > 0 && expired > 0);
     assert!(owner_limited > 0 && tenant_limited_only > 0);
 
     // At the exact final expiry boundary a new OPEN must retain none of the previous population.
-    let now = population.values().map(|head| head.expires_at).max().unwrap();
+    let now = population
+        .values()
+        .map(|head| head.expires_at)
+        .max()
+        .unwrap();
     let next = session(serial + 1, 0, now, 1);
     let roster = roster.admit(&next, now).unwrap();
     let expected = Population::from([(next.session_id, next)]);

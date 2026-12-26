@@ -1,15 +1,14 @@
 //! Decide changes against already selected source facts. All writes, budgets
 //! and receipt admission remain in the enclosing atomic apply.
 use meta_protocol::{
-    index::Hash,
     command::{InstantValue, MetaScopeRoute},
+    index::Hash,
     source::acl::{AclCell, CurrentAcl, GrantChildren, RevokeAclPlan, RoleGrants},
     source::catalog::{CatalogCell, CatalogDescriptor, CatalogMutation, CurrentCatalogProof},
     source::publication::{
-        CurrentDdlOwner, MAX_SOURCE_CELL_BYTES, NativeWriteFinalization,
-        OriginalPublicationReservation, OriginalWriteJournal, SourceAcceptIntent,
-        SourceAuthorityCommand, SourceAuthorityReceipt, SourceCell, SourceHead, SourceIntent,
-        SourceOutcome, WriteState,
+        CurrentDdlOwner, NativeWriteFinalization, OriginalPublicationReservation,
+        OriginalWriteJournal, SourceAcceptIntent, SourceAuthorityCommand, SourceAuthorityReceipt,
+        SourceCell, SourceHead, SourceIntent, SourceOutcome, WriteState, MAX_SOURCE_CELL_BYTES,
     },
     source::session::{
         self as sessions, CurrentSessionIssuer, OriginalQueryAdmission, SqlOpenIndex,

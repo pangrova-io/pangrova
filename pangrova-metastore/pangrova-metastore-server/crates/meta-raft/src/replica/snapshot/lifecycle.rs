@@ -1,6 +1,6 @@
 //! Create, reopen and arm the single state owner against its exact storage identity.
 use super::{
-    err, ioerr, limits::require_configuration, SnapshotOwner, SnapshotRuntimeLimits, RaftReplica,
+    err, ioerr, limits::require_configuration, RaftReplica, SnapshotOwner, SnapshotRuntimeLimits,
 };
 use crate::{
     codec::{log_from_library, stored_from_library, MetaConfig},
@@ -209,9 +209,7 @@ impl RaftReplica {
         verified
             .require_process(placement, actual_leaf, actual_process_incarnation)
             .map_err(ioerr)?;
-        if entry.supported_features & meta_protocol::root::directory::FEATURE_ROOT_DIRECTORY
-            == 0
-        {
+        if entry.supported_features & meta_protocol::root::directory::FEATURE_ROOT_DIRECTORY == 0 {
             return Err(err("fresh root requires original committed root feature"));
         }
         let expected = verified

@@ -145,11 +145,7 @@ fn persistent_one_page_insert_and_exact_bounded_lookup() {
         root = insert(&root, &mut fixture, op.as_bytes(), i);
         let (leaf, _) = leaf(op.as_bytes(), i as u64 + 1);
         tree.set(
-            operation_key(
-                crate::root::directory::EXECUTION_OWNER_SCOPE,
-                op.as_bytes(),
-            )
-            .unwrap(),
+            operation_key(crate::root::directory::EXECUTION_OWNER_SCOPE, op.as_bytes()).unwrap(),
             Some(leaf.index_leaf(limits()).unwrap()),
         )
         .unwrap();
@@ -877,8 +873,7 @@ fn exact_version_retention_extension_never_reissues_unknown_and_reconciles_obser
         index,
     };
     let mut fixture = Fixture::default();
-    let empty =
-        ArchiveRoot::empty(crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
+    let empty = ArchiveRoot::empty(crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
     let root = insert(&empty, &mut fixture, b"extend", 0);
     let transfer = transfer(1);
     let route = MetaScopeRoute {
@@ -2149,8 +2144,7 @@ fn witnessed_actual_multi_page_hot_miss_receipt_range_and_fail_closed() {
 #[test]
 fn missing_corrupt_old_page_and_stale_evidence_never_admit() {
     let mut fixture = Fixture::default();
-    let empty =
-        ArchiveRoot::empty(crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
+    let empty = ArchiveRoot::empty(crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec()).unwrap();
     let stale = read_path(
         &empty,
         &transfer(0),

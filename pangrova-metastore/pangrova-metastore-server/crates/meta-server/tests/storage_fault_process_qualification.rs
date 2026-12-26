@@ -20,10 +20,10 @@
 //! instrumentation, so stalled scheduling is used for the I/O stall cases.
 //! Cross-host and multi-day soak remain separate qualification gates.
 use meta_protocol::{
-    root::bootstrap::RootBootstrapManifest,
     command::InstantValue,
     object::ObjectProvider,
     receipt::archive::transfer::ArchiveNamespace,
+    root::bootstrap::RootBootstrapManifest,
     root::directory::{
         DirectoryBudget, GroupDescriptor, ReplicaNode, RootActorEnrollment, RootActorRole,
         ROOT_DIRECTORY_SCOPE,
@@ -129,9 +129,14 @@ impl BoundedVolume {
         // Own the successful attachment before any fallible inspection.
         // Never detach a path still on its original parent filesystem.
         volume.attached = true;
-        let device = fs::metadata(&volume.mount).expect("inspect attached APFS volume").dev();
+        let device = fs::metadata(&volume.mount)
+            .expect("inspect attached APFS volume")
+            .dev();
         volume.attached = device != volume.device;
-        assert!(volume.attached, "bounded filesystem is not mounted on its own device");
+        assert!(
+            volume.attached,
+            "bounded filesystem is not mounted on its own device"
+        );
         volume.device = device;
         volume
     }
@@ -181,7 +186,8 @@ fn fill_until_enospc(volume: &BoundedVolume) -> (PathBuf, u64) {
         .open(&filler)
         .unwrap();
     assert_eq!(
-        file.metadata().unwrap().dev(), volume.device,
+        file.metadata().unwrap().dev(),
+        volume.device,
         "filler must be on the original APFS device"
     );
     let mut written = 0u64;
@@ -594,7 +600,11 @@ fn setup_fixture_with_volume(name: &str, bounded_size: Option<&str>, soak: bool)
             reserved_bytes: 0,
         },
         max_group_records: if soak { 4096 } else { 512 },
-        max_group_bytes: if soak { 64 * 1024 * 1024 } else { 16 * 1024 * 1024 },
+        max_group_bytes: if soak {
+            64 * 1024 * 1024
+        } else {
+            16 * 1024 * 1024
+        },
         unreleased_max_log_entries: if soak { 8192 } else { 128 },
         unreleased_max_log_bytes: 256 * 1024 * 1024,
         clock: now,
@@ -666,9 +676,9 @@ struct ManagedProcess {
 impl ManagedProcess {
     fn spawn(mut command: Command, label: String) -> Self {
         command.stdout(Stdio::null()).stderr(Stdio::piped());
-        let child = command
-            .spawn()
-            .unwrap_or_else(|error| panic!("spawn actual meta-server process for {label}: {error}"));
+        let child = command.spawn().unwrap_or_else(|error| {
+            panic!("spawn actual meta-server process for {label}: {error}")
+        });
         Self {
             child: Some(child),
             label,
@@ -721,7 +731,8 @@ impl ManagedProcess {
             .unwrap_or_else(|error| panic!("send {signal} to {}: {error}", self.label));
         assert!(sent.success(), "send {signal} to {} failed", self.label);
     }
-    fn kill_abruptly(&mut self, timeout: Duration) -> ExitStatus {        let mut child = self.child.take().expect("running process");
+    fn kill_abruptly(&mut self, timeout: Duration) -> ExitStatus {
+        let mut child = self.child.take().expect("running process");
         let pid = child.id();
         let sent = Command::new("kill")
             .args(["-KILL", &pid.to_string()])
@@ -749,7 +760,10 @@ impl ManagedProcess {
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
-                        panic!("{} did not terminate after SIGKILL within {timeout:?}", self.label);
+                        panic!(
+                            "{} did not terminate after SIGKILL within {timeout:?}",
+                            self.label
+                        );
                     }
                     std::thread::sleep(Duration::from_millis(25));
                 }
@@ -1078,7 +1092,10 @@ async fn commit_readonly_actor(
     fixture: &Fixture,
     genesis_rev: u64,
     operation_id: &[u8],
-) -> (wire::RootRecoveryMutationRequest, wire::RootActorMutationReceipt) {
+) -> (
+    wire::RootRecoveryMutationRequest,
+    wire::RootActorMutationReceipt,
+) {
     let channel = connect_channel(&fixture.dir, fixture.user_addr, "admin").await;
     let mut client =
         wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(channel);
@@ -1097,7 +1114,8 @@ async fn commit_readonly_actor(
         .await
         .expect("execute real production root enrollment RPC")
         .into_inner();
-    let Some(wire::root_recovery_mutation_response::Result::Actor(receipt)) = response.result else {
+    let Some(wire::root_recovery_mutation_response::Result::Actor(receipt)) = response.result
+    else {
         panic!("expected committed RootActorMutationReceipt, got {response:?}");
     };
     assert_eq!(receipt.certificate_sha256, fixture.readonly_cert.to_vec());
@@ -1323,7 +1341,11 @@ fn copy_tree(source: &Path, destination: &Path) {
         if child_metadata.is_dir() {
             copy_tree(&child, &target);
         } else {
-            assert!(child_metadata.is_file(), "unexpected non-file {}", child.display());
+            assert!(
+                child_metadata.is_file(),
+                "unexpected non-file {}",
+                child.display()
+            );
             fs::copy(&child, &target).unwrap();
             fs::set_permissions(
                 &target,
@@ -1364,7 +1386,10 @@ fn durable_fingerprint(root: &Path) -> BTreeMap<String, (u64, [u8; 32])> {
                     continue;
                 }
                 let bytes = fs::read(&path).unwrap();
-                out.insert(relative, (bytes.len() as u64, Sha256::digest(&bytes).into()));
+                out.insert(
+                    relative,
+                    (bytes.len() as u64, Sha256::digest(&bytes).into()),
+                );
             }
         }
     }
@@ -1378,11 +1403,14 @@ fn find_wal_files(group_dir: &Path) -> Vec<PathBuf> {
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| {
-            path.extension().is_some_and(|extension| extension == std::ffi::OsStr::new("log"))
+            path.extension()
+                .is_some_and(|extension| extension == std::ffi::OsStr::new("log"))
                 && path
                     .file_stem()
                     .and_then(|stem| stem.to_str())
-                    .is_some_and(|stem| !stem.is_empty() && stem.bytes().all(|byte| byte.is_ascii_digit()))
+                    .is_some_and(|stem| {
+                        !stem.is_empty() && stem.bytes().all(|byte| byte.is_ascii_digit())
+                    })
         })
         .collect();
     paths.sort();
@@ -1454,11 +1482,15 @@ async fn durable_commit_survives_sigkill_and_ordinary_serve_restart() {
     let first_pid = process.pid();
     let genesis_rev = await_listener_ready(process.take_stderr(), Duration::from_secs(30))
         .expect("fresh-root must emit committed genesis applied index");
-    assert!(genesis_rev >= 1, "fresh root genesis revision must be positive");
+    assert!(
+        genesis_rev >= 1,
+        "fresh root genesis revision must be positive"
+    );
 
     let (original_request, original_receipt) =
         commit_readonly_actor(&fixture, genesis_rev, b"storage-fault-sigkill-1").await;
-    let pre_crash_receipt = resolve_actor_receipt(&fixture.dir, fixture.user_addr, &original_request).await;
+    let pre_crash_receipt =
+        resolve_actor_receipt(&fixture.dir, fixture.user_addr, &original_request).await;
     assert_eq!(pre_crash_receipt, original_receipt);
 
     process.kill_abruptly(Duration::from_secs(10));
@@ -1472,7 +1504,8 @@ async fn durable_commit_survives_sigkill_and_ordinary_serve_restart() {
     );
     let _ = await_listener_ready(restarted.take_stderr(), Duration::from_secs(30));
 
-    let survived_receipt = resolve_actor_receipt(&fixture.dir, fixture.user_addr, &original_request).await;
+    let survived_receipt =
+        resolve_actor_receipt(&fixture.dir, fixture.user_addr, &original_request).await;
     assert_eq!(
         survived_receipt, original_receipt,
         "RPO=0 violation: acknowledged root actor receipt changed after SIGKILL and ordinary serve restart"
@@ -1523,10 +1556,14 @@ async fn missing_active_wal_after_sst_recovery_cannot_serve_a_stale_prefix() {
         resolve_actor_receipt(&fixture.dir, fixture.user_addr, &baseline).await,
         baseline_receipt
     );
-    assert!(fs::read_dir(&group).unwrap().any(|entry| {
-        let path = entry.unwrap().path();
-        path.extension().is_some_and(|ext| ext == "sst") && fs::metadata(path).unwrap().len() > 0
-    }), "ordinary recovery did not create an SST");
+    assert!(
+        fs::read_dir(&group).unwrap().any(|entry| {
+            let path = entry.unwrap().path();
+            path.extension().is_some_and(|ext| ext == "sst")
+                && fs::metadata(path).unwrap().len() > 0
+        }),
+        "ordinary recovery did not create an SST"
+    );
     let cert = pki::issue_cert(&fixture.dir, "tail-probe");
     let tail = enroll_backup_provider_request(
         &fixture.cluster,
@@ -1541,14 +1578,18 @@ async fn missing_active_wal_after_sst_recovery_cannot_serve_a_stale_prefix() {
     let response = mutate_root_recovery_raw(&fixture.dir, fixture.user_addr, tail.clone())
         .await
         .expect("post-SST enrollment RPC");
-    let Some(wire::root_recovery_mutation_response::Result::Actor(receipt)) = response.result else {
+    let Some(wire::root_recovery_mutation_response::Result::Actor(receipt)) = response.result
+    else {
         panic!("post-SST operation was not acknowledged: {response:?}");
     };
     assert_eq!(receipt.certificate_sha256, cert);
     assert_eq!(receipt.active, Some(true));
     let revision = receipt.applied_revision.unwrap();
     assert!(revision > baseline_receipt.applied_revision.unwrap());
-    assert_eq!(resolve_actor_receipt(&fixture.dir, fixture.user_addr, &tail).await, receipt);
+    assert_eq!(
+        resolve_actor_receipt(&fixture.dir, fixture.user_addr, &tail).await,
+        receipt
+    );
     resumed.kill_abruptly(Duration::from_secs(10));
 
     let (storage, config, addr) = prepare_isolated_copy(&fixture, &group, "missing-active-wal");
@@ -1564,23 +1605,44 @@ async fn missing_active_wal_after_sst_recovery_cannot_serve_a_stale_prefix() {
     let held = fixture.dir.join("held-active-wal");
     fs::rename(active, &held).unwrap();
     let damaged = durable_fingerprint(&copy);
-    let diagnostics = expect_serve_startup_failure(&config, "missing active WAL", Duration::from_secs(20));
+    let diagnostics =
+        expect_serve_startup_failure(&config, "missing active WAL", Duration::from_secs(20));
     assert!(
         diagnostics.contains("existing RocksDB group is missing its active WAL"),
         "startup failed for an unrelated reason: {diagnostics}"
     );
-    assert_eq!(durable_fingerprint(&copy), damaged, "failed serve rewrote durable state");
+    assert_eq!(
+        durable_fingerprint(&copy),
+        damaged,
+        "failed serve rewrote durable state"
+    );
 
     fs::rename(held, active).unwrap();
     assert_eq!(durable_fingerprint(&copy), intact);
     let mut restored = spawn_serve(&config, "serve-restored-active-wal");
     let _ = await_listener_ready(restored.take_stderr(), Duration::from_secs(30));
-    assert_eq!(resolve_actor_receipt(&fixture.dir, addr, &baseline).await, baseline_receipt);
-    assert_eq!(resolve_actor_receipt(&fixture.dir, addr, &tail).await, receipt);
-    let probe = run_probe_ready(
-        &fixture.dir, addr, fixture.user_leaf, "tail-probe", &fixture.cluster, genesis, 3000,
+    assert_eq!(
+        resolve_actor_receipt(&fixture.dir, addr, &baseline).await,
+        baseline_receipt
     );
-    assert!(probe.status.success(), "restored actor probe: {}", String::from_utf8_lossy(&probe.stderr));
+    assert_eq!(
+        resolve_actor_receipt(&fixture.dir, addr, &tail).await,
+        receipt
+    );
+    let probe = run_probe_ready(
+        &fixture.dir,
+        addr,
+        fixture.user_leaf,
+        "tail-probe",
+        &fixture.cluster,
+        genesis,
+        3000,
+    );
+    assert!(
+        probe.status.success(),
+        "restored actor probe: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
     let ready: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
     assert_eq!(ready["ready"], true);
     assert!(ready["applied_index"].as_u64().unwrap() >= revision);
@@ -1604,7 +1666,10 @@ async fn corrupted_truncated_and_deleted_storage_files_fail_closed_without_repla
 
     let backup_root = private_dir(&fixture.dir.join("committed-backup"));
     let backup_group = backup_root.join(GROUP_COMPONENT);
-    copy_tree(&fixture.dir.join("node-0").join(GROUP_COMPONENT), &backup_group);
+    copy_tree(
+        &fixture.dir.join("node-0").join(GROUP_COMPONENT),
+        &backup_group,
+    );
 
     // An unmodified copy proves the isolated copy/config/port harness itself
     // recovers the original committed state before fault mutations begin.
@@ -1632,7 +1697,10 @@ async fn corrupted_truncated_and_deleted_storage_files_fail_closed_without_repla
         match mode {
             "corrupt_wal" => {
                 let wals = find_wal_files(&group_dir);
-                assert!(!wals.is_empty(), "{mode}: fixture did not produce real WAL files");
+                assert!(
+                    !wals.is_empty(),
+                    "{mode}: fixture did not produce real WAL files"
+                );
                 flip_byte(wals.last().unwrap(), 8);
             }
             "truncate_manifest" => {
@@ -1651,7 +1719,10 @@ async fn corrupted_truncated_and_deleted_storage_files_fail_closed_without_repla
             }
             "delete_wal" => {
                 let wals = find_wal_files(&group_dir);
-                assert!(!wals.is_empty(), "{mode}: fixture did not produce real WAL files");
+                assert!(
+                    !wals.is_empty(),
+                    "{mode}: fixture did not produce real WAL files"
+                );
                 for wal in wals {
                     fs::remove_file(wal).unwrap();
                 }
@@ -1659,11 +1730,8 @@ async fn corrupted_truncated_and_deleted_storage_files_fail_closed_without_repla
             other => unreachable!("unknown corruption mode {other}"),
         }
         let before = durable_fingerprint(&group_dir);
-        let diagnostics = expect_serve_startup_failure(
-            &config,
-            description,
-            Duration::from_secs(20),
-        );
+        let diagnostics =
+            expect_serve_startup_failure(&config, description, Duration::from_secs(20));
         let expected_failure = match mode {
             "corrupt_wal" => "checksum mismatch",
             "truncate_manifest" => "unexpected group column-family roster",
@@ -1749,7 +1817,10 @@ async fn bounded_filesystem_enospc_fails_closed_without_ack_and_recovers_committ
 
     let volume = fixture._volume.as_ref().expect("bounded volume");
     let (filler, filled_bytes) = fill_until_enospc(volume);
-    eprintln!("S12_ENOSPC_FILL filler_bytes={filled_bytes} mount={}", volume.mount().display());
+    eprintln!(
+        "S12_ENOSPC_FILL filler_bytes={filled_bytes} mount={}",
+        volume.mount().display()
+    );
 
     let failed_cert = pki::issue_cert(&fixture.dir, "enospc-target");
     let failed_request = enroll_backup_provider_request(
@@ -1762,7 +1833,8 @@ async fn bounded_filesystem_enospc_fails_closed_without_ack_and_recovers_committ
         "enospc-target-inc",
         shift(now_utc(), 120),
     );
-    let outcome = mutate_root_recovery_raw(&fixture.dir, fixture.user_addr, failed_request.clone()).await;
+    let outcome =
+        mutate_root_recovery_raw(&fixture.dir, fixture.user_addr, failed_request.clone()).await;
     let response = outcome
         .expect("ENOSPC production mutation must return a typed fail-closed response")
         .result
@@ -1772,7 +1844,10 @@ async fn bounded_filesystem_enospc_fails_closed_without_ack_and_recovers_committ
             panic!("ENOSPC write returned an acknowledged receipt: {receipt:?}");
         }
         wire::root_recovery_mutation_response::Result::Unavailable(unavailable) => {
-            eprintln!("S12_ENOSPC_MUTATION_RESULT unavailable_reason={}", unavailable.reason);
+            eprintln!(
+                "S12_ENOSPC_MUTATION_RESULT unavailable_reason={}",
+                unavailable.reason
+            );
         }
         other => panic!("ENOSPC mutation returned an unexpected result: {other:?}"),
     }
@@ -1836,14 +1911,17 @@ async fn bounded_filesystem_enospc_fails_closed_without_ack_and_recovers_committ
         ("failed-write", &failed_request),
         ("live-retry", &rewrite_request),
     ] {
-        let resolved = resolve_root_recovery_response(&fixture.dir, fixture.user_addr, original).await;
+        let resolved =
+            resolve_root_recovery_response(&fixture.dir, fixture.user_addr, original).await;
         match resolved.result {
             Some(wire::resolve_root_recovery_operation_response::Result::Missing(missing)) => {
                 assert_eq!(missing.operation_id, original.operation_id.clone().unwrap());
                 eprintln!("S12_ENOSPC_RESOLVED label={label} outcome=missing");
             }
             Some(wire::resolve_root_recovery_operation_response::Result::Actor(receipt)) => {
-                unreachable!("unacknowledged ENOSPC operation {label} unexpectedly committed: {receipt:?}");
+                unreachable!(
+                    "unacknowledged ENOSPC operation {label} unexpectedly committed: {receipt:?}"
+                );
             }
             other => panic!("unexpected resolved outcome for {label}: {other:?}"),
         }
@@ -1860,14 +1938,20 @@ async fn bounded_filesystem_enospc_fails_closed_without_ack_and_recovers_committ
         "enospc-recovered-inc",
         shift(now_utc(), 120),
     );
-    let recovered = mutate_root_recovery_raw(&fixture.dir, fixture.user_addr, recovered_request.clone())
-        .await
-        .expect("post-recovery mutation transport");
-    let Some(wire::root_recovery_mutation_response::Result::Actor(recovered_receipt)) = recovered.result else {
+    let recovered =
+        mutate_root_recovery_raw(&fixture.dir, fixture.user_addr, recovered_request.clone())
+            .await
+            .expect("post-recovery mutation transport");
+    let Some(wire::root_recovery_mutation_response::Result::Actor(recovered_receipt)) =
+        recovered.result
+    else {
         panic!("post-recovery write did not commit: {recovered:?}");
     };
-    assert!(recovered_receipt.applied_revision.unwrap() > baseline_receipt.applied_revision.unwrap());
-    let resolved = resolve_root_recovery_response(&fixture.dir, fixture.user_addr, &recovered_request).await;
+    assert!(
+        recovered_receipt.applied_revision.unwrap() > baseline_receipt.applied_revision.unwrap()
+    );
+    let resolved =
+        resolve_root_recovery_response(&fixture.dir, fixture.user_addr, &recovered_request).await;
     assert!(matches!(
         resolved.result,
         Some(wire::resolve_root_recovery_operation_response::Result::Actor(r)) if r == recovered_receipt
@@ -1970,8 +2054,7 @@ async fn stalled_process_deadline_rejection_and_cancelled_writes_resolve_without
         tokio::time::sleep(Duration::from_millis(1600)).await;
         process.signal("-CONT");
     };
-    let (mutation_result, read_result, ()) =
-        tokio::join!(mutation_future, read_future, resume);
+    let (mutation_result, read_result, ()) = tokio::join!(mutation_future, read_future, resume);
     let mutation = mutation_result
         .expect("stalled mutation transport")
         .into_inner();
@@ -1981,22 +2064,27 @@ async fn stalled_process_deadline_rejection_and_cancelled_writes_resolve_without
                 "S12_STALLED_MUTATION unavailable_reason={}",
                 unavailable.reason
             );
-            assert_eq!(unavailable.reason, 4, "stalled expired mutation must report deadline");
+            assert_eq!(
+                unavailable.reason, 4,
+                "stalled expired mutation must report deadline"
+            );
         }
         other => panic!("stalled expired mutation was not rejected: {other:?}"),
     }
-    let read = read_result
-        .expect("stalled read transport")
-        .into_inner();
+    let read = read_result.expect("stalled read transport").into_inner();
     match &read.result {
         Some(wire::resolve_scope_route_response::Result::Unavailable(unavailable)) => {
             eprintln!("S12_STALLED_READ unavailable_reason={}", unavailable.reason);
             // The directory-route codec maps DeadlineExceeded to reason 5.
-            assert_eq!(unavailable.reason, 5, "stalled expired read must report deadline");
+            assert_eq!(
+                unavailable.reason, 5,
+                "stalled expired read must report deadline"
+            );
         }
         other => panic!("stalled expired read was not rejected: {other:?}"),
     }
-    let resolved = resolve_root_recovery_response(&fixture.dir, fixture.user_addr, &stalled_request).await;
+    let resolved =
+        resolve_root_recovery_response(&fixture.dir, fixture.user_addr, &stalled_request).await;
     assert!(
         matches!(
             resolved.result,
@@ -2068,11 +2156,12 @@ async fn stalled_process_deadline_rejection_and_cancelled_writes_resolve_without
         "stalled-barrier-inc",
         shift(now_utc(), 120),
     );
-    let barrier = mutate_root_recovery_raw(&fixture.dir, fixture.user_addr, barrier_request.clone())
-        .await
-        .expect("post-stall barrier mutation transport")
-        .result
-        .expect("post-stall barrier result");
+    let barrier =
+        mutate_root_recovery_raw(&fixture.dir, fixture.user_addr, barrier_request.clone())
+            .await
+            .expect("post-stall barrier mutation transport")
+            .result
+            .expect("post-stall barrier result");
     let wire::root_recovery_mutation_response::Result::Actor(barrier_receipt) = barrier else {
         panic!("production did not recover after stall release: {barrier:?}");
     };
@@ -2080,7 +2169,8 @@ async fn stalled_process_deadline_rejection_and_cancelled_writes_resolve_without
 
     let mut cancelled_outcomes = Vec::new();
     for (request, target) in cancelled_requests.iter().zip(cancelled_targets.iter()) {
-        let resolved = resolve_root_recovery_response(&fixture.dir, fixture.user_addr, request).await;
+        let resolved =
+            resolve_root_recovery_response(&fixture.dir, fixture.user_addr, request).await;
         match resolved.result {
             Some(wire::resolve_root_recovery_operation_response::Result::Missing(missing)) => {
                 assert_eq!(missing.operation_id, request.operation_id.clone().unwrap());
@@ -2110,7 +2200,8 @@ async fn stalled_process_deadline_rejection_and_cancelled_writes_resolve_without
         "baseline receipt changed after stalled-process recovery and restart"
     );
     for (request, expected) in cancelled_requests.iter().zip(cancelled_outcomes.iter()) {
-        let resolved = resolve_root_recovery_response(&fixture.dir, fixture.user_addr, request).await;
+        let resolved =
+            resolve_root_recovery_response(&fixture.dir, fixture.user_addr, request).await;
         match (resolved.result, expected) {
             (
                 Some(wire::resolve_root_recovery_operation_response::Result::Missing(missing)),
@@ -2144,10 +2235,7 @@ fn env_bounded_u64(name: &str, default: u64, minimum: u64, maximum: u64) -> u64 
     }
 }
 
-fn await_shutdown_complete(
-    lines: &Arc<Mutex<Vec<String>>>,
-    timeout: Duration,
-) -> Vec<String> {
+fn await_shutdown_complete(lines: &Arc<Mutex<Vec<String>>>, timeout: Duration) -> Vec<String> {
     let deadline = Instant::now() + timeout;
     loop {
         let snapshot = lines.lock().unwrap().clone();
@@ -2174,8 +2262,9 @@ fn assert_clean_process_events(lines: &[String], label: &str) {
         "{label}: missing clean shutdown_complete result=ok: {lines:?}"
     );
     assert!(
-        !lines.iter().any(|line| line.contains("panicked")
-            || line.contains("\"event\":\"startup_failed\"")),
+        !lines
+            .iter()
+            .any(|line| line.contains("panicked") || line.contains("\"event\":\"startup_failed\"")),
         "{label}: production process reported panic/startup failure: {lines:?}"
     );
 }
@@ -2212,7 +2301,10 @@ async fn assert_all_soak_receipts_exact(
     client: &mut wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<
         tonic::transport::Channel,
     >,
-    committed: &[(wire::RootRecoveryMutationRequest, wire::RootActorMutationReceipt)],
+    committed: &[(
+        wire::RootRecoveryMutationRequest,
+        wire::RootActorMutationReceipt,
+    )],
     label: &str,
 ) -> u64 {
     let mut reads = 0u64;
@@ -2278,7 +2370,8 @@ async fn long_run_mixed_read_write_restart_soak_is_bounded_and_linearizable() {
     let mut restarts = 0u64;
     let started = Instant::now();
     let mut next_cert = 0u64;
-    let restart_points = vec![12u64, 24u64];    while (started.elapsed() < Duration::from_secs(duration_s) || writes < 40)
+    let restart_points = vec![12u64, 24u64];
+    while (started.elapsed() < Duration::from_secs(duration_s) || writes < 40)
         && writes < max_writes
     {
         let cert = pki::issue_cert(&fixture.dir, &format!("soak-write-{next_cert}"));
@@ -2331,7 +2424,10 @@ async fn long_run_mixed_read_write_restart_soak_is_bounded_and_linearizable() {
             );
             match resolve_with_client(&mut client, &absent, shift(now_utc(), 60)).await {
                 wire::resolve_root_recovery_operation_response::Result::Missing(missing) => {
-                    assert_eq!(missing.operation_id, format!("soak-absent-{reads}").into_bytes());
+                    assert_eq!(
+                        missing.operation_id,
+                        format!("soak-absent-{reads}").into_bytes()
+                    );
                 }
                 other => panic!("soak absent operation resolved unexpectedly: {other:?}"),
             }
@@ -2341,24 +2437,30 @@ async fn long_run_mixed_read_write_restart_soak_is_bounded_and_linearizable() {
             max_rss = max_rss.max(process_rss_kib(process.pid()));
             max_disk = max_disk.max(directory_bytes(&storage_root));
         }
-        let restart = restart_points.contains(&writes)
-            || (writes > 24 && (writes - 24) % 75 == 0);
+        let restart = restart_points.contains(&writes) || (writes > 24 && (writes - 24) % 75 == 0);
         if restart {
             let previous_pid = process.pid();
             drop(client);
             process.stop_gracefully(Duration::from_secs(20));
             let captured = await_shutdown_complete(&lines, Duration::from_secs(2));
             assert_clean_process_events(&captured, "soak periodic shutdown");
-            let mut restarted =
-                ManagedProcess::spawn(serve_command(&fixture.config), format!("soak-serve-{restarts}"));
-            assert_ne!(restarted.pid(), previous_pid, "soak restart must be a new OS process");
+            let mut restarted = ManagedProcess::spawn(
+                serve_command(&fixture.config),
+                format!("soak-serve-{restarts}"),
+            );
+            assert_ne!(
+                restarted.pid(),
+                previous_pid,
+                "soak restart must be a new OS process"
+            );
             let (new_lines, ready) = monitor_stderr(&mut restarted);
             let _ = await_monitored_ready(ready, Duration::from_secs(30));
             process = restarted;
             lines = new_lines;
-            client = wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(
-                connect_channel(&fixture.dir, fixture.user_addr, "admin").await,
-            );
+            client =
+                wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(
+                    connect_channel(&fixture.dir, fixture.user_addr, "admin").await,
+                );
             reads += assert_all_soak_receipts_exact(
                 &mut client,
                 &committed,
@@ -2392,7 +2494,8 @@ async fn long_run_mixed_read_write_restart_soak_is_bounded_and_linearizable() {
     assert_clean_process_events(&captured, "soak final shutdown");
 
     // One more ordinary serve proves clean restart of the complete mixed state.
-    let mut restarted = ManagedProcess::spawn(serve_command(&fixture.config), "soak-final-serve".into());
+    let mut restarted =
+        ManagedProcess::spawn(serve_command(&fixture.config), "soak-final-serve".into());
     assert_ne!(restarted.pid(), previous_pid);
     let (final_lines, ready) = monitor_stderr(&mut restarted);
     let _ = await_monitored_ready(ready, Duration::from_secs(30));
@@ -2626,8 +2729,10 @@ async fn os_file_size_allocation_limit_fails_closed_and_recovers_after_limit_rem
         wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(
             connect_channel(&fixture.dir, fixture.user_addr, "admin").await,
         );
-    let mut committed: Vec<(wire::RootRecoveryMutationRequest, wire::RootActorMutationReceipt)> =
-        Vec::new();
+    let mut committed: Vec<(
+        wire::RootRecoveryMutationRequest,
+        wire::RootActorMutationReceipt,
+    )> = Vec::new();
     let mut failure = None;
     for index in 0..400u64 {
         let cert = pki::issue_cert(&fixture.dir, &format!("fsize-target-{index}"));
@@ -2702,11 +2807,17 @@ async fn os_file_size_allocation_limit_fails_closed_and_recovers_after_limit_rem
     // resolve the exact original request as a complete receipt, never partial.
     match resolve_with_client(&mut client, &failed_request, shift(now_utc(), 60)).await {
         wire::resolve_root_recovery_operation_response::Result::Missing(missing) => {
-            assert_eq!(missing.operation_id, failed_request.operation_id.clone().unwrap());
+            assert_eq!(
+                missing.operation_id,
+                failed_request.operation_id.clone().unwrap()
+            );
             eprintln!("S12_FSIZE_LIMIT failed_write_outcome=missing");
         }
         wire::resolve_root_recovery_operation_response::Result::Actor(receipt) => {
-            assert_eq!(receipt.operation_id, failed_request.operation_id.clone().unwrap());
+            assert_eq!(
+                receipt.operation_id,
+                failed_request.operation_id.clone().unwrap()
+            );
             assert_eq!(receipt.certificate_sha256, failed_cert.to_vec());
             assert_eq!(receipt.active, Some(true));
             assert_eq!(receipt.original_deadline, failed_request.absolute_deadline);
@@ -2718,7 +2829,10 @@ async fn os_file_size_allocation_limit_fails_closed_and_recovers_after_limit_rem
     // appended, so it must resolve as missing.
     match resolve_with_client(&mut client, &extra_request, shift(now_utc(), 60)).await {
         wire::resolve_root_recovery_operation_response::Result::Missing(missing) => {
-            assert_eq!(missing.operation_id, extra_request.operation_id.clone().unwrap());
+            assert_eq!(
+                missing.operation_id,
+                extra_request.operation_id.clone().unwrap()
+            );
         }
         other => panic!("quarantined extra write resolved unsafely: {other:?}"),
     }
@@ -2762,8 +2876,11 @@ async fn read_only_storage_fails_safe_then_recovers_prior_state_after_permission
     let group_dir = storage_root.join(GROUP_COMPONENT);
     let durable_before = durable_fingerprint(&group_dir);
     let mut read_only = ReadOnlyTree::apply(&storage_root);
-    let diagnostics =
-        expect_serve_startup_failure(&fixture.config, "serve-with-read-only-storage", Duration::from_secs(20));
+    let diagnostics = expect_serve_startup_failure(
+        &fixture.config,
+        "serve-with-read-only-storage",
+        Duration::from_secs(20),
+    );
     assert!(
         diagnostics.contains("Permission denied") || diagnostics.contains("Read-only file system"),
         "read-only storage did not fail with an OS write-denial diagnostic: {diagnostics}"
@@ -2793,4 +2910,3 @@ async fn read_only_storage_fails_safe_then_recovers_prior_state_after_permission
     );
     recovered.stop_gracefully(Duration::from_secs(20));
 }
-

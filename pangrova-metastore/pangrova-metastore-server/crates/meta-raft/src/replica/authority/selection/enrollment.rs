@@ -34,8 +34,7 @@ fn enrollment_at(
     applied: PersistedLogId,
     certificate: [u8; 32],
 ) -> io::Result<Option<(u64, RootActorEnrollment)>> {
-    let key = directory::actor_enrollment_key(selected.generation, certificate)
-        .map_err(err)?;
+    let key = directory::actor_enrollment_key(selected.generation, certificate).map_err(err)?;
     let Some(raw) = view.read(Family::State, &key).map_err(err)? else {
         return Ok(None);
     };

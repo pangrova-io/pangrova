@@ -1,20 +1,17 @@
 //! One RPC per command. Only Resolve asks about the outcome of a prior submission.
 use super::{
-    MAX_RESPONSE_BYTES,
     reply::{self, Expected, GroupStatus},
+    MAX_RESPONSE_BYTES,
 };
 use crate::codec::{wire_route, wire_time};
 use meta_protocol::{
     command::InstantValue,
-    group::provision::{MAX_ROOT_GROUP_RPC_BYTES, RootGroupAction, RootGroupIntent},
+    group::provision::{RootGroupAction, RootGroupIntent, MAX_ROOT_GROUP_RPC_BYTES},
     rpc as wire,
 };
-use meta_raft::replica::{
-    TrustedReadClock,
-    DeadlineFailure, ReadDeadline,
-};
+use meta_raft::replica::{DeadlineFailure, ReadDeadline, TrustedReadClock};
 use std::{io, time::Duration};
-use tonic::{Request, transport::Channel};
+use tonic::{transport::Channel, Request};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum GroupOperation {

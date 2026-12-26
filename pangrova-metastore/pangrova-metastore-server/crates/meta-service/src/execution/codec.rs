@@ -3,7 +3,9 @@
 use crate::{
     codec::{invalid, require_sha256_bytes, required, route, time, wire_time},
     registry::{fence, wire_coordinator_fence},
-    transport::{LARGE_WIRE_BYTES as BULK_REPLY_BYTES, ORDINARY_WIRE_BYTES as ORDINARY_REPLY_BYTES},
+    transport::{
+        LARGE_WIRE_BYTES as BULK_REPLY_BYTES, ORDINARY_WIRE_BYTES as ORDINARY_REPLY_BYTES,
+    },
 };
 use meta_protocol::{
     command::{AnchorReceipt, MetaScopeRoute},
@@ -217,9 +219,7 @@ mod bulk_wire_tests {
         let exact = raw.len() - overhead;
         assert!(r.encode(exact).is_ok());
         assert!(r.encode(exact - 1).is_err());
-        use meta_raft::replica::{
-            check_publication, ReadDeadline, TrustedReadClock,
-        };
+        use meta_raft::replica::{check_publication, ReadDeadline, TrustedReadClock};
         struct Clock(InstantValue);
         impl TrustedReadClock for Clock {
             fn now(&self) -> std::io::Result<InstantValue> {

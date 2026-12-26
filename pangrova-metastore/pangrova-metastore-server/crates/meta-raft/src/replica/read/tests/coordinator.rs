@@ -1,17 +1,21 @@
 //! Check the publication boundary on a recovered OpenRaft voter. The request
 //! clock is independent of the node's recovery and election clock.
+use super::*;
 use crate::replica::{
-    authority::selection, coordinator::catalog, directory::route, execution::owner,
+    authority::selection,
+    coordinator::catalog,
+    directory::route,
+    execution::owner,
     snapshot::fixture::install::DenySnapshotAuthority,
     task::window::{self, TaskWindowOperationStatus},
 };
-use super::*;
 use meta_protocol::{
     root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
     scope::recovery::release::scope_recovery_qualified_key,
     storage::PersistedLogId,
     task::window::{
-        TaskWindowAction, TaskWindowIdentity, TaskWindowIntent, TaskWindowOwnerFence, TaskWindowSinkContract,
+        TaskWindowAction, TaskWindowIdentity, TaskWindowIntent, TaskWindowOwnerFence,
+        TaskWindowSinkContract,
     },
 };
 use meta_storage::{AtomicBatch, CommitOutcome, Family};
@@ -26,7 +30,11 @@ struct PublicationClock {
 impl TrustedReadClock for PublicationClock {
     fn now(&self) -> io::Result<InstantValue> {
         let sample = self.samples.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok(if sample >= self.expire_on { self.expiry } else { self.start })
+        Ok(if sample >= self.expire_on {
+            self.expiry
+        } else {
+            self.start
+        })
     }
 }
 
@@ -38,7 +46,14 @@ async fn require_final_lease(
     // A rollback to the request start is inside the original budget
     // but predates the final authorization and must still be rejected.
     let deadline = || ReadDeadline::start(shift(start, -1), shift(expiry, 3)).unwrap();
-    let clock = |expire_on| Arc::new(PublicationClock { start, expiry, samples: AtomicUsize::new(0), expire_on });
+    let clock = |expire_on| {
+        Arc::new(PublicationClock {
+            start,
+            expiry,
+            samples: AtomicUsize::new(0),
+            expire_on,
+        })
+    };
     // Count the actual successful path so the test has no hard-coded number
     // of clock samples per ReadIndex. Only the final sample changes.
     let live = clock(usize::MAX);
@@ -46,12 +61,19 @@ async fn require_final_lease(
     let last = live.samples.load(Ordering::SeqCst);
     assert!(last > 1);
     let expired = clock(last);
-    assert_eq!(read(deadline(), expired.clone()).await, Err(ReadFailure::PermissionDenied));
+    assert_eq!(
+        read(deadline(), expired.clone()).await,
+        Err(ReadFailure::PermissionDenied)
+    );
     assert_eq!(expired.samples.load(Ordering::SeqCst), last);
     // An earlier caller limit must still win when the lease is live.
     let caller_limit = shift(expiry, -1);
-    let overdue =
-        Arc::new(PublicationClock { start, expiry: caller_limit, samples: AtomicUsize::new(0), expire_on: last });
+    let overdue = Arc::new(PublicationClock {
+        start,
+        expiry: caller_limit,
+        samples: AtomicUsize::new(0),
+        expire_on: last,
+    });
     assert_eq!(
         read(ReadDeadline::start(start, caller_limit).unwrap(), overdue).await,
         Err(ReadFailure::DeadlineExceeded)
@@ -113,7 +135,11 @@ async fn coordinator_read_case() {
         placement: placement.clone(),
         process_incarnation: b"fixture-node-inc".to_vec(),
         role: crate::peer::PeerRole::Voter,
-        membership_log_id: PersistedLogId { term: 0, node_id: 1, index: 0 },
+        membership_log_id: PersistedLogId {
+            term: 0,
+            node_id: 1,
+            index: 0,
+        },
     };
     let ingress = make_node(
         placement,
@@ -122,19 +148,31 @@ async fn coordinator_read_case() {
         permits,
         Arc::new(Mutex::new(BTreeMap::new())),
         Arc::new(AtomicBool::new(false)),
-        FixturePeerAuthority { voters: Arc::new(BTreeMap::from([(1, local)])) },
+        FixturePeerAuthority {
+            voters: Arc::new(BTreeMap::from([(1, local)])),
+        },
         &entries,
         provider,
         Arc::new(DenySnapshotAuthority),
         Arc::new(FixtureClock),
     )
     .await;
-    ingress.wait_for_recovery(Duration::from_secs(15)).await.unwrap();
+    ingress
+        .wait_for_recovery(Duration::from_secs(15))
+        .await
+        .unwrap();
     let node = ingress.qualification_raft();
-    node.wait(Some(Duration::from_secs(10))).current_leader(1, "single voter elected").await.unwrap();
+    node.wait(Some(Duration::from_secs(10)))
+        .current_leader(1, "single voter elected")
+        .await
+        .unwrap();
 
-    let registry =
-        f.root.active_scopes.iter().find(|r| r.scope_id == membership::COORDINATOR_REGISTRY_SCOPE).unwrap();
+    let registry = f
+        .root
+        .active_scopes
+        .iter()
+        .find(|r| r.scope_id == membership::COORDINATOR_REGISTRY_SCOPE)
+        .unwrap();
     let caller_limit = shift(now().unwrap(), 5);
     let policy = |limit| {
         let now = now().unwrap();
@@ -150,17 +188,31 @@ async fn coordinator_read_case() {
     let (selected, policy_publication) = policy(caller_limit).await.unwrap();
     assert_eq!(selected.route.scope_id, SECURITY_SOURCE_PUBLICATION_SCOPE);
     let member_key =
-        membership::member_key(selected.generation, &f.coordinator.identity.coordinator_id).unwrap();
+        membership::member_key(selected.generation, &f.coordinator.identity.coordinator_id)
+            .unwrap();
     let raw = db.read(Family::State, &member_key).unwrap().unwrap();
     let (_, member) = membership::CoordinatorMembershipCell::decode(&raw).unwrap();
     let expiry = member.member.expires_at;
     assert!(expiry > caller_limit);
     assert_eq!(selected.expires, caller_limit);
-    let at = |start| PublicationClock { start, expiry, samples: AtomicUsize::new(0), expire_on: usize::MAX };
-    assert_eq!(policy_publication.check(&at(caller_limit)), Err(ReadFailure::DeadlineExceeded));
+    let at = |start| PublicationClock {
+        start,
+        expiry,
+        samples: AtomicUsize::new(0),
+        expire_on: usize::MAX,
+    };
+    assert_eq!(
+        policy_publication.check(&at(caller_limit)),
+        Err(ReadFailure::DeadlineExceeded)
+    );
     require_final_lease(expiry, async |deadline, clock| {
         let result = route::resolve_scope(
-            &node, f.root.route.clone(), f.route.scope_id.clone(), f.certificate, deadline, clock,
+            &node,
+            f.root.route.clone(),
+            f.route.scope_id.clone(),
+            f.certificate,
+            deadline,
+            clock,
         )
         .await?;
         assert_eq!(result.route, f.route);
@@ -172,11 +224,22 @@ async fn coordinator_read_case() {
     // five-second wall cap still applies at the final publication sample.
     let start = shift(expiry, -2);
     let cap = shift(start, 5);
-    let initial = |expire_on| Arc::new(PublicationClock { start, expiry: cap, samples: AtomicUsize::new(0), expire_on });
+    let initial = |expire_on| {
+        Arc::new(PublicationClock {
+            start,
+            expiry: cap,
+            samples: AtomicUsize::new(0),
+            expire_on,
+        })
+    };
     let own = |clock| {
         route::resolve_scope(
-            &node, f.root.route.clone(), registry.scope_id.clone(), f.certificate,
-            ReadDeadline::start(start, shift(start, 30)).unwrap(), clock,
+            &node,
+            f.root.route.clone(),
+            registry.scope_id.clone(),
+            f.certificate,
+            ReadDeadline::start(start, shift(start, 30)).unwrap(),
+            clock,
         )
     };
     let live = initial(usize::MAX);
@@ -219,8 +282,14 @@ async fn coordinator_read_case() {
     let check_delivery = |publication: crate::replica::ReadPublication, expiry| {
         assert_eq!(publication.check(&at(shift(expiry, -2))), Ok(()));
         assert_eq!(publication.check(&at(shift(expiry, -1))), Ok(()));
-        assert_eq!(publication.check(&at(expiry)), Err(ReadFailure::PermissionDenied));
-        assert_eq!(publication.check(&at(shift(expiry, -3))), Err(ReadFailure::Unavailable));
+        assert_eq!(
+            publication.check(&at(expiry)),
+            Err(ReadFailure::PermissionDenied)
+        );
+        assert_eq!(
+            publication.check(&at(shift(expiry, -3))),
+            Err(ReadFailure::Unavailable)
+        );
     };
     require_final_lease(expiry, async |deadline, clock| {
         let (value, publication) = catalog::read_config_policy(
@@ -276,7 +345,12 @@ async fn coordinator_read_case() {
     // the ordinary recovery floor. Whichever expires first must still cover
     // publication of the archive evidence.
     let live = selection::authorize_live(
-        &node, &node, f.route.clone(), f.certificate, capture_deadline(), Arc::new(FixtureClock),
+        &node,
+        &node,
+        f.route.clone(),
+        f.certificate,
+        capture_deadline(),
+        Arc::new(FixtureClock),
     )
     .await
     .unwrap();
@@ -291,7 +365,12 @@ async fn coordinator_read_case() {
     assert!(!live.unchanged_at(&other_peer, live.observed));
     require_final_lease(live.authority_expires_at(), async |deadline, clock| {
         let prepared = owner::prepare(
-            &node, &f.route, &f.coordinator, f.certificate, deadline, clock,
+            &node,
+            &f.route,
+            &f.coordinator,
+            f.certificate,
+            deadline,
+            clock,
         )
         .await?;
         assert_eq!(prepared.enrollment_revision, f.enrollment_revision);
@@ -308,7 +387,12 @@ async fn coordinator_read_case() {
         (&f.route, &stale, ReadFailure::PermissionDenied),
     ] {
         let result = owner::prepare(
-            &node, scope, owner, f.certificate, capture_deadline(), Arc::new(FixtureClock),
+            &node,
+            scope,
+            owner,
+            f.certificate,
+            capture_deadline(),
+            Arc::new(FixtureClock),
         )
         .await;
         assert_eq!(result.err(), Some(expected));
@@ -319,21 +403,37 @@ async fn coordinator_read_case() {
         owner: f.coordinator.clone(),
         // Resolve can run under a fresh budget after this original deadline.
         absolute_deadline: shift(expiry, -5),
-        action: ExecutionAction::AcquireFresh { lease_millis: 1_000 },
+        action: ExecutionAction::AcquireFresh {
+            lease_millis: 1_000,
+        },
     };
     require_final_lease(expiry, async |deadline, clock| {
         let (status, publication) = owner::resolve(
-            &node, f.route.clone(), original.clone(), original.digest().unwrap(), f.certificate, deadline, clock,
+            &node,
+            f.route.clone(),
+            original.clone(),
+            original.digest().unwrap(),
+            f.certificate,
+            deadline,
+            clock,
         )
         .await?;
-        assert!(matches!(status, owner::ExecutionOperationStatus::KnownMissing { .. }));
+        assert!(matches!(
+            status,
+            owner::ExecutionOperationStatus::KnownMissing { .. }
+        ));
         check_delivery(publication, expiry);
         Ok(())
     })
     .await;
     require_final_lease(expiry, async |deadline, clock| {
         let (ownership, publication) = owner::read_ownership(
-            &node, f.route.clone(), original.execution_id.clone(), f.certificate, deadline, clock,
+            &node,
+            f.route.clone(),
+            original.execution_id.clone(),
+            f.certificate,
+            deadline,
+            clock,
         )
         .await?;
         assert!(ownership.anchor.is_none());
@@ -341,8 +441,11 @@ async fn coordinator_read_case() {
         Ok(())
     })
     .await;
-    let identity =
-        TaskWindowIdentity { execution_id: "execution".into(), window_id: b"window".to_vec(), attempt_number: 1 };
+    let identity = TaskWindowIdentity {
+        execution_id: "execution".into(),
+        window_id: b"window".to_vec(),
+        attempt_number: 1,
+    };
     let intent = TaskWindowIntent {
         operation_id: b"unsubmitted-reserve".to_vec(),
         identity: identity.clone(),
@@ -364,8 +467,15 @@ async fn coordinator_read_case() {
         },
     };
     require_final_lease(expiry, async |deadline, clock| {
-        let (snapshot, publication) =
-            window::read(&node, f.route.clone(), identity.clone(), f.certificate, deadline, clock).await?;
+        let (snapshot, publication) = window::read(
+            &node,
+            f.route.clone(),
+            identity.clone(),
+            f.certificate,
+            deadline,
+            clock,
+        )
+        .await?;
         assert!(snapshot.is_none());
         check_delivery(publication, expiry);
         Ok(())
@@ -382,25 +492,44 @@ async fn coordinator_read_case() {
             clock,
         )
         .await?;
-        assert!(matches!(result, TaskWindowOperationStatus::KnownMissing { .. }));
+        assert!(matches!(
+            result,
+            TaskWindowOperationStatus::KnownMissing { .. }
+        ));
         check_delivery(publication, expiry);
         Ok(())
     })
     .await;
 
     Box::pin(qualify_metadata_queue(&ingress, &f, expiry)).await;
-    Box::pin(qualify_queued_expiry(&ingress, &f, live.authority_expires_at())).await;
-    Box::pin(qualify_execution_queue(&ingress, &f, original, intent, live.authority_expires_at())).await;
+    Box::pin(qualify_queued_expiry(
+        &ingress,
+        &f,
+        live.authority_expires_at(),
+    ))
+    .await;
+    Box::pin(qualify_execution_queue(
+        &ingress,
+        &f,
+        original,
+        intent,
+        live.authority_expires_at(),
+    ))
+    .await;
 
     // The catalog descriptor, physical route and Coordinator registration
     // remain intact. Only the selected source recovery proof is missing.
-    let key = scope_recovery_qualified_key(selected.generation, SECURITY_SOURCE_PUBLICATION_SCOPE).unwrap();
+    let key = scope_recovery_qualified_key(selected.generation, SECURITY_SOURCE_PUBLICATION_SCOPE)
+        .unwrap();
     let proof = db.read(Family::State, &key).unwrap().unwrap();
     let mut writes = AtomicBatch::new(batch);
     writes.compare(Family::State, &key, Some(&proof)).unwrap();
     writes.delete(Family::State, &key).unwrap();
     assert_eq!(db.commit(writes).unwrap(), CommitOutcome::Applied);
-    assert!(matches!(policy(shift(now().unwrap(), 5)).await, Err(ReadFailure::Unavailable)));
+    assert!(matches!(
+        policy(shift(now().unwrap(), 5)).await,
+        Err(ReadFailure::Unavailable)
+    ));
     assert!(db.check_healthy().is_err());
     ingress.shutdown().await.unwrap();
 }
@@ -435,7 +564,11 @@ async fn release_queued<T>(
     drop(gate);
     let result = pending.await;
     if result.is_err() {
-        assert_eq!(ingress.qualification_capacity().await.unwrap(), before, "no append while queuing");
+        assert_eq!(
+            ingress.qualification_capacity().await.unwrap(),
+            before,
+            "no append while queuing"
+        );
     }
     result
 }
@@ -451,7 +584,12 @@ async fn qualify_metadata_queue(
         publication::{SourceAuthorityCommand, SourceIntent},
     };
     let group = ingress.qualification_group();
-    let route = f.root.active_scopes.iter().find(|r| r.scope_id == SECURITY_SOURCE_PUBLICATION_SCOPE).unwrap();
+    let route = f
+        .root
+        .active_scopes
+        .iter()
+        .find(|r| r.scope_id == SECURITY_SOURCE_PUBLICATION_SCOPE)
+        .unwrap();
     let operation_id = b"queued-drop".to_vec();
     let intent = SourceIntent::FileSpace(Box::new(FileSpaceIntent {
         coordinator_certificate_sha256: f.certificate,
@@ -470,16 +608,25 @@ async fn qualify_metadata_queue(
     let original = SourceAuthorityOriginal {
         route: route.clone(),
         intent_sha256: SourceAuthorityCommand::intent_digest(
-            &route.scope_id, &operation_id, absolute_deadline, &intent,
-        ).unwrap(),
-        operation_id, absolute_deadline, intent, archive_evidence: None,
+            &route.scope_id,
+            &operation_id,
+            absolute_deadline,
+            &intent,
+        )
+        .unwrap(),
+        operation_id,
+        absolute_deadline,
+        intent,
+        archive_evidence: None,
     };
     let start = shift(expiry, -2);
     // A cold lookup selects the current credential again. Its lease may
     // now end before the original request, even with an unchanged identity.
     let certificate = f.certificate;
     for resolve in [false, true] {
-        use meta_protocol::{receipt::admission::ReceiptAdmissionIntent, source::publication::SourceIntentPreimage};
+        use meta_protocol::{
+            receipt::admission::ReceiptAdmissionIntent, source::publication::SourceIntentPreimage,
+        };
         let route = original.route.clone();
         let preimage = SourceIntentPreimage {
             scope_id: route.scope_id.clone(),
@@ -487,18 +634,33 @@ async fn qualify_metadata_queue(
             absolute_deadline,
             intent: original.intent.clone(),
         };
-        let intent = ReceiptAdmissionIntent::SourceAuthority { preimage: Box::new(preimage), resolve };
+        let intent = ReceiptAdmissionIntent::SourceAuthority {
+            preimage: Box::new(preimage),
+            resolve,
+        };
         let selected = Box::pin(crate::replica::read::with_verified_view(
             &ingress.qualification_raft(),
             ReadDeadline::start(start, absolute_deadline).unwrap(),
             Arc::new(QueueClock(Mutex::new(start))),
             move |inner, view, selected, cluster, group, applied, observed| {
                 crate::replica::source::authority::select_cold_source_actor(
-                    inner, view, selected, cluster, group, applied, observed,
-                    &route, certificate, &intent, !resolve, absolute_deadline,
+                    inner,
+                    view,
+                    selected,
+                    cluster,
+                    group,
+                    applied,
+                    observed,
+                    &route,
+                    certificate,
+                    &intent,
+                    !resolve,
+                    absolute_deadline,
                 )
             },
-        )).await.unwrap();
+        ))
+        .await
+        .unwrap();
         let (actor, end) = selected.value;
         assert_eq!(actor.certificate_sha256, certificate);
         assert_eq!(end, expiry, "cold lookup must honor the reselected lease");
@@ -510,19 +672,27 @@ async fn qualify_metadata_queue(
         let clock = Arc::new(QueueClock(Mutex::new(start)));
         let deadline = ReadDeadline::start(shift(start, -2), absolute_deadline).unwrap();
         let pending = Box::pin(group.mutate_source_authority(
-            original.clone(), f.certificate, deadline, clock.clone(),
+            original.clone(),
+            f.certificate,
+            deadline,
+            clock.clone(),
         ));
         let result = release_queued(ingress, pending, &clock, resume).await;
         assert_eq!(result.err(), Some(failure));
     }
     require_final_lease(expiry, async |deadline, clock| {
-        let (result, publication, clock) = Box::pin(
-            group.resolve_source_authority(original.clone(), f.certificate, deadline, clock)
-        ).await?;
+        let (result, publication, clock) = Box::pin(group.resolve_source_authority(
+            original.clone(),
+            f.certificate,
+            deadline,
+            clock,
+        ))
+        .await?;
         publication.check(clock.as_ref())?;
         assert!(matches!(result, SourceAuthorityStatus::KnownMissing { .. }));
         Ok(())
-    }).await;
+    })
+    .await;
 }
 
 async fn qualify_execution_queue(
@@ -538,8 +708,18 @@ async fn qualify_execution_queue(
     let deadline = || ReadDeadline::start(shift(expires, -4), original).unwrap();
     for (name, signed, resume, expected) in [
         ("lease", original, expires, ReadFailure::DeadlineExceeded),
-        ("intent", shift(expires, -1), shift(expires, -1), ReadFailure::DeadlineExceeded),
-        ("rollback", original, shift(expires, -3), ReadFailure::Unavailable),
+        (
+            "intent",
+            shift(expires, -1),
+            shift(expires, -1),
+            ReadFailure::DeadlineExceeded,
+        ),
+        (
+            "rollback",
+            original,
+            shift(expires, -3),
+            ReadFailure::Unavailable,
+        ),
     ] {
         // All three samples still satisfy the original outer wait.
         assert_eq!(deadline().check(resume, None), Ok(()));
@@ -547,34 +727,64 @@ async fn qualify_execution_queue(
         owner.operation_id = format!("queued-owner-{name}").into_bytes();
         let clock = Arc::new(QueueClock(Mutex::new(authorized)));
         let pending = Box::pin(group.mutate_execution_owner(
-            f.route.clone(), owner.clone(), owner.digest().unwrap(), f.certificate, deadline(), clock.clone(),
+            f.route.clone(),
+            owner.clone(),
+            owner.digest().unwrap(),
+            f.certificate,
+            deadline(),
+            clock.clone(),
         ));
-        assert_eq!(Box::pin(release_queued(ingress, pending, &clock, resume)).await.err(), Some(expected));
+        assert_eq!(
+            Box::pin(release_queued(ingress, pending, &clock, resume))
+                .await
+                .err(),
+            Some(expected)
+        );
         window.absolute_deadline = signed;
         window.operation_id = format!("queued-window-{name}").into_bytes();
         let clock = Arc::new(QueueClock(Mutex::new(authorized)));
         let pending = Box::pin(group.mutate_task_window(
-            f.route.clone(), window.clone(), window.digest().unwrap(), f.certificate, deadline(), clock.clone(),
+            f.route.clone(),
+            window.clone(),
+            window.digest().unwrap(),
+            f.certificate,
+            deadline(),
+            clock.clone(),
         ));
-        assert_eq!(Box::pin(release_queued(ingress, pending, &clock, resume)).await.err(), Some(expected));
+        assert_eq!(
+            Box::pin(release_queued(ingress, pending, &clock, resume))
+                .await
+                .err(),
+            Some(expected)
+        );
     }
-
 
     // Measure a successful proposal. Move only its final, post-commit
     // clock sample across the limit on a different real acquisition.
     let start = shift(expires, -6);
     let limit = shift(expires, -2);
-    let clock = |expire_on| Arc::new(PublicationClock {
-        start, expiry: limit, samples: AtomicUsize::new(0), expire_on,
-    });
+    let clock = |expire_on| {
+        Arc::new(PublicationClock {
+            start,
+            expiry: limit,
+            samples: AtomicUsize::new(0),
+            expire_on,
+        })
+    };
     let issue = |id: &str, timing| {
         let intent = ExecutionOwnerIntent {
-            operation_id: id.as_bytes().to_vec(), execution_id: id.to_owned(),
-            absolute_deadline: limit, ..owner.clone()
+            operation_id: id.as_bytes().to_vec(),
+            execution_id: id.to_owned(),
+            absolute_deadline: limit,
+            ..owner.clone()
         };
         let proposal = Box::pin(group.mutate_execution_owner(
-            f.route.clone(), intent.clone(), intent.digest().unwrap(), f.certificate,
-            ReadDeadline::start(start, limit).unwrap(), timing,
+            f.route.clone(),
+            intent.clone(),
+            intent.digest().unwrap(),
+            f.certificate,
+            ReadDeadline::start(start, limit).unwrap(),
+            timing,
         ));
         (intent, proposal)
     };
@@ -584,15 +794,23 @@ async fn qualify_execution_queue(
     let last = live.samples.load(Ordering::SeqCst);
     assert!(last > 1);
     assert_eq!(publication.check(source.as_ref()), Ok(()));
-    let TypedResponse::ExecutionOwner(first) = result else { panic!("expected admitted acquisition") };
+    let TypedResponse::ExecutionOwner(first) = result else {
+        panic!("expected admitted acquisition")
+    };
     let late = clock(last);
     let (intent, proposal) = issue("owner-too-late", late.clone());
     assert_eq!(proposal.await.err(), Some(ReadFailure::Unavailable));
     assert_eq!(late.samples.load(Ordering::SeqCst), last);
     let (resolved, publication, source) = Box::pin(group.resolve_execution_owner(
-        f.route.clone(), intent.clone(), intent.digest().unwrap(), f.certificate,
-        ReadDeadline::start(limit, expires).unwrap(), late,
-    )).await.unwrap();
+        f.route.clone(),
+        intent.clone(),
+        intent.digest().unwrap(),
+        f.certificate,
+        ReadDeadline::start(limit, expires).unwrap(),
+        late,
+    ))
+    .await
+    .unwrap();
     assert_eq!(publication.check(source.as_ref()), Ok(()));
     let owner::ExecutionOperationStatus::Receipt(saved) = resolved else {
         panic!("a late response cannot prove absence");
@@ -617,24 +835,44 @@ async fn qualify_queued_expiry(
     let signed = shift(start, 5);
     let clock = Arc::new(QueueClock(Mutex::new(start)));
     let deadline = || ReadDeadline::start(clock.now().unwrap(), signed).unwrap();
-    let submit_execution_owner = |intent: &ExecutionOwnerIntent| Box::pin(group.mutate_execution_owner(
-        f.route.clone(), intent.clone(), intent.digest().unwrap(), f.certificate, deadline(), clock.clone(),
-    ));
-    let submit_task_window = |intent: &TaskWindowIntent| Box::pin(group.mutate_task_window(
-        f.route.clone(), intent.clone(), intent.digest().unwrap(), f.certificate, deadline(), clock.clone(),
-    ));
+    let submit_execution_owner = |intent: &ExecutionOwnerIntent| {
+        Box::pin(group.mutate_execution_owner(
+            f.route.clone(),
+            intent.clone(),
+            intent.digest().unwrap(),
+            f.certificate,
+            deadline(),
+            clock.clone(),
+        ))
+    };
+    let submit_task_window = |intent: &TaskWindowIntent| {
+        Box::pin(group.mutate_task_window(
+            f.route.clone(),
+            intent.clone(),
+            intent.digest().unwrap(),
+            f.certificate,
+            deadline(),
+            clock.clone(),
+        ))
+    };
     let acquire = ExecutionOwnerIntent {
         operation_id: b"dispatch-acquire".to_vec(),
         execution_id: "dispatch-owner".into(),
         owner: f.coordinator.clone(),
         absolute_deadline: signed,
-        action: ExecutionAction::AcquireFresh { lease_millis: 3_000 },
+        action: ExecutionAction::AcquireFresh {
+            lease_millis: 3_000,
+        },
     };
     let (response, publication, source) = submit_execution_owner(&acquire).await.unwrap();
     publication.check(source.as_ref()).unwrap();
-    let TypedResponse::ExecutionOwner(receipt) = response else { panic!("expected acquisition") };
+    let TypedResponse::ExecutionOwner(receipt) = response else {
+        panic!("expected acquisition")
+    };
     receipt.require_replay(&acquire).unwrap();
-    let ExecutionOwnerOutcome::Anchor { anchor, .. } = receipt.outcome else { panic!("expected anchor") };
+    let ExecutionOwnerOutcome::Anchor { anchor, .. } = receipt.outcome else {
+        panic!("expected anchor")
+    };
     assert_eq!(anchor.expires_at, shift(start, 3));
     let fence = owner_fence(&anchor);
     let open = TaskWindowIntent {
@@ -650,29 +888,51 @@ async fn qualify_queued_expiry(
     };
     let (response, publication, source) = submit_task_window(&open).await.unwrap();
     publication.check(source.as_ref()).unwrap();
-    let TypedResponse::TaskWindow(opened) = response else { panic!("expected open window") };
+    let TypedResponse::TaskWindow(opened) = response else {
+        panic!("expected open window")
+    };
     opened.require_replay(&open).unwrap();
 
     // Dispatch after the window has closed but before the execution lease ends.
     let reserve = TaskWindowIntent {
         operation_id: b"dispatch-reserve".to_vec(),
-        action: reserve_action(&fence, 0, TaskWindowSinkContract::ExternalWrites, [2; 16], 1),
+        action: reserve_action(
+            &fence,
+            0,
+            TaskWindowSinkContract::ExternalWrites,
+            [2; 16],
+            1,
+        ),
         ..open.clone()
     };
     let digest = reserve.digest().unwrap();
     let pending = submit_task_window(&reserve);
     let (response, publication, source) =
-        Box::pin(release_queued(ingress, pending, &clock, shift(start, 2))).await.unwrap();
+        Box::pin(release_queued(ingress, pending, &clock, shift(start, 2)))
+            .await
+            .unwrap();
     publication.check(source.as_ref()).unwrap();
-    let TypedResponse::TaskWindowRejected { operation_id, intent_sha256, reason, .. } = response else {
+    let TypedResponse::TaskWindowRejected {
+        operation_id,
+        intent_sha256,
+        reason,
+        ..
+    } = response
+    else {
         panic!("queued reservation outlived its window");
     };
     assert_eq!(operation_id, reserve.operation_id);
     assert_eq!(intent_sha256, digest);
     assert_eq!(reason, TaskWindowRejection::Expired);
-    let read_task_window = || Box::pin(group.read_task_window(
-        f.route.clone(), open.identity.clone(), f.certificate, deadline(), clock.clone(),
-    ));
+    let read_task_window = || {
+        Box::pin(group.read_task_window(
+            f.route.clone(),
+            open.identity.clone(),
+            f.certificate,
+            deadline(),
+            clock.clone(),
+        ))
+    };
     let (window, publication) = read_task_window().await.unwrap();
     publication.check(clock.as_ref()).unwrap();
     assert!(window.unwrap().0.slots.is_empty());
@@ -682,20 +942,34 @@ async fn qualify_queued_expiry(
     let renew = ExecutionOwnerIntent {
         operation_id: b"dispatch-renew".to_vec(),
         execution_id: String::new(),
-        action: ExecutionAction::RenewOwned { lease_millis: 10_000 },
+        action: ExecutionAction::RenewOwned {
+            lease_millis: 10_000,
+        },
         ..acquire
     };
     let digest = renew.digest().unwrap();
     let pending = submit_execution_owner(&renew);
     let (response, publication, source) =
-        Box::pin(release_queued(ingress, pending, &clock, shift(start, 4))).await.unwrap();
+        Box::pin(release_queued(ingress, pending, &clock, shift(start, 4)))
+            .await
+            .unwrap();
     publication.check(source.as_ref()).unwrap();
-    let TypedResponse::ExecutionOwner(renewed) = response else { panic!("expected renewal receipt") };
+    let TypedResponse::ExecutionOwner(renewed) = response else {
+        panic!("expected renewal receipt")
+    };
     renewed.require_replay(&renew).unwrap();
-    assert!(matches!(&renewed.outcome, ExecutionOwnerOutcome::RenewedOwned { anchors } if anchors.is_empty()));
-    let read_execution_ownership = || Box::pin(group.read_execution_ownership(
-        f.route.clone(), anchor.execution_id.clone(), f.certificate, deadline(), clock.clone(),
-    ));
+    assert!(
+        matches!(&renewed.outcome, ExecutionOwnerOutcome::RenewedOwned { anchors } if anchors.is_empty())
+    );
+    let read_execution_ownership = || {
+        Box::pin(group.read_execution_ownership(
+            f.route.clone(),
+            anchor.execution_id.clone(),
+            f.certificate,
+            deadline(),
+            clock.clone(),
+        ))
+    };
     let (ownership, publication) = read_execution_ownership().await.unwrap();
     publication.check(clock.as_ref()).unwrap();
     assert_eq!(ownership.anchor.unwrap().anchor, anchor);
@@ -703,15 +977,29 @@ async fn qualify_queued_expiry(
     // Resolve under a fresh read budget after the original signed deadline.
     *clock.0.lock().unwrap() = signed;
     let status = || ReadDeadline::start(signed, expires).unwrap();
-    let resolve_execution_owner = || Box::pin(group.resolve_execution_owner(
-        f.route.clone(), renew, digest, f.certificate, status(), clock.clone(),
-    ));
+    let resolve_execution_owner = || {
+        Box::pin(group.resolve_execution_owner(
+            f.route.clone(),
+            renew,
+            digest,
+            f.certificate,
+            status(),
+            clock.clone(),
+        ))
+    };
     let (saved, publication, source) = resolve_execution_owner().await.unwrap();
     publication.check(source.as_ref()).unwrap();
     assert_eq!(saved, owner::ExecutionOperationStatus::Receipt(renewed));
-    let resolve_task_window = || Box::pin(group.resolve_task_window(
-        f.route.clone(), open.clone(), open.digest().unwrap(), f.certificate, status(), clock,
-    ));
+    let resolve_task_window = || {
+        Box::pin(group.resolve_task_window(
+            f.route.clone(),
+            open.clone(),
+            open.digest().unwrap(),
+            f.certificate,
+            status(),
+            clock,
+        ))
+    };
     let (saved, publication, source) = resolve_task_window().await.unwrap();
     publication.check(source.as_ref()).unwrap();
     assert_eq!(saved, TaskWindowOperationStatus::Receipt(opened));

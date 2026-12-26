@@ -51,28 +51,23 @@ impl Transition<'_> {
             else {
                 return Err(PlanError::Denied);
             };
-            let Some(SourceCell::Head(head)) = selected
-                .source(published::source_head_key(g, &i.source).map_err(err)?)?
+            let Some(SourceCell::Head(head)) =
+                selected.source(published::source_head_key(g, &i.source).map_err(err)?)?
             else {
                 return Err(PlanError::Denied);
             };
-            let Some(SourceCell::Reservation(reservation)) = selected.source(
-                published::original_reservation_key(g, &i.fingerprint)
-                    .map_err(err)?,
-            )?
+            let Some(SourceCell::Reservation(reservation)) = selected
+                .source(published::original_reservation_key(g, &i.fingerprint).map_err(err)?)?
             else {
                 return Err(PlanError::Denied);
             };
-            let Some(SourceCell::Journal(journal)) = selected.source(
-                published::original_journal_key(g, &i.execution_id).map_err(err)?,
-            )?
+            let Some(SourceCell::Journal(journal)) = selected
+                .source(published::original_journal_key(g, &i.execution_id).map_err(err)?)?
             else {
                 return Err(PlanError::Denied);
             };
-            let Some(SourceCell::ObservedStage(stage)) = selected.source(
-                published::original_stage_seal_key(g, &i.fingerprint)
-                    .map_err(err)?,
-            )?
+            let Some(SourceCell::ObservedStage(stage)) = selected
+                .source(published::original_stage_seal_key(g, &i.fingerprint).map_err(err)?)?
             else {
                 return Err(PlanError::Denied);
             };
@@ -170,14 +165,13 @@ impl Transition<'_> {
             else {
                 return Err(PlanError::Denied);
             };
-            let Some(SourceCell::Head(head)) = selected
-                .source(published::source_head_key(g, &i.source).map_err(err)?)?
+            let Some(SourceCell::Head(head)) =
+                selected.source(published::source_head_key(g, &i.source).map_err(err)?)?
             else {
                 return Err(PlanError::Denied);
             };
-            let Some(SourceCell::Journal(journal)) = selected.source(
-                published::original_journal_key(g, &i.execution_id).map_err(err)?,
-            )?
+            let Some(SourceCell::Journal(journal)) = selected
+                .source(published::original_journal_key(g, &i.execution_id).map_err(err)?)?
             else {
                 return Err(PlanError::Denied);
             };
@@ -186,20 +180,17 @@ impl Transition<'_> {
             else {
                 return Err(PlanError::Denied);
             };
-            let stored = selected.source(
-                published::original_reservation_key(g, &i.fingerprint)
-                    .map_err(err)?,
-            )?;
+            let stored = selected
+                .source(published::original_reservation_key(g, &i.fingerprint).map_err(err)?)?;
             let (allocation, sealed) = match stored {
                 None => (None, None),
                 Some(SourceCell::Allocated(a)) => (Some(a), None),
                 Some(SourceCell::Reservation(r)) => (None, Some(r)),
                 _ => return Err(err("original reservation key changed kind").into()),
             };
-            let observed = match selected.source(
-                published::original_stage_seal_key(g, &i.fingerprint)
-                    .map_err(err)?,
-            )? {
+            let observed = match selected
+                .source(published::original_stage_seal_key(g, &i.fingerprint).map_err(err)?)?
+            {
                 None => None,
                 Some(SourceCell::ObservedStage(s)) => Some(s),
                 _ => return Err(err("original stage seal key changed kind").into()),
@@ -285,14 +276,13 @@ impl Transition<'_> {
             else {
                 return Err(PlanError::Denied);
             };
-            let Some(SourceCell::Head(head)) = selected
-                .source(published::source_head_key(g, &w.source).map_err(err)?)?
+            let Some(SourceCell::Head(head)) =
+                selected.source(published::source_head_key(g, &w.source).map_err(err)?)?
             else {
                 return Err(PlanError::Denied);
             };
-            let Some(SourceCell::Journal(journal)) = selected.source(
-                published::original_journal_key(g, &w.execution_id).map_err(err)?,
-            )?
+            let Some(SourceCell::Journal(journal)) = selected
+                .source(published::original_journal_key(g, &w.execution_id).map_err(err)?)?
             else {
                 return Err(PlanError::Denied);
             };
@@ -301,40 +291,35 @@ impl Transition<'_> {
             else {
                 return Err(PlanError::Denied);
             };
-            let Some(SourceCell::Allocated(allocation)) = selected.source(
-                published::original_reservation_key(g, &w.fingerprint)
-                    .map_err(err)?,
-            )?
+            let Some(SourceCell::Allocated(allocation)) = selected
+                .source(published::original_reservation_key(g, &w.fingerprint).map_err(err)?)?
             else {
                 return Err(PlanError::Denied);
             };
             let frame = match selected.source(
-                published::original_stage_input_frame_key(g, &w.fingerprint)
-                    .map_err(err)?,
+                published::original_stage_input_frame_key(g, &w.fingerprint).map_err(err)?,
             )? {
                 None => None,
                 Some(SourceCell::StageInputFrame(frame)) => Some(frame),
                 _ => return Err(err("original frame state wrong kind").into()),
             };
-            let transfer = match selected.source(
-                published::original_frame_transfer_key(g, &w.fingerprint)
-                    .map_err(err)?,
-            )? {
+            let transfer = match selected
+                .source(published::original_frame_transfer_key(g, &w.fingerprint).map_err(err)?)?
+            {
                 None => None,
                 Some(SourceCell::FrameTransfer(transfer)) => Some(transfer),
                 _ => return Err(err("original frame transfer state wrong kind").into()),
             };
-            let stage = match selected.source(
-                published::original_stage_key(g, &w.fingerprint).map_err(err)?,
-            )? {
+            let stage = match selected
+                .source(published::original_stage_key(g, &w.fingerprint).map_err(err)?)?
+            {
                 None => None,
                 Some(SourceCell::Stage(s)) => Some(s),
                 _ => return Err(err("source stage state has wrong kind").into()),
             };
-            let observed = match selected.source(
-                published::original_stage_seal_key(g, &w.fingerprint)
-                    .map_err(err)?,
-            )? {
+            let observed = match selected
+                .source(published::original_stage_seal_key(g, &w.fingerprint).map_err(err)?)?
+            {
                 None => None,
                 Some(SourceCell::ObservedStage(s)) => Some(s),
                 _ => return Err(err("source stage observation key wrong kind").into()),
@@ -443,12 +428,8 @@ impl Transition<'_> {
                 if old.is_none() {
                     if let Some(ordinal) = i.action.ordinal() {
                         let Some(SourceCell::StageSlot(slot)) = selected.source(
-                            published::original_stage_slot_key(
-                                g,
-                                &w.fingerprint,
-                                ordinal,
-                            )
-                            .map_err(err)?,
+                            published::original_stage_slot_key(g, &w.fingerprint, ordinal)
+                                .map_err(err)?,
                         )?
                         else {
                             return Err(PlanError::Denied);
@@ -473,12 +454,8 @@ impl Transition<'_> {
                             .ok_or_else(|| err("source slot count overflow"))?;
                         for ordinal in 0..count {
                             let Some(SourceCell::StageSlot(slot)) = selected.source(
-                                published::original_stage_slot_key(
-                                    g,
-                                    &w.fingerprint,
-                                    ordinal,
-                                )
-                                .map_err(err)?,
+                                published::original_stage_slot_key(g, &w.fingerprint, ordinal)
+                                    .map_err(err)?,
                             )?
                             else {
                                 return Err(PlanError::Denied);
@@ -503,12 +480,8 @@ impl Transition<'_> {
                 let mut changes = source_rows(g, revision, plan.cells)?;
                 for ordinal in plan.delete_slots {
                     changes.push(Change::Delete(
-                        published::original_stage_slot_key(
-                            g,
-                            &w.fingerprint,
-                            ordinal,
-                        )
-                        .map_err(err)?,
+                        published::original_stage_slot_key(g, &w.fingerprint, ordinal)
+                            .map_err(err)?,
                     ));
                 }
                 for change in &changes {
@@ -558,8 +531,8 @@ impl Transition<'_> {
             if !selected.actor_process(&administrator, admin_revision)? {
                 return Err(PlanError::Denied);
             }
-            let Some(SourceCell::Head(head)) = selected
-                .source(published::source_head_key(g, &i.source).map_err(err)?)?
+            let Some(SourceCell::Head(head)) =
+                selected.source(published::source_head_key(g, &i.source).map_err(err)?)?
             else {
                 return Err(PlanError::Denied);
             };
@@ -579,11 +552,9 @@ impl Transition<'_> {
             {
                 return Err(PlanError::Denied);
             }
-            let key = published::original_source_qualification_key(
-                g,
-                &i.stable_scope().map_err(err)?,
-            )
-            .map_err(err)?;
+            let key =
+                published::original_source_qualification_key(g, &i.stable_scope().map_err(err)?)
+                    .map_err(err)?;
             let current = match selected.source(key.clone())? {
                 None => None,
                 Some(SourceCell::SourceQualification(v)) => Some(v),

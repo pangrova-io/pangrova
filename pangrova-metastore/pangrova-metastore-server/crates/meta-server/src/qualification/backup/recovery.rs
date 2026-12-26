@@ -13,7 +13,10 @@ async fn actual_root_backup_provider_reverse_authority_and_restart_recovery_inne
     let path = std::env::temp_dir().join(format!(
         "pangrova-root-backup-recovery-qual-{}-{}",
         std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     ));
     private(&path);
     let root = Fixture(fs::canonicalize(path).unwrap());
@@ -56,7 +59,11 @@ async fn actual_root_backup_provider_reverse_authority_and_restart_recovery_inne
             process_incarnation: b"root-proc".to_vec(),
         }],
         voter_configs: vec![vec![0]],
-        membership_log_id: PersistedLogId { term: 0, node_id: 0, index: 0 },
+        membership_log_id: PersistedLogId {
+            term: 0,
+            node_id: 0,
+            index: 0,
+        },
         minimum_distinct_voter_domains: 1,
         capability_set: FEATURES,
     };
@@ -138,7 +145,9 @@ async fn actual_root_backup_provider_reverse_authority_and_restart_recovery_inne
         .unwrap(),
     );
     verified.require_current(clock.now().unwrap()).unwrap();
-    verified.require_process(&root_placement, root_peer_leaf, b"root-proc").unwrap();
+    verified
+        .require_process(&root_placement, root_peer_leaf, b"root-proc")
+        .unwrap();
     private(&dir.join("node-root"));
     let validated = root_config(dir, root_peer, root_user, provider_addr, provider_leaf)
         .validate()
@@ -155,7 +164,9 @@ async fn actual_root_backup_provider_reverse_authority_and_restart_recovery_inne
     )
     .await
     .unwrap();
-    boot.await_initial_ready(Duration::from_secs(30)).await.unwrap();
+    boot.await_initial_ready(Duration::from_secs(30))
+        .await
+        .unwrap();
     let host = boot.into_committed().await.unwrap();
     let user_cfg = root_config(dir, root_peer, root_user, provider_addr, provider_leaf)
         .validate()
@@ -167,7 +178,10 @@ async fn actual_root_backup_provider_reverse_authority_and_restart_recovery_inne
         .await
         .unwrap();
 
-    let counters = ProviderCounters { check_admission: true, ..Default::default() };
+    let counters = ProviderCounters {
+        check_admission: true,
+        ..Default::default()
+    };
     let (_provider, provider_stop, provider_task) = start_provider(
         dir.clone(),
         root_user,
@@ -181,7 +195,9 @@ async fn actual_root_backup_provider_reverse_authority_and_restart_recovery_inne
 
     let admin_channel = mtls_channel(dir, root_user, "admin").await;
     let mut admin =
-        wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(admin_channel.clone());
+        wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(
+            admin_channel.clone(),
+        );
     let deadline = |secs: i64| wire_time(shift(clock.now().unwrap(), secs));
     let (root_route, admin_rev) = {
         let mut found = None;
@@ -211,7 +227,9 @@ async fn actual_root_backup_provider_reverse_authority_and_restart_recovery_inne
         found.expect("actual root directory route revision")
     };
     async fn mutate_root(
-        client: &mut wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<Channel>,
+        client: &mut wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<
+            Channel,
+        >,
         request: wire::RootRecoveryMutationRequest,
     ) -> wire::root_recovery_mutation_response::Result {
         client
@@ -273,7 +291,9 @@ async fn actual_root_backup_provider_reverse_authority_and_restart_recovery_inne
             operation_id: Some(b"acquire-root".to_vec()),
             absolute_deadline: Some(deadline(30)),
             action: Some(wire::root_recovery_mutation_request::Action::Acquire(
-                wire::RootAcquireRecoveryAnchor { lease_millis: Some(300_000) },
+                wire::RootAcquireRecoveryAnchor {
+                    lease_millis: Some(300_000),
+                },
             )),
             original_admin_certificate_sha256: Some(admin_leaf.to_vec()),
             original_admin_enrollment_revision: Some(admin_rev),
@@ -300,11 +320,13 @@ async fn actual_root_backup_provider_reverse_authority_and_restart_recovery_inne
             action: Some(wire::root_recovery_mutation_request::Action::Role(
                 wire::RootSnapshotRoleChange {
                     expected_role_sha256: None,
-                    action: Some(wire::root_snapshot_role_change::Action::Issue(wire::RootSnapshotRoleIssue {
-                        anchor: Some(anchor.clone()),
-                        capabilities: Some(3),
-                        expires_at: Some(wire_time(authority_expiry)),
-                    })),
+                    action: Some(wire::root_snapshot_role_change::Action::Issue(
+                        wire::RootSnapshotRoleIssue {
+                            anchor: Some(anchor.clone()),
+                            capabilities: Some(3),
+                            expires_at: Some(wire_time(authority_expiry)),
+                        },
+                    )),
                     target_route: Some(wire_route(&root_route)),
                 },
             )),
@@ -334,10 +356,16 @@ async fn actual_root_backup_provider_reverse_authority_and_restart_recovery_inne
                     anchor: Some(anchor.clone()),
                     expected_role_sha256: root_role_sha,
                     expected_grant_sha256: None,
-                    action: Some(wire::root_snapshot_grant_change::Action::Issue(wire::RootSnapshotGrantIssue {
-                        maximum_target: Some(wire_log(PersistedLogId { term: 1, node_id: 0, index: 1_000_000 })),
-                        expires_at: Some(wire_time(authority_expiry)),
-                    })),
+                    action: Some(wire::root_snapshot_grant_change::Action::Issue(
+                        wire::RootSnapshotGrantIssue {
+                            maximum_target: Some(wire_log(PersistedLogId {
+                                term: 1,
+                                node_id: 0,
+                                index: 1_000_000,
+                            })),
+                            expires_at: Some(wire_time(authority_expiry)),
+                        },
+                    )),
                     target_route: Some(wire_route(&root_route)),
                 },
             )),
@@ -347,7 +375,9 @@ async fn actual_root_backup_provider_reverse_authority_and_restart_recovery_inne
     )
     .await
     {
-        wire::root_recovery_mutation_response::Result::Snapshot(r) => assert_eq!(r.record_sha256.len(), 32),
+        wire::root_recovery_mutation_response::Result::Snapshot(r) => {
+            assert_eq!(r.record_sha256.len(), 32)
+        }
         other => panic!("root grant issue failed: {other:?}"),
     };
 
@@ -356,7 +386,10 @@ async fn actual_root_backup_provider_reverse_authority_and_restart_recovery_inne
     // Acknowledged slot and expose no release.
     counters.fail_next_verify.store(true, Ordering::Release);
     let failed = status::recover(&serving, clock.as_ref(), &["Idle", "Idle"]).await;
-    assert!(failed.is_err(), "simulated provider Verify outage was ignored");
+    assert!(
+        failed.is_err(),
+        "simulated provider Verify outage was ignored"
+    );
     assert_eq!(
         counters.put_calls.load(Ordering::Acquire),
         1,
@@ -373,7 +406,10 @@ async fn actual_root_backup_provider_reverse_authority_and_restart_recovery_inne
         "failed verify was attempted once"
     );
     let reverse_before_restart = counters.reverse_reads.load(Ordering::Acquire);
-    assert!(reverse_before_restart >= 4, "actual reverse authority protocol was not exercised");
+    assert!(
+        reverse_before_restart >= 4,
+        "actual reverse authority protocol was not exercised"
+    );
     assert_eq!(counters.objects.lock().unwrap().len(), 1);
     let stored_before_restart: Vec<(String, [u8; 32], Vec<u8>)> = counters
         .objects
@@ -406,7 +442,10 @@ async fn actual_root_backup_provider_reverse_authority_and_restart_recovery_inne
     )
     .await
     .unwrap();
-    assert!(resumed.released_at.index > 0, "restart did not complete root recovery release");
+    assert!(
+        resumed.released_at.index > 0,
+        "restart did not complete root recovery release"
+    );
     resumed.floor_hydration.unwrap();
     assert_eq!(
         counters.put_calls.load(Ordering::Acquire),
@@ -434,9 +473,15 @@ async fn actual_root_backup_provider_reverse_authority_and_restart_recovery_inne
     assert!(counters.reverse_reads.load(Ordering::Acquire) > reverse_before_restart);
     {
         let stored = counters.objects.lock().unwrap();
-        assert_eq!(stored.len(), 2, "resumed capture did not retain manifest plus content");
+        assert_eq!(
+            stored.len(),
+            2,
+            "resumed capture did not retain manifest plus content"
+        );
         for (key, sha, bytes) in &stored_before_restart {
-            let original = stored.get(key).expect("original manifest object lost across restart");
+            let original = stored
+                .get(key)
+                .expect("original manifest object lost across restart");
             assert_eq!(original.content_sha256, *sha);
             assert_eq!(original.bytes, *bytes);
         }
@@ -476,7 +521,10 @@ async fn actual_root_backup_provider_reverse_authority_and_restart_recovery_inne
         "released restart replayed provider verification"
     );
     final_serving.start_floor_maintenance().unwrap();
-    assert!(final_serving.user_running(), "maintenance host is not serving");
+    assert!(
+        final_serving.user_running(),
+        "maintenance host is not serving"
+    );
     final_serving.shutdown().await.unwrap();
 
     let _ = provider_stop.send(());
@@ -496,7 +544,10 @@ async fn actual_root_backup_completed_state_restart_before_release_inner() {
     let path = std::env::temp_dir().join(format!(
         "pangrova-root-backup-completed-qual-{}-{}",
         std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     ));
     private(&path);
     let root = Fixture(fs::canonicalize(path).unwrap());
@@ -537,7 +588,11 @@ async fn actual_root_backup_completed_state_restart_before_release_inner() {
             process_incarnation: b"root-proc".to_vec(),
         }],
         voter_configs: vec![vec![0]],
-        membership_log_id: PersistedLogId { term: 0, node_id: 0, index: 0 },
+        membership_log_id: PersistedLogId {
+            term: 0,
+            node_id: 0,
+            index: 0,
+        },
         minimum_distinct_voter_domains: 1,
         capability_set: FEATURES,
     };
@@ -551,7 +606,9 @@ async fn actual_root_backup_completed_state_restart_before_release_inner() {
         crypto.as_ref(),
     );
     verified.require_current(clock.now().unwrap()).unwrap();
-    verified.require_process(&root_placement, root_peer_leaf, b"root-proc").unwrap();
+    verified
+        .require_process(&root_placement, root_peer_leaf, b"root-proc")
+        .unwrap();
     private(&dir.join("node-root"));
     let validated = root_config(dir, root_peer, root_user, provider_addr, provider_leaf)
         .validate()
@@ -568,7 +625,9 @@ async fn actual_root_backup_completed_state_restart_before_release_inner() {
     )
     .await
     .unwrap();
-    boot.await_initial_ready(Duration::from_secs(30)).await.unwrap();
+    boot.await_initial_ready(Duration::from_secs(30))
+        .await
+        .unwrap();
     let host = boot.into_committed().await.unwrap();
     let group = host.group(ROOT_GROUP).unwrap();
     let user_cfg = root_config(dir, root_peer, root_user, provider_addr, provider_leaf)
@@ -605,20 +664,27 @@ async fn actual_root_backup_completed_state_restart_before_release_inner() {
         provider_leaf,
     )
     .await;
-    let anchor = acquire_root_anchor(
+    let anchor =
+        acquire_root_anchor(&mut admin, &advancing, &root_route, admin_leaf, admin_rev).await;
+    let authority_expiry = shift(clock.now().unwrap(), 295);
+    let root_role_sha = issue_root_role(
         &mut admin,
         &advancing,
         &root_route,
-        admin_leaf,
-        admin_rev,
+        &anchor,
+        authority_expiry,
     )
     .await;
-    let authority_expiry = shift(clock.now().unwrap(), 295);
-    let root_role_sha =
-        issue_root_role(&mut admin, &advancing, &root_route, &anchor, authority_expiry).await;
-    let grant_sha =
-        issue_root_grant(&mut admin, &advancing, &root_route, &anchor, root_role_sha, 0, authority_expiry)
-            .await;
+    let grant_sha = issue_root_grant(
+        &mut admin,
+        &advancing,
+        &root_route,
+        &anchor,
+        root_role_sha,
+        0,
+        authority_expiry,
+    )
+    .await;
     assert_ne!(grant_sha, [0; 32]);
     drop(admin);
 
@@ -755,7 +821,10 @@ async fn actual_root_backup_completed_state_restart_before_release_inner() {
     let resumed = status::recover(&resumed_serving, clock.as_ref(), &["Completed"])
         .await
         .unwrap();
-    assert!(resumed.released_at.index > 0, "Completed restart did not release retention");
+    assert!(
+        resumed.released_at.index > 0,
+        "Completed restart did not release retention"
+    );
     assert!(
         resumed.floor_hydration.unwrap(),
         "Completed resume did not hydrate the released floor"
@@ -785,9 +854,15 @@ async fn actual_root_backup_completed_state_restart_before_release_inner() {
     );
     {
         let stored = counters.objects.lock().unwrap();
-        assert_eq!(stored.len(), 2, "Completed resume changed provider object count");
+        assert_eq!(
+            stored.len(),
+            2,
+            "Completed resume changed provider object count"
+        );
         for (key, sha, bytes) in &stored_before_restart {
-            let original = stored.get(key).expect("original provider object lost across restart");
+            let original = stored
+                .get(key)
+                .expect("original provider object lost across restart");
             assert_eq!(original.content_sha256, *sha);
             assert_eq!(original.bytes, *bytes);
         }
@@ -856,7 +931,10 @@ async fn actual_root_backup_completed_state_restart_before_release_inner() {
         "released restart replayed provider verification"
     );
     final_serving.start_floor_maintenance().unwrap();
-    assert!(final_serving.user_running(), "maintenance host is not serving");
+    assert!(
+        final_serving.user_running(),
+        "maintenance host is not serving"
+    );
     drop(final_group);
     final_serving.shutdown().await.unwrap();
 

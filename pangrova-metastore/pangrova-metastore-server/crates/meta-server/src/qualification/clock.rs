@@ -7,15 +7,16 @@
 //! and a restart whose fresh clock starts behind the persisted committed
 //! clock floor.
 use crate::{
-    config::OperatorConfig, authority::LocalRootAuthority,
-    runtime::{self, RootStart},
+    authority::LocalRootAuthority,
     clock::SystemReadClock,
+    config::OperatorConfig,
+    runtime::{self, RootStart},
 };
 use meta_protocol::{
-    root::bootstrap::{RootBootstrapManifest, VerifiedRootBootstrap},
     command::InstantValue,
     object::ObjectProvider,
     receipt::archive::transfer::ArchiveNamespace,
+    root::bootstrap::{RootBootstrapManifest, VerifiedRootBootstrap},
     root::directory::{
         DirectoryBudget, GroupDescriptor, ReplicaNode, RootActorEnrollment, RootActorRole,
         ROOT_DIRECTORY_SCOPE,
@@ -256,14 +257,8 @@ async fn start_fresh_root(
     let mut signed = manifest_body;
     signed.extend(signature);
     let verified = Arc::new(
-        VerifiedRootBootstrap::verify(
-            &signed,
-            &operator_key,
-            operator_sha,
-            crypto.as_ref(),
-            now,
-        )
-        .unwrap(),
+        VerifiedRootBootstrap::verify(&signed, &operator_key, operator_sha, crypto.as_ref(), now)
+            .unwrap(),
     );
     private(&dir.join("node-0"));
     let validated = config(dir, 0, peer_addr, user_addr, provider_addr, provider_cert)
@@ -295,10 +290,7 @@ async fn start_fresh_root(
         .start_user_listener(GROUP, user_cfg, clock_trait, crypto)
         .await
         .unwrap();
-    StartedRoot {
-        serving,
-        user_addr,
-    }
+    StartedRoot { serving, user_addr }
 }
 
 async fn start_existing_root(
@@ -333,10 +325,7 @@ async fn start_existing_root(
         .start_user_listener(GROUP, user_cfg, clock_trait, crypto)
         .await
         .unwrap();
-    StartedRoot {
-        serving,
-        user_addr,
-    }
+    StartedRoot { serving, user_addr }
 }
 
 async fn connect(dir: &Path, addr: SocketAddr, leaf: &str) -> Channel {
@@ -359,7 +348,9 @@ async fn connect(dir: &Path, addr: SocketAddr, leaf: &str) -> Channel {
 }
 
 async fn read_actor(
-    client: &mut wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<Channel>,
+    client: &mut wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<
+        Channel,
+    >,
     route: &wire::ReadRoute,
     deadline: InstantValue,
 ) -> wire::read_root_recovery_actor_response::Result {
@@ -375,7 +366,9 @@ async fn read_actor(
 }
 
 async fn mutate(
-    client: &mut wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<Channel>,
+    client: &mut wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<
+        Channel,
+    >,
     request: wire::RootRecoveryMutationRequest,
 ) -> wire::root_recovery_mutation_response::Result {
     let response = client
@@ -387,7 +380,9 @@ async fn mutate(
 }
 
 async fn resolve(
-    client: &mut wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<Channel>,
+    client: &mut wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<
+        Channel,
+    >,
     original: &wire::RootRecoveryMutationRequest,
     deadline: InstantValue,
 ) -> wire::resolve_root_recovery_operation_response::Result {
@@ -467,7 +462,9 @@ async fn actual_clock_forward_backward_skew_and_restart_floor_are_fail_closed() 
     let admin_leaf = pki::issue_cert(dir, "admin");
     pki::issue_cert(dir, "backup-admin");
     let provider_leaf = pki::issue_cert(dir, "provider");
-    let sockets: Vec<TcpListener> = (0..3).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+    let sockets: Vec<TcpListener> = (0..3)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
     let addrs: Vec<SocketAddr> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
     let (peer_addr, user_addr, provider_addr) = (addrs[0], addrs[1], addrs[2]);
     drop(sockets);
@@ -602,7 +599,8 @@ async fn actual_clock_forward_backward_skew_and_restart_floor_are_fail_closed() 
     let expired = clock.advance(5);
     assert_eq!(expired, shift(forward, 5));
     let expired_acquire = mutate(&mut client, acquire_request.clone()).await;
-    let wire::root_recovery_mutation_response::Result::Anchor(replayed_anchor) = expired_acquire else {
+    let wire::root_recovery_mutation_response::Result::Anchor(replayed_anchor) = expired_acquire
+    else {
         panic!("exact original anchor receipt did not replay after expiry");
     };
     assert_eq!(replayed_anchor, anchor_receipt);
@@ -680,7 +678,9 @@ async fn actual_clock_forward_backward_skew_and_restart_floor_are_fail_closed() 
     else {
         panic!("write after clock recovery did not commit");
     };
-    assert!(recovered_receipt.applied_revision.unwrap() > forward_receipt.applied_revision.unwrap());
+    assert!(
+        recovered_receipt.applied_revision.unwrap() > forward_receipt.applied_revision.unwrap()
+    );
     let committed_floor = expired;
 
     // Restart with a fresh clock object behind the persisted committed clock
@@ -751,7 +751,9 @@ async fn actual_clock_forward_backward_skew_and_restart_floor_are_fail_closed() 
     else {
         panic!("write after clock exceeded persisted floor did not commit");
     };
-    assert!(restored_receipt.applied_revision.unwrap() > recovered_receipt.applied_revision.unwrap());
+    assert!(
+        restored_receipt.applied_revision.unwrap() > recovered_receipt.applied_revision.unwrap()
+    );
     drop(behind_client);
     restarted.serving.shutdown().await.unwrap();
 }

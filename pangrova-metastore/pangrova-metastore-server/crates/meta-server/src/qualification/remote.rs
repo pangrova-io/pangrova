@@ -5,12 +5,11 @@
 //! the production all-voter collector, then proves active remote serve and
 //! negative denied paths.
 use crate::{
-    config::OperatorConfig,
     authority::LocalRootAuthority,
+    config::OperatorConfig,
     runtime::{self, RootStart, TargetStart},
 };
 use meta_protocol::{
-    root::bootstrap::{RootBootstrapManifest, VerifiedRootBootstrap},
     command::{InstantValue, MetaScopeRoute},
     group::provision::{
         GroupBootstrapBody, GroupBootstrapManifest, RootGroupAction, RootGroupIntent,
@@ -18,6 +17,7 @@ use meta_protocol::{
     },
     object::ObjectProvider,
     receipt::archive::transfer::ArchiveNamespace,
+    root::bootstrap::{RootBootstrapManifest, VerifiedRootBootstrap},
     root::directory::{
         DirectoryBudget, GroupDescriptor, ReplicaNode, RootActorEnrollment, RootActorRole,
         ROOT_DIRECTORY_SCOPE,
@@ -44,7 +44,9 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{
-    transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity, Server, ServerTlsConfig},
+    transport::{
+        Certificate, Channel, ClientTlsConfig, Endpoint, Identity, Server, ServerTlsConfig,
+    },
     Request, Response, Status,
 };
 
@@ -285,7 +287,7 @@ struct ProviderStub {
 }
 
 impl ProviderStub {
-    async fn authority(&self) -> Result<wire::meta_backup_operation_authority_service_client::MetaBackupOperationAuthorityServiceClient<Channel>, Status> {
+    async fn authority(&self) -> Result<wire::meta_backup_operation_authority_service_client::MetaBackupOperationAuthorityServiceClient<Channel>, Status>{
         let tls = ClientTlsConfig::new()
             .domain_name("127.0.0.1")
             .ca_certificate(Certificate::from_pem(
@@ -327,7 +329,6 @@ impl ProviderStub {
     }
 }
 
-
 #[tonic::async_trait]
 impl wire::meta_backup_provider_service_server::MetaBackupProviderService for ProviderStub {
     async fn preflight_backup_target(
@@ -343,7 +344,12 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
             .await?;
         let now = self.clock.now().unwrap();
         let available = shift(now, 3600);
-        let requested = from_wire_time(req.claim.as_ref().and_then(|c| c.required_through.as_ref()).ok_or_else(|| Status::invalid_argument("claim horizon"))?);
+        let requested = from_wire_time(
+            req.claim
+                .as_ref()
+                .and_then(|c| c.required_through.as_ref())
+                .ok_or_else(|| Status::invalid_argument("claim horizon"))?,
+        );
         if available < requested || requested <= now {
             return Err(Status::permission_denied("provider protection horizon"));
         }
@@ -380,7 +386,10 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
             .map_err(|_| Status::invalid_argument("target size"))?;
         let mut data = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
         while let Some(frame) = stream.message().await? {
-            match frame.value.ok_or_else(|| Status::invalid_argument("empty frame"))? {
+            match frame
+                .value
+                .ok_or_else(|| Status::invalid_argument("empty frame"))?
+            {
                 wire::meta_backup_put_frame::Value::Chunk(chunk) => {
                     if chunk.offset != Some(data.len() as u64)
                         || chunk.data.is_empty()
@@ -478,16 +487,14 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
         }))
     }
 
-    type ReadExactBackupRangeStream =
-        ReceiverStream<Result<wire::MetaBackupReadFrame, Status>>;
+    type ReadExactBackupRangeStream = ReceiverStream<Result<wire::MetaBackupReadFrame, Status>>;
 
     async fn read_exact_backup_range(
         &self,
         request: Request<wire::MetaBackupReadClaim>,
     ) -> Result<Response<Self::ReadExactBackupRangeStream>, Status> {
         let req = request.into_inner();
-        if req.offset.unwrap_or(0) == 0 {
-        }
+        if req.offset.unwrap_or(0) == 0 {}
         // The root session independently reauthorizes the provider role and
         // current grants before and after every range; the provider stub
         // keeps the production reverse protocol on Preflight/Admit/Verify.
@@ -511,7 +518,9 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
             }
             let start = usize::try_from(offset).map_err(|_| Status::invalid_argument("offset"))?;
             let end = start
-                .checked_add(usize::try_from(length).map_err(|_| Status::invalid_argument("length"))?)
+                .checked_add(
+                    usize::try_from(length).map_err(|_| Status::invalid_argument("length"))?,
+                )
                 .ok_or_else(|| Status::invalid_argument("range overflow"))?;
             obj.bytes
                 .get(start..end)
@@ -558,31 +567,35 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
         Ok(Response::new(ReceiverStream::new(rx)))
     }
 
-    type ReadCapturedArchiveRangeStream =
-        ReceiverStream<Result<wire::MetaBackupReadFrame, Status>>;
+    type ReadCapturedArchiveRangeStream = ReceiverStream<Result<wire::MetaBackupReadFrame, Status>>;
 
     async fn read_captured_archive_range(
         &self,
         _request: Request<tonic::Streaming<wire::MetaBackupCapturedReadFrame>>,
     ) -> Result<Response<Self::ReadCapturedArchiveRangeStream>, Status> {
-        Err(Status::unimplemented("qualification captures no archive member"))
+        Err(Status::unimplemented(
+            "qualification captures no archive member",
+        ))
     }
 
     async fn extend_exact_coverage_retention(
         &self,
         _request: Request<wire::MetaCoverageExtensionStart>,
     ) -> Result<Response<wire::MetaCoverageExtensionAck>, Status> {
-        Err(Status::unimplemented("qualification extends no archive retention"))
+        Err(Status::unimplemented(
+            "qualification extends no archive retention",
+        ))
     }
 
     async fn reconcile_exact_coverage_retention(
         &self,
         _request: Request<wire::MetaCoverageExtensionReconcile>,
     ) -> Result<Response<wire::MetaCoverageExtensionReconciled>, Status> {
-        Err(Status::unimplemented("qualification reconciles no archive retention"))
+        Err(Status::unimplemented(
+            "qualification reconciles no archive retention",
+        ))
     }
 }
-
 
 #[test]
 fn actual_remote_host_startup_pending_activation_and_denials() {
@@ -604,7 +617,10 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
         "pangrova-remote-host-qual-{}-{}-{}-{}",
         std::process::id(),
         voter_count,
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
         NEXT_QUALIFICATION_PATH.fetch_add(1, Ordering::Relaxed)
     ));
     private(&path);
@@ -615,8 +631,9 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
     let root_peer_leaf = pki::issue_cert(dir, "peer-0");
     let _root_user_leaf = pki::issue_cert(dir, "user-0");
     let provider_leaf = pki::issue_cert(dir, "provider");
-    let target_cert_names: Vec<String> =
-        (0..voter_count).map(|node| format!("target-peer-{node}")).collect();
+    let target_cert_names: Vec<String> = (0..voter_count)
+        .map(|node| format!("target-peer-{node}"))
+        .collect();
     let target_leaves: Vec<[u8; 32]> = target_cert_names
         .iter()
         .map(|name| pki::issue_cert(dir, name))
@@ -663,7 +680,11 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
             process_incarnation: b"root-proc".to_vec(),
         }],
         voter_configs: vec![vec![0]],
-        membership_log_id: PersistedLogId { term: 0, node_id: 0, index: 0 },
+        membership_log_id: PersistedLogId {
+            term: 0,
+            node_id: 0,
+            index: 0,
+        },
         minimum_distinct_voter_domains: 1,
         capability_set: FEATURES,
     };
@@ -745,7 +766,9 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
         .unwrap(),
     );
     verified.require_current(clock.now().unwrap()).unwrap();
-    verified.require_process(&root_placement, root_peer_leaf, b"root-proc").unwrap();
+    verified
+        .require_process(&root_placement, root_peer_leaf, b"root-proc")
+        .unwrap();
     private(&dir.join("node-root"));
     let validated = root_config(dir, root_peer, root_user, provider_addr, provider_leaf)
         .validate()
@@ -762,7 +785,9 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
     )
     .await
     .unwrap();
-    boot.await_initial_ready(Duration::from_secs(30)).await.unwrap();
+    boot.await_initial_ready(Duration::from_secs(30))
+        .await
+        .unwrap();
     let host = boot.into_committed().await.unwrap();
     let user_cfg = root_config(dir, root_peer, root_user, provider_addr, provider_leaf)
         .validate()
@@ -794,15 +819,23 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
                     fs::read(provider_dir.join("provider.pem")).unwrap(),
                     fs::read(provider_dir.join("provider.key")).unwrap(),
                 ))
-                .client_ca_root(Certificate::from_pem(fs::read(provider_dir.join("ca.pem")).unwrap()))
+                .client_ca_root(Certificate::from_pem(
+                    fs::read(provider_dir.join("ca.pem")).unwrap(),
+                ))
                 .client_auth_optional(false);
             Server::builder()
                 .tls_config(tls)
                 .unwrap()
-                .add_service(wire::meta_backup_provider_service_server::MetaBackupProviderServiceServer::new(service))
+                .add_service(
+                    wire::meta_backup_provider_service_server::MetaBackupProviderServiceServer::new(
+                        service,
+                    ),
+                )
                 .serve_with_incoming_shutdown(
                     TcpListenerStream::new(provider_listener),
-                    async move { let _ = provider_stopped.await; },
+                    async move {
+                        let _ = provider_stopped.await;
+                    },
                 )
                 .await
                 .unwrap();
@@ -811,7 +844,9 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
 
     let admin_channel = mtls_channel(dir, root_user, "admin").await;
     let mut admin =
-        wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(admin_channel.clone());
+        wire::root_recovery_control_service_client::RootRecoveryControlServiceClient::new(
+            admin_channel.clone(),
+        );
     let deadline = |secs: i64| wire_time(shift(clock.now().unwrap(), secs));
     let (root_route, admin_rev) = {
         let mut found = None;
@@ -841,7 +876,9 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
         found.expect("actual root directory route revision")
     };
     async fn mutate_root(
-        client: &mut wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<Channel>,
+        client: &mut wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<
+            Channel,
+        >,
         request: wire::RootRecoveryMutationRequest,
     ) -> wire::root_recovery_mutation_response::Result {
         client
@@ -903,7 +940,9 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
             operation_id: Some(b"acquire-root".to_vec()),
             absolute_deadline: Some(deadline(30)),
             action: Some(wire::root_recovery_mutation_request::Action::Acquire(
-                wire::RootAcquireRecoveryAnchor { lease_millis: Some(300_000) },
+                wire::RootAcquireRecoveryAnchor {
+                    lease_millis: Some(300_000),
+                },
             )),
             original_admin_certificate_sha256: Some(admin_leaf.to_vec()),
             original_admin_enrollment_revision: Some(admin_rev),
@@ -930,11 +969,13 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
             action: Some(wire::root_recovery_mutation_request::Action::Role(
                 wire::RootSnapshotRoleChange {
                     expected_role_sha256: None,
-                    action: Some(wire::root_snapshot_role_change::Action::Issue(wire::RootSnapshotRoleIssue {
-                        anchor: Some(anchor.clone()),
-                        capabilities: Some(3),
-                        expires_at: Some(wire_time(authority_expiry)),
-                    })),
+                    action: Some(wire::root_snapshot_role_change::Action::Issue(
+                        wire::RootSnapshotRoleIssue {
+                            anchor: Some(anchor.clone()),
+                            capabilities: Some(3),
+                            expires_at: Some(wire_time(authority_expiry)),
+                        },
+                    )),
                     target_route: Some(wire_route(&root_route)),
                 },
             )),
@@ -964,10 +1005,16 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
                     anchor: Some(anchor.clone()),
                     expected_role_sha256: root_role_sha,
                     expected_grant_sha256: None,
-                    action: Some(wire::root_snapshot_grant_change::Action::Issue(wire::RootSnapshotGrantIssue {
-                        maximum_target: Some(wire_log(PersistedLogId { term: 1, node_id: 0, index: 1_000_000 })),
-                        expires_at: Some(wire_time(authority_expiry)),
-                    })),
+                    action: Some(wire::root_snapshot_grant_change::Action::Issue(
+                        wire::RootSnapshotGrantIssue {
+                            maximum_target: Some(wire_log(PersistedLogId {
+                                term: 1,
+                                node_id: 0,
+                                index: 1_000_000,
+                            })),
+                            expires_at: Some(wire_time(authority_expiry)),
+                        },
+                    )),
                     target_route: Some(wire_route(&root_route)),
                 },
             )),
@@ -977,18 +1024,23 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
     )
     .await
     {
-        wire::root_recovery_mutation_response::Result::Snapshot(r) => assert_eq!(r.record_sha256.len(), 32),
+        wire::root_recovery_mutation_response::Result::Snapshot(r) => {
+            assert_eq!(r.record_sha256.len(), 32)
+        }
         other => panic!("root grant issue failed: {other:?}"),
     };
     let now = clock.now().unwrap();
-    let recovery_deadline = ReadDeadline::start_recovery(now, shift(now, 140), Duration::from_secs(140)).unwrap();
+    let recovery_deadline =
+        ReadDeadline::start_recovery(now, shift(now, 140), Duration::from_secs(140)).unwrap();
     let released = serving.run_root_recovery(recovery_deadline).await.unwrap();
     assert!(released.released_at.index > 0);
     released.floor_hydration.unwrap();
 
     // Build and sign the exact original nonroot group bootstrap against this
     // running root's committed descriptor/route cut.
-    let root_raw = root_descriptor.encode(root_route.directory_revision).unwrap();
+    let root_raw = root_descriptor
+        .encode(root_route.directory_revision)
+        .unwrap();
     let root_descriptor_sha256: [u8; 32] = Sha256::digest(&root_raw).into();
     let root_membership = root_descriptor.membership_log_id;
     let target_descriptor = GroupDescriptor {
@@ -1010,7 +1062,11 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
             })
             .collect(),
         voter_configs: vec![(0..voter_count as u64).collect()],
-        membership_log_id: PersistedLogId { term: 0, node_id: 0, index: 0 },
+        membership_log_id: PersistedLogId {
+            term: 0,
+            node_id: 0,
+            index: 0,
+        },
         minimum_distinct_voter_domains: voter_count as u8,
         capability_set: FEATURES,
     };
@@ -1032,12 +1088,9 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
                 .collect(),
         },
     };
-    let initial_membership_sha256: [u8; 32] = Sha256::digest(
-        target_membership.encode(membership_limits).unwrap(),
-    )
-    .into();
-    let descriptor_sha256: [u8; 32] =
-        Sha256::digest(target_descriptor.encode(1).unwrap()).into();
+    let initial_membership_sha256: [u8; 32] =
+        Sha256::digest(target_membership.encode(membership_limits).unwrap()).into();
+    let descriptor_sha256: [u8; 32] = Sha256::digest(target_descriptor.encode(1).unwrap()).into();
     let bootstrap_body = GroupBootstrapBody {
         root_route: root_route.clone(),
         target_group_id: TARGET_GROUP.to_vec(),
@@ -1100,8 +1153,14 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
             crypto.clone(),
         )
         .await;
-        assert!(denied.is_err(), "absent placement {node} was served as active");
-        assert!(!dir.join(&target_storage_names[node]).join("group-data").exists());
+        assert!(
+            denied.is_err(),
+            "absent placement {node} was served as active"
+        );
+        assert!(!dir
+            .join(&target_storage_names[node])
+            .join("group-data")
+            .exists());
     }
     let tampered_result = runtime::start_pending_target(
         target_config(
@@ -1119,14 +1178,24 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
         TARGET_GROUP,
         &target_processes[0],
         &tampered_path,
-        PersistedLogId { term: 1, node_id: 0, index: 999_999 },
+        PersistedLogId {
+            term: 1,
+            node_id: 0,
+            index: 999_999,
+        },
         TargetStart::Fresh,
         clock.clone(),
         crypto.clone(),
     )
     .await;
-    assert!(tampered_result.is_err(), "tampered target manifest accepted");
-    assert!(!dir.join(&target_storage_names[0]).join("group-data").exists());
+    assert!(
+        tampered_result.is_err(),
+        "tampered target manifest accepted"
+    );
+    assert!(!dir
+        .join(&target_storage_names[0])
+        .join("group-data")
+        .exists());
 
     // Provision the pending group through the real public root service.
     let provision_intent = RootGroupIntent {
@@ -1138,7 +1207,9 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
     };
     let provision_digest = provision_intent.digest().unwrap();
     let mut groups_client =
-        wire::root_group_provision_service_client::RootGroupProvisionServiceClient::new(admin_channel.clone());
+        wire::root_group_provision_service_client::RootGroupProvisionServiceClient::new(
+            admin_channel.clone(),
+        );
     let original = wire::RootGroupMutationRequest {
         root_route: Some(wire_route(&root_route)),
         operation_id: provision_intent.operation_id.clone(),
@@ -1147,10 +1218,16 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
         absolute_deadline: Some(wire_time(provision_intent.absolute_deadline)),
         intent_sha256: provision_digest.to_vec(),
         action: Some(wire::root_group_mutation_request::Action::Provision(
-            wire::RootGroupProvision { signed_canonical_manifest: signed_bytes.clone() },
+            wire::RootGroupProvision {
+                signed_canonical_manifest: signed_bytes.clone(),
+            },
         )),
     };
-    let reply = groups_client.mutate_root_group(original.clone()).await.unwrap().into_inner();
+    let reply = groups_client
+        .mutate_root_group(original.clone())
+        .await
+        .unwrap()
+        .into_inner();
     let receipt = match reply.result {
         Some(wire::root_group_mutation_response::Result::Receipt(r)) => r,
         other => panic!("root group provision failed: {other:?}"),
@@ -1173,7 +1250,10 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
             refreshed: None,
         },
     };
-    assert_eq!(receipt.commitment_sha256, placement.pending.authorization_sha256().unwrap());
+    assert_eq!(
+        receipt.commitment_sha256,
+        placement.pending.authorization_sha256().unwrap()
+    );
     placement.check_pending(&target_cert_names[0]).await;
     // Fail-closed: before any target voter bootstraps, status stays Pending
     // and no qualified directory descriptor exists.
@@ -1218,8 +1298,14 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
         crypto.clone(),
     )
     .await;
-    assert!(pending_foreign.is_err(), "foreign pending target process accepted");
-    assert!(!dir.join(&target_storage_names[0]).join("group-data").exists());
+    assert!(
+        pending_foreign.is_err(),
+        "foreign pending target process accepted"
+    );
+    assert!(!dir
+        .join(&target_storage_names[0])
+        .join("group-data")
+        .exists());
 
     let spawn_pending = |node: usize| {
         tokio::spawn(start_pending_voter(
@@ -1238,7 +1324,9 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
             crypto.clone(),
         ))
     };
-    let await_started = |handles: Vec<tokio::task::JoinHandle<std::io::Result<runtime::PendingTargetHost>>>| async move {
+    let await_started = |handles: Vec<
+        tokio::task::JoinHandle<std::io::Result<runtime::PendingTargetHost>>,
+    >| async move {
         let mut started = Vec::with_capacity(handles.len());
         for handle in handles {
             started.push(handle.await.unwrap().unwrap());
@@ -1256,7 +1344,10 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
     };
     let mut targets = await_started(initial_handles).await;
     for (node, target) in targets.iter().enumerate() {
-        assert!(target.peer_running(), "target voter {node} peer listener inactive");
+        assert!(
+            target.peer_running(),
+            "target voter {node} peer listener inactive"
+        );
     }
     let mut committed = None;
     if voter_count == 3 {
@@ -1265,7 +1356,8 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
             .await
             .expect_err("root activated target before all three voter witnesses existed");
         assert!(
-            held.to_string().contains("pending target activation deadline"),
+            held.to_string()
+                .contains("pending target activation deadline"),
             "unexpected premature activation error: {held}"
         );
         let status_reply = groups_client
@@ -1278,10 +1370,14 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
             .unwrap()
             .into_inner();
         match status_reply.result {
-            Some(wire::read_root_group_status_response::Result::Observation(obs)) => match obs.state {
-                Some(wire::root_group_observation::State::Pending(_)) => {}
-                other => panic!("expected pending status without third voter witness: {other:?}"),
-            },
+            Some(wire::read_root_group_status_response::Result::Observation(obs)) => {
+                match obs.state {
+                    Some(wire::root_group_observation::State::Pending(_)) => {}
+                    other => {
+                        panic!("expected pending status without third voter witness: {other:?}")
+                    }
+                }
+            }
             other => panic!("root group status unavailable: {other:?}"),
         }
         let first = placement.check_applied(0, target_peers[0]).await;
@@ -1291,7 +1387,10 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
     }
     let mut activations = Vec::with_capacity(voter_count);
     for (node, target) in targets.iter().enumerate() {
-        assert!(target.peer_running(), "target voter {node} peer listener inactive before activation");
+        assert!(
+            target.peer_running(),
+            "target voter {node} peer listener inactive before activation"
+        );
         // Wall expiry has already arrived, although the monotonic budget
         // remains positive. No late result may arm the local readiness RPC.
         let now = clock.now().unwrap();
@@ -1299,14 +1398,29 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
         let error = target.await_activated_until(expired).await.unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         assert!(!target.ready_for_test());
-        let active = target.await_activated(Duration::from_secs(30)).await.unwrap();
+        let active = target
+            .await_activated(Duration::from_secs(30))
+            .await
+            .unwrap();
         assert!(target.ready_for_test());
         assert_eq!(active.descriptor, target_descriptor);
         assert_eq!(active.descriptor.replica_nodes.len(), voter_count);
-        assert_eq!(active.descriptor.replica_nodes[node].placement.node_id, node as u64);
-        assert_eq!(active.descriptor.replica_nodes[node].peer_certificate_sha256, target_leaves[node]);
-        assert_eq!(active.descriptor.replica_nodes[node].process_incarnation, target_processes[node]);
-        assert_eq!(active.qualified.initial_membership, target_descriptor.membership_log_id);
+        assert_eq!(
+            active.descriptor.replica_nodes[node].placement.node_id,
+            node as u64
+        );
+        assert_eq!(
+            active.descriptor.replica_nodes[node].peer_certificate_sha256,
+            target_leaves[node]
+        );
+        assert_eq!(
+            active.descriptor.replica_nodes[node].process_incarnation,
+            target_processes[node]
+        );
+        assert_eq!(
+            active.qualified.initial_membership,
+            target_descriptor.membership_log_id
+        );
         activations.push(active);
     }
     let qualified = activations
@@ -1314,12 +1428,16 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
         .expect("at least one target activation")
         .qualified
         .clone();
-    assert!(activations.iter().all(|active| active.qualified == qualified));
+    assert!(activations
+        .iter()
+        .all(|active| active.qualified == qualified));
     if let Some(id) = committed {
         assert_eq!(id, qualified.bootstrap_committed);
     }
     placement.check_revoked(0, target_peers[0]).await;
-    placement.check_active(0, &target_cert_names[0], &qualified).await;
+    placement
+        .check_active(0, &target_cert_names[0], &qualified)
+        .await;
     let status_reply = groups_client
         .read_root_group_status(wire::ReadRootGroupStatusRequest {
             root_route: Some(wire_route(&root_route)),
@@ -1333,13 +1451,22 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
         Some(wire::read_root_group_status_response::Result::Observation(obs)) => match obs.state {
             Some(wire::root_group_observation::State::Qualified(q)) => {
                 assert_eq!(q.created, Some(wire_log(root_created)));
-                assert_eq!(q.bootstrap_committed, Some(wire_log(qualified.bootstrap_committed)));
+                assert_eq!(
+                    q.bootstrap_committed,
+                    Some(wire_log(qualified.bootstrap_committed))
+                );
                 assert_eq!(
                     q.initial_membership.map(|id| from_wire_log(&id)),
                     Some(target_descriptor.membership_log_id)
                 );
-                assert_eq!(q.activated.map(|id| from_wire_log(&id)), Some(qualified.activated));
-                assert_eq!(q.manifest_sha256, bootstrap_manifest.digest().unwrap().to_vec());
+                assert_eq!(
+                    q.activated.map(|id| from_wire_log(&id)),
+                    Some(qualified.activated)
+                );
+                assert_eq!(
+                    q.manifest_sha256,
+                    bootstrap_manifest.digest().unwrap().to_vec()
+                );
                 assert_eq!(q.descriptor_sha256, descriptor_sha256.to_vec());
                 assert_eq!(q.proof_sha256, qualified.proof_sha256.to_vec());
             }
@@ -1355,7 +1482,10 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
         target.shutdown().await.unwrap();
     }
     for (node, owner) in owners.iter().enumerate() {
-        assert!(owner.upgrade().is_none(), "stopped pending target {node} retained physical owner");
+        assert!(
+            owner.upgrade().is_none(),
+            "stopped pending target {node} retained physical owner"
+        );
     }
 
     // Active serve startup reopens every target through the same Qualified
@@ -1375,7 +1505,9 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
             crypto.clone(),
         ))
     };
-    let await_active = |handles: Vec<tokio::task::JoinHandle<std::io::Result<runtime::RemoteRunningHost>>>| async move {
+    let await_active = |handles: Vec<
+        tokio::task::JoinHandle<std::io::Result<runtime::RemoteRunningHost>>,
+    >| async move {
         let mut started = Vec::with_capacity(handles.len());
         for handle in handles {
             started.push(handle.await.unwrap().unwrap());
@@ -1385,9 +1517,14 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
     let handles = (0..voter_count).map(|node| spawn_active(node)).collect();
     let mut active_hosts = await_active(handles).await;
     for (node, active_host) in active_hosts.iter().enumerate() {
-        assert!(active_host.peer_running(), "active target voter {node} peer inactive");
+        assert!(
+            active_host.peer_running(),
+            "active target voter {node} peer inactive"
+        );
         assert_eq!(active_host.group_count(), 1);
-        let group = active_host.group(TARGET_GROUP).expect("active target group");
+        let group = active_host
+            .group(TARGET_GROUP)
+            .expect("active target group");
         assert_eq!(group.placement().node_id, node as u64);
     }
     let owners: Vec<_> = active_hosts
@@ -1399,33 +1536,63 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
     let restarted_node = voter_count - 1;
     let restarted_owner = owners[restarted_node].clone();
     active_hosts.pop().unwrap().shutdown().await.unwrap();
-    assert!(restarted_owner.upgrade().is_none(), "stopped active target retained physical owner");
+    assert!(
+        restarted_owner.upgrade().is_none(),
+        "stopped active target retained physical owner"
+    );
     // This is a real late bind failure after durable authorization. A
     // failed process must release its group before the same-disk restart.
-    let occupied = TcpListener::bind(target_peers[restarted_node]).await.unwrap();
+    let occupied = TcpListener::bind(target_peers[restarted_node])
+        .await
+        .unwrap();
     let denied = tokio::time::timeout(Duration::from_secs(20), spawn_active(restarted_node))
-        .await.expect("remote startup did not drain its earlier owner").unwrap();
+        .await
+        .expect("remote startup did not drain its earlier owner")
+        .unwrap();
     match denied {
         Err(error) => {
             assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
-            assert!(!error.to_string().contains("shutdown not confirmed"), "{error}");
+            assert!(
+                !error.to_string().contains("shutdown not confirmed"),
+                "{error}"
+            );
         }
         Ok(_) => panic!("remote listener unexpectedly bound an occupied address"),
     }
     drop(occupied);
-    let restarted = await_active(vec![spawn_active(restarted_node)]).await.pop().unwrap();
-    assert!(restarted.peer_running(), "restarted active target peer inactive");
+    let restarted = await_active(vec![spawn_active(restarted_node)])
+        .await
+        .pop()
+        .unwrap();
+    assert!(
+        restarted.peer_running(),
+        "restarted active target peer inactive"
+    );
     assert_eq!(restarted.group_count(), 1);
-    assert_eq!(restarted.group(TARGET_GROUP).unwrap().placement().node_id, restarted_node as u64);
+    assert_eq!(
+        restarted.group(TARGET_GROUP).unwrap().placement().node_id,
+        restarted_node as u64
+    );
     // Compare every durable marker with the cut from before shutdown, including
     // the disk just reopened after the late bind failure.
     for host in active_hosts.iter().chain(std::iter::once(&restarted)) {
         let group = host.group(TARGET_GROUP).unwrap();
-        group.require_current_membership(&target_membership).await.unwrap();
+        group
+            .require_current_membership(&target_membership)
+            .await
+            .unwrap();
         group.require_qualified_target(&qualified).await.unwrap();
     }
-    placement.check_revoked(restarted_node, target_peers[restarted_node]).await;
-    placement.check_active(restarted_node, &target_cert_names[restarted_node], &qualified).await;
+    placement
+        .check_revoked(restarted_node, target_peers[restarted_node])
+        .await;
+    placement
+        .check_active(
+            restarted_node,
+            &target_cert_names[restarted_node],
+            &qualified,
+        )
+        .await;
     let resolved = groups_client
         .resolve_root_group(wire::ResolveRootGroupRequest {
             original: Some(original),
@@ -1434,16 +1601,25 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(resolved.result, Some(wire::resolve_root_group_response::Result::Receipt(receipt)));
+    assert_eq!(
+        resolved.result,
+        Some(wire::resolve_root_group_response::Result::Receipt(receipt))
+    );
     let restarted_owner = Arc::downgrade(&restarted.group(TARGET_GROUP).unwrap());
     restarted.shutdown().await.unwrap();
-    assert!(restarted_owner.upgrade().is_none(), "restarted active target retained physical owner");
+    assert!(
+        restarted_owner.upgrade().is_none(),
+        "restarted active target retained physical owner"
+    );
     for host in active_hosts {
         host.shutdown().await.unwrap();
     }
     for (node, owner) in owners.iter().enumerate() {
         if node != restarted_node {
-            assert!(owner.upgrade().is_none(), "stopped active target {node} retained physical owner");
+            assert!(
+                owner.upgrade().is_none(),
+                "stopped active target {node} retained physical owner"
+            );
         }
     }
 
@@ -1467,7 +1643,10 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
             crypto.clone(),
         )
         .await;
-        assert!(wrong_process.is_err(), "foreign remote process {node} accepted");
+        assert!(
+            wrong_process.is_err(),
+            "foreign remote process {node} accepted"
+        );
     }
 
     let _ = provider_stop.send(());

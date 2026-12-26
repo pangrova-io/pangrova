@@ -69,8 +69,8 @@ pub fn read_catalog_config_transfer(
         if !live_catalog_authority(&mut selected, i, &subject, target, now)? {
             return Ok(None);
         }
-        let Some(raw) = selected
-            .get(meta_protocol::group::floor::group_recovery_floor_key(g).map_err(err)?)?
+        let Some(raw) =
+            selected.get(meta_protocol::group::floor::group_recovery_floor_key(g).map_err(err)?)?
         else {
             return Ok(None);
         };
@@ -302,8 +302,7 @@ fn archived_sql_receipt(
     };
     let g = selected.generation;
     let scope = SECURITY_SOURCE_PUBLICATION_SCOPE;
-    let Some(policy_raw) =
-        selected.get(state::archive_retention_key(g, scope).map_err(err)?)?
+    let Some(policy_raw) = selected.get(state::archive_retention_key(g, scope).map_err(err)?)?
     else {
         return Ok(SqlReceiptLookup::Missing);
     };
@@ -313,8 +312,7 @@ fn archived_sql_receipt(
         return Err(err("source archive policy scope mismatch"));
     }
     let limits = policy.limits(budget).map_err(err)?;
-    let Some(root_raw) = selected.get(state::archive_root_key(g, scope).map_err(err)?)?
-    else {
+    let Some(root_raw) = selected.get(state::archive_root_key(g, scope).map_err(err)?)? else {
         return Ok(SqlReceiptLookup::Missing);
     };
     let (ar, root) = ArchiveRoot::decode(&root_raw, limits).map_err(err)?;
@@ -325,8 +323,7 @@ fn archived_sql_receipt(
     if root.count == 0 {
         return Ok(SqlReceiptLookup::Missing);
     }
-    let Some(transfer_raw) =
-        selected.get(state::archive_transfer_key(g, scope).map_err(err)?)?
+    let Some(transfer_raw) = selected.get(state::archive_transfer_key(g, scope).map_err(err)?)?
     else {
         return Ok(SqlReceiptLookup::Missing);
     };
@@ -399,8 +396,7 @@ fn original_sql_receipt(
     };
     let (rev, budget) = ReceiptBudget::decode(&raw).map_err(err)?;
     prior(rev, selected.previous)?;
-    let key =
-        state::receipt_key(g, SECURITY_SOURCE_PUBLICATION_SCOPE, operation).map_err(err)?;
+    let key = state::receipt_key(g, SECURITY_SOURCE_PUBLICATION_SCOPE, operation).map_err(err)?;
     let Some(raw) = selected.get_family(Family::Auxiliary, key)? else {
         return archived_sql_receipt(selected, target, operation, &budget, archive_evidence);
     };
@@ -661,7 +657,8 @@ fn read_effective_acl(
             let Some(AclCell::Membership(membership)) = selected.acl(AclIdentity::Membership(
                 tenant.to_owned(),
                 principal.to_owned(),
-            ))? else {
+            ))?
+            else {
                 return Ok(None);
             };
             membership

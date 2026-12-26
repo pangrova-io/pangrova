@@ -11,10 +11,10 @@ fn original_task_election_precedes_frame_reserve_and_exact_start_replay_cannot_r
             SourcePrepareIntent,
         },
         source::stage::{
-            CurrentStageWorker, OriginalStageIssue, SignedSourceQualification, StageWorker,
             original_worker_transaction,
             state::{SourceStageAction, SourceStageIntent},
             transition::CurrentSourceFrame,
+            CurrentStageWorker, OriginalStageIssue, SignedSourceQualification, StageWorker,
         },
         source::task::{
             CurrentSourceTask, CurrentTaskCommand, CurrentTaskFrame, OriginalSourceTask,
@@ -22,9 +22,7 @@ fn original_task_election_precedes_frame_reserve_and_exact_start_replay_cannot_r
             SourceTaskAction, SourceTaskFrameIntent, SourceTaskIntent, TaskFrameAction,
             TaskFrameRole,
         },
-        worker::{
-            WorkerFence, WorkerIdentity, WorkerLifecycle, WorkerMember, WorkerRegistration,
-        },
+        worker::{WorkerFence, WorkerIdentity, WorkerLifecycle, WorkerMember, WorkerRegistration},
     };
     let auth = OriginalSecurity::new();
     let roles = [&auth.writer_grants];
@@ -343,16 +341,14 @@ fn original_task_election_precedes_frame_reserve_and_exact_start_replay_cannot_r
             .0
             .entered_now
         );
-        assert!(
-            plan_task_frame(
-                &fc(TaskFrameAction::Start, b"task-frame-other"),
-                &facts,
-                None,
-                9,
-                1
-            )
-            .is_err()
-        );
+        assert!(plan_task_frame(
+            &fc(TaskFrameAction::Start, b"task-frame-other"),
+            &facts,
+            None,
+            9,
+            1
+        )
+        .is_err());
         let FrameTransferPhase::Started { start_sha256 } = start.phase else {
             panic!()
         };
@@ -617,22 +613,20 @@ fn original_task_election_precedes_frame_reserve_and_exact_start_replay_cannot_r
     );
     let mut wrong = target.clone();
     wrong.object_key = "other/private".into();
-    assert!(
-        plan_frame(
-            &sc(
-                SourceStageAction::FrameReserve {
-                    stage_issue: stage_issue.clone(),
-                    target: wrong
-                },
-                b"wrong"
-            ),
-            &frame_blank,
-            None,
-            15,
-            1
-        )
-        .is_err()
-    );
+    assert!(plan_frame(
+        &sc(
+            SourceStageAction::FrameReserve {
+                stage_issue: stage_issue.clone(),
+                target: wrong
+            },
+            b"wrong"
+        ),
+        &frame_blank,
+        None,
+        15,
+        1
+    )
+    .is_err());
     let reserve_cells = plan_frame(&reserve, &frame_blank, None, 15, 1)
         .unwrap()
         .0
@@ -662,16 +656,14 @@ fn original_task_election_precedes_frame_reserve_and_exact_start_replay_cannot_r
             .0
             .entered_now
     );
-    assert!(
-        plan_frame(
-            &sc(SourceStageAction::FrameStart, b"other-start"),
-            &started_fact,
-            None,
-            17,
-            1
-        )
-        .is_err()
-    );
+    assert!(plan_frame(
+        &sc(SourceStageAction::FrameStart, b"other-start"),
+        &started_fact,
+        None,
+        17,
+        1
+    )
+    .is_err());
     let FrameTransferPhase::Started { start_sha256 } = started.phase else {
         panic!()
     };

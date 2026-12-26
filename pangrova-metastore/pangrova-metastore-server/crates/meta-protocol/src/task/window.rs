@@ -23,8 +23,8 @@ mod identity;
 mod receipt;
 mod record;
 mod report;
-mod slot;
 mod roster;
+mod slot;
 
 pub use action::TaskWindowAction;
 pub use attempt::{
@@ -42,11 +42,11 @@ pub use record::{
 pub use report::{
     completion_report_digest, TaskWindowAttemptTerminal, TaskWindowDrainState, TaskWindowOutcome,
 };
-pub use slot::TaskWindowSlot;
 pub use roster::{
     TaskWindowQuotaEnvelope, TaskWindowRoot, TaskWindowRosterRoot, TaskWindowSnapshot,
     TaskWindowState,
 };
+pub use slot::TaskWindowSlot;
 
 pub const FEATURE_TASK_WINDOW: u64 = 512;
 pub const TASK_WINDOW_FEATURES: u64 = FEATURE_TASK_WINDOW | FEATURE_RENEW_OWNED;

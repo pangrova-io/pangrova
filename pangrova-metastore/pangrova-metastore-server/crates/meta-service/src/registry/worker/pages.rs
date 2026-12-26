@@ -1,10 +1,9 @@
 //! One-use list sessions and backpressured watches share a bounded response budget.
-use super::{SavedList, WIRE_MAX, WIRE_OVERHEAD, WorkerRegistryService, c, watch};
+use super::{c, watch, SavedList, WorkerRegistryService, WIRE_MAX, WIRE_OVERHEAD};
 use crate::codec::{invalid, required, route, time};
 use meta_protocol::{rpc as wire, watch::WatchChange};
 use meta_raft::replica::{
-    ReadFailure, WorkerListLimits, WorkerListRequest, WorkerWatchRequest,
-    ReadDeadline,
+    ReadDeadline, ReadFailure, WorkerListLimits, WorkerListRequest, WorkerWatchRequest,
 };
 use prost::Message;
 use std::sync::Arc;

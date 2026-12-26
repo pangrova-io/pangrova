@@ -5,7 +5,7 @@
 //! cannot authorize a different process. Fixed monotonic expiry is authenticated.
 use aws_lc_rs::hmac;
 use meta_protocol::{command::InstantValue, rpc as wire};
-use meta_raft::replica::{WorkerReadActorIdentity, ReadDeadline};
+use meta_raft::replica::{ReadDeadline, WorkerReadActorIdentity};
 use prost::Message;
 use std::{io, sync::Arc, time::Instant};
 const PREFIX: usize = 1 + 12 + 12 + 8;

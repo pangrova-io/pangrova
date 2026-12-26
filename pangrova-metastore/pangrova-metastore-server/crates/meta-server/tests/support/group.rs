@@ -1,13 +1,11 @@
 //! Exercise the compiled operator commands against the fixture's live user listener.
 use super::{
+    bin_path, from_wire_log, hex, pki, private_file, read_group_status, shift, wire, wire_time,
     Arc, Channel, Command, Path, PathBuf, RootGroupAction, RootGroupIntent, SocketAddr,
-    TARGET_GROUP, TrustedReadClock, bin_path, from_wire_log, hex, pki, private_file,
-    read_group_status, shift, wire, wire_time,
+    TrustedReadClock, TARGET_GROUP,
 };
-use meta_protocol::group::provision::{
-    GroupBootstrapRefresh, RootGroupOutcome, RootGroupReceipt,
-};
-use serde_json::{Value, json};
+use meta_protocol::group::provision::{GroupBootstrapRefresh, RootGroupOutcome, RootGroupReceipt};
+use serde_json::{json, Value};
 
 pub(super) struct Operator<'a> {
     dir: &'a Path,

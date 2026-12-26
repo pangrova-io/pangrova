@@ -1,8 +1,8 @@
 //! Exact committed occupancy for members and tombstones. Shared operation receipts have their
 //! own budget.
+use super::keys::{actual_record_bytes, lease_key, registration_key, retired_identity_key};
 use super::lease::WorkerRetiredIdentity;
 use super::member::{MemberEncoding, WorkerMember};
-use super::keys::{actual_record_bytes, lease_key, registration_key, retired_identity_key};
 use super::{FEATURE_WORKER_REGISTRY, MAX_WORKER_STATIC_PAYLOAD};
 use crate::codec::{CodecError, Cursor};
 use crate::storage::{decode, encode, Kind};
@@ -168,8 +168,7 @@ fn encoded_member_bytes(scope: &[u8], encoding: &MemberEncoding) -> Result<u64, 
     }
     let identity = &encoding.lease.fence.identity;
     let key = registration_key(1, scope, identity)?;
-    let envelope =
-        crate::storage::max_encoded_envelope_bytes(encoding.registration_record_len)?;
+    let envelope = crate::storage::max_encoded_envelope_bytes(encoding.registration_record_len)?;
     let registration = u64::try_from(key.len().checked_add(envelope).ok_or(CodecError::Bounds)?)
         .map_err(|_| CodecError::Bounds)?;
     let lease = actual_record_bytes(&lease_key(1, scope, identity)?, &encoding.lease.encode()?)?;

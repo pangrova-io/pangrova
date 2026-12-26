@@ -1,9 +1,7 @@
 //! Independently check the wire evidence used by remote startup and activation.
 use super::*;
 use meta_protocol::{
-    group::provision::{
-        GroupProvisionWitness, PendingGroupProvision, QualifiedGroupProvision,
-    },
+    group::provision::{GroupProvisionWitness, PendingGroupProvision, QualifiedGroupProvision},
     root::directory::ScopeRoute,
     rpc::meta_peer_service_client::MetaPeerServiceClient as Client,
 };

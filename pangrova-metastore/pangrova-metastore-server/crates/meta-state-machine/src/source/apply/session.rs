@@ -164,8 +164,7 @@ impl Transition<'_> {
             let mut changes = Vec::new();
             if let Some(v) = new {
                 changes.push(Change::Put(
-                    subject::source_subject_key(g, &v.query_operation_id)
-                        .map_err(err)?,
+                    subject::source_subject_key(g, &v.query_operation_id).map_err(err)?,
                     v.encode(revision).map_err(err)?,
                 ));
             }
@@ -317,8 +316,7 @@ impl Transition<'_> {
                 } = &i.mutation
                 {
                     use meta_protocol::{
-                        journal::acceptance as journal,
-                        journal::provider as journal_provider,
+                        journal::acceptance as journal, journal::provider as journal_provider,
                     };
                     let Some(owned) = selected.ddl_owner(execution_owner, route, clock)? else {
                         return Err(PlanError::Denied);

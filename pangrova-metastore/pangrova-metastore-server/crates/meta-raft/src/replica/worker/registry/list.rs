@@ -7,9 +7,11 @@ use crate::replica::{
 };
 use crate::{
     replica::{
-        authority::selection::{authorize_live as authorize, exact_membership, short_deadline_until},
-        read::{exact_scope, with_verified_view, ReadFailure, TrustedReadClock},
+        authority::selection::{
+            authorize_live as authorize, exact_membership, short_deadline_until,
+        },
         read::deadline::ReadDeadline,
+        read::{exact_scope, with_verified_view, ReadFailure, TrustedReadClock},
         worker::view::WorkerReadSession,
         ReadPublication,
     },
@@ -58,16 +60,19 @@ fn run_list(
 ) {
     let mut opened = Some(opened);
     let mut run = || -> Result<(), ReadFailure> {
-        seed.db.check_healthy().map_err(|_| ReadFailure::Unavailable)?;
+        seed.db
+            .check_healthy()
+            .map_err(|_| ReadFailure::Unavailable)?;
         let view = seed.db.read_view().map_err(|_| ReadFailure::Unavailable)?;
         let membership = view
             .read(Family::HardState, APPLIED_MEMBERSHIP_KEY)
             .map_err(|_| ReadFailure::Unavailable)?
             .ok_or(ReadFailure::Unavailable)?;
-        let membership = PersistedStoredMembership::decode(&membership, seed.membership_limits).map_err(|_| {
-            seed.db.quarantine();
-            ReadFailure::Unavailable
-        })?;
+        let membership = PersistedStoredMembership::decode(&membership, seed.membership_limits)
+            .map_err(|_| {
+                seed.db.quarantine();
+                ReadFailure::Unavailable
+            })?;
         let observed = checked_clock(clock.as_ref())?;
         if observed < seed.observed {
             return Err(ReadFailure::Unavailable);
@@ -84,15 +89,28 @@ fn run_list(
             &mut trusted,
         )
         .map_err(|e| map_read(&seed.db, e))?;
-        if seed.descriptor.require_current_membership(&membership, session.revision().applied).is_err() {
+        if seed
+            .descriptor
+            .require_current_membership(&membership, session.revision().applied)
+            .is_err()
+        {
             return Err(ReadFailure::StaleRoute);
         }
-        let mut cursor = session.list(limits, &mut trusted).map_err(|e| map_read(&seed.db, e))?;
-        if opened.take().ok_or(ReadFailure::Unavailable)?.send(Ok((session.revision().clone(), latest))).is_err() {
+        let mut cursor = session
+            .list(limits, &mut trusted)
+            .map_err(|e| map_read(&seed.db, e))?;
+        if opened
+            .take()
+            .ok_or(ReadFailure::Unavailable)?
+            .send(Ok((session.revision().clone(), latest)))
+            .is_err()
+        {
             return Ok(());
         }
         loop {
-            let remaining = deadline.end.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = deadline
+                .end
+                .saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 break;
             }
@@ -125,7 +143,16 @@ fn run_list(
                 let _ = job.reply.send(Err(ReadFailure::Unavailable));
                 break;
             }
-            if job.reply.send(Ok(PinnedPage { page, completed_watch, latest })).is_err() || !has_more {
+            if job
+                .reply
+                .send(Ok(PinnedPage {
+                    page,
+                    completed_watch,
+                    latest,
+                }))
+                .is_err()
+                || !has_more
+            {
                 break;
             }
         }
@@ -152,7 +179,15 @@ pub(crate) async fn open_worker_list(
     if request.route.scope_id != WORKER_REGISTRY_SCOPE {
         return Err(ReadFailure::StaleRoute);
     }
-    let before = authorize(root, coordinator, request.route.clone(), certificate, deadline, clock.clone()).await?;
+    let before = authorize(
+        root,
+        coordinator,
+        request.route.clone(),
+        certificate,
+        deadline,
+        clock.clone(),
+    )
+    .await?;
     let deadline = short_deadline_until(deadline, before.authority_expires_at(), clock.as_ref())?;
     let lookup = before.clone();
     let limits = request.limits;
@@ -164,15 +199,28 @@ pub(crate) async fn open_worker_list(
             if observed < lookup.observed {
                 return Ok(Err(ReadFailure::Unavailable));
             }
-            if let Err(e) = exact_membership(selected, &lookup.cut.target_group, cluster, group, applied) {
+            if let Err(e) =
+                exact_membership(selected, &lookup.cut.target_group, cluster, group, applied)
+            {
                 return Ok(Err(e));
             }
-            let activation =
-                match exact_scope(inner, view, selected, cluster, group, applied, observed, &request.route)? {
-                    Ok(activation) => activation,
-                    Err(error) => return Ok(Err(error)),
-                };
-            if request.minimum.is_some_and(|min| !min.at_or_before(applied)) {
+            let activation = match exact_scope(
+                inner,
+                view,
+                selected,
+                cluster,
+                group,
+                applied,
+                observed,
+                &request.route,
+            )? {
+                Ok(activation) => activation,
+                Err(error) => return Ok(Err(error)),
+            };
+            if request
+                .minimum
+                .is_some_and(|min| !min.at_or_before(applied))
+            {
                 return Ok(Err(ReadFailure::Unavailable));
             }
             Ok(Ok(ListSeed {
@@ -191,7 +239,15 @@ pub(crate) async fn open_worker_list(
     let (opened, ready) = oneshot::channel();
     let worker_clock = clock.clone();
     let _task = tokio::task::spawn_blocking(move || {
-        run_list(seed.value, limits, deadline, worker_clock, receiver, opened, permit)
+        run_list(
+            seed.value,
+            limits,
+            deadline,
+            worker_clock,
+            receiver,
+            opened,
+            permit,
+        )
     });
     let (revision, opened_at) = match tokio::time::timeout_at(deadline.end, ready).await {
         Ok(Ok(Ok(v))) => v,
@@ -199,8 +255,15 @@ pub(crate) async fn open_worker_list(
         Ok(Err(_)) => return Err(ReadFailure::Unavailable),
         Err(_) => return Err(ReadFailure::DeadlineExceeded),
     };
-    let latest = ReadPublication::new(deadline, opened_at, deadline.absolute_deadline()).checked_at(clock.as_ref())?;
-    Ok(WorkerListSession { sender: Some(sender), before, deadline, revision, latest })
+    let latest = ReadPublication::new(deadline, opened_at, deadline.absolute_deadline())
+        .checked_at(clock.as_ref())?;
+    Ok(WorkerListSession {
+        sender: Some(sender),
+        before,
+        deadline,
+        revision,
+        latest,
+    })
 }
 async fn verify_list_owner(
     worker: &ActualRaft,
@@ -218,7 +281,9 @@ async fn verify_list_owner(
             if let Err(e) = exact_membership(selected, &descriptor, cluster, group, applied) {
                 return Ok(Err(e));
             }
-            let activation = match exact_scope(inner, view, selected, cluster, group, applied, observed, &cut.route)? {
+            let activation = match exact_scope(
+                inner, view, selected, cluster, group, applied, observed, &cut.route,
+            )? {
                 Ok(activation) => activation,
                 Err(error) => return Ok(Err(error)),
             };
@@ -258,7 +323,15 @@ pub(crate) async fn next_worker_list(
     let sender = session.sender.take().ok_or(ReadFailure::StaleRoute)?;
     let deadline = session.deadline;
     let route = &session.before.cut.target;
-    let first = authorize(root, coordinator, route.clone(), certificate, deadline, clock.clone()).await?;
+    let first = authorize(
+        root,
+        coordinator,
+        route.clone(),
+        certificate,
+        deadline,
+        clock.clone(),
+    )
+    .await?;
     if first.observed < session.latest {
         return Err(ReadFailure::Unavailable);
     }
@@ -267,12 +340,22 @@ pub(crate) async fn next_worker_list(
     }
     let verified_at = verify_list_owner(worker, session, clock.clone(), first.observed).await?;
     let (reply, rx) = oneshot::channel();
-    sender.try_send(WorkerListJob { verified_at, reply }).map_err(|_| ReadFailure::StaleRoute)?;
+    sender
+        .try_send(WorkerListJob { verified_at, reply })
+        .map_err(|_| ReadFailure::StaleRoute)?;
     let result = tokio::time::timeout_at(deadline.end, rx)
         .await
         .map_err(|_| ReadFailure::DeadlineExceeded)?
         .map_err(|_| ReadFailure::Unavailable)??;
-    let after = authorize(root, coordinator, route.clone(), certificate, deadline, clock.clone()).await?;
+    let after = authorize(
+        root,
+        coordinator,
+        route.clone(),
+        certificate,
+        deadline,
+        clock.clone(),
+    )
+    .await?;
     if after.observed < result.latest {
         return Err(ReadFailure::Unavailable);
     }
@@ -286,5 +369,9 @@ pub(crate) async fn next_worker_list(
         session.before = after;
         session.sender = Some(sender);
     }
-    Ok(WorkerRegistryPage { page: result.page, completed_watch: result.completed_watch, publication })
+    Ok(WorkerRegistryPage {
+        page: result.page,
+        completed_watch: result.completed_watch,
+        publication,
+    })
 }

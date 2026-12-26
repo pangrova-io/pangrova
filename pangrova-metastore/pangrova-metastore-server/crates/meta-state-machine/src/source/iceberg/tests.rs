@@ -3,9 +3,7 @@
 use super::*;
 use crate::ApplyLimits;
 use meta_protocol::{
-    managed::iceberg::{
-        ManagedIcebergCatalogAction::*, MAX_PROPERTIES, MAX_PROPERTY_TOTAL_BYTES,
-    },
+    managed::iceberg::{ManagedIcebergCatalogAction::*, MAX_PROPERTIES, MAX_PROPERTY_TOTAL_BYTES},
     source::publication::SourceIntent,
     storage::{PersistedMembership, PersistedStoredMembership},
 };

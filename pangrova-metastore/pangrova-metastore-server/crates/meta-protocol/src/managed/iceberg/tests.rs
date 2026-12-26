@@ -123,10 +123,8 @@ fn managed_iceberg_keys_order_namespaces_and_tables_by_exact_bytes() {
     );
     assert!(namespace_key(1, "tenant-a", "lake", "*").is_err());
     assert!(
-        t < crate::state::prefix_upper_bound(
-            &table_prefix(1, "tenant-a", "lake", "raw").unwrap()
-        )
-        .unwrap()
+        t < crate::state::prefix_upper_bound(&table_prefix(1, "tenant-a", "lake", "raw").unwrap())
+            .unwrap()
     );
 }
 

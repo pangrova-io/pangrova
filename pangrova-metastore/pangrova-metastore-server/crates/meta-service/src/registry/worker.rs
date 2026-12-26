@@ -8,9 +8,8 @@ use meta_protocol::{
 use meta_raft::{
     node::RunningGroup,
     replica::{
-        ReadFailure, TrustedReadClock, WorkerListSession, WorkerOperationStatus, WorkerPoint,
-        WorkerPointRequest, WorkerPrivatePeerRequest, WorkerTelemetryRequest,
-        ReadDeadline,
+        ReadDeadline, ReadFailure, TrustedReadClock, WorkerListSession, WorkerOperationStatus,
+        WorkerPoint, WorkerPointRequest, WorkerPrivatePeerRequest, WorkerTelemetryRequest,
     },
 };
 use std::{
@@ -27,7 +26,6 @@ mod samples;
 mod telemetry;
 mod transport;
 
-use transport::WorkerRegistryTransport;
 use self::{codec as c, samples::WorkerSoftTelemetryStore};
 use super::watch;
 use crate::{
@@ -35,6 +33,7 @@ use crate::{
     transport::{ReadCursorSeal, LARGE_WIRE_BYTES as WIRE_MAX},
 };
 pub(crate) use codec::wire_fence as wire_worker_fence;
+use transport::WorkerRegistryTransport;
 const WIRE_OVERHEAD: usize = 16 * 1024;
 struct SavedList {
     session: WorkerListSession,

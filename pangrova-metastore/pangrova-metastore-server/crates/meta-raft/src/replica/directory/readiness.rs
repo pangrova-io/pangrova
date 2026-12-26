@@ -1,8 +1,8 @@
 //! Local readiness for an already qualified remote placement. Followers may
 //! report their actual applied cut. This cannot authorize a business read.
-use crate::ActualRaft;
-use crate::replica::{authority::selection::exact_membership, LocalRootRecoveryIdentity};
 use crate::codec::{log_from_library, stored_from_library};
+use crate::replica::{authority::selection::exact_membership, LocalRootRecoveryIdentity};
+use crate::ActualRaft;
 use meta_protocol::{
     group::provision::{GroupBootstrapMarker, QualifiedGroupProvision, GROUP_BOOTSTRAP_KEY},
     root::directory::GroupDescriptor,

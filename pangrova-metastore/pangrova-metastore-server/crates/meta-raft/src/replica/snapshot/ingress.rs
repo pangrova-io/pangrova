@@ -1,10 +1,8 @@
 //! Receive and seal a peer artifact before it enters the Raft installation queue.
-use super::{archive_proof_budget, err, ioerr, SnapshotData, SnapshotOwner, RaftReplica};
+use super::{archive_proof_budget, err, ioerr, RaftReplica, SnapshotData, SnapshotOwner};
 use crate::{
     codec::MetaConfig,
-    replica::{
-        apply::ApplyCore, read::deadline::SnapshotStreamDeadline, SnapshotInstallAuthority,
-    },
+    replica::{apply::ApplyCore, read::deadline::SnapshotStreamDeadline, SnapshotInstallAuthority},
 };
 use meta_protocol::snapshot::{SnapshotLimits, SnapshotManifest};
 use meta_state_machine::ApplyLimits;

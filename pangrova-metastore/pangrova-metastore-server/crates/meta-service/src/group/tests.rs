@@ -1,8 +1,8 @@
-use super::reply::{Expected, State, observation};
+use super::reply::{observation, Expected, State};
 use crate::codec::{wire_log, wire_time};
 use meta_protocol::{
     command::InstantValue,
-    group::provision::{RootGroupOutcome, RootGroupReceipt, ExpectedGroupReceipt},
+    group::provision::{ExpectedGroupReceipt, RootGroupOutcome, RootGroupReceipt},
     rpc as wire,
     storage::PersistedLogId,
 };

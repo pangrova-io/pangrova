@@ -1,6 +1,7 @@
 //! Point reads under current Coordinator or exact Worker self authority.
 use super::{
-    map_read, now, WorkerAuthorizedPoint, WorkerPointAuthorization, WorkerPointRequest, WorkerReadActorIdentity,
+    map_read, now, WorkerAuthorizedPoint, WorkerPointAuthorization, WorkerPointRequest,
+    WorkerReadActorIdentity,
 };
 use crate::replica::{
     authority::selection::{authorize_worker_point, authorize_worker_self, PointActor},
@@ -8,9 +9,11 @@ use crate::replica::{
 };
 use crate::{
     replica::{
-        authority::selection::{authorize_live as authorize, exact_membership, short_deadline_until},
-        read::{with_verified_view, ReadFailure, TrustedReadClock},
+        authority::selection::{
+            authorize_live as authorize, exact_membership, short_deadline_until,
+        },
         read::deadline::ReadDeadline,
+        read::{with_verified_view, ReadFailure, TrustedReadClock},
         worker::view::SelectedWorkerScope,
         ReadPublication,
     },
@@ -31,11 +34,27 @@ pub(crate) async fn read_worker_point(
     if request.route.scope_id != WORKER_REGISTRY_SCOPE || request.worker_id.is_empty() {
         return Err(ReadFailure::StaleRoute);
     }
-    let before =
-        authorize_worker_point(root, coordinator, worker, &request, certificate, deadline, clock.clone()).await?;
+    let before = authorize_worker_point(
+        root,
+        coordinator,
+        worker,
+        &request,
+        certificate,
+        deadline,
+        clock.clone(),
+    )
+    .await?;
     let (target_group, before_observed, expiry) = match &before {
-        PointActor::Coordinator(v) => (v.cut.target_group.clone(), v.observed, v.authority_expires_at()),
-        PointActor::WorkerSelf(v) => (v.cut.target_group.clone(), v.observed, v.authority_expires_at()),
+        PointActor::Coordinator(v) => (
+            v.cut.target_group.clone(),
+            v.observed,
+            v.authority_expires_at(),
+        ),
+        PointActor::WorkerSelf(v) => (
+            v.cut.target_group.clone(),
+            v.observed,
+            v.authority_expires_at(),
+        ),
     };
     let deadline = short_deadline_until(deadline, expiry, clock.as_ref())?;
     let route = request.route;
@@ -79,12 +98,24 @@ pub(crate) async fn read_worker_point(
     .await?;
     let (authorization, reauthorized_at) = match before {
         PointActor::Coordinator(prev) => {
-            let after =
-                authorize(root, coordinator, prev.cut.target.clone(), certificate, deadline, clock.clone()).await?;
+            let after = authorize(
+                root,
+                coordinator,
+                prev.cut.target.clone(),
+                certificate,
+                deadline,
+                clock.clone(),
+            )
+            .await?;
             if !prev.unchanged_at(&after, selected.value.2) {
                 return Err(ReadFailure::Unavailable);
             }
-            (WorkerPointAuthorization::Coordinator(WorkerReadActorIdentity::from_context(&after)), after.observed)
+            (
+                WorkerPointAuthorization::Coordinator(WorkerReadActorIdentity::from_context(
+                    &after,
+                )),
+                after.observed,
+            )
         }
         PointActor::WorkerSelf(prev) => {
             let after = authorize_worker_self(
@@ -102,7 +133,14 @@ pub(crate) async fn read_worker_point(
             }
             if let WorkerPoint::Member(observation) = &selected.value.1 {
                 if after.cut.enrollment.worker_admission_domain_id.as_deref()
-                    != Some(observation.member.fence.identity.admission_domain_id.as_str())
+                    != Some(
+                        observation
+                            .member
+                            .fence
+                            .identity
+                            .admission_domain_id
+                            .as_str(),
+                    )
                 {
                     return Err(ReadFailure::PermissionDenied);
                 }
@@ -115,5 +153,10 @@ pub(crate) async fn read_worker_point(
     // invalidate the result even when the original observation is older.
     let publication = ReadPublication::new(deadline, reauthorized_at, deadline.absolute_deadline());
     publication.check(clock.as_ref())?;
-    Ok(WorkerAuthorizedPoint { revision: selected.value.0, point: selected.value.1, authorization, publication })
+    Ok(WorkerAuthorizedPoint {
+        revision: selected.value.0,
+        point: selected.value.1,
+        authorization,
+        publication,
+    })
 }

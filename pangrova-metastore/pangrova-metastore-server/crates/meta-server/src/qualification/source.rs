@@ -3,8 +3,8 @@ use meta_protocol::{
     command::{InstantValue, MetaScopeRoute},
     object::ImmutableObjectRef,
     rpc as wire,
-    source::qualification::InstallCatalogConfigQualification,
     source::policy::SourceScopePolicy,
+    source::qualification::InstallCatalogConfigQualification,
 };
 
 pub(super) fn frame_u16(out: &mut Vec<u8>, value: &[u8]) {

@@ -483,7 +483,8 @@ pub(crate) async fn prepare(
                     route: command.route.clone(),
                     selector: selector.clone(),
                     terminal: *terminal,
-                    purpose: meta_state_machine::source::JournalTransferReadPurpose::LiveOriginalOwner,
+                    purpose:
+                        meta_state_machine::source::JournalTransferReadPurpose::LiveOriginalOwner,
                 };
                 if !meta_state_machine::source::qualify_query_journal_start(
                     view,

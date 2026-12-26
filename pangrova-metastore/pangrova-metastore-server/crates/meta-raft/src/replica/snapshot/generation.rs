@@ -1,5 +1,5 @@
 //! Account for and reclaim inactive generations while holding the state owner's gate.
-use super::{err, ioerr, SnapshotOwner, RaftReplica};
+use super::{err, ioerr, RaftReplica, SnapshotOwner};
 use crate::replica::apply::Inner;
 use meta_protocol::{
     snapshot::SnapshotFamily,

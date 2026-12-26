@@ -196,10 +196,7 @@ pub struct RunningHost {
     peer_stop: Option<oneshot::Sender<()>>,
     peer_task: Option<JoinHandle<io::Result<()>>>,
     shutdown: Duration,
-    recovery: Option<(
-        Arc<meta_service::backup::RootBackupSupervisor>,
-        [u8; 32],
-    )>,
+    recovery: Option<(Arc<meta_service::backup::RootBackupSupervisor>, [u8; 32])>,
     witness_spool: Option<Arc<meta_service::backup::WitnessSpoolPool>>,
     recovery_operation: Duration,
     #[cfg(test)]

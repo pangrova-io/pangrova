@@ -22,8 +22,7 @@ pub(super) fn select_anchor(
     fence: &TaskWindowOwnerFence,
     batch: &mut AtomicBatch,
 ) -> io::Result<Option<AnchorState>> {
-    let anchor_key =
-        state::authoritative_anchor_key(g, &identity.execution_id).map_err(err)?;
+    let anchor_key = state::authoritative_anchor_key(g, &identity.execution_id).map_err(err)?;
     let Some(anchor_raw) = view.read(Family::State, &anchor_key).map_err(err)? else {
         // An execution may never have been acquired. A persisted owner index
         // or window for that execution still requires its primary anchor.

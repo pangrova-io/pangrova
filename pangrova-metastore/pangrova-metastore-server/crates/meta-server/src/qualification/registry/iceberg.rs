@@ -1,9 +1,9 @@
 //! Exercise the signed catalog and the real SourceAuthority listener. The
 //! bootstrap roster contains no managed namespaces or table bindings.
 use super::{
-    from_wire_time, hex, wire, wire_route, wire_time, AclCell, CatalogConfigProviderPolicy, Channel,
-    DirectRoleAssignments, GrantChildren, ImmutableObjectRef, InstantValue, OriginalGrant, RoleGrants,
-    SourceBootstrapCell, TenantMembership,
+    from_wire_time, hex, wire, wire_route, wire_time, AclCell, CatalogConfigProviderPolicy,
+    Channel, DirectRoleAssignments, GrantChildren, ImmutableObjectRef, InstantValue, OriginalGrant,
+    RoleGrants, SourceBootstrapCell, TenantMembership,
 };
 use meta_protocol::{
     command::MetaScopeRoute,
@@ -14,8 +14,10 @@ use meta_protocol::{
 };
 use sha2::{Digest, Sha256};
 use wire::{
-    read_managed_iceberg_catalog_request::Query, read_managed_iceberg_catalog_response::Result as Read,
-    source_authority_service_client::SourceAuthorityServiceClient, source_authority_unavailable::Reason,
+    read_managed_iceberg_catalog_request::Query,
+    read_managed_iceberg_catalog_response::Result as Read,
+    source_authority_service_client::SourceAuthorityServiceClient,
+    source_authority_unavailable::Reason,
 };
 
 const CATALOG: &str = "lake";
@@ -175,26 +177,34 @@ pub(super) async fn create_bindings(
     deadline: InstantValue,
 ) -> u64 {
     use wire::{
-        resolve_source_authority_response::Result as Resolved, source_authority_mutation_receipt::Outcome,
+        resolve_source_authority_response::Result as Resolved,
+        source_authority_mutation_receipt::Outcome,
         source_authority_mutation_request::Action as Request,
         source_authority_mutation_response::Result as Submitted,
     };
     let mut client = Client::new(channel.clone());
-    let namespaces = NAMESPACES.into_iter().rev().map(|name| Action::CreateNamespace {
-        namespace: name.into(),
-        properties: vec![],
-    });
-    let tables = table_names().into_iter().enumerate().rev().map(|(i, table)| {
-        let location = format!("/warehouse/lake/raw/{table}");
-        Action::CreateTable {
-            namespace: "raw".into(),
-            table,
-            table_uuid: [(i + 1) as u8; 16],
-            metadata_location: format!("{location}/metadata/00000.json"),
-            location,
-            format_version: 2,
-        }
-    });
+    let namespaces = NAMESPACES
+        .into_iter()
+        .rev()
+        .map(|name| Action::CreateNamespace {
+            namespace: name.into(),
+            properties: vec![],
+        });
+    let tables = table_names()
+        .into_iter()
+        .enumerate()
+        .rev()
+        .map(|(i, table)| {
+            let location = format!("/warehouse/lake/raw/{table}");
+            Action::CreateTable {
+                namespace: "raw".into(),
+                table,
+                table_uuid: [(i + 1) as u8; 16],
+                metadata_location: format!("{location}/metadata/00000.json"),
+                location,
+                format_version: 2,
+            }
+        });
     let mut last = 0;
     for (i, action) in namespaces.chain(tables).enumerate() {
         let operation_id = format!("managed-binding-{i}").into_bytes();
@@ -207,16 +217,23 @@ pub(super) async fn create_bindings(
             catalog_revision: 1,
             action: action.clone(),
         });
-        let digest =
-            SourceAuthorityCommand::intent_digest(&route.scope_id, &operation_id, deadline, &intent).unwrap();
+        let digest = SourceAuthorityCommand::intent_digest(
+            &route.scope_id,
+            &operation_id,
+            deadline,
+            &intent,
+        )
+        .unwrap();
         let request = wire::SourceAuthorityMutationRequest {
             route: Some(wire_route(route)),
             operation_id,
             absolute_deadline: Some(wire_time(deadline)),
             intent_sha256: digest.to_vec(),
-            action: Some(Request::ManagedIceberg(wire::ManagedIcebergOperationIntent {
-                canonical_original_body: intent.encode_body().unwrap(),
-            })),
+            action: Some(Request::ManagedIceberg(
+                wire::ManagedIcebergOperationIntent {
+                    canonical_original_body: intent.encode_body().unwrap(),
+                },
+            )),
         };
         let result = client
             .mutate_source_authority(request.clone())

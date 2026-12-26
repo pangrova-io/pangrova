@@ -1,13 +1,12 @@
 //! Authorize before touching local telemetry, then check publication again.
-use super::{WorkerRegistryService, WorkerSoftTelemetryStore, c, watch};
+use super::{c, watch, WorkerRegistryService, WorkerSoftTelemetryStore};
 use crate::codec::{invalid, required, route, time};
 use meta_protocol::{
-    rpc as wire, worker::WORKER_REGISTRY_SCOPE,
-    worker::telemetry::WorkerSoftTelemetryStamp,
+    rpc as wire, worker::telemetry::WorkerSoftTelemetryStamp, worker::WORKER_REGISTRY_SCOPE,
 };
 use meta_raft::replica::{
-    ReadFailure, TrustedReadClock, WorkerTelemetryReadAuthorization, check_publication,
-    ReadDeadline,
+    check_publication, ReadDeadline, ReadFailure, TrustedReadClock,
+    WorkerTelemetryReadAuthorization,
 };
 use std::sync::Mutex;
 use tonic::{Request, Response, Status};
@@ -77,12 +76,8 @@ impl WorkerRegistryService {
         let absolute = time(required(w.absolute_deadline, "deadline")?)?;
         let worker_id = w.worker_id;
         if worker_id.is_empty()
-            || meta_protocol::worker::registration_key_by_id(
-                1,
-                WORKER_REGISTRY_SCOPE,
-                &worker_id,
-            )
-            .is_err()
+            || meta_protocol::worker::registration_key_by_id(1, WORKER_REGISTRY_SCOPE, &worker_id)
+                .is_err()
         {
             return Err(invalid("invalid Worker identity"));
         }

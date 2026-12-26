@@ -2,9 +2,11 @@
 use super::{map_read, now, WorkerAuthorizedWatch, WorkerReadActorIdentity, WorkerWatchRequest};
 use crate::{
     replica::{
-        authority::selection::{authorize_live as authorize, exact_membership, short_deadline_until},
-        read::{with_verified_view, ReadFailure, TrustedReadClock},
+        authority::selection::{
+            authorize_live as authorize, exact_membership, short_deadline_until,
+        },
         read::deadline::ReadDeadline,
+        read::{with_verified_view, ReadFailure, TrustedReadClock},
         worker::view::SelectedWorkerScope,
         ReadPublication,
     },
@@ -26,7 +28,15 @@ pub(crate) async fn read_worker_watch(
     if request.route.scope_id != WORKER_REGISTRY_SCOPE || request.route != request.cursor.route {
         return Err(ReadFailure::StaleRoute);
     }
-    let before = authorize(root, coordinator, request.route.clone(), certificate, deadline, clock.clone()).await?;
+    let before = authorize(
+        root,
+        coordinator,
+        request.route.clone(),
+        certificate,
+        deadline,
+        clock.clone(),
+    )
+    .await?;
     if !verify_cursor(&WorkerReadActorIdentity::from_context(&before)) {
         return Err(ReadFailure::StaleRoute);
     }
@@ -42,7 +52,9 @@ pub(crate) async fn read_worker_watch(
             if observed < lookup.observed {
                 return Ok(Err(ReadFailure::Unavailable));
             }
-            if let Err(e) = exact_membership(selected, &lookup.cut.target_group, cluster, group, applied) {
+            if let Err(e) =
+                exact_membership(selected, &lookup.cut.target_group, cluster, group, applied)
+            {
                 return Ok(Err(e));
             }
             let scope = match SelectedWorkerScope::select(
@@ -51,7 +63,9 @@ pub(crate) async fn read_worker_watch(
                 Ok(scope) => scope,
                 Err(error) => return Ok(Err(error)),
             };
-            if applied.term != request.cursor.applied.term || applied.node_id != request.cursor.applied.node_id {
+            if applied.term != request.cursor.applied.term
+                || applied.node_id != request.cursor.applied.node_id
+            {
                 return Ok(Err(ReadFailure::StaleRoute));
             }
             let mut latest = observed;
@@ -60,7 +74,12 @@ pub(crate) async fn read_worker_watch(
                 Ok(s) => s,
                 Err(e) => return Ok(Err(map_read(&inner.db, e))),
             };
-            let page = match session.watch_page(&request.cursor, request.max_events, request.max_bytes, &mut trusted) {
+            let page = match session.watch_page(
+                &request.cursor,
+                request.max_events,
+                request.max_bytes,
+                &mut trusted,
+            ) {
                 Ok(v) => v,
                 Err(e) => return Ok(Err(map_read(&inner.db, e))),
             };
@@ -68,7 +87,15 @@ pub(crate) async fn read_worker_watch(
         },
     )
     .await?;
-    let after = authorize(root, coordinator, before.cut.target.clone(), certificate, deadline, clock.clone()).await?;
+    let after = authorize(
+        root,
+        coordinator,
+        before.cut.target.clone(),
+        certificate,
+        deadline,
+        clock.clone(),
+    )
+    .await?;
     if !before.unchanged_at(&after, selected.value.2) {
         return Err(ReadFailure::Unavailable);
     }

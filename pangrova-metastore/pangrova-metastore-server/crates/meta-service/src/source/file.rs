@@ -39,10 +39,8 @@ fn decode_file_query(
         }
         Q::FileSpaceByName(v) => {
             let t = space_type(v.space_type)?;
-            meta_protocol::source::file::file_space_name_key(
-                1, t, &v.catalog, &v.schema, &v.name,
-            )
-            .map_err(|_| invalid("exact file space name"))?;
+            meta_protocol::source::file::file_space_name_key(1, t, &v.catalog, &v.schema, &v.name)
+                .map_err(|_| invalid("exact file space name"))?;
             FileRegistryQuery::FileSpaceByName {
                 space_type: t,
                 catalog: v.catalog,

@@ -43,39 +43,67 @@ fn run_child() {
             assert_eq!(line, "finish\n");
             let _ = ack.send(());
         });
-        signals.drain(async {
-            announce("DRAIN_STARTED");
-            acknowledged.await.map_err(io::Error::other)?;
-            announce("DRAIN_JOINED");
-            Ok(())
-        }, tokio::time::Instant::now() + OUTER_BOUND).await.unwrap();
+        signals
+            .drain(
+                async {
+                    announce("DRAIN_STARTED");
+                    acknowledged.await.map_err(io::Error::other)?;
+                    announce("DRAIN_JOINED");
+                    Ok(())
+                },
+                tokio::time::Instant::now() + OUTER_BOUND,
+            )
+            .await
+            .unwrap();
     });
 }
 
 fn expect_marker(lines: &mpsc::Receiver<String>, marker: &str, until: Instant) {
     loop {
         // An exact test invocation can prefix the first marker with a libtest label.
-        let line = lines.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap();
-        if line.ends_with(marker) { return; }
-        assert!(!line.contains("DRAIN_"), "unexpected signal lifecycle marker: {line}");
+        let line = lines
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .unwrap();
+        if line.ends_with(marker) {
+            return;
+        }
+        assert!(
+            !line.contains("DRAIN_"),
+            "unexpected signal lifecycle marker: {line}"
+        );
     }
 }
 
 fn signal_child(child: &Child, signal: &str) {
-    let status = Command::new("kill").arg(signal).arg(child.id().to_string()).status().unwrap();
-    assert!(status.success(), "failed to signal the owned child: {status}");
+    let status = Command::new("kill")
+        .arg(signal)
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "failed to signal the owned child: {status}"
+    );
 }
 
 fn check_process(first: &str) {
     let (_, module) = module_path!().split_once("::").unwrap();
-    let mut child = ChildUnderTest(Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &format!("{module}::{TEST_NAME}"), "--nocapture"])
-        .env(CHILD_MODE, "1").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
+    let mut child = ChildUnderTest(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{module}::{TEST_NAME}"), "--nocapture"])
+            .env(CHILD_MODE, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let stdout = child.0.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
     let reader = std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
-            if tx.send(line.unwrap()).is_err() { break; }
+            if tx.send(line.unwrap()).is_err() {
+                break;
+            }
         }
     });
     let until = Instant::now() + OUTER_BOUND;
@@ -89,10 +117,24 @@ fn check_process(first: &str) {
     // Keep the original work unfinished across a bounded observation window.
     // Signal delivery may coalesce; it must never substitute for that work.
     let observe = Duration::from_millis(120).min(until.saturating_duration_since(Instant::now()));
-    assert!(matches!(rx.recv_timeout(observe), Err(mpsc::RecvTimeoutError::Timeout)),
-        "a repeated signal completed or abandoned the original drain");
-    assert!(child.0.try_wait().unwrap().is_none(), "child exited before drain was released");
-    child.0.stdin.take().unwrap().write_all(b"finish\n").unwrap();
+    assert!(
+        matches!(
+            rx.recv_timeout(observe),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "a repeated signal completed or abandoned the original drain"
+    );
+    assert!(
+        child.0.try_wait().unwrap().is_none(),
+        "child exited before drain was released"
+    );
+    child
+        .0
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"finish\n")
+        .unwrap();
     expect_marker(&rx, "DRAIN_JOINED", until);
     // The absolute bound applies to process termination as well as to its markers.
     loop {
@@ -100,7 +142,10 @@ fn check_process(first: &str) {
             assert!(status.success(), "owned child returned {status}");
             break;
         }
-        assert!(Instant::now() < until, "child announced completion but did not exit");
+        assert!(
+            Instant::now() < until,
+            "child announced completion but did not exit"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     reader.join().unwrap();
@@ -113,27 +158,43 @@ fn original_os_signals_drain_once() {
         run_child();
         return;
     }
-    for first in ["-INT", "-TERM"] { check_process(first); }
+    for first in ["-INT", "-TERM"] {
+        check_process(first);
+    }
 }
 
 #[tokio::test]
 async fn deadline_does_not_turn_unfinished_or_late_work_into_success() {
     let never_done = ShutdownSignals::install().unwrap();
     let end = tokio::time::Instant::now() + Duration::from_millis(20);
-    let timeout = never_done.drain(std::future::pending(), end).await.unwrap_err();
+    let timeout = never_done
+        .drain(std::future::pending(), end)
+        .await
+        .unwrap_err();
     assert_eq!(timeout.kind(), io::ErrorKind::TimedOut);
-    assert_eq!(timeout.to_string(), "actual process drain not confirmed before absolute deadline");
+    assert_eq!(
+        timeout.to_string(),
+        "actual process drain not confirmed before absolute deadline"
+    );
     let already_late = ShutdownSignals::install().unwrap();
     let end = tokio::time::Instant::now() - Duration::from_millis(1);
     let late = already_late.drain(async { Ok(()) }, end).await.unwrap_err();
     assert_eq!(late.kind(), io::ErrorKind::TimedOut);
-    assert_eq!(late.to_string(), "actual process drain completed beyond absolute deadline");
+    assert_eq!(
+        late.to_string(),
+        "actual process drain completed beyond absolute deadline"
+    );
 }
 
 #[tokio::test]
 async fn shutdown_error_is_returned_to_the_process_supervisor() {
     let signals = ShutdownSignals::install().unwrap();
-    let error = signals.drain(async { Err(io::Error::from(io::ErrorKind::BrokenPipe)) },
-        tokio::time::Instant::now() + OUTER_BOUND).await.unwrap_err();
+    let error = signals
+        .drain(
+            async { Err(io::Error::from(io::ErrorKind::BrokenPipe)) },
+            tokio::time::Instant::now() + OUTER_BOUND,
+        )
+        .await
+        .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
 }

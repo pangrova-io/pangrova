@@ -83,12 +83,9 @@ impl<R: CommittedPeerResolver> PeerService<R> {
             .ok_or_else(|| Status::deadline_exceeded("snapshot sender timeout"))?
             .min(self.recovery_timeout);
         let now = self.clock.now().map_err(peer_error)?;
-        let deadline = meta_raft::replica::ReadDeadline::start_recovery(
-            now,
-            wall_upper(now, left)?,
-            left,
-        )
-        .map_err(|_| Status::deadline_exceeded("snapshot ingress deadline"))?;
+        let deadline =
+            meta_raft::replica::ReadDeadline::start_recovery(now, wall_upper(now, left)?, left)
+                .map_err(|_| Status::deadline_exceeded("snapshot ingress deadline"))?;
         let context = TlsPeerContext {
             leaf,
             claim: ClaimedRoute::decode(required(header.route, "peer route presence")?)?,
@@ -98,10 +95,9 @@ impl<R: CommittedPeerResolver> PeerService<R> {
         let manifest_bytes =
             meta_protocol::storage::max_encoded_envelope_bytes(limits.max_manifest_bytes)
                 .map_err(|_| Status::internal("manifest bound overflow"))?;
-        let member_bytes = meta_protocol::storage::max_encoded_envelope_bytes(
-            limits.membership.max_payload_bytes,
-        )
-        .map_err(|_| Status::internal("stored membership bound overflow"))?;
+        let member_bytes =
+            meta_protocol::storage::max_encoded_envelope_bytes(limits.membership.max_payload_bytes)
+                .map_err(|_| Status::internal("stored membership bound overflow"))?;
         if header.canonical_snapshot_manifest.len() > manifest_bytes
             || header.canonical_stored_membership.len() > member_bytes
         {

@@ -1,16 +1,19 @@
 //! Process-local standard Tokio signal registration. Install once before
 //! opening listeners or Raft groups. Repeated signals do not submit a second
 //! shutdown or bypass the original finite drain deadline.
-use std::{future::Future,io};
-use tokio::{signal::unix::{signal,Signal,SignalKind},time::{Instant,timeout_at}};
+use std::{future::Future, io};
+use tokio::{
+    signal::unix::{signal, Signal, SignalKind},
+    time::{timeout_at, Instant},
+};
 
 pub struct ShutdownSignals {
     interrupt: Signal,
     terminate: Signal,
     metrics: Signal,
 }
-impl ShutdownSignals{
-    pub fn install()->io::Result<Self>{
+impl ShutdownSignals {
+    pub fn install() -> io::Result<Self> {
         Ok(Self {
             interrupt: signal(SignalKind::interrupt())?,
             terminate: signal(SignalKind::terminate())?,
@@ -26,14 +29,22 @@ impl ShutdownSignals{
                 Some(()) = self.metrics.recv() => report(),
             }
         };
-        received.ok_or_else(||io::Error::other("process shutdown signal stream closed"))
+        received.ok_or_else(|| io::Error::other("process shutdown signal stream closed"))
     }
-    pub async fn drain(self,shutdown:impl Future<Output=io::Result<()>>,end:Instant)->io::Result<()>{
-        let Self{mut interrupt,mut terminate,..}=self;
-        let join=timeout_at(end,shutdown);
+    pub async fn drain(
+        self,
+        shutdown: impl Future<Output = io::Result<()>>,
+        end: Instant,
+    ) -> io::Result<()> {
+        let Self {
+            mut interrupt,
+            mut terminate,
+            ..
+        } = self;
+        let join = timeout_at(end, shutdown);
         tokio::pin!(join);
-        loop{
-            tokio::select!{
+        loop {
+            tokio::select! {
                 biased;
                 result=&mut join=>{
                     let result=result.map_err(|_|io::Error::new(io::ErrorKind::TimedOut, "actual process drain not confirmed before absolute deadline"))?;

@@ -145,12 +145,10 @@ pub(super) fn live_complete_action(
 ) -> TaskWindowAction {
     let intervals: Vec<meta_protocol::task::window::TaskWindowInterval> = coverage
         .iter()
-        .map(
-            |value| meta_protocol::task::window::TaskWindowInterval {
-                start: value.start.unwrap(),
-                end: value.end.unwrap(),
-            },
-        )
+        .map(|value| meta_protocol::task::window::TaskWindowInterval {
+            start: value.start.unwrap(),
+            end: value.end.unwrap(),
+        })
         .collect();
     let bits = TaskWindowCoverage::from_intervals(&intervals).unwrap();
     let terminal = TaskWindowAttemptTerminal {

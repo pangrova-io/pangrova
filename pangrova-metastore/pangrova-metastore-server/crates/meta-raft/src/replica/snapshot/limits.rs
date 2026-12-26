@@ -1,8 +1,8 @@
 //! Physical admission limits for capture, staging, publication and archive verification.
 use super::{err, ioerr};
 use meta_protocol::{
-    index::DEPTH,
     index::pages::MAX_PAGE_BYTES,
+    index::DEPTH,
     receipt::archive::{
         retention::FEATURE_ARCHIVE,
         snapshot::{SnapshotArchiveBudget, MAX_HOT_PROOF_ROWS},
@@ -273,9 +273,8 @@ pub(super) fn require_configuration(
         .max(max_encoded_envelope_bytes(apply.max_receipt_bytes).map_err(ioerr)?);
     min_value = min_value.max(max_encoded_envelope_bytes(64 * 1024).map_err(ioerr)?);
     if worker_enabled {
-        min_value = min_value.max(
-            max_encoded_envelope_bytes(worker::MAX_WORKER_STATIC_PAYLOAD).map_err(ioerr)?,
-        );
+        min_value = min_value
+            .max(max_encoded_envelope_bytes(worker::MAX_WORKER_STATIC_PAYLOAD).map_err(ioerr)?);
     }
     if root_enabled {
         min_value = min_value
@@ -292,19 +291,13 @@ pub(super) fn require_configuration(
             );
     }
     if source_enabled {
-        min_value = min_value
-            .max(meta_protocol::source::policy::max_source_value_bytes().map_err(ioerr)?);
+        min_value =
+            min_value.max(meta_protocol::source::policy::max_source_value_bytes().map_err(ioerr)?);
     }
     if entry.supported_features & meta_protocol::task::window::FEATURE_TASK_WINDOW != 0 {
         min_value = min_value
-            .max(
-                meta_protocol::task::window::TaskWindowRoot::max_encoded_bytes()
-                    .map_err(ioerr)?,
-            )
-            .max(
-                meta_protocol::task::window::TaskWindowSlot::max_encoded_bytes()
-                    .map_err(ioerr)?,
-            );
+            .max(meta_protocol::task::window::TaskWindowRoot::max_encoded_bytes().map_err(ioerr)?)
+            .max(meta_protocol::task::window::TaskWindowSlot::max_encoded_bytes().map_err(ioerr)?);
     }
     let min_key = state::max_state_key_bytes()
         .max(if worker_enabled {
@@ -352,11 +345,10 @@ pub(super) fn require_configuration(
     let max_manifest = max_encoded_envelope_bytes(snapshot.max_manifest_bytes).map_err(ioerr)?;
     let select_bytes = selector_base_bytes(key, max_manifest.max(snapshot.max_value_bytes))
         .ok_or_else(|| err("snapshot selector budget overflow"))?;
-    let target_marker =
-        meta_protocol::group::provision::GroupBootstrapMarker::max_encoded_bytes()
-            .map_err(ioerr)?;
-    let floor_bound = meta_protocol::group::floor::GroupRecoveryFloor::max_encoded_bytes()
+    let target_marker = meta_protocol::group::provision::GroupBootstrapMarker::max_encoded_bytes()
         .map_err(ioerr)?;
+    let floor_bound =
+        meta_protocol::group::floor::GroupRecoveryFloor::max_encoded_bytes().map_err(ioerr)?;
     let membership =
         max_encoded_envelope_bytes(snapshot.membership.max_payload_bytes).map_err(ioerr)?;
     let floor_publish_bytes = key

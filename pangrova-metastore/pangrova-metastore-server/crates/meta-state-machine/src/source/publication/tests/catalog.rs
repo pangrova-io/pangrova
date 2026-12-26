@@ -4,9 +4,7 @@ use super::*;
 fn original_active_catalog_reserve_start_ack_verify_save_no_unknown_retry() {
     use meta_protocol::{
         object::ImmutableObjectTarget,
-        source::catalog::{
-            CatalogConfigActor, CatalogConfigTransfer, CatalogDraft, CatalogState,
-        },
+        source::catalog::{CatalogConfigActor, CatalogConfigTransfer, CatalogDraft, CatalogState},
         source::input::FrameTransferPhase,
     };
     let mut sec = OriginalSecurity::new();
@@ -138,15 +136,13 @@ fn original_active_catalog_reserve_start_ack_verify_save_no_unknown_retry() {
     let mut foreign = i.clone();
     foreign.owner.execution_id = "another-query".into();
     assert!(SourceIntent::Catalog(foreign).encode_body().is_err());
-    assert!(
-        CurrentDdlOwner {
-            identity: &owner,
-            anchor: &anchor,
-            execution_route: &execution
-        }
-        .require(&owner, &route, at(200))
-        .is_err()
-    );
+    assert!(CurrentDdlOwner {
+        identity: &owner,
+        anchor: &anchor,
+        execution_route: &execution
+    }
+    .require(&owner, &route, at(200))
+    .is_err());
     println!(
         "CATALOG_DDL_RESERVE_BODY={}\nCATALOG_DDL_RESERVE_OPERATION={}\nCATALOG_DDL_RESERVE_DIGEST={}\nCATALOG_DDL_STATEMENT={}\nCATALOG_DDL_SUBJECT={}",
         body.iter().map(|v| format!("{v:02x}")).collect::<String>(),
@@ -163,35 +159,24 @@ fn original_active_catalog_reserve_start_ack_verify_save_no_unknown_retry() {
     let target_bytes = reserved.canonical_target_bytes().unwrap();
 
     assert_eq!(
-        meta_protocol::object::ImmutableObjectTarget::decode(
-            &target_bytes,
-            4 * 1024 * 1024
-        )
-        .unwrap(),
+        meta_protocol::object::ImmutableObjectTarget::decode(&target_bytes, 4 * 1024 * 1024)
+            .unwrap(),
         draft.target
     );
     let mut trailing = target_bytes;
     trailing.push(0);
     assert!(
-        meta_protocol::object::ImmutableObjectTarget::decode(
-            &trailing,
-            4 * 1024 * 1024
-        )
-        .is_err()
+        meta_protocol::object::ImmutableObjectTarget::decode(&trailing, 4 * 1024 * 1024).is_err()
     );
     assert_eq!(reserved.canonical_acknowledged_ref_bytes().unwrap(), None);
     use meta_protocol::source::catalog::CatalogConfigReadPurpose::*;
     let policy_sha = policy.commitment().unwrap();
-    assert!(
-        reserved
-            .require_read_purpose(&i, policy_sha, [26; 32], LiveOriginalDdl)
-            .is_ok()
-    );
-    assert!(
-        reserved
-            .require_read_purpose(&i, policy_sha, [26; 32], OriginalStartedCustody)
-            .is_err()
-    );
+    assert!(reserved
+        .require_read_purpose(&i, policy_sha, [26; 32], LiveOriginalDdl)
+        .is_ok());
+    assert!(reserved
+        .require_read_purpose(&i, policy_sha, [26; 32], OriginalStartedCustody)
+        .is_err());
     i.action = CatalogMutation::Start {
         draft: draft.clone(),
         actor: actor.clone(),
@@ -209,36 +194,24 @@ fn original_active_catalog_reserve_start_ack_verify_save_no_unknown_retry() {
     assert!(CatalogCell::ConfigTransfer(forged).encode(11).is_err());
     let mut future_leader = started.clone();
     future_leader.reserved_at.term += 1;
-    assert!(
-        CatalogCell::ConfigTransfer(future_leader)
-            .encode(11)
-            .is_err()
-    );
-    assert!(
-        reserved
-            .require_read_purpose(&i, policy_sha, [26; 32], LiveOriginalDdl)
-            .is_ok()
-    );
-    assert!(
-        reserved
-            .require_read_purpose(&i, policy_sha, [26; 32], OriginalStartedCustody)
-            .is_err()
-    );
-    assert!(
-        started
-            .require_read_purpose(&i, policy_sha, [26; 32], OriginalStartedCustody)
-            .is_ok()
-    );
-    assert!(
-        started
-            .require_read_purpose(&i, policy_sha, [26; 32], LiveOriginalDdl)
-            .is_ok()
-    );
-    assert!(
-        started
-            .require_read_purpose(&i, policy_sha, [27; 32], OriginalStartedCustody)
-            .is_err()
-    );
+    assert!(CatalogCell::ConfigTransfer(future_leader)
+        .encode(11)
+        .is_err());
+    assert!(reserved
+        .require_read_purpose(&i, policy_sha, [26; 32], LiveOriginalDdl)
+        .is_ok());
+    assert!(reserved
+        .require_read_purpose(&i, policy_sha, [26; 32], OriginalStartedCustody)
+        .is_err());
+    assert!(started
+        .require_read_purpose(&i, policy_sha, [26; 32], OriginalStartedCustody)
+        .is_ok());
+    assert!(started
+        .require_read_purpose(&i, policy_sha, [26; 32], LiveOriginalDdl)
+        .is_ok());
+    assert!(started
+        .require_read_purpose(&i, policy_sha, [27; 32], OriginalStartedCustody)
+        .is_err());
     let mut foreign_read = i.clone();
     foreign_read.action = CatalogMutation::Start {
         draft: draft.clone(),
@@ -247,40 +220,30 @@ fn original_active_catalog_reserve_start_ack_verify_save_no_unknown_retry() {
             enrollment_revision: 3,
         },
     };
-    assert!(
-        started
-            .require_read_purpose(&foreign_read, policy_sha, [26; 32], OriginalStartedCustody)
-            .is_err()
-    );
+    assert!(started
+        .require_read_purpose(&foreign_read, policy_sha, [26; 32], OriginalStartedCustody)
+        .is_err());
     let mut other = i.clone();
     other.owner.fence += 1;
-    assert!(
-        started
-            .require_read_purpose(&other, policy_sha, [26; 32], OriginalStartedCustody)
-            .is_err()
-    );
+    assert!(started
+        .require_read_purpose(&other, policy_sha, [26; 32], OriginalStartedCustody)
+        .is_err());
     let mut coordinator_read = i.clone();
     coordinator_read.action = CatalogMutation::Reserve(draft.clone());
-    assert!(
-        started
-            .require_read_purpose(&foreign_read, policy_sha, [26; 32], LiveOriginalDdl)
-            .is_err()
-    );
-    assert!(
-        started
-            .require_read_purpose(&coordinator_read, policy_sha, [26; 32], LiveOriginalDdl)
-            .is_ok()
-    );
-    assert!(
-        started
-            .require_read_purpose(
-                &coordinator_read,
-                policy_sha,
-                [26; 32],
-                OriginalStartedCustody
-            )
-            .is_err()
-    );
+    assert!(started
+        .require_read_purpose(&foreign_read, policy_sha, [26; 32], LiveOriginalDdl)
+        .is_err());
+    assert!(started
+        .require_read_purpose(&coordinator_read, policy_sha, [26; 32], LiveOriginalDdl)
+        .is_ok());
+    assert!(started
+        .require_read_purpose(
+            &coordinator_read,
+            policy_sha,
+            [26; 32],
+            OriginalStartedCustody
+        )
+        .is_err());
     let FrameTransferPhase::Started {
         start_sha256: start,
     } = started.phase
@@ -349,35 +312,24 @@ fn original_active_catalog_reserve_start_ack_verify_save_no_unknown_retry() {
     );
     let mut trailing = ref_bytes;
     trailing.push(0);
-    assert!(
-        meta_protocol::object::ImmutableObjectRef::decode(&trailing, 4 * 1024 * 1024)
-            .is_err()
-    );
-    assert!(
-        acked
-            .require_read_purpose(&i, policy_sha, [26; 32], OriginalStartedCustody)
-            .is_err()
-    ); // mutation ACK is not read intent
+    assert!(meta_protocol::object::ImmutableObjectRef::decode(&trailing, 4 * 1024 * 1024).is_err());
+    assert!(acked
+        .require_read_purpose(&i, policy_sha, [26; 32], OriginalStartedCustody)
+        .is_err()); // mutation ACK is not read intent
     let mut read = i.clone();
     read.action = CatalogMutation::Start {
         draft: draft.clone(),
         actor: actor.clone(),
     };
-    assert!(
-        acked
-            .require_read_purpose(&read, policy_sha, [26; 32], OriginalStartedCustody)
-            .is_ok()
-    );
-    assert!(
-        acked
-            .require_read_purpose(&foreign_read, policy_sha, [26; 32], LiveOriginalDdl)
-            .is_ok()
-    );
-    assert!(
-        acked
-            .require_read_purpose(&foreign_read, policy_sha, [26; 32], OriginalStartedCustody)
-            .is_err()
-    );
+    assert!(acked
+        .require_read_purpose(&read, policy_sha, [26; 32], OriginalStartedCustody)
+        .is_ok());
+    assert!(acked
+        .require_read_purpose(&foreign_read, policy_sha, [26; 32], LiveOriginalDdl)
+        .is_ok());
+    assert!(acked
+        .require_read_purpose(&foreign_read, policy_sha, [26; 32], OriginalStartedCustody)
+        .is_err());
     let mut wrong_version = exact.clone();
     wrong_version.version_id = "different-provider-version".into();
     i.action = CatalogMutation::Verify {
@@ -414,16 +366,12 @@ fn original_active_catalog_reserve_start_ack_verify_save_no_unknown_retry() {
     let CatalogCell::ConfigTransfer(verified) = &cells[0] else {
         panic!()
     };
-    assert!(
-        verified
-            .require_read_purpose(&read, policy_sha, [26; 32], OriginalStartedCustody)
-            .is_ok()
-    );
-    assert!(
-        verified
-            .require_read_purpose(&foreign_read, policy_sha, [26; 32], LiveOriginalDdl)
-            .is_ok()
-    );
+    assert!(verified
+        .require_read_purpose(&read, policy_sha, [26; 32], OriginalStartedCustody)
+        .is_ok());
+    assert!(verified
+        .require_read_purpose(&foreign_read, policy_sha, [26; 32], LiveOriginalDdl)
+        .is_ok());
     i.action = CatalogMutation::Save(draft.clone());
     print_wire("SAVE", &i);
     let (cells, delete, entered, saved) = plan(&i, Some(verified), None, None).unwrap();

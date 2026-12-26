@@ -11,9 +11,7 @@ fn original_task_registration_plan_is_exact_idempotent_and_rejects_conflicts() {
             CurrentSourceTask, CurrentTaskRegistration, OriginalSourceTask, OriginalSourceTaskPlan,
             SourceTaskAction, SourceTaskIntent, TaskFrameRole,
         },
-        worker::{
-            WorkerFence, WorkerIdentity, WorkerLifecycle, WorkerMember, WorkerRegistration,
-        },
+        worker::{WorkerFence, WorkerIdentity, WorkerLifecycle, WorkerMember, WorkerRegistration},
     };
     let auth = OriginalSecurity::new();
     let roles = [&auth.writer_grants];

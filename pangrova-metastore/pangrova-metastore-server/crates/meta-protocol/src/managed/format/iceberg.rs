@@ -1,8 +1,12 @@
 //! Iceberg current metadata location and its accepted SDK publication.
-use crate::{index::Hash, object::ImmutableObjectRef, storage::{CodecError, Cursor}};
 use super::{
     digest, hash, nonzero, optional_hash, read_optional_hash, FormatMembership, ManagedFormat,
     ManagedFormatIdentity, MAX_NATIVE_METADATA_BYTES,
+};
+use crate::{
+    index::Hash,
+    object::ImmutableObjectRef,
+    storage::{CodecError, Cursor},
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -16,7 +20,11 @@ pub struct IcebergAccepted {
 }
 
 impl IcebergAccepted {
-    pub(super) fn append(&self, p: &mut Vec<u8>, identity: &ManagedFormatIdentity) -> Result<(), CodecError> {
+    pub(super) fn append(
+        &self,
+        p: &mut Vec<u8>,
+        identity: &ManagedFormatIdentity,
+    ) -> Result<(), CodecError> {
         nonzero(&self.fingerprint)?;
         nonzero(&self.declaration_sha256)?;
         if self.snapshot_id == 0
@@ -26,18 +34,22 @@ impl IcebergAccepted {
             || (self.sequence_number == 1) != self.parent_fingerprint.is_none()
             || self.parent_fingerprint == Some(self.fingerprint)
         {
-            return Err(CodecError::Inconsistent)
+            return Err(CodecError::Inconsistent);
         }
         p.extend(self.fingerprint);
         optional_hash(p, self.parent_fingerprint)?;
         p.extend(self.snapshot_id.to_be_bytes());
         p.extend(self.sequence_number.to_be_bytes());
-        self.membership.append(p, identity, ManagedFormat::Iceberg, self.fingerprint)?;
+        self.membership
+            .append(p, identity, ManagedFormat::Iceberg, self.fingerprint)?;
         p.extend(self.declaration_sha256);
         Ok(())
     }
 
-    pub(super) fn read(r: &mut Cursor<'_>, identity: &ManagedFormatIdentity) -> Result<Self, CodecError> {
+    pub(super) fn read(
+        r: &mut Cursor<'_>,
+        identity: &ManagedFormatIdentity,
+    ) -> Result<Self, CodecError> {
         let fingerprint = hash(r)?;
         let v = Self {
             fingerprint,
@@ -45,7 +57,7 @@ impl IcebergAccepted {
             snapshot_id: r.u64()?,
             sequence_number: r.u64()?,
             membership: FormatMembership::read(r, identity, ManagedFormat::Iceberg, fingerprint)?,
-            declaration_sha256: hash(r)?
+            declaration_sha256: hash(r)?,
         };
         v.append(&mut Vec::new(), identity)?;
         Ok(v)
@@ -68,16 +80,18 @@ impl IcebergHead {
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         self.identity.append(p)?;
         if self.head_revision == 0 || self.head_revision > i64::MAX as u64 {
-            return Err(CodecError::Bounds)
+            return Err(CodecError::Bounds);
         }
         nonzero(&self.declaration_sha256)?;
-        self.identity.require_original_object(&self.metadata, MAX_NATIVE_METADATA_BYTES)?;
+        self.identity
+            .require_original_object(&self.metadata, MAX_NATIVE_METADATA_BYTES)?;
         p.extend(self.head_revision.to_be_bytes());
         self.metadata.append(p, MAX_NATIVE_METADATA_BYTES)?;
         match &self.previous_metadata {
             None => p.push(0),
             Some(previous) => {
-                self.identity.require_original_object(previous, MAX_NATIVE_METADATA_BYTES)?;
+                self.identity
+                    .require_original_object(previous, MAX_NATIVE_METADATA_BYTES)?;
                 // Both are original members of this table. An Iceberg catalog pointer stores the URI,
                 // so a new provider version at the same object key is not a new metadata location.
                 if previous.object_key == self.metadata.object_key {
@@ -93,7 +107,7 @@ impl IcebergHead {
                 if self.previous_metadata.is_none()
                     || accepted.declaration_sha256 != self.declaration_sha256
                 {
-                    return Err(CodecError::Inconsistent)
+                    return Err(CodecError::Inconsistent);
                 }
                 p.push(1);
                 accepted.append(p, &self.identity)?;
@@ -110,12 +124,12 @@ impl IcebergHead {
         let previous_metadata = match r.u8()? {
             0 => None,
             1 => Some(ImmutableObjectRef::read(r, MAX_NATIVE_METADATA_BYTES)?),
-            _ => return Err(CodecError::Kind)
+            _ => return Err(CodecError::Kind),
         };
         let accepted = match r.u8()? {
             0 => None,
             1 => Some(IcebergAccepted::read(r, &identity)?),
-            _ => return Err(CodecError::Kind)
+            _ => return Err(CodecError::Kind),
         };
         let v = Self {
             identity,
@@ -123,7 +137,7 @@ impl IcebergHead {
             metadata,
             previous_metadata,
             accepted,
-            declaration_sha256: hash(r)?
+            declaration_sha256: hash(r)?,
         };
         v.append(&mut Vec::new())?;
         Ok(v)
@@ -136,27 +150,40 @@ impl IcebergHead {
     }
     /// Original private SDK-proven ordinary append. Actual selected verified
     /// preparation must already have been produced by original stage owner.
-    pub fn publish(&self, expected_head: Hash, base: &ImmutableObjectRef, next: ImmutableObjectRef, accepted: IcebergAccepted) -> Result<Self, CodecError> {
+    pub fn publish(
+        &self,
+        expected_head: Hash,
+        base: &ImmutableObjectRef,
+        next: ImmutableObjectRef,
+        accepted: IcebergAccepted,
+    ) -> Result<Self, CodecError> {
         if self.commitment()? != expected_head
             || base != &self.metadata
             || accepted.declaration_sha256 != self.declaration_sha256
         {
-            return Err(CodecError::Inconsistent)
+            return Err(CodecError::Inconsistent);
         }
         let prior = self.accepted.as_ref();
-        if accepted.parent_fingerprint != prior.map(|p|p.fingerprint)
-            || accepted.sequence_number != prior.map_or(0, |p| p.sequence_number).checked_add(1).ok_or(CodecError::Bounds)?
-            || prior.is_some_and(|p|p.snapshot_id == accepted.snapshot_id)
+        if accepted.parent_fingerprint != prior.map(|p| p.fingerprint)
+            || accepted.sequence_number
+                != prior
+                    .map_or(0, |p| p.sequence_number)
+                    .checked_add(1)
+                    .ok_or(CodecError::Bounds)?
+            || prior.is_some_and(|p| p.snapshot_id == accepted.snapshot_id)
         {
-            return Err(CodecError::Inconsistent)
+            return Err(CodecError::Inconsistent);
         }
         let v = Self {
             identity: self.identity.clone(),
-            head_revision: self.head_revision.checked_add(1).ok_or(CodecError::Bounds)?,
+            head_revision: self
+                .head_revision
+                .checked_add(1)
+                .ok_or(CodecError::Bounds)?,
             metadata: next,
             previous_metadata: Some(base.clone()),
             declaration_sha256: self.declaration_sha256,
-            accepted: Some(accepted)
+            accepted: Some(accepted),
         };
         v.append(&mut Vec::new())?;
         Ok(v)

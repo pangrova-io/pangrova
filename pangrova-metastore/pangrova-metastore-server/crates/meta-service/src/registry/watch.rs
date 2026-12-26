@@ -1,9 +1,7 @@
 //! Shared catalog and Worker read positions and one-use continuation cleanup.
 use crate::codec::{wire_log, wire_route, wire_time};
 use meta_protocol::{rpc as wire, watch::WatchPosition};
-use meta_raft::replica::{
-    ReadFailure, TrustedReadClock, WorkerReadRevision, ReadDeadline,
-};
+use meta_raft::replica::{ReadDeadline, ReadFailure, TrustedReadClock, WorkerReadRevision};
 use std::collections::BTreeMap;
 
 /// Reapers and request handlers release the same retained resources. A bad
@@ -47,15 +45,25 @@ mod tests {
     struct Clock(Option<InstantValue>);
     impl TrustedReadClock for Clock {
         fn now(&self) -> std::io::Result<InstantValue> {
-            self.0.ok_or_else(|| std::io::Error::other("clock unavailable"))
+            self.0
+                .ok_or_else(|| std::io::Error::other("clock unavailable"))
         }
     }
 
     #[test]
     fn session_cleanup_releases_capacity_and_rejects_an_untrusted_sample() {
-        let at = |epoch_second| InstantValue { epoch_second, nano: 0 };
+        let at = |epoch_second| InstantValue {
+            epoch_second,
+            nano: 0,
+        };
         let slots = Semaphore::new(2);
-        for bad in [None, Some(InstantValue { epoch_second: 2, nano: 1 })] {
+        for bad in [
+            None,
+            Some(InstantValue {
+                epoch_second: 2,
+                nano: 1,
+            }),
+        ] {
             let mut sessions = BTreeMap::new();
             for (key, end) in [([1; 32], 2), ([2; 32], 3)] {
                 let deadline = ReadDeadline::start(at(1), at(end)).unwrap();

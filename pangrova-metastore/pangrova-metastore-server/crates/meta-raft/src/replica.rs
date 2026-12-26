@@ -67,11 +67,11 @@ pub(crate) mod task {
 pub(crate) mod worker {
     pub(crate) mod mutation;
     pub(crate) mod peer;
-    pub(super) mod view;
     pub(crate) mod registry;
     pub(crate) mod telemetry;
     #[cfg(test)]
     pub(super) mod tests;
+    pub(super) mod view;
 }
 pub(crate) mod read;
 pub(crate) mod snapshot;
@@ -159,16 +159,16 @@ pub use worker::mutation::WorkerOperationStatus;
 pub use worker::peer::{
     WorkerPeerIdentityObservation, WorkerPrivatePeerRequest, WorkerTelemetryRequest,
 };
-pub use worker::view::{
-    WorkerListLimits, WorkerObservation, WorkerPage, WorkerPoint, WorkerReadRevision,
-    WorkerWatchPage,
-};
 pub use worker::registry::{
     WorkerAuthorizedPoint, WorkerAuthorizedWatch, WorkerListRequest, WorkerListSession,
     WorkerPointAuthorization, WorkerPointRequest, WorkerReadActorIdentity, WorkerRegistryPage,
     WorkerWatchRequest,
 };
 pub use worker::telemetry::{WorkerTelemetryReadAuthorization, WorkerTelemetryReadMember};
+pub use worker::view::{
+    WorkerListLimits, WorkerObservation, WorkerPage, WorkerPoint, WorkerReadRevision,
+    WorkerWatchPage,
+};
 
 pub use root::scope::{RootScopeRecoveryState, RootScopeStatus};
 pub use root::snapshot_slot::{

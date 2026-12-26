@@ -12,10 +12,10 @@ use crate::{
     runtime::{self, RootStart},
 };
 use meta_protocol::{
-    root::bootstrap::{RootBootstrapManifest, VerifiedRootBootstrap},
     command::{InstantValue, MetaScopeRoute},
     object::ObjectProvider,
     receipt::archive::transfer::ArchiveNamespace,
+    root::bootstrap::{RootBootstrapManifest, VerifiedRootBootstrap},
     root::directory::{
         DirectoryBudget, GroupDescriptor, ReplicaNode, RootActorEnrollment, RootActorRole,
         ROOT_DIRECTORY_SCOPE,
@@ -185,7 +185,7 @@ impl ProviderStub {
         *self.root_addr.lock().unwrap() = address;
     }
 
-    async fn authority(&self) -> Result<wire::meta_backup_operation_authority_service_client::MetaBackupOperationAuthorityServiceClient<Channel>, Status> {
+    async fn authority(&self) -> Result<wire::meta_backup_operation_authority_service_client::MetaBackupOperationAuthorityServiceClient<Channel>, Status>{
         let address = *self.root_addr.lock().unwrap();
         let tls = ClientTlsConfig::new()
             .domain_name("127.0.0.1")
@@ -282,12 +282,13 @@ async fn start_provider(
     };
     let provider_listener = TcpListener::bind(provider_addr).await.unwrap();
     let connections = counters.connections;
-    let incoming = tokio_stream::StreamExt::map(TcpListenerStream::new(provider_listener), move |stream| {
-        if stream.is_ok() {
-            connections.fetch_add(1, Ordering::AcqRel);
-        }
-        stream
-    });
+    let incoming =
+        tokio_stream::StreamExt::map(TcpListenerStream::new(provider_listener), move |stream| {
+            if stream.is_ok() {
+                connections.fetch_add(1, Ordering::AcqRel);
+            }
+            stream
+        });
     let provider_dir = dir;
     let (provider_stop, provider_stopped) = tokio::sync::oneshot::channel::<()>();
     let service = provider.clone();
@@ -309,12 +310,9 @@ async fn start_provider(
                     service,
                 ),
             )
-            .serve_with_incoming_shutdown(
-                incoming,
-                async move {
-                    let _ = provider_stopped.await;
-                },
-            )
+            .serve_with_incoming_shutdown(incoming, async move {
+                let _ = provider_stopped.await;
+            })
             .await
             .unwrap();
     });
@@ -343,7 +341,12 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
             .await?;
         let now = self.clock.now().unwrap();
         let available = shift(now, 3600);
-        let requested = from_wire_time(req.claim.as_ref().and_then(|c| c.required_through.as_ref()).ok_or_else(|| Status::invalid_argument("claim horizon"))?);
+        let requested = from_wire_time(
+            req.claim
+                .as_ref()
+                .and_then(|c| c.required_through.as_ref())
+                .ok_or_else(|| Status::invalid_argument("claim horizon"))?,
+        );
         if available < requested || requested <= now {
             return Err(Status::permission_denied("provider protection horizon"));
         }
@@ -382,7 +385,10 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
             .map_err(|_| Status::invalid_argument("target size"))?;
         let mut data = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
         while let Some(frame) = stream.message().await? {
-            match frame.value.ok_or_else(|| Status::invalid_argument("empty frame"))? {
+            match frame
+                .value
+                .ok_or_else(|| Status::invalid_argument("empty frame"))?
+            {
                 wire::meta_backup_put_frame::Value::Chunk(chunk) => {
                     if chunk.offset != Some(data.len() as u64)
                         || chunk.data.is_empty()
@@ -430,7 +436,11 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
                 )),
             };
             assert_eq!(
-                client.read_current_backup_authority(invalid).await.unwrap_err().code(),
+                client
+                    .read_current_backup_authority(invalid)
+                    .await
+                    .unwrap_err()
+                    .code(),
                 tonic::Code::PermissionDenied
             );
             let mut changed = request.clone();
@@ -448,10 +458,15 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
             let receipt = admitted.admission.as_ref().unwrap();
             assert_eq!(receipt.claim_id, request.claim_id);
             assert_eq!(receipt.provider_certificate_sha256, self.provider_leaf);
-            assert_eq!(receipt.provider_enrollment_revision, request.provider_enrollment_revision);
+            assert_eq!(
+                receipt.provider_enrollment_revision,
+                request.provider_enrollment_revision
+            );
             assert_eq!(receipt.started_at, header.started_at);
-            assert!(receipt.admitted_at.as_ref().unwrap().index.unwrap()
-                    > receipt.started_at.as_ref().unwrap().index.unwrap());
+            assert!(
+                receipt.admitted_at.as_ref().unwrap().index.unwrap()
+                    > receipt.started_at.as_ref().unwrap().index.unwrap()
+            );
             // The same exact bytes cannot grant a second physical PUT.
             assert_eq!(
                 client.admit_backup_put(request).await.unwrap_err().code(),
@@ -506,7 +521,9 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
             self.fail_next_verify.swap(false, Ordering::AcqRel)
         };
         if injected {
-            return Err(Status::unavailable("simulated provider verification outage"));
+            return Err(Status::unavailable(
+                "simulated provider verification outage",
+            ));
         }
         let object = req
             .original
@@ -533,8 +550,7 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
         }))
     }
 
-    type ReadExactBackupRangeStream =
-        ReceiverStream<Result<wire::MetaBackupReadFrame, Status>>;
+    type ReadExactBackupRangeStream = ReceiverStream<Result<wire::MetaBackupReadFrame, Status>>;
 
     async fn read_exact_backup_range(
         &self,
@@ -562,9 +578,7 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
         self.authorized_read_calls.fetch_add(1, Ordering::AcqRel);
         if req.offset.unwrap_or(0) == 0
             && req.length == Some(1)
-            && self
-                .fail_next_retention_read
-                .swap(false, Ordering::AcqRel)
+            && self.fail_next_retention_read.swap(false, Ordering::AcqRel)
         {
             return Err(Status::unavailable(
                 "simulated provider retention read outage",
@@ -590,7 +604,9 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
             }
             let start = usize::try_from(offset).map_err(|_| Status::invalid_argument("offset"))?;
             let end = start
-                .checked_add(usize::try_from(length).map_err(|_| Status::invalid_argument("length"))?)
+                .checked_add(
+                    usize::try_from(length).map_err(|_| Status::invalid_argument("length"))?,
+                )
                 .ok_or_else(|| Status::invalid_argument("range overflow"))?;
             obj.bytes
                 .get(start..end)
@@ -637,28 +653,33 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
         Ok(Response::new(ReceiverStream::new(rx)))
     }
 
-    type ReadCapturedArchiveRangeStream =
-        ReceiverStream<Result<wire::MetaBackupReadFrame, Status>>;
+    type ReadCapturedArchiveRangeStream = ReceiverStream<Result<wire::MetaBackupReadFrame, Status>>;
 
     async fn read_captured_archive_range(
         &self,
         _request: Request<tonic::Streaming<wire::MetaBackupCapturedReadFrame>>,
     ) -> Result<Response<Self::ReadCapturedArchiveRangeStream>, Status> {
-        Err(Status::unimplemented("qualification captures no archive member"))
+        Err(Status::unimplemented(
+            "qualification captures no archive member",
+        ))
     }
 
     async fn extend_exact_coverage_retention(
         &self,
         _request: Request<wire::MetaCoverageExtensionStart>,
     ) -> Result<Response<wire::MetaCoverageExtensionAck>, Status> {
-        Err(Status::unimplemented("qualification extends no archive retention"))
+        Err(Status::unimplemented(
+            "qualification extends no archive retention",
+        ))
     }
 
     async fn reconcile_exact_coverage_retention(
         &self,
         _request: Request<wire::MetaCoverageExtensionReconcile>,
     ) -> Result<Response<wire::MetaCoverageExtensionReconciled>, Status> {
-        Err(Status::unimplemented("qualification reconciles no archive retention"))
+        Err(Status::unimplemented(
+            "qualification reconciles no archive retention",
+        ))
     }
 }
 
@@ -767,7 +788,9 @@ async fn acquire_root_anchor(
             operation_id: Some(b"acquire-root".to_vec()),
             absolute_deadline: Some(wire_deadline(clock, 30)),
             action: Some(wire::root_recovery_mutation_request::Action::Acquire(
-                wire::RootAcquireRecoveryAnchor { lease_millis: Some(300_000) },
+                wire::RootAcquireRecoveryAnchor {
+                    lease_millis: Some(300_000),
+                },
             )),
             original_admin_certificate_sha256: Some(admin_leaf.to_vec()),
             original_admin_enrollment_revision: Some(admin_rev),
@@ -927,14 +950,8 @@ fn build_root_genesis(
     let mut signed_manifest = manifest_body.clone();
     signed_manifest.extend(pki::sign_operator(dir, &manifest_body));
     let verified = Arc::new(
-        VerifiedRootBootstrap::verify(
-            &signed_manifest,
-            &operator_pub,
-            operator_pin,
-            crypto,
-            base,
-        )
-        .unwrap(),
+        VerifiedRootBootstrap::verify(&signed_manifest, &operator_pub, operator_pin, crypto, base)
+            .unwrap(),
     );
     (command, verified)
 }
@@ -955,8 +972,16 @@ async fn start_bootstrap_root_node(
     clock: Arc<dyn TrustedReadClock>,
     crypto: Arc<rustls::crypto::CryptoProvider>,
 ) -> std::io::Result<runtime::BootstrappingHost> {
-    let validated = root_config_node(dir.as_path(), node, storage_name, peer, user, provider, provider_leaf)
-        .validate()?;
+    let validated = root_config_node(
+        dir.as_path(),
+        node,
+        storage_name,
+        peer,
+        user,
+        provider,
+        provider_leaf,
+    )
+    .validate()?;
     runtime::start_root(
         validated,
         mode,

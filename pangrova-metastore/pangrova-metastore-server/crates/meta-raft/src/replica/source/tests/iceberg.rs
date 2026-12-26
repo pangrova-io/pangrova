@@ -2,31 +2,34 @@
 //! managed Iceberg namespace/table pointer CAS. The fixture writes only
 //! controlled test setup rows; each action runs through the actual signed
 //! SourceAuthority command and selected view.
-use crate::replica::{physical_identity, ApplyLimits, SnapshotRuntimeLimits, RaftReplica};
-use crate::replica::execution::tests::{QualifiedExecutionFixture, empty_evidence, qualify_execution_domain, qualify_execution_domain_replicated};
+use crate::replica::execution::tests::{
+    empty_evidence, qualify_execution_domain, qualify_execution_domain_replicated,
+    QualifiedExecutionFixture,
+};
 use crate::replica::root::recovery::tests as root;
+use crate::replica::{physical_identity, ApplyLimits, RaftReplica, SnapshotRuntimeLimits};
 use meta_protocol::{
     command::{InstantValue, MetaScopeRoute, TypedCommand, TypedResponse},
-    storage::entry::EntryLimits,
-    object::{ImmutableObjectRef, ObjectProvider},
     managed::format::ManagedNativeAuthority,
     managed::iceberg::{
         ManagedIcebergCatalogAction, ManagedIcebergCatalogIntent, ManagedIcebergCatalogQuery,
     },
+    object::{ImmutableObjectRef, ObjectProvider},
     root::directory::{
         RootActorEnrollment, RootActorProcess, RootActorRole, SECURITY_SOURCE_PUBLICATION_SCOPE,
     },
     snapshot::SnapshotLimits,
     source::acl::{AclCell, OriginalGrant, RoleGrants},
     source::catalog::{
-        CatalogCell, CatalogDescriptor, CatalogState, CatalogType, DeploymentUse, catalog_current_key,
-        catalog_revision_key,
+        catalog_current_key, catalog_revision_key, CatalogCell, CatalogDescriptor, CatalogState,
+        CatalogType, DeploymentUse,
     },
     source::publication::{
-        SourceAuthorityCommand, SourceIntent, SourceOutcome, SourceAuthorityRejection,
+        SourceAuthorityCommand, SourceAuthorityRejection, SourceIntent, SourceOutcome,
     },
     source::transport::SourceTransportActor,
     state::{self, GroupPlacementIdentity},
+    storage::entry::EntryLimits,
     storage::{MembershipLimits, PersistedLogId, PersistedStoredMembership},
 };
 use meta_storage::{AtomicBatch, BatchLimits, CommitOutcome, Family, GroupDb, GroupDirectory};
@@ -43,7 +46,10 @@ use std::{
 static ID: AtomicU64 = AtomicU64::new(1);
 
 fn t(epoch_second: i64) -> InstantValue {
-    InstantValue { epoch_second, nano: 0 }
+    InstantValue {
+        epoch_second,
+        nano: 0,
+    }
 }
 
 fn sha(bytes: &[u8]) -> [u8; 32] {
@@ -68,10 +74,8 @@ fn value(db: &GroupDb, family: Family, key: &[u8]) -> Vec<u8> {
 }
 
 fn generation(db: &GroupDb) -> u64 {
-    state::decode_active_generation(
-        &value(db, Family::HardState, state::ACTIVE_GENERATION_KEY),
-    )
-    .unwrap()
+    state::decode_active_generation(&value(db, Family::HardState, state::ACTIVE_GENERATION_KEY))
+        .unwrap()
 }
 
 struct Fixture {
@@ -109,7 +113,12 @@ impl Fixture {
             max_endpoint_bytes: 128,
             max_payload_bytes: 4096,
         };
-        let features = 1 | 4 | 8 | 32 | 64 | 128
+        let features = 1
+            | 4
+            | 8
+            | 32
+            | 64
+            | 128
             | meta_protocol::managed::format::MANAGED_SOURCE_FEATURES
             | meta_protocol::journal::acceptance::FEATURE_QUERY_JOURNAL;
         let entry = EntryLimits {
@@ -127,8 +136,13 @@ impl Fixture {
                 node_id: 1,
                 storage_generation: 1,
             },
-            batch: BatchLimits::new(4096, 16384, entry.max_encoded_entry_bytes().unwrap(), 128 * 1024 * 1024)
-                .unwrap(),
+            batch: BatchLimits::new(
+                4096,
+                16384,
+                entry.max_encoded_entry_bytes().unwrap(),
+                128 * 1024 * 1024,
+            )
+            .unwrap(),
             entry,
             apply: ApplyLimits {
                 max_anchors: 8,
@@ -143,7 +157,8 @@ impl Fixture {
                 supported_features: features,
                 max_manifest_bytes: 8192,
                 max_records: 8192,
-                max_stream_bytes: crate::replica::execution::tests::FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES,
+                max_stream_bytes:
+                    crate::replica::execution::tests::FULL_EXECUTION_FIXTURE_SNAPSHOT_BYTES,
                 max_key_bytes: 16375,
                 max_value_bytes: 4 * 1024 * 1024,
             },
@@ -170,7 +185,11 @@ impl Fixture {
     fn qualified(
         &self,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = (GroupDb, RaftReplica, QualifiedExecutionFixture)> + Send + '_>,
+        Box<
+            dyn std::future::Future<Output = (GroupDb, RaftReplica, QualifiedExecutionFixture)>
+                + Send
+                + '_,
+        >,
     > {
         Box::pin(async move {
             let (db, mut sm) = RaftReplica::create_new(
@@ -266,9 +285,11 @@ fn coordinator_transport(
     let process_raw = value(db, Family::State, &process.key(g).unwrap());
     let registry_scope =
         meta_protocol::source::transport::registry_scope(&RootActorRole::Coordinator).unwrap();
-    let (_, registry, _) = state::decode_route(
-        &value(db, Family::State, &state::route_key(g, registry_scope).unwrap()),
-    )
+    let (_, registry, _) = state::decode_route(&value(
+        db,
+        Family::State,
+        &state::route_key(g, registry_scope).unwrap(),
+    ))
     .unwrap();
     SourceTransportActor::from_selected(
         &RootActorRole::Coordinator,
@@ -287,11 +308,7 @@ fn coordinator_transport(
     .unwrap()
 }
 
-fn write_source_cells(
-    db: &GroupDb,
-    fixture: &Fixture,
-    cells: &[(Vec<u8>, Vec<u8>, bool)],
-) {
+fn write_source_cells(db: &GroupDb, fixture: &Fixture, cells: &[(Vec<u8>, Vec<u8>, bool)]) {
     use meta_protocol::source::budget::{source_domain_budget_key, SourceDomainBudget};
     let g = generation(db);
     let budget_key = source_domain_budget_key(g).unwrap();
@@ -367,9 +384,11 @@ fn managed_catalog_descriptor() -> CatalogDescriptor {
 fn install_managed_catalog(db: &GroupDb, fixture: &Fixture) {
     let g = generation(db);
     let policy_key = meta_protocol::source::policy::source_scope_policy_key(g).unwrap();
-    let (_, policy) = meta_protocol::source::policy::SourceScopePolicy::decode(
-        &value(db, Family::State, &policy_key),
-    )
+    let (_, policy) = meta_protocol::source::policy::SourceScopePolicy::decode(&value(
+        db,
+        Family::State,
+        &policy_key,
+    ))
     .unwrap();
     let mut descriptor = managed_catalog_descriptor();
     descriptor.content.provider = policy.catalog_config_provider.provider;
@@ -384,7 +403,10 @@ fn install_managed_catalog(db: &GroupDb, fixture: &Fixture) {
         descriptor.revision,
         hex(&descriptor.content.content_sha256),
     );
-    policy.catalog_config_provider.require_descriptor(&descriptor).unwrap();
+    policy
+        .catalog_config_provider
+        .require_descriptor(&descriptor)
+        .unwrap();
     let current_key = catalog_current_key(g, "lake").unwrap();
     let revision_key = catalog_revision_key(
         g,
@@ -413,7 +435,10 @@ fn install_managed_catalog(db: &GroupDb, fixture: &Fixture) {
 
 fn install_grants(db: &GroupDb, fixture: &Fixture, grants: Vec<OriginalGrant>) {
     let g = generation(db);
-    let roles = AclCell::RoleGrants(RoleGrants { role: "writer".into(), grants });
+    let roles = AclCell::RoleGrants(RoleGrants {
+        role: "writer".into(),
+        grants,
+    });
     let authorization = AclCell::AuthorizationRevision(2);
     write_source_cells(
         db,
@@ -506,7 +531,8 @@ async fn apply_replicated_cmd(
     entries: &mut Vec<openraft::type_config::alias::EntryOf<crate::codec::MetaConfig>>,
     command: TypedCommand,
 ) -> TypedResponse {
-    let response = root::apply_replicated(&[sm1, sm2, sm3], entries, f.root.next_index, command).await;
+    let response =
+        root::apply_replicated(&[sm1, sm2, sm3], entries, f.root.next_index, command).await;
     f.root.next_index += 1;
     response
 }
@@ -533,8 +559,8 @@ fn read_state(
     query: ManagedIcebergCatalogQuery,
 ) -> Option<meta_protocol::managed::iceberg::ManagedIcebergCatalogRead> {
     let g = generation(db);
-    let applied = PersistedLogId::decode(&value(&db, Family::HardState, state::LAST_APPLIED_KEY))
-        .unwrap();
+    let applied =
+        PersistedLogId::decode(&value(&db, Family::HardState, state::LAST_APPLIED_KEY)).unwrap();
     let membership = PersistedStoredMembership::decode(
         &value(&db, Family::HardState, state::APPLIED_MEMBERSHIP_KEY),
         fixture.entry.membership,
@@ -569,7 +595,11 @@ async fn actual_managed_iceberg_lists_follow_utf8_name_order() {
     let (db, sm, mut f) = fixture.qualified().await;
     let (route, activation) = source_route(&db);
     install_managed_catalog(&db, &fixture);
-    install_grants(&db, &fixture, vec![original_grant(1, "ALL", "CATALOG", "lake")]);
+    install_grants(
+        &db,
+        &fixture,
+        vec![original_grant(1, "ALL", "CATALOG", "lake")],
+    );
 
     use meta_protocol::{
         managed::iceberg::{namespace_key, namespace_prefix, table_key, table_prefix},
@@ -618,7 +648,10 @@ async fn actual_managed_iceberg_lists_follow_utf8_name_order() {
                 4,
             )
             .await;
-            assert!(matches!(reply, TypedResponse::SourceAuthority(_)), "{reply:?}");
+            assert!(
+                matches!(reply, TypedResponse::SourceAuthority(_)),
+                "{reply:?}"
+            );
         }
     }
 
@@ -652,12 +685,19 @@ async fn actual_managed_iceberg_lists_follow_utf8_name_order() {
     .expect("authorized table list");
     assert!(tables.present);
     assert_eq!(
-        tables.tables.iter().map(|t| t.table.as_str()).collect::<Vec<_>>(),
+        tables
+            .tables
+            .iter()
+            .map(|t| t.table.as_str())
+            .collect::<Vec<_>>(),
         expected
     );
 
     for table in &tables.tables {
-        let i = created.iter().position(|name| *name == table.table).unwrap();
+        let i = created
+            .iter()
+            .position(|name| *name == table.table)
+            .unwrap();
         assert_eq!(table.table_uuid, [(i + 1) as u8; 16]);
     }
 
@@ -674,7 +714,11 @@ async fn actual_managed_iceberg_lists_follow_utf8_name_order() {
         for (prefix, is_table) in [(schema_prefix, false), (raw_prefix, true)] {
             let end = state::prefix_upper_bound(&prefix).unwrap();
             let mut cursor = view
-                .state_cursor(StateFamily::State, ScanStart::Inclusive(&prefix), Some(&end))
+                .state_cursor(
+                    StateFamily::State,
+                    ScanStart::Inclusive(&prefix),
+                    Some(&end),
+                )
                 .unwrap();
             for (i, name) in expected.iter().enumerate() {
                 let page = cursor.next_page(1, fixture.apply.scan_bytes).unwrap();
@@ -748,7 +792,11 @@ async fn actual_managed_iceberg_apply_rechecks_coordinator_before_writing() {
         let (db, sm, mut f) = fixture.qualified().await;
         let (route, activation) = source_route(&db);
         install_managed_catalog(&db, &fixture);
-        install_grants(&db, &fixture, vec![original_grant(1, "ALL", "CATALOG", "lake")]);
+        install_grants(
+            &db,
+            &fixture,
+            vec![original_grant(1, "ALL", "CATALOG", "lake")],
+        );
 
         let g = generation(&db);
         let key = member_key(g, &f.coordinator.identity.coordinator_id).unwrap();
@@ -836,20 +884,31 @@ async fn actual_managed_iceberg_apply_rechecks_coordinator_before_writing() {
             matches!(lifecycle, Lifecycle::Ready | Lifecycle::Draining)
         );
         if lifecycle == Lifecycle::Ready {
-            assert_eq!(selected.expires_at.epoch_second, pending.observed_at.epoch_second);
-            assert_eq!(selected.expires_at.nano, if expired { 0 } else { 1_000_000 });
+            assert_eq!(
+                selected.expires_at.epoch_second,
+                pending.observed_at.epoch_second
+            );
+            assert_eq!(
+                selected.expires_at.nano,
+                if expired { 0 } else { 1_000_000 }
+            );
         } else {
             assert!(selected.expires_at > pending.observed_at);
         }
-        assert_eq!(pending.transport_actor, coordinator_transport(&db, &f, &route));
+        assert_eq!(
+            pending.transport_actor,
+            coordinator_transport(&db, &f, &route)
+        );
         let receipt =
-            state::receipt_key(g, SECURITY_SOURCE_PUBLICATION_SCOPE, &pending.operation_id).unwrap();
+            state::receipt_key(g, SECURITY_SOURCE_PUBLICATION_SCOPE, &pending.operation_id)
+                .unwrap();
         assert!(db.read(Family::Auxiliary, &receipt).unwrap().is_none());
         let before = db.read_view().unwrap();
         let revision = f.root.next_index;
         let response = apply_cmd(&sm, &mut f, create.clone()).await;
         let applied =
-            PersistedLogId::decode(&value(&db, Family::HardState, state::LAST_APPLIED_KEY)).unwrap();
+            PersistedLogId::decode(&value(&db, Family::HardState, state::LAST_APPLIED_KEY))
+                .unwrap();
         assert_eq!(applied.index, revision);
         if lifecycle == Lifecycle::Ready && !expired {
             assert!(
@@ -886,8 +945,12 @@ async fn actual_managed_iceberg_apply_rechecks_coordinator_before_writing() {
         // the source clock, occupancy, namespace and original receipt indices.
         let after = db.read_view().unwrap();
         for family in [StateFamily::State, StateFamily::Auxiliary] {
-            let mut old = before.state_cursor(family, ScanStart::Beginning, None).unwrap();
-            let mut new = after.state_cursor(family, ScanStart::Beginning, None).unwrap();
+            let mut old = before
+                .state_cursor(family, ScanStart::Beginning, None)
+                .unwrap();
+            let mut new = after
+                .state_cursor(family, ScanStart::Beginning, None)
+                .unwrap();
             loop {
                 let page = old.next_page(32, fixture.apply.scan_bytes).unwrap();
                 assert_eq!(new.next_page(32, fixture.apply.scan_bytes).unwrap(), page);
@@ -919,7 +982,14 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
         },
     );
     let response = apply_intent(
-        &sm, &mut f, &db, &route, activation, create_namespace, b"ns-create", 4,
+        &sm,
+        &mut f,
+        &db,
+        &route,
+        activation,
+        create_namespace,
+        b"ns-create",
+        4,
     )
     .await;
     let TypedResponse::SourceAuthority(receipt) = response else {
@@ -930,12 +1000,21 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
         SourceOutcome::ManagedIcebergCatalog(ref o)
             if o.action == 1 && o.catalog == "lake" && o.namespace == "raw" && o.namespace_revision == 1
     ));
-    let listed = read_state(&db, &fixture, &f, &route, ManagedIcebergCatalogQuery::ListNamespaces)
-        .expect("authorized namespace listing");
+    let listed = read_state(
+        &db,
+        &fixture,
+        &f,
+        &route,
+        ManagedIcebergCatalogQuery::ListNamespaces,
+    )
+    .expect("authorized namespace listing");
     assert!(listed.present);
     assert_eq!(listed.namespaces.len(), 1);
     assert_eq!(listed.namespaces[0].namespace, "raw");
-    assert_eq!(listed.namespaces[0].properties, vec![("owner".into(), "data".into())]);
+    assert_eq!(
+        listed.namespaces[0].properties,
+        vec![("owner".into(), "data".into())]
+    );
 
     let create_table = intent(
         &f,
@@ -949,20 +1028,36 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
         },
     );
     let response = apply_intent(
-        &sm, &mut f, &db, &route, activation, create_table, b"table-create", 4,
+        &sm,
+        &mut f,
+        &db,
+        &route,
+        activation,
+        create_table,
+        b"table-create",
+        4,
     )
     .await;
     let TypedResponse::SourceAuthority(_) = response else {
         panic!("managed table create rejected: {response:?}");
     };
     let loaded = read_state(
-        &db, &fixture, &f, &route,
-        ManagedIcebergCatalogQuery::Table { namespace: "raw".into(), table: "events".into() },
+        &db,
+        &fixture,
+        &f,
+        &route,
+        ManagedIcebergCatalogQuery::Table {
+            namespace: "raw".into(),
+            table: "events".into(),
+        },
     )
     .expect("authorized table load");
     assert!(loaded.present);
     assert_eq!(loaded.tables.len(), 1);
-    assert_eq!(loaded.tables[0].metadata_location, "/warehouse/lake/raw/events/metadata/00000.json");
+    assert_eq!(
+        loaded.tables[0].metadata_location,
+        "/warehouse/lake/raw/events/metadata/00000.json"
+    );
     assert_eq!(loaded.tables[0].head_revision, 1);
 
     let commit = ManagedIcebergCatalogAction::CommitTable {
@@ -975,7 +1070,13 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
         next_metadata_location: "/warehouse/lake/raw/events/metadata/00001.json".into(),
     };
     let first = command(
-        &db, &f, &route, activation, intent(&f, commit.clone()), b"table-commit".to_vec(), 4,
+        &db,
+        &f,
+        &route,
+        activation,
+        intent(&f, commit.clone()),
+        b"table-commit".to_vec(),
+        4,
     );
     let first_intent = intent(&f, commit.clone());
     let response = apply_cmd(&sm, &mut f, first.clone()).await;
@@ -990,19 +1091,37 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
     ));
     // A concurrent writer at the old base is rejected without moving the head.
     let stale = command(
-        &db, &f, &route, activation, first_intent, b"table-commit-stale".to_vec(), 4,
+        &db,
+        &f,
+        &route,
+        activation,
+        first_intent,
+        b"table-commit-stale".to_vec(),
+        4,
     );
     let response = apply_cmd(&sm, &mut f, stale).await;
     assert!(matches!(
         response,
-        TypedResponse::SourceAuthorityRejected { reason: SourceAuthorityRejection::Conflict, .. }
+        TypedResponse::SourceAuthorityRejected {
+            reason: SourceAuthorityRejection::Conflict,
+            ..
+        }
     ));
     let loaded = read_state(
-        &db, &fixture, &f, &route,
-        ManagedIcebergCatalogQuery::Table { namespace: "raw".into(), table: "events".into() },
+        &db,
+        &fixture,
+        &f,
+        &route,
+        ManagedIcebergCatalogQuery::Table {
+            namespace: "raw".into(),
+            table: "events".into(),
+        },
     )
     .unwrap();
-    assert_eq!(loaded.tables[0].metadata_location, "/warehouse/lake/raw/events/metadata/00001.json");
+    assert_eq!(
+        loaded.tables[0].metadata_location,
+        "/warehouse/lake/raw/events/metadata/00001.json"
+    );
     assert_eq!(
         loaded.tables[0].previous_metadata_location.as_deref(),
         Some("/warehouse/lake/raw/events/metadata/00000.json")
@@ -1012,8 +1131,14 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
     let replay = apply_cmd(&sm, &mut f, first).await;
     assert_eq!(replay, TypedResponse::SourceAuthority(receipt));
     let loaded = read_state(
-        &db, &fixture, &f, &route,
-        ManagedIcebergCatalogQuery::Table { namespace: "raw".into(), table: "events".into() },
+        &db,
+        &fixture,
+        &f,
+        &route,
+        ManagedIcebergCatalogQuery::Table {
+            namespace: "raw".into(),
+            table: "events".into(),
+        },
     )
     .unwrap();
     assert_eq!(loaded.tables[0].head_revision, 2);
@@ -1028,28 +1153,55 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
     };
     let rename_intent = intent(&f, rename);
     let response = apply_intent(
-        &sm, &mut f, &db, &route, activation, rename_intent, b"table-rename", 4,
+        &sm,
+        &mut f,
+        &db,
+        &route,
+        activation,
+        rename_intent,
+        b"table-rename",
+        4,
     )
     .await;
     assert!(matches!(response, TypedResponse::SourceAuthority(_)));
     let old = read_state(
-        &db, &fixture, &f, &route,
-        ManagedIcebergCatalogQuery::Table { namespace: "raw".into(), table: "events".into() },
+        &db,
+        &fixture,
+        &f,
+        &route,
+        ManagedIcebergCatalogQuery::Table {
+            namespace: "raw".into(),
+            table: "events".into(),
+        },
     )
     .unwrap();
     assert!(!old.present);
     let listed = read_state(
-        &db, &fixture, &f, &route,
-        ManagedIcebergCatalogQuery::ListTables { namespace: "raw".into() },
+        &db,
+        &fixture,
+        &f,
+        &route,
+        ManagedIcebergCatalogQuery::ListTables {
+            namespace: "raw".into(),
+        },
     )
     .unwrap();
     assert_eq!(listed.tables.len(), 1);
     assert_eq!(listed.tables[0].table, "events_v2");
-    assert_eq!(listed.tables[0].metadata_location, "/warehouse/lake/raw/events/metadata/00001.json");
+    assert_eq!(
+        listed.tables[0].metadata_location,
+        "/warehouse/lake/raw/events/metadata/00001.json"
+    );
     assert_eq!(listed.tables[0].head_revision, 3);
-    assert!(meta_protocol::source::publication::SourceCell::ManagedIcebergTable(Box::new(
-        listed.tables[0].clone(),
-    )).encode(1).unwrap().len() < 4096);
+    assert!(
+        meta_protocol::source::publication::SourceCell::ManagedIcebergTable(Box::new(
+            listed.tables[0].clone(),
+        ))
+        .encode(1)
+        .unwrap()
+        .len()
+            < 4096
+    );
 
     let drop_table = ManagedIcebergCatalogAction::DropTable {
         namespace: "raw".into(),
@@ -1059,7 +1211,14 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
     };
     let drop_table_intent = intent(&f, drop_table);
     let response = apply_intent(
-        &sm, &mut f, &db, &route, activation, drop_table_intent, b"table-drop", 4,
+        &sm,
+        &mut f,
+        &db,
+        &route,
+        activation,
+        drop_table_intent,
+        b"table-drop",
+        4,
     )
     .await;
     assert!(matches!(response, TypedResponse::SourceAuthority(_)));
@@ -1069,12 +1228,25 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
     };
     let drop_namespace_intent = intent(&f, drop_namespace);
     let response = apply_intent(
-        &sm, &mut f, &db, &route, activation, drop_namespace_intent, b"ns-drop", 4,
+        &sm,
+        &mut f,
+        &db,
+        &route,
+        activation,
+        drop_namespace_intent,
+        b"ns-drop",
+        4,
     )
     .await;
     assert!(matches!(response, TypedResponse::SourceAuthority(_)));
-    let listed = read_state(&db, &fixture, &f, &route, ManagedIcebergCatalogQuery::ListNamespaces)
-        .unwrap();
+    let listed = read_state(
+        &db,
+        &fixture,
+        &f,
+        &route,
+        ManagedIcebergCatalogQuery::ListNamespaces,
+    )
+    .unwrap();
     assert!(listed.present);
     assert!(listed.namespaces.is_empty());
 
@@ -1082,18 +1254,31 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
     let missing = intent(
         &f,
         ManagedIcebergCatalogAction::CreateTable {
-            namespace: "raw".into(), table: "t".into(), table_uuid: [8; 16],
-            location: "/warehouse/t".into(), metadata_location: "/warehouse/t/00000.json".into(),
+            namespace: "raw".into(),
+            table: "t".into(),
+            table_uuid: [8; 16],
+            location: "/warehouse/t".into(),
+            metadata_location: "/warehouse/t/00000.json".into(),
             format_version: 2,
         },
     );
     let response = apply_intent(
-        &sm, &mut f, &db, &route, activation, missing, b"table-missing-ns", 4,
+        &sm,
+        &mut f,
+        &db,
+        &route,
+        activation,
+        missing,
+        b"table-missing-ns",
+        4,
     )
     .await;
     assert!(matches!(
         response,
-        TypedResponse::SourceAuthorityRejected { reason: SourceAuthorityRejection::Conflict, .. }
+        TypedResponse::SourceAuthorityRejected {
+            reason: SourceAuthorityRejection::Conflict,
+            ..
+        }
     ));
     // An external provider catalog has no Meta managed write authority.
     let g = generation(&db);
@@ -1110,15 +1295,28 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
     assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
     let create_namespace = intent(
         &f,
-        ManagedIcebergCatalogAction::CreateNamespace { namespace: "raw".into(), properties: vec![] },
+        ManagedIcebergCatalogAction::CreateNamespace {
+            namespace: "raw".into(),
+            properties: vec![],
+        },
     );
     let response = apply_intent(
-        &sm, &mut f, &db, &route, activation, create_namespace, b"ns-external", 4,
+        &sm,
+        &mut f,
+        &db,
+        &route,
+        activation,
+        create_namespace,
+        b"ns-external",
+        4,
     )
     .await;
     assert!(matches!(
         response,
-        TypedResponse::SourceAuthorityRejected { reason: SourceAuthorityRejection::PermissionDenied, .. }
+        TypedResponse::SourceAuthorityRejected {
+            reason: SourceAuthorityRejection::PermissionDenied,
+            ..
+        }
     ));
     drop(sm);
     drop(db);
@@ -1170,7 +1368,11 @@ async fn actual_managed_iceberg_pointer_replicates_and_survives_restart() {
     };
     for (db, fixture) in [(&db1, &f1), (&db2, &f2), (&db3, &f3)] {
         install_managed_catalog(db, fixture);
-        install_grants(db, fixture, vec![original_grant(1, "ALL", "CATALOG", "lake")]);
+        install_grants(
+            db,
+            fixture,
+            vec![original_grant(1, "ALL", "CATALOG", "lake")],
+        );
     }
     let (route, activation) = source_route(&db1);
 
@@ -1189,11 +1391,14 @@ async fn actual_managed_iceberg_pointer_replicates_and_survives_restart() {
         b"rep-ns-create".to_vec(),
         4,
     );
-    let response = apply_replicated_cmd(&sm1, &sm2, &sm3, &mut f, &mut entries, create_namespace).await;
+    let response =
+        apply_replicated_cmd(&sm1, &sm2, &sm3, &mut f, &mut entries, create_namespace).await;
     let TypedResponse::SourceAuthority(namespace_receipt) = response else {
         panic!("replicated managed namespace create rejected: {response:?}");
     };
-    assert!(matches!(namespace_receipt.outcome, SourceOutcome::ManagedIcebergCatalog(ref o) if o.action == 1));
+    assert!(
+        matches!(namespace_receipt.outcome, SourceOutcome::ManagedIcebergCatalog(ref o) if o.action == 1)
+    );
 
     let create_table = command(
         &db1,
@@ -1235,11 +1440,14 @@ async fn actual_managed_iceberg_pointer_replicates_and_survives_restart() {
         b"rep-table-commit".to_vec(),
         4,
     );
-    let first = apply_replicated_cmd(&sm1, &sm2, &sm3, &mut f, &mut entries, committed.clone()).await;
+    let first =
+        apply_replicated_cmd(&sm1, &sm2, &sm3, &mut f, &mut entries, committed.clone()).await;
     let TypedResponse::SourceAuthority(ref first_receipt) = first else {
         panic!("replicated managed table commit rejected: {first:?}");
     };
-    assert!(matches!(first_receipt.outcome, SourceOutcome::ManagedIcebergCatalog(ref o) if o.action == 5 && o.head_revision == 2));
+    assert!(
+        matches!(first_receipt.outcome, SourceOutcome::ManagedIcebergCatalog(ref o) if o.action == 5 && o.head_revision == 2)
+    );
 
     let stale = command(
         &db1,
@@ -1253,7 +1461,10 @@ async fn actual_managed_iceberg_pointer_replicates_and_survives_restart() {
     let response = apply_replicated_cmd(&sm1, &sm2, &sm3, &mut f, &mut entries, stale).await;
     assert!(matches!(
         response,
-        TypedResponse::SourceAuthorityRejected { reason: SourceAuthorityRejection::Conflict, .. }
+        TypedResponse::SourceAuthorityRejected {
+            reason: SourceAuthorityRejection::Conflict,
+            ..
+        }
     ));
 
     for (db, fixture) in [(&db1, &f1), (&db2, &f2), (&db3, &f3)] {
@@ -1262,11 +1473,17 @@ async fn actual_managed_iceberg_pointer_replicates_and_survives_restart() {
             fixture,
             &f,
             &route,
-            ManagedIcebergCatalogQuery::Table { namespace: "raw".into(), table: "events".into() },
+            ManagedIcebergCatalogQuery::Table {
+                namespace: "raw".into(),
+                table: "events".into(),
+            },
         )
         .expect("replicated authorized table load");
         assert_eq!(loaded.tables.len(), 1);
-        assert_eq!(loaded.tables[0].metadata_location, "/warehouse/lake/raw/events/metadata/00001.json");
+        assert_eq!(
+            loaded.tables[0].metadata_location,
+            "/warehouse/lake/raw/events/metadata/00001.json"
+        );
         assert_eq!(loaded.tables[0].head_revision, 2);
         assert_eq!(
             loaded.tables[0].previous_metadata_location.as_deref(),
@@ -1274,7 +1491,8 @@ async fn actual_managed_iceberg_pointer_replicates_and_survives_restart() {
         );
     }
 
-    let replay = apply_replicated_cmd(&sm1, &sm2, &sm3, &mut f, &mut entries, committed.clone()).await;
+    let replay =
+        apply_replicated_cmd(&sm1, &sm2, &sm3, &mut f, &mut entries, committed.clone()).await;
     assert_eq!(replay, first);
 
     drop((sm1, sm2, sm3, db2, db3));
@@ -1285,11 +1503,17 @@ async fn actual_managed_iceberg_pointer_replicates_and_survives_restart() {
         &f1,
         &f,
         &route,
-        ManagedIcebergCatalogQuery::Table { namespace: "raw".into(), table: "events".into() },
+        ManagedIcebergCatalogQuery::Table {
+            namespace: "raw".into(),
+            table: "events".into(),
+        },
     )
     .expect("reopened authorized table load");
     assert_eq!(loaded.tables.len(), 1);
-    assert_eq!(loaded.tables[0].metadata_location, "/warehouse/lake/raw/events/metadata/00001.json");
+    assert_eq!(
+        loaded.tables[0].metadata_location,
+        "/warehouse/lake/raw/events/metadata/00001.json"
+    );
     assert_eq!(loaded.tables[0].head_revision, 2);
 
     let mut post_restart_entries = Vec::new();
@@ -1306,10 +1530,16 @@ async fn actual_managed_iceberg_pointer_replicates_and_survives_restart() {
         &f1,
         &f,
         &route,
-        ManagedIcebergCatalogQuery::Table { namespace: "raw".into(), table: "events".into() },
+        ManagedIcebergCatalogQuery::Table {
+            namespace: "raw".into(),
+            table: "events".into(),
+        },
     )
     .expect("reopened table load after exact replay");
-    assert_eq!(loaded.tables[0].metadata_location, "/warehouse/lake/raw/events/metadata/00001.json");
+    assert_eq!(
+        loaded.tables[0].metadata_location,
+        "/warehouse/lake/raw/events/metadata/00001.json"
+    );
     assert_eq!(loaded.tables[0].head_revision, 2);
     drop(reopened);
     drop(db);

@@ -145,12 +145,7 @@ pub(crate) fn stage(
     let budget_raw = need(view, Family::State, &budget_key)?;
     let (budget_revision, budget) = ExecutionOwnerBudget::decode(&budget_raw).map_err(err)?;
     prior(budget_revision, prev)?;
-    crate::execution::require_execution_policy(
-        budget,
-        limits,
-        snapshot,
-        batch.limits(),
-    )?;
+    crate::execution::require_execution_policy(budget, limits, snapshot, batch.limits())?;
     let prepared = match transition::plan_action(
         view, g, prev, revision, command, &intent, &anchor, limits,
     )? {

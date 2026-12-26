@@ -98,12 +98,7 @@ pub(super) async fn read_actor(
             enrollment_sha256: v.actor.enrollment_sha256.to_vec(),
             permanent_process_sha256: v.actor.permanent_process_sha256.to_vec(),
         });
-        meta_raft::replica::check_publication(
-            d,
-            service.clock.as_ref(),
-            v.observed,
-            v.expires_at,
-        )?;
+        meta_raft::replica::check_publication(d, service.clock.as_ref(), v.observed, v.expires_at)?;
         Ok(result)
     }
     .await

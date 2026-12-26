@@ -1,8 +1,8 @@
-use crate::config::input::{TLS_FILE_MAX, hex, invalid, read_local};
+use crate::config::input::{hex, invalid, read_local, TLS_FILE_MAX};
 use meta_service::transport::PinnedPeerVerifier;
 use rustls::{
+    pki_types::{pem::PemObject, CertificateDer},
     RootCertStore,
-    pki_types::{CertificateDer, pem::PemObject},
 };
 use std::{io, path::Path, sync::Arc, time::Duration};
 use tonic::transport::{ClientTlsConfig, Endpoint, Identity};

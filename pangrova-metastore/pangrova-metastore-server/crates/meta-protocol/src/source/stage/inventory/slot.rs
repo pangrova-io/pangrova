@@ -5,9 +5,7 @@ use super::{
     OriginalStageIssue,
 };
 use super::{nonzero, OriginalStageSlot, SlotState, MAX_OBJECT_BYTES};
-use crate::{
-    index::Hash, object::ImmutableObjectRef, storage::CodecError,
-};
+use crate::{index::Hash, object::ImmutableObjectRef, storage::CodecError};
 #[cfg(feature = "capability-ingress")]
 use prost::Message;
 impl OriginalStageSlot {

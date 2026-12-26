@@ -4,8 +4,8 @@ use crate::codec::{log, time};
 use meta_protocol::{
     command::InstantValue,
     group::provision::{
-        GroupProvisionWitness, QualifiedGroupProvision, RootGroupOutcome, RootGroupReceipt,
-        ExpectedGroupReceipt,
+        ExpectedGroupReceipt, GroupProvisionWitness, QualifiedGroupProvision, RootGroupOutcome,
+        RootGroupReceipt,
     },
     rpc as wire,
     storage::PersistedLogId,
@@ -92,7 +92,9 @@ impl Expected {
             commitment_sha256: digest(r.commitment_sha256)?,
             outcome,
         };
-        self.expected_receipt.require(&receipt).map_err(|_| invalid())?;
+        self.expected_receipt
+            .require(&receipt)
+            .map_err(|_| invalid())?;
         receipt.encode(512).map_err(|_| invalid())
     }
 

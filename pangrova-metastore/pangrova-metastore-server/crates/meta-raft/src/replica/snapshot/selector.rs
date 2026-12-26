@@ -122,12 +122,8 @@ impl SnapshotOwner {
             let route_key = state::route_key(selected.generation, scope).map_err(ioerr)?;
             let route_raw = Self::get(view, Family::State, &route_key)?;
             let (route_rev, route, _) = state::decode_route(&route_raw).map_err(ioerr)?;
-            let grant_key = grant::grant_key(
-                selected.generation,
-                scope,
-                self.placement.node_id,
-            )
-            .map_err(ioerr)?;
+            let grant_key = grant::grant_key(selected.generation, scope, self.placement.node_id)
+                .map_err(ioerr)?;
             let grant_raw = Self::get(view, Family::State, &grant_key)?;
             let cell = RecoveryGrantSlots::decode(&grant_raw).map_err(ioerr)?;
             let mut exact = None;
@@ -143,14 +139,12 @@ impl SnapshotOwner {
             let version = exact.ok_or_else(|| err("snapshot exact selected grant absent"))?;
             match &version.usage {
                 RecoveryVersionUse::Ordinary | RecoveryVersionUse::RootOrdinary
-                    if route.scope_id
-                        == meta_protocol::root::directory::ROOT_DIRECTORY_SCOPE =>
+                    if route.scope_id == meta_protocol::root::directory::ROOT_DIRECTORY_SCOPE =>
                 {
                     ()
                 }
                 RecoveryVersionUse::ScopedOrdinary(_)
-                    if route.scope_id
-                        != meta_protocol::root::directory::ROOT_DIRECTORY_SCOPE =>
+                    if route.scope_id != meta_protocol::root::directory::ROOT_DIRECTORY_SCOPE =>
                 {
                     ()
                 }

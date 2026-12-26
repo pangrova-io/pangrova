@@ -4,14 +4,13 @@
 //! format/SDK owner. This model stores no manifest, snapshot or file body.
 
 mod action;
-mod table;
 mod catalog;
 mod namespace;
+mod table;
 #[cfg(test)]
 mod tests;
 
 pub use action::ManagedIcebergCatalogAction;
-pub use table::{ManagedIcebergTable, MAX_LOCATION_BYTES};
 pub use catalog::{
     managed_iceberg_prefix, namespace_key, namespace_prefix, next_revision, table_key,
     table_prefix, MAX_IDENTIFIER_BYTES,
@@ -20,14 +19,15 @@ pub use namespace::{
     require_property_budget, ManagedIcebergNamespace, MAX_PROPERTIES, MAX_PROPERTY_BYTES,
     MAX_PROPERTY_TOTAL_BYTES,
 };
+pub use table::{ManagedIcebergTable, MAX_LOCATION_BYTES};
 
 use crate::{
     command::framed,
     source::acl::TableIdentity,
     storage::{CodecError, Cursor},
 };
-use table::{read_location, require_location, uuid_bytes};
 use catalog::{read_name, require_name, revision};
+use table::{read_location, require_location, uuid_bytes};
 
 pub const FEATURE_MANAGED_ICEBERG_CATALOG: u64 = 4096;
 pub const MAX_LIST_RECORDS: usize = 1024;

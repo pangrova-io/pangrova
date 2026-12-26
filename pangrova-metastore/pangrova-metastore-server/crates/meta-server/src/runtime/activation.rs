@@ -1,12 +1,10 @@
 //! The root activation collector starts only after committed readiness.
 //! It uses the same provider, local enrollment and trusted clock as root recovery.
-use super::{absolute_after, fail, report_held, RunningHost, Tls};
 use super::provider::RootProviderAssembly;
+use super::{absolute_after, fail, report_held, RunningHost, Tls};
 use meta_protocol::{
     command::TypedResponse,
-    group::provision::{
-        GroupActivationProof, RootGroupAction, RootGroupIntent, RootGroupOutcome,
-    },
+    group::provision::{GroupActivationProof, RootGroupAction, RootGroupIntent, RootGroupOutcome},
 };
 use meta_raft::{
     node::{GroupRecoveryRuntime, RunningGroup},

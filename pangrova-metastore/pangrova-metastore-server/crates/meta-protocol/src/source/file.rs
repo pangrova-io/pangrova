@@ -3,13 +3,13 @@
 //! namespace IDs, names, bindings, profile definitions and revisions. File
 //! bytes, provider versions, directory pages and per-object facts remain in
 //! object storage and the existing derived projections.
-use meta_common::hex::encode_lower;
 use crate::{
     command::{framed, read_frame, InstantValue},
     root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
     state::generation_prefix,
     storage::{CodecError, Cursor},
 };
+use meta_common::hex::encode_lower;
 use sha2::{Digest, Sha256};
 
 pub const FILE_SPACE_INTENT_TAG: u16 = 41;
@@ -54,14 +54,21 @@ fn valid_named_text(value: &str, max_chars: usize) -> Result<(), CodecError> {
 }
 
 fn valid_bounded_text(value: &str, max_bytes: usize, allow_empty: bool) -> Result<(), CodecError> {
-    if value.len() > max_bytes || value.chars().any(|c| c == '\0') || (!allow_empty && value.is_empty())
+    if value.len() > max_bytes
+        || value.chars().any(|c| c == '\0')
+        || (!allow_empty && value.is_empty())
     {
         return Err(CodecError::Bounds);
     }
     Ok(())
 }
 
-fn string(p: &mut Vec<u8>, value: &str, max_bytes: usize, allow_empty: bool) -> Result<(), CodecError> {
+fn string(
+    p: &mut Vec<u8>,
+    value: &str,
+    max_bytes: usize,
+    allow_empty: bool,
+) -> Result<(), CodecError> {
     valid_bounded_text(value, max_bytes, allow_empty)?;
     framed(p, value.as_bytes())
 }
@@ -229,7 +236,9 @@ pub fn require_canonical_location(location: &str) -> Result<(), CodecError> {
 }
 
 pub fn external_locations_overlap(left: &str, right: &str) -> bool {
-    left == right || left.starts_with(&format!("{right}/")) || right.starts_with(&format!("{left}/"))
+    left == right
+        || left.starts_with(&format!("{right}/"))
+        || right.starts_with(&format!("{left}/"))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -495,8 +504,11 @@ impl StorageProfileDefinition {
                 FileStorageType::Oss => algorithm == "KMS",
                 _ => return Err(CodecError::Inconsistent),
             };
-            let valid_encryption =
-                if algorithm == "AES256" { key.is_empty() } else { provider_kms && !key.trim().is_empty() };
+            let valid_encryption = if algorithm == "AES256" {
+                key.is_empty()
+            } else {
+                provider_kms && !key.trim().is_empty()
+            };
             if self.storage_type == FileStorageType::S3
                 && option(&self.options, "expected-bucket-owner").is_none()
                 || !valid_encryption
@@ -884,7 +896,12 @@ impl FileSpaceIntent {
         p.extend(self.coordinator_certificate_sha256);
         p.extend(self.coordinator_enrollment_revision.to_be_bytes());
         string(p, &self.coordinator_id, MAX_COORDINATOR_TEXT * 4, false)?;
-        string(p, &self.coordinator_incarnation, MAX_COORDINATOR_TEXT * 4, false)?;
+        string(
+            p,
+            &self.coordinator_incarnation,
+            MAX_COORDINATOR_TEXT * 4,
+            false,
+        )?;
         self.action.append(p)
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
@@ -941,7 +958,9 @@ impl StorageProfileAction {
     fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         let value = match r.u8()? {
             1 => Self::CreateIfAbsent(StorageProfileDefinition::read(r)?),
-            2 => Self::Unregister { name: read_name(r)? },
+            2 => Self::Unregister {
+                name: read_name(r)?,
+            },
             _ => return Err(CodecError::Kind),
         };
         Ok(value)
@@ -970,7 +989,12 @@ impl StorageProfileIntent {
         p.extend(self.coordinator_certificate_sha256);
         p.extend(self.coordinator_enrollment_revision.to_be_bytes());
         string(p, &self.coordinator_id, MAX_COORDINATOR_TEXT * 4, false)?;
-        string(p, &self.coordinator_incarnation, MAX_COORDINATOR_TEXT * 4, false)?;
+        string(
+            p,
+            &self.coordinator_incarnation,
+            MAX_COORDINATOR_TEXT * 4,
+            false,
+        )?;
         self.action.append(p)
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
@@ -1059,13 +1083,15 @@ pub fn storage_profile_key(
     registry_key(generation, &identity)
 }
 
-pub fn storage_profile_current_key(generation: u64, name_text: &str) -> Result<Vec<u8>, CodecError> {
+pub fn storage_profile_current_key(
+    generation: u64,
+    name_text: &str,
+) -> Result<Vec<u8>, CodecError> {
     valid_named_text(name_text, MAX_PROFILE_NAME_CHARS)?;
     let mut identity = vec![4];
     framed(&mut identity, name_text.as_bytes())?;
     registry_key(generation, &identity)
 }
-
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FileRegistryQuery {
@@ -1164,7 +1190,9 @@ pub fn require_file_space_outcome(
     }
     let Some(state) = space else {
         return match intent {
-            FileSpaceAction::Drop { if_exists: true, .. } if !changed => Ok(()),
+            FileSpaceAction::Drop {
+                if_exists: true, ..
+            } if !changed => Ok(()),
             _ => Err(CodecError::Inconsistent),
         };
     };
@@ -1283,8 +1311,16 @@ mod tests {
             schema: "raw".into(),
             name: "stage".into(),
             external,
-            storage_profile: if external { "media".into() } else { String::new() },
-            location: if external { "s3://bucket/prefix".into() } else { String::new() },
+            storage_profile: if external {
+                "media".into()
+            } else {
+                String::new()
+            },
+            location: if external {
+                "s3://bucket/prefix".into()
+            } else {
+                String::new()
+            },
             managed_root: if external {
                 String::new()
             } else {
@@ -1303,11 +1339,17 @@ mod tests {
         let managed = space(FileSpaceType::Stage, false);
         let mut encoded = Vec::new();
         managed.append(&mut encoded).unwrap();
-        assert_eq!(FileSpaceState::read(&mut Cursor::new(&encoded)).unwrap(), managed);
+        assert_eq!(
+            FileSpaceState::read(&mut Cursor::new(&encoded)).unwrap(),
+            managed
+        );
         let external = space(FileSpaceType::Volume, true);
         let mut encoded = Vec::new();
         external.append(&mut encoded).unwrap();
-        assert_eq!(FileSpaceState::read(&mut Cursor::new(&encoded)).unwrap(), external);
+        assert_eq!(
+            FileSpaceState::read(&mut Cursor::new(&encoded)).unwrap(),
+            external
+        );
         let mut invalid = managed.clone();
         invalid.managed_root = "managed/stages/other".into();
         assert!(invalid.validate().is_err());
@@ -1336,7 +1378,10 @@ mod tests {
         };
         let mut encoded = Vec::new();
         profile.append(&mut encoded).unwrap();
-        assert_eq!(StorageProfileDefinition::read(&mut Cursor::new(&encoded)).unwrap(), profile);
+        assert_eq!(
+            StorageProfileDefinition::read(&mut Cursor::new(&encoded)).unwrap(),
+            profile
+        );
         let mut unsorted = profile.clone();
         unsorted.options.reverse();
         assert!(unsorted.validate().is_err());
@@ -1350,7 +1395,10 @@ mod tests {
         };
         let mut encoded = Vec::new();
         state.append(&mut encoded).unwrap();
-        assert_eq!(StorageProfileState::read(&mut Cursor::new(&encoded)).unwrap(), state);
+        assert_eq!(
+            StorageProfileState::read(&mut Cursor::new(&encoded)).unwrap(),
+            state
+        );
     }
 
     #[test]
@@ -1385,7 +1433,9 @@ mod tests {
             coordinator_enrollment_revision: 2,
             coordinator_id: "coord".into(),
             coordinator_incarnation: "inc".into(),
-            action: StorageProfileAction::Unregister { name: "media".into() },
+            action: StorageProfileAction::Unregister {
+                name: "media".into(),
+            },
         };
         let body = profile.encode_body().unwrap();
         assert_eq!(StorageProfileIntent::decode_body(&body).unwrap(), profile);
@@ -1443,7 +1493,9 @@ mod tests {
             coordinator_enrollment_revision: 2,
             coordinator_id: "coord".into(),
             coordinator_incarnation: "inc".into(),
-            action: StorageProfileAction::Unregister { name: "media".into() },
+            action: StorageProfileAction::Unregister {
+                name: "media".into(),
+            },
         };
         for intent in [
             crate::source::publication::SourceIntent::FileSpace(Box::new(file)),
@@ -1478,14 +1530,7 @@ mod tests {
 
     #[test]
     fn canonical_intent_body_golden_vectors_match_java_client() {
-        let actor = || {
-            (
-                [0x11u8; 32],
-                3u64,
-                "coord".to_string(),
-                "inc".to_string(),
-            )
-        };
+        let actor = || ([0x11u8; 32], 3u64, "coord".to_string(), "inc".to_string());
         let (certificate, revision, coordinator_id, coordinator_incarnation) = actor();
         let file = FileSpaceIntent {
             coordinator_certificate_sha256: certificate,

@@ -13,8 +13,8 @@ mod tests;
 #[cfg(feature = "capability-ingress")]
 pub mod transition;
 use crate::{
-    index::Hash,
     command::{InstantValue, MetaScopeRoute},
+    index::Hash,
     root::directory::{
         RootActorEnrollment, RootActorRole, ROOT_DIRECTORY_SCOPE, SECURITY_SOURCE_PUBLICATION_SCOPE,
     },

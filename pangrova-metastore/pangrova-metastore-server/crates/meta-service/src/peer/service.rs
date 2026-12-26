@@ -3,9 +3,9 @@
 
 mod directory;
 mod raft;
+mod readiness;
 mod recovery;
 mod snapshot;
-mod readiness;
 use super::{
     authority::CommittedPeerResolver,
     bootstrap::{GroupBootstrapCollectorClaim, PendingGroupBootstrapAuthority},

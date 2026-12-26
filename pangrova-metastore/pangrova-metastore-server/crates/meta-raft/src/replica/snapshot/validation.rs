@@ -17,7 +17,10 @@ use meta_protocol::{
         WorkerRetiredIdentity,
     },
 };
-use meta_state_machine::{worker::{require_member, require_retired_relationship}, ApplyLimits};
+use meta_state_machine::{
+    worker::{require_member, require_retired_relationship},
+    ApplyLimits,
+};
 use meta_storage::{Family, ReadView};
 use std::io;
 
@@ -32,9 +35,8 @@ impl SnapshotOwner {
             RootActorProcess::worker_identity_key(generation, identity).map_err(ioerr)?;
         let (_, process) = RootActorProcess::decode(&Self::get(view, Family::State, &process_key)?)
             .map_err(ioerr)?;
-        let actor_key =
-            directory::actor_enrollment_key(generation, process.certificate_sha256)
-                .map_err(ioerr)?;
+        let actor_key = directory::actor_enrollment_key(generation, process.certificate_sha256)
+            .map_err(ioerr)?;
         let (_, actor) = RootActorEnrollment::decode(&Self::get(view, Family::State, &actor_key)?)
             .map_err(ioerr)?;
         if process.key(generation).map_err(ioerr)? != process_key
@@ -127,8 +129,7 @@ impl SnapshotOwner {
                 let r = ScopeRoute::decode(&Self::get(
                     view,
                     Family::State,
-                    &directory::scope_key(g, &attempt.pending_scope_id)
-                        .map_err(ioerr)?,
+                    &directory::scope_key(g, &attempt.pending_scope_id).map_err(ioerr)?,
                 )?)
                 .map_err(ioerr)?;
                 if r.state != RouteState::Provisioning || r.binding().map_err(ioerr)? != p.route {
@@ -250,8 +251,7 @@ impl SnapshotOwner {
                 let r = ScopeRoute::decode(&Self::get(
                     view,
                     Family::State,
-                    &directory::scope_key(g, &attempt.pending_scope_id)
-                        .map_err(ioerr)?,
+                    &directory::scope_key(g, &attempt.pending_scope_id).map_err(ioerr)?,
                 )?)
                 .map_err(ioerr)?;
                 q.require_route(&r, prior).map_err(ioerr)
@@ -276,14 +276,8 @@ impl SnapshotOwner {
             self.crypto.as_ref(),
         )?;
         for (key, kind) in [
-            (
-                state::route_key(generation, scope).map_err(ioerr)?,
-                1u8,
-            ),
-            (
-                state::clock_key(generation, scope).map_err(ioerr)?,
-                5u8,
-            ),
+            (state::route_key(generation, scope).map_err(ioerr)?, 1u8),
+            (state::clock_key(generation, scope).map_err(ioerr)?, 5u8),
             (
                 state::receipt_budget_key(generation, scope).map_err(ioerr)?,
                 6u8,
@@ -331,8 +325,7 @@ impl SnapshotOwner {
         if let RelativeValue::SnapshotArchiveAdminRole(cell) = &rec.value {
             let route_key = state::route_key(generation, scope).map_err(ioerr)?;
             let (_, route, _) =
-                state::decode_route(&Self::get(view, Family::State, &route_key)?)
-                    .map_err(ioerr)?;
+                state::decode_route(&Self::get(view, Family::State, &route_key)?).map_err(ioerr)?;
             for version in cell
                 .current
                 .iter()
@@ -352,9 +345,8 @@ impl SnapshotOwner {
                     ));
                 }
                 let owner_scope = meta_protocol::root::directory::ROOT_DIRECTORY_SCOPE;
-                let key =
-                    state::anchor_key(generation, owner_scope, &role.actor.execution_id)
-                        .map_err(ioerr)?;
+                let key = state::anchor_key(generation, owner_scope, &role.actor.execution_id)
+                    .map_err(ioerr)?;
                 let (_, a) = meta_protocol::state::AnchorState::decode(&Self::get(
                     view,
                     Family::State,
@@ -373,8 +365,7 @@ impl SnapshotOwner {
         if let RelativeValue::SnapshotInstallGrant(cell) = &rec.value {
             let route_key = state::route_key(generation, scope).map_err(ioerr)?;
             let (_, route, _) =
-                state::decode_route(&Self::get(view, Family::State, &route_key)?)
-                    .map_err(ioerr)?;
+                state::decode_route(&Self::get(view, Family::State, &route_key)?).map_err(ioerr)?;
             for version in cell
                 .current
                 .iter()
@@ -565,10 +556,8 @@ impl SnapshotOwner {
                             let raw = Self::get(
                                 view,
                                 Family::State,
-                                &meta_protocol::root::scope::scope_recovery_pending_key(
-                                    generation,
-                                )
-                                .map_err(ioerr)?,
+                                &meta_protocol::root::scope::scope_recovery_pending_key(generation)
+                                    .map_err(ioerr)?,
                             )?;
                             let GroupRecoveryPending::ScopeProvision(pending) =
                                 GroupRecoveryPending::decode(&raw).map_err(ioerr)?
@@ -593,10 +582,8 @@ impl SnapshotOwner {
                             let raw = Self::get(
                                 view,
                                 Family::State,
-                                &meta_protocol::root::scope::scope_recovery_pending_key(
-                                    generation,
-                                )
-                                .map_err(ioerr)?,
+                                &meta_protocol::root::scope::scope_recovery_pending_key(generation)
+                                    .map_err(ioerr)?,
                             )?;
                             let GroupRecoveryPending::FloorAdvance(pending) =
                                 GroupRecoveryPending::decode(&raw).map_err(ioerr)?
@@ -626,14 +613,14 @@ impl SnapshotOwner {
                     if !a.capture.applied.at_or_before(applied) || a.capture.applied.index >= r {
                         return Err(err("root backup capture must precede original reservation"));
                     }
-                    let key = state::authoritative_anchor_key(
-                        generation,
-                        &a.holder.actor.execution_id,
-                    )
-                    .map_err(ioerr)?;
-                    let (_, original) = meta_protocol::state::AnchorState::decode(
-                        &Self::get(view, Family::State, &key)?,
-                    )
+                    let key =
+                        state::authoritative_anchor_key(generation, &a.holder.actor.execution_id)
+                            .map_err(ioerr)?;
+                    let (_, original) = meta_protocol::state::AnchorState::decode(&Self::get(
+                        view,
+                        Family::State,
+                        &key,
+                    )?)
                     .map_err(ioerr)?;
                     if original.anchor.fencing_token < a.holder.actor.fencing_token
                         || (original.anchor.fencing_token == a.holder.actor.fencing_token
@@ -733,9 +720,8 @@ impl SnapshotOwner {
                         }
                     }
                 }
-                let key =
-                    state::authoritative_anchor_key(generation, &v.actor.actor.execution_id)
-                        .map_err(ioerr)?;
+                let key = state::authoritative_anchor_key(generation, &v.actor.actor.execution_id)
+                    .map_err(ioerr)?;
                 let (_, actor) = meta_protocol::state::AnchorState::decode(&Self::get(
                     view,
                     Family::State,
@@ -757,8 +743,8 @@ impl SnapshotOwner {
                 if active.root_commitment != root.commitment(limits).map_err(ioerr)? {
                     return Err(err("pending archive transfer differs from selected root"));
                 }
-                let key = state::receipt_key(generation, scope, &active.operation_id)
-                    .map_err(ioerr)?;
+                let key =
+                    state::receipt_key(generation, scope, &active.operation_id).map_err(ioerr)?;
                 let raw = Self::get(view, Family::Auxiliary, &key)?;
                 if active.receipt.target.content_sha256 != active.receipt_sha256
                     || active.receipt.target.size_bytes
@@ -769,11 +755,9 @@ impl SnapshotOwner {
                         "pending archive transfer lacks exact retained hot receipt",
                     ));
                 }
-                let key = state::authoritative_anchor_key(
-                    generation,
-                    &active.actor.actor.execution_id,
-                )
-                .map_err(ioerr)?;
+                let key =
+                    state::authoritative_anchor_key(generation, &active.actor.actor.execution_id)
+                        .map_err(ioerr)?;
                 let (_, a) = meta_protocol::state::AnchorState::decode(&Self::get(
                     view,
                     Family::State,
@@ -820,8 +804,7 @@ impl SnapshotOwner {
                 if let Some((parent, _historical_token)) = &anchor.quality_parent {
                     // Original FK requires parent existence. Historical token
                     // can differ after parent reclaim; never rewrite it.
-                    let key =
-                        state::authoritative_anchor_key(generation, parent).map_err(ioerr)?;
+                    let key = state::authoritative_anchor_key(generation, parent).map_err(ioerr)?;
                     let raw = Self::get(view, Family::State, &key)?;
                     let relative = self.relative(generation, &key)?;
                     let v = self
@@ -838,8 +821,8 @@ impl SnapshotOwner {
                 execution_id,
                 index,
             } => {
-                let key = state::authoritative_anchor_key(generation, execution_id)
-                    .map_err(ioerr)?;
+                let key =
+                    state::authoritative_anchor_key(generation, execution_id).map_err(ioerr)?;
                 let raw = Self::get(view, Family::State, &key)?;
                 let relative = self.relative(generation, &key)?;
                 let v = self
@@ -867,13 +850,12 @@ impl SnapshotOwner {
                     WorkerRelativeValue::Budget(_) => None,
                 };
                 if let Some(identity) = identity {
-                    let key = worker::registration_key(generation, scope, identity)
-                        .map_err(ioerr)?;
+                    let key =
+                        worker::registration_key(generation, scope, identity).map_err(ioerr)?;
                     let registration =
                         WorkerRegistrationRecord::decode(&Self::get(view, Family::State, &key)?)
                             .map_err(ioerr)?;
-                    let key =
-                        worker::lease_key(generation, scope, identity).map_err(ioerr)?;
+                    let key = worker::lease_key(generation, scope, identity).map_err(ioerr)?;
                     let lease = WorkerLeaseRecord::decode(&Self::get(view, Family::State, &key)?)
                         .map_err(ioerr)?;
                     let current = require_member(registration, lease)?;
@@ -888,12 +870,9 @@ impl SnapshotOwner {
                     if current.fence.identity.worker_id != identity.worker_id {
                         return Err(err("worker logical key differs from exact primary"));
                     }
-                    let key = worker::retired_identity_key(
-                        generation,
-                        scope,
-                        &current.fence.identity,
-                    )
-                    .map_err(ioerr)?;
+                    let key =
+                        worker::retired_identity_key(generation, scope, &current.fence.identity)
+                            .map_err(ioerr)?;
                     let terminal = view.read(Family::Auxiliary, &key).map_err(ioerr)?;
                     match (&current.lifecycle, terminal) {
                         (WorkerLifecycle::Retired, Some(raw)) => {

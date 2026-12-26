@@ -120,14 +120,8 @@ impl RunningGroup {
         clock: Arc<dyn TrustedReadClock>,
     ) -> ExecutionResult<QueryJournalReceipt> {
         use journal::QueryJournalResolve;
-        let (status, publication) = journal::resolve(
-            &self.raft,
-            original.clone(),
-            cert,
-            deadline,
-            clock.clone(),
-        )
-        .await?;
+        let (status, publication) =
+            journal::resolve(&self.raft, original.clone(), cert, deadline, clock.clone()).await?;
         match status {
             QueryJournalResolve::Known(r) => return Ok((r, publication, clock)),
             QueryJournalResolve::Missing => return Err(ReadFailure::Unavailable),
@@ -165,8 +159,7 @@ impl RunningGroup {
         deadline: ReadDeadline,
         clock: Arc<dyn TrustedReadClock>,
     ) -> Result<JournalAcceptanceRead, ReadFailure> {
-        journal::read_acceptance(&self.raft, intent, cert, provider, deadline, clock)
-            .await
+        journal::read_acceptance(&self.raft, intent, cert, provider, deadline, clock).await
     }
     pub async fn redeem_query_journal_claim(
         &self,

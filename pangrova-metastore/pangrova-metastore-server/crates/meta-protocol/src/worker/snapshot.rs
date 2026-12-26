@@ -1,12 +1,12 @@
 //! Family, key and revision checks for generation-relative Worker records.
 use super::budget::WorkerRegistryBudget;
 use super::identity::read_identity;
-use super::lease::{WorkerLeaseRecord, WorkerRetiredIdentity};
-use super::member::WorkerRegistrationRecord;
 use super::keys::{
     actual_record_bytes, lease_key, registration_key, retired_identity_key, worker_budget_key,
     BUDGET_TAG, LEASE_TAG, REGISTRATION_TAG, RETIRED_TAG,
 };
+use super::lease::{WorkerLeaseRecord, WorkerRetiredIdentity};
+use super::member::WorkerRegistrationRecord;
 use super::require_worker_registry_scope;
 use crate::codec::{CodecError, Cursor};
 use crate::command::{read_frame, read_text};

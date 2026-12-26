@@ -6,7 +6,7 @@ pub(crate) fn test_transport_actor(
     target: &MetaScopeRoute,
 ) -> protocol::source::transport::SourceTransportActor {
     use protocol::root::directory::{
-        ROOT_DIRECTORY_SCOPE, RootActorEnrollment, RootActorProcess, RootActorRole as Role,
+        RootActorEnrollment, RootActorProcess, RootActorRole as Role, ROOT_DIRECTORY_SCOPE,
     };
     use protocol::storage::PersistedLogId;
     let (role, certificate_sha256, revision) = intent.transport_subject();

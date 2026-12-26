@@ -4,18 +4,18 @@ mod barrier;
 mod clock;
 pub mod deadline;
 mod diagnostics;
-mod scope;
 mod local;
+mod scope;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use local::LocalReplicaReader;
 
 pub(super) use barrier::{with_verified_view, PinnedResult};
+pub use clock::OperationClock;
 pub use clock::{check_publication, ReadPublication, TrustedReadClock};
 pub(super) use clock::{checked_clock, deadline_check};
 pub use diagnostics::{install_read_diagnostics, ReadDiagnostic};
-pub use clock::OperationClock;
 pub(super) use scope::exact_scope;
 
 use std::io;

@@ -19,7 +19,9 @@ pub(crate) mod bootstrap {
 }
 pub mod snapshot;
 
-pub use admission::{prepare_original_task_selection, qualify_source_transport, SourceAuthorization};
+pub use admission::{
+    prepare_original_task_selection, qualify_source_transport, SourceAuthorization,
+};
 pub use file::registry::read_file_registry;
 pub use journal::{
     qualify_query_journal_start, qualify_query_journal_transport,
@@ -42,30 +44,30 @@ pub use worker::{
 use meta_protocol::{
     command::{MetaScopeRoute, TypedResponse},
     coordinator::{
-        self, COORDINATOR_REGISTRY_SCOPE, CoordinatorCredentialIndex, CoordinatorMembershipCell,
-        CoordinatorPurpose,
+        self, CoordinatorCredentialIndex, CoordinatorMembershipCell, CoordinatorPurpose,
+        COORDINATOR_REGISTRY_SCOPE,
     },
-    receipt::archive::{ReceiptKind, retention::AdmissionDecision},
+    receipt::archive::{retention::AdmissionDecision, ReceiptKind},
     root::directory::{
-        self, GroupDescriptor, ROOT_DIRECTORY_SCOPE, RootActorEnrollment, RootActorProcess,
-        RootActorRole, RouteState, SECURITY_SOURCE_PUBLICATION_SCOPE, ScopeRoute,
+        self, GroupDescriptor, RootActorEnrollment, RootActorProcess, RootActorRole, RouteState,
+        ScopeRoute, ROOT_DIRECTORY_SCOPE, SECURITY_SOURCE_PUBLICATION_SCOPE,
     },
     source::acl::{
-        AclCell, AclIdentity, CurrentAcl, DirectRoleAssignments, RoleGrants,
-        TenantAuthority, TenantMembership, source_membership_prefix,
+        source_membership_prefix, AclCell, AclIdentity, CurrentAcl, DirectRoleAssignments,
+        RoleGrants, TenantAuthority, TenantMembership,
     },
+    source::budget::{source_domain_budget_key, SourceDomainBudget},
     source::catalog::{self, CatalogCell, CatalogMutation, CurrentCatalogProof},
-    source::budget::{SourceDomainBudget, source_domain_budget_key},
+    source::policy::{
+        source_scope_policy_key, SourceScopePolicy, MAX_SOURCE_SELECTED_BYTES,
+        MAX_SOURCE_SELECTED_RECORDS,
+    },
     source::prepare::CurrentSourcePrepare,
     source::publication::{
-        self as published, SourceAuthorityCommand, SourceAuthorityReceipt, SourceAuthorityRejection, SourceCell,
-        SourceIntent, SourceOutcome,
+        self as published, SourceAuthorityCommand, SourceAuthorityReceipt,
+        SourceAuthorityRejection, SourceCell, SourceIntent, SourceOutcome,
     },
     source::qualification::CurrentSourceQualification,
-    source::policy::{
-        MAX_SOURCE_SELECTED_BYTES, MAX_SOURCE_SELECTED_RECORDS, SourceScopePolicy,
-        source_scope_policy_key,
-    },
     source::session::{
         self as sql, CurrentSessionIssuer, OriginalQueryAdmission, SqlSessionCell,
         SqlSessionMutation,
@@ -78,7 +80,8 @@ use meta_protocol::{
     source::subject::{self, CurrentSubjectIssuer, SourceSubjectAttestation},
     state::{self, AnchorState, OperationReceipt, ReceiptBudget},
     worker::{
-        self as registry, WORKER_REGISTRY_SCOPE, WorkerLeaseRecord, WorkerMember, WorkerRegistrationRecord,
+        self as registry, WorkerLeaseRecord, WorkerMember, WorkerRegistrationRecord,
+        WORKER_REGISTRY_SCOPE,
     },
 };
 use meta_storage::{AtomicBatch, Family, ReadView, ScanStart, StateFamily};
@@ -327,8 +330,7 @@ fn gate(
         Some(batch),
     )
 }
-type ConfigQualification =
-    meta_protocol::source::qualification::InstallCatalogConfigQualification;
+type ConfigQualification = meta_protocol::source::qualification::InstallCatalogConfigQualification;
 fn selected_source_transport(
     selected: &mut Selected<'_, '_>,
     target: &MetaScopeRoute,
@@ -370,8 +372,7 @@ fn selected_source_policy(
         return Ok(None);
     };
     let Some(raw) = selected.get(
-        meta_protocol::source::qualification::catalog_config_qualification_key(g)
-            .map_err(err)?,
+        meta_protocol::source::qualification::catalog_config_qualification_key(g).map_err(err)?,
     )?
     else {
         return Ok(None);
@@ -526,8 +527,8 @@ pub(crate) fn stage_source_authority(
         selected.compare(batch)?;
         return Ok(reject(SourceAuthorityRejection::PermissionDenied));
     };
-    let config_key = meta_protocol::source::qualification::catalog_config_qualification_key(g)
-        .map_err(err)?;
+    let config_key =
+        meta_protocol::source::qualification::catalog_config_qualification_key(g).map_err(err)?;
     let Some(config_raw) = selected.get(config_key)? else {
         selected.compare(batch)?;
         return Ok(reject(SourceAuthorityRejection::PermissionDenied));
@@ -681,8 +682,7 @@ pub(crate) fn stage_source_authority(
     }
     // One shared bounded original receipt key and budget; no second ledger.
     let receipt_key =
-        state::receipt_key(g, SECURITY_SOURCE_PUBLICATION_SCOPE, &cmd.operation_id)
-            .map_err(err)?;
+        state::receipt_key(g, SECURITY_SOURCE_PUBLICATION_SCOPE, &cmd.operation_id).map_err(err)?;
     let budget_key =
         state::receipt_budget_key(g, SECURITY_SOURCE_PUBLICATION_SCOPE).map_err(err)?;
     let budget_raw = view

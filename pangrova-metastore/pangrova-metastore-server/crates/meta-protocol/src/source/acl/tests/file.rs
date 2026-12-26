@@ -1,7 +1,10 @@
 use crate::source::acl::*;
 
 fn when() -> InstantValue {
-    InstantValue { epoch_second: 1, nano: 0 }
+    InstantValue {
+        epoch_second: 1,
+        nano: 0,
+    }
 }
 
 fn grant(
@@ -51,7 +54,12 @@ fn acl<'a>(
     roles: &'a DirectRoleAssignments,
     grants: &'a [&'a RoleGrants],
 ) -> CurrentAcl<'a> {
-    CurrentAcl { tenant, membership, direct_roles: roles, role_grants: grants }
+    CurrentAcl {
+        tenant,
+        membership,
+        direct_roles: roles,
+        role_grants: grants,
+    }
 }
 
 #[test]
@@ -67,19 +75,94 @@ fn file_acl_checks_match_original_namespace_and_space_scope_rules() {
         principal: "alice".into(),
         role: "member".into(),
     };
-    let roles = DirectRoleAssignments { principal: "alice".into(), roles: vec!["reader".into()] };
+    let roles = DirectRoleAssignments {
+        principal: "alice".into(),
+        roles: vec!["reader".into()],
+    };
     let role_grants = RoleGrants {
         role: "reader".into(),
         grants: vec![
-            grant(1, "USAGE_STAGE", "STAGE", Some("lake"), Some("raw"), Some("events"), None),
-            grant(2, "READ_STAGE", "SCHEMA", Some("lake"), Some("raw"), None, None),
-            grant(3, "CREATE_STAGE", "SCHEMA", Some("lake"), Some("raw"), None, None),
-            grant(4, "READ_VOLUME", "VOLUME", Some("lake"), Some("raw"), Some("vol"), None),
-            grant(5, "CREATE_VOLUME", "CATALOG", Some("lake"), None, None, None),
-            grant(6, "OWNER", "STAGE", Some("lake"), Some("raw"), Some("owned"), None),
-            grant(7, "READ_STAGE", "STAGE", Some("lake"), Some("raw"), Some("events"), Some("column")),
-            grant(8, "READ_STAGE", "STAGE", Some("other"), Some("raw"), Some("events"), None),
-            grant(9, "READ_STAGE", "STORAGE_PROFILE", Some("lake"), Some("raw"), Some("events"), None),
+            grant(
+                1,
+                "USAGE_STAGE",
+                "STAGE",
+                Some("lake"),
+                Some("raw"),
+                Some("events"),
+                None,
+            ),
+            grant(
+                2,
+                "READ_STAGE",
+                "SCHEMA",
+                Some("lake"),
+                Some("raw"),
+                None,
+                None,
+            ),
+            grant(
+                3,
+                "CREATE_STAGE",
+                "SCHEMA",
+                Some("lake"),
+                Some("raw"),
+                None,
+                None,
+            ),
+            grant(
+                4,
+                "READ_VOLUME",
+                "VOLUME",
+                Some("lake"),
+                Some("raw"),
+                Some("vol"),
+                None,
+            ),
+            grant(
+                5,
+                "CREATE_VOLUME",
+                "CATALOG",
+                Some("lake"),
+                None,
+                None,
+                None,
+            ),
+            grant(
+                6,
+                "OWNER",
+                "STAGE",
+                Some("lake"),
+                Some("raw"),
+                Some("owned"),
+                None,
+            ),
+            grant(
+                7,
+                "READ_STAGE",
+                "STAGE",
+                Some("lake"),
+                Some("raw"),
+                Some("events"),
+                Some("column"),
+            ),
+            grant(
+                8,
+                "READ_STAGE",
+                "STAGE",
+                Some("other"),
+                Some("raw"),
+                Some("events"),
+                None,
+            ),
+            grant(
+                9,
+                "READ_STAGE",
+                "STORAGE_PROFILE",
+                Some("lake"),
+                Some("raw"),
+                Some("events"),
+                None,
+            ),
         ],
     };
     let grants = [&role_grants];
@@ -89,7 +172,13 @@ fn file_acl_checks_match_original_namespace_and_space_scope_rules() {
         .require_file_acl(
             "alice",
             "tenant-a",
-            &check("USAGE_STAGE", FileAclObject::Stage, Some("lake"), Some("raw"), Some("events"))
+            &check(
+                "USAGE_STAGE",
+                FileAclObject::Stage,
+                Some("lake"),
+                Some("raw"),
+                Some("events")
+            )
         )
         .is_ok());
     // SCHEMA namespace grants cascade to every stage inside that schema.
@@ -97,28 +186,52 @@ fn file_acl_checks_match_original_namespace_and_space_scope_rules() {
         .require_file_acl(
             "alice",
             "tenant-a",
-            &check("READ_STAGE", FileAclObject::Stage, Some("lake"), Some("raw"), Some("other"))
+            &check(
+                "READ_STAGE",
+                FileAclObject::Stage,
+                Some("lake"),
+                Some("raw"),
+                Some("other")
+            )
         )
         .is_ok());
     assert!(selected
         .require_file_acl(
             "alice",
             "tenant-a",
-            &check("CREATE_STAGE", FileAclObject::Stage, Some("lake"), Some("raw"), None)
+            &check(
+                "CREATE_STAGE",
+                FileAclObject::Stage,
+                Some("lake"),
+                Some("raw"),
+                None
+            )
         )
         .is_ok());
     assert!(selected
         .require_file_acl(
             "alice",
             "tenant-a",
-            &check("READ_VOLUME", FileAclObject::Volume, Some("lake"), Some("raw"), Some("vol"))
+            &check(
+                "READ_VOLUME",
+                FileAclObject::Volume,
+                Some("lake"),
+                Some("raw"),
+                Some("vol")
+            )
         )
         .is_ok());
     assert!(selected
         .require_file_acl(
             "alice",
             "tenant-a",
-            &check("CREATE_VOLUME", FileAclObject::Volume, Some("lake"), Some("raw"), None)
+            &check(
+                "CREATE_VOLUME",
+                FileAclObject::Volume,
+                Some("lake"),
+                Some("raw"),
+                None
+            )
         )
         .is_ok());
     // A STAGE grant never authorizes a VOLUME and vice versa; isolate the
@@ -141,21 +254,39 @@ fn file_acl_checks_match_original_namespace_and_space_scope_rules() {
         .require_file_acl(
             "alice",
             "tenant-a",
-            &check("READ_VOLUME", FileAclObject::Volume, Some("lake"), Some("raw"), Some("vol"))
+            &check(
+                "READ_VOLUME",
+                FileAclObject::Volume,
+                Some("lake"),
+                Some("raw"),
+                Some("vol")
+            )
         )
         .is_ok());
     assert!(volume_acl
         .require_file_acl(
             "alice",
             "tenant-a",
-            &check("READ_STAGE", FileAclObject::Stage, Some("lake"), Some("raw"), Some("vol"))
+            &check(
+                "READ_STAGE",
+                FileAclObject::Stage,
+                Some("lake"),
+                Some("raw"),
+                Some("vol")
+            )
         )
         .is_err());
     assert!(selected
         .require_file_acl(
             "alice",
             "tenant-a",
-            &check("READ_VOLUME", FileAclObject::Volume, Some("lake"), Some("raw"), Some("events"))
+            &check(
+                "READ_VOLUME",
+                FileAclObject::Volume,
+                Some("lake"),
+                Some("raw"),
+                Some("events")
+            )
         )
         .is_err());
     // Column-scoped, foreign-catalog and storage-profile grants do not satisfy.
@@ -177,7 +308,13 @@ fn file_acl_checks_match_original_namespace_and_space_scope_rules() {
         .require_file_acl(
             "alice",
             "tenant-a",
-            &check("READ_STAGE", FileAclObject::Stage, Some("lake"), Some("raw"), Some("events"))
+            &check(
+                "READ_STAGE",
+                FileAclObject::Stage,
+                Some("lake"),
+                Some("raw"),
+                Some("events")
+            )
         )
         .is_err());
     let profile_only = RoleGrants {
@@ -198,14 +335,26 @@ fn file_acl_checks_match_original_namespace_and_space_scope_rules() {
         .require_file_acl(
             "alice",
             "tenant-a",
-            &check("READ_STAGE", FileAclObject::Stage, Some("lake"), Some("raw"), Some("events"))
+            &check(
+                "READ_STAGE",
+                FileAclObject::Stage,
+                Some("lake"),
+                Some("raw"),
+                Some("events")
+            )
         )
         .is_err());
     assert!(selected
         .require_file_acl(
             "alice",
             "tenant-a",
-            &check("READ_STAGE", FileAclObject::Stage, Some("other"), Some("raw"), Some("events"))
+            &check(
+                "READ_STAGE",
+                FileAclObject::Stage,
+                Some("other"),
+                Some("raw"),
+                Some("events")
+            )
         )
         .is_err());
     // OWNER satisfies stage management but explicit non-owner privilege does not.
@@ -213,14 +362,26 @@ fn file_acl_checks_match_original_namespace_and_space_scope_rules() {
         .require_file_acl(
             "alice",
             "tenant-a",
-            &check("OWNER", FileAclObject::Stage, Some("lake"), Some("raw"), Some("owned"))
+            &check(
+                "OWNER",
+                FileAclObject::Stage,
+                Some("lake"),
+                Some("raw"),
+                Some("owned")
+            )
         )
         .is_ok());
     assert!(selected
         .require_file_acl(
             "alice",
             "tenant-a",
-            &check("OWNER", FileAclObject::Stage, Some("lake"), Some("raw"), Some("events"))
+            &check(
+                "OWNER",
+                FileAclObject::Stage,
+                Some("lake"),
+                Some("raw"),
+                Some("events")
+            )
         )
         .is_err());
     // Tenant namespace allowlists remain mandatory.
@@ -228,7 +389,13 @@ fn file_acl_checks_match_original_namespace_and_space_scope_rules() {
         .require_file_acl(
             "alice",
             "tenant-a",
-            &check("READ_STAGE", FileAclObject::Stage, Some("lake"), Some("hidden"), Some("events"))
+            &check(
+                "READ_STAGE",
+                FileAclObject::Stage,
+                Some("lake"),
+                Some("hidden"),
+                Some("events")
+            )
         )
         .is_err());
     // Inactive tenants and missing membership never grant.
@@ -239,14 +406,26 @@ fn file_acl_checks_match_original_namespace_and_space_scope_rules() {
         .require_file_acl(
             "alice",
             "tenant-a",
-            &check("USAGE_STAGE", FileAclObject::Stage, Some("lake"), Some("raw"), Some("events"))
+            &check(
+                "USAGE_STAGE",
+                FileAclObject::Stage,
+                Some("lake"),
+                Some("raw"),
+                Some("events")
+            )
         )
         .is_err());
     assert!(selected
         .require_file_acl(
             "bob",
             "tenant-a",
-            &check("USAGE_STAGE", FileAclObject::Stage, Some("lake"), Some("raw"), Some("events"))
+            &check(
+                "USAGE_STAGE",
+                FileAclObject::Stage,
+                Some("lake"),
+                Some("raw"),
+                Some("events")
+            )
         )
         .is_err());
 }
@@ -264,14 +443,49 @@ fn storage_profile_acl_checks_match_original_exact_object_type_and_view_rule() {
         principal: "alice".into(),
         role: "member".into(),
     };
-    let roles = DirectRoleAssignments { principal: "alice".into(), roles: vec!["reader".into()] };
+    let roles = DirectRoleAssignments {
+        principal: "alice".into(),
+        roles: vec!["reader".into()],
+    };
     let role_grants = RoleGrants {
         role: "reader".into(),
         grants: vec![
-            grant(1, "READ_STORAGE_PROFILE", "STORAGE_PROFILE", Some("media"), None, None, None),
-            grant(2, "MANAGE_STORAGE_PROFILE", "STORAGE_PROFILE", Some("*"), None, None, None),
-            grant(3, "VIEW_STORAGE_PROFILE", "STORAGE_PROFILE", Some("media"), Some("raw"), None, None),
-            grant(4, "READ_STORAGE_PROFILE", "CATALOG", Some("media"), None, None, None),
+            grant(
+                1,
+                "READ_STORAGE_PROFILE",
+                "STORAGE_PROFILE",
+                Some("media"),
+                None,
+                None,
+                None,
+            ),
+            grant(
+                2,
+                "MANAGE_STORAGE_PROFILE",
+                "STORAGE_PROFILE",
+                Some("*"),
+                None,
+                None,
+                None,
+            ),
+            grant(
+                3,
+                "VIEW_STORAGE_PROFILE",
+                "STORAGE_PROFILE",
+                Some("media"),
+                Some("raw"),
+                None,
+                None,
+            ),
+            grant(
+                4,
+                "READ_STORAGE_PROFILE",
+                "CATALOG",
+                Some("media"),
+                None,
+                None,
+                None,
+            ),
         ],
     };
     let grants = [&role_grants];
@@ -280,7 +494,13 @@ fn storage_profile_acl_checks_match_original_exact_object_type_and_view_rule() {
         .require_file_acl(
             "alice",
             "tenant-a",
-            &check("READ_STORAGE_PROFILE", FileAclObject::StorageProfile, None, None, Some("media"))
+            &check(
+                "READ_STORAGE_PROFILE",
+                FileAclObject::StorageProfile,
+                None,
+                None,
+                Some("media")
+            )
         )
         .is_ok());
     // MANAGE_STORAGE_PROFILE satisfies VIEW_STORAGE_PROFILE exactly as the original provider.
@@ -288,7 +508,13 @@ fn storage_profile_acl_checks_match_original_exact_object_type_and_view_rule() {
         .require_file_acl(
             "alice",
             "tenant-a",
-            &check("VIEW_STORAGE_PROFILE", FileAclObject::StorageProfile, None, None, Some("other"))
+            &check(
+                "VIEW_STORAGE_PROFILE",
+                FileAclObject::StorageProfile,
+                None,
+                None,
+                Some("other")
+            )
         )
         .is_ok());
     // Invalid profile grant shapes (schema present, wrong object type) never satisfy.
@@ -310,21 +536,39 @@ fn storage_profile_acl_checks_match_original_exact_object_type_and_view_rule() {
         .require_file_acl(
             "alice",
             "tenant-a",
-            &check("VIEW_STORAGE_PROFILE", FileAclObject::StorageProfile, None, None, Some("media"))
+            &check(
+                "VIEW_STORAGE_PROFILE",
+                FileAclObject::StorageProfile,
+                None,
+                None,
+                Some("media")
+            )
         )
         .is_err());
     assert!(selected
         .require_file_acl(
             "alice",
             "tenant-a",
-            &check("READ_STORAGE_PROFILE", FileAclObject::StorageProfile, None, None, Some("other"))
+            &check(
+                "READ_STORAGE_PROFILE",
+                FileAclObject::StorageProfile,
+                None,
+                None,
+                Some("other")
+            )
         )
         .is_err());
     assert!(selected
         .require_file_acl(
             "alice",
             "tenant-a",
-            &check("MANAGE_STORAGE_PROFILE", FileAclObject::StorageProfile, None, None, Some("other"))
+            &check(
+                "MANAGE_STORAGE_PROFILE",
+                FileAclObject::StorageProfile,
+                None,
+                None,
+                Some("other")
+            )
         )
         .is_ok());
 }
@@ -332,18 +576,81 @@ fn storage_profile_acl_checks_match_original_exact_object_type_and_view_rule() {
 #[test]
 fn file_acl_check_shapes_reject_unbounded_or_mixed_targets() {
     for invalid in [
-        check("READ_STAGE", FileAclObject::Stage, None, Some("raw"), Some("events")),
-        check("READ_STAGE", FileAclObject::Stage, Some("lake"), None, Some("events")),
-        check("CREATE_STAGE", FileAclObject::Stage, Some("lake"), Some("raw"), Some("events")),
-        check("READ_STAGE", FileAclObject::Stage, Some("lake"), Some("raw"), None),
-        check("SELECT", FileAclObject::Stage, Some("lake"), Some("raw"), Some("events")),
-        check("READ_STAGE", FileAclObject::Volume, Some("lake"), Some("raw"), Some("events")),
-        check("READ_STORAGE_PROFILE", FileAclObject::StorageProfile, Some("lake"), None, Some("media")),
-        check("READ_STORAGE_PROFILE", FileAclObject::StorageProfile, None, None, None),
-        check("READ_STORAGE_PROFILE", FileAclObject::StorageProfile, None, None, Some("*")),
-        check("SELECT", FileAclObject::StorageProfile, None, None, Some("media")),
+        check(
+            "READ_STAGE",
+            FileAclObject::Stage,
+            None,
+            Some("raw"),
+            Some("events"),
+        ),
+        check(
+            "READ_STAGE",
+            FileAclObject::Stage,
+            Some("lake"),
+            None,
+            Some("events"),
+        ),
+        check(
+            "CREATE_STAGE",
+            FileAclObject::Stage,
+            Some("lake"),
+            Some("raw"),
+            Some("events"),
+        ),
+        check(
+            "READ_STAGE",
+            FileAclObject::Stage,
+            Some("lake"),
+            Some("raw"),
+            None,
+        ),
+        check(
+            "SELECT",
+            FileAclObject::Stage,
+            Some("lake"),
+            Some("raw"),
+            Some("events"),
+        ),
+        check(
+            "READ_STAGE",
+            FileAclObject::Volume,
+            Some("lake"),
+            Some("raw"),
+            Some("events"),
+        ),
+        check(
+            "READ_STORAGE_PROFILE",
+            FileAclObject::StorageProfile,
+            Some("lake"),
+            None,
+            Some("media"),
+        ),
+        check(
+            "READ_STORAGE_PROFILE",
+            FileAclObject::StorageProfile,
+            None,
+            None,
+            None,
+        ),
+        check(
+            "READ_STORAGE_PROFILE",
+            FileAclObject::StorageProfile,
+            None,
+            None,
+            Some("*"),
+        ),
+        check(
+            "SELECT",
+            FileAclObject::StorageProfile,
+            None,
+            None,
+            Some("media"),
+        ),
     ] {
-        assert!(invalid.validate().is_err(), "unexpected valid file ACL check: {invalid:?}");
+        assert!(
+            invalid.validate().is_err(),
+            "unexpected valid file ACL check: {invalid:?}"
+        );
     }
 }
 
@@ -394,8 +701,8 @@ fn membership_prefix_is_framed_and_disjoint_from_all_other_identities() {
 fn membership_import_and_snapshot_reconcile_the_same_relative_key() {
     use crate::{
         source::bootstrap::import::SourceBootstrapCell,
-        source::publication::{validate_source_relative_record, SourceRelativeValue},
         source::policy::InitialSourceRoster,
+        source::publication::{validate_source_relative_record, SourceRelativeValue},
     };
     let cell = AclCell::Membership(TenantMembership {
         tenant: "xyz".into(),

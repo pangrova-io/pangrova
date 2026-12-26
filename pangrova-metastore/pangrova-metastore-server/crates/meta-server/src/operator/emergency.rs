@@ -2,18 +2,15 @@
 //! Does not open local Raft/storage or mint an administrator identity.
 use super::transport::{endpoint, parse_timeout};
 use crate::{
-    config::input::{invalid, read_local},
     clock::SystemReadClock,
+    config::input::{invalid, read_local},
 };
 use meta_protocol::{
     command::InstantValue,
-    root::emergency::{MAX_EMERGENCY_BODY_BYTES, RootEmergencyIntent, RootEmergencyReceipt},
+    root::emergency::{RootEmergencyIntent, RootEmergencyReceipt, MAX_EMERGENCY_BODY_BYTES},
     rpc as wire,
 };
-use meta_raft::replica::{
-    TrustedReadClock,
-    DeadlineFailure, ReadDeadline,
-};
+use meta_raft::replica::{DeadlineFailure, ReadDeadline, TrustedReadClock};
 use std::{io, path::Path, time::Duration};
 pub const USAGE: &str = "meta-server <submit-root-emergency|resolve-root-emergency> <https-endpoint> <tls-server-name> <server-leaf-sha256-hex> <ca.pem> <new-admin.pem> <new-admin.key> <canonical-intent.bin> <raw-operator-public-key> <detached-signature> <timeout-ms>";
 fn ioerr(e: impl std::fmt::Display) -> io::Error {
@@ -298,10 +295,8 @@ mod tests {
         }
         let error = rpc_error(tonic::Status::unavailable("untrusted remote detail"));
         assert!(!error.to_string().contains("untrusted remote detail"));
-        assert!(
-            error
-                .to_string()
-                .contains("resolve the exact original intent")
-        );
+        assert!(error
+            .to_string()
+            .contains("resolve the exact original intent"));
     }
 }
