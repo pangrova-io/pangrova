@@ -29,15 +29,22 @@ import org.pangrova.protocol.meta.v1.SourceBootstrapMutationResponse;
 import org.pangrova.protocol.meta.v1.SourceBootstrapServiceGrpc;
 
 import java.io.IOException;
+import java.security.GeneralSecurityException;
+import java.security.KeyPairGenerator;
+import java.security.MessageDigest;
+import java.security.Signature;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Exercise the generated status RPCs separately from the live Rust process and mTLS interop suite. */
 final class RootRecoveryResolutionTest {
@@ -173,21 +180,39 @@ final class RootRecoveryResolutionTest {
     }
 
     @Test
-    void signedPageStatusRequiresBothTheOriginalOperationAndItsIntent() {
+    void signedPageStatusRequiresBothTheOriginalOperationAndItsIntent() throws GeneralSecurityException {
         var route = new MetaRoute(ROOT.clusterIncarnation(), ROOT.groupId(),
                 SourceBootstrapCodec.SOURCE_SCOPE.toByteArray(), 1, 9, 1);
         byte[] hash = TARGET.toByteArray();
         var pending = new SourceBootstrapCodec.Pending(route,
                 new SourceBootstrapCodec.LogId(1, 0, 9), new SourceBootstrapCodec.LogId(1, 0, 1), hash);
+        var rows = List.of(SourceBootstrapCodec.aclAuthorizationRevision(1),
+                SourceBootstrapCodec.aclTenant("tenant-a", true, List.of(), List.of()),
+                SourceBootstrapCodec.sessionTenantRoster("tenant-a"));
+        var roster = SourceBootstrapCodec.rosterSummary(rows);
         var authority = new SourceBootstrapCodec.InitialAuthority(
-                new SourceBootstrapCodec.ManifestRef(1, hash, "private/acl", "v1", 1, hash),
-                hash, hash, 3, 431, 1, 87, 91, 16, 65536, 1);
+                new SourceBootstrapCodec.ManifestRef(1, hash, "private/acl", "v1", 1, roster.hash()),
+                roster.hash(), hash, roster.records(), roster.bytes(), 1, roster.maxKeyBytes(),
+                roster.maxValueBytes(), 16, 65536, 1);
+        var keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        byte[] encoded = keys.getPublic().getEncoded();
+        byte[] publicKey = Arrays.copyOfRange(encoded, encoded.length - 32, encoded.length);
         var policy = new SourceBootstrapCodec.SourcePolicy(64, 1048576, 128, 64, 262144,
                 new SourceBootstrapCodec.FramePolicy(1, hash, "private/frame", 15),
                 new SourceBootstrapCodec.CatalogConfigPolicy(1, hash, "private/config"),
-                hash, hash, hash, hash, authority);
+                hash, hash, MessageDigest.getInstance("SHA-256").digest(publicKey), hash, authority);
         var bootstrap = new SourceBootstrapAuthorityClient(channel, ROOT, ADMIN, 7);
-        var page = ByteString.copyFromUtf8("opaque-signed-page");
+        var signer = Signature.getInstance("Ed25519");
+        signer.initSign(keys.getPrivate());
+        byte[] body = SourceBootstrapCodec.pageSignedBody(pending, policy, authority, 0, rows);
+        signer.update(body);
+        var page = ByteString.copyFrom(SourceBootstrapCodec.encodePage(
+                pending, policy, authority, 0, rows, publicKey, signer.sign()));
+        byte[] unsigned = page.toByteArray();
+        Arrays.fill(unsigned, unsigned.length - 64, unsigned.length, (byte) 0);
+        assertThrows(IllegalArgumentException.class, () -> bootstrap.resolveImportPage(
+                route, pending, policy, 0, unsigned, ORIGINAL, status, workflow()));
+        assertEquals(0, reads);
         var denied = RootRecoveryUnavailableReason.ROOT_RECOVERY_UNAVAILABLE_REASON_PERMISSION_DENIED;
         sourceReply = ResolveSourceBootstrapResponse.newBuilder()
                 .setUnavailable(RootRecoveryUnavailable.newBuilder().setReason(denied)).build();
@@ -195,7 +220,11 @@ final class RootRecoveryResolutionTest {
                 bootstrap.resolveImportPage(route, pending, policy, 0, page.toByteArray(), ORIGINAL,
                         status, workflow())).reason());
         var original = observedSource.getOriginal();
-        assertEquals(page, original.getImportPage().getSignedCanonicalPage());
+        var received = original.getImportPage().getSignedCanonicalPage();
+        assertEquals(page, received);
+        signer.initVerify(keys.getPublic());
+        signer.update(body);
+        assertTrue(signer.verify(received.substring(received.size() - 64).toByteArray()));
         assertEquals(ADMIN, original.getOriginalAdminCertificateSha256());
         assertEquals(7, original.getOriginalAdminEnrollmentRevision());
         assertEquals(ORIGINAL.truncatedTo(ChronoUnit.MICROS),

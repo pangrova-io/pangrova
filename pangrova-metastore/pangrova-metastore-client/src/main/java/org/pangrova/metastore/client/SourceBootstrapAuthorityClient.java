@@ -38,7 +38,6 @@ import static org.pangrova.metastore.client.SourceAuthorityChecks.requireNonzero
 public final class SourceBootstrapAuthorityClient {
     private static final int MAX_REQUEST = 2 * 1024 * 1024;
     private static final int MAX_RESPONSE = 16 * 1024;
-    private static final int MAX_SIGNED_ARTIFACT_BYTES = 1280 * 1024;
     private static final MethodDescriptor<InstallCatalogConfigQualificationRequest, SourceBootstrapMutationResponse>
             INSTALL_QUALIFICATION = MetaWireCodec.strict(
             SourceBootstrapServiceGrpc.getInstallCatalogConfigQualificationMethod(),
@@ -140,14 +139,11 @@ public final class SourceBootstrapAuthorityClient {
             byte[] signature, Instant deadline) {
         Objects.requireNonNull(targetRoute);
         Objects.requireNonNull(policy);
-        Objects.requireNonNull(signerPublicKey);
-        Objects.requireNonNull(acceptanceBody);
-        Objects.requireNonNull(signature);
-        if (operationId == null || operationId.length == 0 || operationId.length > 128) {
-            throw new IllegalArgumentException("Invalid catalog config qualification operation ID");
-        }
-        requireNonzeroDigest(signerPublicKey, "catalog signer key");
-        if (signature.length != 64) throw new IllegalArgumentException("Invalid catalog config signature");
+        SourceBootstrapCodec.requireCatalogInputs(operationId, signerPublicKey, acceptanceBody, signature);
+        operationId = operationId.clone();
+        signerPublicKey = signerPublicKey.clone();
+        acceptanceBody = acceptanceBody.clone();
+        signature = signature.clone();
         Instant chosen = deadline.truncatedTo(ChronoUnit.MICROS);
         byte[] intent = SourceBootstrapCodec.catalogConfigIntentDigest(targetRoute, operationId, chosen, policy,
                 localLeaf.toByteArray(), administratorRevision, signerPublicKey, acceptanceBody, signature);
@@ -202,12 +198,10 @@ public final class SourceBootstrapAuthorityClient {
     private SourceBootstrapMutationRequest bootstrapRequest(MetaRoute targetRoute, SourceBootstrapCodec.Pending pending,
             Instant deadline, boolean importPage, byte[] signedArtifact) {
         if (!pending.route().equals(targetRoute)) throw new IllegalArgumentException("Changed pending source route");
-        if (signedArtifact == null || signedArtifact.length == 0 || signedArtifact.length > MAX_SIGNED_ARTIFACT_BYTES) {
-            throw new IllegalArgumentException("Invalid signed source bootstrap artifact");
-        }
+        ByteString artifact = SourceBootstrapCodec.copyArtifact(importPage, signedArtifact);
         Instant chosen = deadline.truncatedTo(ChronoUnit.MICROS);
-        byte[] intent = SourceBootstrapCodec.bootstrapIntentDigest(localLeaf.toByteArray(), administratorRevision,
-                chosen, targetRoute, importPage, signedArtifact);
+        byte[] intent = SourceBootstrapCodec.bootstrapWireDigest(localLeaf.toByteArray(), administratorRevision,
+                chosen, targetRoute, importPage, artifact);
         var request = SourceBootstrapMutationRequest.newBuilder()
                 .setRootRoute(MetaWireCodec.encodeRoute(rootRoute))
                 .setTargetRoute(MetaWireCodec.encodeRoute(targetRoute))
@@ -215,7 +209,6 @@ public final class SourceBootstrapAuthorityClient {
                 .setOriginalAdminEnrollmentRevision(administratorRevision)
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(chosen))
                 .setIntentSha256(ByteString.copyFrom(intent));
-        ByteString artifact = ByteString.copyFrom(signedArtifact);
         if (importPage) {
             request.setImportPage(SourceBootstrapImport.newBuilder().setSignedCanonicalPage(artifact));
         } else {

@@ -64,8 +64,11 @@ public final class SourceBootstrapCodec {
     private static final int MAX_BOOTSTRAP_ROWS = 128;
     private static final int MAX_TEXT_ITEMS = 4096;
     private static final int MAX_PREFIX_BYTES = 800;
-    private static final int MAX_SIGNED_ARTIFACT_BYTES = 1280 * 1024;
-    private static final int MAX_ACTION_BYTES = MAX_SIGNED_ARTIFACT_BYTES + 5;
+    private static final int MAX_PAGE_BYTES = 1280 * 1024;
+    private static final int MAX_EVIDENCE_BYTES = 8192;
+    private static final int MAX_ROLE_BODY = 4096;
+    private static final byte[] ZERO_SIGNATURE = new byte[64];
+    private static final int SIGNER_AND_SIGNATURE_BYTES = 32 + ZERO_SIGNATURE.length;
     private static final int MAX_FRAME_BYTES = 65535;
     private static final int ACL_TAG = 30;
     private static final int SESSION_ROSTER_TAG = 36;
@@ -494,9 +497,7 @@ public final class SourceBootstrapCodec {
     public static byte[] encodePage(Pending pending, SourcePolicy policy, InitialAuthority authority,
             int ordinal, List<Row> rows, byte[] signerPublicKey, byte[] signature) {
         signerPublicKey = copyDigest(signerPublicKey, "page signer key");
-        if (signature == null || signature.length != 64) {
-            throw new IllegalArgumentException("Invalid page signature");
-        }
+        signature = copySignature(signature);
         byte[] body = pageSignedBody(pending, policy, authority, ordinal, rows);
         return signedArtifact(body, PAGE_DOMAIN.length, signerPublicKey, signature);
     }
@@ -519,10 +520,14 @@ public final class SourceBootstrapCodec {
         writeU32(out, ordinal);
         writeU16(out, rows.size());
         for (Row row : rows) {
+            // Rust charges the signing domain, each tagged u32 frame and the detached key/signature.
+            int remaining = MAX_PAGE_BYTES - SIGNER_AND_SIGNATURE_BYTES - out.size();
+            if (row.value.length > remaining - 1 - Integer.BYTES) {
+                throw new IllegalArgumentException("Source bootstrap page exceeds signing limit");
+            }
             out.write(row.cellTag);
-            byte[] raw = row.value();
-            writeU32(out, raw.length);
-            out.writeBytes(raw);
+            writeU32(out, row.value.length);
+            out.writeBytes(row.value);
         }
     }
 
@@ -548,6 +553,9 @@ public final class SourceBootstrapCodec {
         var out = new ByteArrayOutputStream();
         out.writeBytes(EVIDENCE_DOMAIN);
         appendEvidenceFields(out, pending, observedCut, policy.commitment(), authority);
+        if (out.size() - EVIDENCE_DOMAIN.length > MAX_EVIDENCE_BYTES - SIGNER_AND_SIGNATURE_BYTES) {
+            throw new IllegalArgumentException("Source bootstrap evidence exceeds wire limit");
+        }
         return out.toByteArray();
     }
 
@@ -555,9 +563,7 @@ public final class SourceBootstrapCodec {
     public static byte[] encodeEvidence(Pending pending, LogId observedCut, SourcePolicy policy,
             InitialAuthority authority, byte[] signerPublicKey, byte[] signature) {
         signerPublicKey = copyDigest(signerPublicKey, "evidence signer key");
-        if (signature == null || signature.length != 64) {
-            throw new IllegalArgumentException("Invalid evidence signature");
-        }
+        signature = copySignature(signature);
         byte[] body = evidenceSignedBody(pending, observedCut, policy, authority);
         return signedArtifact(body, EVIDENCE_DOMAIN.length, signerPublicKey, signature);
     }
@@ -571,6 +577,21 @@ public final class SourceBootstrapCodec {
         authority.append(actual);
         if (!MessageDigest.isEqual(expected.toByteArray(), actual.toByteArray())) {
             throw new IllegalArgumentException("Bootstrap authority differs from scope policy");
+        }
+    }
+
+    private static byte[] copySignature(byte[] signature) {
+        if (signature == null || signature.length != ZERO_SIGNATURE.length) {
+            throw new IllegalArgumentException("Invalid detached signature");
+        }
+        byte[] copy = signature.clone();
+        rejectZeroSignature(copy);
+        return copy;
+    }
+
+    private static void rejectZeroSignature(byte[] signature) {
+        if (MessageDigest.isEqual(signature, ZERO_SIGNATURE)) {
+            throw new IllegalArgumentException("Zero detached signature");
         }
     }
 
@@ -596,32 +617,53 @@ public final class SourceBootstrapCodec {
     /** Compute the stable root intent digest for one signed source bootstrap import or completion. */
     public static byte[] bootstrapIntentDigest(byte[] administratorCertificate, long administratorRevision,
             Instant deadline, MetaRoute targetRoute, boolean importPage, byte[] signedArtifact) {
+        return bootstrapWireDigest(administratorCertificate, administratorRevision, deadline, targetRoute,
+                importPage, copyArtifact(importPage, signedArtifact));
+    }
+
+    static ByteString copyArtifact(boolean importPage, byte[] artifact) {
+        requireArtifactSize(importPage, artifact == null ? 0 : artifact.length);
+        return ByteString.copyFrom(artifact);
+    }
+
+    private static void requireArtifactSize(boolean importPage, int size) {
+        // Only page signing charges the domain. Evidence is bounded by its encoded wire length.
+        int limit = importPage ? MAX_PAGE_BYTES - PAGE_DOMAIN.length : MAX_EVIDENCE_BYTES;
+        if (size <= SIGNER_AND_SIGNATURE_BYTES || size > limit) {
+            throw new IllegalArgumentException("Invalid signed source bootstrap artifact size");
+        }
+    }
+
+    static byte[] bootstrapWireDigest(byte[] administratorCertificate, long administratorRevision,
+            Instant deadline, MetaRoute targetRoute, boolean importPage, ByteString signedArtifact) {
         administratorCertificate = copyDigest(administratorCertificate, "administrator certificate");
         if (administratorRevision <= 0) {
             throw new IllegalArgumentException("Invalid administrator revision");
         }
         Objects.requireNonNull(deadline);
         Objects.requireNonNull(targetRoute);
-        Objects.requireNonNull(signedArtifact);
         if (!Arrays.equals(targetRoute.scopeId(), SOURCE_SCOPE.toByteArray())) {
             throw new IllegalArgumentException("Bootstrap target is not the source publication scope");
         }
-        var action = new ByteArrayOutputStream();
-        action.write(importPage ? 1 : 2);
-        writeU32(action, signedArtifact.length);
-        action.writeBytes(signedArtifact);
-        if (action.size() > MAX_ACTION_BYTES) {
-            throw new IllegalArgumentException("Source bootstrap action exceeds bound");
-        }
+        requireArtifactSize(importPage, signedArtifact.size());
+        int keyStart = signedArtifact.size() - SIGNER_AND_SIGNATURE_BYTES;
+        int signatureStart = signedArtifact.size() - ZERO_SIGNATURE.length;
+        SourceAuthorityChecks.requireNonzeroDigest(
+                signedArtifact.substring(keyStart, signatureStart).toByteArray(), "bootstrap signer key");
+        rejectZeroSignature(signedArtifact.substring(signatureStart).toByteArray());
         var out = new ByteArrayOutputStream();
         out.writeBytes(BOOTSTRAP_INTENT_DOMAIN);
         out.writeBytes(administratorCertificate);
         writeU64(out, administratorRevision);
         appendInstant(out, deadline);
         appendRoute(out, targetRoute);
-        writeU32(out, action.size());
-        out.writeBytes(action.toByteArray());
-        return sha256(out.toByteArray());
+        writeU32(out, 1 + Integer.BYTES + signedArtifact.size());
+        out.write(importPage ? 1 : 2);
+        writeU32(out, signedArtifact.size());
+        var digest = sha256Digest();
+        digest.update(out.toByteArray());
+        digest.update(signedArtifact.asReadOnlyByteBuffer());
+        return digest.digest();
     }
 
     /** Exact canonical body of the independently signed catalog-config release role. */
@@ -644,21 +686,28 @@ public final class SourceBootstrapCodec {
         return out.toByteArray();
     }
 
+    static void requireCatalogInputs(byte[] operationId, byte[] signer, byte[] acceptanceBody, byte[] signature) {
+        if (operationId == null || operationId.length == 0 || operationId.length > MAX_ID
+                || signer == null || signer.length != 32 || acceptanceBody == null || acceptanceBody.length == 0
+                || acceptanceBody.length > MAX_ROLE_BODY
+                || signature == null || signature.length != ZERO_SIGNATURE.length) {
+            throw new IllegalArgumentException("Invalid catalog config qualification inputs");
+        }
+    }
+
     /** Compute the stable intent digest for one catalog-config qualification install. */
     public static byte[] catalogConfigIntentDigest(MetaRoute targetRoute, byte[] operationId, Instant deadline,
             SourcePolicy policy, byte[] administratorCertificate, long administratorRevision,
             byte[] signerPublicKey, byte[] acceptanceBody, byte[] signature) {
         Objects.requireNonNull(policy);
         Objects.requireNonNull(targetRoute);
-        Objects.requireNonNull(operationId);
+        requireCatalogInputs(operationId, signerPublicKey, acceptanceBody, signature);
         Objects.requireNonNull(deadline);
         administratorCertificate = copyDigest(administratorCertificate, "administrator certificate");
         signerPublicKey = copyDigest(signerPublicKey, "catalog signer key");
-        if (administratorRevision <= 0 || operationId.length == 0 || operationId.length > MAX_ID) {
+        signature = copySignature(signature);
+        if (administratorRevision <= 0) {
             throw new IllegalArgumentException("Invalid catalog config qualification identity");
-        }
-        if (signature == null || signature.length != 64) {
-            throw new IllegalArgumentException("Invalid catalog signature");
         }
         var out = new ByteArrayOutputStream();
         out.writeBytes(SOURCE_INTENT_DOMAIN);

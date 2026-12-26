@@ -4,9 +4,15 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.metastore.api.MetaRoute;
 
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.KeyPairGenerator;
+import java.security.MessageDigest;
+import java.security.Signature;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -113,13 +119,13 @@ final class SourceBootstrapCodecTest {
                 hex(java.util.Arrays.copyOf(pageBody, 49)));
         assertEquals("b862ac12c3d7fb34709a94e10356300ad11375cfc4a4355778280fafde4395c4",
                 hex(SourceBootstrapCodec.pageOperationId(pending, policy, 0)));
-        byte[] page = SourceBootstrapCodec.encodePage(pending, policy, authority, 0, rows, fill(0x21),
-                java.util.Arrays.copyOf(new byte[64], 64));
-        // derive real relative comparisons through full encode against Rust body lengths/prefix
+        byte[] pageSignature = new byte[64];
+        Arrays.fill(pageSignature, (byte) 0x42);
+        byte[] page = SourceBootstrapCodec.encodePage(pending, policy, authority, 0, rows, fill(0x21), pageSignature);
         assertEquals(0x00, page[0]);
         assertEquals(0xe4, page[1] & 0xff);
         var evidence = SourceBootstrapCodec.encodeEvidence(pending,
-                new SourceBootstrapCodec.LogId(1, 0, 9), policy, authority, fill(0x21), new byte[64]);
+                new SourceBootstrapCodec.LogId(1, 0, 9), policy, authority, fill(0x21), pageSignature);
         assertEquals("7b8d14cbaab3acd7c1e0526d2a89067da926abcf1887acf1a59a47cdc668f221",
                 hex(SourceBootstrapCodec.evidenceOperationId(pending, policy)));
         assertEquals(0x00, evidence[0]);
@@ -130,13 +136,116 @@ final class SourceBootstrapCodecTest {
         byte[] intent = SourceBootstrapCodec.catalogConfigIntentDigest(tree, bytes("catalog-config-qualification"),
                 Instant.ofEpochSecond(5000), policy, fill(0xA1), 5, fill(0x31), acceptance, signature);
         assertEquals("06dfd696b1adcf6902000c72f6a984d6c0dfe26e48829850ee1a5be33d9f7580", hex(intent));
-        byte[] pageSignature = new byte[64]; java.util.Arrays.fill(pageSignature, (byte) 0x42);
         assertEquals("c4a880bbd375ca68adae82ad0d859fa6a6e7dbe09e2cd18e150ea1dc3d887ef6",
-                hex(SourceBootstrapCodec.bootstrapIntentDigest(fill(0xA1), 5, Instant.ofEpochSecond(5000),
-                        tree, true, SourceBootstrapCodec.encodePage(pending, policy, authority, 0, rows, fill(0x21), pageSignature))));
+                hex(SourceBootstrapCodec.bootstrapIntentDigest(fill(0xA1), 5,
+                        Instant.ofEpochSecond(5000), tree, true, page)));
         assertEquals("a896bb008612a09b96f8338e4691841d97cfe5285faf3a83daf31431641eb897",
-                hex(SourceBootstrapCodec.bootstrapIntentDigest(fill(0xA1), 5, Instant.ofEpochSecond(5000),
-                        tree, false, SourceBootstrapCodec.encodeEvidence(pending,
-                                new SourceBootstrapCodec.LogId(1, 0, 9), policy, authority, fill(0x21), pageSignature))));
+                hex(SourceBootstrapCodec.bootstrapIntentDigest(fill(0xA1), 5,
+                        Instant.ofEpochSecond(5000), tree, false, evidence)));
+    }
+
+    @Test
+    void rejectsUnsignedOrMalformedBootstrapInputs() {
+        var pending = pending();
+        var rows = roster(0);
+        var policy = policy(rows, fill(15));
+        var authority = policy.initialAuthority();
+        var acceptance = SourceBootstrapCodec.catalogConfigAcceptanceBody(policy);
+        byte[] signature = new byte[64];
+        Arrays.fill(signature, (byte) 1);
+        for (byte[] invalid : List.of(Arrays.copyOf(signature, 63), new byte[64], Arrays.copyOf(signature, 65))) {
+            assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.encodePage(
+                    pending, policy, authority, 0, rows, fill(1), invalid));
+            assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.encodeEvidence(
+                    pending, pending.created(), policy, authority, fill(1), invalid));
+            assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.catalogConfigIntentDigest(
+                    pending.route(), bytes("config"), Instant.EPOCH, policy, fill(1), 1, fill(2), acceptance, invalid));
+        }
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.catalogConfigIntentDigest(
+                pending.route(), bytes("config"), Instant.EPOCH, policy, fill(1), 1, fill(2), new byte[4097], signature));
+        byte[] evidence = SourceBootstrapCodec.encodeEvidence(
+                pending, pending.created(), policy, authority, fill(1), signature);
+        byte[] zeroKey = evidence.clone();
+        Arrays.fill(zeroKey, evidence.length - 96, evidence.length - 64, (byte) 0);
+        Arrays.fill(evidence, evidence.length - 64, evidence.length, (byte) 0);
+        byte[] oversized = new byte[8193];
+        Arrays.fill(oversized, (byte) 1);
+        for (byte[] invalid : List.of(zeroKey, evidence, oversized)) {
+            assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.bootstrapIntentDigest(
+                    fill(1), 1, Instant.EPOCH, pending.route(), false, invalid));
+        }
+    }
+
+    @Test
+    void pageSigningAndWireLimitsIncludeDifferentDomainLengths() throws GeneralSecurityException {
+        int signingLimit = 1280 * 1024;
+        int trailer = 32 + 64;
+        int domain = bytes("PANGROVA-META-ORIGINAL-SOURCE-BOOTSTRAP-PAGE-V17\0").length;
+        var pending = pending();
+        var keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        byte[] encoded = keys.getPublic().getEncoded();
+        byte[] publicKey = Arrays.copyOfRange(encoded, encoded.length - 32, encoded.length);
+        byte[] pin = MessageDigest.getInstance("SHA-256").digest(publicKey);
+        var base = roster(0);
+        var basePolicy = policy(base, pin);
+        int overhead = SourceBootstrapCodec.pageSignedBody(
+                pending, basePolicy, basePolicy.initialAuthority(), 0, base).length;
+        int room = signingLimit - trailer - overhead;
+        var exact = roster(room);
+        var exactPolicy = policy(exact, pin);
+        var body = SourceBootstrapCodec.pageSignedBody(pending, exactPolicy, exactPolicy.initialAuthority(), 0, exact);
+        assertEquals(signingLimit, trailer + body.length);
+        var signer = Signature.getInstance("Ed25519");
+        signer.initSign(keys.getPrivate());
+        signer.update(body);
+        byte[] page = SourceBootstrapCodec.encodePage(
+                pending, exactPolicy, exactPolicy.initialAuthority(), 0, exact, publicKey, signer.sign());
+        assertEquals(signingLimit - domain, page.length);
+        assertEquals(32, SourceBootstrapCodec.bootstrapIntentDigest(
+                fill(1), 1, Instant.EPOCH, pending.route(), true, page).length);
+        var excess = roster(room + 1);
+        var excessPolicy = policy(excess, pin);
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.pageSignedBody(
+                pending, excessPolicy, excessPolicy.initialAuthority(), 0, excess));
+        byte[] oversized = Arrays.copyOf(page, page.length + 1);
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.bootstrapIntentDigest(
+                fill(1), 1, Instant.EPOCH, pending.route(), true, oversized));
+    }
+
+    private static SourceBootstrapCodec.Pending pending() {
+        var route = new MetaRoute(bytes("cluster"), bytes("root"),
+                SourceBootstrapCodec.SOURCE_SCOPE.toByteArray(), 1, 9, 1);
+        return new SourceBootstrapCodec.Pending(route, new SourceBootstrapCodec.LogId(1, 0, 9),
+                new SourceBootstrapCodec.LogId(1, 0, 1), fill(10));
+    }
+
+    private static SourceBootstrapCodec.SourcePolicy policy(List<SourceBootstrapCodec.Row> rows, byte[] pin) {
+        var summary = SourceBootstrapCodec.rosterSummary(rows);
+        var authority = new SourceBootstrapCodec.InitialAuthority(
+                new SourceBootstrapCodec.ManifestRef(1, fill(17), "private/source.pb", "v1", 1, summary.hash()),
+                summary.hash(), fill(18), summary.records(), summary.bytes(), 1, summary.maxKeyBytes(),
+                summary.maxValueBytes(), 16, 65536, 1);
+        return new SourceBootstrapCodec.SourcePolicy(64, 4 * 1024 * 1024, 128, 64, 262144,
+                new SourceBootstrapCodec.FramePolicy(1, fill(11), "private/frame", 15),
+                new SourceBootstrapCodec.CatalogConfigPolicy(1, fill(12), "private/config"),
+                fill(13), fill(14), pin, fill(16), authority);
+    }
+
+    private static List<SourceBootstrapCodec.Row> roster(int catalogBytes) {
+        return List.of(SourceBootstrapCodec.aclAuthorizationRevision(1),
+                SourceBootstrapCodec.aclTenant("tenant-a", true, catalogs(catalogBytes / 2), List.of()),
+                SourceBootstrapCodec.aclTenant("tenant-b", true, catalogs(catalogBytes - catalogBytes / 2), List.of()),
+                SourceBootstrapCodec.sessionTenantRoster("tenant-a"),
+                SourceBootstrapCodec.sessionTenantRoster("tenant-b"));
+    }
+
+    private static List<String> catalogs(int framedBytes) {
+        if (framedBytes == 0) return List.of();
+        // Each sorted catalog has a two-byte frame and a four-digit unique prefix.
+        int count = 1024;
+        int padding = framedBytes / count - Short.BYTES - 4;
+        return IntStream.range(0, count)
+                .mapToObj(i -> (1000 + i) + "x".repeat(padding + (i < framedBytes % count ? 1 : 0)))
+                .toList();
     }
 }

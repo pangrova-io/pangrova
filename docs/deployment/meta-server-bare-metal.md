@@ -114,6 +114,13 @@ copied binary from another worktree in place of the approved release artifact.
      unrepresentable budgets before submitting another request. Before root
      retention release, only the BackupProvider role may be enrolled. Other roles
      require their scope route to be provisioned and recovery-qualified first.
+   - For source bootstrap, prepare each page with `SourceBootstrapCodec`
+     before signing. The limit is 1,310,720 bytes including the signing domain,
+     32-byte signer key and 64-byte detached signature. The encoded page
+     omits the domain. Readback evidence is limited to 8192 encoded bytes
+     and the catalog-config acceptance body to 4096 bytes. The client rejects
+     all-zero keys and signatures. MetaServer verifies the signature and
+     the signer against the committed policy.
    - If a reply is lost, keep the exact original operation ID, administrator
      enrollment, route, action and mutation deadline. Use the corresponding
      read-only method on the same authenticated client. Root operations support
