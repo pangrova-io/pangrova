@@ -5,6 +5,7 @@ pub use crate::recovery_floor_guard::GroupRecoveryRuntime;
 #[cfg(feature = "recovery-test-ledger")]
 #[doc(hidden)]
 pub mod recovery_observation;
+mod metrics;
 mod target_bootstrap;
 pub use target_bootstrap::{PreparedTargetBootstrap,RunningTargetBootstrap,TargetInitializer,TargetBootstrapProposer};
 use crate::{ActualRaft,peer::{PeerFrameGuard,PeerAuthorizer},codec::MetaConfig,live_horizon::LiveHorizon,
@@ -23,8 +24,33 @@ pub struct GroupStorageConfig{
     pub entry:EntryLimits,pub apply:ApplyLimits,pub snapshot:SnapshotLimits,pub runtime:SnapshotRuntimeLimits,
     pub log:StoreLimits,pub horizon:LiveHorizon,
 }
-pub struct PreparedGroup{target_marker:Option<meta_protocol::group_provision_model::GroupBootstrapMarker>,log_read:ActualLogReader,root_readiness_pending:bool,startup:StartupRelation,raft:ActualRaft,placement:GroupPlacementIdentity,guard:PeerFrameGuard,receiver:SnapshotReceiver,limits:PeerTransportLimits,membership:meta_protocol::storage_model::PersistedStoredMembership,state:crate::state_machine::StartupStateReader}
-pub struct RunningGroup{log_read:ActualLogReader,proposal_gate:Arc<tokio::sync::Mutex<()>>,initial_root:Option<PersistedStoredMembership>,initial_target:Option<PersistedStoredMembership>,raft:ActualRaft,placement:GroupPlacementIdentity,guard:PeerFrameGuard,receiver:SnapshotReceiver,limits:PeerTransportLimits,state:crate::state_machine::StartupStateReader}
+pub struct PreparedGroup {
+    activity: Arc<metrics::Activity>,
+    target_marker: Option<meta_protocol::group_provision_model::GroupBootstrapMarker>,
+    log_read: ActualLogReader,
+    root_readiness_pending: bool,
+    startup: StartupRelation,
+    raft: ActualRaft,
+    placement: GroupPlacementIdentity,
+    guard: PeerFrameGuard,
+    receiver: SnapshotReceiver,
+    limits: PeerTransportLimits,
+    membership: meta_protocol::storage_model::PersistedStoredMembership,
+    state: crate::state_machine::StartupStateReader,
+}
+pub struct RunningGroup {
+    activity: Arc<metrics::Activity>,
+    log_read: ActualLogReader,
+    proposal_gate: Arc<tokio::sync::Mutex<()>>,
+    initial_root: Option<PersistedStoredMembership>,
+    initial_target: Option<PersistedStoredMembership>,
+    raft: ActualRaft,
+    placement: GroupPlacementIdentity,
+    guard: PeerFrameGuard,
+    receiver: SnapshotReceiver,
+    limits: PeerTransportLimits,
+    state: crate::state_machine::StartupStateReader,
+}
 /// Only exact authorized existing membership can produce a running owner.
 pub struct AuthorizedExistingGroup(PreparedGroup);
 pub struct PreparedRootBootstrap{prepared:PreparedGroup,verified:Arc<VerifiedRootBootstrap>,expected:PersistedStoredMembership,local_leaf:[u8;32],allow_initialize:bool}
@@ -100,7 +126,27 @@ impl PreparedGroup{
         let membership=state_read.membership_for(receiver.db_for_startup()).await?;
         let root_readiness_pending=state_read.root_readiness_pending(receiver.db_for_startup()).await?;
         let target_marker=state_read.target_bootstrap_marker(receiver.db_for_startup()).await?;
-        Ok(Self{target_marker,log_read,root_readiness_pending,startup,raft,placement:placement.clone(),guard,receiver,limits,membership,state:state_read})
+        // The API channel from Raft::build is empty and has at least one slot.
+        // Queue its first command before any client can access the group.
+        // This setter does not wait for RaftCore or start it before authorization.
+        let activity = Arc::new(metrics::Activity::default());
+        raft.set_metrics_recorder(Some(activity.clone()))
+            .await
+            .map_err(err)?;
+        Ok(Self {
+            activity,
+            target_marker,
+            log_read,
+            root_readiness_pending,
+            startup,
+            raft,
+            placement: placement.clone(),
+            guard,
+            receiver,
+            limits,
+            membership,
+            state: state_read,
+        })
     }
     /// Before any existing local group can run, trusted placement authority
     /// must match exact recovered committed full membership and node roster.
@@ -129,7 +175,19 @@ impl PreparedGroup{
     // Only sealed existing or explicit signed root bootstrap owners can run.
     fn run_owned(self,initial_root:Option<PersistedStoredMembership>,initial_target:Option<PersistedStoredMembership>)->Arc<RunningGroup>{
         self.raft.run();
-        Arc::new(RunningGroup{log_read:self.log_read,proposal_gate:Arc::new(tokio::sync::Mutex::new(())),initial_root,initial_target,raft:self.raft,placement:self.placement,guard:self.guard,receiver:self.receiver,limits:self.limits,state:self.state})
+        Arc::new(RunningGroup {
+            activity: self.activity,
+            log_read: self.log_read,
+            proposal_gate: Arc::new(tokio::sync::Mutex::new(())),
+            initial_root,
+            initial_target,
+            raft: self.raft,
+            placement: self.placement,
+            guard: self.guard,
+            receiver: self.receiver,
+            limits: self.limits,
+            state: self.state,
+        })
     }
 
     /// Explicit fresh root only. No existing directory is recreated; no

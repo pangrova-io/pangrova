@@ -1,12 +1,12 @@
 //! Bounded, secret-free structured JSON lifecycle events on stderr.
 use meta_raft::node::RunningGroup;
 use meta_service::transport::listener::ListenerMetrics;
-use openraft::async_runtime::WatchReceiver;
+use openraft::{async_runtime::WatchReceiver, metrics::SerdeInstant};
 use serde_json::{json, Value};
 use std::{
     io::{self, Write},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
         Arc, OnceLock, Weak,
     },
@@ -25,15 +25,53 @@ enum Output {
 struct Diagnostics {
     sender: SyncSender<Output>,
     sampling: Arc<AtomicBool>,
+    dropped: AtomicU64,
+    coalesced: AtomicU64,
 }
 
 static DIAGNOSTICS: OnceLock<Diagnostics> = OnceLock::new();
 
 impl Diagnostics {
+    fn queue(capacity: usize) -> (Self, mpsc::Receiver<Output>) {
+        let (sender, receiver) = mpsc::sync_channel(capacity);
+        let output = Self {
+            sender,
+            sampling: Arc::default(),
+            dropped: AtomicU64::new(0),
+            coalesced: AtomicU64::new(0),
+        };
+        (output, receiver)
+    }
+
+    fn enqueue(&self, record: Output) -> bool {
+        if self.sender.try_send(record).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    fn counters(&self) -> Value {
+        json!({
+            "queue_dropped_total": self.dropped.load(Ordering::Relaxed),
+            "coalesced_samples_total": self.coalesced.load(Ordering::Relaxed),
+        })
+    }
+
+    fn report_held(&self, operation: &str, error: &io::Error, previous: &mut Option<&'static str>) {
+        let class = error_class(error);
+        if *previous != Some(class) {
+            // Each task already checks for progress on its own schedule.
+            // A full queue must not silence every later tick of this failure.
+            *previous = self
+                .enqueue(Output::Event(format!("{operation} held: {class}")))
+                .then_some(class);
+        }
+    }
+
     fn start(mut writer: impl Write + Send + 'static) -> io::Result<Self> {
-        let (sender, receiver) = mpsc::sync_channel(16);
-        let sampling = Arc::new(AtomicBool::new(false));
-        let pending = sampling.clone();
+        let (output, receiver) = Self::queue(16);
+        let pending = output.sampling.clone();
         std::thread::Builder::new()
             .name("meta-diagnostics".into())
             .spawn(move || {
@@ -53,16 +91,13 @@ impl Diagnostics {
                     }
                 }
             })?;
-        Ok(Self { sender, sampling })
+        Ok(output)
     }
 
     fn sample(&self, record: impl FnOnce() -> Value) {
-        if !self.sampling.swap(true, Ordering::AcqRel)
-            && self
-                .sender
-                .try_send(Output::Sample(record().to_string()))
-                .is_err()
-        {
+        if self.sampling.swap(true, Ordering::AcqRel) {
+            self.coalesced.fetch_add(1, Ordering::Relaxed);
+        } else if !self.enqueue(Output::Sample(record().to_string())) {
             self.sampling.store(false, Ordering::Release);
         }
     }
@@ -104,7 +139,13 @@ fn read_failure(report: meta_raft::state_machine::ReadDiagnostic) {
 /// changes the durable result of a command.
 pub fn diagnostic(line: String) {
     if let Some(output) = DIAGNOSTICS.get() {
-        let _ = output.sender.try_send(Output::Event(line));
+        output.enqueue(Output::Event(line));
+    }
+}
+
+pub(crate) fn report_held(operation: &str, error: &io::Error, previous: &mut Option<&'static str>) {
+    if let Some(output) = DIAGNOSTICS.get() {
+        output.report_held(operation, error, previous);
     }
 }
 
@@ -143,13 +184,16 @@ pub fn emit(
     diagnostic(record.to_string());
 }
 
-fn listener(metrics: &ListenerMetrics) -> Value {
+fn counters(items: impl Iterator<Item = (&'static str, u64)>) -> Value {
     Value::Object(
-        metrics
-            .counters()
+        items
             .map(|(key, count)| (key.into(), Value::from(count)))
             .collect(),
     )
+}
+
+fn age_ms<I: openraft::Instant>(stamp: SerdeInstant<I>) -> Option<u64> {
+    u64::try_from(stamp.elapsed().as_millis()).ok()
 }
 
 /// SIGUSR1 is a local diagnostic, independent of readiness. Keep output size
@@ -184,6 +228,8 @@ pub(crate) fn report_metrics(
                     "state": format!("{:?}", metrics.state),
                     "term": metrics.current_term,
                     "leader": metrics.current_leader,
+                    "quorum_ack_age_ms": metrics.last_quorum_acked.and_then(age_ms),
+                    "leader_contact_age_ms": metrics.last_leader_contact.and_then(age_ms),
                     "last_log": metrics.last_log_index,
                     "local_committed": metrics.local_committed.as_ref().map(|id| id.index),
                     "cluster_committed": metrics.cluster_committed.as_ref().map(|id| id.index),
@@ -191,6 +237,8 @@ pub(crate) fn report_metrics(
                     "snapshot": metrics.snapshot.as_ref().map(|id| id.index),
                     "purged": metrics.purged.as_ref().map(|id| id.index),
                 });
+                drop(metrics);
+                progress["activity"] = counters(group.activity_counters());
             }
         }
         json!({
@@ -207,8 +255,9 @@ pub(crate) fn report_metrics(
                 "leaders": leaders,
                 "without_leader": without_leader,
             },
-            "peer": listener(peer),
-            "user": listener(user),
+            "peer": counters(peer.counters()),
+            "user": counters(user.counters()),
+            "diagnostics": output.counters(),
         })
     });
 }
@@ -264,6 +313,59 @@ mod tests {
     }
 
     #[test]
+    fn full_queue_does_not_silence_an_ongoing_hold() {
+        let (output, receiver) = Diagnostics::queue(1);
+        let held = io::Error::new(io::ErrorKind::PermissionDenied, "private detail");
+        let mut previous = None;
+        assert!(output.enqueue(Output::Event("earlier event".into())));
+        output.report_held("root maintenance", &held, &mut previous);
+        assert_eq!(previous, None);
+        assert!(matches!(receiver.try_recv(), Ok(Output::Event(line)) if line == "earlier event"));
+
+        output.report_held("root maintenance", &held, &mut previous);
+        assert!(matches!(receiver.try_recv(), Ok(Output::Event(line))
+            if line == "root maintenance held: permission_denied"));
+        output.report_held("root maintenance", &held, &mut previous);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        // A different class ends the first streak even if its notification
+        // cannot be queued. The original class can then be reported anew.
+        assert!(output.enqueue(Output::Event("later event".into())));
+        output.report_held(
+            "root maintenance",
+            &io::ErrorKind::StorageFull.into(),
+            &mut previous,
+        );
+        assert_eq!(previous, None);
+        assert!(matches!(receiver.try_recv(), Ok(Output::Event(line)) if line == "later event"));
+        output.report_held("root maintenance", &held, &mut previous);
+        assert!(matches!(receiver.try_recv(), Ok(Output::Event(line))
+            if line == "root maintenance held: permission_denied"));
+        assert_eq!(output.counters()["queue_dropped_total"], 2);
+    }
+
+    #[test]
+    fn sample_rejection_releases_slot_and_coalescing_is_counted_separately() {
+        let (output, receiver) = Diagnostics::queue(1);
+        assert!(output.enqueue(Output::Event("occupied".into())));
+        output.sample(|| output.counters());
+        assert!(matches!(receiver.try_recv(), Ok(Output::Event(_))));
+        output.sample(|| output.counters());
+        output.sample(|| panic!("must not construct a duplicate sample"));
+        let Ok(Output::Sample(sample)) = receiver.try_recv() else {
+            panic!("sample slot did not reopen after queue rejection");
+        };
+        let sample: Value = serde_json::from_str(&sample).unwrap();
+        assert_eq!(sample["queue_dropped_total"], 1);
+        assert_eq!(sample["coalesced_samples_total"], 0);
+        assert_eq!(output.counters()["queue_dropped_total"], 1);
+        assert_eq!(output.counters()["coalesced_samples_total"], 1);
+    }
+
+    #[test]
     fn slow_diagnostic_reader_cannot_hold_the_shutdown_owner() {
         use std::io::Read;
         use std::os::unix::net::UnixStream;
@@ -272,6 +374,8 @@ mod tests {
         output.sample(|| json!({"field": "z".repeat(4 * 1024 * 1024)}));
         output.sample(|| panic!("queued another sample while the first was outstanding"));
         assert!(!output.flush(Duration::from_millis(30)));
+        assert_eq!(output.counters()["coalesced_samples_total"], 1);
+        assert_eq!(output.counters()["queue_dropped_total"], 0);
         output
             .sender
             .try_send(Output::Event("shutdown_complete".into()))

@@ -393,11 +393,32 @@ verifying the PID against the running executable. Look for the
 reader running. A bounded queue coalesces outstanding samples and can drop
 diagnostics under sustained backpressure. After serving stops the process
 allows up to 250 ms to flush diagnostics.
+Root maintenance and pending group activation report a continuing hold
+once per error class. If the queue is full, the next scheduled check
+can report the same hold once space becomes available.
 
 - `group` reports the selected local group's node, role, term, leader,
   last log, local and cluster commit indexes, applied index, snapshot and
   purge index. A missing observation is null. A cluster commit can lead the
   local commit. Compare the latter to the applied index to spot an apply lag.
+  On a leader, `quorum_ack_age_ms` measures elapsed milliseconds since the
+  latest send timestamp acknowledged by a quorum. A single voter can keep
+  its initial timestamp. On a follower, `leader_contact_age_ms` measures
+  elapsed milliseconds since the last accepted contact from the current
+  leader, even when the log entries conflicted. Neither age proves readiness.
+- `group.activity` reports independent local OpenRaft counters for the
+  selected group since its recorder was installed. Restarting resets them.
+  The `leader_write_*` counters track proposals assigned log positions.
+  The `storage_append_*` counters track appends submitted to storage, which
+  may still fail. The `apply_batches_total` and `applied_entries_total`
+  counters cover completed state machine apply calls. Batch counts measure
+  calls and entry counts measure log entries. These include Raft activity
+  beyond business writes. Verify a specific operation through its receipt.
+  The `vote_requests_total` and `append_requests_total` counters count
+  inbound requests including rejected ones. Vote counts exclude pre-vote
+  requests. The `heartbeat_rounds_total`
+  counter tracks rounds triggered by the leader, regardless of how many
+  peers acknowledged them.
 - `groups` reports the number of configured local owners, running owners,
   leaders and owners without a known leader. These fields come from local
   OpenRaft observations. Use the authenticated readiness probe to verify
@@ -407,6 +428,10 @@ allows up to 250 ms to flush diagnostics.
   counts and completed wait time in microseconds. These approximate counters
   start at process launch and include TLS traffic. They do not count
   successful operations. Remote-only hosts have no user listener.
+- `diagnostics.queue_dropped_total` counts events and samples rejected
+  by the process output queue since startup. `diagnostics.coalesced_samples_total`
+  counts sample requests skipped while another sample was outstanding.
+  These counters exclude OS signal coalescing and errors after enqueueing.
 
 ### Recovery command deadlines
 

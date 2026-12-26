@@ -74,6 +74,18 @@ impl ManagedProcess {
     fn take_stderr(&mut self) -> std::process::ChildStderr {
         self.child.as_mut().expect("running process").stderr.take().expect("stderr piped")
     }
+    fn sample(&self, metrics: &std::sync::mpsc::Receiver<serde_json::Value>) -> serde_json::Value {
+        let pid = self.pid();
+        assert!(Command::new("kill")
+            .args(["-USR1", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success());
+        let sample = metrics.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(sample["pid"], pid);
+        assert_eq!(sample["group"]["node_id"], self.node_id);
+        sample
+    }
     fn stop_gracefully(&mut self, timeout: Duration) {
         let Some(mut child) = self.child.take() else { return };
         let pid = child.id().to_string();
@@ -773,12 +785,29 @@ async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1(
 
     // Diagnostics use the process-local signal path and must leave its
     // existing authenticated channel usable.
-    assert!(Command::new("kill").args(["-USR1", &pid0.to_string()]).status().unwrap().success());
-    let sample = metrics.recv_timeout(Duration::from_secs(5)).unwrap();
+    let sample = proc0.sample(&metrics);
     assert_eq!(sample["pid"], pid0);
     assert_eq!(sample["groups"]["running"], 1);
     assert_eq!(sample["group"]["state"], "Leader");
     assert_eq!(sample["group"]["node_id"], 0);
+    assert!(sample["group"]["quorum_ack_age_ms"].is_u64());
+    assert_eq!(sample["group"].get("leader_contact_age_ms"), Some(&serde_json::Value::Null));
+    assert_eq!(sample["diagnostics"]["queue_dropped_total"], 0);
+    assert_eq!(sample["diagnostics"]["coalesced_samples_total"], 0);
+    let activity = &sample["group"]["activity"];
+    for key in [
+        "leader_write_batches_total",
+        "leader_write_entries_total",
+        "storage_append_batches_total",
+        "storage_append_entries_total",
+        "apply_batches_total",
+        "applied_entries_total",
+    ] {
+        assert!(activity[key].as_u64().unwrap() > 0, "{key}: {activity}");
+    }
+    assert_eq!(activity["append_requests_total"], 0);
+    assert_eq!(activity["vote_requests_total"], 0);
+    assert!(activity["heartbeat_rounds_total"].is_u64());
     assert!(sample["group"]["applied"].as_u64().unwrap() >= committed_rev);
     assert!(sample["user"]["active"].as_u64().unwrap() > 0);
     assert!(sample["user"]["accepted_total"].as_u64().unwrap() >= 4);
@@ -932,9 +961,12 @@ async fn gate_1_2_4_5_three_voter_os_processes_quorum_loss_rejoin_isolation_and_
     assert_ne!(pids[0], pids[2]);
 
     let mut genesis_rev = None;
+    let mut metrics = Vec::new();
     for p in procs.iter_mut() {
-        let idx = await_listener_ready(p.as_mut().unwrap().take_stderr(), Duration::from_secs(45))
-            .expect("each fresh-root voter must emit genesis index");
+        let (idx, samples) =
+            observe_listener(p.as_mut().unwrap().take_stderr(), Duration::from_secs(45));
+        metrics.push(samples);
+        let idx = idx.expect("each fresh-root voter must emit genesis index");
         if let Some(prev) = genesis_rev {
             assert_eq!(prev, idx);
         } else {
@@ -961,6 +993,29 @@ async fn gate_1_2_4_5_three_voter_os_processes_quorum_loss_rejoin_isolation_and_
     // Non-admin probe-1 readiness succeeds on leader1
     let p1_out = run_probe_ready(dir, users[leader1], user_leaves[leader1], "probe-1", &cluster, genesis_rev, 3000);
     assert!(p1_out.status.success(), "probe-1 failed on 3-voter leader: {}", String::from_utf8_lossy(&p1_out.stderr));
+
+    // Sample after a real commit, before the failure campaign. No single
+    // follower is required to have matched the leader at the sampling cut.
+    let samples: Vec<_> = procs
+        .iter()
+        .zip(&metrics)
+        .map(|(process, receiver)| process.as_ref().unwrap().sample(receiver))
+        .collect();
+    assert!(
+        samples[leader1]["group"]["activity"]["leader_write_entries_total"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(
+        samples.iter().any(|sample| {
+            let group = &sample["group"];
+            group["activity"]["append_requests_total"].as_u64().unwrap() > 0
+                && group["leader_contact_age_ms"].is_u64()
+                && group.get("quorum_ack_age_ms") == Some(&serde_json::Value::Null)
+        }),
+        "no local observation of inbound replication: {samples:?}"
+    );
 
     // Gate 5 (Isolation) + Gate 4a (Quorum survival 3->2): stop the CURRENT LEADER OS process
     procs[leader1].as_mut().unwrap().stop_gracefully(Duration::from_secs(20));

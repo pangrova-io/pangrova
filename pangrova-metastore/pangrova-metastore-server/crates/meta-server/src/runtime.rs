@@ -15,6 +15,7 @@ pub use root::{start_existing_root, start_root, BootstrappingHost, RootStart};
 pub use user::{RunningUserHost, UserListenerConfig};
 
 use crate::config::PeerTlsMaterial;
+use crate::observability::report_held;
 use activation::GroupActivationConfig;
 #[cfg(test)]
 use meta_protocol::storage_model::PersistedLogId;
@@ -363,14 +364,6 @@ impl RunningHost {
             ));
         }
         problem.map_or(Ok(()), Err)
-    }
-}
-
-fn report_held(operation: &str, error: &io::Error, previous: &mut Option<&'static str>) {
-    let class = crate::observability::error_class(error);
-    if *previous != Some(class) {
-        crate::observability::diagnostic(format!("{operation} held: {class}"));
-        *previous = Some(class);
     }
 }
 
