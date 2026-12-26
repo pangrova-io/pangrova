@@ -91,7 +91,7 @@ fn remote_directory_client(
     Ok(Arc::new(RemoteDirectoryClient::new(
         remote.seeds.clone(),
         tls.identity.clone(),
-        tls.leaf,
+        tls.chain.clone(),
         process.to_vec(),
         tls.roots.clone(),
         crypto,

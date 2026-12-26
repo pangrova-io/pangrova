@@ -15,6 +15,36 @@ struct Entry {
     weight: usize,
 }
 
+impl Entry {
+    /// ReadIndex authorization finishes before the store lock is acquired.
+    /// A delayed report must not roll back a newer authorized binding.
+    fn accepts_binding(&self, next: &WorkerSoftTelemetryStamp) -> bool {
+        let old = &self.record.binding;
+        if next.route.cluster_incarnation != old.route.cluster_incarnation
+            || next.observed_at < old.observed_at
+            || next.route.directory_revision < old.route.directory_revision
+            || next.route.owner_epoch < old.route.owner_epoch
+        {
+            return false;
+        }
+        let replacement = old.fence != next.fence;
+        if replacement
+            && (next.fence.generation <= old.fence.generation || next.fence.token <= old.fence.token)
+        {
+            return false;
+        }
+        // A transfer advances ownership and the root directory revision.
+        // Lease revisions and applied LogIds are local to the issuing group.
+        if old.route.group_id != next.route.group_id {
+            return next.route.owner_epoch > old.route.owner_epoch
+                && next.route.directory_revision > old.route.directory_revision;
+        }
+        old.applied.at_or_before(next.applied)
+            && old.lease_revision <= next.lease_revision
+            && (!replacement || old.applied.index < next.lease_revision)
+    }
+}
+
 pub(crate) struct WorkerSoftTelemetryStore {
     entries: BTreeMap<String, Entry>,
     retained_bytes: usize,
@@ -48,6 +78,9 @@ impl WorkerSoftTelemetryStore {
         }
         let Ok(weight) = sample.retained_weight() else { return false };
         if let Some(existing) = self.entries.get(&binding.worker_id) {
+            if !existing.accepts_binding(binding) {
+                return false;
+            }
             if self.expired(existing, binding.observed_at) {
                 self.remove_entry(&binding.worker_id);
             } else if existing.record.binding.fence == binding.fence
@@ -193,6 +226,69 @@ mod tests {
         assert!(store.accept(&bb, &sample(1)));
         assert_eq!(store.len(), 2);
         assert_eq!(store.current(&bb), Some((sample(1), bb.lease_expires_at)));
+    }
+
+    #[test]
+    fn a_delayed_old_process_cannot_replace_a_ready_successor() {
+        let mut store = WorkerSoftTelemetryStore::new();
+        // Both reports passed authorization while their own process was
+        // Ready. Their clock readings can coincide and lock order can flip.
+        let old = binding("worker-a", fence("worker-a", 1, 1), 2, 10, 10);
+        let current = binding("worker-a", fence("worker-a", 2, 2), 11, 12, 10);
+        assert!(store.accept(&old, &sample(90)));
+        assert!(store.accept(&current, &sample(1)));
+        let bytes = store.retained_bytes;
+        assert!(!store.accept(&old, &sample(91)));
+        // A later applied cut alone cannot replace a process fence.
+        for (generation, token) in [(1, 1), (2, 3), (3, 2)] {
+            let stale = binding("worker-a", fence("worker-a", generation, token), 13, 14, 11);
+            assert!(!store.accept(&stale, &sample(92)));
+        }
+        assert_eq!(store.retained_bytes, bytes);
+        assert_eq!(store.current(&current), Some((sample(1), current.lease_expires_at)));
+        assert!(store.accept(&current, &sample(2)));
+    }
+
+    #[test]
+    fn higher_sequence_cannot_roll_back_the_authorizing_lease_or_read_cut() {
+        let mut store = WorkerSoftTelemetryStore::new();
+        let process = fence("worker-a", 1, 1);
+        let old = binding("worker-a", process.clone(), 2, 10, 10);
+        let renewed = binding("worker-a", process, 2, 12, 11);
+        assert!(store.accept(&renewed, &sample(1)));
+        assert!(!store.accept(&old, &sample(2)));
+        let mut conflicting = renewed.clone();
+        conflicting.applied.node_id = 1;
+        assert!(!store.accept(&conflicting, &sample(2)));
+        let mut stale_lease = renewed.clone();
+        stale_lease.lease_revision = old.lease_revision;
+        assert!(!store.accept(&stale_lease, &sample(2)));
+        let mut earlier = renewed.clone();
+        earlier.observed_at = old.observed_at;
+        assert!(!store.accept(&earlier, &sample(2)));
+        assert_eq!(store.current(&renewed), Some((sample(1), renewed.lease_expires_at)));
+        assert!(store.accept(&renewed, &sample(2)));
+    }
+
+    #[test]
+    fn transfer_orders_reports_by_directory_not_by_unrelated_log_ids() {
+        let mut store = WorkerSoftTelemetryStore::new();
+        let process = fence("worker-a", 1, 1);
+        let old = binding("worker-a", process.clone(), 2, 100, 10);
+        let mut moved = binding("worker-a", process, 2, 11, 10);
+        moved.route.group_id = b"target".to_vec();
+        moved.route.directory_revision = 2;
+        moved.route.owner_epoch = 2;
+        assert!(store.accept(&old, &sample(1)));
+        let mut incomplete = moved.clone();
+        incomplete.route.owner_epoch = old.route.owner_epoch;
+        assert!(!store.accept(&incomplete, &sample(2)));
+        incomplete = moved.clone();
+        incomplete.route.directory_revision = old.route.directory_revision;
+        assert!(!store.accept(&incomplete, &sample(2)));
+        assert!(store.accept(&moved, &sample(2)));
+        assert!(!store.accept(&old, &sample(3)));
+        assert_eq!(store.current(&moved), Some((sample(2), moved.lease_expires_at)));
     }
 
     #[test]

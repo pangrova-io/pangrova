@@ -1008,10 +1008,14 @@ fn remote_client(
         https: format!("https://{root_peer}"),
         dns_name: "127.0.0.1".into(),
     };
+    let chain = CertificateDer::pem_slice_iter(&certificate)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(<[u8; 32]>::from(Sha256::digest(chain[0].as_ref())), certificate_leaf);
     RemoteDirectoryClient::new(
         vec![seed],
         Identity::from_pem(certificate, key),
-        certificate_leaf,
+        chain.into(),
         process,
         tls_roots(&ca),
         crypto,

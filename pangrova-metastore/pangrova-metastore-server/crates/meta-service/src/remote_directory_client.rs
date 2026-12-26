@@ -1,13 +1,18 @@
 //! Remote-only placement resolution through the same current root peer
 //! listener and actual fresh ReadIndex. Configured seeds are bounded
 //! discovery pins only, no authorization cache or arbitrary redirect.
-use std::{io,sync::{Arc,Mutex},time::Duration};
+mod channel;
+#[cfg(test)]
+mod connection_tests;
+use channel::Seed;
+use std::{future::Future,io,sync::{Arc,Mutex},time::Duration};
 use meta_protocol::{rpc as wire,root_directory_model::{self,GroupDescriptor},state_model::GroupPlacementIdentity,storage_model::PersistedLogId,
  command_model::InstantValue};
 use meta_raft::state_machine::{TrustedReadClock,read_deadline::ReadDeadline};
-use rustls::{RootCertStore,crypto::CryptoProvider};
-use tonic::{Request,transport::{Channel,ClientTlsConfig,Endpoint,Identity}};
-use super::{peer_tls::PinnedPeerVerifier,codec::wire_time,peer_service::id};
+use rustls::{RootCertStore,crypto::CryptoProvider,pki_types::{CertificateDer, UnixTime},server::{WebPkiClientVerifier,danger::ClientCertVerifier}};
+use sha2::{Digest,Sha256};
+use tonic::{Request,transport::{Channel,Endpoint,Identity}};
+use super::{codec::wire_time,peer_service::id};
 type Client=wire::meta_peer_service_client::MetaPeerServiceClient<Channel>;
 #[derive(Clone)]
 pub struct RootDirectorySeed{
@@ -15,7 +20,9 @@ pub struct RootDirectorySeed{
  pub https:String,pub dns_name:String,
 }
 pub struct RemoteDirectoryClient{
- seeds:Vec<RootDirectorySeed>,identity:Identity,certificate:[u8;32],process:Vec<u8>,roots:Arc<RootCertStore>,crypto:Arc<CryptoProvider>,
+ chain: Arc<[CertificateDer<'static>]>,
+ local_verifier: Arc<dyn ClientCertVerifier>,
+ seeds:Vec<Seed>,identity:Identity,certificate:[u8;32],process:Vec<u8>,roots:Arc<RootCertStore>,crypto:Arc<CryptoProvider>,
  clock:Arc<dyn TrustedReadClock>,connect_timeout:Duration,seed_timeout:Duration,max_response:usize,
  admission:Arc<tokio::sync::Semaphore>,
  // Only rejects an older/out-of-order root cut; never grants authority,
@@ -24,6 +31,13 @@ pub struct RemoteDirectoryClient{
 }
 fn denied()->io::Error{io::Error::new(io::ErrorKind::PermissionDenied,"exact current remote root placement authority denied")}
 fn unavailable()->io::Error{io::Error::other("fresh current remote root placement unavailable")}
+fn rpc_failure(status: tonic::Status) -> io::Error {
+    match status.code() {
+        tonic::Code::PermissionDenied | tonic::Code::Unauthenticated |
+        tonic::Code::DataLoss | tonic::Code::InvalidArgument => denied(),
+        _ => unavailable(),
+    }
+}
 fn required<T>(v:Option<T>)->io::Result<T>{v.ok_or_else(denied)}
 /// Shared exact wire/admission cap for both current and explicitly pending
 /// root placement. Scope proof and pending witness have their actual model
@@ -42,7 +56,6 @@ impl VerifiedActivePlacement {
     /// original creator, activation and bootstrap cuts and descriptor digest.
     pub fn qualification_sha256(&self) -> io::Result<[u8; 32]> {
         use meta_protocol::group_provision_model::GroupProvisionWitness;
-        use sha2::{Digest, Sha256};
         let canonical = GroupProvisionWitness::Qualified(self.qualified.clone()).encode()
             .map_err(|_| denied())?;
         Ok(Sha256::digest(canonical).into())
@@ -117,8 +130,12 @@ fn seed_deadline(
 }
 impl RemoteDirectoryClient{
  #[allow(clippy::too_many_arguments)]
- pub fn new(seeds:Vec<RootDirectorySeed>,identity:Identity,certificate:[u8;32],process:Vec<u8>,roots:Arc<RootCertStore>,crypto:Arc<CryptoProvider>,
+ pub fn new(seeds:Vec<RootDirectorySeed>,identity:Identity,chain:Arc<[CertificateDer<'static>]>,process:Vec<u8>,roots:Arc<RootCertStore>,crypto:Arc<CryptoProvider>,
  clock:Arc<dyn TrustedReadClock>,connect_timeout:Duration,seed_timeout:Duration,admission:Arc<tokio::sync::Semaphore>)->io::Result<Self>{
+  if chain.is_empty() || chain.len() > 8 || chain.iter().any(|cert| cert.is_empty() || cert.len() > 65536) {
+      return Err(denied());
+  }
+  let certificate: [u8; 32] = Sha256::digest(chain[0].as_ref()).into();
   if seeds.is_empty()||seeds.len()>5||process.is_empty()||process.len()>128||certificate==[0;32]||roots.is_empty()||connect_timeout.is_zero()||seed_timeout.is_zero(){return Err(denied())}
   for (i,seed) in seeds.iter().enumerate(){
    seed.validate()?;
@@ -127,42 +144,68 @@ impl RemoteDirectoryClient{
     seeds[..i].iter().any(|s|s.placement.node_id==seed.placement.node_id||s.certificate_sha256==seed.certificate_sha256||s.https==seed.https){return Err(denied())}
   }
   let max_response=max_directory_response_bytes()?;
-  Ok(Self{seeds,identity,certificate,process,roots,crypto,clock,connect_timeout,seed_timeout,max_response,admission,observed:Mutex::new(None)})
+  let local_verifier = WebPkiClientVerifier::builder_with_provider(roots.clone(), crypto.clone())
+      .build().map_err(|_| denied())?;
+  let seeds = seeds.into_iter().map(Seed::new).collect();
+  Ok(Self{seeds,chain,local_verifier,identity,certificate,process,roots,crypto,clock,connect_timeout,seed_timeout,max_response,admission,observed:Mutex::new(None)})
  }
  pub fn deadline(&self)->io::Result<ReadDeadline>{
   let now=self.clock.now()?;let absolute=InstantValue{epoch_second:now.epoch_second.checked_add(5).ok_or_else(unavailable)?,nano:now.nano};
   ReadDeadline::start(now,absolute).map_err(|_|unavailable())
  }
- pub async fn current(&self,requester:&GroupPlacementIdentity,deadline:ReadDeadline)->io::Result<VerifiedActivePlacement>{
-  requester.encode().map_err(|_|denied())?;
-  if requester.cluster_incarnation!=self.seeds[0].placement.cluster_incarnation||requester.group_id==self.seeds[0].placement.group_id{return Err(denied())}
-  tokio::time::timeout_at(deadline.monotonic_end(),async{
-   let _permit=self.admission.clone().acquire_owned().await.map_err(|_|unavailable())?;
-   // One bounded read-only discovery sequence over locally pinned seeds.
-   // A peer-supplied endpoint is never attempted.
-   for (index, seed) in self.seeds.iter().enumerate() {
-    let attempt = seed_deadline(deadline, self.clock.now()?, self.seed_timeout, self.seeds.len() - index)?;
-    match tokio::time::timeout_at(attempt.monotonic_end(),self.query(seed,requester,attempt)).await{
-     Ok(Ok(group))=>{
-      let mut observed=self.observed.lock().map_err(|_|unavailable())?;
-      observe_current(&mut observed,group.root_applied)?;
-      deadline.check(self.clock.now()?,None).map_err(|_|unavailable())?;return Ok(group)
-     },
-     // An authenticated explicit revocation/identity denial cannot be
-     // converted into a grant by trying another possibly stale peer.
-     Ok(Err(e)) if e.kind()==io::ErrorKind::PermissionDenied=>return Err(e),
-     _=>(),
-    }
-   }
-   Err(unavailable())
-  }).await.map_err(|_|unavailable())?
- }
- async fn client(&self,seed:&RootDirectorySeed,deadline:ReadDeadline)->io::Result<Client>{
-  let pin=PinnedPeerVerifier::new(self.roots.clone(),seed.certificate_sha256,self.crypto.clone())?;
-  let tls=ClientTlsConfig::new().domain_name(seed.dns_name.clone()).identity(self.identity.clone());
-  let channel=endpoint(seed)?.connect_timeout(self.connect_timeout.min(deadline.remaining_monotonic())).tls_config_with_verifier(tls,pin)
-   .map_err(|_|denied())?.connect().await.map_err(|_|unavailable())?;
-  Ok(Client::new(channel).max_encoding_message_size(4096).max_decoding_message_size(self.max_response))
+ /// The only remembered result of discovery is the monotonic root cut.
+ /// Every use of a pooled socket needs a new authenticated observation.
+ async fn discover<'a, T, F, Fut>(&'a self, requester: &GroupPlacementIdentity,
+     deadline: ReadDeadline, mut query: F) -> io::Result<T>
+ where
+     F: FnMut(&'a RootDirectorySeed, Client, ReadDeadline) -> Fut,
+     Fut: Future<Output = io::Result<(PersistedLogId, Option<InstantValue>, T)>>,
+ {
+     requester.encode().map_err(|_| denied())?;
+     let root = &self.seeds[0].pin.placement;
+     if requester.cluster_incarnation != root.cluster_incarnation || requester.group_id == root.group_id {
+         return Err(denied());
+     }
+     tokio::time::timeout_at(deadline.monotonic_end(), async {
+         let _permit = self.admission.clone().acquire_owned().await.map_err(|_| unavailable())?;
+         // One pass over distinct locally pinned seeds. No redirects or
+         // replay on the same peer, including after a transport failure.
+         for (index, seed) in self.seeds.iter().enumerate() {
+             let attempt = seed_deadline(deadline, self.clock.now()?, self.seed_timeout, self.seeds.len() - index)?;
+             let read = async {
+                 let transport = self.checkout(seed, attempt).await?;
+                 transport.check_identity(self, UnixTime::now())?;
+                 let before = self.clock.now()?;
+                 attempt.check(before, None).map_err(|_| unavailable())?;
+                 let response = query(&seed.pin, transport.client(), attempt).await;
+                 if transport.rejected() {
+                     return Err(denied());
+                 }
+                 let response = response?;
+                 transport.check_identity(self, UnixTime::now())?;
+                 Ok::<_, io::Error>((response, transport, before))
+             };
+             match tokio::time::timeout_at(attempt.monotonic_end(), read).await {
+                 Ok(Ok((response, transport, before))) => {
+                     let (cut, expires, value) = response;
+                     let mut observed = self.observed.lock().map_err(|_| unavailable())?;
+                     observe_current(&mut observed, cut)?;
+                     let now = self.clock.now()?;
+                     attempt.check(now, Some(before)).map_err(|_| unavailable())?;
+                     if expires.is_some_and(|end| now >= end) {
+                         return Err(unavailable());
+                     }
+                     transport.confirm(self.idle_limit())?;
+                     return Ok(value);
+                 }
+                 // An explicit denial cannot be converted into a grant by
+                 // asking a different, possibly stale voter.
+                 Ok(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => return Err(error),
+                 _ => (),
+             }
+         }
+         Err(unavailable())
+     }).await.map_err(|_| unavailable())?
  }
  fn claim(&self,seed:&RootDirectorySeed,requester:&GroupPlacementIdentity,deadline:ReadDeadline)->wire::PeerDirectoryPlacementRequest{
   wire::PeerDirectoryPlacementRequest{cluster_incarnation:requester.cluster_incarnation.clone(),root_group_id:seed.placement.group_id.clone(),
@@ -170,43 +213,27 @@ impl RemoteDirectoryClient{
    requester_node_id:Some(requester.node_id),requester_storage_generation:Some(requester.storage_generation),requester_process_incarnation:self.process.clone(),
    absolute_deadline:Some(wire_time(deadline.absolute_deadline()))}
  }
- async fn query(&self,seed:&RootDirectorySeed,requester:&GroupPlacementIdentity,deadline:ReadDeadline)->io::Result<VerifiedActivePlacement>{
-  let mut client=self.client(seed,deadline).await?;
-  let original=self.claim(seed,requester,deadline);
-  let mut request=Request::new(original.clone());request.set_timeout(deadline.remaining_monotonic());
-  let out=client.read_directory_placement(request).await.map_err(|e|if e.code()==tonic::Code::PermissionDenied{denied()}else{unavailable()})?.into_inner();
-  let target=validate_response(seed,requester,&self.process,self.certificate,&original,out)?;
-  deadline.check(self.clock.now()?,None).map_err(|_|unavailable())?;
-  Ok(target)
+ pub async fn current(&self, requester:&GroupPlacementIdentity, deadline:ReadDeadline)->io::Result<VerifiedActivePlacement>{
+  self.discover(requester, deadline, |seed, mut client, deadline| async move {
+      let original = self.claim(seed, requester, deadline);
+      let mut request = Request::new(original.clone());
+      request.set_timeout(deadline.remaining_monotonic());
+      let out = client.read_directory_placement(request).await.map_err(rpc_failure)?.into_inner();
+      let target = validate_response(seed, requester, &self.process, self.certificate, &original, out)?;
+      Ok((target.root_applied, None, target))
+  }).await
  }
  /// Explicit pending bootstrap only. An active placement denial never calls
  /// this method; a current pending witness is independently signature-checked
  /// against the provisioned original public operator pin on this actual voter.
  pub async fn pending(&self,requester:&GroupPlacementIdentity,root_created:PersistedLogId,manifest_sha256:[u8;32],
      operator_pin:[u8;32],membership:meta_protocol::storage_model::MembershipLimits,deadline:ReadDeadline)->io::Result<VerifiedPendingPlacement>{
-  requester.encode().map_err(|_|denied())?;
-  if requester.cluster_incarnation!=self.seeds[0].placement.cluster_incarnation||requester.group_id==self.seeds[0].placement.group_id||
-    root_created.index==0||manifest_sha256==[0;32]||operator_pin==[0;32]{return Err(denied())}
-  tokio::time::timeout_at(deadline.monotonic_end(),async{
-   let _permit=self.admission.clone().acquire_owned().await.map_err(|_|unavailable())?;
-   for (index, seed) in self.seeds.iter().enumerate() {
-    let attempt = seed_deadline(deadline, self.clock.now()?, self.seed_timeout, self.seeds.len() - index)?;
-    match tokio::time::timeout_at(attempt.monotonic_end(),self.query_pending(seed,requester,root_created,manifest_sha256,operator_pin,membership,attempt)).await{
-     Ok(Ok(value))=>{let mut last=self.observed.lock().map_err(|_|unavailable())?;observe_current(&mut last,value.root_applied)?;
-        deadline.check(self.clock.now()?,None).map_err(|_|unavailable())?;return Ok(value)},
-     Ok(Err(e)) if e.kind()==io::ErrorKind::PermissionDenied=>return Err(e),_=>(),
-    }
-   }
-   Err(unavailable())
-  }).await.map_err(|_|unavailable())?
- }
- async fn query_pending(&self,seed:&RootDirectorySeed,requester:&GroupPlacementIdentity,root_created:PersistedLogId,manifest_sha256:[u8;32],
-     operator_pin:[u8;32],membership:meta_protocol::storage_model::MembershipLimits,deadline:ReadDeadline)->io::Result<VerifiedPendingPlacement>{
+  if root_created.index==0||manifest_sha256==[0;32]||operator_pin==[0;32]{return Err(denied())}
+  self.discover(requester, deadline, |seed, mut client, deadline| async move {
   use meta_protocol::{group_provision_model::{GroupProvisionWitness,VerifiedPendingGroupBootstrap},root_directory_model::{ScopeRoute,RouteState,ROOT_DIRECTORY_SCOPE}};
-  let mut client=self.client(seed,deadline).await?;
   let original=wire::PeerPendingGroupPlacementRequest{placement:Some(self.claim(seed,requester,deadline)),root_created:Some(super::peer_service::encode_id(meta_raft::codec::log_to_library(root_created))),original_manifest_sha256:manifest_sha256.to_vec()};
   let mut request=Request::new(original.clone());request.set_timeout(deadline.remaining_monotonic());
-  let out=client.read_pending_group_placement(request).await.map_err(|e|if e.code()==tonic::Code::PermissionDenied{denied()}else{unavailable()})?.into_inner();
+  let out=client.read_pending_group_placement(request).await.map_err(rpc_failure)?.into_inner();
   if out.original.as_ref()!=Some(&original){return Err(denied())}
   let applied=meta_raft::codec::log_from_library(&id(required(out.root_applied)?).map_err(|_|denied())?);
   let root=validate_root(seed,&out.canonical_root_descriptor,applied,&out.responder_certificate_sha256,&out.responder_process_incarnation)?;
@@ -219,7 +246,8 @@ impl RemoteDirectoryClient{
       operator_pin,self.crypto.as_ref(),now,requester,self.certificate,&self.process,membership).map_err(|_|denied())?;
   let after=self.clock.now()?;if after>=verified.pending().expires_at(){return Err(unavailable())}
   deadline.check(after,Some(now)).map_err(|_|unavailable())?;
-  Ok(VerifiedPendingPlacement{verified,current_root:root,root_applied:applied})
+  Ok((applied, Some(verified.pending().expires_at()), VerifiedPendingPlacement{verified,current_root:root,root_applied:applied}))
+  }).await
  }
 
  pub fn certificate(&self)->[u8;32]{self.certificate}
@@ -230,11 +258,11 @@ impl RemoteDirectoryClient{
 mod tests{
  use super::*;
  use meta_protocol::root_directory_model::ReplicaNode;
- fn place(group:&[u8],node:u64)->GroupPlacementIdentity{GroupPlacementIdentity{cluster_incarnation:b"cluster".to_vec(),group_id:group.to_vec(),node_id:node,storage_generation:1}}
- fn log(term:u64,node_id:u64,index:u64)->PersistedLogId{PersistedLogId{term,node_id,index}}
- fn node(group:&[u8],id:u64,cert:u8,process:&[u8])->ReplicaNode{ReplicaNode{placement:place(group,id),voter:true,failure_domain:format!("zone-{id}"),
+ pub(super) fn place(group:&[u8],node:u64)->GroupPlacementIdentity{GroupPlacementIdentity{cluster_incarnation:b"cluster".to_vec(),group_id:group.to_vec(),node_id:node,storage_generation:1}}
+ pub(super) fn log(term:u64,node_id:u64,index:u64)->PersistedLogId{PersistedLogId{term,node_id,index}}
+ pub(super) fn node(group:&[u8],id:u64,cert:u8,process:&[u8])->ReplicaNode{ReplicaNode{placement:place(group,id),voter:true,failure_domain:format!("zone-{id}"),
   peer_endpoint:format!("https://localhost:{}",9000+id),peer_certificate_sha256:[cert;32],process_incarnation:process.to_vec()}}
- fn descriptor(group:&[u8],n:ReplicaNode,member:PersistedLogId)->GroupDescriptor{GroupDescriptor{cluster_incarnation:b"cluster".to_vec(),group_id:group.to_vec(),
+ pub(super) fn descriptor(group:&[u8],n:ReplicaNode,member:PersistedLogId)->GroupDescriptor{GroupDescriptor{cluster_incarnation:b"cluster".to_vec(),group_id:group.to_vec(),
   voter_configs:vec![vec![n.placement.node_id]],replica_nodes:vec![n],membership_log_id:member,minimum_distinct_voter_domains:1,capability_set:201}}
 
     #[test]

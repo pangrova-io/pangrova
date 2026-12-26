@@ -68,7 +68,11 @@ process. Its identity alone never confers access.
 A soft telemetry sample cannot extend a Worker lease. Publication checks
 the current authorization deadline after acquiring the sample lock. After
 a renewal the same sample still expires at its original lease boundary.
-A fresh sample under the renewed lease can replace it.
+A fresh sample under the renewed lease can replace it. A delayed report from
+an earlier process cannot overwrite the current sample. Within a group,
+the applied log position, lease revision and process fence must not regress.
+On a group transfer, both the ownership epoch and the root directory
+revision must advance. Log positions from different groups are independent.
 
 The task-window state machine validates the root, slot identities and revision
 bounds for reads, writes and snapshot verification. Snapshot validation checks

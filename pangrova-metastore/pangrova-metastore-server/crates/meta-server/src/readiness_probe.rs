@@ -244,7 +244,7 @@ pub(crate) async fn run_remote_with_clock(
     let client = RemoteDirectoryClient::new(
         remote.seeds,
         tls.identity.clone(),
-        leaf,
+        tls.chain.clone(),
         process.clone(),
         tls.roots.clone(),
         provider.clone(),

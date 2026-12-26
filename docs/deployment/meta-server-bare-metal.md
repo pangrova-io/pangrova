@@ -296,6 +296,18 @@ Each attempt is also capped by `peer_rpc_ms`. A stalled connection cannot use
 the entire budget while another seed remains. An authenticated permission
 denial terminates discovery immediately.
 
+Remote hosts keep at most one reusable mTLS channel per configured root
+seed for the lifetime of a client configuration. Active placement and
+pending bootstrap reads may share the transport. Each read still checks
+both certificate chains, sends a new request to the root and validates the
+entire response against its own deadline. No permission or placement grant
+is cached. A rejected peer certificate, explicit denial or invalid response
+ends discovery. An interrupted request is never replayed on the same seed.
+The host retires failed channels and closes idle channels after the shorter
+of five seconds and the per-seed timeout. Replacing the client when
+credentials, trust roots, process identity or configured seeds change
+also discards its TLS sessions.
+
 The probe resolves the qualified placement through a root quorum read, then
 connects directly to the configured local peer listener over pinned mTLS.
 `MetaPeerService.ReadLocalGroupReadiness` accepts the local peer identity only.

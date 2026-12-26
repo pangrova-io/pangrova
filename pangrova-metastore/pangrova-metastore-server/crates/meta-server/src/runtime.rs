@@ -133,6 +133,7 @@ pub(crate) struct Tls {
     pub(crate) ca: Certificate,
     pub(crate) identity: Identity,
     pub(crate) leaf: [u8; 32],
+    pub(crate) chain: Arc<[CertificateDer<'static>]>,
 }
 impl Tls {
     /// Bootstrap and backup must observe the factory actually bound to Raft.
@@ -191,6 +192,7 @@ pub(crate) fn trust(material: PeerTlsMaterial) -> io::Result<Tls> {
         ca: Certificate::from_pem(material.ca),
         identity,
         leaf,
+        chain: chain.into(),
     })
 }
 
