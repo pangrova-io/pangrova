@@ -153,9 +153,9 @@ impl WitnessProofBuilder for PathSpool{
  }
 }
 #[cfg(test)]
-mod tests{
+pub(crate) mod tests{
  use super::*;
- fn test_dir(name:&str)->PathBuf{
+ pub(crate) fn test_dir(name:&str)->PathBuf{
   let path=std::env::temp_dir().join(format!("{name}-{}",std::process::id()));
   let mut builder=std::fs::DirBuilder::new();
   #[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;builder.mode(0o700);}

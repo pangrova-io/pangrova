@@ -16,7 +16,7 @@ use meta_raft::{
     codec::{decode_stored_membership, MetaConfig},
     node::{PeerIngress, PeerTransportLimits, RunningGroup},
     peer::{PeerAuthorizer, VerifiedPeer},
-    state_machine::SnapshotArchiveAuthority,
+    state_machine::PeerArchiveAuthority,
 };
 
 use crate::{
@@ -163,7 +163,7 @@ pub struct PeerGroupRegistration<R> {
     groups: Arc<RwLock<BTreeMap<Vec<u8>, Arc<GroupPeer<R>>>>>,
     cluster: Vec<u8>,
     resolver: Arc<R>,
-    archive_authority: Arc<dyn SnapshotArchiveAuthority>,
+    archive_authority: Arc<dyn PeerArchiveAuthority>,
     max_groups: usize,
 }
 impl<R: CommittedPeerResolver> PeerGroupRegistration<R> {
@@ -213,7 +213,7 @@ impl<R: CommittedPeerResolver> PeerService<R> {
     pub fn new(
         groups: Vec<Arc<RunningGroup>>,
         resolver: Arc<R>,
-        archive_authority: Arc<dyn SnapshotArchiveAuthority>,
+        archive_authority: Arc<dyn PeerArchiveAuthority>,
         max_groups: usize,
         timeout: Duration,
         admission: Arc<Semaphore>,

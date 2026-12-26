@@ -197,11 +197,7 @@ pub struct RunningHost {
     peer_task: Option<JoinHandle<io::Result<()>>>,
     shutdown: Duration,
     recovery: Option<(
-        Arc<
-            meta_service::root_backup_supervisor::RootBackupSupervisor<
-                meta_service::backup_provider_client::RootProviderResolver,
-            >,
-        >,
+        Arc<meta_service::root_backup_supervisor::RootBackupSupervisor>,
         [u8; 32],
     )>,
     witness_spool: Option<Arc<meta_service::witness_spool::WitnessSpoolPool>>,

@@ -167,6 +167,13 @@ pub fn terminal_receipt_retain_until(receipt:&crate::state_model::OperationRecei
   _=>Ok(deadline),
  }
 }
+/// The revision ceiling is inclusive. The hot replay/lease cutoff is
+/// exclusive, including for a source operation outliving its own deadline.
+/// The caller independently checks terminal class and original identity.
+pub fn within_terminal_watermark(receipt:&crate::state_model::OperationReceipt,
+ through:u64,before:InstantValue)->Result<bool,CodecError>{
+ Ok(receipt.applied_revision()?<=through && terminal_receipt_retain_until(receipt)?<before)
+}
 pub fn terminal_archive_scope(scope:&[u8])->bool{scope==crate::worker_model::WORKER_REGISTRY_SCOPE||scope==crate::root_directory_model::EXECUTION_OWNER_SCOPE||scope==crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct TerminalRosterCommitment{pub count:u64,pub bytes:u64,pub terminal_count:u64,pub terminal_bytes:u64,pub digest:Hash}
@@ -205,6 +212,9 @@ fn original_mixed_roster_counts_exact_nonempty_anchor_and_holds_acquire(){
  let anchor=AnchorReceipt{execution_id:"execution".into(),owner_id:owner.identity.coordinator_id.clone(),owner_incarnation:owner.identity.incarnation.clone(),fencing_token:7,acquired_at:t(1),expires_at:t(40)};
  let acquired=OperationReceipt::ExecutionOwner(ExecutionOwnerReceipt{operation_id:b"acquire".to_vec(),intent_sha256:[1;32],absolute_deadline:t(15),applied_revision:4,owner:owner.clone(),outcome:ExecutionOwnerOutcome::Anchor{anchor:anchor.clone(),anchor_version:1,recovery_drain_state:0}});
  let renewed=OperationReceipt::ExecutionOwner(ExecutionOwnerReceipt{operation_id:b"renewed".to_vec(),intent_sha256:[2;32],absolute_deadline:t(20),applied_revision:8,owner,outcome:ExecutionOwnerOutcome::RenewedOwned{anchors:vec![anchor]}});
+ assert!(within_terminal_watermark(&renewed,8,t(21)).unwrap());
+ assert!(!within_terminal_watermark(&renewed,7,t(21)).unwrap());
+ assert!(!within_terminal_watermark(&renewed,8,t(20)).unwrap());
  let raw_a=acquired.encode(32768).unwrap();let raw_r=renewed.encode(32768).unwrap();let key_a=state_model::receipt_key(1,scope,b"acquire").unwrap();let key_r=state_model::receipt_key(1,scope,b"renewed").unwrap();
  let bytes_a=state_model::operation_receipt_storage_bytes(scope,&acquired,32768).unwrap();let bytes_r=state_model::operation_receipt_storage_bytes(scope,&renewed,32768).unwrap();
  let budget=ReceiptBudget{max_roster_anchors:8,max_receipt_payload:32768,max_count:8,max_bytes:1024*1024,used_count:2,used_bytes:bytes_a+bytes_r,reserved_count:0,reserved_bytes:0};

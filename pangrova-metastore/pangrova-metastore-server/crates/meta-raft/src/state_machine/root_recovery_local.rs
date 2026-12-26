@@ -4,7 +4,7 @@
 //! Provider I/O occurs outside the serialized state gate; every selected
 //! authority fact is independently rechecked afterward.
 use crate::ActualRaft;
-use super::{SnapshotArchiveAuthority,SnapshotArchiveSession,SnapshotGrantIdentity,apply_core::{Inner,Selected},read::TrustedReadClock,read_deadline::ReadDeadline};
+use super::{RootRecoveryAuthority,SnapshotArchiveSession,SnapshotGrantIdentity,apply_core::{Inner,Selected},read::TrustedReadClock,read_deadline::ReadDeadline};
 use crate::{codec::log_from_library,peer::{VerifiedPeer,PeerRole}};
 use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},state_model::{self,AnchorState,GroupPlacementIdentity,RelativeValue},storage_model::{PersistedLogId,MembershipLimits,CodecError},root_directory_model::{self,ROOT_DIRECTORY_SCOPE,DirectoryBudget,GroupDescriptor},root_genesis::{self,RootGenesisCommitment,RootGenesisHistory,RootGenesisRecoveryAck},snapshot_admin_role,scope_recovery_slots::{RecoveryRoleSlots,RecoveryGrantSlots,RecoveryVersionUse},snapshot_model::{SnapshotLimits,SnapshotManifest,SnapshotFamily,read_snapshot},receipt_archive_model::{ArchiveRoot,transfer::ArchiveActor,retention::ArchiveRetentionPolicy,backup_proof::VerifiedBackupCoverage,index_pages::coverage::OriginalCoverageReader,snapshot_proof::{self,SnapshotArchiveBudget}},immutable_root_ref::ImmutableObjectRef};
 use meta_storage::{Family,ReadView};
@@ -20,7 +20,7 @@ fn prior(revision:u64,applied:PersistedLogId)->io::Result<()>{if revision==0||re
 /// operation uses the same session/deadline, never latest or raw caller URI.
 pub trait RootRecoveryBackupReader:Read+Seek+Send{}
 impl<T:Read+Seek+Send> RootRecoveryBackupReader for T{}
-/// Special capability of the SAME fixed SnapshotArchiveAuthority session,
+/// Special capability of the SAME fixed RootRecoveryAuthority session,
 /// with original exact immutable recovery capture read and COMPLIANCE checks.
 /// No generic provider credentials, permission fallback, or caller booleans.
 pub trait RootRecoveryArchiveSession:SnapshotArchiveSession+OriginalCoverageReader{
@@ -365,7 +365,7 @@ fn require_backup_rows(source:&mut BoundedReader,manifest:&SnapshotManifest,fact
  let scope_count=facts.group_recovery.as_ref().map(|r|r.scopes.len()).or(facts.advance_recovery.as_ref().map(|r|r.scopes.len())).unwrap_or(1);if !history||!root||!backup_idle||roles.len()!=scope_count||grants.len()!=facts.scope_grants.len()||archive_rows.len()!=scope_count.checked_mul(5).ok_or_else(||err("scope archive proof count overflow"))?||captured.scopes.len()!=scope_count{return Err(err("recovery backup lacks exact complete original role/history/grant roster"))}Ok(())
 }
 #[allow(clippy::too_many_arguments)]
-fn verify_root_backup_session(facts:&RootCaptureFacts,placement:&GroupPlacementIdentity,peer:&VerifiedPeer,backup:&VerifiedBackupCoverage,manifest:&SnapshotManifest,manifest_bytes:&[u8],authority:&dyn SnapshotArchiveAuthority,limits:SnapshotLimits,clock:&dyn TrustedReadClock,deadline:ReadDeadline)->io::Result<(InstantValue,InstantValue)>{
+fn verify_root_backup_session(facts:&RootCaptureFacts,placement:&GroupPlacementIdentity,peer:&VerifiedPeer,backup:&VerifiedBackupCoverage,manifest:&SnapshotManifest,manifest_bytes:&[u8],authority:&dyn RootRecoveryAuthority,limits:SnapshotLimits,clock:&dyn TrustedReadClock,deadline:ReadDeadline)->io::Result<(InstantValue,InstantValue)>{
  let grants=facts.local_grant_identities(placement)?;
   let now=require_clock(clock,deadline,Some(facts.observed_at))?;
   let until=backup.required_horizon();
@@ -408,7 +408,7 @@ fn verify_root_backup_session(facts:&RootCaptureFacts,placement:&GroupPlacementI
 /// this process's own trusted identity, never a request-declared credential.
 pub(crate) struct QualifiedRecoveryAck{pub ack:RootGenesisRecoveryAck,pub observed:InstantValue,pub expires:InstantValue}
 async fn qualify_recovery_common(raft:&ActualRaft,placement:GroupPlacementIdentity,local:LocalRootRecoveryIdentity,peer:VerifiedPeer,
- backup:VerifiedBackupCoverage,manifest_bytes:Vec<u8>,authority:Arc<dyn SnapshotArchiveAuthority>,limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<(RootCaptureFacts,RootCaptureFacts,VerifiedBackupCoverage,[u8;32],(InstantValue,InstantValue))>{
+ backup:VerifiedBackupCoverage,manifest_bytes:Vec<u8>,authority:Arc<dyn RootRecoveryAuthority>,limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<(RootCaptureFacts,RootCaptureFacts,VerifiedBackupCoverage,[u8;32],(InstantValue,InstantValue))>{
  let manifest_sha=sha(&manifest_bytes);let manifest=SnapshotManifest::decode(&manifest_bytes,limits).map_err(err)?;
  backup.require_selected_manifest(&manifest_bytes,limits).map_err(err)?;
  let facts=pinned(raft,placement.clone(),local.clone(),peer.clone(),BackupReadTarget::Captured(backup.applied()),limits,clock.clone(),deadline,None).await?;
@@ -424,12 +424,12 @@ async fn qualify_recovery_common(raft:&ActualRaft,placement:GroupPlacementIdenti
 
 }
 
-pub(crate) async fn qualify_root_recovery(raft:&ActualRaft,placement:GroupPlacementIdentity,local:LocalRootRecoveryIdentity,peer:VerifiedPeer,backup:VerifiedBackupCoverage,manifest_bytes:Vec<u8>,authority:Arc<dyn SnapshotArchiveAuthority>,limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<QualifiedRecoveryAck>{
+pub(crate) async fn qualify_root_recovery(raft:&ActualRaft,placement:GroupPlacementIdentity,local:LocalRootRecoveryIdentity,peer:VerifiedPeer,backup:VerifiedBackupCoverage,manifest_bytes:Vec<u8>,authority:Arc<dyn RootRecoveryAuthority>,limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<QualifiedRecoveryAck>{
  let(facts,final_facts,backup,manifest_sha,verified)=qualify_recovery_common(raft,placement.clone(),local.clone(),peer,backup,manifest_bytes,authority,limits,clock.clone(),deadline).await?;
  finish_root_recovery_ack(&facts,&final_facts,&placement,local,&backup,manifest_sha,verified,clock.as_ref(),deadline)
 }
 pub(crate) struct QualifiedScopeRecoveryAck{pub ack:meta_protocol::scope_recovery_release::ScopeRecoveryVoterAck,pub observed:InstantValue,pub expires:InstantValue}
-pub(crate) async fn qualify_scope_recovery(raft:&ActualRaft,placement:GroupPlacementIdentity,local:LocalRootRecoveryIdentity,peer:VerifiedPeer,backup:VerifiedBackupCoverage,manifest_bytes:Vec<u8>,authority:Arc<dyn SnapshotArchiveAuthority>,limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<QualifiedScopeRecoveryAck>{
+pub(crate) async fn qualify_scope_recovery(raft:&ActualRaft,placement:GroupPlacementIdentity,local:LocalRootRecoveryIdentity,peer:VerifiedPeer,backup:VerifiedBackupCoverage,manifest_bytes:Vec<u8>,authority:Arc<dyn RootRecoveryAuthority>,limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<QualifiedScopeRecoveryAck>{
  let(facts,final_facts,backup,_,verified)=qualify_recovery_common(raft,placement.clone(),local.clone(),peer,backup,manifest_bytes,authority,limits,clock.clone(),deadline).await?;
  finish_scope_recovery_ack(&facts,&final_facts,&placement,local,&backup,verified,clock.as_ref(),deadline)
 }
@@ -542,17 +542,20 @@ pub(crate) mod tests{
  }
  #[derive(Clone)]struct FixtureRecoveryProvider{facts:RootCaptureFacts,placement:GroupPlacementIdentity,peer:VerifiedPeer,manifest:Vec<u8>,content:Vec<u8>,proof:VerifiedBackupCoverage,known_objects:Vec<(ImmutableObjectRef,Vec<u8>,CoverageRetention)>,observed_retention:Option<InstantValue>,permits:Arc<tokio::sync::Semaphore>}
  struct FixtureClock(InstantValue);impl TrustedReadClock for FixtureClock{fn now(&self)->io::Result<InstantValue>{Ok(self.0)}}
- impl SnapshotArchiveAuthority for FixtureRecoveryProvider{
- fn open_receipt_admission(&self,_:&meta_protocol::state_model::GroupPlacementIdentity,_:crate::state_machine::ReceiptAdmissionSelection,_:crate::state_machine::read_deadline::ReadDeadline,_:std::sync::Arc<crate::state_machine::ReceiptAdmissionObservationClock>)->std::io::Result<Box<dyn meta_protocol::receipt_archive_model::index_pages::WitnessedArchiveReader+Send>>{Err(std::io::Error::other("fixture has no current original cold receipt provider"))}
+ use crate::state_machine::{ProviderIoBudget, ReceiptAdmissionAuthority};
+ impl ProviderIoBudget for FixtureRecoveryProvider {
   fn provider_io_permits(&self)->Arc<tokio::sync::Semaphore>{self.permits.clone()}
-  fn open(&self,_:&GroupPlacementIdentity,_:&VerifiedPeer,_:&SnapshotManifest,_:ReadDeadline)->io::Result<Box<dyn SnapshotArchiveSession>>{Err(err("fixture only root recovery"))}
+ }
+ impl ReceiptAdmissionAuthority for FixtureRecoveryProvider {
+ fn open_receipt_admission(&self,_:&meta_protocol::state_model::GroupPlacementIdentity,_:crate::state_machine::ReceiptAdmissionSelection,_:crate::state_machine::read_deadline::ReadDeadline,_:std::sync::Arc<crate::state_machine::ReceiptAdmissionObservationClock>)->std::io::Result<Box<dyn meta_protocol::receipt_archive_model::index_pages::WitnessedArchiveReader+Send>>{Err(std::io::Error::other("fixture has no current original cold receipt provider"))}
+ }
+ impl RootRecoveryAuthority for FixtureRecoveryProvider {
+  fn open_root_recovery(&self,target:&GroupPlacementIdentity,peer:&VerifiedPeer,manifest:&SnapshotManifest,_:ReadDeadline)->io::Result<Box<dyn RootRecoveryArchiveSession>>{
+   if target!=&self.placement||peer.placement!=self.peer.placement||peer.process_incarnation!=self.peer.process_incarnation||manifest.last_applied!=Some(self.proof.applied()){return Err(err("fixture original provider session identity mismatch"))}Ok(Box::new(self.clone()))
+  }
   fn open_floor_recovery(&self,target:&GroupPlacementIdentity,local:&LocalRootRecoveryIdentity,floor:&meta_protocol::group_recovery_floor::GroupRecoveryFloor,deadline:ReadDeadline)->io::Result<Box<dyn RootRecoveryArchiveSession>>{
    if target!=&self.placement||self.facts.floor.as_ref()!=Some(floor)||self.proof!=floor.backup||!self.facts.group.replica_nodes.iter().any(|n|n.placement==*target&&n.voter&&n.process_incarnation==local.process_incarnation&&n.peer_certificate_sha256==local.certificate_sha256){return Err(err("fixture original selected floor session mismatch"))}
    deadline.check(self.facts.observed_at,None).map_err(|_|err("fixture original floor deadline"))?;Ok(Box::new(self.clone()))
-  }
-
-  fn open_root_recovery(&self,target:&GroupPlacementIdentity,peer:&VerifiedPeer,manifest:&SnapshotManifest,_:ReadDeadline)->io::Result<Box<dyn RootRecoveryArchiveSession>>{
-   if target!=&self.placement||peer.placement!=self.peer.placement||peer.process_incarnation!=self.peer.process_incarnation||manifest.last_applied!=Some(self.proof.applied()){return Err(err("fixture original provider session identity mismatch"))}Ok(Box::new(self.clone()))
   }
  }
  impl WitnessedArchiveReader for FixtureRecoveryProvider{
@@ -639,16 +642,19 @@ pub(crate) mod tests{
    original.facts=actual;
   }
  }
- impl SnapshotArchiveAuthority for FixtureFloorObservation{
- fn open_receipt_admission(&self,_:&meta_protocol::state_model::GroupPlacementIdentity,_:crate::state_machine::ReceiptAdmissionSelection,_:crate::state_machine::read_deadline::ReadDeadline,_:std::sync::Arc<crate::state_machine::ReceiptAdmissionObservationClock>)->std::io::Result<Box<dyn meta_protocol::receipt_archive_model::index_pages::WitnessedArchiveReader+Send>>{Err(std::io::Error::other("fixture has no current original cold receipt provider"))}
+ impl ProviderIoBudget for FixtureFloorObservation {
   fn provider_io_permits(&self)->Arc<tokio::sync::Semaphore>{self.provider.lock().unwrap().provider_io_permits()}
-  fn open(&self,target:&GroupPlacementIdentity,peer:&VerifiedPeer,manifest:&SnapshotManifest,deadline:ReadDeadline)->io::Result<Box<dyn SnapshotArchiveSession>>{self.provider.lock().unwrap().open(target,peer,manifest,deadline)}
-  fn open_floor_recovery(&self,target:&GroupPlacementIdentity,local:&LocalRootRecoveryIdentity,floor:&meta_protocol::group_recovery_floor::GroupRecoveryFloor,deadline:ReadDeadline)->io::Result<Box<dyn RootRecoveryArchiveSession>>{self.provider.lock().unwrap().open_floor_recovery(target,local,floor,deadline)}
+ }
+ impl ReceiptAdmissionAuthority for FixtureFloorObservation {
+ fn open_receipt_admission(&self,_:&meta_protocol::state_model::GroupPlacementIdentity,_:crate::state_machine::ReceiptAdmissionSelection,_:crate::state_machine::read_deadline::ReadDeadline,_:std::sync::Arc<crate::state_machine::ReceiptAdmissionObservationClock>)->std::io::Result<Box<dyn meta_protocol::receipt_archive_model::index_pages::WitnessedArchiveReader+Send>>{Err(std::io::Error::other("fixture has no current original cold receipt provider"))}
+ }
+ impl RootRecoveryAuthority for FixtureFloorObservation {
   fn open_root_recovery(&self,target:&GroupPlacementIdentity,peer:&VerifiedPeer,manifest:&SnapshotManifest,deadline:ReadDeadline)->io::Result<Box<dyn RootRecoveryArchiveSession>>{self.provider.lock().unwrap().open_root_recovery(target,peer,manifest,deadline)}
+  fn open_floor_recovery(&self,target:&GroupPlacementIdentity,local:&LocalRootRecoveryIdentity,floor:&meta_protocol::group_recovery_floor::GroupRecoveryFloor,deadline:ReadDeadline)->io::Result<Box<dyn RootRecoveryArchiveSession>>{self.provider.lock().unwrap().open_floor_recovery(target,local,floor,deadline)}
  }
  impl QualifiedRootFixture{
   pub(crate) fn qualification_refreshable_floor_observation(&self)->Arc<FixtureFloorObservation>{Arc::new(FixtureFloorObservation{provider:std::sync::Mutex::new(self.original_provider.clone())})}
-  pub(crate) fn qualification_archive_authority(&self)->Arc<dyn SnapshotArchiveAuthority>{Arc::new(self.original_provider.clone())}
+  pub(crate) fn qualification_archive_authority(&self)->Arc<dyn crate::state_machine::GroupArchiveAuthority>{Arc::new(self.original_provider.clone())}
  }
  /// Same controlled original Ready fixture, actual typed provider admission,
  /// immutable exact fixture bytes and real Stage14 proof. No forged release.
@@ -1299,7 +1305,7 @@ pub(crate) mod tests{
   assert!(entries.len()<=limits.max_entries&&charged<=limits.max_bytes,"actual original fixture append exceeds configured logical bound");
   let mut store=StoreAdapter::<MetaConfig,_>::open(db.clone(),CanonicalLogCodec::new(entry),limits,permits.clone()).await.unwrap();
   let last=entries.last().unwrap().log_id;let(tx,rx)=MetaConfig::oneshot::<io::Result<()>>();store.append(entries.clone(),IOFlushed::signal(tx)).await.unwrap();rx.await.unwrap().unwrap();store.save_committed(Some(last)).await.unwrap();
-  let authority:Arc<dyn SnapshotArchiveAuthority>=Arc::new(root.original_provider.clone());
+  let authority=Arc::new(root.original_provider.clone());
   let context=|time|GroupRecoveryRuntime{placement:place.clone(),clock:Arc::new(FixtureClock(time)),crypto:crypto.clone(),authority:authority.clone(),local:root.local.clone(),recovery_timeout:std::time::Duration::from_secs(60)};
   store.arm_live(&sm,LiveHorizon::new(10_000,100).unwrap(),context(t(4))).await.unwrap();
   let first:LogIdOf<MetaConfig>=entries.iter().find(|e|e.log_id.index==4).unwrap().log_id;

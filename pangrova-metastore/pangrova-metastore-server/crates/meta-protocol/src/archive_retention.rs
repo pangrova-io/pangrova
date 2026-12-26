@@ -57,9 +57,17 @@ pub fn archive_protection_horizon(clock:InstantValue,millis:u64)->Result<Instant
 /// family may use this watermark. Immutable archived objects are never erased
 /// by this deadline or by backup age.
 fn retention_cutoff(committed_clock:InstantValue,min_hot_replay_millis:u64)->Result<InstantValue,CodecError>{
- committed_clock.validate()?;if committed_clock.nano%1000!=0||min_hot_replay_millis==0{return Err(CodecError::Bounds)}
+ subtract_micros(committed_clock,i128::from(min_hot_replay_millis)*1000)
+}
+/// The provider requires strictly positive remaining protection after a
+/// new upload deadline. Never reinterpret a previously committed START.
+pub fn latest_archive_upload_deadline(retained_through:InstantValue)->Result<InstantValue,CodecError>{
+ subtract_micros(retained_through,1)
+}
+fn subtract_micros(committed_clock:InstantValue,interval:i128)->Result<InstantValue,CodecError>{
+ committed_clock.validate()?;if committed_clock.nano%1000!=0||interval<=0{return Err(CodecError::Bounds)}
  let micros=i128::from(committed_clock.epoch_second)*1_000_000+i128::from(committed_clock.nano/1000);
- let cutoff=micros.checked_sub(i128::from(min_hot_replay_millis)*1000).ok_or(CodecError::Bounds)?;
+ let cutoff=micros.checked_sub(interval).ok_or(CodecError::Bounds)?;
  let cutoff=InstantValue{epoch_second:i64::try_from(cutoff.div_euclid(1_000_000)).map_err(|_|CodecError::Bounds)?,nano:u32::try_from(cutoff.rem_euclid(1_000_000)*1000).map_err(|_|CodecError::Bounds)?};cutoff.validate()?;
  Ok(cutoff)
 }
@@ -220,7 +228,7 @@ pub fn plan_terminal_retirement(input:RetirementInput<'_>,revision:u64)->Result<
   ||leaf.absolute_deadline>=policy.safe_before{return Err(CodecError::Inconsistent)}
  let actual=leaf.verify_receipt_bytes(exact_hot_receipt,limits)?;
  if super::safety::classify_terminal_receipt(&policy.scope_id,&actual)?!=super::safety::TerminalReceiptClass::EligibleTerminal{return Err(CodecError::Inconsistent)}
- if super::safety::terminal_receipt_retain_until(&actual)?>=policy.safe_before{return Err(CodecError::Inconsistent)}
+ if !super::safety::within_terminal_watermark(&actual,policy.safe_through_revision,policy.safe_before)?{return Err(CodecError::Inconsistent)}
 
  // Pure exact byte parity with the physically verified original chunk.
  // A leaf/range digest alone cannot prove the actual original provider body.
@@ -290,4 +298,14 @@ mod tests{
   assert_eq!(ArchiveRetentionPolicy::decode(&f.policy.encode(9).unwrap()).unwrap(),(9,f.policy.clone()));
   assert!(f.policy.encode(7).is_err());assert!(advance_terminal_watermark(&f.policy,9,time(101)).is_err());let next=advance_terminal_watermark(&f.policy,9,time(103)).unwrap();assert_eq!(next.safe_through_revision,9);assert_eq!(next.safe_before,time(102));
  }
+}
+
+
+#[test]
+fn new_archive_deadline_strictly_precedes_immutable_retention(){
+ let t=|epoch_second,nano|InstantValue{epoch_second,nano};
+ assert_eq!(latest_archive_upload_deadline(t(0,0)),Ok(t(-1,999_999_000)));
+ assert_eq!(latest_archive_upload_deadline(t(0,1_000)),Ok(t(0,0)));
+ assert!(latest_archive_upload_deadline(t(0,1)).is_err());
+ assert!(latest_archive_upload_deadline(t(-31_557_014_167_219_200,0)).is_err());
 }

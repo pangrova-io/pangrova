@@ -4,19 +4,31 @@
 //! deadline. A lost PUT response never results in a new START/PUT for that
 //! attempt; only an explicit committed abandon may consume its sequence and
 //! authorize a fresh capture under a new immutable sequence.
-use std::{io::{self,Read,Cursor},sync::Arc,time::Duration};
+use std::{io::{self,Read,Cursor},sync::{Arc,atomic::{AtomicBool,Ordering}},time::Duration};
 use meta_protocol::{rpc as wire,command_model::InstantValue,storage_model::PersistedLogId,
  snapshot_model::SnapshotLimits,immutable_root_ref::{ImmutableObjectRef,ObjectProvider},
  receipt_archive_model::{backup_proof::VerifiedBackupCoverage,control::ArchiveControlOutcome,
  root_backup::{BackupSlotKind,RootBackupAction,BackupPurpose},transfer::{ProviderAdmission,ProviderDispatch,TransferSlot,OriginalProviderSlotKind},safety::FixedRetentionEvidence,transfer::{ArchiveAuthority,SlotPhase}},
  root_genesis::RootGenesisRetentionProof,scope_recovery_release::ScopeRecoveryReleaseProof,floor_advance::{GroupRecoveryPending,FloorAdvanceReleaseProof}};
-use meta_raft::{node::{RunningGroup,BackupSlotClaim},state_machine::{LocalRootRecoveryIdentity,RootBackupPlan,RootRecoveryCapture,SnapshotArchiveAuthority,
+use meta_raft::{node::{RunningGroup,BackupSlotClaim},state_machine::{LocalRootRecoveryIdentity,RootBackupPlan,RootRecoveryCapture,RootRecoveryAuthority,
  TrustedReadClock,RootBackupRecoveryStatus,read_deadline::{ReadDeadline,RecoveryMaintenanceWindow}}};
 use tokio::sync::{Semaphore,OwnedSemaphorePermit};
-use super::{backup_provider_client::{BackupProviderClient,CurrentProviderResolver,SealedBackupSource},peer::network::RootRecoveryPeerClient,
+use super::{backup_provider_client::{BackupProviderClient,SealedBackupSource},peer::network::RootRecoveryPeerClient,
  codec::{wire_time,time,wire_log},backup_authority_service::{reference,admission,wire_admission},
  backup_archive_authority::{wire_route,wire_ref}};
 const CHUNK:usize=1024*1024;
+struct CancelWitness(Arc<AtomicBool>);
+impl Drop for CancelWitness{fn drop(&mut self){self.0.store(true,Ordering::Release)}}
+/// Every physical spool reader, including a stream producer that outlives
+/// cancellation, owns its permit and observes the original bounded turn.
+fn witness_guard(permit:Arc<OwnedSemaphorePermit>,cancel:Arc<AtomicBool>,clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)
+ ->Arc<dyn Fn()->io::Result<()>+Send+Sync>{
+ Arc::new(move||{
+  let _permit=&permit;
+  if cancel.load(Ordering::Acquire){return Err(err("archive witness cancelled"))}
+  deadline.check(clock.now()?,None).map_err(|_|err("archive witness deadline"))
+ })
+}
 fn err(s:impl std::fmt::Display)->io::Error{io::Error::other(s.to_string())}
 fn required<T>(v:Option<T>)->io::Result<T>{v.ok_or_else(||err("incomplete original provider response"))}
 fn wire_owner(v:&ArchiveAuthority)->wire::MetaBackupOwner{wire::MetaBackupOwner{execution_id:v.actor.execution_id.clone(),owner_id:v.actor.owner_id.clone(),
@@ -25,18 +37,25 @@ fn wire_slot(v:&BackupSlotClaim)->wire::MetaBackupSlotClaim{wire::MetaBackupSlot
  slot:match v.kind{OriginalProviderSlotKind::BackupManifest=>1,OriginalProviderSlotKind::BackupContent=>2,OriginalProviderSlotKind::Receipt=>3,OriginalProviderSlotKind::Index=>4},archive_operation_id:v.archive_operation_id.clone().unwrap_or_default(),target:Some(wire::MetaBackupObjectTarget{
  provider:match v.target.provider{ObjectProvider::S3=>1,ObjectProvider::Oss=>2},provider_scope_sha256:v.target.scope_sha256.to_vec(),object_key:v.target.object_key.clone(),
  size_bytes:Some(v.target.size_bytes),content_sha256:v.target.content_sha256.to_vec()}),owner:Some(wire_owner(&v.owner)),absolute_deadline:Some(wire_time(v.absolute_deadline)),required_through:Some(wire_time(v.required_through))}}
-pub struct RootBackupSupervisor<R>{root:Arc<RunningGroup>,upload:BackupProviderClient<R>,read:BackupProviderClient<R>,network:Arc<dyn RootRecoveryPeerClient>,
- authority:Arc<dyn SnapshotArchiveAuthority>,local:LocalRootRecoveryIdentity,clock:Arc<dyn TrustedReadClock>,limits:SnapshotLimits,
+pub struct RootBackupSupervisor{root:Arc<RunningGroup>,upload:BackupProviderClient,read:BackupProviderClient,network:Arc<dyn RootRecoveryPeerClient>,
+ authority:Arc<dyn RootRecoveryAuthority>,local:LocalRootRecoveryIdentity,clock:Arc<dyn TrustedReadClock>,limits:SnapshotLimits,
  io:Arc<Semaphore>,workflow:RootMaintenanceAdmission,window:RecoveryMaintenanceWindow,ack_timeout:Duration,provider_certificate:[u8;32],spool:Arc<super::witness_spool::WitnessSpoolPool>}
 #[derive(Debug)]
 pub struct RootBackupRunResult{pub released_at:PersistedLogId,pub floor_hydration:io::Result<bool>}
 struct KnownSlot{original:ImmutableObjectRef,retention:FixedRetentionEvidence}
 enum ActiveResume{Abandon,Resume(Option<RootRecoveryCapture>)}
-impl<R:CurrentProviderResolver> RootBackupSupervisor<R>{
+impl RootBackupSupervisor{
  #[allow(clippy::too_many_arguments)]
- pub fn new(root:Arc<RunningGroup>,upload:BackupProviderClient<R>,read:BackupProviderClient<R>,network:Arc<dyn RootRecoveryPeerClient>,
-  authority:Arc<dyn SnapshotArchiveAuthority>,local:LocalRootRecoveryIdentity,clock:Arc<dyn TrustedReadClock>,limits:SnapshotLimits,
-  ack_timeout:Duration,recovery_cap:Duration,provider_certificate:[u8;32],spool:Arc<super::witness_spool::WitnessSpoolPool>)->io::Result<Self>{
+ pub fn new(root:Arc<RunningGroup>,upload:BackupProviderClient,read:BackupProviderClient,
+  authority:Arc<dyn RootRecoveryAuthority>,local:LocalRootRecoveryIdentity,limits:SnapshotLimits,
+  ack_timeout:Duration,recovery_cap:Duration,spool:Arc<super::witness_spool::WitnessSpoolPool>)->io::Result<Self>{
+  // Administrator and voter use different mTLS identities with the same
+  // actual group, selected provider, network factory and trusted clock.
+  let resolver=upload.resolver();
+  if !Arc::ptr_eq(resolver,read.resolver())||!Arc::ptr_eq(&resolver.root()?,&root){
+   return Err(err("original provider supervisor owner differs"))
+  }
+  let network=resolver.network.clone();let clock=resolver.clock.clone();let provider_certificate=resolver.certificate;
   let io=authority.provider_io_permits();if io.is_closed()||ack_timeout.is_zero()||provider_certificate==[0;32]{return Err(err("invalid original backup host admission"))}
   let window=RecoveryMaintenanceWindow::new(recovery_cap).map_err(|_|err("invalid configured complete root recovery window"))?;
   Ok(Self{root,upload,read,network,authority,local,clock,limits,io,workflow:RootMaintenanceAdmission::default(),window,ack_timeout,provider_certificate,spool})
@@ -59,10 +78,8 @@ impl<R:CurrentProviderResolver> RootBackupSupervisor<R>{
   let slot=plan.slot(kind,deadline)?;let sequence=slot.sequence;
   // Repeat exact read-only bucket qualification for the actual still
   // Reserved slot, including after host restart; never dispatch unknown.
-  let preflight_permit=self.permit(deadline).await?;
   let expected_applied=plan.active().map_or(plan.applied(),|attempt|attempt.capture.applied);
-  self.upload.preflight(wire::MetaBackupPreflightRequest{claim:Some(wire_slot(&slot)),expected_applied:Some(wire_log(expected_applied))},deadline).await?;
-  drop(preflight_permit);
+  self.preflight_slot(&slot,expected_applied,deadline).await?;
   let started_at=self.commit(plan,RootBackupAction::Start{sequence,kind,absolute_deadline:slot.absolute_deadline},deadline).await?;
   let started=wire::MetaBackupStartedClaim{claim:Some(wire_slot(&slot)),started_at:Some(wire_log(started_at))};
   let permit=self.permit(deadline).await?;
@@ -77,14 +94,24 @@ impl<R:CurrentProviderResolver> RootBackupSupervisor<R>{
  async fn verify_slot(&self,plan:&RootBackupPlan,kind:BackupSlotKind,started:wire::MetaBackupStartedClaim,acknowledged_at:PersistedLogId,
   original:ImmutableObjectRef,admitted:ProviderAdmission,deadline:ReadDeadline)->io::Result<KnownSlot>{
   let sequence=plan.sequence();
-  let verify=wire::MetaBackupVerifyRequest{started:Some(started),acknowledged_at:Some(wire_log(acknowledged_at)),original:Some(wire_ref(&original)),
-   required_through:Some(wire_time(plan.capture().required_through)),admission:Some(wire_admission(admitted)),current_owner:Some(wire_owner(&plan.owner())),
+  let retention=self.verify_original(started,acknowledged_at,&original,plan.capture().required_through,admitted,&plan.owner(),deadline).await?;
+  self.commit(plan,RootBackupAction::Confirm{sequence,kind,original:original.clone(),observed_sha256:original.content_sha256,retention:retention.clone()},deadline).await?;
+  Ok(KnownSlot{original,retention})
+ }
+ async fn preflight_slot(&self,slot:&BackupSlotClaim,applied:PersistedLogId,deadline:ReadDeadline)->io::Result<()>{
+  let _permit=self.permit(deadline).await?;
+  self.upload.preflight(wire::MetaBackupPreflightRequest{claim:Some(wire_slot(slot)),expected_applied:Some(wire_log(applied))},deadline).await?;
+  Ok(())
+ }
+ #[allow(clippy::too_many_arguments)]
+ async fn verify_original(&self,started:wire::MetaBackupStartedClaim,acknowledged_at:PersistedLogId,
+  original:&ImmutableObjectRef,horizon:InstantValue,admitted:ProviderAdmission,owner:&ArchiveAuthority,deadline:ReadDeadline)->io::Result<FixedRetentionEvidence>{
+  let verify=wire::MetaBackupVerifyRequest{started:Some(started),acknowledged_at:Some(wire_log(acknowledged_at)),original:Some(wire_ref(original)),
+   required_through:Some(wire_time(horizon)),admission:Some(wire_admission(admitted)),current_owner:Some(wire_owner(owner)),
    absolute_deadline:Some(wire_time(deadline.absolute_deadline()))};
   let permit=self.permit(deadline).await?;let verified=self.upload.verify_known(verify,deadline).await?;drop(permit);
   let observed=time(required(verified.observed_at)?).map_err(err)?;let retained=time(required(verified.retained_through)?).map_err(err)?;
-  let retention=FixedRetentionEvidence::from_provider_observation(&original,observed,plan.capture().required_through,retained,i64::MAX as u64).map_err(err)?;
-  self.commit(plan,RootBackupAction::Confirm{sequence,kind,original:original.clone(),observed_sha256:original.content_sha256,retention:retention.clone()},deadline).await?;
-  Ok(KnownSlot{original,retention})
+  FixedRetentionEvidence::from_provider_observation(original,observed,horizon,retained,i64::MAX as u64).map_err(err)
  }
  /// One periodic host tick; only the actual elected leader may start or
  /// resume any write. A follower may hydrate its exact already-proven local
@@ -96,6 +123,7 @@ impl<R:CurrentProviderResolver> RootBackupSupervisor<R>{
   let deadline=ReadDeadline::start_recovery(now,absolute,cap).map_err(|_|err("root maintenance deadline"))?;
   if self.root.is_local_leader().await{
    let result=self.run_owned(credential,deadline).await?;result.floor_hydration?;
+   self.retire_terminal_receipt(credential,deadline).await?;
   }else{self.root.hydrate_current_recovery_floor(deadline).await?;}
   Ok(())
  }
@@ -315,15 +343,15 @@ fn read_claim(p:&RootBackupPlan,object:&ImmutableObjectRef,offset:u64,length:u64
  wire::MetaBackupReadClaim{route:Some(wire_route(p.route())),canonical_snapshot_manifest_sha256:p.capture().manifest_sha256.to_vec(),original:Some(wire_ref(object)),
  absolute_deadline:Some(wire_time(deadline.absolute_deadline())),offset:Some(offset),length:Some(length),required_through:Some(wire_time(horizon)),captured_archive_member:None}
 }
-fn read_object<R:CurrentProviderResolver>(client:&BackupProviderClient<R>,rt:&tokio::runtime::Handle,p:&RootBackupPlan,object:&ImmutableObjectRef,
+fn read_object(client:&BackupProviderClient,rt:&tokio::runtime::Handle,p:&RootBackupPlan,object:&ImmutableObjectRef,
  horizon:InstantValue,deadline:ReadDeadline)->io::Result<Vec<u8>>{
  let size=u64::try_from(object.size_bytes).map_err(err)?;
  if size==0||size>CHUNK as u64{return Err(err("original manifest read bound"))}
  Ok(rt.block_on(client.read_range(read_claim(p,object,0,size,horizon,deadline),deadline))?.0)
 }
-struct OriginalReader<R>{client:BackupProviderClient<R>,rt:tokio::runtime::Handle,plan:RootBackupPlan,object:ImmutableObjectRef,
+struct OriginalReader{client:BackupProviderClient,rt:tokio::runtime::Handle,plan:RootBackupPlan,object:ImmutableObjectRef,
  position:u64,horizon:InstantValue,deadline:ReadDeadline}
-impl<R:CurrentProviderResolver> Read for OriginalReader<R>{
+impl Read for OriginalReader{
  fn read(&mut self,out:&mut[u8])->io::Result<usize>{
   let size=u64::try_from(self.object.size_bytes).map_err(err)?;if self.position>size{return Err(err("exact original backup read position"))}
   let len=(out.len().min(CHUNK) as u64).min(size-self.position);if len==0{return Ok(0)}
@@ -334,6 +362,7 @@ impl<R:CurrentProviderResolver> Read for OriginalReader<R>{
 }
 
 mod coverage_maintenance;
+mod receipt_retirement;
 
 mod continuity_admission;
 use continuity_admission::RootMaintenanceAdmission;

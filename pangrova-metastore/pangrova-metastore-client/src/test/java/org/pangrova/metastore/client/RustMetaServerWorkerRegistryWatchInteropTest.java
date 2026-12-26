@@ -448,6 +448,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             rootAdmin = adminFinal.rootRecoveryAuthority(rootRoute, adminRev);
             assertInstanceOf(ActiveScope.class, rootAdmin.readScopeStatus(COORD_SCOPE, deadline(10), call(deadline(10))));
 
+            qualifyScopedArchiveRole(rootAdmin, workerRoute, anchorFence, recoveryExpiry, adminLeaf);
+
             // 6. Enroll the exact Coordinator and Worker root actor identities through root recovery authority.
             List<ByteString> coordScopes = List.of(COORD_SCOPE, SOURCE_SCOPE, WORKER_SCOPE);
             enroll(rootAdmin, actor(coordALeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
@@ -847,6 +849,34 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 admin.resolveEnroll(operation.getBytes(StandardCharsets.UTF_8), actor, deadline, status, call(status)));
         assertEquals(receipt.appliedRevision(), saved.appliedRevision());
         assertArrayEquals(receipt.intentSha256(), saved.intentSha256());
+    }
+
+    private static void qualifyScopedArchiveRole(RootRecoveryAuthorityClient admin, MetaRoute target,
+            RootRecoveryAuthorityClient.AnchorFence anchor, Instant expiry, byte[] administrator) {
+        Instant d = deadline(10);
+        var workflow = call(d);
+        var selection = assertInstanceOf(SnapshotSlot.class,
+                admin.readScopedArchiveRoleSlot(target, NoPending.EXPECTED, d, workflow));
+        var before = selection.observation();
+        assertTrue(before.hasScopedArchive() && before.hasPolicyRecordSha256());
+        assertTrue(before.hasCurrent());
+        assertFalse(before.hasOrdinaryScoped() || before.hasPending());
+        var issued = snapshot(admin.issueScopedArchiveRole(selection, anchor, 2, expiry,
+                target, NoPending.EXPECTED, d, workflow));
+        assertFalse(issued.replay());
+        var observed = assertInstanceOf(SnapshotSlot.class,
+                admin.readRoleSlot(target, NoPending.EXPECTED, d, workflow)).observation();
+        assertFalse(observed.hasScopedArchive() || observed.hasPolicyRecordSha256());
+        assertEquals(before.getCurrent(), observed.getCurrent());
+        assertFalse(observed.hasPending());
+        var role = observed.getOrdinaryScoped();
+        assertTrue(role.getActive());
+        assertEquals(2, role.getRole().getCapabilities());
+        assertEquals(before.getScopedArchive(), role.getScopedOrdinary());
+        assertArrayEquals(administrator, role.getCertificateSha256().toByteArray());
+        assertArrayEquals(issued.recordSha256(), role.getRecordSha256().toByteArray());
+        assertEquals(issued.recordRevision(), role.getChanged().getIndex());
+        assertEquals(expiry, MetaWireCodec.decodeInstant(role.getExpiresAt()));
     }
 
     private static void stageRecovery(RootRecoveryAuthorityClient admin, ByteString pendingScopeId,

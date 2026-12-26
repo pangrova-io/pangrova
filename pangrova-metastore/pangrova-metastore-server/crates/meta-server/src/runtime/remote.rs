@@ -33,10 +33,12 @@ struct RemoteNoArchiveAuthority {
 fn remote_no_archive() -> io::Error {
     fail("remote-only host has no configured original snapshot archive authority")
 }
-impl meta_raft::state_machine::SnapshotArchiveAuthority for RemoteNoArchiveAuthority {
+impl meta_raft::state_machine::ProviderIoBudget for RemoteNoArchiveAuthority {
     fn provider_io_permits(&self) -> Arc<Semaphore> {
         self.permits.clone()
     }
+}
+impl meta_raft::state_machine::ReceiptAdmissionAuthority for RemoteNoArchiveAuthority {
     fn open_receipt_admission(
         &self,
         _: &GroupPlacementIdentity,
@@ -48,7 +50,9 @@ impl meta_raft::state_machine::SnapshotArchiveAuthority for RemoteNoArchiveAutho
     > {
         Err(remote_no_archive())
     }
-    fn open(
+}
+impl meta_raft::state_machine::SnapshotInstallAuthority for RemoteNoArchiveAuthority {
+    fn open_snapshot_install(
         &self,
         _: &GroupPlacementIdentity,
         _: &meta_raft::peer::VerifiedPeer,
@@ -57,6 +61,8 @@ impl meta_raft::state_machine::SnapshotArchiveAuthority for RemoteNoArchiveAutho
     ) -> io::Result<Box<dyn meta_raft::state_machine::SnapshotArchiveSession>> {
         Err(remote_no_archive())
     }
+}
+impl meta_raft::state_machine::RootRecoveryAuthority for RemoteNoArchiveAuthority {
     fn open_root_recovery(
         &self,
         _: &GroupPlacementIdentity,
@@ -106,7 +112,7 @@ fn remote_recovery(
     leaf: [u8; 32],
     clock: Arc<dyn meta_raft::state_machine::TrustedReadClock>,
     crypto: Arc<CryptoProvider>,
-    authority: Arc<dyn meta_raft::state_machine::SnapshotArchiveAuthority>,
+    authority: Arc<dyn meta_raft::state_machine::GroupArchiveAuthority>,
     timeout: Duration,
 ) -> GroupRecoveryRuntime {
     GroupRecoveryRuntime {
@@ -175,10 +181,9 @@ pub async fn start_remote_host(
         validated.max_groups,
     )?);
     let permits = Arc::new(Semaphore::new(validated.blocking_workers));
-    let archive: Arc<dyn meta_raft::state_machine::SnapshotArchiveAuthority> =
-        Arc::new(RemoteNoArchiveAuthority {
-            permits: Arc::new(Semaphore::new(validated.provider_io_workers)),
-        });
+    let archive = Arc::new(RemoteNoArchiveAuthority {
+        permits: Arc::new(Semaphore::new(validated.provider_io_workers)),
+    });
     // Each running owner is registered immediately. Later group admission,
     // binding or transport setup can still fail and must drain earlier owners.
     let mut running = RunningHost::new(validated.shutdown, validated.recovery_operation);
@@ -544,10 +549,9 @@ pub async fn start_pending_target(
         monitor: running.monitor.clone(),
     });
     let permits = Arc::new(Semaphore::new(validated.blocking_workers));
-    let archive: Arc<dyn meta_raft::state_machine::SnapshotArchiveAuthority> =
-        Arc::new(RemoteNoArchiveAuthority {
-            permits: Arc::new(Semaphore::new(validated.provider_io_workers)),
-        });
+    let archive = Arc::new(RemoteNoArchiveAuthority {
+        permits: Arc::new(Semaphore::new(validated.provider_io_workers)),
+    });
     let recovery = remote_recovery(
         &spec.placement,
         actual_process_incarnation,

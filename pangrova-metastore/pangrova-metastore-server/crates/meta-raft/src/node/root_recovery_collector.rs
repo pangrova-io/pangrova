@@ -2,13 +2,13 @@
 //! same root proposal owner. No public network submission of arbitrary proof.
 use super::RunningGroup;
 use std::{io,sync::Arc};
-use crate::{peer::{VerifiedPeer,PeerRole},state_machine::{LocalRootRecoveryIdentity,SnapshotArchiveAuthority,TrustedReadClock,read_deadline::{ReadDeadline,RecoveryMaintenanceWindow}}};
+use crate::{peer::{VerifiedPeer,PeerRole},state_machine::{LocalRootRecoveryIdentity,RootRecoveryAuthority,TrustedReadClock,read_deadline::{ReadDeadline,RecoveryMaintenanceWindow}}};
 use meta_protocol::{root_genesis::{RootGenesisRecoveryAck,RootGenesisRetentionProof,RootGenesisRetentionCommand},
     receipt_archive_model::backup_proof::VerifiedBackupCoverage,storage_model::PersistedLogId,command_model::{TypedCommand,TypedResponse}};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 impl RunningGroup{
     pub async fn qualify_local_root_recovery(&self,local:LocalRootRecoveryIdentity,completed:PersistedLogId,
-        backup:&VerifiedBackupCoverage,manifest:Vec<u8>,authority:Arc<dyn SnapshotArchiveAuthority>,
+        backup:&VerifiedBackupCoverage,manifest:Vec<u8>,authority:Arc<dyn RootRecoveryAuthority>,
         clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<RootGenesisRecoveryAck>{
         let descriptor=self.local_root_peer_descriptor().await?;
         let member=descriptor.replica_nodes.iter().find(|n|n.placement==self.placement&&n.voter).ok_or_else(||err("actual local root voter absent"))?;
@@ -24,7 +24,7 @@ impl RunningGroup{
         Ok(result.ack)
     }
     pub async fn qualify_local_scope_recovery(&self,local:LocalRootRecoveryIdentity,completed:PersistedLogId,
-        backup:&VerifiedBackupCoverage,manifest:Vec<u8>,authority:Arc<dyn SnapshotArchiveAuthority>,
+        backup:&VerifiedBackupCoverage,manifest:Vec<u8>,authority:Arc<dyn RootRecoveryAuthority>,
         clock:Arc<dyn TrustedReadClock>,deadline:ReadDeadline)->io::Result<meta_protocol::scope_recovery_release::ScopeRecoveryVoterAck>{
         let descriptor=self.local_root_peer_descriptor().await?;
         let member=descriptor.replica_nodes.iter().find(|n|n.placement==self.placement&&n.voter).ok_or_else(||err("actual local root voter absent"))?;

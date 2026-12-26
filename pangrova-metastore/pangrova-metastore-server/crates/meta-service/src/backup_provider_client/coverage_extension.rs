@@ -14,7 +14,7 @@ fn readback(raw:Option<&wire::MetaCoverageExtensionReadback>,original:Option<&wi
  if raw.observed_content_sha256.as_slice()!=reference.content_sha256||observed<minimum_observed||observed>clock.now()?||retained<prior{return Err(invalid())}
  FixedRetentionEvidence::from_provider_observation(&reference,observed,required_through,retained,8*1024*1024).map_err(|_|invalid())
 }
-impl<R:CurrentProviderResolver> BackupProviderClient<R>{
+impl BackupProviderClient{
  /// Actual root owner calls only after its exact durable START became
  /// known. Java independently commits the unique first Admit before SDK
  /// I/O. Unknown transport result must never call this method again.
@@ -30,7 +30,7 @@ impl<R:CurrentProviderResolver> BackupProviderClient<R>{
    let admission=coverage_admission(out.admission.clone()).map_err(|_|invalid())?;
    if admission.started!=start.started||admission.deadline!=start.absolute_deadline||admission.prior_progress_sha256!=start.progress||admission.provider!=p||
       admission.admitted.index<=admission.started.index||!admission.started.at_or_before(admission.admitted){return Err(invalid())}
-   let retention=readback(out.readback.as_ref(),input.original.as_ref(),start.required,start.before.retained_through,start.before.observed_at,self.0.clock.as_ref())?;
+   let retention=readback(out.readback.as_ref(),input.original.as_ref(),start.required,start.before.retained_through,start.before.observed_at,self.0.resolver.clock.as_ref())?;
    // Known original ACK/readback is custody, not new authority. Do not
    // perform further remote I/O before returning for original recording.
    Ok((out,retention))
@@ -47,8 +47,8 @@ impl<R:CurrentProviderResolver> BackupProviderClient<R>{
    let out=c.reconcile_exact_coverage_retention(req).await.map_err(|_|invalid())?.into_inner();
    if out.request.as_ref()!=Some(&input){return Err(invalid())}
    let start=&claim.original_start;
-   let retention=readback(out.readback.as_ref(),input.original_start.as_ref().and_then(|v|v.original.as_ref()),start.required,start.before.retained_through,start.before.observed_at,self.0.clock.as_ref())?;
-   self.require_current(&p,deadline).await?;check(self.0.clock.as_ref(),deadline)?;Ok((out,retention))
+   let retention=readback(out.readback.as_ref(),input.original_start.as_ref().and_then(|v|v.original.as_ref()),start.required,start.before.retained_through,start.before.observed_at,self.0.resolver.clock.as_ref())?;
+   self.require_current(&p,deadline).await?;check(self.0.resolver.clock.as_ref(),deadline)?;Ok((out,retention))
   }).await.map_err(|_|invalid())?
  }
 }

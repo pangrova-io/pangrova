@@ -370,7 +370,7 @@ mod concrete {
     }
     #[inline(never)]
     fn actual_streamed_snapshot_body()->std::pin::Pin<Box<dyn Future<Output=()>+Send>>{Box::pin(async move{
-        use crate::state_machine::{SnapshotGrantIdentity,SnapshotArchiveAuthority,snapshot_install_qualification::FixtureSnapshotAuthority,snapshot_admin_qualification as admin,execution_domain_native as domain,root_native_fixture as qualified};
+        use crate::state_machine::{SnapshotGrantIdentity,ProviderIoBudget,snapshot_install_qualification::FixtureSnapshotAuthority,snapshot_admin_qualification as admin,execution_domain_native as domain,root_native_fixture as qualified};
         use crate::{live_horizon::LiveHorizon,recovery_floor_guard::GroupRecoveryRuntime};
         use meta_protocol::{bootstrap_model::{RootBootstrapManifest,VerifiedRootBootstrap},command_model::{InstantValue,TypedCommand},execution_owner_model::{ExecutionAction,ExecutionOwnerOutcome},state_model::{self,ReceiptBudget},storage_model::PersistedLogId,root_directory_model::{self,FEATURE_ROOT_DIRECTORY,ROOT_DIRECTORY_SCOPE},receipt_archive_model::retention::ArchiveRetentionPolicy,snapshot_admin_role::{RoleAction,RoleIntent,ScopedAdminRoleCommand,GrantAction,GrantIntent,GrantSnapshotInstallCommand,AdminOutcome,INSTALL,RETENTION},scope_recovery_release::{ScopeRecoveryQualified,scope_recovery_qualified_key},scope_recovery_slots::{RecoveryRoleSlots,RecoveryGrantSlots,ScopedArchiveAuthority}};
         use meta_storage::Family;

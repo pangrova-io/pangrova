@@ -5,7 +5,7 @@ pub use crate::recovery_floor_guard::GroupRecoveryRuntime;
 mod target_bootstrap;
 pub use target_bootstrap::{PreparedTargetBootstrap,RunningTargetBootstrap,TargetInitializer,TargetBootstrapProposer};
 use crate::{ActualRaft,peer::{PeerFrameGuard,PeerAuthorizer},codec::MetaConfig,live_horizon::LiveHorizon,
-    state_machine::{ApplyLimits,SnapshotData,SnapshotRuntimeLimits,StateMachine,SnapshotReceiver,SnapshotReceive,SnapshotArchiveAuthority},
+    state_machine::{ApplyLimits,SnapshotData,SnapshotRuntimeLimits,StateMachine,SnapshotReceiver,SnapshotReceive,PeerArchiveAuthority},
     store_adapter::{CanonicalLogCodec,StartupRelation,StoreAdapter,StoreReader,StoreLimits}};
 use meta_protocol::{bootstrap_model::VerifiedRootBootstrap,command_model::InstantValue,storage_model::PersistedStoredMembership,entry_model::EntryLimits,snapshot_model::SnapshotLimits,state_model::GroupPlacementIdentity};
 use meta_storage::{GroupDb,GroupDirectory};
@@ -32,7 +32,7 @@ pub struct RootReadyProposer{group:Arc<RunningGroup>,verified:Arc<VerifiedRootBo
 pub struct RootGenesisProposer{group:Arc<RunningGroup>,verified:Arc<VerifiedRootBootstrap>,local_leaf:[u8;32]}
 /// One use; only the designated exact signed node receives this handle.
 pub struct RootInitializer{group:Arc<RunningGroup>,verified:Arc<VerifiedRootBootstrap>,local_leaf:[u8;32]}
-pub struct PeerIngress<A>{group:Arc<RunningGroup>,authority:A,archive_authority:Arc<dyn SnapshotArchiveAuthority>}
+pub struct PeerIngress<A>{group:Arc<RunningGroup>,authority:A,archive_authority:Arc<dyn PeerArchiveAuthority>}
 #[derive(Clone,Copy)]
 pub struct PeerTransportLimits{
     pub entry:EntryLimits,pub snapshot:SnapshotLimits,pub max_append_entries:usize,
@@ -513,7 +513,7 @@ impl RunningGroup{
 
     /// Actual service binds the one authenticated peer authority at assembly,
     /// not on each RPC, and receives only the peer methods, not raw Raft.
-    pub fn bind_peer_authority<A:PeerAuthorizer>(self:&Arc<Self>,authority:A,archive_authority:Arc<dyn SnapshotArchiveAuthority>)->PeerIngress<A>{
+    pub fn bind_peer_authority<A:PeerAuthorizer>(self:&Arc<Self>,authority:A,archive_authority:Arc<dyn PeerArchiveAuthority>)->PeerIngress<A>{
         PeerIngress{group:self.clone(),authority,archive_authority}
     }
     /// Leadership is endpoint discovery only; the actual root ReadIndex
@@ -748,7 +748,7 @@ impl<A:PeerAuthorizer> PeerIngress<A>{
 mod root_backup_provider;
 mod root_emergency;
 pub use root_emergency::{SignedRootEmergencyIntent,OriginalEmergencyReceipt};
-pub use root_backup_provider::BackupPutAdmission;
+pub use root_backup_provider::{BackupPutAdmission,ReceiptRetirementWork};
 pub use crate::state_machine::receipt_archive_provider_read::ReceiptIndexPathClaim;
 pub use crate::state_machine::root_backup_read::{BackupAuthorityClaim,BackupAuthorityObservation,BackupSlotClaim,BackupStartedClaim,BackupVerifyClaim,BackupRangeClaim,BackupRangeSelection,CapturedWitnessPreflight};
 

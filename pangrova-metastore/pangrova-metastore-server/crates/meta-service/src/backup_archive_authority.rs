@@ -1,15 +1,15 @@
 //! The same actual current root state owner, original provider transport and
 //! bounded provider admission for root-only recovery. No storage/user FILE
 //! endpoint and no generic provider credentials in the Meta process.
-use std::{io::{self,Read,Seek,SeekFrom},sync::{Arc,OnceLock,Weak}};
+use std::{io::{self,Read,Seek,SeekFrom},sync::{Arc,OnceLock}};
 use meta_protocol::{rpc as wire,command_model::{InstantValue,MetaScopeRoute},state_model::GroupPlacementIdentity,
  snapshot_model::{SnapshotManifest,SnapshotLimits},storage_model::{CodecError,PersistedLogId},
  immutable_root_ref::{ImmutableObjectRef,ObjectProvider},
  receipt_archive_model::{ArchiveRoot,captured_roster::CapturedArchiveScope,transfer::SlotKind,index_pages::{OriginalReadWitness,OriginalReadUse,WitnessedArchiveReader,WitnessProofSource,WitnessProofBuilder,coverage::OriginalCoverageReader},snapshot_proof::AuthorizedSnapshotArchiveReader,safety::FixedRetentionEvidence},
  group_recovery_floor::GroupRecoveryFloor};
 use meta_raft::{node::RunningGroup,peer::VerifiedPeer,state_machine::{RootBackupSessionFacts,LocalRootRecoveryIdentity,RootRecoveryArchiveSession,
- RootRecoveryBackupReader,SnapshotArchiveAuthority,SnapshotArchiveSession,SnapshotGrantIdentity,TrustedReadClock,read_deadline::ReadDeadline}};
-use super::{backup_provider_client::{BackupProviderClient,CurrentProviderResolver},codec::wire_time};
+ RootRecoveryBackupReader,ProviderIoBudget,ReceiptAdmissionAuthority,SnapshotInstallAuthority,RootRecoveryAuthority,SnapshotArchiveSession,SnapshotGrantIdentity,TrustedReadClock,read_deadline::ReadDeadline}};
+use super::{backup_provider_client::BackupProviderClient,codec::wire_time};
 use sha2::{Digest,Sha256};
 use tokio::{runtime::Handle,sync::Semaphore};
 const CHUNK:usize=1024*1024;
@@ -22,44 +22,55 @@ pub(super) fn wire_ref(v:&ImmutableObjectRef)->wire::MetaBackupObjectRevision{wi
  size_bytes:Some(v.size_bytes),content_sha256:v.content_sha256.to_vec()}),version_id:v.version_id.clone()}}
 // This authority is itself retained by the physical state-machine owner.
 // Its bound backreference must never keep that owner alive after shutdown.
-struct RootArchivePeerOwner<R>{root:Weak<RunningGroup>,client:BackupProviderClient<R>}
-pub struct RootArchiveAuthority<R>{binding:OnceLock<Arc<RootArchivePeerOwner<R>>>,local:LocalRootRecoveryIdentity,limits:SnapshotLimits,
+pub struct RootArchiveAuthority{binding:OnceLock<BackupProviderClient>,local:LocalRootRecoveryIdentity,limits:SnapshotLimits,
  clock:Arc<dyn TrustedReadClock>,permits:Arc<Semaphore>,runtime:Handle,spool:Arc<super::witness_spool::WitnessSpoolPool>}
-impl<R:CurrentProviderResolver> RootArchiveAuthority<R>{
+impl RootArchiveAuthority{
  pub fn new(local:LocalRootRecoveryIdentity,limits:SnapshotLimits,clock:Arc<dyn TrustedReadClock>,permits:Arc<Semaphore>,runtime:Handle,spool:Arc<super::witness_spool::WitnessSpoolPool>)->io::Result<Self>{
   if local.certificate_sha256==[0;32]||local.process_incarnation.is_empty()||permits.is_closed(){return Err(err("invalid actual root provider admission"))}
   Ok(Self{binding:OnceLock::new(),local,limits,clock,permits,runtime,spool})
  }
  /// One-time publication of the same actual root Raft owner after construction.
  /// No replacement or alternate authority path; before bind no provider I/O.
- pub fn bind(&self,root:Arc<RunningGroup>,client:BackupProviderClient<R>)->io::Result<()>{
-  self.binding.set(Arc::new(RootArchivePeerOwner{root:Arc::downgrade(&root),client})).map_err(|_|err("actual root provider owner already bound"))
+ pub fn bind(&self,client:BackupProviderClient)->io::Result<()>{
+  // The bound transport owns the only weak reference to the physical root.
+  // Never bind a separately supplied owner or a different trusted clock.
+  let _root=client.resolver().root()?;
+  if !Arc::ptr_eq(&self.clock,&client.resolver().clock){return Err(err("actual root provider clock differs"))}
+  self.binding.set(client).map_err(|_|err("actual root provider owner already bound"))
  }
- fn session(&self,target:&GroupPlacementIdentity,peer:Option<VerifiedPeer>,manifest:[u8;32],released:bool,deadline:ReadDeadline)->io::Result<Session<R>>{
+ fn bound_target(&self,target:&GroupPlacementIdentity)->io::Result<(BackupProviderClient,Arc<RunningGroup>)>{
   let binding=self.binding.get().ok_or_else(||err("actual root provider owner not yet bound"))?.clone();
-  let root=binding.root.upgrade().ok_or_else(||err("actual original root provider owner stopped"))?;
+  let root=binding.resolver().root()?;
   if target!=root.placement(){return Err(err("root provider recovery requires exact same local root owner"))}
+  Ok((binding,root))
+ }
+ fn session(&self,target:&GroupPlacementIdentity,peer:Option<VerifiedPeer>,manifest:[u8;32],released:bool,deadline:ReadDeadline)->io::Result<Session>{
+  let(binding,root)=self.bound_target(target)?;
   let original=self.runtime.block_on(root.root_backup_session_facts(self.local.clone(),peer.clone(),manifest,released,deadline,self.clock.clone()))?;
   let deadline=deadline.shorten_recovery_to(self.clock.now()?,original.expires_at).map_err(|_|err("root provider grant deadline"))?;
   Ok(Session{binding,local:self.local.clone(),peer,manifest,released,original,selected_scope:None,deadline,clock:self.clock.clone(),runtime:self.runtime.clone(),spool:self.spool.clone()})
  }
 }
-impl<R:CurrentProviderResolver> SnapshotArchiveAuthority for RootArchiveAuthority<R>{
+impl ProviderIoBudget for RootArchiveAuthority {
  fn provider_io_permits(&self)->Arc<Semaphore>{self.permits.clone()}
+}
+impl ReceiptAdmissionAuthority for RootArchiveAuthority {
  fn open_receipt_admission(&self,target:&GroupPlacementIdentity,selected:meta_raft::state_machine::ReceiptAdmissionSelection,deadline:ReadDeadline,clock:Arc<meta_raft::state_machine::ReceiptAdmissionObservationClock>)->io::Result<Box<dyn WitnessedArchiveReader+Send>>{
-  let binding=self.binding.get().ok_or_else(||err("actual original provider owner not yet bound"))?.clone();
-  let root=binding.root.upgrade().ok_or_else(||err("actual original provider owner stopped"))?;
-  if target!=root.placement()||!clock.same_source(&self.clock){return Err(err("receipt admission must be the same current physical root/clock owner"))}
+  let(binding,root)=self.bound_target(target)?;
+  if !clock.same_source(&self.clock){return Err(err("receipt admission must be the same current physical root/clock owner"))}
   let current=self.runtime.block_on(root.receipt_admission_selection(selected.request.clone(),deadline,clock.clone())).map_err(|e|err(format!("{e:?}")))?;
   if !selected.same_current(&current)||current.archive.hot_receipt.is_some()||current.archive.root.count==0{return Err(err("current cold receipt admission cut changed"))}
   let authority_deadline=deadline;let deadline=deadline.shorten_to(clock.now()?,current.expires_at.min(current.required_through()?)).map_err(|_|err("current cold receipt admission deadline"))?;
   Ok(Box::new(ColdReceiptSession{binding,selected:current,authority_deadline,deadline,clock,runtime:self.runtime.clone(),spool:self.spool.clone(),intent:None}))
  }
-
- fn open(&self,target:&GroupPlacementIdentity,peer:&VerifiedPeer,manifest:&SnapshotManifest,deadline:ReadDeadline)->io::Result<Box<dyn SnapshotArchiveSession>>{
+}
+impl SnapshotInstallAuthority for RootArchiveAuthority {
+ fn open_snapshot_install(&self,target:&GroupPlacementIdentity,peer:&VerifiedPeer,manifest:&SnapshotManifest,deadline:ReadDeadline)->io::Result<Box<dyn SnapshotArchiveSession>>{
   let bytes=manifest.encode(self.limits).map_err(err)?;let session=self.session(target,Some(peer.clone()),Sha256::digest(&bytes).into(),true,deadline)?;
   session.original.proof.require_selected_manifest(&bytes,self.limits).map_err(err)?;Ok(Box::new(session))
  }
+}
+impl RootRecoveryAuthority for RootArchiveAuthority {
  fn open_root_recovery(&self,target:&GroupPlacementIdentity,peer:&VerifiedPeer,manifest:&SnapshotManifest,deadline:ReadDeadline)->io::Result<Box<dyn RootRecoveryArchiveSession>>{
   let bytes=manifest.encode(self.limits).map_err(err)?;let session=self.session(target,Some(peer.clone()),Sha256::digest(&bytes).into(),false,deadline)?;
   session.original.proof.require_selected_manifest(&bytes,self.limits).map_err(err)?;Ok(Box::new(session))
@@ -70,14 +81,13 @@ impl<R:CurrentProviderResolver> SnapshotArchiveAuthority for RootArchiveAuthorit
   if session.original.proof!=floor.backup{return Err(err("actual selected original floor proof differs"))}Ok(Box::new(session))
  }
 }
-struct Session<R>{binding:Arc<RootArchivePeerOwner<R>>,local:LocalRootRecoveryIdentity,peer:Option<VerifiedPeer>,manifest:[u8;32],released:bool,
+#[derive(Clone)]
+struct Session{binding:BackupProviderClient,local:LocalRootRecoveryIdentity,peer:Option<VerifiedPeer>,manifest:[u8;32],released:bool,
  original:RootBackupSessionFacts,selected_scope:Option<MetaScopeRoute>,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>,runtime:Handle,spool:Arc<super::witness_spool::WitnessSpoolPool>}
-impl<R> Clone for Session<R>{fn clone(&self)->Self{Self{binding:self.binding.clone(),local:self.local.clone(),peer:self.peer.clone(),manifest:self.manifest,
- released:self.released,original:self.original.clone(),selected_scope:self.selected_scope.clone(),deadline:self.deadline,clock:self.clock.clone(),runtime:self.runtime.clone(),spool:self.spool.clone()}}}
-impl<R:CurrentProviderResolver> Session<R>{
+impl Session{
  fn fresh(&self)->io::Result<RootBackupSessionFacts>{
   self.deadline.check(self.clock.now()?,None).map_err(|_|err("root provider operation expired"))?;
-  let root=self.binding.root.upgrade().ok_or_else(||err("actual original root provider owner stopped"))?;
+  let root=self.binding.resolver().root()?;
   let current=self.runtime.block_on(root.root_backup_session_facts(self.local.clone(),self.peer.clone(),self.manifest,self.released,self.deadline,self.clock.clone()))?;
   if current.route!=self.original.route||current.captured_archive!=self.original.captured_archive||current.grants!=self.original.grants||
    current.proof!=self.original.proof||current.expires_at!=self.original.expires_at||current.max_archive_object!=self.original.max_archive_object||current.max_witness_bytes!=self.original.max_witness_bytes||current.retained_through!=self.original.retained_through{
@@ -99,11 +109,11 @@ impl<R:CurrentProviderResolver> Session<R>{
   if required<minimum||required<before.required_horizon{return Err(err("original immutable retention no longer covers current policy"))}
   let claim=wire::MetaBackupReadClaim{route:Some(wire_route(&before.route)),canonical_snapshot_manifest_sha256:self.manifest.to_vec(),
    original:Some(wire_ref(v)),absolute_deadline:Some(wire_time(self.deadline.absolute_deadline())),offset:Some(offset),length:Some(length),required_through:Some(wire_time(required)),captured_archive_member:selection};
-  let result=if claim.captured_archive_member.is_some(){self.runtime.block_on(self.binding.client.read_captured_range(claim,witness,self.deadline))?}else{self.runtime.block_on(self.binding.client.read_range(claim,self.deadline))?};
+  let result=if claim.captured_archive_member.is_some(){self.runtime.block_on(self.binding.read_captured_range(claim,witness,self.deadline))?}else{self.runtime.block_on(self.binding.read_range(claim,self.deadline))?};
   let after=self.fresh()?;if result.2<after.required_horizon{return Err(err("provider retention no longer covers current selected horizon"))}Ok(result)
  }
 }
-impl<R:CurrentProviderResolver> Session<R>{
+impl Session{
  fn captured_scope(&self)->Result<&CapturedArchiveScope,CodecError>{
   let route=self.selected_scope.as_ref().ok_or(CodecError::Inconsistent)?;
   self.original.captured_archive.scope(&route.scope_id).and_then(|scope|if &scope.route==route{Ok(scope)}else{Err(CodecError::Inconsistent)})
@@ -123,24 +133,24 @@ impl<R:CurrentProviderResolver> Session<R>{
   self.range_selected(object,offset,length,minimum,Some(M::CapturedCustody(wire::MetaBackupKnownCustody{scope_route:Some(wire_route(&scope.route)),transfer_sequence:Some(sequence),slot:match kind{SlotKind::Receipt=>1,SlotKind::Index=>2},usage})),None).map_err(codec)
  }
 }
-impl<R:CurrentProviderResolver> WitnessedArchiveReader for Session<R>{
+impl WitnessedArchiveReader for Session{
  fn new_witness(&mut self,root_commitment:[u8;32],budget:meta_protocol::immutable_index_pages::PathReadLimits)->Result<Box<dyn WitnessProofBuilder>,CodecError>{let scope=self.captured_scope()?;if scope.root.commitment(scope.limits)?!=root_commitment{return Err(CodecError::Inconsistent)}let max=meta_protocol::receipt_archive_model::index_pages::OriginalReadWitness::maximum_stream_bytes(meta_protocol::immutable_index_pages::PathReadLimits{max_page_reads:meta_protocol::authenticated_index::DEPTH+1,max_total_bytes:(meta_protocol::authenticated_index::DEPTH as u64+1)*scope.limits.max_object_bytes.min(meta_protocol::immutable_index_pages::MAX_PAGE_BYTES as u64)})?;let deadline=self.deadline;let clock=self.clock.clone();self.spool.new_path(&scope.route.scope_id,root_commitment,budget,self.original.max_witness_bytes.min(max),Arc::new(move||deadline.check(clock.now()?,None).map_err(|_|err("captured path proof deadline"))))}
  fn read_exact(&mut self,object:&ImmutableObjectRef,usage:OriginalReadUse,witness:&dyn WitnessProofSource)->Result<Vec<u8>,CodecError>{
   if !matches!(usage,OriginalReadUse::Range{..}){return Err(CodecError::Inconsistent)}
   Ok(self.witness_range(object,usage,witness,self.original.required_horizon)?.0)
  }
 }
-impl<R:CurrentProviderResolver> AuthorizedSnapshotArchiveReader for Session<R>{
+impl AuthorizedSnapshotArchiveReader for Session{
  fn require_current_scope(&mut self,route:&MetaScopeRoute,root:&ArchiveRoot,manifest:[u8;32],applied:PersistedLogId)->Result<(),CodecError>{
   let facts=self.fresh().map_err(codec)?;if !facts.captured_archive.scope(&route.scope_id).is_ok_and(|s|&s.route==route&&&s.root==root)||manifest!=self.manifest||applied!=facts.proof.applied(){self.selected_scope=None;return Err(CodecError::Inconsistent)}self.selected_scope=Some(route.clone());Ok(())
  }
 }
-impl<R:CurrentProviderResolver> SnapshotArchiveSession for Session<R>{
+impl SnapshotArchiveSession for Session{
  fn local_grants(&mut self)->io::Result<Vec<SnapshotGrantIdentity>>{Ok(self.fresh()?.grants)}
  fn current_clock(&mut self)->io::Result<InstantValue>{let now=self.clock.now()?;self.deadline.check(now,None).map_err(|_|err("root provider operation expired"))?;Ok(now)}
  fn local_clock(&self)->Arc<dyn TrustedReadClock>{self.clock.clone()}
 }
-impl<R:CurrentProviderResolver> OriginalCoverageReader for Session<R>{
+impl OriginalCoverageReader for Session{
  fn fixed_retention_witnessed(&mut self,object:&ImmutableObjectRef,required:InstantValue,witness:&dyn WitnessProofSource)->Result<FixedRetentionEvidence,CodecError>{
   let(_,observed,until)=self.witness_range(object,OriginalReadUse::FixedRetention,witness,required)?;
   FixedRetentionEvidence::from_provider_observation(object,observed,required,until,self.captured_scope()?.limits.max_object_bytes)
@@ -157,7 +167,7 @@ impl<R:CurrentProviderResolver> OriginalCoverageReader for Session<R>{
   FixedRetentionEvidence::from_provider_observation(object,observed,required,until,scope.limits.max_object_bytes)
  }
 }
-impl<R:CurrentProviderResolver> RootRecoveryArchiveSession for Session<R>{
+impl RootRecoveryArchiveSession for Session{
  fn read_backup_manifest(&mut self,object:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{
   let(m,_)=self.original.proof.original_refs();if object!=m||object.size_bytes>CHUNK as i64{return Err(CodecError::Bounds)}
   let(data,_,_)=self.range(object,0,object.size_bytes as u64,self.original.required_horizon).map_err(codec)?;
@@ -174,8 +184,8 @@ impl<R:CurrentProviderResolver> RootRecoveryArchiveSession for Session<R>{
   Ok(Box::new(ProviderReader{session:owned,object:object.clone(),position:0,total:0,cap:max_total_read_bytes}))
  }
 }
-struct ProviderReader<R>{session:Session<R>,object:ImmutableObjectRef,position:u64,total:u64,cap:u64}
-impl<R:CurrentProviderResolver> Read for ProviderReader<R>{
+struct ProviderReader{session:Session,object:ImmutableObjectRef,position:u64,total:u64,cap:u64}
+impl Read for ProviderReader{
  fn read(&mut self,out:&mut[u8])->io::Result<usize>{
   let size=u64::try_from(self.object.size_bytes).map_err(err)?;if self.position>size{return Err(err("original provider range position"))}
   let length=(out.len().min(CHUNK) as u64).min(size-self.position);if length==0{return Ok(0)}
@@ -185,7 +195,7 @@ impl<R:CurrentProviderResolver> Read for ProviderReader<R>{
   out[..data.len()].copy_from_slice(&data);self.position+=length;self.total+=length;Ok(data.len())
  }
 }
-impl<R:CurrentProviderResolver> Seek for ProviderReader<R>{
+impl Seek for ProviderReader{
  fn seek(&mut self,seek:SeekFrom)->io::Result<u64>{
   let size=u64::try_from(self.object.size_bytes).map_err(err)?;
   let p=match seek{SeekFrom::Start(p)=>i128::from(p),SeekFrom::Current(n)=>i128::from(self.position)+i128::from(n),SeekFrom::End(n)=>i128::from(size)+i128::from(n)};
@@ -193,17 +203,17 @@ impl<R:CurrentProviderResolver> Seek for ProviderReader<R>{
  }
 }
 
-struct ColdReceiptSession<R>{binding:Arc<RootArchivePeerOwner<R>>,selected:meta_raft::state_machine::ReceiptAdmissionSelection,authority_deadline:ReadDeadline,deadline:ReadDeadline,clock:Arc<meta_raft::state_machine::ReceiptAdmissionObservationClock>,runtime:Handle,spool:Arc<super::witness_spool::WitnessSpoolPool>,intent:Option<Arc<super::witness_spool::SealedWitness>>}
-impl<R:CurrentProviderResolver> ColdReceiptSession<R>{
+struct ColdReceiptSession{binding:BackupProviderClient,selected:meta_raft::state_machine::ReceiptAdmissionSelection,authority_deadline:ReadDeadline,deadline:ReadDeadline,clock:Arc<meta_raft::state_machine::ReceiptAdmissionObservationClock>,runtime:Handle,spool:Arc<super::witness_spool::WitnessSpoolPool>,intent:Option<Arc<super::witness_spool::SealedWitness>>}
+impl ColdReceiptSession{
  fn fresh(&self)->io::Result<meta_raft::state_machine::ReceiptAdmissionSelection>{
   self.deadline.check(self.clock.now()?,Some(self.selected.observed)).map_err(|_|err("cold receipt permission expired"))?;
-  let root=self.binding.root.upgrade().ok_or_else(||err("actual original provider owner stopped"))?;
+  let root=self.binding.resolver().root()?;
   let current=self.runtime.block_on(root.receipt_admission_selection(self.selected.request.clone(),self.authority_deadline,self.clock.clone())).map_err(|e|err(format!("{e:?}")))?;
   if !self.selected.same_current(&current){return Err(err("current original receipt actor/root/route changed"))}
   Ok(current)
  }
 }
-impl<R:CurrentProviderResolver> WitnessedArchiveReader for ColdReceiptSession<R>{
+impl WitnessedArchiveReader for ColdReceiptSession{
  fn new_witness(&mut self,root:[u8;32],budget:meta_protocol::immutable_index_pages::PathReadLimits)->Result<Box<dyn WitnessProofBuilder>,CodecError>{
   let current=self.fresh().map_err(codec)?;if current.archive.root_commitment()?!=root||budget.max_page_reads!=current.path_budget().max_page_reads||budget.max_total_bytes!=current.path_budget().max_total_bytes||self.intent.is_some(){return Err(CodecError::Inconsistent)}
   let body=current.request.intent.encode_body()?;let maximum=OriginalReadWitness::maximum_stream_bytes(budget)?;let deadline=self.deadline;let clock=self.clock.clone();
@@ -224,8 +234,11 @@ impl<R:CurrentProviderResolver> WitnessedArchiveReader for ColdReceiptSession<R>
   let selection=wire::MetaReceiptAdmissionWitness{scope_route:Some(wire_route(&current.request.route)),purpose:match purpose{P::TaskWindowMutation=>7,P::TaskWindowResolve=>8,P::WorkerMutation=>1,P::WorkerResolve=>2,P::ExecutionMutation=>3,P::ExecutionResolve=>4,P::QueryJournalMutation=>5,P::QueryJournalResolve=>6,P::SourceAuthorityMutation=>9,P::SourceAuthorityResolve=>10,P::SourceBootstrapMutation=>11,P::SourceBootstrapResolve=>12,P::SourceAuthorityHistoryRead=>13},receipt_kind:match purpose.kind(){meta_protocol::receipt_archive_model::ReceiptKind::TaskWindow=>14,meta_protocol::receipt_archive_model::ReceiptKind::Worker=>2,meta_protocol::receipt_archive_model::ReceiptKind::SourceAuthority=>4,meta_protocol::receipt_archive_model::ReceiptKind::ExecutionOwner=>10,meta_protocol::receipt_archive_model::ReceiptKind::QueryJournal=>13,_=>return Err(CodecError::Inconsistent)},archive_operation_id:operation,stable_intent_sha256:digest.to_vec(),original_user_certificate_sha256:current.request.user_certificate.to_vec(),original_user_authority_sha256:current.actor_sha256.to_vec(),original_absolute_deadline:intent.absolute_deadline().map(wire_time),root_commitment_sha256:current.archive.root_commitment()?.to_vec(),expected_applied:Some(crate::codec::wire_log(current.archive.applied))};
   let claim=wire::MetaBackupReadClaim{route:Some(wire_route(&current.root_route)),canonical_snapshot_manifest_sha256:Vec::new(),original:Some(wire_ref(object)),absolute_deadline:Some(wire_time(self.deadline.absolute_deadline())),offset:Some(offset),length:Some(length),required_through:Some(wire_time(required)),captured_archive_member:Some(M::ReceiptAdmissionWitness(selection))};
   let sealed=self.intent.as_ref().ok_or(CodecError::Inconsistent)?;
-  let result=self.runtime.block_on(self.binding.client.read_receipt_admission_range(claim,sealed.as_ref(),witness,self.deadline,self.clock.clone())).map_err(codec)?;
+  let result=self.runtime.block_on(self.binding.read_receipt_admission_range(claim,sealed.as_ref(),witness,self.deadline,self.clock.clone())).map_err(codec)?;
   let after=self.fresh().map_err(codec)?;if result.2<after.required_through().map_err(codec)?{return Err(CodecError::Inconsistent)}
   Ok(result.0)
  }
 }
+
+#[cfg(test)]
+mod tests;

@@ -245,13 +245,42 @@ pub fn require_qualified_recovery_admin(view:&ReadView<'_>,g:u64,route:&MetaScop
 struct ScopedSelected{qualification:meta_protocol::scope_recovery_release::ScopeRecoveryQualified,policy:meta_protocol::receipt_archive_model::retention::ArchiveRetentionPolicy,budget:state_model::ReceiptBudget,policy_raw_sha256:[u8;32]}
 #[allow(clippy::too_many_arguments)]
 fn scoped_selected(view:&ReadView<'_>,g:u64,route:&MetaScopeRoute,facts:&RootAdminFacts,witness:&ScopedArchiveAuthority,credential:[u8;32],prior:PersistedLogId,pre:&mut AdminPreimages,compare_policy:bool,compare_marker:bool)->io::Result<Option<ScopedSelected>>{
+ let Some(v)=read_scoped_records(view,g,route,prior,pre,compare_policy,compare_marker)?else{return Ok(None)};
+ if facts.require_scoped(route,credential,prior,witness,&v.qualification,&v.policy,&v.budget).is_err(){return Ok(None)}
+ Ok(Some(v))
+}
+
+/// Immutable inputs to an explicit scoped role request. These digests
+/// cannot authorize an action; Apply rechecks the exact records and holder.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct ScopedArchiveSelection{
+ pub witness:ScopedArchiveAuthority,
+ pub policy_record_sha256:[u8;32],
+}
+
+/// One selected ReadView, shared with the role/grant write owner. The
+/// caller checks the active directory route, applicable pending attempt,
+/// voter membership, current administrator and live recovery floor.
+pub fn observe_scoped_archive_selection(view:&ReadView<'_>,g:u64,route:&MetaScopeRoute,credential:[u8;32],
+ prior:PersistedLogId,now:InstantValue,membership:MembershipLimits)->io::Result<Option<ScopedArchiveSelection>>{
+ if !meta_protocol::receipt_archive_model::safety::terminal_archive_scope(&route.scope_id){return Ok(None)}
+ let mut pre=AdminPreimages::default();
+ let Some(facts)=root_facts(view,g,route,credential,prior,membership,&mut pre)?else{return Ok(None)};
+ if !root_clock(view,g,&facts,prior,now,&mut pre)?{return Ok(None)}
+ let Some(v)=read_scoped_records(view,g,route,prior,&mut pre,false,false)?else{return Ok(None)};
+ let witness=ScopedArchiveAuthority::from_selected(&v.qualification,&facts.target,&v.policy,&v.budget,prior).map_err(err)?;
+ if facts.require_scoped(route,credential,prior,&witness,&v.qualification,&v.policy,&v.budget).is_err(){return Ok(None)}
+ Ok(Some(ScopedArchiveSelection{witness,policy_record_sha256:v.policy_raw_sha256}))
+}
+
+fn read_scoped_records(view:&ReadView<'_>,g:u64,route:&MetaScopeRoute,prior:PersistedLogId,pre:&mut AdminPreimages,
+ compare_policy:bool,compare_marker:bool)->io::Result<Option<ScopedSelected>>{
  use meta_protocol::{root_genesis::{RootGenesisCommitment,ROOT_GENESIS_KEY},scope_recovery_release::{ScopeRecoveryQualified,scope_recovery_qualified_key},receipt_archive_model::retention::ArchiveRetentionPolicy};
  if route.scope_id==ROOT_DIRECTORY_SCOPE{return Ok(None)}
  let Some(marker)=view.read(Family::HardState,ROOT_GENESIS_KEY).map_err(err)?else{return Ok(None)};let m=RootGenesisCommitment::decode(&marker).map_err(err)?;if m.retention_released.as_ref().is_none_or(|r|!r.released_at.at_or_before(prior)){return Ok(None)}if compare_marker{pre.add_hard(ROOT_GENESIS_KEY.to_vec(),marker)?;}
  let qk=scope_recovery_qualified_key(g,&route.scope_id).map_err(err)?;let Some(qr)=observed(view,&qk)?else{return Ok(None)};let qualification=ScopeRecoveryQualified::decode(&qr).map_err(err)?;
  let pk=state_model::archive_retention_key(g,&route.scope_id).map_err(err)?;let pv=required(view,&pk)?;let(pr,policy)=ArchiveRetentionPolicy::decode(&pv).map_err(err)?;if pr>prior.index{return Err(err("scoped archive policy outside applied"))}
  let bk=state_model::receipt_budget_key(g,&route.scope_id).map_err(err)?;let bv=required(view,&bk)?;let(br,budget)=state_model::ReceiptBudget::decode(&bv).map_err(err)?;if br>prior.index{return Err(err("scoped archive budget outside applied"))}
- if facts.require_scoped(route,credential,prior,witness,&qualification,&policy,&budget).is_err(){return Ok(None)}
  pre.add(qk,Some(qr))?;let policy_raw_sha256=sha(&pv);if compare_policy{pre.add(pk,Some(pv))?;pre.add(bk,Some(bv))?;}
  Ok(Some(ScopedSelected{qualification,policy,budget,policy_raw_sha256}))
 }

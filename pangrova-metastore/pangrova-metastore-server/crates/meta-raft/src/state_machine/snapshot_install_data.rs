@@ -22,26 +22,6 @@ pub trait SnapshotArchiveSession:AuthorizedSnapshotArchiveReader+Send{
  /// ONLY capability retained under the physical selector gate.
  fn local_clock(&self)->Arc<dyn super::TrustedReadClock>;
 }
-/// The concrete host supplies the sole original provider/actor integration.
-/// No default implementation, no per-request override and no "allow all".
-pub trait SnapshotArchiveAuthority:Send+Sync{
- /// Dedicated bounded external provider I/O admission; never the Raft/state
- /// host pool that a reverse root ReadIndex itself needs.
- fn provider_io_permits(&self)->Arc<tokio::sync::Semaphore>;
- /// Same sole host provider, explicitly typed current original operation.
- fn open_receipt_admission(&self,target:&GroupPlacementIdentity,selected:super::receipt_admission_read::ReceiptAdmissionSelection,deadline:super::read_deadline::ReadDeadline,clock:Arc<super::receipt_admission_read::ReceiptAdmissionObservationClock>)->io::Result<Box<dyn WitnessedArchiveReader+Send>>;
- fn open(&self,target:&GroupPlacementIdentity,peer:&VerifiedPeer,manifest:&SnapshotManifest,deadline:super::read_deadline::ReadDeadline)->io::Result<Box<dyn SnapshotArchiveSession>>;
- /// Same fixed original host provider authority; root recovery has its own
- /// explicit current role and immutable backup handle, never a fallback to an
- /// unqualified snapshot read. No default implementation.
- fn open_root_recovery(&self,target:&GroupPlacementIdentity,peer:&VerifiedPeer,manifest:&SnapshotManifest,deadline:super::read_deadline::ReadDeadline)->io::Result<Box<dyn super::root_recovery_local::RootRecoveryArchiveSession>>;
- /// Read-only hydration of the exact current committed recoverable group
- /// floor; manifest bytes are obtained from the original immutable version.
- /// The same fixed provider role authenticates local current authority.
- fn open_floor_recovery(&self,target:&GroupPlacementIdentity,local:&super::root_recovery_local::LocalRootRecoveryIdentity,floor:&meta_protocol::group_recovery_floor::GroupRecoveryFloor,deadline:super::read_deadline::ReadDeadline)->io::Result<Box<dyn super::root_recovery_local::RootRecoveryArchiveSession>>;
-
-
-}
 struct Session(Box<dyn SnapshotArchiveSession>);
 impl WitnessedArchiveReader for Session{
  fn new_witness(&mut self,root:[u8;32],budget:meta_protocol::immutable_index_pages::PathReadLimits)->Result<Box<dyn WitnessProofBuilder>,CodecError>{self.0.new_witness(root,budget)}
@@ -116,10 +96,10 @@ impl SnapshotData{
  }
  #[cfg(test)]
  pub(super) fn fixture(physical:PhysicalSnapshot,owner:GroupDb)->Self{Self{physical,provenance:Provenance::Fixture(owner),advertisement:None}}
- pub(super) fn incoming(mut physical:PhysicalSnapshot,target:&GroupPlacementIdentity,peer:&VerifiedPeer,authority:&dyn SnapshotArchiveAuthority,limits:SnapshotLimits,max_receipt:usize,max_anchors:usize,budget:SnapshotArchiveBudget,deadline:super::read_deadline::ReadDeadline)->io::Result<Self>{
+ pub(super) fn incoming(mut physical:PhysicalSnapshot,target:&GroupPlacementIdentity,peer:&VerifiedPeer,authority:&dyn super::SnapshotInstallAuthority,limits:SnapshotLimits,max_receipt:usize,max_anchors:usize,budget:SnapshotArchiveBudget,deadline:super::read_deadline::ReadDeadline)->io::Result<Self>{
   let raw=physical.manifest().to_vec();let manifest=SnapshotManifest::decode(&raw,limits).map_err(err)?;
   manifest.require_scope(&target.cluster_incarnation,&target.group_id).map_err(err)?;
-  let mut session=Session(authority.open(target,peer,&manifest,deadline)?);
+  let mut session=Session(authority.open_snapshot_install(target,peer,&manifest,deadline)?);
   let proof=verify_hot_archive_disjoint(physical.read_handle()?,&raw,&target.cluster_incarnation,&target.group_id,limits,max_receipt,max_anchors,budget,&mut session)?;
   let grants=session.0.local_grants()?;
   if grants.iter().any(|g|g.revision==0)||grants.windows(2).any(|w|w[0].route.scope_id>=w[1].route.scope_id){return Err(err("invalid exact snapshot authorization grant roster"))}

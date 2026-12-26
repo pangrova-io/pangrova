@@ -423,7 +423,7 @@ pub async fn start_root(
         let (service, _) = PeerService::new(
             vec![group.clone()],
             resolver,
-            assembly.authority(),
+            assembly.peer_authority(),
             validated.max_groups,
             validated.peer_rpc,
             Arc::new(Semaphore::new(validated.peer_requests)),
@@ -598,7 +598,7 @@ pub async fn start_existing_root(
         let (service, registration) = PeerService::new(
             vec![group.clone()],
             current.clone(),
-            assembly.authority(),
+            assembly.peer_authority(),
             validated.max_groups,
             validated.peer_rpc,
             Arc::new(Semaphore::new(validated.peer_requests)),

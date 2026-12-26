@@ -6,13 +6,13 @@ use meta_raft::node::CoverageMaintenanceWork;
 use meta_protocol::{storage_model::CodecError,receipt_archive_model::{captured_roster::CapturedArchiveScope,transfer::{SlotKind,RecoveryVerifiedEvidence},control::ArchiveAction,
  index_pages::{OriginalReadUse,OriginalReadWitness,WitnessedArchiveReader,WitnessProofSource,WitnessProofBuilder,coverage::{CoverageBudget,CoveragePageEvidence,OriginalCoverageReader,extension::{CoverageExtensionKind,ExtensionPhase,ExtensionObservation,ExtensionAdmission,ExtensionSlot}}}},
  immutable_index_pages::{PathReadLimits,MAX_PAGE_BYTES},authenticated_index::DEPTH};
-use std::sync::atomic::{AtomicBool,Ordering};
-struct CoverageReader<R>{
- work:CoverageMaintenanceWork,client:BackupProviderClient<R>,minimum:InstantValue,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>,
+
+struct CoverageReader{
+ work:CoverageMaintenanceWork,client:BackupProviderClient,minimum:InstantValue,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>,
  runtime:tokio::runtime::Handle,spool:Arc<crate::witness_spool::WitnessSpoolPool>,permit:Arc<OwnedSemaphorePermit>,cancel:Arc<AtomicBool>,
 }
 fn denied(_:impl std::fmt::Display)->CodecError{CodecError::Inconsistent}
-impl<R:CurrentProviderResolver> CoverageReader<R>{
+impl CoverageReader{
  fn check(&self)->io::Result<InstantValue>{
   if self.cancel.load(Ordering::Acquire){return Err(err("coverage proof cancelled"))}
   let now=self.clock.now()?;self.deadline.check(now,None).map_err(|_|err("coverage proof deadline"))?;Ok(now)
@@ -25,23 +25,23 @@ impl<R:CurrentProviderResolver> CoverageReader<R>{
   let selected=wire::MetaCoverageCurrentWitness{scope_route:Some(wire_route(&self.work.route)),expected_progress_sha256:progress.commitment()?.to_vec(),current_owner:Some(wire_owner(&self.work.owner)),usage:use_tag};
   let input=wire::MetaBackupReadClaim{route:Some(wire_route(&self.work.root_route)),canonical_snapshot_manifest_sha256:Vec::new(),original:Some(wire_ref(object)),absolute_deadline:Some(wire_time(self.deadline.absolute_deadline())),offset:Some(offset),length:Some(length),required_through:Some(wire_time(required)),
     captured_archive_member:Some(wire::meta_backup_read_claim::CapturedArchiveMember::CoverageCurrentWitness(selected))};
-  let out=self.runtime.block_on(self.client.read_coverage_range(input,witness,self.deadline)).map_err(denied)?;
+  let out=self.runtime.block_on(self.client.read_current_witness_range(input,witness,self.deadline)).map_err(denied)?;
   self.check().map_err(denied)?;Ok(out)
  }
 }
-impl<R:CurrentProviderResolver> WitnessedArchiveReader for CoverageReader<R>{
+impl WitnessedArchiveReader for CoverageReader{
  fn new_witness(&mut self,root:[u8;32],budget:PathReadLimits)->Result<Box<dyn WitnessProofBuilder>,CodecError>{
   if self.work.root.commitment(self.work.limits)?!=root{return Err(CodecError::Inconsistent)}
   let max=OriginalReadWitness::maximum_stream_bytes(PathReadLimits{max_page_reads:DEPTH+1,max_total_bytes:(DEPTH as u64+1)*self.work.limits.max_object_bytes.min(MAX_PAGE_BYTES as u64)})?;
-  let deadline=self.deadline;let clock=self.clock.clone();let cancel=self.cancel.clone();let permit=self.permit.clone();
-  self.spool.new_path(&self.work.route.scope_id,root,budget,max,Arc::new(move||{let _permit=&permit;if cancel.load(Ordering::Acquire){return Err(err("coverage witness cancelled"))}deadline.check(clock.now()?,None).map_err(|_|err("coverage witness deadline"))}))
+  self.spool.new_path(&self.work.route.scope_id,root,budget,max,
+    witness_guard(self.permit.clone(),self.cancel.clone(),self.clock.clone(),self.deadline))
  }
  fn read_exact(&mut self,object:&ImmutableObjectRef,usage:OriginalReadUse,witness:&dyn WitnessProofSource)->Result<Vec<u8>,CodecError>{
   if !matches!(usage,OriginalReadUse::Range{..}){return Err(CodecError::Inconsistent)}
   Ok(self.range(object,usage,witness,self.minimum)?.0)
  }
 }
-impl<R:CurrentProviderResolver> OriginalCoverageReader for CoverageReader<R>{
+impl OriginalCoverageReader for CoverageReader{
  fn fixed_retention_witnessed(&mut self,object:&ImmutableObjectRef,required:InstantValue,witness:&dyn WitnessProofSource)->Result<FixedRetentionEvidence,CodecError>{
   let(_,observed,until)=self.range(object,OriginalReadUse::FixedRetention,witness,required)?;
   FixedRetentionEvidence::from_provider_observation(object,observed,required,until,self.work.limits.max_object_bytes)
@@ -49,8 +49,6 @@ impl<R:CurrentProviderResolver> OriginalCoverageReader for CoverageReader<R>{
  fn read_known_custody(&mut self,_:&CapturedArchiveScope,_:u64,_:SlotKind,_:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{Err(CodecError::Inconsistent)}
  fn fixed_retention_known_custody(&mut self,_:&CapturedArchiveScope,_:u64,_:SlotKind,_:&ImmutableObjectRef,_:InstantValue)->Result<FixedRetentionEvidence,CodecError>{Err(CodecError::Inconsistent)}
 }
-struct CancelCoverage(Arc<AtomicBool>);
-impl Drop for CancelCoverage{fn drop(&mut self){self.0.store(true,Ordering::Release)}}
 fn coverage_slot(v:CoverageExtensionKind)->i32{match v{CoverageExtensionKind::Page=>1,CoverageExtensionKind::Receipt=>2}}
 fn start_wire(work:&CoverageMaintenanceWork,slot:&ExtensionSlot,kind:CoverageExtensionKind,progress:[u8;32],started:PersistedLogId,absolute:InstantValue)->io::Result<wire::MetaCoverageExtensionStart>{
  let p=work.progress.as_ref().ok_or_else(||err("actual current coverage progress absent"))?;
@@ -62,9 +60,9 @@ fn wire_extension_admission(a:&ExtensionAdmission)->wire::MetaCoverageExtensionA
  wire::MetaCoverageExtensionAdmission{provider_admission:Some(wire_admission(ProviderAdmission{start_log:a.started,admitted_log:a.admitted,claim_id:a.claim,provider:a.provider.clone()})),
    prior_progress_sha256:a.prior_progress_sha256.to_vec(),original_absolute_deadline:Some(wire_time(a.deadline))}
 }
-impl<R:CurrentProviderResolver> RootBackupSupervisor<R>{
+impl RootBackupSupervisor{
  async fn collect_coverage_page(&self,work:&CoverageMaintenanceWork,deadline:ReadDeadline,preflight:bool)->io::Result<CoveragePageEvidence>{
-  let permit=Arc::new(self.permit(deadline).await?);let cancel=Arc::new(AtomicBool::new(false));let _cancel=CancelCoverage(cancel.clone());
+  let permit=Arc::new(self.permit(deadline).await?);let cancel=Arc::new(AtomicBool::new(false));let _cancel=CancelWitness(cancel.clone());
   let work=work.clone();let now=self.clock.now()?;
   let minimum=if preflight{
    // Existing positive WORM through the entire bounded read operation.

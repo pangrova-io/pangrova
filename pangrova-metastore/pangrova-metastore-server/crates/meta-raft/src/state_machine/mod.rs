@@ -1,7 +1,12 @@
 mod apply_core;
 mod snapshot_lifecycle;
+mod archive_authority;
+pub use archive_authority::{
+    GroupArchiveAuthority, PeerArchiveAuthority, ProviderIoBudget, ReceiptAdmissionAuthority,
+    RootRecoveryAuthority, SnapshotInstallAuthority,
+};
 mod snapshot_install_data;
-pub use snapshot_install_data::{SnapshotAdvertisementSource,SnapshotData,SnapshotArchiveAuthority,SnapshotArchiveSession,SnapshotGrantIdentity};
+pub use snapshot_install_data::{SnapshotAdvertisementSource,SnapshotData,SnapshotArchiveSession,SnapshotGrantIdentity};
 pub use snapshot_lifecycle::{StateMachine,SnapshotBuilder,SnapshotRuntimeLimits};
 #[cfg(test)]
 pub(crate) use snapshot_lifecycle::qualification_grant_batch_bytes;

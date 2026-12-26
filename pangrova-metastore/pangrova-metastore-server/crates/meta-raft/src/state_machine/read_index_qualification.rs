@@ -128,7 +128,7 @@ async fn make_physical(root:&Root,placement:&GroupPlacementIdentity,crypto:Arc<r
  (db,state,permits)
 }
 #[inline(never)]
-fn make_node<'a>(placement:GroupPlacementIdentity,db:GroupDb,state:StateMachine,permits:Arc<Semaphore>,nodes:Arc<Mutex<BTreeMap<u64,Arc<FixtureIngress>>>>,blocked:Arc<AtomicBool>,authority:FixturePeerAuthority,entries:&'a [EntryOf<MetaConfig>],crypto:Arc<rustls::crypto::CryptoProvider>,archive:Arc<dyn super::SnapshotArchiveAuthority>,clock:Arc<dyn TrustedReadClock>)->std::pin::Pin<Box<dyn Future<Output=Arc<FixtureIngress>>+Send+'a>>{Box::pin(async move{
+fn make_node<'a>(placement:GroupPlacementIdentity,db:GroupDb,state:StateMachine,permits:Arc<Semaphore>,nodes:Arc<Mutex<BTreeMap<u64,Arc<FixtureIngress>>>>,blocked:Arc<AtomicBool>,authority:FixturePeerAuthority,entries:&'a [EntryOf<MetaConfig>],crypto:Arc<rustls::crypto::CryptoProvider>,archive:Arc<impl super::PeerArchiveAuthority+super::GroupArchiveAuthority+'static>,clock:Arc<dyn TrustedReadClock>)->std::pin::Pin<Box<dyn Future<Output=Arc<FixtureIngress>>+Send+'a>>{Box::pin(async move{
  let(batch,entry,_,_,_)=fixture_limits();
  let log_limits=StoreLimits{batch,max_entries:1024,max_bytes:64*1024*1024,page_entries:2,page_bytes:6*1024*1024,recovery_timeout:Duration::from_secs(60)};
  let mut logs=StoreAdapter::<MetaConfig,_>::open(db,CanonicalLogCodec::new(entry),log_limits,permits).await.unwrap();

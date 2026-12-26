@@ -1,20 +1,24 @@
 //! Test-only original provider role fixture. It cannot open nonempty archive
 //! objects or grant an arbitrary target; production persisted grant CAS remains
 //! the actual state-machine implementation.
-use super::{SnapshotArchiveAuthority,SnapshotArchiveSession,SnapshotGrantIdentity};
+use super::{ProviderIoBudget,ReceiptAdmissionAuthority,SnapshotInstallAuthority,RootRecoveryAuthority,SnapshotArchiveSession,SnapshotGrantIdentity};
 use crate::peer::VerifiedPeer;
 use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},receipt_archive_model::index_pages::{WitnessedArchiveReader,OriginalReadUse,WitnessProofBuilder,WitnessProofSource},immutable_root_ref::ImmutableObjectRef,receipt_archive_model::{ArchiveRoot,snapshot_proof::AuthorizedSnapshotArchiveReader},snapshot_model::SnapshotManifest,state_model::GroupPlacementIdentity,storage_model::{CodecError,PersistedLogId}};
 use std::{io,sync::{Arc,Mutex,OnceLock}};
 fn provider_fixture_permits()->Arc<tokio::sync::Semaphore>{static POOL:OnceLock<Arc<tokio::sync::Semaphore>>=OnceLock::new();POOL.get_or_init(||Arc::new(tokio::sync::Semaphore::new(2))).clone()}
 pub(crate) struct DenySnapshotAuthority;
-impl SnapshotArchiveAuthority for DenySnapshotAuthority{
- fn open_receipt_admission(&self,_:&meta_protocol::state_model::GroupPlacementIdentity,_:crate::state_machine::ReceiptAdmissionSelection,_:crate::state_machine::read_deadline::ReadDeadline,_:std::sync::Arc<crate::state_machine::ReceiptAdmissionObservationClock>)->std::io::Result<Box<dyn meta_protocol::receipt_archive_model::index_pages::WitnessedArchiveReader+Send>>{Err(std::io::Error::other("fixture has no current original cold receipt provider"))}
+impl ProviderIoBudget for DenySnapshotAuthority {
  fn provider_io_permits(&self)->Arc<tokio::sync::Semaphore>{provider_fixture_permits()}
+}
+impl ReceiptAdmissionAuthority for DenySnapshotAuthority {
+ fn open_receipt_admission(&self,_:&meta_protocol::state_model::GroupPlacementIdentity,_:crate::state_machine::ReceiptAdmissionSelection,_:crate::state_machine::read_deadline::ReadDeadline,_:std::sync::Arc<crate::state_machine::ReceiptAdmissionObservationClock>)->std::io::Result<Box<dyn meta_protocol::receipt_archive_model::index_pages::WitnessedArchiveReader+Send>>{Err(std::io::Error::other("fixture has no current original cold receipt provider"))}
+}
+impl SnapshotInstallAuthority for DenySnapshotAuthority {
+ fn open_snapshot_install(&self,_:&GroupPlacementIdentity,_:&VerifiedPeer,_:&SnapshotManifest,_:super::read_deadline::ReadDeadline)->io::Result<Box<dyn SnapshotArchiveSession>>{Err(io::Error::other("fixture has no original snapshot install grant"))}
+}
+impl RootRecoveryAuthority for DenySnapshotAuthority {
  fn open_root_recovery(&self,_:&GroupPlacementIdentity,_:&VerifiedPeer,_:&SnapshotManifest,_:super::read_deadline::ReadDeadline)->io::Result<Box<dyn super::RootRecoveryArchiveSession>>{Err(io::Error::other("controlled snapshot fixture has no original recovery provider"))}
  fn open_floor_recovery(&self,_:&GroupPlacementIdentity,_:&super::LocalRootRecoveryIdentity,_:&meta_protocol::group_recovery_floor::GroupRecoveryFloor,_:super::read_deadline::ReadDeadline)->io::Result<Box<dyn super::RootRecoveryArchiveSession>>{Err(io::Error::other("controlled snapshot fixture has no original floor recovery provider"))}
-
-
- fn open(&self,_:&GroupPlacementIdentity,_:&VerifiedPeer,_:&SnapshotManifest,_:super::read_deadline::ReadDeadline)->io::Result<Box<dyn SnapshotArchiveSession>>{Err(io::Error::other("fixture has no original snapshot install grant"))}
 }
 pub(crate) struct FixtureSnapshotAuthority{pub target:GroupPlacementIdentity,pub identities:Vec<SnapshotGrantIdentity>,pub clock:InstantValue,pub expire_on_sample:Option<(u64,InstantValue)>}
 struct FixtureSession{identities:Vec<SnapshotGrantIdentity>,clock:Arc<FixtureLocalClock>,applied:Option<PersistedLogId>,manifest_sha256:Option<[u8;32]>,selected_empty_root:Option<[u8;32]>}
@@ -37,14 +41,11 @@ impl super::TrustedReadClock for FixtureLocalClock{
  fn now(&self)->io::Result<InstantValue>{let mut samples=self.samples.lock().map_err(|_|io::Error::other("fixture clock poisoned"))?;*samples=samples.checked_add(1).ok_or_else(||io::Error::other("fixture clock overflow"))?;
   Ok(self.expire_on_sample.filter(|(n,_)|*samples>=*n).map_or(self.clock,|(_,t)|t))}
 }
-impl SnapshotArchiveAuthority for FixtureSnapshotAuthority{
- fn open_receipt_admission(&self,_:&meta_protocol::state_model::GroupPlacementIdentity,_:crate::state_machine::ReceiptAdmissionSelection,_:crate::state_machine::read_deadline::ReadDeadline,_:std::sync::Arc<crate::state_machine::ReceiptAdmissionObservationClock>)->std::io::Result<Box<dyn meta_protocol::receipt_archive_model::index_pages::WitnessedArchiveReader+Send>>{Err(std::io::Error::other("fixture has no current original cold receipt provider"))}
+impl ProviderIoBudget for FixtureSnapshotAuthority {
  fn provider_io_permits(&self)->Arc<tokio::sync::Semaphore>{provider_fixture_permits()}
- fn open_root_recovery(&self,_:&GroupPlacementIdentity,_:&VerifiedPeer,_:&SnapshotManifest,_:super::read_deadline::ReadDeadline)->io::Result<Box<dyn super::RootRecoveryArchiveSession>>{Err(io::Error::other("controlled snapshot fixture has no original recovery provider"))}
- fn open_floor_recovery(&self,_:&GroupPlacementIdentity,_:&super::LocalRootRecoveryIdentity,_:&meta_protocol::group_recovery_floor::GroupRecoveryFloor,_:super::read_deadline::ReadDeadline)->io::Result<Box<dyn super::RootRecoveryArchiveSession>>{Err(io::Error::other("controlled snapshot fixture has no original floor recovery provider"))}
-
-
- fn open(&self,target:&GroupPlacementIdentity,peer:&VerifiedPeer,manifest:&SnapshotManifest,_:super::read_deadline::ReadDeadline)->io::Result<Box<dyn SnapshotArchiveSession>>{
+}
+impl SnapshotInstallAuthority for FixtureSnapshotAuthority {
+ fn open_snapshot_install(&self,target:&GroupPlacementIdentity,peer:&VerifiedPeer,manifest:&SnapshotManifest,_:super::read_deadline::ReadDeadline)->io::Result<Box<dyn SnapshotArchiveSession>>{
   if target!=&self.target||peer.placement.cluster_incarnation!=target.cluster_incarnation||peer.placement.group_id!=target.group_id||peer.placement.node_id==target.node_id||manifest.cluster_incarnation!=target.cluster_incarnation||manifest.group_id!=target.group_id{return Err(io::Error::other("fixture authenticated snapshot target mismatch"))}
   Ok(Box::new(FixtureSession{identities:self.identities.clone(),clock:Arc::new(FixtureLocalClock{clock:self.clock,expire_on_sample:self.expire_on_sample,samples:Mutex::new(0)}),applied:manifest.last_applied,manifest_sha256:None,selected_empty_root:None}))
  }

@@ -1680,6 +1680,9 @@ message ReadRootSnapshotSlotRequest {
     RootScopeRecoveryAttempt expected_attempt = 6;
     RootFloorAdvanceAttempt expected_floor_advance = 7;
   }
+  // Present only as true for an explicit active, non-root terminal role.
+  // Absent preserves the historical slot read, including its wire encoding.
+  optional bool include_archive_selection = 8;
 }
 message RootSnapshotOrdinaryVersion {}
 message RootSnapshotRootOrdinaryVersion {}
@@ -1738,6 +1741,11 @@ message RootSnapshotSlotObservation {
   RootSnapshotSlotVersion current = 6;
   RootSnapshotSlotVersion pending = 7;
   RootSnapshotSlotVersion ordinary_scoped = 8;
+  // Both fields are required on a successful explicit selection and absent
+  // otherwise. They describe this cut and confer no grant. A role issue
+  // compares the full policy record separately from the witness config.
+  RootScopedArchiveAuthority scoped_archive = 9;
+  optional bytes policy_record_sha256 = 10;
 }
 message ReadRootSnapshotSlotResponse {
   oneof result {

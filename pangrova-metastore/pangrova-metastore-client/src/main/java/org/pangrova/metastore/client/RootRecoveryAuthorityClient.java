@@ -46,6 +46,7 @@ import org.pangrova.protocol.meta.v1.RootSnapshotRecoveryRoleIssue;
 import org.pangrova.protocol.meta.v1.RootSnapshotRoleChange;
 import org.pangrova.protocol.meta.v1.RootSnapshotRoleIssue;
 import org.pangrova.protocol.meta.v1.RootSnapshotRoleSlot;
+import org.pangrova.protocol.meta.v1.RootSnapshotScopedArchiveRoleIssue;
 import org.pangrova.protocol.meta.v1.RootSnapshotSlotObservation;
 import org.pangrova.protocol.meta.v1.RootSnapshotTarget;
 
@@ -64,6 +65,7 @@ import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
  */
 @Internal
 public final class RootRecoveryAuthorityClient {
+    private static final String ROOT_EXECUTION = "system/root-recovery/v1";
     private static final ByteString ROOT_SCOPE = ByteString.copyFromUtf8("system/root-directory/v1");
     private static final int MAX_FRAME = RegistryClient.MAX_CHANNEL_MESSAGE_BYTES;
     private static final int MAX_ID_BYTES = 128;
@@ -300,9 +302,7 @@ public final class RootRecoveryAuthorityClient {
     public MutationResult issueRole(byte[] expectedRoleSha256, AnchorFence anchor, int capabilities,
             Instant expiresAt, MetaRoute targetRoute, Instant deadline, MetaCallDeadline workflow) {
         requireAnchor(anchor);
-        if (capabilities <= 0 || (capabilities & ~3) != 0) {
-            throw new IllegalArgumentException("Invalid root snapshot role capabilities");
-        }
+        requireCapabilities(capabilities);
         Instant chosen = deadline.truncatedTo(ChronoUnit.MICROS);
         Instant expiry = requireFuture(expiresAt, chosen, "role expiry");
         var change = RootSnapshotRoleChange.newBuilder()
@@ -315,6 +315,45 @@ public final class RootRecoveryAuthorityClient {
         }
         var request = snapshotBase(chosen).setRole(change).build();
         return mutate(request, workflow);
+    }
+
+    /**
+     * Explicitly issue the ordinary scoped role at a previously observed cut.
+     * An unknown result is inspected with a slot read, never resubmitted here.
+     */
+    public MutationResult issueScopedArchiveRole(SnapshotSlot selectedSlot, AnchorFence anchor, int capabilities,
+            Instant expiresAt, MetaRoute targetRoute, SnapshotAttempt expected, Instant deadline,
+            MetaCallDeadline workflow) {
+        requireAnchor(anchor);
+        requireCapabilities(capabilities);
+        Instant chosen = deadline.truncatedTo(ChronoUnit.MICROS);
+        Instant expiry = requireFuture(expiresAt, chosen, "scoped role expiry");
+        var slot = Objects.requireNonNull(selectedSlot, "selectedSlot").observation();
+        var selector = slotRequest(targetRoute, expected, chosen, archiveRoleSelector());
+        MetaWireCodec.requireKnown(slot);
+        RootSnapshotSlotChecks.requireObservation(selector, slot, chosen);
+        if (!ROOT_EXECUTION.equals(anchor.executionId())
+                || anchor.acquiredAt().isAfter(MetaWireCodec.decodeInstant(slot.getObservedAt()))
+                || expiry.isAfter(anchor.expiresAt())) {
+            throw new IllegalArgumentException("Scoped role requires its covering recovery anchor");
+        }
+        var change = RootSnapshotRoleChange.newBuilder().setTargetRoute(selector.getTargetRoute())
+                .setIssueScopedArchive(RootSnapshotScopedArchiveRoleIssue.newBuilder()
+                        .setAnchor(anchor.wire()).setCapabilities(capabilities)
+                        .setExpiresAt(MetaWireCodec.encodeInstant(expiry))
+                        .setWitness(slot.getScopedArchive()).setExpectedPolicySha256(slot.getPolicyRecordSha256()));
+        // Only the ordinary slot is the CAS preimage. Current and pending
+        // recovery INSTALL versions remain independently protected.
+        if (slot.hasOrdinaryScoped()) {
+            change.setExpectedRoleSha256(slot.getOrdinaryScoped().getRecordSha256());
+        }
+        return mutate(snapshotBase(chosen).setRole(change).build(), workflow);
+    }
+
+    private static void requireCapabilities(int capabilities) {
+        if (capabilities <= 0 || (capabilities & ~3) != 0) {
+            throw new IllegalArgumentException("Invalid root snapshot role capabilities");
+        }
     }
 
     /** Issue one pending scope-recovery root snapshot role bound to the exact pending attempt. */
@@ -373,6 +412,17 @@ public final class RootRecoveryAuthorityClient {
                 ReadRootSnapshotSlotRequest.newBuilder().setRole(RootSnapshotRoleSlot.getDefaultInstance()));
     }
 
+    /** Request the live scoped-archive inputs in the same role observation. */
+    public SlotResult readScopedArchiveRoleSlot(MetaRoute targetRoute, SnapshotAttempt expected,
+            Instant deadline, MetaCallDeadline workflow) {
+        return readSlot(targetRoute, expected, deadline, workflow, archiveRoleSelector());
+    }
+
+    private static ReadRootSnapshotSlotRequest.Builder archiveRoleSelector() {
+        return ReadRootSnapshotSlotRequest.newBuilder().setRole(RootSnapshotRoleSlot.getDefaultInstance())
+                .setIncludeArchiveSelection(true);
+    }
+
     /** Read the exact placement's grant without issuing or replaying a mutation. */
     public SlotResult readGrantSlot(MetaRoute targetRoute, RootSnapshotTarget target, SnapshotAttempt expected,
             Instant deadline, MetaCallDeadline workflow) {
@@ -385,11 +435,25 @@ public final class RootRecoveryAuthorityClient {
             MetaCallDeadline workflow, ReadRootSnapshotSlotRequest.Builder builder) {
         Instant chosen = deadline.truncatedTo(ChronoUnit.MICROS);
         workflow.limit(chosen);
+        var request = slotRequest(targetRoute, expected, chosen, builder);
+        var response = unary(READ_SLOT, request, workflow);
+        if (response.hasUnavailable()) return new Unavailable(requireUnavailable(response.getUnavailable()));
+        if (!response.hasObservation()) throw invalid("Missing root snapshot slot observation");
+        RootSnapshotSlotChecks.requireObservation(request, response.getObservation(), chosen);
+        workflow.requireLive();
+        return new SnapshotSlot(response.getObservation());
+    }
+
+    private ReadRootSnapshotSlotRequest slotRequest(MetaRoute targetRoute, SnapshotAttempt expected,
+            Instant chosen, ReadRootSnapshotSlotRequest.Builder builder) {
         var target = MetaWireCodec.encodeRoute(targetRoute);
         if (!route.getClusterIncarnation().equals(target.getClusterIncarnation())
                 || !route.getGroupId().equals(target.getGroupId())
                 || ROOT_SCOPE.equals(target.getScopeId()) && !route.equals(target)) {
             throw new IllegalArgumentException("Snapshot target is outside the selected root group");
+        }
+        if (builder.getIncludeArchiveSelection() && !RootSnapshotSlotChecks.terminalScope(target.getScopeId())) {
+            throw new IllegalArgumentException("Scoped archive selection requires a terminal scope");
         }
         if (expected instanceof ScopeAttempt scope) {
             builder.setExpectedAttempt(recoveryAttempt(scope.scopeId().toByteArray(), scope.created()));
@@ -401,14 +465,8 @@ public final class RootRecoveryAuthorityClient {
         } else if (expected != NoPending.EXPECTED) {
             throw new IllegalArgumentException("An explicit pending snapshot expectation is required");
         }
-        var request = builder.setRootRoute(route).setTargetRoute(target)
+        return builder.setRootRoute(route).setTargetRoute(target)
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(chosen)).build();
-        var response = unary(READ_SLOT, request, workflow);
-        if (response.hasUnavailable()) return new Unavailable(requireUnavailable(response.getUnavailable()));
-        if (!response.hasObservation()) throw invalid("Missing root snapshot slot observation");
-        RootSnapshotSlotChecks.requireObservation(request, response.getObservation(), chosen);
-        workflow.requireLive();
-        return new SnapshotSlot(response.getObservation());
     }
 
     /** Exact current pending or active root scope recovery observation through one pinned read. */
@@ -544,7 +602,9 @@ public final class RootRecoveryAuthorityClient {
         if (!receipt.hasAppliedRevision() || receipt.getAppliedRevision() == 0
                 || !receipt.hasRecordRevision() || receipt.getRecordRevision() == 0
                 || receipt.getRecordSha256().size() != 32 || isZero(receipt.getRecordSha256())
-                || !receipt.hasReplay()) {
+                || !receipt.hasReplay()
+                || Long.compareUnsigned(receipt.getRecordRevision(), receipt.getAppliedRevision()) > 0
+                || !receipt.getReplay() && receipt.getRecordRevision() != receipt.getAppliedRevision()) {
             throw invalid("Root snapshot receipt does not bind one complete change");
         }
         return new SnapshotReceipt(receipt.getAppliedRevision(), receipt.getRecordRevision(),
@@ -562,7 +622,7 @@ public final class RootRecoveryAuthorityClient {
             throw invalid("Root recovery anchor receipt does not bind the original operation");
         }
         CurrentExecutionAnchor wire = receipt.getAnchor();
-        if (!"system/root-recovery/v1".equals(wire.getExecutionId())
+        if (!ROOT_EXECUTION.equals(wire.getExecutionId())
                 || !wire.hasFencingToken() || wire.getFencingToken() <= 0
                 || !wire.hasAcquiredAt() || !wire.hasExpiresAt()) {
             throw invalid("Incomplete root recovery anchor receipt");
@@ -729,8 +789,8 @@ public final class RootRecoveryAuthorityClient {
         }
         ByteString expectedScope = switch (request.getProvisionScope().getPolicyCase()) {
             case COORDINATOR -> ByteString.copyFromUtf8("system/coordinator-registry/v1");
-            case WORKER -> ByteString.copyFromUtf8("system/worker-registry/v1");
-            case EXECUTION_OWNER -> ByteString.copyFromUtf8("system/execution-owner/v1");
+            case WORKER -> RootSnapshotSlotChecks.WORKER_SCOPE;
+            case EXECUTION_OWNER -> RootSnapshotSlotChecks.EXECUTION_SCOPE;
             case SECURITY_SOURCE_PUBLICATION -> SourceBootstrapCodec.SOURCE_SCOPE;
             default -> throw invalid("Absent scope provisioning policy");
         };

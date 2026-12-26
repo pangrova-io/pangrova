@@ -24,7 +24,7 @@ use tokio::sync::Semaphore;
 use meta_state_machine::{WorkerSnapshotProof,require_member,require_retired_relationship};
 use super::apply_core::{ApplyCore,Inner};
 use meta_storage::{ArtifactStore,SnapshotData as PhysicalSnapshot,StagingFile};
-use super::snapshot_install_data::{SnapshotData,Provenance,SnapshotArchiveAuthority,SnapshotGrantIdentity,FinalGrantCheck};
+use super::snapshot_install_data::{SnapshotData,Provenance,SnapshotGrantIdentity,FinalGrantCheck};
 use meta_protocol::snapshot_install_grant::{self,FEATURE_SNAPSHOT_INSTALL_GRANT};
 use meta_protocol::scope_recovery_slots::{RecoveryRoleSlots,RecoveryGrantSlots,RecoveryVersionUse};
 use meta_state_machine::ApplyLimits;
@@ -1591,7 +1591,7 @@ impl SnapshotReceive{
         *deadline=observed;deadline.check()?;Ok(next)
     }
     pub(crate) fn receiver(&self)->&SnapshotReceiver{&self.receiver}
-    pub(crate) async fn finish(self,target:meta_protocol::state_model::GroupPlacementIdentity,peer:crate::peer::VerifiedPeer,authority:Arc<dyn SnapshotArchiveAuthority>,finalization:&mut super::read_deadline::SnapshotStreamDeadline)->io::Result<SnapshotData>{
+    pub(crate) async fn finish(self,target:meta_protocol::state_model::GroupPlacementIdentity,peer:crate::peer::VerifiedPeer,authority:Arc<dyn super::SnapshotInstallAuthority>,finalization:&mut super::read_deadline::SnapshotStreamDeadline)->io::Result<SnapshotData>{
         use sha2::Digest;
         if self.received!=self.bytes||<[u8;32]>::from(self.digest.finalize())!=self.expected_sha{
             return Err(err("peer snapshot incomplete or raw artifact digest mismatch"))
@@ -1637,10 +1637,12 @@ impl SnapshotReceive{
 #[derive(Clone)]
 pub(crate) struct StartupStateReader(ApplyCore);
 impl StartupStateReader{
-    pub(crate) async fn receipt_provider_authority(&self,expected:GroupDb)->io::Result<(Arc<dyn super::SnapshotArchiveAuthority>,Arc<dyn super::TrustedReadClock>)>{
+    pub(crate) async fn receipt_provider_authority(&self,expected:GroupDb)->io::Result<(Arc<dyn super::ReceiptAdmissionAuthority>,Arc<dyn super::TrustedReadClock>)>{
       self.0.run(move|inner|{
         if !inner.db.same_instance(&expected){return Err(err("receipt provider physical state owner changed"))}
-        let runtime=inner.live_recovery.get().ok_or_else(||err("current original receipt provider authority unavailable"))?;Ok((runtime.authority.clone(),runtime.clock.clone()))
+        let runtime=inner.live_recovery.get().ok_or_else(||err("current original receipt provider authority unavailable"))?;
+        let admission: Arc<dyn super::ReceiptAdmissionAuthority> = runtime.authority.clone();
+        Ok((admission, runtime.clock.clone()))
       }).await
     }
 

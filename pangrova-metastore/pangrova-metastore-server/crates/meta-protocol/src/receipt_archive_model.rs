@@ -75,6 +75,25 @@ pub struct ArchiveLeaf{
     pub receipt_sha256:Hash,
 }
 impl ArchiveLeaf{
+    /// Construct a whole-object leaf only after the transfer has verified
+    /// the original immutable receipt. The exact selected hot body and the
+    /// acknowledged object must have the same digest and length.
+    pub fn from_terminal_object(scope:&[u8],receipt:&OperationReceipt,bytes:&[u8],
+        original:&ImmutableObjectRef,limits:ArchiveLimits)->Result<Self,CodecError>{
+        let length=u64::try_from(bytes.len()).map_err(|_|CodecError::Bounds)?;
+        if u64::try_from(original.size_bytes).ok()!=Some(length)||sha(bytes)!=original.content_sha256{
+            return Err(CodecError::Checksum)
+        }
+        let leaf=Self{
+            scope_id:scope.to_vec(),operation_id:receipt.operation_id()?.to_vec(),kind:ReceiptKind::of(receipt),
+            intent_sha256:receipt.intent_sha256()?,absolute_deadline:receipt.absolute_deadline()?,
+            applied_revision:receipt.applied_revision()?,object:original.clone(),offset:0,length,
+            receipt_sha256:original.content_sha256,
+        };
+        leaf.verify_receipt_bytes(bytes,limits)?;
+        Ok(leaf)
+    }
+
     pub fn encode(&self,limits:ArchiveLimits)->Result<Vec<u8>,CodecError>{
         valid_limits(limits)?;opaque(&self.scope_id)?;opaque(&self.operation_id)?;
         self.kind.require_scope(&self.scope_id)?;

@@ -15,6 +15,10 @@ use sha2::{Digest,Sha256};
 use std::sync::{OnceLock,Weak};
 #[path="cold_receipt_native_qualification/coverage.rs"]
 mod coverage;
+#[path="cold_receipt_native_qualification/retirement.rs"]
+mod retirement;
+#[path="cold_receipt_native_qualification/selection.rs"]
+mod selection;
 type RootGroup=crate::node::RunningGroup;
 fn sha(v:&[u8])->[u8;32]{Sha256::digest(v).into()}
 #[derive(Clone)]
@@ -31,18 +35,24 @@ impl WitnessProofBuilder for ProofBuilder{
 struct ActualClock(Mutex<InstantValue>);
 impl TrustedReadClock for ActualClock{fn now(&self)->io::Result<InstantValue>{Ok(*self.0.lock().unwrap())}}
 struct ActualColdProvider{
- root:OnceLock<Weak<RootGroup>>,placement:GroupPlacementIdentity,objects:Vec<(ImmutableObjectRef,Vec<u8>)>,permits:Arc<Semaphore>,reads:AtomicUsize,corrupt:AtomicBool,deny:AtomicBool,clock:Arc<ActualClock>,rollback_at:AtomicUsize,
+ root:OnceLock<Weak<RootGroup>>,placement:GroupPlacementIdentity,objects:OnceLock<Vec<(ImmutableObjectRef,Vec<u8>)>>,permits:Arc<Semaphore>,reads:AtomicUsize,corrupt:AtomicBool,deny:AtomicBool,clock:Arc<ActualClock>,rollback_at:AtomicUsize,
 }
 /// Retain one same physical provider fixture. Session never accepts arbitrary
 /// targets, and every exact read invokes actual selected reverse ReadIndex.
 struct ActualColdAuthority(Arc<ActualColdProvider>);
-impl super::super::SnapshotArchiveAuthority for ActualColdAuthority{
+impl super::super::ProviderIoBudget for ActualColdAuthority {
  fn provider_io_permits(&self)->Arc<Semaphore>{self.0.permits.clone()}
+}
+impl super::super::ReceiptAdmissionAuthority for ActualColdAuthority {
  fn open_receipt_admission(&self,target:&GroupPlacementIdentity,selected:super::super::ReceiptAdmissionSelection,deadline:ReadDeadline,clock:Arc<super::super::ReceiptAdmissionObservationClock>)->io::Result<Box<dyn WitnessedArchiveReader+Send>>{
   if target!=&self.0.placement{return Err(error("different physical cold owner"))}
   Ok(Box::new(ColdSession{owner:self.0.clone(),selected,deadline,clock,rt:tokio::runtime::Handle::current()}))
  }
- fn open(&self,_:&GroupPlacementIdentity,_:&crate::peer::VerifiedPeer,_:&meta_protocol::snapshot_model::SnapshotManifest,_:ReadDeadline)->io::Result<Box<dyn super::super::SnapshotArchiveSession>>{Err(error("no snapshot fallback in cold fixture"))}
+}
+impl super::super::SnapshotInstallAuthority for ActualColdAuthority {
+ fn open_snapshot_install(&self,_:&GroupPlacementIdentity,_:&crate::peer::VerifiedPeer,_:&meta_protocol::snapshot_model::SnapshotManifest,_:ReadDeadline)->io::Result<Box<dyn super::super::SnapshotArchiveSession>>{Err(error("no snapshot fallback in cold fixture"))}
+}
+impl super::super::RootRecoveryAuthority for ActualColdAuthority {
  fn open_root_recovery(&self,_:&GroupPlacementIdentity,_:&crate::peer::VerifiedPeer,_:&meta_protocol::snapshot_model::SnapshotManifest,_:ReadDeadline)->io::Result<Box<dyn super::super::RootRecoveryArchiveSession>>{Err(error("no backup fallback in cold fixture"))}
  fn open_floor_recovery(&self,_:&GroupPlacementIdentity,_:&super::super::LocalRootRecoveryIdentity,_:&meta_protocol::group_recovery_floor::GroupRecoveryFloor,_:ReadDeadline)->io::Result<Box<dyn super::super::RootRecoveryArchiveSession>>{Err(error("no floor fallback in cold fixture"))}
 }
@@ -60,7 +70,7 @@ impl WitnessedArchiveReader for ColdSession{
   let claim=super::super::ReceiptAdmissionRangeClaim{root_route:self.selected.root_route.clone(),scope_route:self.selected.request.route.clone(),purpose:intent.purpose(),kind:intent.purpose().kind(),operation_id:operation,intent_sha256:digest,user_certificate:self.selected.request.user_certificate,actor_sha256:self.selected.actor_sha256,original_deadline:intent.absolute_deadline(),root_commitment:self.selected.archive.root_commitment()?,expected_applied:self.selected.archive.applied,original:object.clone(),absolute_deadline:self.deadline.absolute_deadline(),required_through:self.selected.required_through().map_err(|_|CodecError::Inconsistent)?,offset,length,intent_length:body.len(),intent_body_sha256:body.sha256(),witness_length:proof.len(),witness_sha256:proof.sha256()};
   let verify=||self.rt.block_on(root.verify_receipt_admission_range(claim.clone(),body.clone(),proof.clone(),[5;32],[4;32],self.deadline,self.clock.clone())).map_err(|_|CodecError::Inconsistent);
   verify()?;
-  let(_,bytes)=self.owner.objects.iter().find(|(r,_)|r==object).ok_or(CodecError::Inconsistent)?;let start=usize::try_from(offset).map_err(|_|CodecError::Bounds)?;let end=usize::try_from(offset.checked_add(length).ok_or(CodecError::Bounds)?).map_err(|_|CodecError::Bounds)?;
+  let(_,bytes)=self.owner.objects.get().ok_or(CodecError::Inconsistent)?.iter().find(|(r,_)|r==object).ok_or(CodecError::Inconsistent)?;let start=usize::try_from(offset).map_err(|_|CodecError::Bounds)?;let end=usize::try_from(offset.checked_add(length).ok_or(CodecError::Bounds)?).map_err(|_|CodecError::Bounds)?;
   let mut bytes=bytes.get(start..end).ok_or(CodecError::Bounds)?.to_vec();let number=self.owner.reads.fetch_add(1,Ordering::SeqCst)+1;
   if self.owner.corrupt.load(Ordering::SeqCst)&&!bytes.is_empty(){bytes[0]^=1}
   let rollback=self.owner.rollback_at.load(Ordering::SeqCst)==number;
@@ -122,17 +132,24 @@ async fn admit_source_slot(db:&GroupDb,sm:&StateMachine,entries:&mut Vec<EntryOf
 }
 #[test]
 fn actual_cold_original_receipt_readindex_replay_absence_and_foreign_denial(){
+ run_cold_fixture(false)
+}
+#[test]
+fn actual_first_terminal_receipt_reselects_each_slot_and_holds_unresolved_start(){
+ run_cold_fixture(true)
+}
+fn run_cold_fixture(first_retirement:bool){
  // The real multi-domain fixture keeps dozens of original command/response
  // values live across awaits in debug builds; run its boxed future on a
  // dedicated bounded stack instead of relying on the libtest thread size.
- std::thread::Builder::new().name("cold-receipt-qualification".into()).stack_size(64*1024*1024).spawn(||{
+ std::thread::Builder::new().name("cold-receipt-qualification".into()).stack_size(64*1024*1024).spawn(move||{
   tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap().block_on(async{
-   let future=boxed();assert!(std::mem::size_of_val(&future)<=64);future.await;
+   let future=boxed(first_retirement);assert!(std::mem::size_of_val(&future)<=64);future.await;
   });
  }).unwrap().join().unwrap();
 }
-#[inline(never)]fn boxed()->std::pin::Pin<Box<dyn Future<Output=()>+Send>>{Box::pin(body())}
-#[inline(never)]async fn body(){
+#[inline(never)]fn boxed(first_retirement:bool)->std::pin::Pin<Box<dyn Future<Output=()>+Send>>{Box::pin(body(first_retirement))}
+#[inline(never)]async fn body(first_retirement:bool){
  let wall=now().unwrap();let path=std::env::temp_dir().join(format!("pangrova-cold-admission-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));private(&path);let root_dir=Root(std::fs::canonicalize(path).unwrap());
  let place=GroupPlacementIdentity{cluster_incarnation:b"cold-admission-fixture-cluster".to_vec(),group_id:b"cold-admission-fixture-group".to_vec(),node_id:1,storage_generation:1};
  let crypto=Arc::new(rustls::crypto::aws_lc_rs::default_provider());let(db,mut sm,permits)=make_physical(&root_dir,&place,crypto.clone()).await;
@@ -144,16 +161,24 @@ fn actual_cold_original_receipt_readindex_replay_absence_and_foreign_denial(){
  let budget=ReceiptBudget::decode(&get(Family::State,&state_model::receipt_budget_key(g,scope).unwrap())).unwrap().1;
  let policy_key=state_model::archive_retention_key(g,scope).unwrap();let root_key=state_model::archive_root_key(g,scope).unwrap();let transfer_key=state_model::archive_transfer_key(g,scope).unwrap();
  let p_raw=get(Family::State,&policy_key);let policy=ArchiveRetentionPolicy::decode(&p_raw).unwrap().1;let limits=policy.limits(&budget).unwrap();
+ let actor=if first_retirement{None}else{
  let q=ScopeRecoveryQualified::decode(&get(Family::State,&scope_recovery_qualified_key(g,scope).unwrap())).unwrap();let directory=meta_protocol::root_directory_model::ScopeRoute::decode(&get(Family::State,&root_directory_model::scope_key(g,scope).unwrap())).unwrap();
  let applied=PersistedLogId::decode(&get(Family::HardState,state_model::LAST_APPLIED_KEY)).unwrap();let witness=ScopedArchiveAuthority::from_selected(&q,&directory,&policy,&budget,applied).unwrap();
  let root_actor=f.root.actor.clone();let issue=ScopedAdminRoleCommand::new(RoleIntent{route:route.clone(),issuer_credential:root_actor.credential_sha256,expected_role:None,deadline:shift(base,200),action:RoleAction::IssueScopedArchive{actor:root_actor.actor.clone(),capabilities:INSTALL|RETENTION,expires_at:shift(base,200),witness,expected_policy_sha256:sha(&p_raw)}},shift(base,4),1).unwrap();
  let TypedResponse::SnapshotAdmin{outcome:AdminOutcome::Updated{record_sha256,..},..}=apply_fixture(&sm,&[],&mut entries,&mut f,TypedCommand::SnapshotArchiveAdminRole(issue)).await else{panic!("actual scoped cold archive role")};
- let actor=ArchiveAuthority{actor:root_actor.actor,credential_sha256:root_actor.credential_sha256,scoped_role_sha256:record_sha256};
+ Some(ArchiveAuthority{actor:root_actor.actor,credential_sha256:root_actor.credential_sha256,scoped_role_sha256:record_sha256})
+ };
  let acquire=f.operation_replicated(&db,&sm,&[],&mut entries,b"cold-acquire","cold-anchor",ExecutionAction::AcquireFresh{lease_millis:60_000},4,100).await;assert!(matches!(acquire,TypedResponse::ExecutionOwner(r) if matches!(r.outcome,ExecutionOwnerOutcome::Anchor{..})));
  let original=f.command(&db,b"cold-old","",ExecutionAction::RenewOwned{lease_millis:60_000},4,6);
  let TypedCommand::ExecutionOwner(c)=&original else{panic!("exact execution intent")};let old_intent=c.intent().unwrap();
  let TypedResponse::ExecutionOwner(old)=apply_fixture(&sm,&[],&mut entries,&mut f,original).await else{panic!("original terminal receipt")};assert!(matches!(&old.outcome,ExecutionOwnerOutcome::RenewedOwned{..}));
  let raw=get(Family::Auxiliary,&state_model::receipt_key(g,scope,b"cold-old").unwrap());
+ let second=if first_retirement{
+  let renewal=f.command(&db,b"cold-two","",ExecutionAction::RenewOwned{lease_millis:60_000},4,6);
+  let TypedCommand::ExecutionOwner(c)=&renewal else{panic!("second original execution operation")};let intent=c.intent().unwrap();
+  let TypedResponse::ExecutionOwner(receipt)=apply_fixture(&sm,&[],&mut entries,&mut f,renewal).await else{panic!("second terminal receipt")};
+  assert!(matches!(&receipt.outcome,ExecutionOwnerOutcome::RenewedOwned{..}));Some((intent,receipt))
+ }else{None};
  let source_scope=SECURITY_SOURCE_PUBLICATION_SCOPE;
  let(source_route,source_activation)=source_route_for(&db,source_scope);
  let issuer_cert=[61;32];
@@ -183,6 +208,8 @@ fn actual_cold_original_receipt_readindex_replay_absence_and_foreign_denial(){
  let TypedResponse::SnapshotAdmin{outcome:AdminOutcome::Updated{record_sha256,..},..}=s_role_reply else{panic!("source cold archive role: {s_role_reply:?}")};
  let source_actor=ArchiveAuthority{actor:source_root_actor.actor,credential_sha256:source_root_actor.credential_sha256,scoped_role_sha256:record_sha256};
  let backup=root_fixture::qualify_floor_advance_replicated(&db,&mut sm,&place,&mut [],&mut entries,entry.membership,snapshot,&mut f.root,shift(base,8),shift(base,200),shift(base,300),shift(base,200),&[]).await;
+ let provider_raw=get(Family::State,&root_directory_model::actor_enrollment_key(g,[5;32]).unwrap());let(rev,provider_actor)=RootActorEnrollment::decode(&provider_raw).unwrap();let process=root_directory_model::RootActorProcess::for_actor(&provider_actor).unwrap();let provider=ProviderIdentity{certificate_sha256:[5;32],enrollment_revision:rev,enrollment_sha256:sha(&provider_raw),process_sha256:sha(&get(Family::State,&process.key(g).unwrap()))};
+ let objects=OnceLock::new();if let Some(actor)=actor{
  let source_backup=backup.clone();
  let control=|action|{
   let policy_raw=get(Family::State,&policy_key);let root=ArchiveRoot::decode(&get(Family::State,&root_key),limits).unwrap().1;
@@ -192,7 +219,6 @@ fn actual_cold_original_receipt_readindex_replay_absence_and_foreign_denial(){
  let transfer=||ArchiveTransferState::decode(&get(Family::State,&transfer_key),limits.max_object_bytes).unwrap().1;
  let receipt_target=target(&transfer(),SlotKind::Receipt,&raw);let receipt_object=object(&receipt_target,"original-cold-receipt-v1");let sequence=transfer().highwater+1;
  for action in [ArchiveAction::Begin{operation_id:b"cold-old".to_vec(),target:receipt_target},ArchiveAction::Start{sequence,kind:SlotKind::Receipt,absolute_deadline:shift(base,90)}]{let cmd=control(action);updated(apply_fixture(&sm,&[],&mut entries,&mut f,cmd).await);}
- let provider_raw=get(Family::State,&root_directory_model::actor_enrollment_key(g,[5;32]).unwrap());let(rev,provider_actor)=RootActorEnrollment::decode(&provider_raw).unwrap();let process=root_directory_model::RootActorProcess::for_actor(&provider_actor).unwrap();let provider=ProviderIdentity{certificate_sha256:[5;32],enrollment_revision:rev,enrollment_sha256:sha(&provider_raw),process_sha256:sha(&get(Family::State,&process.key(g).unwrap()))};
  let retention=|o:&ImmutableObjectRef|FixedRetentionEvidence::from_provider_observation(o,shift(base,8),shift(base,200),shift(base,300),limits.max_object_bytes).unwrap();
  let first=transfer();let slot=&first.active.receipt().unwrap().receipt;let started=slot.start_log().unwrap();let claim_id=first.receipt_provider_claim_id(sequence,SlotKind::Receipt,started,&provider,limits.max_object_bytes).unwrap();
  let cmd=control(ArchiveAction::ProviderAdmit{sequence,kind:SlotKind::Receipt,start_log:started,provider:provider.clone(),claim_id});updated(apply_fixture(&sm,&[],&mut entries,&mut f,cmd).await);
@@ -237,12 +263,26 @@ fn actual_cold_original_receipt_readindex_replay_absence_and_foreign_denial(){
  assert!(matches!(apply_fixture(&sm,&[],&mut entries,&mut f,cmd).await,TypedResponse::ArchiveControl{outcome:ArchiveControlOutcome::Retired{..},..}));
  assert!(db.read(Family::Auxiliary,&state_model::receipt_key(g,source_scope,&source_op).unwrap()).unwrap().is_none());
  let s_root_after=ArchiveRoot::decode(&db.read(Family::State,&s_root_key).unwrap().unwrap(),s_limits).unwrap().1;assert_eq!(s_root_after.count,1);
+ objects.set(vec![(receipt_object,raw),(index_object,page),(s_receipt_object,s_raw),(s_index_object,s_page)]).unwrap();
+ };
  let coverage_db=db.clone();
- let actual_clock=Arc::new(ActualClock(Mutex::new(now().unwrap())));let controlled=Arc::new(ActualColdProvider{root:OnceLock::new(),placement:place.clone(),objects:vec![(receipt_object,raw),(index_object,page),(s_receipt_object,s_raw),(s_index_object,s_page)],permits:Arc::new(Semaphore::new(2)),reads:AtomicUsize::new(0),corrupt:AtomicBool::new(false),deny:AtomicBool::new(false),clock:actual_clock.clone(),rollback_at:AtomicUsize::new(usize::MAX)});
+ let actual_clock=Arc::new(ActualClock(Mutex::new(now().unwrap())));let controlled=Arc::new(ActualColdProvider{root:OnceLock::new(),placement:place.clone(),objects,permits:Arc::new(Semaphore::new(2)),reads:AtomicUsize::new(0),corrupt:AtomicBool::new(false),deny:AtomicBool::new(false),clock:actual_clock.clone(),rollback_at:AtomicUsize::new(usize::MAX)});
  let authority=FixturePeerAuthority{voters:Arc::new([(place.node_id,crate::peer::VerifiedPeer{placement:place.clone(),process_incarnation:b"fixture-node-inc".to_vec(),role:crate::peer::PeerRole::Voter,membership_log_id:PersistedLogId{term:0,node_id:1,index:0}})].into_iter().collect())};
  let nodes=Arc::new(Mutex::new(BTreeMap::new()));let blocked=Arc::new(AtomicBool::new(false));let running=make_node(place.clone(),db,sm,permits,nodes.clone(),blocked,authority,&entries,crypto,Arc::new(ActualColdAuthority(controlled.clone())),actual_clock.clone()).await;nodes.lock().unwrap().insert(place.node_id,running.clone());
  let group=running.qualification_group();assert!(controlled.root.set(Arc::downgrade(&group)).is_ok());running.wait_for_recovery(Duration::from_secs(15)).await.unwrap();
  let raft=running.qualification_raft();tokio::time::timeout(Duration::from_secs(15),async{loop{if raft.ensure_linearizable(ReadPolicy::ReadIndex).await.is_ok(){break}tokio::time::sleep(Duration::from_millis(25)).await;}}).await.unwrap();
+ if let Some(second)=second{
+  let actor=Box::pin(selection::issue(&group,&f.root.route,&route,&f.root.actor,&actual_clock,base)).await;
+  let uploaded=Box::pin(retirement::qualify(&group,&coverage_db,&actual_clock,&actor,&provider,limits,base)).await;
+  controlled.objects.set(uploaded).unwrap();
+  for(intent,receipt)in [(old_intent,old),second]{
+   let digest=intent.digest().unwrap();let now=actual_clock.now().unwrap();
+   let status=group.resolve_execution_owner(route.clone(),intent,digest,f.certificate,ReadDeadline::start(now,shift(now,4)).unwrap(),actual_clock.clone()).await.unwrap();
+   assert!(matches!(status,super::super::ExecutionOperationStatus::Receipt(r) if r==receipt));
+  }
+  assert!(controlled.reads.load(Ordering::SeqCst)>=4);
+  drop(group);drop(raft);running.shutdown().await.unwrap();nodes.lock().unwrap().clear();return;
+ }
  let deadline=||{let now=actual_clock.now().unwrap();ReadDeadline::start(now,shift(now,4)).unwrap()};let digest=old_intent.digest().unwrap();
  let current=group.resolve_execution_owner(route.clone(),old_intent.clone(),digest,f.certificate,deadline(),actual_clock.clone()).await.unwrap();assert!(matches!(current,super::super::ExecutionOperationStatus::Receipt(r) if r==old));
  assert_eq!(controlled.reads.load(Ordering::SeqCst),2);

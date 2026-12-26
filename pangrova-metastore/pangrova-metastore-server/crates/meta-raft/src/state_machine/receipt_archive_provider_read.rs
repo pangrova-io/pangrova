@@ -2,12 +2,13 @@
 //! Same root ReadIndex and provider enrollment as backup; never a generic
 //! object write or lookup, and no fallback from an invalid backup claim.
 use crate::ActualRaft;
+pub(crate) mod retirement;
 use std::{io,sync::Arc};
 use meta_storage::{Family,ReadView};
 use meta_protocol::{
  command_model::{MetaScopeRoute,InstantValue},storage_model::PersistedLogId,state_model::{self,GroupPlacementIdentity,AnchorState,ReceiptBudget},
  immutable_root_ref::ImmutableObjectTarget,root_directory_model::{ROOT_DIRECTORY_SCOPE,RootActorRole},
- receipt_archive_model::{ArchiveRoot,ArchiveLimits,control::{ArchiveAction,ArchiveControlCommand},retention::ArchiveRetentionPolicy,safety::{ArchiveSafetyBarrier,TerminalReceiptClass,classify_terminal_receipt,terminal_archive_scope},
+ receipt_archive_model::{ArchiveRoot,ArchiveLimits,control::{ArchiveAction,ArchiveControlCommand},retention::ArchiveRetentionPolicy,safety::{ArchiveSafetyBarrier,TerminalReceiptClass,classify_terminal_receipt,terminal_archive_scope,within_terminal_watermark},
  transfer::{ArchiveTransferState,ArchiveAuthority,ProviderIdentity,ProviderDispatch,SlotPhase,SlotKind,TransferSlot}},
  snapshot_admin_role::RETENTION,snapshot_model::SnapshotLimits,
 };
@@ -24,13 +25,17 @@ fn active_slot<'a>(transfer:&'a ArchiveTransferState,claim:&BackupSlotClaim,kind
  let slot=match kind{SlotKind::Receipt=>Some(&active.receipt),SlotKind::Index=>active.index.as_ref()}.ok_or_else(||err("actual reserved archive slot absent"))?;
  if slot.target!=claim.target{return Err(err("exact original archive slot target changed"))}Ok(slot)
 }
+fn next_target(transfer:&ArchiveTransferState,kind:SlotKind,bytes:&[u8])->io::Result<ImmutableObjectTarget>{
+ Ok(ImmutableObjectTarget{provider:transfer.namespace.provider,scope_sha256:transfer.namespace.scope_sha256,
+  object_key:transfer.next_key(kind).map_err(err)?,size_bytes:i64::try_from(bytes.len()).map_err(err)?,content_sha256:sha(bytes)})
+}
 fn require_original_start(slot:&TransferSlot,claim:&BackupStartedClaim)->bool{
  slot.start_log()==Some(claim.started_at)&&slot.started_deadline==Some(claim.slot.absolute_deadline)&&slot.started_required_through==Some(claim.slot.required_through)&&slot.original_starter()==Some(&claim.slot.owner)
 }
 #[derive(Clone,Debug)]
 struct ReceiptScopeCut{
  root_route:MetaScopeRoute,activation:u64,expires:InstantValue,root:ArchiveRoot,transfer:ArchiveTransferState,limits:ArchiveLimits,
- policy:ArchiveRetentionPolicy,safety:ArchiveSafetyBarrier,route_sha:[u8;32],root_commitment:[u8;32],policy_sha:[u8;32],horizon:Option<InstantValue>,maintenance:bool,
+ root_raw_sha:[u8;32],transfer_raw_sha:[u8;32],policy:ArchiveRetentionPolicy,budget:ReceiptBudget,safety:ArchiveSafetyBarrier,route_sha:[u8;32],root_commitment:[u8;32],policy_sha:[u8;32],horizon:Option<InstantValue>,maintenance:bool,
  provider:ProviderIdentity,provider_logical_id:String,provider_process_incarnation:String,
 }
 /// One exact selected original receipt authority shared by ordinary slots,
@@ -73,7 +78,7 @@ fn selected_receipt_scope(inner:&Inner,view:&ReadView<'_>,selected:&Selected,clu
   if expires<=now{return Ok(Err(ReadFailure::DeadlineExceeded))}
   let raw=need(view,Family::State,&state_model::receipt_budget_key(g,&route.scope_id).map_err(err)?)?;let(rev,budget)=ReceiptBudget::decode(&raw).map_err(err)?;prior(rev,applied)?;
   let policy_raw=need(view,Family::State,&state_model::archive_retention_key(g,&route.scope_id).map_err(err)?)?;let(rev,policy)=ArchiveRetentionPolicy::decode(&policy_raw).map_err(err)?;prior(rev,applied)?;let limits=policy.limits(&budget).map_err(err)?;
-  let raw=need(view,Family::State,&state_model::archive_root_key(g,&route.scope_id).map_err(err)?)?;let(rev,root)=ArchiveRoot::decode(&raw,limits).map_err(err)?;prior(rev,applied)?;
+  let raw=need(view,Family::State,&state_model::archive_root_key(g,&route.scope_id).map_err(err)?)?;let(rev,root)=ArchiveRoot::decode(&raw,limits).map_err(err)?;prior(rev,applied)?;let root_raw_sha=sha(&raw);
   let transfer_raw=need(view,Family::State,&state_model::archive_transfer_key(g,&route.scope_id).map_err(err)?)?;let(tr,transfer)=ArchiveTransferState::decode(&transfer_raw,limits.max_object_bytes).map_err(err)?;transfer.require_applied(tr,applied).map_err(err)?;transfer.require_current_route(route).map_err(err)?;root.require_original_transfer(&transfer,limits).map_err(err)?;
   let raw=need(view,Family::State,&state_model::archive_safety_key(g,&route.scope_id).map_err(err)?)?;let(rev,safety)=ArchiveSafetyBarrier::decode(&raw,limits.max_object_bytes).map_err(err)?;prior(rev,applied)?;
   if safety.scope_id!=route.scope_id||policy.scope_id!=route.scope_id{return inner.corrupt("actual original receipt archive policy scope differs")}
@@ -85,7 +90,7 @@ fn selected_receipt_scope(inner:&Inner,view:&ReadView<'_>,selected:&Selected,clu
    let Ok(v)=safety.require_current(owner,&root,&policy,sha(&route_raw),cluster,group,applied,now,limits)else{return Ok(Err(ReadFailure::PermissionDenied))};
    Some(v.required_archive_through)
   }else{None};
- Ok(Ok(ReceiptScopeCut{root_route,activation,expires,root,transfer,limits,policy,safety,route_sha:sha(&route_raw),root_commitment,policy_sha,horizon,maintenance,provider,provider_logical_id:pa.enrollment.logical_id,provider_process_incarnation:pa.enrollment.process_incarnation}))
+ Ok(Ok(ReceiptScopeCut{root_route,activation,expires,root,transfer_raw_sha:sha(&transfer_raw),root_raw_sha,transfer,limits,policy,budget,safety,route_sha:sha(&route_raw),root_commitment,policy_sha,horizon,maintenance,provider,provider_logical_id:pa.enrollment.logical_id,provider_process_incarnation:pa.enrollment.process_incarnation}))
 }
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn read_current_receipt_authority(raft:&ActualRaft,local:GroupPlacementIdentity,claim:BackupAuthorityClaim,
@@ -114,9 +119,11 @@ pub(super) async fn read_current_receipt_authority(raft:&ActualRaft,local:GroupP
      // namespace key can be preflighted before Begin; no generic PUT.
      if kind!=SlotKind::Receipt||slot.sequence!=transfer.highwater.checked_add(1).ok_or_else(||err("archive sequence overflow"))?{return Ok(Err(ReadFailure::PermissionDenied))}
      let key=state_model::receipt_key(g,&route.scope_id,operation).map_err(err)?;let Some(receipt_raw)=view.read(Family::Auxiliary,&key).map_err(err)?else{return Ok(Err(ReadFailure::PermissionDenied))};
-     let receipt=state_model::decode_operation_receipt(&receipt_raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(err)?;let rr=receipt.applied_revision().map_err(err)?;
-     if receipt.operation_id().map_err(err)?!=operation.as_slice()||rr>applied.index||rr>policy.safe_through_revision||receipt.absolute_deadline().map_err(err)?>=policy.safe_before||meta_protocol::receipt_archive_model::safety::terminal_receipt_retain_until(&receipt).map_err(err)?>=policy.safe_before||classify_terminal_receipt(&route.scope_id,&receipt).map_err(err)?!=TerminalReceiptClass::EligibleTerminal{return Ok(Err(ReadFailure::PermissionDenied))}
-     let target=ImmutableObjectTarget{provider:transfer.namespace.provider,scope_sha256:transfer.namespace.scope_sha256,object_key:transfer.next_key(kind).map_err(err)?,size_bytes:i64::try_from(receipt_raw.len()).map_err(err)?,content_sha256:sha(&receipt_raw)};
+     let receipt=state_model::decode_operation_receipt(&receipt_raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(err)?;
+     if receipt.operation_id().map_err(err)?!=operation.as_slice()||
+       !within_terminal_watermark(&receipt,applied.index.min(policy.safe_through_revision),policy.safe_before).map_err(err)?
+       ||classify_terminal_receipt(&route.scope_id,&receipt).map_err(err)?!=TerminalReceiptClass::EligibleTerminal{return Ok(Err(ReadFailure::PermissionDenied))}
+     let target=next_target(&transfer,kind,&receipt_raw)?;
      if target!=slot.target||target.validate(limits.max_object_bytes).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
     }else{
      let Ok(original)=active_slot(&transfer,slot,kind)else{return Ok(Err(ReadFailure::PermissionDenied))};
@@ -154,6 +161,10 @@ pub struct ReceiptIndexPathClaim{
  pub root_route:MetaScopeRoute,pub scope_route:MetaScopeRoute,pub sequence:u64,pub operation:Vec<u8>,pub owner:ArchiveAuthority,pub root_commitment:[u8;32],pub expected_applied:PersistedLogId,
  pub original:ImmutableObjectRef,pub absolute_deadline:InstantValue,pub required_through:InstantValue,pub offset:u64,pub length:u64,pub witness_length:u64,pub witness_sha256:[u8;32],
 }
+fn index_budget(limits:ArchiveLimits)->io::Result<PathReadLimits>{
+ let page=limits.max_object_bytes.min(MAX_PAGE_BYTES as u64);
+ Ok(PathReadLimits{max_page_reads:DEPTH+1,max_total_bytes:(DEPTH as u64+1).checked_mul(page).ok_or_else(||err("receipt index witness byte bound"))?})
+}
 struct ReceiptIndexCut{selected:ReceiptScopeCut,applied:PersistedLogId,budget:PathReadLimits}
 #[allow(clippy::too_many_arguments)]
 async fn index_path_cut(raft:&ActualRaft,claim:ReceiptIndexPathClaim,provider:[u8;32],caller:[u8;32],snapshot:SnapshotLimits,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<ReceiptIndexCut,ReadFailure>{
@@ -164,8 +175,7 @@ async fn index_path_cut(raft:&ActualRaft,claim:ReceiptIndexPathClaim,provider:[u
   let Some(horizon)=context.horizon else{return Ok(Err(ReadFailure::PermissionDenied))};
   if context.root_route!=claim.root_route||context.root_commitment!=claim.root_commitment||!claim.expected_applied.at_or_before(applied)||active.sequence!=claim.sequence||active.operation_id!=claim.operation||active.actor!=claim.owner||
     active.route!=claim.scope_route||!matches!(&active.receipt.phase,SlotPhase::Verified(..))||context.root.count==0||claim.required_through!=horizon||claim.required_through<claim.absolute_deadline||claim.original.validate(context.limits.max_object_bytes).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
-  let page=context.limits.max_object_bytes.min(MAX_PAGE_BYTES as u64);
-  let budget=PathReadLimits{max_page_reads:DEPTH+1,max_total_bytes:(DEPTH as u64+1).checked_mul(page).ok_or_else(||err("receipt index witness byte bound"))?};
+  let budget=index_budget(context.limits)?;
   if claim.witness_length>OriginalReadWitness::maximum_stream_bytes(budget).map_err(err)?{return Ok(Err(ReadFailure::PermissionDenied))}
   Ok(Ok(ReceiptIndexCut{selected:context,applied,budget}))
  }).await?;Ok(cut.value)

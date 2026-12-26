@@ -20,7 +20,7 @@ mod root_actor_apply;
 pub mod root_genesis_apply;
 
 mod snapshot_admin_apply;
-pub use snapshot_admin_apply::{require_current_admin,require_current_scoped_admin,require_qualified_recovery_admin,AdminPreimages};
+pub use snapshot_admin_apply::{observe_scoped_archive_selection,ScopedArchiveSelection,require_current_admin,require_current_scoped_admin,require_qualified_recovery_admin,AdminPreimages};
 
 mod root_backup_apply;
 pub mod scope_recovery_roster_apply;

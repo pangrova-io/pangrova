@@ -59,8 +59,9 @@ pub(super) async fn qualify(
 
     // The exact execution receipt and index were retired earlier in this group.
     // The receipt has enough retention, only its index needs an extension.
-    let (chunk, raw) = &storage.objects[0];
-    let (index, page) = &storage.objects[1];
+    let objects = storage.objects.get().unwrap();
+    let (chunk, raw) = &objects[0];
+    let (index, page) = &objects[1];
     let before = FixedRetentionEvidence::from_provider_observation(
         index,
         now,

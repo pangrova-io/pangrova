@@ -5,6 +5,7 @@ import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.ReadRootSnapshotSlotRequest;
 import org.pangrova.protocol.meta.v1.RootFloorAdvanceAttempt;
 import org.pangrova.protocol.meta.v1.RootScopeRecoveryAttempt;
+import org.pangrova.protocol.meta.v1.RootScopedArchiveAuthority;
 import org.pangrova.protocol.meta.v1.RootSnapshotSlotObservation;
 import org.pangrova.protocol.meta.v1.RootSnapshotSlotVersion;
 
@@ -15,9 +16,16 @@ import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
 
 /** Validate a single ReadIndex observation. These records are never an authorization cache. */
 final class RootSnapshotSlotChecks {
+    static final ByteString WORKER_SCOPE = ByteString.copyFromUtf8("system/worker-registry/v1");
+    static final ByteString EXECUTION_SCOPE = ByteString.copyFromUtf8("system/execution-owner/v1");
     private static final ByteString ZERO = ByteString.copyFrom(new byte[32]);
 
     private RootSnapshotSlotChecks() {}
+
+    static boolean terminalScope(ByteString scope) {
+        return WORKER_SCOPE.equals(scope) || EXECUTION_SCOPE.equals(scope)
+                || SourceBootstrapCodec.SOURCE_SCOPE.equals(scope);
+    }
 
     static void requireObservation(ReadRootSnapshotSlotRequest request, RootSnapshotSlotObservation slot,
             Instant deadline) {
@@ -32,6 +40,23 @@ final class RootSnapshotSlotChecks {
             throw invalid("Snapshot read precedes the root route");
         }
         boolean root = request.getRootRoute().getScopeId().equals(slot.getRoute().getScopeId());
+        boolean selected = request.getIncludeArchiveSelection();
+        if (request.hasIncludeArchiveSelection() != selected
+                || selected != slot.hasScopedArchive() || selected != slot.hasPolicyRecordSha256()) {
+            throw invalid("Missing or unsolicited archive selection");
+        }
+        if (selected) {
+            if (root || !slot.hasRole() || !terminalScope(slot.getRoute().getScopeId())) {
+                throw invalid("Archive selection requires a terminal role");
+            }
+            witness(slot.getScopedArchive(), applied);
+            digest(slot.getPolicyRecordSha256());
+            // ScopeRecoveryQualified.created.index is the route revision.
+            if (Long.compareUnsigned(slot.getScopedArchive().getActivated().getIndex(),
+                    slot.getRoute().getDirectoryRevision()) <= 0) {
+                throw invalid("Scoped archive activation does not follow provisioning");
+            }
+        }
         if (slot.hasCurrent()) {
             var current = slot.getCurrent();
             version(slot, current);
@@ -75,12 +100,17 @@ final class RootSnapshotSlotChecks {
                 if (!ordinary.hasRootOrdinary()) throw invalid("Invalid ordinary root snapshot version");
             } else {
                 if (!ordinary.hasScopedOrdinary()) throw invalid("Missing scoped snapshot witness");
-                var scoped = ordinary.getScopedOrdinary();
-                digest(scoped.getQualificationSha256());
-                digest(scoped.getPolicyConfigSha256());
-                covers(scoped.getActivated(), ordinary.getIssued());
+                // This can be historical, including a revoked or superseded
+                // version. Never use it in place of a fresh selection.
+                witness(ordinary.getScopedOrdinary(), ordinary.getIssued());
             }
         }
+    }
+
+    private static void witness(RootScopedArchiveAuthority witness, RaftLogId cut) {
+        digest(witness.getQualificationSha256());
+        digest(witness.getPolicyConfigSha256());
+        covers(witness.getActivated(), cut);
     }
 
     private static void version(RootSnapshotSlotObservation slot, RootSnapshotSlotVersion version) {

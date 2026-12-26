@@ -57,6 +57,22 @@ their original generation for comparison and cannot authorize a replacement
 replica. An empty slot describes only this observed position. It cannot
 establish that a previous proposal will never commit.
 
+For a live Worker registry, execution owner or source publication scope,
+`readScopedArchiveRoleSlot` requests the activation witness and digest of
+the entire retention policy record at the same applied position. The v1
+`ReadRootSnapshotSlot` request sets `include_archive_selection` to true
+only for an explicit role selection. An ordinary read omits the field.
+The service rejects explicit false and selection on a grant. The client
+rejects a missing or unsolicited pair, including a response from an older
+server that ignored the request.
+
+The root administrator can pass that selection to `issueScopedArchiveRole`
+alongside the current anchor, target and expiry. The write compares the
+ordinary record, live witness and policy before committing. The current and
+pending recovery versions stay independent. If the result is unknown, read
+the slot and reconcile the original attempt before acting. An empty
+observation cannot settle an unknown write.
+
 The source publication path owns a single atomic transition in
 `meta-state-machine::source`. The protocol defines the stable intent,
 canonical encodings and receipt values. Selection pins one generation and
@@ -260,6 +276,21 @@ cold admission and historical reads verify the original receipt source proof
 rather than the read-intent digest. A production Source read or preflight with a nonempty archive
 root obtains the exact current provider proof without caller-supplied
 internal evidence; a missing or unhealthy provider remains unavailable.
+
+The root backup supervisor retires one eligible terminal receipt at a time.
+It selects the committed phase again after each transition. Before either
+the receipt or index upload, the current role and recovery floor must cover
+the full operation deadline, with retention extending beyond it. The
+supervisor reserves provider capacity before committing START. It preserves
+the original ACK immediately. An acknowledged transfer may be verified
+within a shorter remaining window. A transfer with an unknown upload outcome
+stays held and cannot be dispatched again. Retirement checks the immutable
+index path and updates the archive root and hot receipt together.
+
+Cold receipt admission, incoming snapshot installation and root recovery
+receive separate interfaces to the same provider and I/O budget. A session
+opened for one purpose cannot be substituted at another entry point. The
+Raft pool remains available for the reverse authority read.
 
 The Rust MetaServer root recovery backup records preflight, START, one-use
 provider admission, ACK and VERIFY as durable Raft transitions; the only

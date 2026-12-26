@@ -2088,8 +2088,10 @@ file {
     field { name: "grant" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotTarget" oneof_index: 0 json_name: "grant" }
     field { name: "expected_attempt" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootScopeRecoveryAttempt" oneof_index: 1 json_name: "expectedAttempt" }
     field { name: "expected_floor_advance" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootFloorAdvanceAttempt" oneof_index: 1 json_name: "expectedFloorAdvance" }
+    field { name: "include_archive_selection" number: 8 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 2 json_name: "includeArchiveSelection" proto3_optional: true }
     oneof_decl { name: "slot" }
     oneof_decl { name: "expected_pending" }
+    oneof_decl { name: "_include_archive_selection" }
   }
   message_type { name: "RootSnapshotOrdinaryVersion" }
   message_type { name: "RootSnapshotRootOrdinaryVersion" }
@@ -2166,7 +2168,10 @@ file {
     field { name: "current" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotSlotVersion" json_name: "current" }
     field { name: "pending" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotSlotVersion" json_name: "pending" }
     field { name: "ordinary_scoped" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootSnapshotSlotVersion" json_name: "ordinaryScoped" }
+    field { name: "scoped_archive" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RootScopedArchiveAuthority" json_name: "scopedArchive" }
+    field { name: "policy_record_sha256" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 1 json_name: "policyRecordSha256" proto3_optional: true }
     oneof_decl { name: "slot" }
+    oneof_decl { name: "_policy_record_sha256" }
   }
   message_type {
     name: "ReadRootSnapshotSlotResponse"

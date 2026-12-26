@@ -14,7 +14,7 @@ pub struct GroupRecoveryRuntime{
  pub placement:GroupPlacementIdentity,
  pub clock:Arc<dyn crate::state_machine::TrustedReadClock>,
  pub crypto:Arc<rustls::crypto::CryptoProvider>,
- pub authority:Arc<dyn crate::state_machine::SnapshotArchiveAuthority>,
+ pub authority:Arc<dyn crate::state_machine::GroupArchiveAuthority>,
  pub local:crate::state_machine::LocalRootRecoveryIdentity,
  pub recovery_timeout:std::time::Duration,
 }

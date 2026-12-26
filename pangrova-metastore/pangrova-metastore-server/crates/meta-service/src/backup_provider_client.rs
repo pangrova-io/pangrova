@@ -2,7 +2,7 @@
 //! conversion. A current committed provider enrollment is re-resolved
 //! around every call; the endpoint is pinned operator configuration, not
 //! a URI supplied by a request.
-use std::{future::Future,io,sync::Arc,time::Duration};
+use std::{io,sync::Arc,time::Duration};
 use meta_protocol::{rpc as wire,command_model::InstantValue};
 use meta_raft::state_machine::{TrustedReadClock,read_deadline::ReadDeadline};
 use rustls::{RootCertStore,crypto::CryptoProvider};
@@ -14,29 +14,25 @@ const CHUNK:usize=1024*1024;
 const WIRE:usize=CHUNK+CONTROL;
 type Client=wire::meta_backup_provider_service_client::MetaBackupProviderServiceClient<Channel>;
 use meta_protocol::receipt_archive_model::transfer::ProviderIdentity;
-/// The actual root reader must resolve the current committed role/process.
-/// A configured address by itself is never a current role grant.
-pub trait CurrentProviderResolver:Send+Sync+'static{
- fn current(&self,deadline:ReadDeadline)->impl Future<Output=io::Result<ProviderIdentity>>+Send;
-}
 /// One actual root owner and its original current peer network factory.
 /// Follower leadership/descriptor are discovery only. Neither can grant a
 /// provider operation without the current root leader's fresh ReadIndex.
 pub struct RootProviderResolver{
- root:std::sync::Weak<meta_raft::node::RunningGroup>,network:Arc<dyn super::peer::network::RootRecoveryPeerClient>,
- certificate:[u8;32],clock:Arc<dyn TrustedReadClock>,
+ root:std::sync::Weak<meta_raft::node::RunningGroup>,pub(super) network:Arc<dyn super::peer::network::RootRecoveryPeerClient>,
+ pub(super) certificate:[u8;32],pub(super) clock:Arc<dyn TrustedReadClock>,
 }
 impl RootProviderResolver{
- pub fn new(root:Arc<meta_raft::node::RunningGroup>,network:Arc<dyn super::peer::network::RootRecoveryPeerClient>,
+ pub fn new(root:&Arc<meta_raft::node::RunningGroup>,network:Arc<dyn super::peer::network::RootRecoveryPeerClient>,
   certificate:[u8;32],clock:Arc<dyn TrustedReadClock>)->io::Result<Self>{
   if certificate==[0;32]{return Err(invalid())}// The physical snapshot authority retains the provider client; a
   // strong resolver backreference would keep its RocksDB owner alive.
-  Ok(Self{root:Arc::downgrade(&root),network,certificate,clock})
+  Ok(Self{root:Arc::downgrade(root),network,certificate,clock})
  }
-}
-impl CurrentProviderResolver for RootProviderResolver{
+ pub(super) fn root(&self)->io::Result<Arc<meta_raft::node::RunningGroup>>{
+  self.root.upgrade().ok_or_else(||io::Error::other("actual original root provider owner stopped"))
+ }
  async fn current(&self,deadline:ReadDeadline)->io::Result<ProviderIdentity>{
-  let root=self.root.upgrade().ok_or_else(invalid)?;
+  let root=self.root()?;
   let leader=root.observed_leader().await.ok_or_else(invalid)?;
   let p=if leader==root.placement().node_id{
    root.current_backup_provider(self.certificate,deadline,self.clock.clone()).await?.1
@@ -49,35 +45,40 @@ impl CurrentProviderResolver for RootProviderResolver{
   check(self.clock.as_ref(),deadline)?;Ok(p)
  }
 }
-/// Only the actual sealed physical capture or its exact bounded manifest.
-pub(super) enum SealedBackupSource{Manifest(std::io::Cursor<Vec<u8>>),Capture(meta_raft::state_machine::RootRecoveryCapture)}
+/// The sealed capture, its bounded manifest, or the selected terminal
+/// receipt/index bytes released by the original committed START.
+pub(super) enum SealedBackupSource{
+ Manifest(std::io::Cursor<Vec<u8>>),Capture(meta_raft::state_machine::RootRecoveryCapture),
+ Receipt(std::io::Cursor<Vec<u8>>),Index(std::io::Cursor<Vec<u8>>),
+}
 impl std::io::Read for SealedBackupSource{
- fn read(&mut self,out:&mut[u8])->io::Result<usize>{match self{Self::Manifest(v)=>v.read(out),Self::Capture(v)=>v.read(out)}}
+ fn read(&mut self,out:&mut[u8])->io::Result<usize>{match self{Self::Manifest(v)|Self::Receipt(v)|Self::Index(v)=>v.read(out),Self::Capture(v)=>v.read(out)}}
 }
 fn full_id(v:&wire::RaftLogId)->io::Result<(u64,u64,u64)>{Ok((required(v.term)?,required(v.node_id)?,required(v.index)?))}
-struct Settings<R>{endpoint:Endpoint,dns:String,identity:Identity,roots:Arc<RootCertStore>,crypto:Arc<CryptoProvider>,
- resolver:R,clock:Arc<dyn TrustedReadClock>,connect_timeout:Duration,max_object:u64}
-pub struct BackupProviderClient<R>(Arc<Settings<R>>);
-impl<R> Clone for BackupProviderClient<R>{fn clone(&self)->Self{Self(self.0.clone())}}
+struct Settings{endpoint:Endpoint,dns:String,identity:Identity,roots:Arc<RootCertStore>,crypto:Arc<CryptoProvider>,
+ resolver:Arc<RootProviderResolver>,connect_timeout:Duration,max_object:u64}
+#[derive(Clone)]
+pub struct BackupProviderClient(Arc<Settings>);
 fn invalid()->io::Error{io::Error::other("original provider transport rejected or outcome unknown")}
 fn required<T>(v:Option<T>)->io::Result<T>{v.ok_or_else(invalid)}
 fn check(clock:&dyn TrustedReadClock,deadline:ReadDeadline)->io::Result<()>{
  deadline.check(clock.now()?,None).map_err(|_|invalid())
 }
-impl<R:CurrentProviderResolver> BackupProviderClient<R>{
- pub fn new(https:String,dns:String,identity:Identity,roots:Arc<RootCertStore>,crypto:Arc<CryptoProvider>,resolver:R,
-  clock:Arc<dyn TrustedReadClock>,connect_timeout:Duration,max_object:u64)->io::Result<Self>{
+impl BackupProviderClient{
+ pub(super) fn resolver(&self)->&Arc<RootProviderResolver>{&self.0.resolver}
+ pub fn new(https:String,dns:String,identity:Identity,roots:Arc<RootCertStore>,crypto:Arc<CryptoProvider>,resolver:Arc<RootProviderResolver>,
+  connect_timeout:Duration,max_object:u64)->io::Result<Self>{
   let endpoint=Endpoint::from_shared(https).map_err(|_|invalid())?;
   if endpoint.uri().scheme_str()!=Some("https")||endpoint.uri().host()!=Some(&dns)||endpoint.uri().path()!="/"||
    endpoint.uri().query().is_some()||endpoint.uri().authority().is_none_or(|a|a.as_str().contains('@'))||
    roots.is_empty()||connect_timeout.is_zero()||max_object==0{return Err(invalid())}
-  Ok(Self(Arc::new(Settings{endpoint,dns,identity,roots,crypto,resolver,clock,connect_timeout,max_object})))
+  Ok(Self(Arc::new(Settings{endpoint,dns,identity,roots,crypto,resolver,connect_timeout,max_object})))
  }
  async fn current(&self,deadline:ReadDeadline)->io::Result<ProviderIdentity>{
-  check(self.0.clock.as_ref(),deadline)?;
+  check(self.0.resolver.clock.as_ref(),deadline)?;
   let p=self.0.resolver.current(deadline).await?;
   if p.certificate_sha256==[0;32]||p.enrollment_revision==0||p.enrollment_sha256==[0;32]||p.process_sha256==[0;32]{return Err(invalid())}
-  check(self.0.clock.as_ref(),deadline)?;Ok(p)
+  check(self.0.resolver.clock.as_ref(),deadline)?;Ok(p)
  }
  async fn connect(&self,deadline:ReadDeadline)->io::Result<(ProviderIdentity,Client)>{
   let p=self.current(deadline).await?;
@@ -102,7 +103,7 @@ impl<R:CurrentProviderResolver> BackupProviderClient<R>{
    let out=c.preflight_backup_target(req).await.map_err(|_|invalid())?.into_inner();
    let observed=full_id(required(out.observed_applied.as_ref())?)?;
    let sampled=time(required(out.observed_at)?).map_err(|_|invalid())?;let available=time(required(out.default_compliance_through)?).map_err(|_|invalid())?;
-   let now=self.0.clock.now()?;check(self.0.clock.as_ref(),deadline)?;
+   let now=self.0.resolver.clock.now()?;check(self.0.resolver.clock.as_ref(),deadline)?;
    require_default_protection(sampled,available,horizon,now).map_err(|_|invalid())?;
    if out.claim!=input.claim||expected.2>observed.2||(expected.0,expected.1)>(observed.0,observed.1)||(expected.2==observed.2&&expected!=observed){return Err(invalid())}
    self.require_current(&p,deadline).await?;Ok(out)
@@ -118,16 +119,23 @@ impl<R:CurrentProviderResolver> BackupProviderClient<R>{
    use wire::meta_backup_put_frame::Value;use std::io::Read;
    let permit=Arc::new(permit);let producer_permit=permit.clone();
    let claim=required(started.claim.as_ref())?;
-   if !matches!((&source,claim.slot),(SealedBackupSource::Manifest(_),1)|(SealedBackupSource::Capture(_),2)){return Err(invalid())}
    let target=required(claim.target.as_ref())?;
    let size=u64::try_from(required(target.size_bytes)?).map_err(|_|invalid())?;
    let expected:[u8;32]=target.content_sha256.as_slice().try_into().map_err(|_|invalid())?;
    if size==0||size>self.0.max_object||expected==[0;32]||
     time(required(claim.absolute_deadline)?).map_err(|_|invalid())?!=deadline.absolute_deadline(){return Err(invalid())}
+   match (&source,claim.slot){
+    (SealedBackupSource::Manifest(_),1)|(SealedBackupSource::Capture(_),2)
+      if claim.archive_operation_id.is_empty()=>{},
+    (SealedBackupSource::Receipt(v),3)|(SealedBackupSource::Index(v),4)
+      if (1..=128).contains(&claim.archive_operation_id.len())&&v.position()==0
+        &&v.get_ref().len()as u64==size&&<[u8;32]>::from(Sha256::digest(v.get_ref()))==expected=>{},
+    _=>return Err(invalid())
+   }
    let(p,mut c)=self.connect(deadline).await?;
    let (tx,rx)=tokio::sync::mpsc::channel(1);
    let header=started.clone();
-   let clock=self.0.clock.clone();
+   let clock=self.0.resolver.clock.clone();
    let producer=tokio::task::spawn_blocking(move||->io::Result<()>{
     let _permit=producer_permit;
     tx.blocking_send(wire::MetaBackupPutFrame{value:Some(Value::Header(wire::MetaBackupPutHeader{started:Some(header)}))}).map_err(|_|invalid())?;
@@ -167,9 +175,9 @@ impl<R:CurrentProviderResolver> BackupProviderClient<R>{
    let minimum=time(required(input.required_through)?).map_err(|_|invalid())?;
    let observed=time(required(out.observed_at)?).map_err(|_|invalid())?;
    let retained=time(required(out.retained_through)?).map_err(|_|invalid())?;
-   if out.request.as_ref()!=Some(&input)||out.observed_content_sha256!=target.content_sha256||retained<minimum||retained<=observed||observed>self.0.clock.now()?||observed.nano%1000!=0{return Err(invalid())}
+   if out.request.as_ref()!=Some(&input)||out.observed_content_sha256!=target.content_sha256||retained<minimum||retained<=observed||observed>self.0.resolver.clock.now()?||observed.nano%1000!=0{return Err(invalid())}
    self.require_current(&p,deadline).await?;
-   deadline.check(self.0.clock.now()?,None).map_err(|_|invalid())?;Ok(out)
+   deadline.check(self.0.resolver.clock.now()?,None).map_err(|_|invalid())?;Ok(out)
   }).await.map_err(|_|invalid())?
  }
  /// One strictly bounded range and its original immutable retention
@@ -183,8 +191,9 @@ impl<R:CurrentProviderResolver> BackupProviderClient<R>{
   if !matches!((&input.captured_archive_member,witness),(Some(M::CapturedWitness(_)),Some(_))|(Some(M::CapturedCustody(_)),None)){return Err(invalid())}
   self.read_selected(input,witness,None,deadline,None).await
  }
- pub(super) async fn read_coverage_range(&self,input:wire::MetaBackupReadClaim,witness:&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource,deadline:ReadDeadline)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
-  if !matches!(&input.captured_archive_member,Some(wire::meta_backup_read_claim::CapturedArchiveMember::CoverageCurrentWitness(_)))||!input.canonical_snapshot_manifest_sha256.is_empty(){return Err(invalid())}
+ pub(super) async fn read_current_witness_range(&self,input:wire::MetaBackupReadClaim,witness:&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource,deadline:ReadDeadline)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
+  use wire::meta_backup_read_claim::CapturedArchiveMember as M;
+  if !matches!(&input.captured_archive_member,Some(M::CoverageCurrentWitness(_)|M::ReceiptIndexPathWitness(_)))||!input.canonical_snapshot_manifest_sha256.is_empty(){return Err(invalid())}
   self.read_selected(input,Some(witness),None,deadline,None).await
  }
  pub(super) async fn read_receipt_admission_range(&self,input:wire::MetaBackupReadClaim,intent:&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource,witness:&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource,deadline:ReadDeadline,clock:Arc<meta_raft::state_machine::ReceiptAdmissionObservationClock>)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
@@ -194,7 +203,7 @@ impl<R:CurrentProviderResolver> BackupProviderClient<R>{
  async fn read_selected(&self,input:wire::MetaBackupReadClaim,witness:Option<&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource>,intent:Option<&dyn meta_protocol::receipt_archive_model::index_pages::WitnessProofSource>,deadline:ReadDeadline,cold_clock:Option<&dyn TrustedReadClock>)->io::Result<(Vec<u8>,InstantValue,InstantValue)>{
   tokio::time::timeout_at(deadline.monotonic_end(),async{
    use wire::meta_backup_read_frame::Value;
-   let clock=cold_clock.unwrap_or(self.0.clock.as_ref());check(clock,deadline)?;
+   let clock=cold_clock.unwrap_or(self.0.resolver.clock.as_ref());check(clock,deadline)?;
    let length=required(input.length)?;let offset=required(input.offset)?;
    let target=required(required(input.original.as_ref())?.target.as_ref())?;
    let size=u64::try_from(required(target.size_bytes)?).map_err(|_|invalid())?;
