@@ -65,8 +65,8 @@ pub fn stage(view:&ReadView<'_>,generation:u64,command:&TypedCommand,
     limits.validate()?;
     if let TypedCommand::FloorAdvance(c)=command{return super::floor_advance_apply::stage(view,generation,previous_id,applied,c,batch,snapshot_limits);}
     if let TypedCommand::QueryJournal(c)=command{
-      if matches!(&c.intent,meta_protocol::query_journal_command::QueryJournalIntent::QualifyProvider{..}){return super::source_authority_apply::query_journal_apply::stage_pending_qualification(view,generation,previous_id,applied,c,batch,snapshot_limits,provider)}
-      return super::source_authority_apply::query_journal_apply::stage_query_journal(view,generation,previous_id,applied,c,batch,limits,snapshot_limits,provider);
+      if matches!(&c.intent,meta_protocol::query_journal_command::QueryJournalIntent::QualifyProvider{..}){return super::source::journal::stage_pending_qualification(view,generation,previous_id,applied,c,batch,snapshot_limits,provider)}
+      return super::source::journal::stage_query_journal(view,generation,previous_id,applied,c,batch,limits,snapshot_limits,provider);
     }
     if let TypedCommand::ExecutionOwner(c)=command{return super::execution_owner_apply::stage(view,generation,previous_id,applied,c,batch,limits,snapshot_limits);}
     if let TypedCommand::TaskWindow(c)=command{return super::task_window_apply::stage(view,generation,previous_id,applied,c,batch,limits,snapshot_limits);}
@@ -77,7 +77,7 @@ pub fn stage(view:&ReadView<'_>,generation:u64,command:&TypedCommand,
     if let TypedCommand::SnapshotInstallGrant(c)=command{return super::snapshot_admin_apply::stage_grant(view,generation,previous_id,applied,c,batch,snapshot_limits.membership);}
     if let TypedCommand::SnapshotArchiveAdminRole(c)=command{return super::snapshot_admin_apply::stage_role(view,generation,previous_id,applied,c,batch,snapshot_limits.membership);}
     if let TypedCommand::ArchiveControl(c)=command{return super::archive_control_apply::stage_archive_control(view,generation,previous_id,applied,c,batch,limits,snapshot_limits);}
-    if let TypedCommand::SourceAuthority(c)=command{if matches!(&c.intent,meta_protocol::source_publication_model::SourceIntent::QualifyCatalogConfig(_)){return super::source_bootstrap_root_apply::stage_catalog_qualification(view,generation,previous_id,applied,c,batch,snapshot_limits,provider)}return super::source_authority_apply::stage_source_authority(view,generation,previous_id,applied,c,batch,limits,snapshot_limits,provider);}
+    if let TypedCommand::SourceAuthority(c)=command{if matches!(&c.intent,meta_protocol::source_publication_model::SourceIntent::QualifyCatalogConfig(_)){return super::source_bootstrap_root_apply::stage_catalog_qualification(view,generation,previous_id,applied,c,batch,snapshot_limits,provider)}return super::source::stage_source_authority(view,generation,previous_id,applied,c,batch,limits,snapshot_limits,provider);}
     if let TypedCommand::SourceBootstrap(c)=command{return super::source_bootstrap_root_apply::stage(view,generation,previous_id,applied,c,batch,snapshot_limits,provider);}
     if let TypedCommand::RootEmergency(c)=command{return super::root_emergency_apply::stage(view,generation,previous_id,applied,c,batch,snapshot_limits.membership,provider);}
     if let TypedCommand::RootGroup(meta_protocol::group_provision_model::RootGroupCommand::Root(c))=command{return super::root_group_apply::stage(view,generation,previous_id,applied,c,batch,snapshot_limits,provider);}

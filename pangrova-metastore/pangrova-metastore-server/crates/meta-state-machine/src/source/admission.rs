@@ -1,0 +1,916 @@
+use super::*;
+
+/// Same actual source transport, root/registry and original domain
+/// authorization on a strong pinned read. No receipt is disclosed merely
+/// because its operation identifier is known, and no write or actor mint
+/// occurs here. The status RPC owns a separate live absolute deadline.
+pub fn qualify_source_transport(
+    view: &ReadView<'_>,
+    g: u64,
+    applied: meta_protocol::storage_model::PersistedLogId,
+    target: &MetaScopeRoute,
+    intent: &SourceIntent,
+    transport: &meta_protocol::source_transport_model::SourceTransportActor,
+    now: meta_protocol::command_model::InstantValue,
+    membership: meta_protocol::storage_model::PersistedStoredMembership,
+    limits: crate::typed_apply::ApplyLimits,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<bool> {
+    let mut selected = Selected {
+        view,
+        generation: g,
+        previous: applied.index,
+        raw: BTreeMap::new(),
+        bytes: 0,
+        max_records: limits.scan_records.min(MAX_SOURCE_SELECTED_RECORDS),
+        max_bytes: limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES),
+        exhausted: false,
+        membership,
+        applied,
+    };
+    macro_rules! no {
+        () => {
+            return Ok(false)
+        };
+    }
+    let Some((policy, config)) =
+        selected_source_transport(&mut selected, target, intent, transport, now, provider)?
+    else {
+        no!()
+    };
+    // These are the identical original current ACL/coordinator+anchor and
+    // selected signed source worker facts used by the Apply paths.
+    fn owner(
+        execution: &str,
+        id: &str,
+        inc: &str,
+        fence: i64,
+        cert: [u8; 32],
+        rev: u64,
+    ) -> source_publication_model::DdlExecutionOwner {
+        source_publication_model::DdlExecutionOwner {
+            execution_id: execution.into(),
+            owner_id: id.into(),
+            owner_incarnation: inc.into(),
+            fence,
+            coordinator_certificate_sha256: cert,
+            coordinator_enrollment_revision: rev,
+        }
+    }
+    fn require_write(
+        s: &mut Selected<'_, '_>,
+        source: &source_publication_model::SourceIdentity,
+        principal: &str,
+        owner: &source_publication_model::DdlExecutionOwner,
+        target: &MetaScopeRoute,
+        now: meta_protocol::command_model::InstantValue,
+    ) -> io::Result<bool> {
+        if s.ddl_owner(owner, target, now)?.is_none() {
+            return Ok(false);
+        }
+        let Some(acl) = load_acl(s, &source.table.tenant, principal)? else {
+            return Ok(false);
+        };
+        let refs = acl.refs();
+        if acl
+            .view(&refs)
+            .require_insert(principal, &source.table)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        let Some(CatalogCell::Current(c)) = s.catalog(
+            catalog::catalog_current_key(s.generation, &source.table.catalog).map_err(err)?,
+        )?
+        else {
+            return Ok(false);
+        };
+        if c.require_lance_source(
+            &source.table,
+            &source.deployment_incarnation,
+            source.deployment_revision,
+            &source.dataset_uri,
+        )
+        .is_err()
+        {
+            return Ok(false);
+        }
+        let Some(SourceCell::Head(h)) = s.source(
+            source_publication_model::source_head_key(s.generation, source).map_err(err)?,
+        )?
+        else {
+            return Ok(false);
+        };
+        Ok(&h.source == source)
+    }
+    fn require_task_subject(
+        s: &mut Selected<'_, '_>,
+        p: &meta_protocol::source_task_model::OriginalTaskOwner,
+        target: &MetaScopeRoute,
+        now: meta_protocol::command_model::InstantValue,
+    ) -> io::Result<bool> {
+        let Ok(lance) = p.source.lance() else {
+            return Ok(false);
+        };
+        let Some(o) = load_subject(s, p.execution.as_bytes())? else {
+            return Ok(false);
+        };
+        Ok(o.current(target, now)?.require(target, &o.subject).is_ok()
+            && o.subject.principal == p.principal
+            && o.subject.tenant == lance.table.tenant
+            && o.subject.original_query_admission_sha256 == p.query_admission_sha256)
+    }
+    match intent {
+        SourceIntent::Accept(i) => {
+            if !require_write(
+                &mut selected,
+                &i.source,
+                &i.principal,
+                &owner(
+                    &i.execution_id,
+                    &i.owner_id,
+                    &i.owner_incarnation,
+                    i.fence,
+                    i.coordinator_certificate_sha256,
+                    i.coordinator_enrollment_revision,
+                ),
+                target,
+                now,
+            )? {
+                no!()
+            }
+        }
+        SourceIntent::Prepare(i) => {
+            if !require_write(
+                &mut selected,
+                &i.source,
+                &i.principal,
+                &owner(
+                    &i.execution_id,
+                    &i.owner_id,
+                    &i.owner_incarnation,
+                    i.fence,
+                    i.coordinator_certificate_sha256,
+                    i.coordinator_enrollment_revision,
+                ),
+                target,
+                now,
+            )? {
+                no!()
+            }
+        }
+        SourceIntent::Stage(i) => {
+            let w = &i.write;
+            if !require_write(
+                &mut selected,
+                &w.source,
+                &w.principal,
+                &owner(
+                    &w.execution_id,
+                    &w.owner_id,
+                    &w.owner_incarnation,
+                    w.fence,
+                    w.coordinator_certificate_sha256,
+                    w.coordinator_enrollment_revision,
+                ),
+                target,
+                now,
+            )? {
+                no!()
+            }
+            let Some(SourceCell::Head(h)) = selected
+                .source(source_publication_model::source_head_key(g, &w.source).map_err(err)?)?
+            else {
+                no!()
+            };
+            let stable = w.source.stable_scope(&h.schema_sha256).map_err(err)?;
+            let stage = selected.source(
+                source_publication_model::original_stage_key(g, &w.fingerprint).map_err(err)?,
+            )?;
+            let transfer = selected.source(
+                source_publication_model::original_frame_transfer_key(g, &w.fingerprint)
+                    .map_err(err)?,
+            )?;
+            let worker = match &i.action {
+                SourceStageAction::Issue(v) => v.producer.clone(),
+                SourceStageAction::FrameReserve { stage_issue, .. } => stage_issue.producer.clone(),
+                SourceStageAction::FrameStart
+                | SourceStageAction::FrameAck { .. }
+                | SourceStageAction::FrameVerify { .. } => {
+                    let Some(SourceCell::FrameTransfer(t)) = &transfer else {
+                        no!()
+                    };
+                    t.stage_issue.producer.clone()
+                }
+                SourceStageAction::IssueObserver { observer, .. } => observer.observer.clone(),
+                SourceStageAction::ObserveCandidate { .. } => {
+                    let Some(SourceCell::Stage(s)) = &stage else {
+                        no!()
+                    };
+                    let Some(o) = &s.observer else { no!() };
+                    o.observer.clone()
+                }
+                _ => {
+                    let Some(SourceCell::Stage(s)) = &stage else {
+                        no!()
+                    };
+                    s.issue.producer.clone()
+                }
+            };
+            let Some(current) = selected.stage_worker(&worker, stable, target, now, provider)?
+            else {
+                no!()
+            };
+            if current
+                .current(target, now)
+                .require_stable(&worker, stable, i.action.may_enter_io())
+                .is_err()
+            {
+                no!()
+            }
+            let (role, cert, _) = intent.transport_subject();
+            if role == RootActorRole::Worker && cert != worker.certificate_sha256 {
+                no!()
+            }
+        }
+        SourceIntent::Task(i) => {
+            use meta_protocol::source_task_model::SourceTaskAction;
+            let p = &i.plan.authority;
+            let Ok(lance) = p.source.lance() else { no!() };
+            if !require_write(
+                &mut selected,
+                lance,
+                &p.principal,
+                &owner(
+                    &p.execution,
+                    &p.owner,
+                    &p.owner_incarnation,
+                    p.fence,
+                    p.coordinator_certificate_sha256,
+                    p.coordinator_enrollment_revision,
+                ),
+                target,
+                now,
+            )? || !require_task_subject(&mut selected, p, target, now)?
+            {
+                no!()
+            }
+            let worker = match &i.action {
+                SourceTaskAction::Issue { task } => Some((task.worker.clone(), true)),
+                SourceTaskAction::Register { task } => {
+                    if task.require_plan(&i.plan).is_err() {
+                        no!()
+                    }
+                    Some((task.worker.clone(), true))
+                }
+                SourceTaskAction::Finish { task_id, .. } => {
+                    let Some(SourceCell::Task(t)) = selected.source(
+                        source_publication_model::original_task_key(g, &p.execution, task_id)
+                            .map_err(err)?,
+                    )?
+                    else {
+                        no!()
+                    };
+                    Some((t.worker, false))
+                }
+                _ => None,
+            };
+            if let Some((worker, issuing)) = worker {
+                let stable = lance.stable_scope(&p.base_schema_sha256).map_err(err)?;
+                let Some(current) =
+                    selected.stage_worker(&worker, stable, target, now, provider)?
+                else {
+                    no!()
+                };
+                if current
+                    .current(target, now)
+                    .require_stable(&worker, stable, issuing)
+                    .is_err()
+                {
+                    no!()
+                }
+                let (role, cert, _) = intent.transport_subject();
+                if role == RootActorRole::Worker && cert != worker.certificate_sha256 {
+                    no!()
+                }
+            }
+        }
+        SourceIntent::TaskFrame(i) => {
+            let p = &i.owner;
+            let Ok(lance) = p.source.lance() else { no!() };
+            if !require_write(
+                &mut selected,
+                lance,
+                &p.principal,
+                &owner(
+                    &p.execution,
+                    &p.owner,
+                    &p.owner_incarnation,
+                    p.fence,
+                    p.coordinator_certificate_sha256,
+                    p.coordinator_enrollment_revision,
+                ),
+                target,
+                now,
+            )? || !require_task_subject(&mut selected, p, target, now)?
+            {
+                no!()
+            }
+            if selected
+                .qualification(
+                    lance.stable_scope(&p.base_schema_sha256).map_err(err)?,
+                    provider,
+                )?
+                .is_none()
+            {
+                no!()
+            }
+        }
+        SourceIntent::RevokeInsertRestrict(i) => {
+            if selected.ddl_owner(&i.owner, target, now)?.is_none()
+                || !active_tenant_member(&mut selected, &i.table.tenant, &i.actor_principal)?
+            {
+                no!()
+            }
+            let Some(o) = load_subject(&mut selected, i.owner.execution_id.as_bytes())? else {
+                no!()
+            };
+            if o.current(target, now)?.require(target, &o.subject).is_err()
+                || o.subject.principal != i.actor_principal
+                || o.subject.tenant != i.table.tenant
+                || o.subject.commitment().map_err(err)? != i.subject_attestation_sha256
+                || o.subject.statement_sha256
+                    != i.statement_sha256(i.owner.execution_id.as_bytes())
+                        .map_err(err)?
+            {
+                no!()
+            }
+        }
+        SourceIntent::Catalog(i) => {
+            let Some(subject) = exact_catalog_subject(&mut selected, i, &policy)? else {
+                no!()
+            };
+            if let CatalogMutation::Ack {
+                actor,
+                start,
+                revision,
+                draft,
+                ..
+            } = &i.action
+            {
+                let Some(CatalogCell::ConfigTransfer(t)) = selected.catalog(
+                    catalog::catalog_config_transfer_key(g, &draft.projection.name).map_err(err)?,
+                )?
+                else {
+                    no!()
+                };
+                use meta_protocol::source_input_frame::FrameTransferPhase;
+                if !exact_catalog_slot(i, &t, &policy, &config)?
+                    || t.start_actor.as_ref() != Some(actor)
+                    || draft
+                        .target
+                        .require_matches(revision, 4 * 1024 * 1024)
+                        .is_err()
+                    || !matches!(&t.phase,FrameTransferPhase::Started{start_sha256} if start_sha256==start)
+                        && !matches!(&t.phase,FrameTransferPhase::Acknowledged{start_sha256,revision:old}|FrameTransferPhase::Verified{start_sha256,revision:old} if start_sha256==start&&old==revision)
+                {
+                    no!()
+                }
+            } else if !live_catalog_authority(&mut selected, i, &subject, target, now)? {
+                no!()
+            }
+        }
+        SourceIntent::AttestSubject(i) => {
+            let Some(admission) = selected.admission(&i.query_operation_id)? else {
+                no!()
+            };
+            let Some((enrollment, enrollment_revision, root)) =
+                selected.issuer(i.issuer_certificate_sha256)?
+            else {
+                no!()
+            };
+            let current = CurrentSubjectIssuer {
+                route: target,
+                root_route: &root,
+                enrollment: &enrollment,
+                enrollment_revision,
+                original_admission: admission.evidence().map_err(err)?,
+                current_at: now,
+            };
+            if current.require(target, i).is_err()
+                || !active_tenant_member(&mut selected, &i.tenant, &i.principal)?
+            {
+                no!()
+            }
+        }
+        SourceIntent::SqlSession(i) => {
+            let Some((enrollment, enrollment_revision, root)) =
+                selected.issuer(i.actor.issuer_certificate_sha256)?
+            else {
+                no!()
+            };
+            let current = CurrentSessionIssuer {
+                root: &root,
+                route: target,
+                enrollment: &enrollment,
+                enrollment_revision,
+                certificate_sha256: i.actor.issuer_certificate_sha256,
+                authenticated_owner: &i.actor.owner,
+                effective_at: now,
+            };
+            if current
+                .require(
+                    target,
+                    &i.actor.owner,
+                    &i.actor.issuer_certificate_sha256,
+                    i.actor.enrollment_revision,
+                )
+                .is_err()
+                || !active_tenant_member(
+                    &mut selected,
+                    &i.actor.owner.tenant,
+                    &i.actor.owner.principal,
+                )?
+            {
+                no!()
+            }
+        }
+        SourceIntent::FreezeQuery(i) => {
+            if !live_query_issuer(&mut selected, i, target, now)? {
+                no!()
+            }
+        }
+        SourceIntent::Qualify(i) => {
+            let Some(SourceCell::Head(h)) = selected
+                .source(source_publication_model::source_head_key(g, &i.source).map_err(err)?)?
+            else {
+                no!()
+            };
+            if h.source != i.source
+                || h.schema_sha256 != i.physical_schema_sha256
+                || i.verify(&policy, provider).is_err()
+            {
+                no!()
+            }
+            let Some(CatalogCell::Current(c)) = selected
+                .catalog(catalog::catalog_current_key(g, &i.source.table.catalog).map_err(err)?)?
+            else {
+                no!()
+            };
+            if c.require_lance_source(
+                &i.source.table,
+                &i.source.deployment_incarnation,
+                i.source.deployment_revision,
+                &i.source.dataset_uri,
+            )
+            .is_err()
+            {
+                no!()
+            }
+        }
+        SourceIntent::ManagedIcebergCatalog(i) => {
+            if !iceberg::authorize(&mut selected, i, target, now)? {
+                no!()
+            }
+        }
+        // Dedicated pending root-admin entry is not an ordinary status/prepare.
+        SourceIntent::ManagedFormat(i) => {
+            if format::select(&mut selected, i, target, now)?.is_none() {
+                no!()
+            }
+        }
+        SourceIntent::FileSpace(_) | SourceIntent::StorageProfile(_) => {
+            if !file::require_authority(&mut selected, target, now, intent)? {
+                no!()
+            }
+        }
+        SourceIntent::QualifyCatalogConfig(_) => no!(),
+        SourceIntent::QualifyNativeProofPolicy(i) => {
+            let _signature_only =
+                policy::verify_signature_cut(&mut selected, i, target, now, provider)?;
+            no!()
+        }
+    }
+    Ok(!selected.exhausted)
+}
+
+/// Exact original task-selection verification outside replicated apply. Raw
+/// canonical TaskRequest, TaskAdmissionSealRequest and unissued WriteOutputBinding
+/// bytes are accepted only after every current original source, ACL, catalog,
+/// admission, subject, execution anchor, qualification and Worker check passes.
+/// The derived plan/task enter the existing deterministic registration action.
+pub fn prepare_original_task_selection(
+    view: &ReadView<'_>,
+    g: u64,
+    applied: meta_protocol::storage_model::PersistedLogId,
+    route: &MetaScopeRoute,
+    transport: &meta_protocol::source_transport_model::SourceTransportActor,
+    request: &meta_protocol::source_task_model::OriginalTaskSelectionRequest,
+    now: meta_protocol::command_model::InstantValue,
+    membership: meta_protocol::storage_model::PersistedStoredMembership,
+    limits: crate::typed_apply::ApplyLimits,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<
+    Option<(
+        meta_protocol::source_task_model::OriginalSourceTaskPlan,
+        meta_protocol::source_task_model::OriginalSourceTask,
+    )>,
+> {
+    use meta_protocol::original_v2::pangrova::protocol::v2::write_output_binding::Binding;
+    use meta_protocol::source_acl_model::TableIdentity;
+    use meta_protocol::source_publication_model::SourceIdentity;
+    use meta_protocol::source_task_model::{
+        CurrentSourceTask, OriginalSourceTaskPlan, OriginalTaskOwner, OriginalTaskSource,
+        TaskFrameRole,
+    };
+    use meta_protocol::worker_model::{
+        WorkerIdentity, WorkerLeaseRecord, WorkerRegistrationRecord,
+    };
+    use sha2::Digest;
+    macro_rules! no {
+        () => {
+            return Ok(None)
+        };
+    }
+    if request.validate_selector().is_err() {
+        no!()
+    }
+    let Some((raw_request, raw_seal, raw_write)) =
+        meta_protocol::source_task_model::decode_canonical_original_task_frames(
+            request.raw_request.as_slice(),
+            request.raw_seal.as_slice(),
+            request.raw_write_binding.as_slice(),
+        )
+        .map_err(|_| err("noncanonical original task request bytes"))?
+    else {
+        no!()
+    };
+    let Some(attempt) = raw_request.attempt.as_ref() else {
+        no!()
+    };
+    if attempt.query_or_job_id != request.execution_id || attempt.task_id != request.task_id {
+        no!()
+    }
+    if raw_seal.attempt.as_ref() != Some(attempt)
+        || raw_seal.deadline_epoch_ms != raw_request.deadline_epoch_ms
+    {
+        no!()
+    }
+    let now_ms = i128::from(now.epoch_second) * 1000 + i128::from(now.nano / 1_000_000);
+    if raw_request.deadline_epoch_ms == 0 || i128::from(raw_request.deadline_epoch_ms) <= now_ms {
+        no!()
+    }
+    let Some(owner) = attempt.execution_owner.as_ref() else {
+        no!()
+    };
+    if owner.owner_id.is_empty()
+        || owner.owner_incarnation.is_empty()
+        || owner.fencing_token == 0
+        || owner.fencing_token > i64::MAX as u64
+    {
+        no!()
+    }
+    let Some(worker_identity) = attempt.worker_execution_identity.as_ref() else {
+        no!()
+    };
+    let Some(sec) = raw_request.security.as_ref() else {
+        no!()
+    };
+    if sec.tenant_id.is_empty() || sec.principal.is_empty() {
+        no!()
+    }
+    let Some(write) = raw_request
+        .execution_options
+        .as_ref()
+        .and_then(|e| e.write.as_ref())
+    else {
+        no!()
+    };
+    if write.write_mode != "INSERT" || write.target_table.is_empty() {
+        no!()
+    }
+    let Some(bound) = write
+        .output_binding
+        .as_ref()
+        .and_then(|b| b.binding.as_ref())
+    else {
+        no!()
+    };
+    let Binding::Lance(bound) = bound else { no!() };
+    let Some(original) = raw_write.binding.as_ref() else {
+        no!()
+    };
+    let Binding::Lance(original) = original else {
+        no!()
+    };
+    if original.original_input_task.is_some()
+        || original.ordinary_file.is_some()
+        || !original.ordinary_file_vectors.is_empty()
+    {
+        no!()
+    }
+    let Some(base) = original.base_snapshot.as_ref() else {
+        no!()
+    };
+    let Some(catalog_ref) = original.catalog.as_ref() else {
+        no!()
+    };
+    if base.exact_revision_scope_sha256.len() != 32
+        || base.table_id.is_empty()
+        || base.dataset_uri.is_empty()
+        || base.table_generation == 0
+        || catalog_ref.catalog_incarnation_id.is_empty()
+        || catalog_ref.catalog_revision == 0
+    {
+        no!()
+    }
+    let Some(allocation) = original.original_input_allocation.as_ref() else {
+        no!()
+    };
+    if bound.original_input_task.is_none() {
+        no!()
+    }
+    let mut target_parts = write.target_table.split('.');
+    let (Some(catalog_name), Some(schema_name), Some(table_name), None) = (
+        target_parts.next(),
+        target_parts.next(),
+        target_parts.next(),
+        target_parts.next(),
+    ) else {
+        no!()
+    };
+    if catalog_name.is_empty()
+        || schema_name.is_empty()
+        || table_name.is_empty()
+        || catalog_ref.catalog_name != catalog_name
+    {
+        no!()
+    }
+    let exact_storage: [u8; 32] = base
+        .exact_revision_scope_sha256
+        .as_slice()
+        .try_into()
+        .map_err(|_| err("exact source scope digest length"))?;
+    let source = SourceIdentity {
+        table: TableIdentity {
+            tenant: sec.tenant_id.clone(),
+            catalog: catalog_name.to_owned(),
+            schema: schema_name.to_owned(),
+            table: table_name.to_owned(),
+        },
+        table_id: base.table_id.clone(),
+        dataset_uri: base.dataset_uri.clone(),
+        generation: base.table_generation,
+        deployment_incarnation: catalog_ref.catalog_incarnation_id.clone(),
+        deployment_revision: catalog_ref.catalog_revision,
+        exact_storage_scope_sha256: exact_storage,
+    };
+    let mut selected = Selected {
+        view,
+        generation: g,
+        previous: applied.index,
+        raw: BTreeMap::new(),
+        bytes: 0,
+        max_records: limits.scan_records.min(MAX_SOURCE_SELECTED_RECORDS),
+        max_bytes: limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES),
+        exhausted: false,
+        membership,
+        applied,
+    };
+    let Some(SourceCell::Head(head)) =
+        selected.source(source_publication_model::source_head_key(g, &source).map_err(err)?)?
+    else {
+        no!()
+    };
+    if head.source != source || head.accepted.is_none() {
+        no!()
+    }
+    let Some((execution_route, _)) =
+        selected.active_route(meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE)?
+    else {
+        no!()
+    };
+    let Some(anchor) = selected.original_execution_anchor(
+        &request.execution_id,
+        &owner.owner_id,
+        &owner.owner_incarnation,
+        owner.fencing_token as i64,
+    )?
+    else {
+        no!()
+    };
+    let Some(acl) = load_acl(&mut selected, &source.table.tenant, &sec.principal)? else {
+        no!()
+    };
+    let refs = acl.refs();
+    let current_acl = acl.view(&refs);
+    if current_acl
+        .require_insert(&sec.principal, &source.table)
+        .is_err()
+    {
+        no!()
+    }
+    if !selected.coordinator_owner(
+        transport.certificate_sha256,
+        transport.enrollment_revision,
+        &owner.owner_id,
+        &owner.owner_incarnation,
+        route,
+        now,
+    )? {
+        no!()
+    }
+    let Some(CatalogCell::Current(catalog)) =
+        selected.catalog(catalog::catalog_current_key(g, &source.table.catalog).map_err(err)?)?
+    else {
+        no!()
+    };
+    let Some(admission) = selected.admission(request.execution_id.as_bytes())? else {
+        no!()
+    };
+    let Some(subject) = load_subject(&mut selected, request.execution_id.as_bytes())? else {
+        no!()
+    };
+    let issuer = subject.current(route, now)?;
+    if issuer.require(route, &subject.subject).is_err()
+        || subject.subject.tenant != source.table.tenant
+        || subject.subject.principal != sec.principal
+    {
+        no!()
+    }
+    let stable = source.stable_scope(&head.schema_sha256).map_err(err)?;
+    let worker_identity = WorkerIdentity {
+        worker_id: request.worker_id.clone(),
+        admission_domain_id: worker_identity.admission_domain_id.clone(),
+        incarnation_id: worker_identity.incarnation_id.clone(),
+    };
+    if worker_identity.worker_id.is_empty()
+        || worker_identity.admission_domain_id.is_empty()
+        || worker_identity.incarnation_id.is_empty()
+    {
+        no!()
+    }
+    let Some(registration_raw) = selected.get(
+        worker_model::registration_key(g, WORKER_REGISTRY_SCOPE, &worker_identity).map_err(err)?,
+    )?
+    else {
+        no!()
+    };
+    let registration = WorkerRegistrationRecord::decode(&registration_raw).map_err(err)?;
+    let Some(lease_raw) = selected
+        .get(worker_model::lease_key(g, WORKER_REGISTRY_SCOPE, &worker_identity).map_err(err)?)?
+    else {
+        no!()
+    };
+    let lease = WorkerLeaseRecord::decode(&lease_raw).map_err(err)?;
+    let member = WorkerMember::join_records(registration, lease).map_err(err)?;
+    if member.registration.identity != worker_identity {
+        no!()
+    }
+    let Some(process_raw) = selected.get(
+        root_directory_model::RootActorProcess::worker_identity_key(g, &worker_identity)
+            .map_err(err)?,
+    )?
+    else {
+        no!()
+    };
+    let (process_revision, process) = RootActorProcess::decode(&process_raw).map_err(err)?;
+    prior(process_revision, selected.previous)?;
+    let Some(actor_raw) = selected.get(
+        root_directory_model::actor_enrollment_key(g, process.certificate_sha256).map_err(err)?,
+    )?
+    else {
+        no!()
+    };
+    let (enrollment_revision, enrollment) = RootActorEnrollment::decode(&actor_raw).map_err(err)?;
+    if !selected.actor_process(&enrollment, enrollment_revision)? {
+        no!()
+    }
+    let worker = StageWorker {
+        fence: member.fence.clone(),
+        certificate_sha256: process.certificate_sha256,
+        enrollment_revision,
+        registration_revision: member.registration_revision,
+    };
+    let Some(selected_worker) = selected.stage_worker(&worker, stable, route, now, provider)?
+    else {
+        no!()
+    };
+    let qualification = selected_worker.qualification.clone();
+    let logical_target = meta_protocol::immutable_root_ref::ImmutableObjectTarget {
+        provider: request.write_binding_frame.provider,
+        scope_sha256: request.write_binding_frame.scope_sha256,
+        object_key: request.write_binding_frame.object_key.clone(),
+        size_bytes: request.write_binding_frame.size_bytes,
+        content_sha256: request.write_binding_frame.content_sha256,
+    };
+    qualification
+        .frame_provider
+        .require_task_target(
+            &OriginalTaskOwner {
+                source: OriginalTaskSource::Lance(source.clone()),
+                execution_scope: meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE
+                    .to_vec(),
+                execution: request.execution_id.clone(),
+                principal: sec.principal.clone(),
+                owner: owner.owner_id.clone(),
+                owner_incarnation: owner.owner_incarnation.clone(),
+                fence: owner.fencing_token as i64,
+                coordinator_certificate_sha256: transport.certificate_sha256,
+                coordinator_enrollment_revision: transport.enrollment_revision,
+                query_admission_sha256: admission.commitment().map_err(err)?,
+                authorization_receipt_sha256: request.authorization_receipt_sha256,
+                base_head_revision: head.head_revision,
+                base_version: head.version,
+                base_schema_sha256: head.schema_sha256,
+            },
+            &TaskFrameRole::Logical,
+            &logical_target,
+        )
+        .map_err(|_| err("logical source frame differs from qualification policy"))?;
+    let request_role = TaskFrameRole::Request {
+        stage: attempt.stage_id,
+        partition: attempt.partition_id,
+        task: attempt.task_id.clone(),
+    };
+    let request_target = meta_protocol::immutable_root_ref::ImmutableObjectTarget {
+        provider: request.request_frame.provider,
+        scope_sha256: request.request_frame.scope_sha256,
+        object_key: request.request_frame.object_key.clone(),
+        size_bytes: request.request_frame.size_bytes,
+        content_sha256: request.request_frame.content_sha256,
+    };
+    let authority = OriginalTaskOwner {
+        source: OriginalTaskSource::Lance(source.clone()),
+        execution_scope: meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE.to_vec(),
+        execution: request.execution_id.clone(),
+        principal: sec.principal.clone(),
+        owner: owner.owner_id.clone(),
+        owner_incarnation: owner.owner_incarnation.clone(),
+        fence: owner.fencing_token as i64,
+        coordinator_certificate_sha256: transport.certificate_sha256,
+        coordinator_enrollment_revision: transport.enrollment_revision,
+        query_admission_sha256: admission.commitment().map_err(err)?,
+        authorization_receipt_sha256: request.authorization_receipt_sha256,
+        base_head_revision: head.head_revision,
+        base_version: head.version,
+        base_schema_sha256: head.schema_sha256,
+    };
+    qualification
+        .frame_provider
+        .require_task_target(&authority, &request_role, &request_target)
+        .map_err(|_| err("request source frame differs from qualification policy"))?;
+    if !request
+        .partitions
+        .contains(&(attempt.stage_id, attempt.partition_id))
+    {
+        no!()
+    }
+    let logical_allocation_sha256: [u8; 32] = sha2::Sha256::digest(
+        meta_protocol::source_task_model::encode_original_arrow_input_allocation(allocation),
+    )
+    .into();
+    let plan = OriginalSourceTaskPlan {
+        authority,
+        logical_allocation_sha256,
+        original_write_binding: request.write_binding_frame.clone(),
+        partitions: request.partitions.clone(),
+    };
+    let current = CurrentSourceTask {
+        head: &head,
+        route,
+        execution_route: &execution_route,
+        acl: current_acl,
+        catalog: &catalog,
+        anchor: &anchor,
+        admission: &admission,
+        current_at: now,
+        coordinator_certificate_sha256: transport.certificate_sha256,
+        coordinator_enrollment_revision: transport.enrollment_revision,
+    };
+    let selected_worker_view = selected_worker.current(route, now);
+    let task = meta_protocol::source_task_model::verify_original_task_issue(
+        &plan,
+        &current,
+        &selected_worker_view,
+        worker,
+        request.request_frame.clone(),
+        &request.raw_request,
+        &request.raw_seal,
+        &request.raw_write_binding,
+    )
+    .map_err(|_| err("original task selection differs from verified request"))?;
+    if task.execution != request.execution_id
+        || task.task_id != request.task_id
+        || task.stage < 0
+        || task.partition < 0
+        || task.require_plan(&plan).is_err()
+    {
+        no!()
+    }
+    let seal_sha: [u8; 32] = sha2::Sha256::digest(&request.raw_seal).into();
+    if task.exact_request != request.request_frame || task.admission_seal_sha256 != seal_sha {
+        no!()
+    }
+    Ok(Some((plan, task)))
+}

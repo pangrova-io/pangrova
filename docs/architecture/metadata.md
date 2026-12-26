@@ -50,6 +50,16 @@ their original generation for comparison and cannot authorize a replacement
 replica. An empty slot describes only this observed position. It cannot
 establish that a previous proposal will never commit.
 
+The source publication path owns a single atomic transition in
+`meta-state-machine::source`. The protocol defines the stable intent,
+canonical encodings and receipt values. Selection pins one generation and
+records the exact preimages used by authorization, including absent keys.
+The write, task, session and catalog planners check current authority before
+receipt admission. A replay returns the original outcome without starting
+external work. For a new operation the state machine checks recovery coverage
+where required and stages all changes, quota deltas, watch records and the
+receipt in the same storage batch. A storage fault aborts the operation.
+
 For example, an execution request enters `meta-service::execution`. The shared
 codec validates required fields, route epochs and timestamps. Transport identity
 comes from the verified TLS connection. The service selects an owned group and

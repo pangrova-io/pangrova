@@ -1,6 +1,6 @@
 //! FILE namespace and immutable storage-profile selection on one pinned view.
 //! Mutation planning supplies its existing preimage collector for point reads.
-use crate::source_authority_apply::{SOURCE_PAGE_BYTES, SOURCE_PAGE_RECORDS};
+use crate::source::{SOURCE_PAGE_BYTES, SOURCE_PAGE_RECORDS};
 use meta_protocol::{
     source_file_model::{
         file_registry_prefix, file_space_key, file_space_name_key, storage_profile_current_key,

@@ -1,0 +1,172 @@
+use super::*;
+
+#[test]
+fn original_reserve_precedes_selected_independent_stage_and_is_exactly_replayable() {
+    use meta_protocol::source_prepare_model::{
+        CurrentSourcePrepare, OriginalQualifiedStageSeal, SourcePrepareAction, SourcePrepareIntent,
+    };
+    let auth = OriginalSecurity::new();
+    let roles = [&auth.writer_grants];
+    let mut original = OriginalSource::new();
+    let mut base = original.reservation.candidate.clone();
+    base.membership_id = [50; 32];
+    base.manifest_relative_path =
+        format!("_pangrova/prepared/{}.manifest", hex(&base.membership_id));
+    base.manifest.object_key = format!("events/{}", base.manifest_relative_path);
+    base.extent_pack.object_key = format!(
+        "events/_pangrova/blob-extents/{}/{}.bin",
+        hex(&base.membership_id),
+        hex(&base.extent_pack.content_sha256)
+    );
+    original.head.version = 1;
+    original.head.rows = base.rows;
+    original.head.accepted = Some(base);
+    original.head.head_revision = 2;
+    let mut candidate = original.reservation.candidate.clone();
+    candidate.version = 2;
+    candidate.rows = 4;
+    candidate.parent_pack_sha256 = Some(
+        original
+            .head
+            .accepted
+            .as_ref()
+            .unwrap()
+            .extent_pack
+            .content_sha256,
+    );
+    candidate.extent_member_count += 1;
+    candidate.extent_data_bytes += 32;
+    let route = route();
+    let intent = SourcePrepareIntent {
+        source: original.head.source.clone(),
+        execution_scope_id: execution_route().scope_id,
+        execution_id: "write".into(),
+        principal: "writer".into(),
+        owner_id: "coord".into(),
+        owner_incarnation: "inc".into(),
+        fence: 3,
+        coordinator_certificate_sha256: [25; 32],
+        coordinator_enrollment_revision: 1,
+        fingerprint: original.journal.fingerprint,
+        expected_base_head_revision: 2,
+        expected_base_version: 1,
+        exact_elected_journal_sha256: original.journal.commitment().unwrap(),
+        action: SourcePrepareAction::Allocate,
+    };
+    let cmd = command(
+        SourceIntent::Prepare(intent.clone()),
+        &intent.operation_id().unwrap(),
+    );
+    assert_eq!(
+        SourceAuthorityCommand::decode_payload(
+            &cmd.encode_payload(MAX_SOURCE_COMMAND_BYTES).unwrap(),
+            1,
+            MAX_SOURCE_COMMAND_BYTES
+        )
+        .unwrap(),
+        cmd
+    );
+    let current = CurrentSourcePrepare {
+        route: &route,
+        execution_route: &original.execution_route,
+        effective_at: at(10),
+        acl: auth.writer_acl(&roles),
+        anchor: &original.anchor,
+        catalog: &original.catalog,
+        head: &original.head,
+        journal: &original.journal,
+        allocation: None,
+        sealed: None,
+        selected_stage: None,
+        coordinator_certificate_sha256: [25; 32],
+        coordinator_enrollment_revision: 1,
+    };
+    let (allocated, receipt) = plan_prepare(&cmd, &current, None, 10, 1).unwrap();
+    let SourceCell::Allocated(allocation) = &allocated[0] else {
+        panic!("allocation required")
+    };
+    assert_eq!(
+        SourceCell::decode(&allocated[0].encode(10).unwrap())
+            .unwrap()
+            .1,
+        allocated[0]
+    );
+    let retained = CurrentSourcePrepare {
+        allocation: Some(allocation),
+        ..current
+    };
+    assert!(
+        plan_prepare(&cmd, &retained, Some(&receipt), 11, 1)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    let stage = OriginalQualifiedStageSeal {
+        allocation_sha256: allocation.commitment().unwrap(),
+        source: allocation.source.clone(),
+        execution_id: allocation.execution_id.clone(),
+        fingerprint: allocation.fingerprint,
+        candidate,
+        elected_objects_sha256: [31; 32],
+        original_preparation_sha256: [32; 32],
+        original_stage_request_sha256: [33; 32],
+        original_verified_retirement_sha256: [34; 32],
+        original_candidate_observation_sha256: [35; 32],
+        delta_rows: 2,
+        delta_data_objects: 1,
+        delta_data_bytes: 32,
+        producer_worker_id: "worker-a".into(),
+        observer_worker_id: "worker-b".into(),
+    };
+    let seal_intent = SourcePrepareIntent {
+        action: SourcePrepareAction::Seal {
+            selected_stage_sha256: stage.commitment().unwrap(),
+        },
+        ..intent
+    };
+    let seal_cmd = command(
+        SourceIntent::Prepare(seal_intent.clone()),
+        &seal_intent.operation_id().unwrap(),
+    );
+    assert!(plan_prepare(&seal_cmd, &retained, None, 12, 1).is_err()); // no selected receipt, no seal
+    let mut wrong = stage.clone();
+    wrong.observer_worker_id = wrong.producer_worker_id.clone();
+    assert!(wrong.commitment().is_err());
+    let observed = CurrentSourcePrepare {
+        selected_stage: Some(&stage),
+        ..retained
+    };
+    let (prepared, seal_receipt) = plan_prepare(&seal_cmd, &observed, None, 12, 1).unwrap();
+    let SourceCell::Reservation(sealed) = &prepared[0] else {
+        panic!("sealed reservation required")
+    };
+    assert_eq!(
+        sealed.original_allocation_sha256,
+        allocation.commitment().unwrap()
+    );
+    assert_eq!(allocated[0].key(1).unwrap(), prepared[0].key(1).unwrap());
+    let committed = CurrentSourcePrepare {
+        allocation: None,
+        sealed: Some(sealed),
+        ..observed
+    };
+    assert!(
+        plan_prepare(&seal_cmd, &committed, Some(&seal_receipt), 13, 1)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    let denied = OriginalSecurity {
+        writer_grants: RoleGrants {
+            role: "writer-role".into(),
+            grants: Vec::new(),
+        },
+        ..OriginalSecurity::new()
+    };
+    let denied_roles = [&denied.writer_grants];
+    let revoked = CurrentSourcePrepare {
+        acl: denied.writer_acl(&denied_roles),
+        ..committed
+    };
+    assert!(plan_prepare(&seal_cmd, &revoked, Some(&seal_receipt), 13, 1).is_err());
+}

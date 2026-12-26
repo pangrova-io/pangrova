@@ -229,6 +229,12 @@ impl CurrentSourceTask<'_>{
  }
 }
 
+/// The same canonical v2 bytes are hashed at issue, selection and completion.
+#[cfg(feature="capability-ingress")]
+pub fn canonical_attempt(attempt: &crate::original_v2::pangrova::protocol::v2::TaskAttemptId) -> Vec<u8> {
+    prost::Message::encode_to_vec(attempt)
+}
+
 /// Compare the exact original admitted attempt bytes with current selected Worker and owner.
 #[cfg(feature="capability-ingress")]
 pub fn require_selected_worker_attempt(raw:&[u8],task:&OriginalSourceTask,plan:&OriginalSourceTaskPlan,epoch:u64)->Result<(),CodecError>{
@@ -236,7 +242,7 @@ pub fn require_selected_worker_attempt(raw:&[u8],task:&OriginalSourceTask,plan:&
  use prost::Message;
  if raw.is_empty()||raw.len()>2048||sha(raw)!=task.attempt_sha256{return Err(CodecError::Inconsistent)}
  let v=TaskAttemptId::decode(raw).map_err(|_|CodecError::NonCanonical)?;
- if v.encode_to_vec()!=raw{return Err(CodecError::NonCanonical)}
+ if canonical_attempt(&v)!=raw{return Err(CodecError::NonCanonical)}
  let p=&plan.authority;let owner=v.execution_owner.as_ref().ok_or(CodecError::Inconsistent)?;let worker=v.worker_execution_identity.as_ref().ok_or(CodecError::Inconsistent)?;
  if v.query_or_job_id!=task.execution||v.task_id!=task.task_id||v.stage_id!=task.stage||v.partition_id!=task.partition||v.control_epoch!=epoch||v.plan_epoch==0||v.fencing_token==0
   ||owner.owner_id!=p.owner||owner.owner_incarnation!=p.owner_incarnation||owner.fencing_token!=p.fence as u64
@@ -294,7 +300,7 @@ pub fn verify_original_task_issue(
  let base=original.base_snapshot.as_ref().ok_or(CodecError::Inconsistent)?;
  let catalog=original.catalog.as_ref().ok_or(CodecError::Inconsistent)?;
  let accepted=current.head.accepted.as_ref().ok_or(CodecError::Inconsistent)?;
- let attempt_sha=sha(&attempt.encode_to_vec());let issued_sha=sha(&issued.encode_to_vec());
+ let attempt_sha=sha(&canonical_attempt(attempt));let issued_sha=sha(&issued.encode_to_vec());
  let prefix=format!("{}/attempt-{}",original.allocation_staging_prefix,crate::source_publication_model::hex(&attempt_sha));
  let root=format!("{}/{}/original-arrow",original.dataset_uri,prefix);
  let expected_table=format!("{}.{}.{}",lance.table.catalog,lance.table.schema,lance.table.table);
@@ -369,7 +375,7 @@ pub fn verify_original_task_terminal(
  if report.attempt.as_ref()!=Some(attempt)||report.state!=4||report.error.is_some()||report.report_origin!=1||
   report.execution_drain_state!=1||report.coverage.as_ref().is_none_or(|c|c.completion_state!=1)||report.native_task_stats.is_none()||
   report.output_manifest_checksum.as_ref().is_none_or(|c|c.algorithm!=1||c.digest!=winner.content_sha256)||
-  sha(&attempt.encode_to_vec())!=task.attempt_sha256{return Err(CodecError::Inconsistent)}
+  sha(&canonical_attempt(attempt))!=task.attempt_sha256{return Err(CodecError::Inconsistent)}
  let Some(Binding::Lance(bound))=request.execution_options.as_ref().and_then(|e|e.write.as_ref()).and_then(|w|w.output_binding.as_ref()).and_then(|b|b.binding.as_ref())else{return Err(CodecError::Inconsistent)};
  let alloc=bound.original_input_allocation.as_ref().ok_or(CodecError::Inconsistent)?;
  let issued=bound.original_input_task.as_ref().ok_or(CodecError::Inconsistent)?;
@@ -462,7 +468,7 @@ fn verified_task_frame(owner:&OriginalTaskOwner,role:&TaskFrameRole,qualificatio
   phase:FrameTransferPhase::Verified{start_sha256:digest.finalize().into(),revision:revision.clone()}})
 }
 impl SourceTaskIntent{
- pub(crate) fn require_registration_authority(&self,c:&CurrentTaskRegistration<'_>)->Result<(),CodecError>{
+ pub fn require_registration_authority(&self,c:&CurrentTaskRegistration<'_>)->Result<(),CodecError>{
   self.append(&mut Vec::new())?;c.current.require(&self.plan)?;
   let SourceTaskAction::Register{task}=&self.action else{return Err(CodecError::Kind)};
   if self.accepted_actor_certificate_sha256!=self.plan.coordinator_certificate_sha256||task.terminal.is_some(){return Err(CodecError::Inconsistent)}

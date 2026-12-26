@@ -67,6 +67,14 @@ impl std::fmt::Debug for ImmutableObjectRef {
     }
 }
 impl ImmutableObjectRef {
+    /// Consume exactly one canonical object frame, rejecting a trailing suffix.
+    pub fn decode(bytes: &[u8], max_object_bytes: u64) -> Result<Self, CodecError> {
+        let mut cursor = Cursor::new(bytes);
+        let value = Self::read(&mut cursor, max_object_bytes)?;
+        cursor.finish()?;
+        Ok(value)
+    }
+
     pub fn validate(&self,max_object_bytes:u64)->Result<(),CodecError>{self.validate_min(max_object_bytes,1)}
     pub(crate) fn validate_native_slot(&self,max_object_bytes:u64)->Result<(),CodecError>{self.validate_min(max_object_bytes,0)}
     fn validate_min(&self, max_object_bytes: u64, minimum:i64) -> Result<(), CodecError> {
@@ -124,6 +132,14 @@ impl std::fmt::Debug for ImmutableObjectTarget {
     }
 }
 impl ImmutableObjectTarget {
+    /// Consume exactly one canonical object frame, rejecting a trailing suffix.
+    pub fn decode(bytes: &[u8], max_object_bytes: u64) -> Result<Self, CodecError> {
+        let mut cursor = Cursor::new(bytes);
+        let value = Self::read(&mut cursor, max_object_bytes)?;
+        cursor.finish()?;
+        Ok(value)
+    }
+
     pub fn validate(&self,max_object_bytes:u64)->Result<(),CodecError>{self.validate_min(max_object_bytes,1)}
     pub(crate) fn validate_native_slot(&self,max_object_bytes:u64)->Result<(),CodecError>{self.validate_min(max_object_bytes,0)}
     fn validate_min(&self, max_object_bytes: u64, minimum:i64) -> Result<(), CodecError> {

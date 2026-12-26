@@ -1,0 +1,1016 @@
+use super::*;
+use meta_protocol::{
+    command_model::InstantValue,
+    coordinator_model::{
+        CoordinatorEnrollment, CoordinatorIdentity, CoordinatorPolicy, CoordinatorRegistration,
+        VerifiedInvalidationBaseline,
+    },
+    root_directory_model::{CoverageRange, ReplicaNode},
+    state_model::GroupPlacementIdentity,
+    storage_model::{PersistedLogId, PersistedMembership, PersistedStoredMembership},
+};
+use meta_storage::{BatchLimits, CommitOutcome, GroupDb, GroupDirectory, StorageIdentity};
+fn t(epoch_second: i64) -> InstantValue {
+    InstantValue {
+        epoch_second,
+        nano: 0,
+    }
+}
+#[test]
+fn actual_source_global_execution_anchor_requires_exact_owner_index_never_target_scope() {
+    let root =
+        std::env::temp_dir().join(format!("meta-source-global-anchor-{}", std::process::id()));
+    let mut directory = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    directory.create(&root).unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
+    let path = GroupDirectory::new(&root, std::ffi::OsStr::new("db")).unwrap();
+    let limits = BatchLimits::new(128, 4096, 128 * 1024, 4 * 1024 * 1024).unwrap();
+    let db = GroupDb::create_new(
+        &path,
+        &StorageIdentity::new(b"test-source-global-anchor", b"test-format", 128).unwrap(),
+        limits,
+    )
+    .unwrap();
+    let applied = PersistedLogId {
+        term: 1,
+        node_id: 1,
+        index: 10,
+    };
+    let membership = PersistedStoredMembership {
+        log_id: None,
+        membership: PersistedMembership {
+            configs: vec![vec![1]],
+            nodes: vec![(1, "node:1".into())],
+        },
+    };
+    let anchor = AnchorState {
+        anchor: meta_protocol::command_model::AnchorReceipt {
+            execution_id: "query".into(),
+            owner_id: "owner".into(),
+            owner_incarnation: "inc".into(),
+            fencing_token: 3,
+            acquired_at: t(1),
+            expires_at: t(100),
+        },
+        version: 4,
+        recovery_drain_state: 0,
+        coordinator_work_token: None,
+        coordinator_work_identity: None,
+        coordinator_work_exited: false,
+        quality_parent: None,
+    };
+    let check = |id, owner, inc, fence| {
+        let view = db.read_view().unwrap();
+        let mut selected = Selected {
+            view: &view,
+            generation: 1,
+            previous: 9,
+            raw: BTreeMap::new(),
+            bytes: 0,
+            max_records: 64,
+            max_bytes: 1024 * 1024,
+            exhausted: false,
+            membership: membership.clone(),
+            applied,
+        };
+        selected.original_execution_anchor(id, owner, inc, fence)
+    };
+    let mut wrong = state_model::generation_prefix(1).unwrap();
+    wrong.extend([2, 1]);
+    wrong.extend((SECURITY_SOURCE_PUBLICATION_SCOPE.len() as u16).to_be_bytes());
+    wrong.extend(SECURITY_SOURCE_PUBLICATION_SCOPE);
+    wrong.extend(5u16.to_be_bytes());
+    wrong.extend(b"query");
+    let key = state_model::authoritative_anchor_key(1, "query").unwrap();
+    let index = state_model::authoritative_owner_index_key(1, "owner", "inc", "query").unwrap();
+    let mut b = AtomicBatch::new(limits);
+    b.put(Family::State, &wrong, &anchor.encode(5).unwrap())
+        .unwrap();
+    assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+    assert!(check("query", "owner", "inc", 3).unwrap().is_none());
+    let mut b = AtomicBatch::new(limits);
+    b.put(Family::State, &key, &anchor.encode(5).unwrap())
+        .unwrap();
+    assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+    assert!(check("query", "owner", "inc", 3).unwrap().is_none());
+    // Even a byte-exact index in the wrong family must not grant authority.
+    let mut b = AtomicBatch::new(limits);
+    b.put(
+        Family::State,
+        &index,
+        &state_model::OwnerIndex {
+            token: 3,
+            version: 4,
+        }
+        .encode(5)
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+    assert!(check("query", "owner", "inc", 3).unwrap().is_none());
+    let mut b = AtomicBatch::new(limits);
+    b.delete(Family::State, &index).unwrap();
+    b.put(
+        Family::Auxiliary,
+        &index,
+        &state_model::OwnerIndex {
+            token: 2,
+            version: 4,
+        }
+        .encode(5)
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+    assert!(check("query", "owner", "inc", 3).is_err());
+    let mut b = AtomicBatch::new(limits);
+    b.put(
+        Family::Auxiliary,
+        &index,
+        &state_model::OwnerIndex {
+            token: 3,
+            version: 4,
+        }
+        .encode(6)
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+    assert!(check("query", "owner", "inc", 3).is_err());
+    let mut b = AtomicBatch::new(limits);
+    b.put(
+        Family::Auxiliary,
+        &index,
+        &state_model::OwnerIndex {
+            token: 3,
+            version: 4,
+        }
+        .encode(5)
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+    assert_eq!(check("query", "owner", "inc", 3).unwrap(), Some(anchor));
+    assert!(check("query", "owner", "inc", 2).unwrap().is_none());
+    assert!(check("query", "other", "inc", 3).unwrap().is_none());
+    assert!(
+        check(
+            meta_protocol::root_recovery_anchor::ROOT_RECOVERY_EXECUTION_ID,
+            "owner",
+            "inc",
+            3
+        )
+        .unwrap()
+        .is_none()
+    );
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership() {
+    let root = std::env::temp_dir().join(format!(
+        "meta-source-authority-current-{}",
+        std::process::id()
+    ));
+    let mut directory = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    directory.create(&root).unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
+    let path = GroupDirectory::new(&root, std::ffi::OsStr::new("db")).unwrap();
+    let limits = BatchLimits::new(128, 4096, 128 * 1024, 4 * 1024 * 1024).unwrap();
+    let db = GroupDb::create_new(
+        &path,
+        &StorageIdentity::new(b"test-source-auth", b"test-format", 128).unwrap(),
+        limits,
+    )
+    .unwrap();
+    let id = PersistedLogId {
+        term: 1,
+        node_id: 1,
+        index: 1,
+    };
+    let applied = PersistedLogId {
+        term: 1,
+        node_id: 1,
+        index: 10,
+    };
+    let scope = |name: &[u8]| ScopeRoute {
+        cluster_incarnation: b"cluster".to_vec(),
+        stable_scope_id: name.to_vec(),
+        parent_id: None,
+        coverage: CoverageRange::SingletonSystem,
+        home_group_id: b"group".to_vec(),
+        owner_epoch: 1,
+        directory_revision: 1,
+        authority_epoch: 9,
+        state: RouteState::Active,
+        transfer_id: None,
+    };
+    let root_scope = scope(ROOT_DIRECTORY_SCOPE);
+    let registry_scope = scope(COORDINATOR_REGISTRY_SCOPE);
+    let target_scope = scope(SECURITY_SOURCE_PUBLICATION_SCOPE);
+    let execution_scope = scope(root_directory_model::EXECUTION_OWNER_SCOPE);
+    let execution = execution_scope.binding().unwrap();
+    let registry = registry_scope.binding().unwrap();
+    let target = target_scope.binding().unwrap();
+    let group = GroupDescriptor {
+        cluster_incarnation: b"cluster".to_vec(),
+        group_id: b"group".to_vec(),
+        replica_nodes: vec![ReplicaNode {
+            placement: GroupPlacementIdentity {
+                cluster_incarnation: b"cluster".to_vec(),
+                group_id: b"group".to_vec(),
+                node_id: 1,
+                storage_generation: 1,
+            },
+            voter: true,
+            failure_domain: "zone".into(),
+            peer_endpoint: "node:1".into(),
+            peer_certificate_sha256: [9; 32],
+            process_incarnation: b"peer-1".to_vec(),
+        }],
+        voter_configs: vec![vec![1]],
+        membership_log_id: id,
+        minimum_distinct_voter_domains: 1,
+        capability_set: meta_protocol::managed_format_model::MANAGED_SOURCE_FEATURES,
+    };
+    let membership = PersistedStoredMembership {
+        log_id: Some(id),
+        membership: PersistedMembership {
+            configs: vec![vec![1]],
+            nodes: vec![(1, "node:1".into())],
+        },
+    };
+    let cert = [3; 32];
+    let actor = RootActorEnrollment {
+        qualified_worker_pool_id: None,
+        cluster_incarnation: b"cluster".to_vec(),
+        certificate_sha256: cert,
+        role: RootActorRole::Coordinator,
+        logical_id: "owner".into(),
+        process_incarnation: "inc".into(),
+        worker_admission_domain_id: None,
+        root_authority_epoch: 9,
+        registry_authority_epoch: 9,
+        active: true,
+        allowed_scopes: vec![
+            registry.scope_id.clone(),
+            execution.scope_id.clone(),
+            target.scope_id.clone(),
+        ],
+    };
+    let process = RootActorProcess::for_actor(&actor).unwrap();
+    let registered = coordinator_model::register(
+        &registry,
+        None,
+        None,
+        CoordinatorRegistration {
+            identity: CoordinatorIdentity {
+                coordinator_id: "owner".into(),
+                incarnation: "inc".into(),
+            },
+            host: "host".into(),
+            http_port: 8080,
+            capabilities: None,
+        },
+        false,
+        t(1),
+        30000,
+        CoordinatorPolicy {
+            max_lease_ms: 60000,
+        },
+        1,
+    )
+    .unwrap()
+    .member;
+    let baseline = VerifiedInvalidationBaseline {
+        fence: registered.fence.clone(),
+        registration_sha256: registered.registration.digest().unwrap(),
+        registration_revision: registered.registration_revision,
+        position: coordinator_model::CoordinatorInvalidationMark::Position(
+            meta_protocol::watch_model::WatchPosition {
+                sequence: 2,
+                log: PersistedLogId { index: 2, ..id },
+            },
+        ),
+        baseline_applied_revision: 3,
+    };
+    let member =
+        coordinator_model::mark_ready(&registered, &registered.fence, t(2), &baseline).unwrap();
+    let cell = CoordinatorMembershipCell {
+        member: member.clone(),
+        enrollment: CoordinatorEnrollment {
+            cluster_incarnation: b"cluster".to_vec(),
+            authority_epoch: 9,
+            enrollment_revision: 5,
+            certificate_sha256: cert,
+        },
+    };
+    let credential = CoordinatorCredentialIndex {
+        certificate_sha256: cert,
+        fence: member.fence,
+        retired: false,
+    };
+    let credential_key = coordinator_model::credential_key(1, cert).unwrap();
+    let clock_key = state_model::clock_key(1, COORDINATOR_REGISTRY_SCOPE).unwrap();
+    let mut b = AtomicBatch::new(limits);
+    for scope in [root_scope, registry_scope, target_scope, execution_scope] {
+        b.put(
+            Family::State,
+            &root_directory_model::scope_key(1, &scope.stable_scope_id).unwrap(),
+            &scope.encode().unwrap(),
+        )
+        .unwrap();
+        b.put(
+            Family::State,
+            &state_model::route_key(1, &scope.stable_scope_id).unwrap(),
+            &state_model::encode_route(&scope.binding().unwrap(), 1, 5).unwrap(),
+        )
+        .unwrap();
+        if scope.stable_scope_id != ROOT_DIRECTORY_SCOPE {
+            use meta_protocol::scope_recovery_release::{self, ScopeRecoveryQualified};
+            let q = ScopeRecoveryQualified {
+                route: scope.binding().unwrap(),
+                created: id,
+                activated: PersistedLogId { index: 4, ..id },
+                floor_applied: PersistedLogId { index: 3, ..id },
+                membership: id,
+                stable_route_sha256: ScopeRecoveryQualified::stable_route_sha256(&scope).unwrap(),
+                proof_sha256: [4; 32],
+                retained_through: t(100),
+                authorization_valid_through: t(90),
+            };
+            b.put(
+                Family::State,
+                &scope_recovery_release::scope_recovery_qualified_key(1, &scope.stable_scope_id)
+                    .unwrap(),
+                &q.encode().unwrap(),
+            )
+            .unwrap();
+        }
+    }
+    b.put(
+        Family::State,
+        &root_directory_model::group_key(1, b"group").unwrap(),
+        &group.encode(5).unwrap(),
+    )
+    .unwrap();
+    b.put(
+        Family::State,
+        &root_directory_model::actor_enrollment_key(1, cert).unwrap(),
+        &actor.encode(5).unwrap(),
+    )
+    .unwrap();
+    b.put(
+        Family::State,
+        &process.key(1).unwrap(),
+        &process.encode(5).unwrap(),
+    )
+    .unwrap();
+    b.put(
+        Family::State,
+        &coordinator_model::member_key(1, "owner").unwrap(),
+        &cell.encode(5).unwrap(),
+    )
+    .unwrap();
+    b.put(
+        Family::State,
+        &credential_key,
+        &credential.encode(5).unwrap(),
+    )
+    .unwrap(); // deliberate wrong family
+    b.put(
+        Family::State,
+        &clock_key,
+        &state_model::encode_clock(t(2), 5).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+    let check = |now, selected_membership: PersistedStoredMembership| {
+        let view = db.read_view().unwrap();
+        let mut selected = Selected {
+            view: &view,
+            generation: 1,
+            previous: 9,
+            raw: BTreeMap::new(),
+            bytes: 0,
+            max_records: 64,
+            max_bytes: 1024 * 1024,
+            exhausted: false,
+            membership: selected_membership,
+            applied,
+        };
+        selected
+            .coordinator_owner(cert, 5, "owner", "inc", &target, now)
+            .unwrap()
+    };
+    assert!(!check(t(3), membership.clone())); // misplaced credential cannot authorize
+    let mut b = AtomicBatch::new(limits);
+    b.delete(Family::State, &credential_key).unwrap();
+    b.put(
+        Family::Auxiliary,
+        &credential_key,
+        &credential.encode(5).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+    assert!(check(t(3), membership.clone()));
+    // The original persisted qualification can be checksummed and have an
+    // earlier index yet still be from a future leader. The incoming command
+    // must not make its own leader authoritative for the Selected preimage.
+    let prior_id = PersistedLogId { index: 9, ..id };
+    let incoming = PersistedLogId {
+        term: 2,
+        node_id: 1,
+        index: 10,
+    };
+    let qkey =
+        meta_protocol::scope_recovery_release::scope_recovery_qualified_key(1, &target.scope_id)
+            .unwrap();
+    let genuine = db
+        .read_view()
+        .unwrap()
+        .read(Family::State, &qkey)
+        .unwrap()
+        .unwrap();
+    let q =
+        meta_protocol::scope_recovery_release::ScopeRecoveryQualified::decode(&genuine).unwrap();
+    let mut future = q.clone();
+    future.activated = PersistedLogId {
+        term: incoming.term,
+        node_id: incoming.node_id,
+        ..q.activated
+    };
+    let corrupt = future.encode().unwrap();
+    assert!(future.activated.index < prior_id.index && future.activated.at_or_before(incoming));
+    let mut b = AtomicBatch::new(limits);
+    b.put(Family::State, &qkey, &corrupt).unwrap();
+    assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+    let selected_limits = super::super::typed_apply::ApplyLimits {
+        max_anchors: 10,
+        max_receipt_bytes: 32768,
+        scan_records: 64,
+        scan_bytes: 1024 * 1024,
+    };
+    let actual_gate = |prior| {
+        let view = db.read_view().unwrap();
+        let mut selected = Selected::at_prior(&view, 1, prior, membership.clone(), selected_limits);
+        selected.active_route(&target.scope_id).unwrap().is_some()
+    };
+    assert!(!actual_gate(prior_id));
+    // A byte-exact hot original receipt must not be disclosed by a future
+    // selected route. Exercise both actual stage entrypoints, then commit only
+    // the enclosing test marker and confirm original rows are untouched.
+    let root_route = scope(ROOT_DIRECTORY_SCOPE).binding().unwrap();
+    let transport = |route: &MetaScopeRoute| {
+        meta_protocol::source_transport_model::SourceTransportActor::from_selected(
+            &RootActorRole::Coordinator,
+            root_route.clone(),
+            registry.clone(),
+            route,
+            cert,
+            &actor.encode(5).unwrap(),
+            &process.encode(5).unwrap(),
+            prior_id,
+        )
+        .unwrap()
+    };
+    let owner = source_publication_model::DdlExecutionOwner {
+        execution_id: "query".into(),
+        owner_id: "owner".into(),
+        owner_incarnation: "inc".into(),
+        fence: 3,
+        coordinator_certificate_sha256: cert,
+        coordinator_enrollment_revision: 5,
+    };
+    let mut command = SourceAuthorityCommand {
+        route: target.clone(),
+        operation_id: b"query".to_vec(),
+        absolute_deadline: t(15),
+        intent: SourceIntent::RevokeInsertRestrict(source_publication_model::RevokeSourceIntent {
+            owner: owner.clone(),
+            table: meta_protocol::source_acl_model::TableIdentity {
+                tenant: "tenant".into(),
+                catalog: "lake".into(),
+                schema: "raw".into(),
+                table: "t".into(),
+            },
+            actor_principal: "owner".into(),
+            target_role: "writer".into(),
+            subject_attestation_sha256: [11; 32],
+        }),
+        intent_sha256: [0; 32],
+        observed_at: t(3),
+        activation_version: 5,
+        archive_evidence: None,
+        transport_actor: transport(&target),
+    };
+    command.intent_sha256 = command.digest().unwrap();
+    command.validate().unwrap();
+    let source_receipt = OperationReceipt::SourceAuthority(SourceAuthorityReceipt {
+        operation_id: command.operation_id.clone(),
+        intent_sha256: command.intent_sha256,
+        applied_revision: 6,
+        absolute_deadline: command.absolute_deadline,
+        outcome: SourceOutcome::RevokedInsert {
+            removed_count: 1,
+            authorization_revision: 2,
+            recorded_at: t(2),
+        },
+    });
+    let source_key = state_model::receipt_key(1, &target.scope_id, &command.operation_id).unwrap();
+    let source_raw = source_receipt.encode(32768).unwrap();
+    use meta_protocol::{
+        immutable_root_ref::{ImmutableObjectTarget, ObjectProvider},
+        query_journal_acceptance::QueryJournalDraft,
+        query_journal_command::{
+            QueryJournalCommand, QueryJournalIntent, QueryJournalOutcome, QueryJournalReceipt,
+        },
+    };
+    let intent = QueryJournalIntent::Reserve(QueryJournalDraft {
+        owner,
+        subject: sql::SqlOwner {
+            tenant: "tenant".into(),
+            principal: "owner".into(),
+        },
+        idempotency_key_sha256: [12; 32],
+        request_fingerprint: [13; 32],
+        sql_admission_sha256: [14; 32],
+        assignment_statement_sha256: None,
+        explicit_key: true,
+        retention_ms: 1000,
+        event_id: [15; 16],
+        timestamp_ms: 2000,
+        acceptance_sha256: [16; 32],
+        target: ImmutableObjectTarget {
+            provider: ObjectProvider::S3,
+            scope_sha256: [17; 32],
+            object_key: "journal/query/event".into(),
+            size_bytes: 32,
+            content_sha256: [18; 32],
+        },
+    });
+    let journal = QueryJournalCommand {
+        route: execution.clone(),
+        operation_id: intent.operation_id().unwrap(),
+        intent_sha256: QueryJournalCommand::intent_digest(&intent, t(15)).unwrap(),
+        absolute_deadline: t(15),
+        observed_at: t(3),
+        activation_version: 5,
+        transport: transport(&execution),
+        archive_evidence: None,
+        intent,
+    };
+    journal.validate().unwrap();
+    let journal_receipt = OperationReceipt::QueryJournal(QueryJournalReceipt {
+        operation_id: journal.operation_id.clone(),
+        intent_sha256: journal.intent_sha256,
+        absolute_deadline: journal.absolute_deadline,
+        applied_revision: 6,
+        outcome: QueryJournalOutcome::Progress {
+            action: 2,
+            query_id: "query".into(),
+            event_id: [15; 16],
+            primary_sha256: [19; 32],
+        },
+    });
+    let journal_key =
+        state_model::receipt_key(1, &execution.scope_id, &journal.operation_id).unwrap();
+    let journal_raw = journal_receipt.encode(32768).unwrap();
+    let jqkey =
+        meta_protocol::scope_recovery_release::scope_recovery_qualified_key(1, &execution.scope_id)
+            .unwrap();
+    let original_jq = db
+        .read_view()
+        .unwrap()
+        .read(Family::State, &jqkey)
+        .unwrap()
+        .unwrap();
+    let mut future_jq =
+        meta_protocol::scope_recovery_release::ScopeRecoveryQualified::decode(&original_jq)
+            .unwrap();
+    future_jq.activated = PersistedLogId {
+        term: incoming.term,
+        node_id: incoming.node_id,
+        ..future_jq.activated
+    };
+    let membership_limits = meta_protocol::storage_model::MembershipLimits {
+        max_configs: 2,
+        max_voters_per_config: 8,
+        max_nodes: 8,
+        max_endpoint_bytes: 1024,
+        max_payload_bytes: 32768,
+    };
+    let snapshot_limits = meta_protocol::snapshot_model::SnapshotLimits {
+        membership: membership_limits,
+        supported_features: u64::MAX,
+        max_manifest_bytes: 65536,
+        max_records: 4096,
+        max_stream_bytes: 16 * 1024 * 1024,
+        max_key_bytes: 4096,
+        max_value_bytes: 128 * 1024,
+    };
+    let crypto = rustls::crypto::aws_lc_rs::default_provider();
+    let mut b = AtomicBatch::new(limits);
+    b.put(Family::State, &jqkey, &future_jq.encode().unwrap())
+        .unwrap();
+    b.put(
+        Family::HardState,
+        state_model::APPLIED_MEMBERSHIP_KEY,
+        &membership.encode(membership_limits).unwrap(),
+    )
+    .unwrap();
+    b.put(Family::Auxiliary, &source_key, &source_raw).unwrap();
+    b.put(Family::Auxiliary, &journal_key, &journal_raw)
+        .unwrap();
+    assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+    let mut b = AtomicBatch::new(limits);
+    {
+        let view = db.read_view().unwrap();
+        let response = stage_source_authority(
+            &view,
+            1,
+            Some(prior_id),
+            incoming,
+            &command,
+            &mut b,
+            selected_limits,
+            snapshot_limits,
+            &crypto,
+        )
+        .unwrap();
+        assert!(matches!(
+            response,
+            TypedResponse::SourceAuthorityRejected {
+                reason: SourceAuthorityRejection::StaleRoute,
+                ..
+            }
+        ));
+    }
+    b.put(Family::HardState, b"source-prior-test-marker", b"applied")
+        .unwrap();
+    assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+    let mut b = AtomicBatch::new(limits);
+    {
+        let view = db.read_view().unwrap();
+        let response = journal::stage_query_journal(
+            &view,
+            1,
+            Some(prior_id),
+            incoming,
+            &journal,
+            &mut b,
+            selected_limits,
+            snapshot_limits,
+            &crypto,
+        )
+        .unwrap();
+        assert!(matches!(response, TypedResponse::ArchiveUnavailable { .. }));
+    }
+    b.put(Family::HardState, b"journal-prior-test-marker", b"applied")
+        .unwrap();
+    assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+    {
+        let view = db.read_view().unwrap();
+        assert_eq!(
+            view.read(Family::Auxiliary, &source_key).unwrap(),
+            Some(source_raw)
+        );
+        assert_eq!(
+            view.read(Family::Auxiliary, &journal_key).unwrap(),
+            Some(journal_raw)
+        );
+        assert!(
+            view.read(
+                Family::State,
+                &meta_protocol::query_journal_acceptance::query_acceptance_key(1, "query").unwrap()
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            view.read(Family::State, &source_domain_budget_key(1).unwrap())
+                .unwrap()
+                .is_none()
+        );
+    }
+    let mut b = AtomicBatch::new(limits);
+    b.put(Family::State, &qkey, &genuine).unwrap();
+    b.put(Family::State, &jqkey, &original_jq).unwrap();
+    assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+    assert!(actual_gate(prior_id));
+    assert!(actual_gate(incoming)); // genuine prior survives normal leader change
+    assert!(!check(t(1), membership.clone())); // observed before committed registry clock
+    let mut wrong = membership.clone();
+    wrong.membership.nodes[0].1 = "other:1".into();
+    assert!(!check(t(3), wrong));
+    let mut b = AtomicBatch::new(limits);
+    b.put(
+        Family::State,
+        &clock_key,
+        &state_model::encode_clock(t(0), 6).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+    assert!(!check(t(3), membership));
+    // Same actual selected root group and dedicated provider actor. A
+    // Coordinator certificate or missing permanent process cannot authorize.
+    let cfg_cert = [77; 32];
+    let cfg_actor = RootActorEnrollment {
+        qualified_worker_pool_id: None,
+        cluster_incarnation: b"cluster".to_vec(),
+        certificate_sha256: cfg_cert,
+        role: RootActorRole::CatalogConfigProvider,
+        logical_id: "cfg-provider".into(),
+        process_incarnation: "cfg-inc".into(),
+        worker_admission_domain_id: None,
+        root_authority_epoch: 9,
+        registry_authority_epoch: 9,
+        active: true,
+        allowed_scopes: vec![target.scope_id.clone()],
+    };
+    let cfg = RootActorProcess::for_actor(&cfg_actor).unwrap();
+    let verify = |cert, rev| {
+        let view = db.read_view().unwrap();
+        let mut selected = Selected {
+            view: &view,
+            generation: 1,
+            previous: 9,
+            raw: BTreeMap::new(),
+            bytes: 0,
+            max_records: 64,
+            max_bytes: 1024 * 1024,
+            exhausted: false,
+            membership: PersistedStoredMembership {
+                log_id: Some(id),
+                membership: PersistedMembership {
+                    configs: vec![vec![1]],
+                    nodes: vec![(1, "node:1".into())],
+                },
+            },
+            applied,
+        };
+        selected
+            .catalog_config_actor(
+                &catalog::CatalogConfigActor {
+                    certificate_sha256: cert,
+                    enrollment_revision: rev,
+                },
+                &target,
+            )
+            .unwrap()
+    };
+    assert!(!verify(cert, 5));
+    let key = root_directory_model::actor_enrollment_key(1, cfg_cert).unwrap();
+    let mut b = AtomicBatch::new(limits);
+    b.put(Family::State, &key, &cfg_actor.encode(7).unwrap())
+        .unwrap();
+    assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+    assert!(!verify(cfg_cert, 7));
+    let mut b = AtomicBatch::new(limits);
+    b.put(Family::State, &cfg.key(1).unwrap(), &cfg.encode(7).unwrap())
+        .unwrap();
+    assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+    assert!(verify(cfg_cert, 7));
+    assert!(!verify(cfg_cert, 6));
+    let mut revoked = cfg_actor;
+    revoked.active = false;
+    let mut b = AtomicBatch::new(limits);
+    b.put(Family::State, &key, &revoked.encode(8).unwrap())
+        .unwrap();
+    assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+    assert!(!verify(cfg_cert, 8));
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn original_task_selection_preflight_fails_closed_without_exact_current_source_state() {
+    use meta_protocol::{
+        immutable_root_ref::{ImmutableObjectRef, ObjectProvider},
+        original_v2::pangrova::protocol::v2::{
+            AcceptedSourceSnapshotRef, CatalogExecutionBinding, ExecutionOwnerIdentity,
+            LanceWriteBinding, OriginalArrowInputAllocation, OriginalArrowInputTaskIssuance,
+            SecurityContext, TaskAdmissionSealRequest, TaskAttemptId, TaskExecutionOptions,
+            TaskRequest, WorkerExecutionIdentity, WriteOutputBinding, WriteTaskOptions,
+            write_output_binding::Binding,
+        },
+        source_task_model::OriginalTaskSelectionRequest,
+        source_transport_model::SourceTransportActor,
+    };
+    use sha2::{Digest, Sha256};
+    let root =
+        std::env::temp_dir().join(format!("meta-source-task-selection-{}", std::process::id()));
+    let mut directory = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    directory.create(&root).unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
+    let path = GroupDirectory::new(&root, std::ffi::OsStr::new("db")).unwrap();
+    let limits = BatchLimits::new(128, 4096, 128 * 1024, 4 * 1024 * 1024).unwrap();
+    let db = GroupDb::create_new(
+        &path,
+        &StorageIdentity::new(b"test-source-task-selection", b"test-format", 128).unwrap(),
+        limits,
+    )
+    .unwrap();
+    let applied = PersistedLogId {
+        term: 1,
+        node_id: 1,
+        index: 10,
+    };
+    let route = MetaScopeRoute {
+        cluster_incarnation: b"cluster".to_vec(),
+        group_id: b"group".to_vec(),
+        scope_id: SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),
+        owner_epoch: 1,
+        directory_revision: 1,
+        authority_epoch: 1,
+    };
+    let mut root_route = route.clone();
+    root_route.scope_id = ROOT_DIRECTORY_SCOPE.to_vec();
+    let mut registry_route = route.clone();
+    registry_route.scope_id = WORKER_REGISTRY_SCOPE.to_vec();
+    let transport = SourceTransportActor {
+        certificate_sha256: [3; 32],
+        enrollment_revision: 1,
+        enrollment_sha256: [4; 32],
+        permanent_process_sha256: [5; 32],
+        root_route,
+        registry_route,
+    };
+    let membership = PersistedStoredMembership {
+        log_id: None,
+        membership: PersistedMembership {
+            configs: vec![vec![1]],
+            nodes: vec![(1, "node:1".into())],
+        },
+    };
+    let limits = super::super::typed_apply::ApplyLimits {
+        max_anchors: 10,
+        max_receipt_bytes: 32768,
+        scan_records: 64,
+        scan_bytes: 1024 * 1024,
+    };
+    let crypto = rustls::crypto::aws_lc_rs::default_provider();
+    let now = InstantValue {
+        epoch_second: 10,
+        nano: 0,
+    };
+    let make = |deadline: u64, fence: u64, partitions: Vec<(i32, i32)>| {
+        let attempt = TaskAttemptId {
+            query_or_job_id: "query".into(),
+            task_id: "task".into(),
+            stage_id: 0,
+            partition_id: 0,
+            plan_epoch: 1,
+            attempt_id: 0,
+            fencing_token: 1,
+            control_epoch: 1,
+            execution_owner: Some(ExecutionOwnerIdentity {
+                owner_id: "coord".into(),
+                owner_incarnation: "inc".into(),
+                fencing_token: fence,
+            }),
+            worker_execution_identity: Some(WorkerExecutionIdentity {
+                admission_domain_id: "domain".into(),
+                incarnation_id: "inc".into(),
+            }),
+        };
+        let catalog = CatalogExecutionBinding {
+            catalog_name: "catalog".into(),
+            catalog_incarnation_id: "deployment".into(),
+            catalog_revision: 1,
+            ..Default::default()
+        };
+        let original = LanceWriteBinding {
+            original_input_allocation: Some(OriginalArrowInputAllocation::default()),
+            base_snapshot: Some(AcceptedSourceSnapshotRef {
+                table_id: "table".into(),
+                dataset_uri: "s3://bucket/table".into(),
+                table_generation: 1,
+                exact_revision_scope_sha256: vec![7; 32],
+                catalog: Some(catalog.clone()),
+                ..Default::default()
+            }),
+            catalog: Some(catalog),
+            ..Default::default()
+        };
+        let bound = LanceWriteBinding {
+            original_input_task: Some(OriginalArrowInputTaskIssuance::default()),
+            ..Default::default()
+        };
+        let request = TaskRequest {
+            attempt: Some(attempt.clone()),
+            security: Some(SecurityContext {
+                tenant_id: "tenant".into(),
+                principal: "writer".into(),
+                ..Default::default()
+            }),
+            execution_options: Some(TaskExecutionOptions {
+                write: Some(WriteTaskOptions {
+                    target_table: "catalog.db.records".into(),
+                    write_mode: "INSERT".into(),
+                    output_binding: Some(WriteOutputBinding {
+                        binding: Some(Binding::Lance(bound)),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let seal = TaskAdmissionSealRequest {
+            attempt: Some(attempt),
+            deadline_epoch_ms: deadline,
+            ..Default::default()
+        };
+        let write = WriteOutputBinding {
+            binding: Some(Binding::Lance(original)),
+        };
+        let raw_request = meta_protocol::source_task_model::encode_original_task_request(&request);
+        let raw_seal = meta_protocol::source_task_model::encode_task_admission_seal(&seal);
+        let raw_write = meta_protocol::source_task_model::encode_write_output_binding(&write);
+        let frame = |content: &[u8], role: u8| -> ImmutableObjectRef {
+            let h: [u8; 32] = Sha256::digest(content).into();
+            ImmutableObjectRef {
+                provider: ObjectProvider::S3,
+                scope_sha256: [9; 32],
+                object_key: format!(
+                    "private/source-frames/{}/{}.pb",
+                    role,
+                    h.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                ),
+                version_id: "version".into(),
+                size_bytes: content.len() as i64,
+                content_sha256: h,
+            }
+        };
+        OriginalTaskSelectionRequest {
+            operation_id: vec![1; 32],
+            execution_id: "query".into(),
+            task_id: "task".into(),
+            worker_id: "worker".into(),
+            raw_request: raw_request.clone(),
+            request_frame: frame(&raw_request, 2),
+            raw_seal,
+            raw_write_binding: raw_write.clone(),
+            write_binding_frame: frame(&raw_write, 1),
+            authorization_receipt_sha256: [8; 32],
+            partitions,
+        }
+    };
+    let preflight = |request: &OriginalTaskSelectionRequest| {
+        let view = db.read_view().unwrap();
+        super::super::prepare_original_task_selection(
+            &view,
+            1,
+            applied,
+            &route,
+            &transport,
+            request,
+            now,
+            membership.clone(),
+            limits,
+            &crypto,
+        )
+    };
+    assert!(
+        preflight(&make(60_000, 3, vec![(0, 0)])).unwrap().is_none(),
+        "missing source head must fail closed"
+    );
+    assert!(
+        preflight(&make(60_000, 3, vec![(0, 1), (0, 0)]))
+            .unwrap()
+            .is_none(),
+        "unsorted partition roster must fail closed"
+    );
+    assert!(
+        preflight(&make(10_000, 3, vec![(0, 0)])).unwrap().is_none(),
+        "expired task deadline must fail closed"
+    );
+    assert!(
+        preflight(&make(60_000, 0, vec![(0, 0)])).unwrap().is_none(),
+        "stale zero owner fence must fail closed"
+    );
+    let mut noncanonical = make(60_000, 3, vec![(0, 0)]);
+    noncanonical.raw_request.push(0);
+    assert!(
+        preflight(&noncanonical).is_err(),
+        "noncanonical request bytes must fail closed"
+    );
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -126,7 +126,7 @@ pub fn verify_original_winner<'a>(
  let attempt=f.task_attempt.as_ref().ok_or(CodecError::Inconsistent)?;
   let issued=f.issued_task.as_ref().ok_or(CodecError::Inconsistent)?;
   let authority=issued.storage_authority.as_ref().ok_or(CodecError::Inconsistent)?;
-  let attempt_digest:Hash=Sha256::digest(attempt.encode_to_vec()).into();
+  let attempt_digest:Hash=Sha256::digest(crate::source_task_model::canonical_attempt(attempt)).into();
   let issued_digest:Hash=Sha256::digest(issued.encode_to_vec()).into();
   let fragment_digest:Hash=Sha256::digest(f.encode_to_vec()).into();
   if f.contract_version!=1||attempt.query_or_job_id!=execution||f.objects.is_empty()||f.rows_written==0||f.input_bytes==0||f.rows_written>alloc.maximum_rows||f.input_bytes>alloc.maximum_total_bytes||

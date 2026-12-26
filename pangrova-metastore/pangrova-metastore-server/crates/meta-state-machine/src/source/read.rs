@@ -1,0 +1,898 @@
+use super::*;
+
+/// Exact read-only original pending catalog transfer. The only late custody
+/// exception is the still-enrolled original START actor and its own previously
+/// entered slot. This cannot enter provider I/O, acknowledge, verify, or save.
+pub fn read_catalog_config_transfer(
+    view: &ReadView<'_>,
+    g: u64,
+    applied: meta_protocol::storage_model::PersistedLogId,
+    target: &MetaScopeRoute,
+    intent: &SourceIntent,
+    purpose: catalog::CatalogConfigReadPurpose,
+    transport: &meta_protocol::source_transport_model::SourceTransportActor,
+    now: meta_protocol::command_model::InstantValue,
+    membership: meta_protocol::storage_model::PersistedStoredMembership,
+    limits: crate::typed_apply::ApplyLimits,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<(u64, catalog::CatalogConfigTransfer)>> {
+    let SourceIntent::Catalog(i) = intent else {
+        return Ok(None);
+    };
+    if !matches!(
+        i.action,
+        CatalogMutation::Reserve(_) | CatalogMutation::Start { .. }
+    ) {
+        return Ok(None);
+    }
+    let mut selected = Selected {
+        view,
+        generation: g,
+        previous: applied.index,
+        raw: BTreeMap::new(),
+        bytes: 0,
+        max_records: limits.scan_records.min(MAX_SOURCE_SELECTED_RECORDS),
+        max_bytes: limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES),
+        exhausted: false,
+        membership,
+        applied,
+    };
+    let Some((policy, config)) =
+        selected_source_transport(&mut selected, target, intent, transport, now, provider)?
+    else {
+        return Ok(None);
+    };
+    let Some(subject) = exact_catalog_subject(&mut selected, i, &policy)? else {
+        return Ok(None);
+    };
+    let draft = i
+        .action
+        .draft()
+        .ok_or_else(|| err("missing original catalog draft"))?;
+    let Some((rev, CatalogCell::ConfigTransfer(t))) = selected.catalog_record(
+        catalog::catalog_config_transfer_key(g, &draft.projection.name).map_err(err)?,
+    )?
+    else {
+        return Ok(None);
+    };
+    if t.require_read_purpose(
+        i,
+        policy.catalog_config_provider.commitment().map_err(err)?,
+        config.acceptance_sha256(&policy).map_err(err)?,
+        purpose,
+    )
+    .is_err()
+    {
+        return Ok(None);
+    }
+    if purpose == catalog::CatalogConfigReadPurpose::LiveOriginalDdl {
+        if !live_catalog_authority(&mut selected, i, &subject, target, now)? {
+            return Ok(None);
+        }
+        let Some(raw) = selected
+            .get(meta_protocol::group_recovery_floor::group_recovery_floor_key(g).map_err(err)?)?
+        else {
+            return Ok(None);
+        };
+        if !crate::recovery_horizon::require_current_read(
+            &raw,
+            applied,
+            target,
+            now,
+            selected.membership.log_id,
+        )? {
+            return Ok(None);
+        }
+    }
+    if selected.exhausted {
+        return Ok(None);
+    }
+    Ok(Some((rev, t)))
+}
+pub(super) fn live_query_issuer(
+    selected: &mut Selected<'_, '_>,
+    i: &sql::FreezeQueryIntent,
+    target: &MetaScopeRoute,
+    now: meta_protocol::command_model::InstantValue,
+) -> io::Result<bool> {
+    let Some((enrollment, enrollment_revision, root)) =
+        selected.issuer(i.actor.issuer_certificate_sha256)?
+    else {
+        return Ok(false);
+    };
+    let current = CurrentSessionIssuer {
+        root: &root,
+        route: target,
+        enrollment: &enrollment,
+        enrollment_revision,
+        certificate_sha256: i.actor.issuer_certificate_sha256,
+        authenticated_owner: &i.actor.owner,
+        effective_at: now,
+    };
+    Ok(current
+        .require(
+            target,
+            &i.actor.owner,
+            &i.actor.issuer_certificate_sha256,
+            i.actor.enrollment_revision,
+        )
+        .is_ok()
+        && active_tenant_member(selected, &i.actor.owner.tenant, &i.actor.owner.principal)?)
+}
+/// Exact original admitted query under selected current AuthenticationIssuer and
+/// owner. May survive later session SET/close, but never the original admission
+/// expiry, tenant membership removal or current recovery authority cutoff.
+pub fn read_source_query_admission(
+    view: &ReadView<'_>,
+    g: u64,
+    applied: meta_protocol::storage_model::PersistedLogId,
+    target: &MetaScopeRoute,
+    intent: &SourceIntent,
+    transport: &meta_protocol::source_transport_model::SourceTransportActor,
+    now: meta_protocol::command_model::InstantValue,
+    membership: meta_protocol::storage_model::PersistedStoredMembership,
+    limits: crate::typed_apply::ApplyLimits,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<(u64, OriginalQueryAdmission)>> {
+    let SourceIntent::FreezeQuery(i) = intent else {
+        return Ok(None);
+    };
+    let mut selected = Selected {
+        view,
+        generation: g,
+        previous: applied.index,
+        raw: BTreeMap::new(),
+        bytes: 0,
+        max_records: limits.scan_records.min(MAX_SOURCE_SELECTED_RECORDS),
+        max_bytes: limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES),
+        exhausted: false,
+        membership,
+        applied,
+    };
+    if selected_source_transport(&mut selected, target, intent, transport, now, provider)?.is_none()
+        || !live_query_issuer(&mut selected, i, target, now)?
+    {
+        return Ok(None);
+    }
+    let Some((rev, admission)) = selected.admission_record(&i.query_operation_id)? else {
+        return Ok(None);
+    };
+    if admission.require_live_intent(i, now).is_err() {
+        return Ok(None);
+    }
+    let Some(raw) = selected
+        .get(meta_protocol::group_recovery_floor::group_recovery_floor_key(g).map_err(err)?)?
+    else {
+        return Ok(None);
+    };
+    if !crate::recovery_horizon::require_current_read(
+        &raw,
+        applied,
+        target,
+        now,
+        selected.membership.log_id,
+    )? || selected.exhausted
+    {
+        return Ok(None);
+    }
+    Ok(Some((rev, admission)))
+}
+fn selected_session_reader(
+    selected: &mut Selected<'_, '_>,
+    target: &MetaScopeRoute,
+    owner: &sql::SqlOwner,
+    transport: &meta_protocol::source_transport_model::SourceTransportActor,
+    now: meta_protocol::command_model::InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<bool> {
+    let g = selected.generation;
+    let applied = selected.applied;
+    let cert = transport.certificate_sha256;
+    if !selected.require_transport_subject(
+        &RootActorRole::AuthenticationIssuer,
+        cert,
+        Some(transport.enrollment_revision),
+        transport,
+        target,
+        applied,
+    )? || selected_source_policy(selected, target, now, provider)?.is_none()
+    {
+        return Ok(false);
+    }
+    let Some((enrollment, enrollment_revision, root)) = selected.issuer(cert)? else {
+        return Ok(false);
+    };
+    let issuer = CurrentSessionIssuer {
+        root: &root,
+        route: target,
+        enrollment: &enrollment,
+        enrollment_revision,
+        certificate_sha256: cert,
+        authenticated_owner: owner,
+        effective_at: now,
+    };
+    if issuer
+        .require(target, owner, &cert, transport.enrollment_revision)
+        .is_err()
+        || !active_tenant_member(selected, &owner.tenant, &owner.principal)?
+    {
+        return Ok(false);
+    }
+    let Some(raw) = selected
+        .get(meta_protocol::group_recovery_floor::group_recovery_floor_key(g).map_err(err)?)?
+    else {
+        return Ok(false);
+    };
+    Ok(crate::recovery_horizon::require_current_read(
+        &raw,
+        applied,
+        target,
+        now,
+        selected.membership.log_id,
+    )? && !selected.exhausted)
+}
+enum SqlReceiptLookup {
+    Missing,
+    ArchiveRequired(Vec<u8>),
+    Found(SourceAuthorityReceipt),
+}
+fn archived_sql_receipt(
+    selected: &mut Selected<'_, '_>,
+    target: &MetaScopeRoute,
+    operation: &[u8],
+    budget: &ReceiptBudget,
+    archive_evidence: Option<
+        &meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence,
+    >,
+) -> io::Result<SqlReceiptLookup> {
+    use meta_protocol::receipt_archive_model::{
+        ArchiveRoot, LookupDecision, ReceiptKind, lookup, retention::ArchiveRetentionPolicy,
+        transfer::ArchiveTransferState,
+    };
+    let g = selected.generation;
+    let scope = SECURITY_SOURCE_PUBLICATION_SCOPE;
+    let Some(policy_raw) =
+        selected.get(state_model::archive_retention_key(g, scope).map_err(err)?)?
+    else {
+        return Ok(SqlReceiptLookup::Missing);
+    };
+    let (pr, policy) = ArchiveRetentionPolicy::decode(&policy_raw).map_err(err)?;
+    prior(pr, selected.previous)?;
+    if policy.scope_id != scope {
+        return Err(err("source archive policy scope mismatch"));
+    }
+    let limits = policy.limits(budget).map_err(err)?;
+    let Some(root_raw) = selected.get(state_model::archive_root_key(g, scope).map_err(err)?)?
+    else {
+        return Ok(SqlReceiptLookup::Missing);
+    };
+    let (ar, root) = ArchiveRoot::decode(&root_raw, limits).map_err(err)?;
+    prior(ar, selected.previous)?;
+    if root.scope_id != scope {
+        return Err(err("source archive root scope mismatch"));
+    }
+    if root.count == 0 {
+        return Ok(SqlReceiptLookup::Missing);
+    }
+    let Some(transfer_raw) =
+        selected.get(state_model::archive_transfer_key(g, scope).map_err(err)?)?
+    else {
+        return Ok(SqlReceiptLookup::Missing);
+    };
+    let (tr, transfer) =
+        ArchiveTransferState::decode(&transfer_raw, limits.max_object_bytes).map_err(err)?;
+    prior(tr, selected.previous)?;
+    transfer
+        .require_applied(tr, selected.applied)
+        .map_err(err)?;
+    transfer.require_current_route(target).map_err(err)?;
+    root.require_original_transfer(&transfer, limits)
+        .map_err(err)?;
+    // A missing hot receipt is unavailable unless this exact selected
+    // committed root and authenticated immutable proof identify the original
+    // receipt. Missing evidence requests the original typed provider path;
+    // invalid, stale or forged external evidence never proves absence.
+    let Some(evidence) = archive_evidence else {
+        return Ok(SqlReceiptLookup::ArchiveRequired(operation.to_vec()));
+    };
+    let Ok(proof) = evidence.decode_for_policy(limits) else {
+        return Ok(SqlReceiptLookup::Missing);
+    };
+    let Some(leaf) = proof.membership.leaf.as_ref() else {
+        return Ok(SqlReceiptLookup::Missing);
+    };
+    if leaf.scope_id != scope
+        || leaf.operation_id != operation
+        || leaf.kind != ReceiptKind::SourceAuthority
+    {
+        return Ok(SqlReceiptLookup::Missing);
+    }
+    let Ok(decision) = lookup(
+        &root,
+        scope,
+        operation,
+        ReceiptKind::SourceAuthority,
+        leaf.intent_sha256,
+        Some(&proof.membership),
+        limits,
+    ) else {
+        return Ok(SqlReceiptLookup::Missing);
+    };
+    let LookupDecision::Historical(leaf) = decision else {
+        return Ok(SqlReceiptLookup::Missing);
+    };
+    let Some(bytes) = proof.archived_receipt_bytes.as_ref() else {
+        return Ok(SqlReceiptLookup::Missing);
+    };
+    let Ok(OperationReceipt::SourceAuthority(receipt)) = leaf.verify_receipt_bytes(bytes, limits)
+    else {
+        return Ok(SqlReceiptLookup::Missing);
+    };
+    prior(receipt.applied_revision, selected.previous)?;
+    if receipt.operation_id != operation {
+        return Ok(SqlReceiptLookup::Missing);
+    }
+    Ok(SqlReceiptLookup::Found(receipt))
+}
+fn original_sql_receipt(
+    selected: &mut Selected<'_, '_>,
+    target: &MetaScopeRoute,
+    operation: &[u8],
+    archive_evidence: Option<
+        &meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence,
+    >,
+) -> io::Result<SqlReceiptLookup> {
+    let g = selected.generation;
+    let Some(raw) = selected
+        .get(state_model::receipt_budget_key(g, SECURITY_SOURCE_PUBLICATION_SCOPE).map_err(err)?)?
+    else {
+        return Ok(SqlReceiptLookup::Missing);
+    };
+    let (rev, budget) = ReceiptBudget::decode(&raw).map_err(err)?;
+    prior(rev, selected.previous)?;
+    let key =
+        state_model::receipt_key(g, SECURITY_SOURCE_PUBLICATION_SCOPE, operation).map_err(err)?;
+    let Some(raw) = selected.get_family(Family::Auxiliary, key)? else {
+        return archived_sql_receipt(selected, target, operation, &budget, archive_evidence);
+    };
+    let OperationReceipt::SourceAuthority(receipt) = state_model::decode_operation_receipt(
+        &raw,
+        budget.max_receipt_payload as usize,
+        budget.max_roster_anchors as usize,
+    )
+    .map_err(err)?
+    else {
+        return Err(err("foreign original SQL receipt kind"));
+    };
+    prior(receipt.applied_revision, selected.previous)?;
+    if receipt.operation_id != operation {
+        return Err(err("original SQL receipt key/body mismatch"));
+    }
+    Ok(SqlReceiptLookup::Found(receipt))
+}
+/// Original current head or exact accepted SET receipt, same private
+/// current role4 ingress and selected tenant/root/authority. Unknown is never absence.
+pub fn read_source_sql_session(
+    view: &ReadView<'_>,
+    g: u64,
+    applied: meta_protocol::storage_model::PersistedLogId,
+    target: &MetaScopeRoute,
+    intent: &sql::SqlSessionReadIntent,
+    transport: &meta_protocol::source_transport_model::SourceTransportActor,
+    now: meta_protocol::command_model::InstantValue,
+    membership: meta_protocol::storage_model::PersistedStoredMembership,
+    limits: crate::typed_apply::ApplyLimits,
+    provider: &rustls::crypto::CryptoProvider,
+    archive_evidence: Option<
+        &meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence,
+    >,
+) -> io::Result<sql::SelectedSqlSessionRead> {
+    use sql::SelectedSqlSessionRead::{ArchiveRequired, Observed, Unavailable};
+    if intent.validate().is_err() {
+        return Ok(Unavailable);
+    }
+    let mut selected = Selected {
+        view,
+        generation: g,
+        previous: applied.index,
+        raw: BTreeMap::new(),
+        bytes: 0,
+        max_records: limits.scan_records.min(MAX_SOURCE_SELECTED_RECORDS),
+        max_bytes: limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES),
+        exhausted: false,
+        membership,
+        applied,
+    };
+    if !selected_session_reader(
+        &mut selected,
+        target,
+        &intent.owner,
+        transport,
+        now,
+        provider,
+    )? {
+        return Ok(Unavailable);
+    }
+    let Some((head_rev, SqlSessionCell::Head(head))) =
+        selected.session_record(sql::sql_head_key(g, intent.session_id).map_err(err)?)?
+    else {
+        return Ok(Unavailable);
+    };
+    if head.owner != intent.owner {
+        return Ok(Unavailable);
+    }
+    let observation = match &intent.purpose {
+        sql::SqlSessionReadPurpose::ActiveHead => {
+            let Some((row_rev, SqlSessionCell::Revision(revision))) = selected.session_record(
+                sql::sql_revision_key(g, intent.session_id, head.current_revision).map_err(err)?,
+            )?
+            else {
+                return Ok(Unavailable);
+            };
+            match sql::SqlSessionReadObservation::from_active(
+                intent, &head, &revision, head_rev, row_rev, now,
+            ) {
+                Ok(v) => Observed(v),
+                Err(_) => Unavailable,
+            }
+        }
+        sql::SqlSessionReadPurpose::AssignmentReceipt { operation_id } => {
+            let operation = sql::assignment_receipt_operation_id(
+                &intent.owner,
+                intent.session_id,
+                operation_id,
+            )
+            .map_err(err)?;
+            let receipt =
+                match original_sql_receipt(&mut selected, target, &operation, archive_evidence)? {
+                    SqlReceiptLookup::Found(r) => r,
+                    SqlReceiptLookup::ArchiveRequired(op) => return Ok(ArchiveRequired(op)),
+                    SqlReceiptLookup::Missing => return Ok(Unavailable),
+                };
+            let SourceOutcome::SqlSession {
+                revision: assigned, ..
+            } = &receipt.outcome
+            else {
+                return Err(err("original assignment receipt outcome mismatch"));
+            };
+            let Some((row_rev, SqlSessionCell::Revision(revision))) = selected.session_record(
+                sql::sql_revision_key(g, intent.session_id, *assigned).map_err(err)?,
+            )?
+            else {
+                return Ok(Unavailable);
+            };
+            sql::SqlSessionReadObservation::from_assignment(
+                intent, &head, &revision, row_rev, &receipt, now,
+            )
+            .map_err(err)?
+        }
+    };
+    if selected.exhausted {
+        return Ok(Unavailable);
+    }
+    Ok(observation)
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CatalogAclCheck {
+    pub privilege: String,
+    pub catalog: String,
+    pub schema: Option<String>,
+    pub table: Option<String>,
+}
+/// Complete effective ACL and tenant-visible current catalog view for one
+/// selected SourceAuthority snapshot. No copy is cached across reads.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EffectiveCatalogAcl {
+    pub tenant: TenantAuthority,
+    pub membership: TenantMembership,
+    pub direct_roles: DirectRoleAssignments,
+    pub role_grants: Vec<RoleGrants>,
+    pub authorization_revision: u64,
+    pub catalogs: Vec<catalog::CatalogDescriptor>,
+    pub checked: bool,
+    pub authorized: bool,
+}
+/// Resolve exactly one current membership by principal inside the same pinned
+/// selected view. The ACL roster is bounded by the configured selected scan
+/// capacity; duplicate memberships fail closed rather than selecting one.
+fn resolve_principal_tenant(
+    view: &ReadView<'_>,
+    g: u64,
+    applied: meta_protocol::storage_model::PersistedLogId,
+    principal: &str,
+    limits: crate::typed_apply::ApplyLimits,
+) -> io::Result<Option<String>> {
+    let prefix = source_acl_prefix(g).map_err(err)?;
+    let end = meta_protocol::state_model::prefix_upper_bound(&prefix).map_err(err)?;
+    let mut cursor = view
+        .state_cursor(
+            StateFamily::State,
+            ScanStart::Inclusive(&prefix),
+            Some(&end),
+        )
+        .map_err(err)?;
+    let max_records = MAX_SOURCE_SELECTED_RECORDS;
+    let max_bytes = limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES);
+    let (mut records, mut bytes, mut found) = (0usize, 0usize, None::<String>);
+    loop {
+        let page = cursor
+            .next_page(SOURCE_PAGE_RECORDS, max_bytes.max(1))
+            .map_err(err)?;
+        if page.has_more && page.records.is_empty() {
+            return Err(err("ACL membership scan made no progress"));
+        }
+        for record in &page.records {
+            if !record.key.starts_with(&prefix) {
+                return Ok(found);
+            }
+            records = records
+                .checked_add(1)
+                .ok_or_else(|| err("ACL membership scan record overflow"))?;
+            bytes = bytes
+                .checked_add(record.key.len())
+                .and_then(|n| n.checked_add(record.value.len()))
+                .ok_or_else(|| err("ACL membership scan byte overflow"))?;
+            if records > max_records || bytes > max_bytes {
+                return Err(err("ACL membership scan exceeds selected bound"));
+            }
+            let (rev, cell) = AclCell::decode(&record.value).map_err(err)?;
+            prior(rev, applied.index)?;
+            if cell.identity().key(g).map_err(err)? != record.key {
+                return Err(err("ACL membership scan key/body mismatch"));
+            }
+            if let AclCell::Membership(m) = cell {
+                if m.principal == principal && found.replace(m.tenant).is_some() {
+                    return Err(err("duplicate principal tenant membership"));
+                }
+            }
+        }
+        if !page.has_more {
+            return Ok(found);
+        }
+    }
+}
+/// Shared exact selected ACL read for SQL metadata and FILE/Stage checks.
+/// Tenant resolution, membership validation, complete direct-role grants,
+/// authorization revision and catalog roster come from one pinned snapshot.
+#[allow(clippy::too_many_arguments)]
+fn read_effective_acl(
+    view: &ReadView<'_>,
+    g: u64,
+    applied: meta_protocol::storage_model::PersistedLogId,
+    target: &MetaScopeRoute,
+    tenant: Option<&str>,
+    principal: &str,
+    metadata_check: Option<&CatalogAclCheck>,
+    file_check: Option<&FileAclCheck>,
+    expected_authorization_revision: Option<u64>,
+    transport: &meta_protocol::source_transport_model::SourceTransportActor,
+    now: meta_protocol::command_model::InstantValue,
+    membership: meta_protocol::storage_model::PersistedStoredMembership,
+    limits: crate::typed_apply::ApplyLimits,
+) -> io::Result<Option<EffectiveCatalogAcl>> {
+    if metadata_check.is_some() && file_check.is_some() {
+        return Err(err("ambiguous selected ACL check"));
+    }
+    let mut selected = Selected {
+        view,
+        generation: g,
+        previous: applied.index,
+        raw: BTreeMap::new(),
+        bytes: 0,
+        max_records: limits.scan_records.min(MAX_SOURCE_SELECTED_RECORDS),
+        max_bytes: limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES),
+        exhausted: false,
+        membership,
+        applied,
+    };
+    if !selected.require_transport_subject(
+        &RootActorRole::Coordinator,
+        transport.certificate_sha256,
+        None,
+        transport,
+        target,
+        applied,
+    )? {
+        return Ok(None);
+    }
+    let Some((current, _)) = selected.active_route(SECURITY_SOURCE_PUBLICATION_SCOPE)? else {
+        return Ok(None);
+    };
+    if &current != target {
+        return Ok(None);
+    }
+    let Some(raw) =
+        selected.get(state_model::clock_key(g, SECURITY_SOURCE_PUBLICATION_SCOPE).map_err(err)?)?
+    else {
+        return Ok(None);
+    };
+    let (rev, floor) = state_model::decode_clock(&raw).map_err(err)?;
+    prior(rev, selected.previous)?;
+    if now < floor {
+        return Ok(None);
+    }
+    let tenant_owned = match tenant {
+        Some(t) => {
+            if t.is_empty() {
+                return Ok(None);
+            }
+            t.to_owned()
+        }
+        None => {
+            if metadata_check.is_some() {
+                return Ok(None);
+            }
+            let Some(resolved) = resolve_principal_tenant(view, g, applied, principal, limits)?
+            else {
+                return Ok(None);
+            };
+            resolved
+        }
+    };
+    let tenant = tenant_owned.as_str();
+    let Some(AclCell::Tenant(t)) = selected.acl(AclIdentity::Tenant(tenant.to_owned()))? else {
+        return Ok(None);
+    };
+    if t.tenant != tenant || !t.active {
+        return Ok(None);
+    }
+    let Some(AclCell::Membership(m)) = selected.acl(AclIdentity::Membership(
+        tenant.to_owned(),
+        principal.to_owned(),
+    ))?
+    else {
+        return Ok(None);
+    };
+    let Some(AclCell::DirectRoles(d)) =
+        selected.acl(AclIdentity::DirectRoles(principal.to_owned()))?
+    else {
+        return Ok(None);
+    };
+    if d.roles.is_empty() {
+        return Ok(None);
+    }
+    let mut role_grants = Vec::with_capacity(d.roles.len());
+    for role in &d.roles {
+        let Some(AclCell::RoleGrants(grants)) =
+            selected.acl(AclIdentity::RoleGrants(role.clone()))?
+        else {
+            return Ok(None);
+        };
+        role_grants.push(grants);
+    }
+    let Some(AclCell::AuthorizationRevision(authorization_revision)) =
+        selected.acl(AclIdentity::AuthorizationRevision)?
+    else {
+        return Ok(None);
+    };
+    if expected_authorization_revision.is_some_and(|expected| expected != authorization_revision) {
+        return Ok(None);
+    }
+    let refs: Vec<&RoleGrants> = role_grants.iter().collect();
+    let acl = CurrentAcl {
+        tenant: &t,
+        membership: &m,
+        direct_roles: &d,
+        role_grants: &refs,
+    };
+    if acl.require_active(principal, tenant).is_err() {
+        return Ok(None);
+    }
+    let mut catalogs = Vec::new();
+    let scan = crate::catalog_baseline_scan::scan_current_catalogs(
+        view,
+        g,
+        applied,
+        limits.scan_bytes,
+        |descriptor, _record| {
+            if descriptor.deployment_use == catalog::DeploymentUse::Serving
+                && (descriptor.allowed_tenants.is_empty()
+                    || descriptor.allowed_tenants.contains(&tenant.to_owned()))
+                && (t.allowed_catalogs.is_empty() || t.allowed_catalogs.contains(&descriptor.name))
+            {
+                catalogs.push(descriptor);
+            }
+            Ok(())
+        },
+    );
+    match scan {
+        Ok(_) => {}
+        Err(failure) => return Err(failure),
+    }
+    let checked = metadata_check.is_some() || file_check.is_some();
+    let authorized = if let Some(c) = file_check {
+        acl.require_file_acl(principal, tenant, c).is_ok()
+    } else if let Some(c) = metadata_check {
+        let target_present = catalogs.iter().any(|d| d.name == c.catalog);
+        target_present
+            && acl
+                .require_metadata(
+                    principal,
+                    tenant,
+                    &c.catalog,
+                    c.schema.as_deref(),
+                    c.table.as_deref(),
+                    &c.privilege,
+                )
+                .is_ok()
+    } else {
+        false
+    };
+    Ok(Some(EffectiveCatalogAcl {
+        tenant: t,
+        membership: m,
+        direct_roles: d,
+        role_grants,
+        authorization_revision,
+        catalogs,
+        checked,
+        authorized,
+    }))
+}
+/// Exact current tenant ACL view on one pinned selected source snapshot.
+/// A missing/inactive tenant or membership, absent direct roles/role grants,
+/// missing authorization revision or stale expected revision is denied (None).
+/// Catalog rows are tenant-filtered only when the complete canonical roster
+/// validates through the committed source domain budget.
+#[allow(clippy::too_many_arguments)]
+pub fn read_catalog_acl(
+    view: &ReadView<'_>,
+    g: u64,
+    applied: meta_protocol::storage_model::PersistedLogId,
+    target: &MetaScopeRoute,
+    tenant: &str,
+    principal: &str,
+    check: Option<&CatalogAclCheck>,
+    expected_authorization_revision: Option<u64>,
+    transport: &meta_protocol::source_transport_model::SourceTransportActor,
+    now: meta_protocol::command_model::InstantValue,
+    membership: meta_protocol::storage_model::PersistedStoredMembership,
+    limits: crate::typed_apply::ApplyLimits,
+) -> io::Result<Option<EffectiveCatalogAcl>> {
+    read_effective_acl(
+        view,
+        g,
+        applied,
+        target,
+        Some(tenant),
+        principal,
+        check,
+        None,
+        expected_authorization_revision,
+        transport,
+        now,
+        membership,
+        limits,
+    )
+}
+/// Exact current FILE/Stage/storage-profile ACL view on one pinned selected
+/// source snapshot. When tenant is absent, exactly one current membership for
+/// principal is resolved inside that same selected snapshot; no copied ACL or
+/// client-supplied tenant/role is trusted.
+#[allow(clippy::too_many_arguments)]
+pub fn read_file_acl(
+    view: &ReadView<'_>,
+    g: u64,
+    applied: meta_protocol::storage_model::PersistedLogId,
+    target: &MetaScopeRoute,
+    tenant: Option<&str>,
+    principal: &str,
+    check: Option<&FileAclCheck>,
+    expected_authorization_revision: Option<u64>,
+    transport: &meta_protocol::source_transport_model::SourceTransportActor,
+    now: meta_protocol::command_model::InstantValue,
+    membership: meta_protocol::storage_model::PersistedStoredMembership,
+    limits: crate::typed_apply::ApplyLimits,
+) -> io::Result<Option<EffectiveCatalogAcl>> {
+    read_effective_acl(
+        view,
+        g,
+        applied,
+        target,
+        tenant,
+        principal,
+        None,
+        check,
+        expected_authorization_revision,
+        transport,
+        now,
+        membership,
+        limits,
+    )
+}
+/// Bounded read of managed Iceberg namespace/table bindings and current
+/// metadata-location pointers for one authenticated Coordinator actor.
+pub fn read_managed_iceberg_catalog(
+    view: &ReadView<'_>,
+    g: u64,
+    applied: meta_protocol::storage_model::PersistedLogId,
+    target: &MetaScopeRoute,
+    tenant: &str,
+    principal: &str,
+    catalog: &str,
+    query: &meta_protocol::managed_iceberg_catalog::ManagedIcebergCatalogQuery,
+    transport: &meta_protocol::source_transport_model::SourceTransportActor,
+    now: meta_protocol::command_model::InstantValue,
+    membership: meta_protocol::storage_model::PersistedStoredMembership,
+    limits: crate::typed_apply::ApplyLimits,
+) -> io::Result<Option<meta_protocol::managed_iceberg_catalog::ManagedIcebergCatalogRead>> {
+    iceberg::read(
+        view, g, applied, target, tenant, principal, catalog, query, transport, now, membership,
+        limits,
+    )
+}
+/// Original keyed OPEN lookup. The caller supplies no candidate session UUID
+/// or prior transport deadline. Only an exact original committed receipt
+/// after selected private current issuer/tenant can return the original revision zero.
+pub fn read_source_sql_open_receipt(
+    view: &ReadView<'_>,
+    g: u64,
+    applied: meta_protocol::storage_model::PersistedLogId,
+    target: &MetaScopeRoute,
+    intent: &sql::SqlSessionOpenReadIntent,
+    transport: &meta_protocol::source_transport_model::SourceTransportActor,
+    now: meta_protocol::command_model::InstantValue,
+    membership: meta_protocol::storage_model::PersistedStoredMembership,
+    limits: crate::typed_apply::ApplyLimits,
+    provider: &rustls::crypto::CryptoProvider,
+    archive_evidence: Option<
+        &meta_protocol::receipt_archive_model::retention::ArchiveAdmissionEvidence,
+    >,
+) -> io::Result<sql::SelectedSqlSessionRead> {
+    use sql::SelectedSqlSessionRead::{ArchiveRequired, Unavailable};
+    if intent.validate().is_err() {
+        return Ok(Unavailable);
+    }
+    let mut selected = Selected {
+        view,
+        generation: g,
+        previous: applied.index,
+        raw: BTreeMap::new(),
+        bytes: 0,
+        max_records: limits.scan_records.min(MAX_SOURCE_SELECTED_RECORDS),
+        max_bytes: limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES),
+        exhausted: false,
+        membership,
+        applied,
+    };
+    if !selected_session_reader(
+        &mut selected,
+        target,
+        &intent.owner,
+        transport,
+        now,
+        provider,
+    )? {
+        return Ok(Unavailable);
+    }
+    let Some(SqlSessionCell::OpenIndex(index)) = selected
+        .session(sql::sql_open_index_key(g, &intent.owner, &intent.key_sha256).map_err(err)?)?
+    else {
+        return Ok(Unavailable);
+    };
+    let Some(SqlSessionCell::Head(head)) =
+        selected.session(sql::sql_head_key(g, index.session_id).map_err(err)?)?
+    else {
+        return Ok(Unavailable);
+    };
+    let Some((row_rev, SqlSessionCell::Revision(revision))) =
+        selected.session_record(sql::sql_revision_key(g, index.session_id, 0).map_err(err)?)?
+    else {
+        return Ok(Unavailable);
+    };
+    let operation =
+        sql::open_receipt_operation_id(&intent.owner, intent.key_sha256).map_err(err)?;
+    let receipt = match original_sql_receipt(&mut selected, target, &operation, archive_evidence)? {
+        SqlReceiptLookup::Found(r) => r,
+        SqlReceiptLookup::ArchiveRequired(op) => return Ok(ArchiveRequired(op)),
+        SqlReceiptLookup::Missing => return Ok(Unavailable),
+    };
+    let result = sql::SqlSessionReadObservation::from_open(
+        intent, &index, &head, &revision, row_rev, &receipt, now,
+    )
+    .map_err(err)?;
+    if selected.exhausted {
+        return Ok(Unavailable);
+    }
+    Ok(result)
+}
