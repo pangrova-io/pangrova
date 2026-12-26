@@ -319,6 +319,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             fresh.stopGracefully();
             LiveMetaServerProcess server = startRootRecover(binary, configPath, processes);
             server.awaitRelease(WAIT);
+            providerPeer.assertInitialRecoveryConnections(adminLeaf,
+                    HexFormat.of().parseHex(leafSha256Hex(peerId.certificateChain())));
             MetaClient adminTwo = client(clients, authority, adminId, userPort, userLeafHex);
             var rootAdmin = adminTwo.rootRecoveryAuthority(rootRoute, adminRev);
             assertInstanceOf(RootRecoveryAuthorityClient.Administrator.class,

@@ -7,8 +7,10 @@ use meta_protocol::{rpc as wire,command_model::InstantValue};
 use meta_raft::state_machine::{TrustedReadClock,read_deadline::ReadDeadline};
 use rustls::{RootCertStore,crypto::CryptoProvider};
 use sha2::{Digest,Sha256};
-use tonic::{Request,transport::{Channel,ClientTlsConfig,Endpoint,Identity}};
-use super::{transport::tls::PinnedPeerVerifier,codec::time};
+use tonic::{Request,transport::Channel};
+use super::{transport::tls::ClientIdentity,codec::time};
+mod channel;
+use channel::{Connection, ProviderTransport};
 const CONTROL:usize=16*1024;
 const CHUNK:usize=1024*1024;
 const WIRE:usize=CHUNK+CONTROL;
@@ -55,8 +57,11 @@ impl std::io::Read for SealedBackupSource{
  fn read(&mut self,out:&mut[u8])->io::Result<usize>{match self{Self::Manifest(v)|Self::Receipt(v)|Self::Index(v)=>v.read(out),Self::Capture(v)=>v.read(out)}}
 }
 fn full_id(v:&wire::RaftLogId)->io::Result<(u64,u64,u64)>{Ok((required(v.term)?,required(v.node_id)?,required(v.index)?))}
-struct Settings{endpoint:Endpoint,dns:String,identity:Identity,roots:Arc<RootCertStore>,crypto:Arc<CryptoProvider>,
- resolver:Arc<RootProviderResolver>,connect_timeout:Duration,max_object:u64}
+struct Settings {
+    transport: ProviderTransport,
+    resolver: Arc<RootProviderResolver>,
+    max_object: u64,
+}
 #[derive(Clone)]
 pub struct BackupProviderClient(Arc<Settings>);
 fn invalid()->io::Error{io::Error::other("original provider transport rejected or outcome unknown")}
@@ -66,31 +71,40 @@ fn check(clock:&dyn TrustedReadClock,deadline:ReadDeadline)->io::Result<()>{
 }
 impl BackupProviderClient{
  pub(super) fn resolver(&self)->&Arc<RootProviderResolver>{&self.0.resolver}
- pub fn new(https:String,dns:String,identity:Identity,roots:Arc<RootCertStore>,crypto:Arc<CryptoProvider>,resolver:Arc<RootProviderResolver>,
+ pub fn new(https:String,dns:String,identity:ClientIdentity,roots:Arc<RootCertStore>,crypto:Arc<CryptoProvider>,resolver:Arc<RootProviderResolver>,
   connect_timeout:Duration,max_object:u64)->io::Result<Self>{
-  let endpoint=Endpoint::from_shared(https).map_err(|_|invalid())?;
-  if endpoint.uri().scheme_str()!=Some("https")||endpoint.uri().host()!=Some(&dns)||endpoint.uri().path()!="/"||
-   endpoint.uri().query().is_some()||endpoint.uri().authority().is_none_or(|a|a.as_str().contains('@'))||
-   roots.is_empty()||connect_timeout.is_zero()||max_object==0{return Err(invalid())}
-  Ok(Self(Arc::new(Settings{endpoint,dns,identity,roots,crypto,resolver,connect_timeout,max_object})))
+  if max_object==0{return Err(invalid())}
+  let transport = ProviderTransport::new(https, dns, identity, roots, crypto, connect_timeout)?;
+  Ok(Self(Arc::new(Settings { transport, resolver, max_object })))
  }
- async fn current(&self,deadline:ReadDeadline)->io::Result<ProviderIdentity>{
-  check(self.0.resolver.clock.as_ref(),deadline)?;
-  let p=self.0.resolver.current(deadline).await?;
-  if p.certificate_sha256==[0;32]||p.enrollment_revision==0||p.enrollment_sha256==[0;32]||p.process_sha256==[0;32]{return Err(invalid())}
-  check(self.0.resolver.clock.as_ref(),deadline)?;Ok(p)
+
+ async fn current(&self, deadline: ReadDeadline) -> io::Result<ProviderIdentity> {
+    let clock = self.0.resolver.clock.as_ref();
+    check(clock, deadline)?;
+    let p = self.0.resolver.current(deadline).await?;
+    if p.certificate_sha256 == [0; 32] || p.enrollment_revision == 0
+        || p.enrollment_sha256 == [0; 32] || p.process_sha256 == [0; 32] {
+        return Err(invalid());
+    }
+    check(clock, deadline)?;
+    Ok(p)
  }
- async fn connect(&self,deadline:ReadDeadline)->io::Result<(ProviderIdentity,Client)>{
-  let p=self.current(deadline).await?;
-  let pin=PinnedPeerVerifier::new(self.0.roots.clone(),p.certificate_sha256,self.0.crypto.clone())?;
-  let tls=ClientTlsConfig::new().domain_name(self.0.dns.clone()).identity(self.0.identity.clone());
-  let channel=self.0.endpoint.clone().connect_timeout(self.0.connect_timeout.min(deadline.remaining_monotonic()))
-   .tls_config_with_verifier(tls,pin).map_err(|_|invalid())?.connect().await.map_err(|_|invalid())?;
-  self.require_current(&p,deadline).await?;
-  Ok((p,Client::new(channel).max_encoding_message_size(WIRE).max_decoding_message_size(WIRE)))
+
+ async fn connect(&self, deadline: ReadDeadline) -> io::Result<(ProviderIdentity, Client, Connection)> {
+    let transport = &self.0.transport;
+    let observed = transport.generation()?;
+    let p = self.current(deadline).await.inspect_err(|_| transport.retire(&observed))?;
+    let connection = transport.checkout(&observed, &p, deadline).await?;
+    transport.confirm(&connection, self.current(deadline).await)?;
+    let client = self.0.transport.client(&connection)?;
+    check(self.0.resolver.clock.as_ref(), deadline)?;
+    Ok((p, client, connection))
  }
- async fn require_current(&self,p:&ProviderIdentity,deadline:ReadDeadline)->io::Result<()>{
-  if &self.current(deadline).await?!=p{return Err(invalid())}Ok(())
+
+ async fn finish_read(&self, connection: Connection, deadline: ReadDeadline, cold_clock: Option<&dyn TrustedReadClock>) -> io::Result<()> {
+    let transport = &self.0.transport;
+    transport.confirm(&connection, self.current(deadline).await)?;
+    transport.return_read(connection, deadline, self.0.resolver.clock.as_ref(), cold_clock)
  }
  pub async fn preflight(&self,input:wire::MetaBackupPreflightRequest,deadline:ReadDeadline)->io::Result<wire::MetaBackupPreflightResponse>{
   tokio::time::timeout_at(deadline.monotonic_end(),async{
@@ -98,7 +112,7 @@ impl BackupProviderClient{
    if time(required(claim.absolute_deadline)?).map_err(|_|invalid())?!=deadline.absolute_deadline(){return Err(invalid())}
    let expected=full_id(required(input.expected_applied.as_ref())?)?;
    let horizon=time(required(claim.required_through)?).map_err(|_|invalid())?;
-   let(p,mut c)=self.connect(deadline).await?;
+   let(_,mut c,connection)=self.connect(deadline).await?;
    let mut req=Request::new(input.clone()); req.set_timeout(deadline.remaining_monotonic());
    let out=c.preflight_backup_target(req).await.map_err(|_|invalid())?.into_inner();
    let observed=full_id(required(out.observed_applied.as_ref())?)?;
@@ -106,7 +120,7 @@ impl BackupProviderClient{
    let now=self.0.resolver.clock.now()?;check(self.0.resolver.clock.as_ref(),deadline)?;
    require_default_protection(sampled,available,horizon,now).map_err(|_|invalid())?;
    if out.claim!=input.claim||expected.2>observed.2||(expected.0,expected.1)>(observed.0,observed.1)||(expected.2==observed.2&&expected!=observed){return Err(invalid())}
-   self.require_current(&p,deadline).await?;Ok(out)
+   self.finish_read(connection,deadline,None).await?;Ok(out)
   }).await.map_err(|_|invalid())?
  }
  /// Called exactly once after actual durable START. The provider independently
@@ -132,7 +146,7 @@ impl BackupProviderClient{
         &&v.get_ref().len()as u64==size&&<[u8;32]>::from(Sha256::digest(v.get_ref()))==expected=>{},
     _=>return Err(invalid())
    }
-   let(p,mut c)=self.connect(deadline).await?;
+   let(p,mut c,_one_use)=self.connect(deadline).await?;
    let (tx,rx)=tokio::sync::mpsc::channel(1);
    let header=started.clone();
    let clock=self.0.resolver.clock.clone();
@@ -168,7 +182,7 @@ impl BackupProviderClient{
  pub async fn verify_known(&self,input:wire::MetaBackupVerifyRequest,deadline:ReadDeadline)->io::Result<wire::MetaBackupVerifyResponse>{
   tokio::time::timeout_at(deadline.monotonic_end(),async{
    if time(required(input.absolute_deadline)?).map_err(|_|invalid())?!=deadline.absolute_deadline(){return Err(invalid())}
-   let(p,mut c)=self.connect(deadline).await?;
+   let(_,mut c,connection)=self.connect(deadline).await?;
    let mut req=Request::new(input.clone());req.set_timeout(deadline.remaining_monotonic());
    let out=c.verify_reserved_backup(req).await.map_err(|_|invalid())?.into_inner();
    let target=required(required(input.original.as_ref())?.target.as_ref())?;
@@ -176,8 +190,7 @@ impl BackupProviderClient{
    let observed=time(required(out.observed_at)?).map_err(|_|invalid())?;
    let retained=time(required(out.retained_through)?).map_err(|_|invalid())?;
    if out.request.as_ref()!=Some(&input)||out.observed_content_sha256!=target.content_sha256||retained<minimum||retained<=observed||observed>self.0.resolver.clock.now()?||observed.nano%1000!=0{return Err(invalid())}
-   self.require_current(&p,deadline).await?;
-   deadline.check(self.0.resolver.clock.now()?,None).map_err(|_|invalid())?;Ok(out)
+   self.finish_read(connection,deadline,None).await?;Ok(out)
   }).await.map_err(|_|invalid())?
  }
  /// One strictly bounded range and its original immutable retention
@@ -213,7 +226,7 @@ impl BackupProviderClient{
    if (fixed&&(length!=0||offset!=0))||(!fixed&&length==0)||(!captured&&length>CHUNK as u64)||size>self.0.max_object||offset.checked_add(length).is_none_or(|v|v>size){return Err(invalid())}
    if time(required(input.absolute_deadline)?).map_err(|_|invalid())?!=deadline.absolute_deadline(){return Err(invalid())}
    let minimum=time(required(input.required_through)?).map_err(|_|invalid())?;
-   let(p,mut c)=self.connect(deadline).await?;check(clock,deadline)?;
+   let(_,mut c,connection)=self.connect(deadline).await?;check(clock,deadline)?;
    let (mut stream,mut producer)=if captured{
     let(frames,producer)=captured_frames(input,witness,intent)?;
     let mut req=Request::new(frames);req.set_timeout(deadline.remaining_monotonic());
@@ -239,7 +252,7 @@ impl BackupProviderClient{
        retained<minimum||retained<=observed||observed>clock.now()?||observed.nano%1000!=0||stream.message().await.map_err(|_|invalid())?.is_some(){return Err(invalid())}
       drop(stream);
       if let Some(task)=producer.take(){task.await.map_err(|_|invalid())??;}
-      check(clock,deadline)?;self.require_current(&p,deadline).await?;check(clock,deadline)?;return Ok((data,observed,retained))
+      check(clock,deadline)?;self.finish_read(connection,deadline,cold_clock).await?;return Ok((data,observed,retained))
 
      }
     }

@@ -8,7 +8,7 @@ mod connection_tests;
 #[path = "../../../testing/peer_transport.rs"]
 mod transport_fixture;
 use super::Client;
-use crate::codec::wire_time;
+use crate::{codec::wire_time, transport::tls::ClientIdentity};
 use channel::Seed;
 use meta_protocol::{
     command_model::InstantValue,
@@ -21,7 +21,6 @@ use meta_raft::state_machine::{read_deadline::ReadDeadline, TrustedReadClock};
 use rustls::{
     crypto::CryptoProvider,
     pki_types::{CertificateDer, UnixTime},
-    server::{danger::ClientCertVerifier, WebPkiClientVerifier},
     RootCertStore,
 };
 use sha2::{Digest, Sha256};
@@ -44,10 +43,8 @@ pub struct RootDirectorySeed {
     pub dns_name: String,
 }
 pub struct RemoteDirectoryClient {
-    chain: Arc<[CertificateDer<'static>]>,
-    local_verifier: Arc<dyn ClientCertVerifier>,
     seeds: Vec<Seed>,
-    identity: Identity,
+    identity: ClientIdentity,
     certificate: [u8; 32],
     process: Vec<u8>,
     roots: Arc<RootCertStore>,
@@ -285,15 +282,9 @@ impl RemoteDirectoryClient {
         seed_timeout: Duration,
         admission: Arc<tokio::sync::Semaphore>,
     ) -> io::Result<Self> {
-        if chain.is_empty()
-            || chain.len() > 8
-            || chain
-                .iter()
-                .any(|cert| cert.is_empty() || cert.len() > 65536)
-        {
-            return Err(denied());
-        }
-        let certificate: [u8; 32] = Sha256::digest(chain[0].as_ref()).into();
+        let identity = ClientIdentity::new(identity, chain, roots.clone(), crypto.clone())
+            .map_err(|_| denied())?;
+        let certificate = identity.leaf();
         if seeds.is_empty()
             || seeds.len() > 5
             || process.is_empty()
@@ -322,15 +313,9 @@ impl RemoteDirectoryClient {
             }
         }
         let max_response = max_directory_response_bytes()?;
-        let local_verifier =
-            WebPkiClientVerifier::builder_with_provider(roots.clone(), crypto.clone())
-                .build()
-                .map_err(|_| denied())?;
         let seeds = seeds.into_iter().map(Seed::new).collect();
         Ok(Self {
             seeds,
-            chain,
-            local_verifier,
             identity,
             certificate,
             process,

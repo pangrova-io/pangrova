@@ -22,7 +22,7 @@ impl BackupProviderClient{
   let _permit=permit;tokio::time::timeout_at(deadline.monotonic_end(),async{
    let start=coverage_start(Some(input.clone())).map_err(|_|invalid())?;
    if start.absolute_deadline!=deadline.absolute_deadline()||start.original.size_bytes as u64>self.0.max_object{return Err(invalid())}
-   let(p,c)=self.connect(deadline).await?;
+   let(p,c,_one_use)=self.connect(deadline).await?;
    let mut c=c.max_encoding_message_size(CONTROL).max_decoding_message_size(CONTROL);
    let mut req=Request::new(input.clone());req.set_timeout(deadline.remaining_monotonic());
    let out=c.extend_exact_coverage_retention(req).await.map_err(|_|invalid())?.into_inner();
@@ -42,13 +42,13 @@ impl BackupProviderClient{
   let _permit=permit;tokio::time::timeout_at(deadline.monotonic_end(),async{
    let claim=coverage_reconcile(input.clone()).map_err(|_|invalid())?;
    if claim.absolute_deadline!=deadline.absolute_deadline()||claim.original_start.original.size_bytes as u64>self.0.max_object{return Err(invalid())}
-   let(p,c)=self.connect(deadline).await?;let mut c=c.max_encoding_message_size(CONTROL).max_decoding_message_size(CONTROL);
+   let(_,c,connection)=self.connect(deadline).await?;let mut c=c.max_encoding_message_size(CONTROL).max_decoding_message_size(CONTROL);
    let mut req=Request::new(input.clone());req.set_timeout(deadline.remaining_monotonic());
    let out=c.reconcile_exact_coverage_retention(req).await.map_err(|_|invalid())?.into_inner();
    if out.request.as_ref()!=Some(&input){return Err(invalid())}
    let start=&claim.original_start;
    let retention=readback(out.readback.as_ref(),input.original_start.as_ref().and_then(|v|v.original.as_ref()),start.required,start.before.retained_through,start.before.observed_at,self.0.resolver.clock.as_ref())?;
-   self.require_current(&p,deadline).await?;check(self.0.resolver.clock.as_ref(),deadline)?;Ok((out,retention))
+   self.finish_read(connection,deadline,None).await?;Ok((out,retention))
   }).await.map_err(|_|invalid())?
  }
 }

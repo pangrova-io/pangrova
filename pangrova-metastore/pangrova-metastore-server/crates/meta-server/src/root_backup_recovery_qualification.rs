@@ -221,6 +221,7 @@ impl ProviderStub {
 
 #[derive(Clone, Default)]
 struct ProviderCounters {
+    connections: Arc<AtomicUsize>,
     objects: Arc<Mutex<HashMap<String, StoredObject>>>,
     fail_next_verify: Arc<AtomicBool>,
     fail_next_content_verify: Arc<AtomicBool>,
@@ -272,6 +273,13 @@ async fn start_provider(
         admits: counters.admits,
     };
     let provider_listener = TcpListener::bind(provider_addr).await.unwrap();
+    let connections = counters.connections;
+    let incoming = tokio_stream::StreamExt::map(TcpListenerStream::new(provider_listener), move |stream| {
+        if stream.is_ok() {
+            connections.fetch_add(1, Ordering::AcqRel);
+        }
+        stream
+    });
     let provider_dir = dir;
     let (provider_stop, provider_stopped) = tokio::sync::oneshot::channel::<()>();
     let service = provider.clone();
@@ -294,7 +302,7 @@ async fn start_provider(
                 ),
             )
             .serve_with_incoming_shutdown(
-                TcpListenerStream::new(provider_listener),
+                incoming,
                 async move {
                     let _ = provider_stopped.await;
                 },
@@ -2900,6 +2908,8 @@ async fn actual_three_voter_root_backup_failover_before_ack_abandons_and_recaptu
         .await;
     assert!(failed.is_err(), "simulated post-Begin preflight outage was ignored");
     assert_eq!(counters.preflight_calls.load(Ordering::Acquire), 3);
+    assert_eq!(counters.connections.load(Ordering::Acquire), 1,
+        "three administrator preflights must share one mutual TLS connection");
     assert_eq!(counters.put_calls.load(Ordering::Acquire), 0);
     assert_eq!(counters.admits.load(Ordering::Acquire), 0);
     assert_eq!(counters.verify_calls.load(Ordering::Acquire), 0);

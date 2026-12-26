@@ -332,6 +332,22 @@ of five seconds and the per-seed timeout. Replacing the client when
 credentials, trust roots, process identity or configured seeds change
 also discards its TLS sessions.
 
+The Rust root host keeps separate mTLS connections for administrator and
+voter calls to the configured backup provider. Each role can retain one
+idle connection after a successful read. The idle limit is the shorter of
+five seconds and the configured connect timeout. Each call checks the
+provider enrollment and process, the pinned provider certificate and the
+local client chain. Include the issuing CA for each local client chain in
+`backup_provider.ca_pem` for the administrator and `tls.ca_pem` for the voter.
+The Java provider uses its existing Meta
+channel for fresh reverse authorization. Connection reuse does not cache
+those decisions.
+
+A failed or cancelled call discards its checked-out connection. A PUT or
+retention extension also releases the connection after its single attempt.
+The root records a valid original acknowledgement without another network
+call. An unknown result never triggers a second mutation.
+
 When reopening an existing non-root group, the host checks local placement
 before opening storage, after opening it and after recovery. Each observation
 uses the process incarnation, certificate and physical storage generation.

@@ -1,7 +1,14 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
+import io.grpc.Attributes;
+import io.grpc.Grpc;
+import io.grpc.Metadata;
 import io.grpc.Server;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
+import io.grpc.ServerInterceptor;
+import io.grpc.ServerTransportFilter;
 import io.grpc.Status;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
@@ -25,15 +32,22 @@ import org.pangrova.protocol.meta.v1.MetaBackupVerifyRequest;
 import org.pangrova.protocol.meta.v1.MetaBackupVerifyResponse;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
+import javax.net.ssl.SSLPeerUnverifiedException;
 import java.io.ByteArrayOutputStream;
 import java.net.InetSocketAddress;
 import java.security.MessageDigest;
+import java.security.cert.CertificateEncodingException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReferenceArray;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
  * Real pinned-mTLS test peer that speaks the production reverse
@@ -46,6 +60,7 @@ final class LiveMetaBackupProviderPeer implements AutoCloseable {
 
     private record Stored(byte[] bytes, byte[] sha256) {}
 
+    private final InitialRecoveryTrace trace = new InitialRecoveryTrace();
     private final Server server;
     private final MetaClient metaClient;
     private final Map<String, Stored> objects = new ConcurrentHashMap<>();
@@ -217,7 +232,64 @@ final class LiveMetaBackupProviderPeer implements AutoCloseable {
                 .sslContext(GrpcSslContexts.forServer(provider.certificateChain().toFile(), provider.privateKey().toFile())
                         .trustManager(tls.ca().toFile()).clientAuth(ClientAuth.REQUIRE).build())
                 .maxInboundMessageSize(MAX_CHUNK + 16 * 1024)
+                .addTransportFilter(trace).intercept(trace)
                 .addService(service).build().start();
+    }
+
+    private record Transport(int number, ByteString peerLeaf) {}
+
+    private record Dispatch(String method, Transport transport) {}
+
+    /** Each accepted HTTP/2 transport gets its own number, even on TLS session resumption. */
+    private static final class InitialRecoveryTrace extends ServerTransportFilter implements ServerInterceptor {
+        private static final Attributes.Key<Transport> TRANSPORT = Attributes.Key.create("provider-transport");
+        private final AtomicInteger connections = new AtomicInteger();
+        private final AtomicInteger calls = new AtomicInteger();
+        private final AtomicReferenceArray<Dispatch> first = new AtomicReferenceArray<>(10);
+
+        @Override public Attributes transportReady(Attributes attributes) {
+            var tls = attributes.get(Grpc.TRANSPORT_ATTR_SSL_SESSION);
+            if (tls == null) throw new AssertionError("provider requires mTLS");
+            try {
+                var leaf = ByteString.copyFrom(sha256(tls.getPeerCertificates()[0].getEncoded()));
+                var transport = new Transport(connections.incrementAndGet(), leaf);
+                return attributes.toBuilder().set(TRANSPORT, transport).build();
+            } catch (SSLPeerUnverifiedException | CertificateEncodingException failure) {
+                throw new AssertionError("provider peer identity unavailable", failure);
+            }
+        }
+
+        @Override public <Q, S> ServerCall.Listener<Q> interceptCall(ServerCall<Q, S> call,
+                Metadata headers, ServerCallHandler<Q, S> next) {
+            int index = calls.getAndIncrement();
+            if (index < first.length()) {
+                first.set(index, new Dispatch(call.getMethodDescriptor().getFullMethodName(),
+                        call.getAttributes().get(TRANSPORT)));
+            }
+            return next.startCall(call, headers);
+        }
+    }
+
+    /** The initial two immutable objects use distinct one-shot PUTs, followed by voter reads. */
+    void assertInitialRecoveryConnections(byte[] adminLeaf, byte[] voterLeaf) {
+        var admin = ByteString.copyFrom(adminLeaf);
+        var first = new Transport(1, admin);
+        var second = new Transport(2, admin);
+        var third = new Transport(3, admin);
+        var reader = new Transport(4, ByteString.copyFrom(voterLeaf));
+        String preflight = MetaBackupProviderServiceGrpc.getPreflightBackupTargetMethod().getFullMethodName();
+        String put = MetaBackupProviderServiceGrpc.getPutReservedBackupMethod().getFullMethodName();
+        String verify = MetaBackupProviderServiceGrpc.getVerifyReservedBackupMethod().getFullMethodName();
+        String read = MetaBackupProviderServiceGrpc.getReadExactBackupRangeMethod().getFullMethodName();
+        var expected = List.of(
+                new Dispatch(preflight, first), new Dispatch(preflight, first),
+                new Dispatch(preflight, first), new Dispatch(put, first),
+                new Dispatch(verify, second), new Dispatch(preflight, second), new Dispatch(put, second),
+                new Dispatch(verify, third), new Dispatch(read, reader), new Dispatch(read, reader));
+        assertEquals(expected.size(), trace.first.length());
+        for (int i = 0; i < expected.size(); i++) {
+            assertEquals(expected.get(i), trace.first.get(i), "initial recovery RPC " + (i + 1));
+        }
     }
 
     private interface Operation { void run() throws Exception; }

@@ -5,10 +5,11 @@ use meta_raft::{node::{RunningGroup,GroupRecoveryRuntime},state_machine::{Truste
 use meta_service::{backup_archive_authority::RootArchiveAuthority,backup_provider_client::{BackupProviderClient,RootProviderResolver},peer::network::RootRecoveryPeerClient,
  root_backup_supervisor::RootBackupSupervisor};
 use rustls::crypto::CryptoProvider;
+use meta_service::transport::tls::ClientIdentity;
 use tokio::{runtime::Handle,sync::Semaphore};
 pub(crate) struct ProviderConfig{pub https:String,pub dns:String,pub certificate:[u8;32],pub admin:PeerTlsMaterial,pub spool:Arc<meta_service::witness_spool::WitnessSpoolPool>}
 pub(crate) struct RootProviderAssembly{
- authority:Arc<RootArchiveAuthority>,admin:Tls,peer_identity:tonic::transport::Identity,
+ authority:Arc<RootArchiveAuthority>,admin:Tls,peer_identity:ClientIdentity,
  https:String,dns:String,certificate:[u8;32],local:LocalRootRecoveryIdentity,clock:Arc<dyn TrustedReadClock>,crypto:Arc<CryptoProvider>,
  limits:SnapshotLimits,connect:Duration,recovery:Duration,ack:Duration,spool:Arc<meta_service::witness_spool::WitnessSpoolPool>,
 }
@@ -20,7 +21,8 @@ impl RootProviderAssembly{
   if admin.leaf==peer.leaf||admin.leaf==config.certificate||peer.leaf==config.certificate{return Err(io::Error::other("backup actor, voter and provider must be distinct exact TLS identities"))}
   let local=LocalRootRecoveryIdentity{process_incarnation:process.to_vec(),certificate_sha256:peer.leaf};
   let authority=Arc::new(RootArchiveAuthority::new(local.clone(),limits,clock.clone(),Arc::new(Semaphore::new(workers)),Handle::current(),config.spool.clone())?);
-  Ok(Self{authority,admin,peer_identity:peer.identity.clone(),https:config.https,dns:config.dns,certificate:config.certificate,local,clock,crypto,limits,connect,recovery,ack,spool:config.spool})
+  let peer_identity = ClientIdentity::new(peer.identity.clone(), peer.chain.clone(), peer.roots.clone(), crypto.clone())?;
+  Ok(Self{authority,admin,peer_identity,https:config.https,dns:config.dns,certificate:config.certificate,local,clock,crypto,limits,connect,recovery,ack,spool:config.spool})
  }
  pub fn context(&self,placement:meta_protocol::state_model::GroupPlacementIdentity)->GroupRecoveryRuntime{
   GroupRecoveryRuntime{placement,clock:self.clock.clone(),crypto:self.crypto.clone(),authority:self.authority.clone(),local:self.local.clone(),recovery_timeout:self.recovery}
@@ -31,7 +33,9 @@ impl RootProviderAssembly{
   let resolver=Arc::new(RootProviderResolver::new(&root,network,self.certificate,self.clock.clone())?);
   let make=|identity|BackupProviderClient::new(self.https.clone(),self.dns.clone(),identity,self.admin.roots.clone(),self.crypto.clone(),
     resolver.clone(),self.connect,self.limits.max_stream_bytes);
-  let read=make(self.peer_identity.clone())?;let upload=make(self.admin.identity.clone())?;
+  let admin = ClientIdentity::new(self.admin.identity.clone(), self.admin.chain.clone(), self.admin.roots.clone(), self.crypto.clone())?;
+  let read=make(self.peer_identity.clone())?;
+  let upload=make(admin)?;
   self.authority.bind(read.clone())?;
   RootBackupSupervisor::new(root,upload,read,self.authority.clone(),self.local.clone(),self.limits,self.ack,self.recovery,self.spool.clone())
  }

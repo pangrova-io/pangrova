@@ -51,7 +51,8 @@ public final class MetaBackupAuthorityClient {
     private static final MethodDescriptor<MetaBackupAdmitPutRequest, MetaBackupAdmitPutResponse> ADMIT =
             MetaWireCodec.strict(MetaBackupOperationAuthorityServiceGrpc.getAdmitBackupPutMethod(),
                     MetaBackupAdmitPutResponse.parser(), MAX_FRAME);
-    private static final MethodDescriptor<MetaCoverageExtensionAuthorityRequest,
+    /** Reverse authority endpoints must emit the selected observer before the provider identity. */
+    public static final MethodDescriptor<MetaCoverageExtensionAuthorityRequest,
             MetaCoverageExtensionAuthorityObservation> COVERAGE_READ = MetaWireCodec.strict(
                     MetaBackupOperationAuthorityServiceGrpc.getReadCurrentCoverageExtensionMethod(),
                     MetaCoverageExtensionAuthorityObservation.parser(), MAX_FRAME);

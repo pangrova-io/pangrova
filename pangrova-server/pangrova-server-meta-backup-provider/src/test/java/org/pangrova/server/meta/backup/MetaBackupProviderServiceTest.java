@@ -1,12 +1,15 @@
 package org.pangrova.server.meta.backup;
 
 import com.google.protobuf.ByteString;
+import io.grpc.MethodDescriptor;
 import io.grpc.ServerInterceptors;
+import io.grpc.ServerServiceDefinition;
 import io.grpc.Status;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
+import io.grpc.stub.ServerCalls;
 import io.grpc.stub.StreamObserver;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -17,6 +20,7 @@ import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.MetaClient;
 import org.pangrova.metastore.client.MetaClientConfig;
+import org.pangrova.metastore.client.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.MetaCoverageExtensionStart;
 import org.pangrova.protocol.meta.v1.MetaCoverageExtensionReconcile;
 import org.pangrova.protocol.meta.v1.MetaCoverageExtensionAuthorityRequest;
@@ -53,6 +57,8 @@ import org.pangrova.protocol.meta.v1.MetaBackupVerifyRequest;
 import org.pangrova.testing.testkit.file.S3VersionedMultipartFixture;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -116,6 +122,30 @@ class MetaBackupProviderServiceTest {
         }
     }
 
+    @Test void reverseCoverageRejectsDuplicatePurposeAndNumericObserverOrder() throws IOException {
+        var client = org.pangrova.metastore.client.MetaBackupAuthorityClient.COVERAGE_READ;
+        var server = RootFixture.COVERAGE_READ;
+        var request = MetaCoverageExtensionAuthorityRequest.newBuilder()
+                .setReconcileAdmitted(MetaCoverageExtensionReconcile.getDefaultInstance()).build();
+        try (var wire = client.streamRequest(request)) {
+            assertEquals(request, server.parseRequest(wire));
+        }
+        // A generated parser would retain only the second purpose.
+        var duplicate = new ByteArrayInputStream(new byte[]{0x12, 0, 0x1a, 0});
+        assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(io.grpc.StatusRuntimeException.class,
+                () -> server.parseRequest(duplicate)).getStatus().getCode());
+
+        var observer = MetaCoverageExtensionAuthorityObservation.newBuilder().setRequest(request)
+                .setCurrentReadOnlyObserver(MetaCoverageExtensionObserver.getDefaultInstance())
+                .setProviderLogicalId("p").setProviderProcessIncarnation("i").build();
+        var generated = MetaBackupOperationAuthorityServiceGrpc.getReadCurrentCoverageExtensionMethod();
+        try (var canonical = server.streamResponse(observer); var numeric = generated.streamResponse(observer)) {
+            assertEquals(observer, client.parseResponse(canonical));
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(io.grpc.StatusRuntimeException.class,
+                    () -> client.parseResponse(numeric)).getStatus().getCode());
+        }
+    }
+
     @Test void realMutualTlsRootAdmissionAndOriginalS3SdkNeverReplayUnknown(@TempDir Path dir) throws Exception {
         exercise(dir, StorageType.S3);
     }
@@ -141,7 +171,7 @@ class MetaBackupProviderServiceTest {
             var rootServer = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
                     .sslContext(GrpcSslContexts.forServer(root.certificateChain().toFile(), root.privateKey().toFile())
                             .trustManager(ca.root().toFile()).clientAuth(ClientAuth.REQUIRE).build())
-                    .addService(ServerInterceptors.intercept(rootFixture, new MetaBackupPeer())).build().start();
+                    .addService(ServerInterceptors.intercept(rootFixture.bind(), new MetaBackupPeer())).build().start();
             var profile = new StorageProfile("meta", type, "bucket", "root", storage.endpoint(),
                     type == StorageType.S3 ? "us-east-1" : "cn-hangzhou",
                     Map.of("access-key-id", "fixture-key", "secret-access-key", "fixture-secret"),
@@ -1068,6 +1098,11 @@ class MetaBackupProviderServiceTest {
     /** Explicit test-side authority, not a durable Rust state-machine or authorization implementation. */
     private static final class RootFixture extends MetaBackupOperationAuthorityServiceGrpc
             .MetaBackupOperationAuthorityServiceImplBase {
+        private static final MethodDescriptor<MetaCoverageExtensionAuthorityRequest,
+                MetaCoverageExtensionAuthorityObservation> COVERAGE_READ = MetaWireCodec.strictIncoming(
+                        org.pangrova.metastore.client.MetaBackupAuthorityClient.COVERAGE_READ,
+                        MetaCoverageExtensionAuthorityRequest.parser(), 32 * 1024);
+
         final Set<Long> admitted = new HashSet<>();
         final ByteString provider;
         final ByteString caller;
@@ -1098,6 +1133,17 @@ class MetaBackupProviderServiceTest {
             this.caller = caller;
             this.successor = successor;
             this.process = process;
+        }
+
+        private ServerServiceDefinition bind() {
+            var service = ServerServiceDefinition.builder(MetaBackupOperationAuthorityServiceGrpc.SERVICE_NAME);
+            for (var method : bindService().getMethods()) {
+                if (!method.getMethodDescriptor().getFullMethodName().equals(COVERAGE_READ.getFullMethodName())) {
+                    service.addMethod(method);
+                }
+            }
+            return service.addMethod(COVERAGE_READ, ServerCalls.asyncUnaryCall(this::readCurrentCoverageExtension))
+                    .build();
         }
 
         private MetaBackupProviderPreview preview(MetaBackupStartedClaim claim) {

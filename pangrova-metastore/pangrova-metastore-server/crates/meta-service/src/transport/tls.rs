@@ -1,5 +1,8 @@
 //! Additional exact current peer leaf binding, never a replacement for
 //! standard rustls certificate chain, hostname, expiry or signature checks.
+mod client;
+pub use client::ClientIdentity;
+
 use rustls::{RootCertStore,client::{WebPkiServerVerifier,danger::{ServerCertVerifier,ServerCertVerified,HandshakeSignatureValid}},
     pki_types::{CertificateDer,ServerName,UnixTime},DigitallySignedStruct,SignatureScheme,Error,CertificateError,DistinguishedName};
 use sha2::{Digest,Sha256};
@@ -25,7 +28,7 @@ struct PresentedChain {
 }
 
 #[derive(Debug, Default)]
-struct DirectoryIdentity {
+struct PeerIdentity {
     chain: Option<Arc<PresentedChain>>,
     rejected: bool,
 }
@@ -34,20 +37,20 @@ struct DirectoryIdentity {
 pub struct PinnedPeerVerifier{
     standard:Arc<WebPkiServerVerifier>,
     expected_leaf:[u8;32],
-    presented: Option<Mutex<DirectoryIdentity>>,
+    presented: Option<Mutex<PeerIdentity>>,
 }
 impl PinnedPeerVerifier{
     pub fn new(roots:Arc<RootCertStore>,expected_leaf:[u8;32],provider:Arc<rustls::crypto::CryptoProvider>)->io::Result<Arc<Self>>{
         Self::build(roots, expected_leaf, provider, None)
     }
 
-    // Only reusable directory channels retain the peer's public chain.
-    pub(crate) fn directory(roots:Arc<RootCertStore>,expected_leaf:[u8;32],provider:Arc<rustls::crypto::CryptoProvider>)->io::Result<Arc<Self>>{
+    // Only reusable channels retain the peer's public chain.
+    pub(crate) fn reusable(roots:Arc<RootCertStore>,expected_leaf:[u8;32],provider:Arc<rustls::crypto::CryptoProvider>)->io::Result<Arc<Self>>{
         Self::build(roots, expected_leaf, provider, Some(Mutex::default()))
     }
 
     fn build(roots:Arc<RootCertStore>,expected_leaf:[u8;32],provider:Arc<rustls::crypto::CryptoProvider>,
-        presented: Option<Mutex<DirectoryIdentity>>) -> io::Result<Arc<Self>> {
+        presented: Option<Mutex<PeerIdentity>>) -> io::Result<Arc<Self>> {
         if roots.is_empty(){return Err(io::Error::other("trusted peer CA roots required"))}
         let standard=WebPkiServerVerifier::builder_with_provider(roots,provider).build()
             .map_err(|_|io::Error::other("standard peer TLS verifier configuration rejected"))?;
@@ -89,7 +92,7 @@ impl PinnedPeerVerifier{
             if ocsp_response.len() > 65536 || intermediates.len() >= 8 || end_entity.len() > 65536 || intermediates.iter().any(|c| c.len() > 65536) {
                 return Err(Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure));
             }
-            let mut identity = presented.lock().map_err(|_| Error::General("directory peer identity unavailable".into()))?;
+            let mut identity = presented.lock().map_err(|_| Error::General("peer identity unavailable".into()))?;
             if identity.rejected {
                 return Err(Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure));
             }

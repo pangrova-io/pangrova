@@ -74,7 +74,7 @@ impl RemoteDirectoryClient {
             return Ok(Outcome::Connected(live));
         }
         let pin = &seed.pin;
-        let verifier = PinnedPeerVerifier::directory(
+        let verifier = PinnedPeerVerifier::reusable(
             self.roots.clone(),
             pin.certificate_sha256,
             self.crypto.clone(),
@@ -85,7 +85,7 @@ impl RemoteDirectoryClient {
         }
         let tls = ClientTlsConfig::new()
             .domain_name(pin.dns_name.clone())
-            .identity(self.identity.clone())
+            .identity(self.identity.credentials())
             .timeout(cap);
         let channel = endpoint(pin)?
             .connect_timeout(cap)

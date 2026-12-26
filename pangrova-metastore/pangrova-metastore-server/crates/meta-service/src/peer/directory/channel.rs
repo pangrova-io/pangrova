@@ -74,12 +74,7 @@ impl RequestChannel<'_> {
     ) -> io::Result<()> {
         // A concurrent retirement cannot downgrade an invalid certificate
         // to an outage that would let discovery move on to another seed.
-        if !self.transport.verifier.current_at(now)
-            || owner
-                .local_verifier
-                .verify_client_cert(&owner.chain[0], &owner.chain[1..], now)
-                .is_err()
-        {
+        if !self.transport.verifier.current_at(now) || !owner.identity.current_at(now) {
             return Err(denied());
         }
         if !self
