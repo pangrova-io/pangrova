@@ -9,9 +9,10 @@
 #include <streambuf>
 #include <vector>
 
+#include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/OriginalOwnedStageSlot.h"
 #include "engine/resource/PreparedArtifactPayload.h"
-#include "engine/resource/StorageReadLease.h"
+#include "engine/resource/storage/lease/StorageReadLease.h"
 #include "engine/resource/WorkerStorageAuthority.h"
 #include "engine/resource/s3/S3ScopedArtifactStorage.h"
 #include "lance/LanceRetainedS3Reader.h"

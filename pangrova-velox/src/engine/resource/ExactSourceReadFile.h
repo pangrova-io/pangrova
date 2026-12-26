@@ -9,7 +9,7 @@
 #include <vector>
 
 #include "engine/resource/ScopedSourceReaderFactory.h"
-#include "engine/resource/ScopedTaskReadDeadline.h"
+#include "engine/resource/storage/lease/ScopedTaskReadDeadline.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/split/ExactSourceIdentity.h"
 #include "folly/CancellationToken.h"

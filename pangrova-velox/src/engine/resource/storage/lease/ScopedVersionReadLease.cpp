@@ -1,4 +1,4 @@
-#include "engine/resource/ScopedVersionReadLease.h"
+#include "engine/resource/storage/lease/ScopedVersionReadLease.h"
 
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/WorkerStorageAuthority.h"

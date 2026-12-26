@@ -7,8 +7,8 @@
 #include <string_view>
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/ScopedObjectVersionReader.h"
-#include "engine/resource/ScopedVersionReadLease.h"
-#include "engine/resource/StorageReadLease.h"
+#include "engine/resource/storage/lease/ScopedVersionReadLease.h"
+#include "engine/resource/storage/lease/StorageReadLease.h"
 
 #include "pangrova/protocol/v2/task.pb.h"
 

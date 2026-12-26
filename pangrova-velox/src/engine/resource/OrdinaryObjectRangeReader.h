@@ -1,6 +1,6 @@
 #pragma once
 
-#include "engine/resource/ScopedTaskReadDeadline.h"
+#include "engine/resource/storage/lease/ScopedTaskReadDeadline.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/resource/TaskReadBuffer.h"
 #include "folly/CancellationToken.h"

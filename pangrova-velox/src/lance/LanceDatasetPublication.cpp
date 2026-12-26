@@ -27,6 +27,7 @@
 #include "lance_c_ffi.h"
 #include "engine/observability/PangrovaLog.h"
 #include "engine/resource/BoundedCallVersionReader.h"
+#include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "lance/LanceRetainedS3Reader.h"
 #include "lance/LanceOriginalReadOwners.h"

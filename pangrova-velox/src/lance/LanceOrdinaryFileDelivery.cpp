@@ -5,7 +5,7 @@
 #include "engine/resource/OrdinaryFileProviderSession.h"
 #include "engine/resource/OrdinaryFileAllocation.h"
 #include "engine/resource/RetainedPoolBuffer.h"
-#include "engine/resource/ScopedTaskReadDeadline.h"
+#include "engine/resource/storage/lease/ScopedTaskReadDeadline.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #ifdef PANGROVA_LINK_OSS_READER
 #include "engine/resource/oss/OssVersionedPutBody.h"

@@ -15,7 +15,7 @@
 #include "folly/CancellationToken.h"
 #include "engine/resource/TaskBudgetReadFile.h"
 #include "engine/resource/ExactRangePlan.h"
-#include "engine/resource/StorageReadLease.h"
+#include "engine/resource/storage/lease/StorageReadLease.h"
 #include "velox/common/file/FileSystems.h"
 
 namespace pangrova::resource::test {

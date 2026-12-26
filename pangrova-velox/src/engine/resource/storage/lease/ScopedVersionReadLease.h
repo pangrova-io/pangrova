@@ -5,8 +5,8 @@
 #include <memory>
 #include <string>
 #include "engine/resource/ScopedSourceReaderFactory.h"
-#include "engine/resource/ScopedTaskReadDeadline.h"
-#include "engine/resource/StorageReadLease.h"
+#include "engine/resource/storage/lease/ScopedTaskReadDeadline.h"
+#include "engine/resource/storage/lease/StorageReadLease.h"
 
 #include "pangrova/protocol/v2/task.pb.h"
 

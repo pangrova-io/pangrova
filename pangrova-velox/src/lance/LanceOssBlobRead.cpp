@@ -10,6 +10,7 @@
 #include <openssl/crypto.h>
 
 #include "engine/resource/BoundedCallVersionReader.h"
+#include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/oss/OssProviderSession.h"
 #include "lance/LanceOriginalReadOwners.h"
 #endif

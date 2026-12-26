@@ -1,6 +1,6 @@
 // Ordinary cancellation/rotation and byte-accounting regression for the
 // production shared task and credential read owners; no provider SDK.
-#include "engine/resource/StorageReadLease.h"
+#include "engine/resource/storage/lease/StorageReadLease.h"
 
 #include <future>
 #include <iostream>

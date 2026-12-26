@@ -450,13 +450,22 @@ OSS route before signing with the stable official C++ SDK; its bounded
 libcurl HTTPS transport rejects all non-206 or unproved range identities before
 body, supports joined cancellation and never exposes its signed version URL.
 TLS loopback qualification verifies the actual V4 HMAC, old-version reads,
-credential rotation and both path-style and virtual-host addressing. The
-generic `ScopedVersionReadLease` adapts the previously existing
-`StorageReadLease` to this reader and preserves its in-flight cap, earlier
-caller/task/credential deadlines, typed failures, cumulative task-budget
-admission and drain; the provider reports actual call start once. A caller
-using this lease must not also reserve the same range through
-`ExactSourceReadFile`. The old arbitrary relative-key/version OSS reader is
+credential rotation and both path-style and virtual-host addressing.
+
+The Native `engine/resource/storage/lease` package keeps the task deadline,
+credential grant and exact version together. `ScopedTaskReadDeadline` anchors
+the original task deadline to a monotonic clock. `StorageReadLease` limits
+concurrent calls and bytes for one credential generation. Revocation waits
+for admitted operations to finish. `ScopedVersionReadLease` binds the reader
+to the original object receipt and takes the earliest of the caller, task
+and credential deadlines. An exact metadata observation holds a call slot
+without spending payload bytes. Range reads debit the task's shared
+`TaskObjectReadBudget` once. The provider signals actual call start, and
+the lease records completion before releasing the slot. Typed failures
+distinguish cancellation, deadlines and exhausted budgets. Callers must
+not also reserve the same range through `ExactSourceReadFile`.
+
+The old arbitrary relative-key/version OSS reader is
 removed, not retained as a second transport. A Worker built with `-DPANGROVA_LINK_OSS_READER=ON` includes the pinned
 OSS signer and can open an admitted OSS revision using its local storage binding.
 The option defaults to off. SQL admission for OSS requires separate qualification. The shared scoped source factory now
