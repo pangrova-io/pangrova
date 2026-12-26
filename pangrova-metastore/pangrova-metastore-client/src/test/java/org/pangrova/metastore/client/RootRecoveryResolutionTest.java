@@ -208,6 +208,25 @@ final class RootRecoveryResolutionTest {
         signer.update(body);
         var page = ByteString.copyFrom(SourceBootstrapCodec.encodePage(
                 pending, policy, authority, 0, rows, publicKey, signer.sign()));
+        var observed = new SourceBootstrapCodec.LogId(1, 0, 10);
+        signer.update(SourceBootstrapCodec.evidenceSignedBody(pending, observed, policy, authority));
+        byte[] evidence = SourceBootstrapCodec.encodeEvidence(
+                pending, observed, policy, authority, publicKey, signer.sign());
+        // Both artifacts have valid signatures. A different pending record on
+        // the same route or an unrelated policy must fail before dispatch.
+        var changedPending = new SourceBootstrapCodec.Pending(
+                route, pending.created(), pending.membership(), ADMIN.toByteArray());
+        var changedPolicy = new SourceBootstrapCodec.SourcePolicy(65, 1048576, 128, 64, 262144,
+                policy.frame(), policy.catalogConfig(), hash, hash, policy.bootstrapAuthoritySignerSha256(),
+                hash, authority);
+        assertThrows(IllegalArgumentException.class, () -> bootstrap.importPage(
+                route, changedPending, policy, 0, page.toByteArray(), status, workflow()));
+        assertThrows(IllegalArgumentException.class, () -> bootstrap.resolveImportPage(
+                route, pending, changedPolicy, 0, page.toByteArray(), ORIGINAL, status, workflow()));
+        assertThrows(IllegalArgumentException.class, () -> bootstrap.verifyComplete(
+                route, pending, changedPolicy, evidence, status, workflow()));
+        assertThrows(IllegalArgumentException.class, () -> bootstrap.resolveVerifyComplete(
+                route, changedPending, policy, evidence, ORIGINAL, status, workflow()));
         byte[] unsigned = page.toByteArray();
         Arrays.fill(unsigned, unsigned.length - 64, unsigned.length, (byte) 0);
         assertThrows(IllegalArgumentException.class, () -> bootstrap.resolveImportPage(
@@ -241,5 +260,13 @@ final class RootRecoveryResolutionTest {
                 () -> bootstrap.resolveImportPage(route, pending, policy, 0,
                         page.toByteArray(), ORIGINAL, status, workflow())).getStatus().getCode());
         assertEquals(3, reads);
+        sourceReply = sourceReply.toBuilder()
+                .setUnavailable(RootRecoveryUnavailable.newBuilder().setReason(denied)).build();
+        assertEquals(denied, assertInstanceOf(SourceBootstrapAuthorityClient.Unavailable.class,
+                bootstrap.resolveVerifyComplete(route, pending, policy, evidence, ORIGINAL,
+                        status, workflow())).reason());
+        assertEquals(ByteString.copyFrom(evidence),
+                observedSource.getOriginal().getVerifyComplete().getSignedCanonicalEvidence());
+        assertEquals(4, reads);
     }
 }

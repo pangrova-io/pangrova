@@ -166,7 +166,8 @@ public final class SourceBootstrapAuthorityClient {
     public Result importPage(MetaRoute targetRoute, SourceBootstrapCodec.Pending pending,
             SourceBootstrapCodec.SourcePolicy policy, int ordinal, byte[] signedPage, Instant deadline,
             MetaCallDeadline workflow) {
-        var request = bootstrapRequest(targetRoute, pending, deadline, true, signedPage);
+        var request = bootstrapRequest(targetRoute, pending, deadline, true,
+                SourceBootstrapCodec.boundPage(pending, policy, ordinal, signedPage));
         return mutate(request, SourceBootstrapCodec.pageOperationId(pending, policy, ordinal), workflow);
     }
 
@@ -174,7 +175,8 @@ public final class SourceBootstrapAuthorityClient {
     public Resolution resolveImportPage(MetaRoute targetRoute, SourceBootstrapCodec.Pending pending,
             SourceBootstrapCodec.SourcePolicy policy, int ordinal, byte[] signedPage,
             Instant originalDeadline, Instant statusDeadline, MetaCallDeadline workflow) {
-        var original = bootstrapRequest(targetRoute, pending, originalDeadline, true, signedPage);
+        var original = bootstrapRequest(targetRoute, pending, originalDeadline, true,
+                SourceBootstrapCodec.boundPage(pending, policy, ordinal, signedPage));
         return resolve(original, SourceBootstrapCodec.pageOperationId(pending, policy, ordinal),
                 statusDeadline, workflow);
     }
@@ -183,7 +185,8 @@ public final class SourceBootstrapAuthorityClient {
     public Result verifyComplete(MetaRoute targetRoute, SourceBootstrapCodec.Pending pending,
             SourceBootstrapCodec.SourcePolicy policy, byte[] signedEvidence, Instant deadline,
             MetaCallDeadline workflow) {
-        var request = bootstrapRequest(targetRoute, pending, deadline, false, signedEvidence);
+        var request = bootstrapRequest(targetRoute, pending, deadline, false,
+                SourceBootstrapCodec.boundEvidence(pending, policy, signedEvidence));
         return mutate(request, SourceBootstrapCodec.evidenceOperationId(pending, policy), workflow);
     }
 
@@ -191,14 +194,14 @@ public final class SourceBootstrapAuthorityClient {
     public Resolution resolveVerifyComplete(MetaRoute targetRoute, SourceBootstrapCodec.Pending pending,
             SourceBootstrapCodec.SourcePolicy policy, byte[] signedEvidence,
             Instant originalDeadline, Instant statusDeadline, MetaCallDeadline workflow) {
-        var original = bootstrapRequest(targetRoute, pending, originalDeadline, false, signedEvidence);
+        var original = bootstrapRequest(targetRoute, pending, originalDeadline, false,
+                SourceBootstrapCodec.boundEvidence(pending, policy, signedEvidence));
         return resolve(original, SourceBootstrapCodec.evidenceOperationId(pending, policy), statusDeadline, workflow);
     }
 
     private SourceBootstrapMutationRequest bootstrapRequest(MetaRoute targetRoute, SourceBootstrapCodec.Pending pending,
-            Instant deadline, boolean importPage, byte[] signedArtifact) {
+            Instant deadline, boolean importPage, ByteString artifact) {
         if (!pending.route().equals(targetRoute)) throw new IllegalArgumentException("Changed pending source route");
-        ByteString artifact = SourceBootstrapCodec.copyArtifact(importPage, signedArtifact);
         Instant chosen = deadline.truncatedTo(ChronoUnit.MICROS);
         byte[] intent = SourceBootstrapCodec.bootstrapWireDigest(localLeaf.toByteArray(), administratorRevision,
                 chosen, targetRoute, importPage, artifact);

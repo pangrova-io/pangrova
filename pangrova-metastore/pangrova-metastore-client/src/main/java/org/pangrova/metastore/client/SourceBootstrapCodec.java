@@ -3,6 +3,7 @@ package org.pangrova.metastore.client;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.protocol.meta.v1.RaftLogId;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -78,6 +79,7 @@ public final class SourceBootstrapCodec {
     private static final int ROW_CHECKSUM_BYTES = 32;
     private static final int ROW_TRAILING_RECORD_BYTES = 8;
     private static final int ROW_ENVELOPE_BYTES = 56;
+    private static final int ROW_FRAME_BYTES = Byte.BYTES + Integer.BYTES;
     private static final int FEATURE_OFFSET = 4;
     private static final int REVISION_OFFSET = 12;
     private static final int PAYLOAD_LENGTH_OFFSET = 20;
@@ -104,6 +106,10 @@ public final class SourceBootstrapCodec {
             writeU64(out, term);
             writeU64(out, node);
             writeU64(out, index);
+        }
+
+        private RaftLogId wire() {
+            return RaftLogId.newBuilder().setTerm(term).setNodeId(node).setIndex(index).build();
         }
     }
 
@@ -474,10 +480,13 @@ public final class SourceBootstrapCodec {
         Objects.requireNonNull(pending);
         Objects.requireNonNull(policy);
         Objects.requireNonNull(authority);
-        if (ordinal < 0 || ordinal >= authority.pages || rows.isEmpty() || rows.size() > MAX_BOOTSTRAP_ROWS) {
+        if (rows.isEmpty() || rows.size() > MAX_BOOTSTRAP_ROWS) {
             throw new IllegalArgumentException("Invalid source bootstrap page position");
         }
         requireOriginalAuthority(policy, authority);
+        var out = new ByteArrayOutputStream();
+        out.writeBytes(PAGE_DOMAIN);
+        appendPageHeader(out, pending, policy, ordinal);
         RosterSummary summary = rosterSummary(rows);
         if (authority.records == summary.records()) {
             if (!MessageDigest.isEqual(summary.hash(), policy.initialAuthority.semanticRosterSha256)
@@ -487,9 +496,7 @@ public final class SourceBootstrapCodec {
                 throw new IllegalArgumentException("Bootstrap rows differ from exact initial authority");
             }
         }
-        var out = new ByteArrayOutputStream();
-        out.writeBytes(PAGE_DOMAIN);
-        appendPageFields(out, pending, policy.commitment(), authority, ordinal, summary.rows());
+        appendRows(out, summary.rows());
         return out.toByteArray();
     }
 
@@ -512,17 +519,26 @@ public final class SourceBootstrapCodec {
         return sha256(out.toByteArray());
     }
 
-    private static void appendPageFields(ByteArrayOutputStream out, Pending pending, byte[] policySha256,
-            InitialAuthority authority, int ordinal, List<Row> rows) {
+    private static void appendPageHeader(ByteArrayOutputStream out, Pending pending, SourcePolicy policy, int ordinal) {
+        if (ordinal < 0 || ordinal >= policy.initialAuthority.pages) {
+            throw new IllegalArgumentException("Invalid source bootstrap ordinal");
+        }
         frame(out, pending.encode());
-        out.writeBytes(policySha256);
-        authority.append(out);
+        appendAuthority(out, policy);
         writeU32(out, ordinal);
+    }
+
+    private static void appendAuthority(ByteArrayOutputStream out, SourcePolicy policy) {
+        out.writeBytes(policy.commitment());
+        policy.initialAuthority.append(out);
+    }
+
+    private static void appendRows(ByteArrayOutputStream out, List<Row> rows) {
         writeU16(out, rows.size());
         for (Row row : rows) {
             // Rust charges the signing domain, each tagged u32 frame and the detached key/signature.
             int remaining = MAX_PAGE_BYTES - SIGNER_AND_SIGNATURE_BYTES - out.size();
-            if (row.value.length > remaining - 1 - Integer.BYTES) {
+            if (row.value.length > remaining - ROW_FRAME_BYTES) {
                 throw new IllegalArgumentException("Source bootstrap page exceeds signing limit");
             }
             out.write(row.cellTag);
@@ -531,12 +547,13 @@ public final class SourceBootstrapCodec {
         }
     }
 
-    private static void appendEvidenceFields(ByteArrayOutputStream out, Pending pending, LogId observedCut,
-            byte[] policySha256, InitialAuthority authority) {
-        frame(out, pending.encode());
+    private static void appendEvidenceObservation(ByteArrayOutputStream out, Pending pending, LogId observedCut,
+            SourcePolicy policy) {
+        if (!RegistryReplyCodec.covers(pending.created.wire(), observedCut.wire())) {
+            throw new IllegalArgumentException("Evidence cut does not cover pending creation");
+        }
         observedCut.appendPayload(out);
-        out.writeBytes(policySha256);
-        authority.append(out);
+        appendAuthority(out, policy);
     }
 
     /** Encode the complete domain-separated signed body of the source readback evidence. */
@@ -546,13 +563,11 @@ public final class SourceBootstrapCodec {
         Objects.requireNonNull(observedCut);
         Objects.requireNonNull(policy);
         Objects.requireNonNull(authority);
-        if (observedCut.index < pending.created.index) {
-            throw new IllegalArgumentException("Evidence cut precedes pending creation");
-        }
         requireOriginalAuthority(policy, authority);
         var out = new ByteArrayOutputStream();
         out.writeBytes(EVIDENCE_DOMAIN);
-        appendEvidenceFields(out, pending, observedCut, policy.commitment(), authority);
+        frame(out, pending.encode());
+        appendEvidenceObservation(out, pending, observedCut, policy);
         if (out.size() - EVIDENCE_DOMAIN.length > MAX_EVIDENCE_BYTES - SIGNER_AND_SIGNATURE_BYTES) {
             throw new IllegalArgumentException("Source bootstrap evidence exceeds wire limit");
         }
@@ -621,7 +636,59 @@ public final class SourceBootstrapCodec {
                 importPage, copyArtifact(importPage, signedArtifact));
     }
 
-    static ByteString copyArtifact(boolean importPage, byte[] artifact) {
+    // The server derives the operation ID from the signed artifact. Match the
+    // exact original fields before sending either a mutation or a status read.
+    // Rust still authenticates the signature and validates the selected rows.
+    static ByteString boundPage(Pending pending, SourcePolicy policy, int ordinal, byte[] signedPage) {
+        ByteString page = copyArtifact(true, signedPage);
+        var header = new ByteArrayOutputStream();
+        appendPageHeader(header, pending, policy, ordinal);
+        requireBinding(page, header, policy);
+        int fields = page.size() - SIGNER_AND_SIGNATURE_BYTES;
+        if (fields - header.size() < Short.BYTES) {
+            throw new IllegalArgumentException("Missing signed source bootstrap rows");
+        }
+        int count = Short.toUnsignedInt(page.asReadOnlyByteBuffer().getShort(header.size()));
+        if (count == 0 || count > MAX_BOOTSTRAP_ROWS
+                || fields - header.size() - Short.BYTES < count * (ROW_FRAME_BYTES + ROW_ENVELOPE_BYTES)) {
+            throw new IllegalArgumentException("Invalid signed source bootstrap row count");
+        }
+        return page;
+    }
+
+    static ByteString boundEvidence(Pending pending, SourcePolicy policy, byte[] signedEvidence) {
+        ByteString evidence = copyArtifact(false, signedEvidence);
+        var fields = new ByteArrayOutputStream();
+        frame(fields, pending.encode());
+        if (evidence.size() - SIGNER_AND_SIGNATURE_BYTES - fields.size() < 3 * Long.BYTES) {
+            throw new IllegalArgumentException("Missing signed source bootstrap observation");
+        }
+        var input = evidence.asReadOnlyByteBuffer().position(fields.size());
+        var cut = new LogId(input.getLong(), input.getLong(), input.getLong());
+        appendEvidenceObservation(fields, pending, cut, policy);
+        if (evidence.size() - SIGNER_AND_SIGNATURE_BYTES != fields.size()) {
+            throw new IllegalArgumentException("Invalid signed source bootstrap evidence size");
+        }
+        requireBinding(evidence, fields, policy);
+        return evidence;
+    }
+
+    private static void requireBinding(ByteString artifact, ByteArrayOutputStream expected, SourcePolicy policy) {
+        int keyStart = artifact.size() - SIGNER_AND_SIGNATURE_BYTES;
+        if (keyStart < expected.size() || !artifact.startsWith(ByteString.copyFrom(expected.toByteArray()))) {
+            throw new IllegalArgumentException("Signed source bootstrap fields differ from the requested operation");
+        }
+        if (!MessageDigest.isEqual(sha256(artifactSigner(artifact)), policy.bootstrapAuthoritySignerSha256)) {
+            throw new IllegalArgumentException("Signed source bootstrap key differs from policy");
+        }
+    }
+
+    private static byte[] artifactSigner(ByteString artifact) {
+        return artifact.substring(artifact.size() - SIGNER_AND_SIGNATURE_BYTES,
+                artifact.size() - ZERO_SIGNATURE.length).toByteArray();
+    }
+
+    private static ByteString copyArtifact(boolean importPage, byte[] artifact) {
         requireArtifactSize(importPage, artifact == null ? 0 : artifact.length);
         return ByteString.copyFrom(artifact);
     }
@@ -646,10 +713,8 @@ public final class SourceBootstrapCodec {
             throw new IllegalArgumentException("Bootstrap target is not the source publication scope");
         }
         requireArtifactSize(importPage, signedArtifact.size());
-        int keyStart = signedArtifact.size() - SIGNER_AND_SIGNATURE_BYTES;
         int signatureStart = signedArtifact.size() - ZERO_SIGNATURE.length;
-        SourceAuthorityChecks.requireNonzeroDigest(
-                signedArtifact.substring(keyStart, signatureStart).toByteArray(), "bootstrap signer key");
+        SourceAuthorityChecks.requireNonzeroDigest(artifactSigner(signedArtifact), "bootstrap signer key");
         rejectZeroSignature(signedArtifact.substring(signatureStart).toByteArray());
         var out = new ByteArrayOutputStream();
         out.writeBytes(BOOTSTRAP_INTENT_DOMAIN);

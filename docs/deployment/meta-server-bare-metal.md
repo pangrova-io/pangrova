@@ -121,6 +121,10 @@ copied binary from another worktree in place of the approved release artifact.
      and the catalog-config acceptance body to 4096 bytes. The client rejects
      all-zero keys and signatures. MetaServer verifies the signature and
      the signer against the committed policy.
+     Before submitting a mutation or looking up its status, the client
+     checks the signed pending record, policy, initial authority and signer
+     key against the request. Page imports also bind the exact ordinal.
+     Evidence must cover the creation log ID, including its term and node.
    - If a reply is lost, keep the exact original operation ID, administrator
      enrollment, route, action and mutation deadline. Use the corresponding
      read-only method on the same authenticated client. Root operations support

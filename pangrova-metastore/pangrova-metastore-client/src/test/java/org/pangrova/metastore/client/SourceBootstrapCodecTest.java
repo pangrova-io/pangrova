@@ -17,6 +17,7 @@ import java.util.stream.IntStream;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Cross-language canonical artifacts accepted by the production Rust MetaServer. */
 final class SourceBootstrapCodecTest {
@@ -201,6 +202,7 @@ final class SourceBootstrapCodecTest {
         byte[] page = SourceBootstrapCodec.encodePage(
                 pending, exactPolicy, exactPolicy.initialAuthority(), 0, exact, publicKey, signer.sign());
         assertEquals(signingLimit - domain, page.length);
+        assertArrayEquals(page, SourceBootstrapCodec.boundPage(pending, exactPolicy, 0, page).toByteArray());
         assertEquals(32, SourceBootstrapCodec.bootstrapIntentDigest(
                 fill(1), 1, Instant.EPOCH, pending.route(), true, page).length);
         var excess = roster(room + 1);
@@ -212,6 +214,57 @@ final class SourceBootstrapCodecTest {
                 fill(1), 1, Instant.EPOCH, pending.route(), true, oversized));
     }
 
+    @Test
+    void evidenceCoversTheEntireCreationLogIdentityBeforeSigningAndDispatch() throws GeneralSecurityException {
+        var original = pending();
+        var pending = new SourceBootstrapCodec.Pending(original.route(), new SourceBootstrapCodec.LogId(1, 2, 9),
+                original.membership(), original.groupDescriptorSha256());
+        byte[] key = fill(17);
+        var policy = policy(roster(0), MessageDigest.getInstance("SHA-256").digest(key));
+        var authority = policy.initialAuthority();
+        byte[] signature = new byte[64];
+        Arrays.fill(signature, (byte) 1);
+        byte[] evidence = SourceBootstrapCodec.encodeEvidence(
+                pending, pending.created(), policy, authority, key, signature);
+        assertArrayEquals(evidence, SourceBootstrapCodec.boundEvidence(pending, policy, evidence).toByteArray());
+        int offset = Short.BYTES + pending.encode().length;
+        for (var changed : List.of(new SourceBootstrapCodec.LogId(1, 3, 9), new SourceBootstrapCodec.LogId(1, 1, 10),
+                new SourceBootstrapCodec.LogId(2, 0, 9), new SourceBootstrapCodec.LogId(0, 0, 10),
+                new SourceBootstrapCodec.LogId(2, 0, 8))) {
+            assertThrows(IllegalArgumentException.class, () ->
+                    SourceBootstrapCodec.evidenceSignedBody(pending, changed, policy, authority));
+            byte[] foreign = evidence.clone();
+            java.nio.ByteBuffer.wrap(foreign).position(offset)
+                    .putLong(changed.term()).putLong(changed.node()).putLong(changed.index());
+            assertThrows(IllegalArgumentException.class, () ->
+                    SourceBootstrapCodec.boundEvidence(pending, policy, foreign));
+        }
+    }
+
+    @Test
+    void signedPageDoesNotAuthorizeAnotherValidOrdinalOrASeparateSigner() throws GeneralSecurityException {
+        var pending = pending();
+        var rows = roster(0);
+        var keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        byte[] encoded = keys.getPublic().getEncoded();
+        byte[] key = Arrays.copyOfRange(encoded, encoded.length - 32, encoded.length);
+        var policy = policy(rows, MessageDigest.getInstance("SHA-256").digest(key), 2);
+        var first = rows.subList(0, 2);
+        var signer = Signature.getInstance("Ed25519");
+        signer.initSign(keys.getPrivate());
+        signer.update(SourceBootstrapCodec.pageSignedBody(pending, policy, policy.initialAuthority(), 0, first));
+        byte[] page = SourceBootstrapCodec.encodePage(
+                pending, policy, policy.initialAuthority(), 0, first, key, signer.sign());
+        var bound = SourceBootstrapCodec.boundPage(pending, policy, 0, page);
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.boundPage(pending, policy, 1, page));
+        page[page.length - 64 - key.length] ^= 1;
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.boundPage(pending, policy, 0, page));
+        signer.initVerify(keys.getPublic());
+        signer.update(SourceBootstrapCodec.pageSignedBody(pending, policy, policy.initialAuthority(), 0, first));
+        assertEquals(key[0], bound.byteAt(bound.size() - 64 - key.length));
+        assertTrue(signer.verify(bound.substring(bound.size() - 64).toByteArray()));
+    }
+
     private static SourceBootstrapCodec.Pending pending() {
         var route = new MetaRoute(bytes("cluster"), bytes("root"),
                 SourceBootstrapCodec.SOURCE_SCOPE.toByteArray(), 1, 9, 1);
@@ -220,11 +273,15 @@ final class SourceBootstrapCodecTest {
     }
 
     private static SourceBootstrapCodec.SourcePolicy policy(List<SourceBootstrapCodec.Row> rows, byte[] pin) {
+        return policy(rows, pin, 1);
+    }
+
+    private static SourceBootstrapCodec.SourcePolicy policy(List<SourceBootstrapCodec.Row> rows, byte[] pin, int pages) {
         var summary = SourceBootstrapCodec.rosterSummary(rows);
         var authority = new SourceBootstrapCodec.InitialAuthority(
                 new SourceBootstrapCodec.ManifestRef(1, fill(17), "private/source.pb", "v1", 1, summary.hash()),
                 summary.hash(), fill(18), summary.records(), summary.bytes(), 1, summary.maxKeyBytes(),
-                summary.maxValueBytes(), 16, 65536, 1);
+                summary.maxValueBytes(), 16, 65536, pages);
         return new SourceBootstrapCodec.SourcePolicy(64, 4 * 1024 * 1024, 128, 64, 262144,
                 new SourceBootstrapCodec.FramePolicy(1, fill(11), "private/frame", 15),
                 new SourceBootstrapCodec.CatalogConfigPolicy(1, fill(12), "private/config"),
