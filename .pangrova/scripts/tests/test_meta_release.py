@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -56,6 +57,86 @@ def run_script(name: str, *arguments):
         [sys.executable, str(ROOT / "deploy/release" / name), *map(str, arguments)],
         capture_output=True, text=True, timeout=120,
     )
+
+
+class LinuxExecutableTest(unittest.TestCase):
+    """Exercise both Linux release formats on every packaging host."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="pangrova-linux-format-")
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "meta-server"
+        self.path.touch(mode=0o755)
+
+    @staticmethod
+    def elf(machine=62, kind=3):
+        # Sectionless ELF64 with code at offset 240 and separately mapped
+        # dynamic data at offset 256. ET_EXEC also works without PT_DYNAMIC.
+        data = bytearray(304)
+        struct.pack_into(
+            "<16sHHIQQQIHHHHHH", data, 0, b"\x7fELF\x02\x01\x01", kind, machine, 1,
+            0x4000F0, 64, 0, 0, 64, 56, 3 if kind == 3 else 1, 0, 0, 0,
+        )
+        struct.pack_into("<IIQQQQQQ", data, 64, 1, 5, 0, 0x400000, 0, 256, 320, 4096)
+        struct.pack_into("<IIQQQQQQ", data, 120, 1, 6, 256, 0x402100, 0, 48, 48, 4096)
+        struct.pack_into("<IIQQQQQQ", data, 176, 2, 6, 256, 0x402100, 0, 48, 48, 8)
+        struct.pack_into("<QQ", data, 256, 0x6FFFFFFB, 0x08000001)
+        return data
+
+    def check(self, data, target="x86_64-unknown-linux-gnu"):
+        self.path.write_bytes(data)
+        release.check_binary_format(self.path, target)
+
+    def test_accepts_exec_and_pie_only_for_the_selected_machine(self):
+        for arch, machine in (("x86_64", 62), ("aarch64", 183)):
+            for kind in (2, 3):
+                with self.subTest(arch=arch, kind=kind):
+                    self.check(self.elf(machine, kind), f"{arch}-unknown-linux-gnu")
+        with self.assertRaisesRegex(release.ReleaseError, "architecture mismatch"):
+            self.check(self.elf(183))
+        self.path.chmod(0o644)
+        with self.assertRaisesRegex(release.ReleaseError, "not marked executable"):
+            self.check(self.elf())
+
+    def test_rejects_shared_libraries_even_with_an_executable_entry(self):
+        for entries in (
+            [(0x6FFFFFFB, 1)],  # DT_FLAGS_1 with DF_1_NOW only
+            [(0, 0), (0x6FFFFFFB, 0x08000000)],  # bytes after DT_NULL
+            [(0x6FFFFFFB, 0x08000000), (0x6FFFFFFB, 1)],
+            [(0x6FFFFFFB, 0x08000000), (5, 1), (6, 2)],  # no terminator
+        ):
+            with self.subTest(entries=entries), self.assertRaises(release.ReleaseError):
+                data = self.elf()
+                for index, (tag, value) in enumerate(entries):
+                    struct.pack_into("<QQ", data, 256 + 16 * index, tag, value)
+                self.check(data)
+
+    def test_rejects_malformed_or_unmapped_elf_tables_and_code(self):
+        for field, offset, fmt, value in (
+            ("wrong byte order", 5, "B", 2),
+            ("wrong ELF version", 20, "I", 0),
+            ("relocatable object", 16, "H", 1),
+            ("no entry", 24, "Q", 0),
+            ("entry in zero-filled tail", 24, "Q", 0x400100),
+            ("entry in data", 24, "Q", 0x402100),
+            ("program offset", 32, "Q", (1 << 64) - 1),
+            ("program entry size", 54, "H", 55),
+            ("missing dynamic segment", 56, "H", 2),
+            ("program count", 56, "H", 65535),
+            ("non-executable load", 68, "I", 4),
+            ("segment file size", 96, "Q", 321),
+            ("segment alignment", 112, "Q", 3),
+            ("duplicate dynamic segment", 120, "I", 2),
+            ("unmapped dynamic address", 192, "Q", 0x402108),
+            ("partial dynamic entry", 208, "Q", 47),
+        ):
+            with self.subTest(field=field), self.assertRaises(release.ReleaseError):
+                data = self.elf()
+                struct.pack_into("<" + fmt, data, offset, value)
+                self.check(data)
+        for length in (63, 231, 303):
+            with self.subTest(length=length), self.assertRaises(release.ReleaseError):
+                self.check(self.elf()[:length])
 
 
 class MetaReleaseTest(unittest.TestCase):

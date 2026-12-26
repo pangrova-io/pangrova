@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from typing import BinaryIO
 import zlib
 
 ARTIFACT = "pangrova-meta"
@@ -208,6 +209,81 @@ def validate_tag(tag: str | None, package_version: str, candidate: bool) -> tupl
     return release_version, tag, ("candidate" if candidate else "publish")
 
 
+ELF_PROGRAM = struct.Struct("<IIQQQQQQ")
+ELF_DYNAMIC = struct.Struct("<qQ")
+ELF_TABLE_LIMIT = 64 * 1024
+ET_EXEC, ET_DYN = 2, 3
+PT_LOAD, PT_DYNAMIC = 1, 2
+PF_X = 1
+DT_NULL, DT_FLAGS_1, DF_1_PIE = 0, 0x6FFFFFFB, 0x08000000
+
+
+def _elf_table(source: BinaryIO, size: int, offset: int, length: int, record: struct.Struct) -> bytes:
+    if (offset < 64 or not 0 < length <= ELF_TABLE_LIMIT
+            or length % record.size or offset + length > size):
+        fail("Invalid ELF table bounds")
+    source.seek(offset)
+    data = source.read(length)
+    if len(data) != length:
+        fail("Truncated ELF table")
+    return data
+
+
+def _check_linux_executable(source: BinaryIO, head: bytes, target: str, machine: int) -> None:
+    if len(head) != 64 or head[:7] != b"\x7fELF\x02\x01\x01":
+        fail(f"{target} requires a 64-bit little-endian ELF executable")
+    kind, actual_machine, version, entry, phoff = struct.unpack_from("<HHIQQ", head, 16)
+    ehsize, phentsize, phnum = struct.unpack_from("<HHH", head, 52)
+    if kind not in (ET_EXEC, ET_DYN) or actual_machine != machine:
+        fail(f"ELF executable type or architecture mismatch for {target}")
+    if version != 1 or ehsize != 64 or phentsize != ELF_PROGRAM.size:
+        fail("Invalid ELF header version or entry size")
+    size = os.fstat(source.fileno()).st_size
+    table = _elf_table(source, size, phoff, phnum * phentsize, ELF_PROGRAM)
+    loads = []
+    dynamic = None
+    for segment, flags, offset, address, _, filesz, memsz, align in ELF_PROGRAM.iter_unpack(table):
+        if segment not in (PT_LOAD, PT_DYNAMIC):
+            continue
+        if filesz > memsz or offset + filesz > size or address + memsz > 1 << 64:
+            fail("Invalid ELF segment bounds")
+        if align > 1 and (align & (align - 1) or offset % align != address % align):
+            fail("Invalid ELF segment alignment")
+        if segment == PT_LOAD:
+            loads.append((offset, address, filesz, flags))
+        elif dynamic is not None:
+            fail("Multiple ELF dynamic segments")
+        else:
+            dynamic = offset, address, filesz
+    if not entry or not any(flags & PF_X and addr <= entry < addr + length for _, addr, length, flags in loads):
+        fail("ELF entry point is outside file-backed executable code")
+    if kind == ET_EXEC:
+        return
+
+    # Linux PIE and shared libraries both use ET_DYN. An entry point alone
+    # cannot distinguish them. Read the mapped dynamic table, even for a
+    # stripped executable or a static PIE with no interpreter.
+    if dynamic is None:
+        fail("Missing ELF PIE dynamic segment")
+    offset, address, filesz = dynamic
+    if not any(start <= offset and offset + filesz <= start + length and address - addr == offset - start
+               for start, addr, length, _ in loads):
+        fail("Unmapped ELF dynamic segment")
+    table = _elf_table(source, size, offset, filesz, ELF_DYNAMIC)
+    flags_1 = None
+    for tag, value in ELF_DYNAMIC.iter_unpack(table):
+        if tag == DT_NULL:
+            break
+        if tag == DT_FLAGS_1:
+            if flags_1 is not None:
+                fail("Duplicate ELF DT_FLAGS_1")
+            flags_1 = value
+    else:
+        fail("Unterminated ELF dynamic segment")
+    if flags_1 is None or not flags_1 & DF_1_PIE:
+        fail("ELF ET_DYN requires a position-independent executable (DF_1_PIE)")
+
+
 def check_binary_format(path: Path, target: str, executable_required: bool = True) -> None:
     if not path.is_file() or path.is_symlink():
         fail(f"Missing or non-regular meta-server executable: {path}")
@@ -218,13 +294,9 @@ def check_binary_format(path: Path, target: str, executable_required: bool = Tru
     system, _, machine = TARGETS[target]
     with path.open("rb") as source:
         head = source.read(64)
-    if system == "linux":
-        if len(head) < 64 or head[:6] != b"\x7fELF\x02\x01":
-            fail(f"{target} requires a 64-bit little-endian ELF executable")
-        file_type, actual_machine = struct.unpack_from("<HH", head, 16)
-        if file_type != 2 or actual_machine != machine:
-            fail(f"ELF executable type or architecture mismatch for {target}")
-    else:
+        if system == "linux":
+            _check_linux_executable(source, head, target, machine)
+            return
         if len(head) < 32 or head[:4] != b"\xcf\xfa\xed\xfe":
             fail(f"{target} requires a thin 64-bit Mach-O executable")
         actual_machine, _, file_type = struct.unpack_from("<III", head, 4)

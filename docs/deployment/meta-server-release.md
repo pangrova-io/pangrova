@@ -72,6 +72,15 @@ matching the non-SNAPSHOT workspace package version unless `--candidate` is set.
 Supported targets are `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
 `x86_64-apple-darwin`, and `aarch64-apple-darwin`.
 
+For Linux, keep the toolchain's normal executable settings. The packaging and
+verification commands accept 64-bit little-endian ELF executables (`ET_EXEC`)
+and position-independent executables (`ET_DYN` with `DF_1_PIE` in the mapped
+dynamic table). The entry point must lie in the file-backed part of an
+executable load segment. A shared library with an entry point still fails
+the PIE check. Each program header table and dynamic table read is limited
+to 64 KiB. Run both commands on a host that can execute the target binary
+for its version check.
+
 No private key or secret is read from or written to the repository during packaging.
 
 ## Signing key provisioning and rotation
