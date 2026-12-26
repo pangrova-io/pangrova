@@ -72,7 +72,7 @@ Only bounded namespace/profile cells reach Raft; file bytes, multipart state,
 directory pages, per-object versions and manifests remain in native formats and
 object storage, and provider credentials are never accepted or returned by Meta.
 
-The typed `SourceAuthorityService` mutation actions (intents 38/39) and
+The typed `SourceAuthorityService` mutation actions (intents 41/42) and
 `ReadFileRegistry` RPC expose recorded mutations and bounded point/list reads
 for an authenticated current Coordinator actor over the existing source route,
 with `ReadRoute` echo and applied/observed cuts; reads require no read-only

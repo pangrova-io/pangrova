@@ -23,13 +23,13 @@ import java.util.UUID;
 
 /**
  * Canonical original FILE/Stage namespace and immutable storage-profile intent
- * encoding for SourceAuthority command38/39. It carries no provider
+ * encoding for SourceAuthority command41/42. It carries no provider
  * credentials, file bytes, observed server time or accepted transport actor.
  */
 @Internal
 public final class SourceFileRegistryIntentCodec {
-    private static final int FILE_SPACE = 38;
-    private static final int STORAGE_PROFILE = 39;
+    private static final int FILE_SPACE = 41;
+    private static final int STORAGE_PROFILE = 42;
     private static final int MAX_NAME_CHARS = 255;
     private static final int MAX_NAME_BYTES = 1020;
     private static final int MAX_OWNER_CHARS = 255;

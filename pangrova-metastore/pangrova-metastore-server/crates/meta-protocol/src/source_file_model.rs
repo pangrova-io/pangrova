@@ -11,8 +11,8 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 
-pub const FILE_SPACE_INTENT_TAG: u16 = 38;
-pub const STORAGE_PROFILE_INTENT_TAG: u16 = 39;
+pub const FILE_SPACE_INTENT_TAG: u16 = 41;
+pub const STORAGE_PROFILE_INTENT_TAG: u16 = 42;
 pub const FILE_SPACE_OUTCOME_TAG: u8 = 17;
 pub const STORAGE_PROFILE_OUTCOME_TAG: u8 = 18;
 pub const MAX_FILE_SPACE_NAME_CHARS: usize = 255;
@@ -1392,6 +1392,91 @@ mod tests {
         };
         let body = profile.encode_body().unwrap();
         assert_eq!(StorageProfileIntent::decode_body(&body).unwrap(), profile);
+    }
+
+    #[test]
+    fn canonical_typed_command_roundtrips_file_space_and_storage_profile() {
+        let route = crate::command_model::MetaScopeRoute {
+            cluster_incarnation: b"cluster".to_vec(),
+            group_id: b"group".to_vec(),
+            scope_id: crate::root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),
+            owner_epoch: 1,
+            directory_revision: 1,
+            authority_epoch: 1,
+        };
+        let registry_scope = crate::source_transport_model::registry_scope(
+            &crate::root_directory_model::RootActorRole::Coordinator,
+        )
+        .unwrap();
+        let actor = crate::source_transport_model::SourceTransportActor {
+            certificate_sha256: [3; 32],
+            enrollment_revision: 2,
+            enrollment_sha256: [2; 32],
+            permanent_process_sha256: [3; 32],
+            root_route: crate::command_model::MetaScopeRoute {
+                scope_id: crate::root_directory_model::ROOT_DIRECTORY_SCOPE.to_vec(),
+                ..route.clone()
+            },
+            registry_route: crate::command_model::MetaScopeRoute {
+                scope_id: registry_scope.to_vec(),
+                ..route.clone()
+            },
+        };
+        let file = FileSpaceIntent {
+            coordinator_certificate_sha256: [3; 32],
+            coordinator_enrollment_revision: 2,
+            coordinator_id: "coord".into(),
+            coordinator_incarnation: "inc".into(),
+            action: FileSpaceAction::Create {
+                space_type: FileSpaceType::Stage,
+                catalog: "lake".into(),
+                schema: "raw".into(),
+                name: "events".into(),
+                external: false,
+                storage_profile: String::new(),
+                location: String::new(),
+                directory_enabled: true,
+                comment: String::new(),
+                owner: "writer".into(),
+                if_not_exists: false,
+            },
+        };
+        let profile = StorageProfileIntent {
+            coordinator_certificate_sha256: [3; 32],
+            coordinator_enrollment_revision: 2,
+            coordinator_id: "coord".into(),
+            coordinator_incarnation: "inc".into(),
+            action: StorageProfileAction::Unregister { name: "media".into() },
+        };
+        for intent in [
+            crate::source_publication_model::SourceIntent::FileSpace(Box::new(file)),
+            crate::source_publication_model::SourceIntent::StorageProfile(Box::new(profile)),
+        ] {
+            let mut command = crate::source_publication_model::SourceAuthorityCommand {
+                transport_actor: actor.clone(),
+                route: route.clone(),
+                operation_id: b"op-1".to_vec(),
+                absolute_deadline: instant(100),
+                intent,
+                intent_sha256: [0; 32],
+                observed_at: instant(50),
+                activation_version: 1,
+                archive_evidence: None,
+            };
+            command.intent_sha256 = command.digest().unwrap();
+            let typed = crate::command_model::TypedCommand::SourceAuthority(command);
+            let encoded = typed.encode_payload(65536).unwrap();
+            assert_eq!(
+                crate::command_model::TypedCommand::decode_payload(
+                    &encoded,
+                    typed.required_features(),
+                    1,
+                    65536
+                )
+                .unwrap(),
+                typed
+            );
+        }
     }
 
     #[test]
