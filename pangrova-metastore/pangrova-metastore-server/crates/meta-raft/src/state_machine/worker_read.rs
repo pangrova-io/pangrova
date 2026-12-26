@@ -135,16 +135,78 @@ pub struct WorkerReadSession<'view,'db>{
  expected_members:u64,
  deadline:ReadDeadline,
 }
-impl<'view,'db> WorkerReadSession<'view,'db>{
- pub(crate) fn open_after_shared_read_index(view:&'view ReadView<'db>,expected_route:&MetaScopeRoute,
-  expected_activation:u64,minimum_applied:PersistedLogId,observed_at:InstantValue,deadline:ReadDeadline,
-  trusted_now:&mut impl FnMut()->Result<InstantValue>)->Result<Self>{
+
+/// Point and Watch run inside with_verified_view. Bind its exact scope
+/// to that borrow so the validated state cannot be used on a later pin.
+/// List needs a separate, fully validated view owned by the blocking task.
+pub(super) struct SelectedWorkerScope<'view, 'db> {
+    view: &'view ReadView<'db>,
+    revision: WorkerReadRevision,
+    deadline: ReadDeadline,
+}
+
+impl<'view, 'db> SelectedWorkerScope<'view, 'db> {
+    pub(super) fn select(
+        inner: &super::apply_core::Inner,
+        view: &'view ReadView<'db>,
+        selected: &super::apply_core::Selected,
+        cluster: &[u8],
+        group: &[u8],
+        applied: PersistedLogId,
+        observed_at: InstantValue,
+        route: MetaScopeRoute,
+        deadline: ReadDeadline,
+    ) -> io::Result<std::result::Result<Self, super::ReadFailure>> {
+        let activation_version = match super::read::exact_scope(
+            inner, view, selected, cluster, group, applied, observed_at, &route,
+        )? {
+            Ok(activation) => activation,
+            Err(error) => return Ok(Err(error)),
+        };
+        let revision = WorkerReadRevision {
+            route,
+            activation_version,
+            generation: selected.generation,
+            applied,
+            observed_at,
+            expires_at: deadline.absolute,
+        };
+        Ok(Ok(Self { view, revision, deadline }))
+    }
+
+    pub(super) fn open(
+        self,
+        cursor_activation: Option<u64>,
+        trusted_now: &mut impl FnMut() -> Result<InstantValue>,
+    ) -> Result<WorkerReadSession<'view, 'db>> {
+        let begin = begin_session(&self.revision.route, self.revision.observed_at, self.deadline, trusted_now)?;
+        if cursor_activation.is_some_and(|expected| expected != self.revision.activation_version) {
+            return Err(WorkerReadError::StaleRoute);
+        }
+        WorkerReadSession::finish_open(self.view, self.revision, self.deadline, begin, trusted_now)
+    }
+}
+
+fn begin_session(
+    expected_route: &MetaScopeRoute,
+    observed_at: InstantValue,
+    deadline: ReadDeadline,
+    trusted_now: &mut impl FnMut() -> Result<InstantValue>,
+) -> Result<InstantValue> {
   worker_model::require_worker_registry_scope(&expected_route.scope_id).map_err(invalid)?;
   expected_route.validate().map_err(invalid)?;
   observed_at.validate().map_err(corrupt)?;deadline.absolute.validate().map_err(corrupt)?;
   if observed_at.nano%1000!=0{return Err(WorkerReadError::Unavailable(io::Error::other("qualified read time not canonical microsecond")))}
   check_deadline(deadline,observed_at,observed_at)?;
   let begin=trusted_now()?;check_deadline(deadline,begin,observed_at)?;
+  Ok(begin)
+}
+
+impl<'view,'db> WorkerReadSession<'view,'db>{
+ pub(crate) fn open_after_shared_read_index(view:&'view ReadView<'db>,expected_route:&MetaScopeRoute,
+  expected_activation:u64,minimum_applied:PersistedLogId,observed_at:InstantValue,deadline:ReadDeadline,
+  trusted_now:&mut impl FnMut()->Result<InstantValue>)->Result<Self>{
+  let begin = begin_session(expected_route, observed_at, deadline, trusted_now)?;
   let Some(selector)=view.read(Family::HardState,ACTIVE_GENERATION_KEY).map_err(storage)? else{return Err(WorkerReadError::NotApplied)};
   let generation=state_model::decode_active_generation(&selector).map_err(corrupt)?;
   let Some(applied_raw)=view.read(Family::HardState,LAST_APPLIED_KEY).map_err(storage)? else{return Err(WorkerReadError::NotApplied)};
@@ -162,13 +224,24 @@ impl<'view,'db> WorkerReadSession<'view,'db>{
   let(rev,floor)=state_model::decode_clock(&raw).map_err(corrupt)?;
   if rev>applied.index{return Err(WorkerReadError::Corrupt("worker clock floor beyond selected applied revision"))}
   if observed_at<floor{return Err(WorkerReadError::Unavailable(io::Error::other("trusted clock precedes committed worker clock floor")))}
+  let revision = WorkerReadRevision { route, activation_version, generation, applied, observed_at, expires_at: deadline.absolute };
+  Self::finish_open(view, revision, deadline, begin, trusted_now)
+ }
+ fn finish_open(
+     view: &'view ReadView<'db>,
+     revision: WorkerReadRevision,
+     deadline: ReadDeadline,
+     begin: InstantValue,
+     trusted_now: &mut impl FnMut() -> Result<InstantValue>,
+ ) -> Result<Self> {
+  let WorkerReadRevision { generation, applied, observed_at, ref route, .. } = revision;
   let key=worker_model::worker_budget_key(generation,&route.scope_id).map_err(corrupt)?;
   let Some(raw)=view.read(Family::State,&key).map_err(storage)? else{return Err(WorkerReadError::Corrupt("qualified worker scope lacks committed registry policy"))};
   let(rev,budget)=WorkerRegistryBudget::decode(&raw).map_err(corrupt)?;
   if rev>applied.index{return Err(WorkerReadError::Corrupt("worker registry policy beyond selected applied revision"))}
   let end=trusted_now()?;check_deadline(deadline,end,observed_at)?;
   if end<begin{return Err(WorkerReadError::Unavailable(io::Error::other("trusted read clock regressed")))}
-  Ok(Self{view,revision:WorkerReadRevision{route,activation_version,generation,applied,observed_at,expires_at:deadline.absolute},expected_members:budget.used_members,deadline})
+  Ok(Self { view, revision, expected_members: budget.used_members, deadline })
  }
  pub fn revision(&self)->&WorkerReadRevision{&self.revision}
  fn deadline(&self,now:InstantValue)->Result<()>{

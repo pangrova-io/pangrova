@@ -48,6 +48,14 @@ Both paths authorize again after reading the Worker. Membership, route,
 process and recovery checks apply to the original view and its recheck.
 No role or permission is cached between calls.
 
+Worker point and Watch reads use the scope, clock floor, generation and
+applied revision from their pinned Raft view. A paginated list owns a
+separate snapshot and validates it independently. Each new page rechecks
+the original Coordinator membership and the owner of the pinned revision.
+Cancellation during a page, failed validation or renewal of the original
+lease closes the cursor. Start a new list to obtain a complete revision.
+A failed page cannot be skipped by resuming the same cursor.
+
 The registry service groups Worker membership, telemetry and paged reads
 with the Coordinator membership and catalog baseline handlers. Both
 use the same read position encoding. The host supplies one cursor seal

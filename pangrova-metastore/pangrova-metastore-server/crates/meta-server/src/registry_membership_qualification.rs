@@ -428,7 +428,7 @@ async fn worker_publication_boundaries(
     // Drain the actual pinned List one member at a time. A later page
     // cannot reuse the first page's authorization or widen the List cut.
     let slots = Arc::new(tokio::sync::Semaphore::new(1));
-    let mut session = group.open_worker_list(
+    let open = |clock: Arc<dyn TrustedReadClock>| group.open_worker_list(
         group, group,
         WorkerListRequest {
             route: route.clone(),
@@ -437,8 +437,69 @@ async fn worker_publication_boundaries(
                 max_members: 1, max_response_bytes: 1024 * 1024 - 16 * 1024, scan_bytes: 8 * 1024 * 1024,
             },
         },
-        coordinator, deadline(), clock.clone(), slots.clone().try_acquire_owned().unwrap(),
+        coordinator, deadline(), clock, slots.clone().try_acquire_owned().unwrap(),
+    );
+
+    // A canceled request cannot leave a retained handle able to resume
+    // a cursor that might already have advanced. Keep that handle alive
+    // until the blocking pin owner has actually released its permit.
+    struct CancelClock {
+        source: Arc<TraceClock>,
+        caller: std::sync::OnceLock<std::thread::ThreadId>,
+        release: std::sync::Mutex<()>,
+    }
+    impl TrustedReadClock for CancelClock {
+        fn now(&self) -> std::io::Result<InstantValue> {
+            if self.caller.get().is_some_and(|id| *id != std::thread::current().id()) {
+                drop(self.release.lock().unwrap());
+            }
+            self.source.now()
+        }
+    }
+    let canceled_clock = Arc::new(CancelClock {
+        source: trace(), caller: std::sync::OnceLock::new(), release: std::sync::Mutex::new(()),
+    });
+    let mut canceled = open(canceled_clock.clone()).await.unwrap();
+    {
+        // Even a fast voter cannot finish synchronously. At least the pin
+        // owner needs a clock sample on its own blocking thread. There is
+        // no await or wall-clock sleep while the test holds this gate.
+        let _blocked = canceled_clock.release.lock().unwrap();
+        canceled_clock.caller.set(std::thread::current().id()).unwrap();
+        let mut pending = Box::pin(group.next_worker_list(
+            group, group, coordinator, &mut canceled, canceled_clock.clone(),
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(pending.as_mut(), &mut cx).is_pending());
+    }
+    let end = canceled.cursor_deadline().monotonic_end();
+    drop(tokio::time::timeout_at(end, slots.acquire()).await.unwrap().unwrap());
+    assert_eq!(group.next_worker_list(
+        group, group, coordinator, &mut canceled, canceled_clock,
+    ).await.unwrap_err(), ReadFailure::StaleRoute);
+
+    // Regress only the last sample after the real pin returned page one.
+    let probe_clock = trace();
+    let mut probe = open(probe_clock.clone()).await.unwrap();
+    let page = group.next_worker_list(
+        group, group, coordinator, &mut probe, probe_clock.clone(),
     ).await.unwrap();
+    assert!(page.page.has_more);
+    let rollback_clock = probe_clock.change_last(page.page.revision.observed_at);
+    let end = probe.cursor_deadline().monotonic_end();
+    drop(probe);
+    drop(tokio::time::timeout_at(end, slots.acquire()).await.unwrap().unwrap());
+    let mut failed = open(rollback_clock.clone()).await.unwrap();
+    assert_eq!(group.next_worker_list(
+        group, group, coordinator, &mut failed, rollback_clock.clone(),
+    ).await.unwrap_err(), ReadFailure::Unavailable);
+    let end = failed.cursor_deadline().monotonic_end();
+    drop(tokio::time::timeout_at(end, slots.acquire()).await.unwrap().unwrap());
+    assert_eq!(group.next_worker_list(
+        group, group, coordinator, &mut failed, rollback_clock,
+    ).await.unwrap_err(), ReadFailure::StaleRoute);
+
+    let mut session = open(clock.clone()).await.unwrap();
     assert_eq!(session.identity(), actor);
     let mut previous = None;
     let (cursor, activation_version) = loop {
@@ -468,13 +529,20 @@ async fn worker_publication_boundaries(
     drop(session);
     drop(tokio::time::timeout_at(end, slots.acquire()).await.unwrap().unwrap());
 
+    let watch_request = WorkerWatchRequest {
+        route: route.clone(), cursor, activation_version, max_events: 128,
+        max_bytes: 1024 * 1024 - 16 * 1024,
+    };
+    let mut stale = watch_request.clone();
+    stale.activation_version = activation_version.checked_add(1).unwrap();
+    for (request, valid) in [(stale, true), (watch_request.clone(), false)] {
+        assert_eq!(group.read_worker_watch(
+            group, group, request, coordinator, deadline(), clock.clone(),
+            |current| valid && current == &actor,
+        ).await.unwrap_err(), ReadFailure::StaleRoute);
+    }
     let watch = group.read_worker_watch(
-        group, group,
-        WorkerWatchRequest {
-            route: route.clone(), cursor, activation_version, max_events: 128,
-            max_bytes: 1024 * 1024 - 16 * 1024,
-        },
-        coordinator, deadline(), clock.clone(), |current| current == &actor,
+        group, group, watch_request, coordinator, deadline(), clock.clone(), |current| current == &actor,
     ).await.unwrap();
     assert_eq!(watch.actor, actor);
     assert_eq!(watch.deadline.absolute_deadline(), watch.revision.expires_at);
@@ -2714,6 +2782,28 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
     );
     assert_eq!(ready_coord.lifecycle, 2);
     assert_eq!(ready_coord.fence, Some(wire_fence(&fence2)));
+    // A Coordinator renewal changes the authenticated membership cut even
+    // when the process, credential, route and original page budget still match.
+    let worker_route_wire = wire_route(&worker_route);
+    let fresh_worker_list = || wire::ListWorkersRequest {
+        route: Some(worker_route_wire.clone()),
+        absolute_deadline: Some(wire_time(w_deadline())),
+        max_members: Some(1),
+        max_response_bytes: Some(1024 * 1024),
+        start: Some(wire::list_workers_request::Start::Fresh(wire::StartWorkerList {})),
+        minimum_applied: None,
+    };
+    let mut prior = fresh_worker_list();
+    let first = registry_client.list_workers(prior.clone()).await.unwrap().into_inner();
+    let Some(wire::list_workers_response::Result::Page(first)) = first.result else {
+        panic!("expected a Worker page before renewal");
+    };
+    assert_eq!(first.members.len(), 1);
+    let prior_expiry = from_wire_time(first.cut.as_ref().unwrap().expires_at.as_ref().unwrap());
+    let Some(wire::worker_list_page::Continuation::NextPageToken(token)) = first.continuation else {
+        panic!("expected a retained Worker pin before renewal");
+    };
+    prior.start = Some(wire::list_workers_request::Start::PageToken(token));
     let (action, wire_action) = coord_renew(fence2.clone(), 60_000);
     let ready_renew = coord_receipt(
         coord_mutate(
@@ -2729,21 +2819,21 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
         .await,
     );
     assert_eq!(ready_renew.lifecycle, 2);
+    assert_eq!(ready_renew.fence, ready_coord.fence);
+    assert_eq!(ready_renew.member_version.unwrap(), ready_coord.member_version.unwrap() + 1);
+    let invalidated = registry_client.list_workers(prior).await.unwrap().into_inner();
+    assert!(clock.now().unwrap() < prior_expiry);
+    assert!(matches!(
+        invalidated.result,
+        Some(wire::list_workers_response::Result::ResyncRequired(_))
+    ));
     metadata_reads::ready(&coord2_channel, &source_route, w_deadline(), &ready_renew).await;
     metadata_reads::denied(&coord1_channel, &source_route, w_deadline()).await;
     metadata_reads::denied(&worker_c_channel, &source_route, w_deadline()).await;
 
     // Real generated Worker Registry List/Get/Watch on the same listener,
     // authenticated by the current Ready Coordinator mTLS leaf.
-    let worker_route_wire = wire_route(&worker_route);
-    let mut list_request = wire::ListWorkersRequest {
-        route: Some(worker_route_wire.clone()),
-        absolute_deadline: Some(wire_time(w_deadline())),
-        max_members: Some(1),
-        max_response_bytes: Some(1024 * 1024),
-        start: Some(wire::list_workers_request::Start::Fresh(wire::StartWorkerList {})),
-        minimum_applied: None,
-    };
+    let mut list_request = fresh_worker_list();
     let mut first_page_token = None;
     let mut member_names = Vec::new();
     let completed_cursor;
