@@ -40,6 +40,16 @@ observer (7) precedes the provider identity (5, 6). The same rule applies
 inside an original request carried by a receipt lookup. A second ordering,
 a duplicate member or an unknown field fails validation.
 
+The root administrator can read a snapshot role or a specific voter's grant
+through the Java client's `readRoleSlot` and `readGrantSlot` methods. Each
+call supplies an explicit pending scope attempt, floor advance attempt or
+expectation of no pending work. One authenticated read returns the current,
+pending and ordinary versions at the same applied position. The selected
+placement includes the live storage generation. Historical grants retain
+their original generation for comparison and cannot authorize a replacement
+replica. An empty slot describes only this observed position. It cannot
+establish that a previous proposal will never commit.
+
 For example, an execution request enters `meta-service::execution`. The shared
 codec validates required fields, route epochs and timestamps. Transport identity
 comes from the verified TLS connection. The service selects an owned group and

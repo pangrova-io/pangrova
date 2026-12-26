@@ -11,10 +11,13 @@ import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.RegistryDiscovery;
 import org.pangrova.metastore.client.RootRecoveryAuthorityClient.ActiveScope;
 import org.pangrova.metastore.client.RootRecoveryAuthorityClient.AnchorReceipt;
+import org.pangrova.metastore.client.RootRecoveryAuthorityClient.NoPending;
 import org.pangrova.metastore.client.RootRecoveryAuthorityClient.PendingScope;
+import org.pangrova.metastore.client.RootRecoveryAuthorityClient.ScopeAttempt;
 import org.pangrova.metastore.client.RootRecoveryAuthorityClient.ScopeReadResult;
 import org.pangrova.metastore.client.RootRecoveryAuthorityClient.ScopeReceipt;
 import org.pangrova.metastore.client.RootRecoveryAuthorityClient.SnapshotReceipt;
+import org.pangrova.metastore.client.RootRecoveryAuthorityClient.SnapshotSlot;
 import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Cursor;
 import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Member;
 import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Snapshot;
@@ -281,10 +284,23 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             var rootTarget = RootSnapshotTarget.newBuilder().setClusterIncarnation(ByteString.copyFrom(CLUSTER))
                     .setGroupId(ByteString.copyFrom(GROUP)).setNodeId(0).setStorageGeneration(1).build();
             var maximumTarget = RaftLogId.newBuilder().setTerm(1_000_000).setNodeId(0).setIndex(1_000_000).build();
+            var empty = assertInstanceOf(SnapshotSlot.class, rootAdminOne.readRoleSlot(
+                    rootRoute, NoPending.EXPECTED, deadline(10), call(deadline(10)))).observation();
+            assertFalse(empty.hasCurrent() || empty.hasPending() || empty.hasOrdinaryScoped());
             var rootRole = snapshot(rootAdminOne.issueRole(null, anchorFence, 3, recoveryExpiry, rootRoute,
                     deadline(10), call(deadline(10))));
-            snapshot(rootAdminOne.issueGrant(rootRoute, rootRole.recordSha256(), null, anchorFence, rootTarget,
-                    maximumTarget, recoveryExpiry, deadline(10), call(deadline(10))));
+            var roleCut = assertInstanceOf(SnapshotSlot.class, rootAdminOne.readRoleSlot(
+                    rootRoute, NoPending.EXPECTED, deadline(10), call(deadline(10)))).observation();
+            assertArrayEquals(rootRole.recordSha256(), roleCut.getCurrent().getRecordSha256().toByteArray());
+            assertEquals(3, roleCut.getCurrent().getRole().getCapabilities());
+            assertEquals(rootRole.recordRevision(), roleCut.getCurrent().getChanged().getIndex());
+            var rootGrant = snapshot(rootAdminOne.issueGrant(rootRoute, rootRole.recordSha256(), null, anchorFence,
+                    rootTarget, maximumTarget, recoveryExpiry, deadline(10), call(deadline(10))));
+            var wrongPlacement = rootTarget.toBuilder().setStorageGeneration(2).build();
+            var denied = assertInstanceOf(RootRecoveryAuthorityClient.Unavailable.class,
+                    rootAdminOne.readGrantSlot(rootRoute, wrongPlacement, NoPending.EXPECTED,
+                            deadline(10), call(deadline(10))));
+            assertEquals(RootRecoveryUnavailableReason.ROOT_RECOVERY_UNAVAILABLE_REASON_STALE_ROUTE, denied.reason());
 
             // 2. Production root-recover mode persists the initial root backup/release; restart after each scope recovery.
             adminOne.close();
@@ -295,6 +311,13 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             var rootAdmin = adminTwo.rootRecoveryAuthority(rootRoute, adminRev);
             assertInstanceOf(RootRecoveryAuthorityClient.Administrator.class,
                     rootAdmin.readAdministrator(deadline(10), call(deadline(10))));
+
+            var grantAfterRestart = assertInstanceOf(SnapshotSlot.class, rootAdmin.readGrantSlot(
+                    rootRoute, rootTarget, NoPending.EXPECTED, deadline(10), call(deadline(10)))).observation();
+            assertArrayEquals(rootGrant.recordSha256(), grantAfterRestart.getCurrent().getRecordSha256().toByteArray());
+            assertEquals(rootGrant.recordRevision(), grantAfterRestart.getCurrent().getChanged().getIndex());
+            assertEquals(rootTarget, grantAfterRestart.getCurrent().getGrant().getTarget());
+            assertEquals(maximumTarget, grantAfterRestart.getCurrent().getGrant().getMaximumTarget());
 
             // 3. Provision and activate the source scope with real signed bootstrap/catalog qualification flows.
             List<SourceBootstrapCodec.Row> sourceRows = List.of(
@@ -380,6 +403,12 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             MetaClient adminThree = client(clients, authority, adminId, userPort, userLeafHex);
             rootAdmin = adminThree.rootRecoveryAuthority(rootRoute, adminRev);
             assertInstanceOf(ActiveScope.class, rootAdmin.readScopeStatus(SOURCE_SCOPE, deadline(10), call(deadline(10))));
+
+            var qualified = assertInstanceOf(SnapshotSlot.class, rootAdmin.readRoleSlot(
+                    sourceRoute, NoPending.EXPECTED, deadline(10), call(deadline(10)))).observation();
+            assertTrue(qualified.getCurrent().hasQualified());
+            assertEquals(sourcePending.created(), qualified.getCurrent().getQualified().getAttempt().getCreated());
+            assertFalse(qualified.hasPending());
 
             // 4. Provision and activate the Worker Registry scope (source and pending worker both staged).
             var workerProvision = provisionScope(rootAdmin, rootRoute, "provision-worker-registry",
@@ -826,8 +855,19 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         byte[] pendingId = pendingScopeId.toByteArray();
         Instant d = deadline(10);
         var role = snapshot(admin.issueRecoveryRole(pendingId, created, anchor, expiry, targetRoute, d, call(d)));
-        snapshot(admin.issueRecoveryGrant(pendingId, created, targetRoute, role.recordSha256(), null, anchor, target,
-                maximumTarget, expiry, d, call(d)));
+        var grant = snapshot(admin.issueRecoveryGrant(pendingId, created, targetRoute, role.recordSha256(), null,
+                anchor, target, maximumTarget, expiry, d, call(d)));
+        var expected = new ScopeAttempt(pendingScopeId, created);
+        var roleCut = assertInstanceOf(SnapshotSlot.class,
+                admin.readRoleSlot(targetRoute, expected, d, call(d))).observation();
+        assertArrayEquals(role.recordSha256(), roleCut.getPending().getRecordSha256().toByteArray());
+        var grantCut = assertInstanceOf(SnapshotSlot.class,
+                admin.readGrantSlot(targetRoute, target, expected, d, call(d))).observation();
+        assertArrayEquals(grant.recordSha256(), grantCut.getPending().getRecordSha256().toByteArray());
+        assertEquals(roleCut.getPending().getRecordSha256(), grantCut.getPending().getGrant().getRoleSha256());
+        var stale = assertInstanceOf(RootRecoveryAuthorityClient.Unavailable.class,
+                admin.readRoleSlot(targetRoute, NoPending.EXPECTED, d, call(d)));
+        assertEquals(RootRecoveryUnavailableReason.ROOT_RECOVERY_UNAVAILABLE_REASON_STALE_ROUTE, stale.reason());
     }
 
     private static SnapshotReceipt snapshot(RootRecoveryAuthorityClient.MutationResult result) {

@@ -13,6 +13,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.protocol.meta.v1.RaftLogId;
+import org.pangrova.protocol.meta.v1.ReadRootSnapshotSlotRequest;
 import org.pangrova.protocol.meta.v1.ResolveRootRecoveryOperationRequest;
 import org.pangrova.protocol.meta.v1.ResolveRootRecoveryOperationResponse;
 import org.pangrova.protocol.meta.v1.ResolveSourceBootstrapRequest;
@@ -24,6 +25,11 @@ import org.pangrova.protocol.meta.v1.RootRecoveryMutationResponse;
 import org.pangrova.protocol.meta.v1.RootRecoveryOperationMissing;
 import org.pangrova.protocol.meta.v1.RootRecoveryUnavailable;
 import org.pangrova.protocol.meta.v1.RootRecoveryUnavailableReason;
+import org.pangrova.protocol.meta.v1.RootSnapshotGrantVersion;
+import org.pangrova.protocol.meta.v1.RootSnapshotOrdinaryVersion;
+import org.pangrova.protocol.meta.v1.RootSnapshotSlotObservation;
+import org.pangrova.protocol.meta.v1.RootSnapshotSlotVersion;
+import org.pangrova.protocol.meta.v1.RootSnapshotTarget;
 import org.pangrova.protocol.meta.v1.SourceBootstrapMutationRequest;
 import org.pangrova.protocol.meta.v1.SourceBootstrapMutationResponse;
 import org.pangrova.protocol.meta.v1.SourceBootstrapServiceGrpc;
@@ -126,6 +132,36 @@ final class RootRecoveryResolutionTest {
     private RootRecoveryAuthorityClient.Resolution revoke(Instant until, MetaCallDeadline workflow) {
         return new RootRecoveryAuthorityClient(channel, ROOT, ADMIN, 7)
                 .resolveRevoke(OPERATION.toByteArray(), TARGET.toByteArray(), 5, ORIGINAL, until, workflow);
+    }
+
+    @Test
+    void slotRequiresExactLiveSelectorAndPreservesOriginalGrantGeneration() {
+        var route = MetaWireCodec.encodeRoute(ROOT);
+        var target = RootSnapshotTarget.newBuilder().setClusterIncarnation(route.getClusterIncarnation())
+                .setGroupId(route.getGroupId()).setNodeId(0).setStorageGeneration(2).build();
+        var original = target.toBuilder().setStorageGeneration(1).build();
+        var request = ReadRootSnapshotSlotRequest.newBuilder().setRootRoute(route).setTargetRoute(route)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(status)).setGrant(target).build();
+        var grant = RootSnapshotGrantVersion.newBuilder().setTarget(original).setMaximumTarget(CUT)
+                .setRoleSha256(TARGET).build();
+        var version = RootSnapshotSlotVersion.newBuilder().setIssued(CUT).setChanged(CUT).setRecordSha256(ADMIN)
+                .setCertificateSha256(TARGET).setActive(true).setExpiresAt(MetaWireCodec.encodeInstant(ORIGINAL.truncatedTo(ChronoUnit.MICROS)))
+                .setOrdinary(RootSnapshotOrdinaryVersion.getDefaultInstance()).setGrant(grant).build();
+        var slot = RootSnapshotSlotObservation.newBuilder().setRoute(route).setGrant(target).setApplied(CUT)
+                .setObservedAt(MetaWireCodec.encodeInstant(ORIGINAL)).setCurrent(version).build();
+        RootSnapshotSlotChecks.requireObservation(request, slot, status);
+        var wrongNode = grant.toBuilder().setTarget(original.toBuilder().setNodeId(3));
+        var noGeneration = grant.toBuilder().setTarget(original.toBuilder().clearStorageGeneration());
+        for (var changed : List.of(slot.toBuilder().setGrant(original),
+                slot.toBuilder().setCurrent(version.toBuilder().setGrant(wrongNode)),
+                slot.toBuilder().setCurrent(version.toBuilder().setGrant(noGeneration)),
+                slot.toBuilder().setCurrent(version.toBuilder().setChanged(CUT.toBuilder().setTerm(2))),
+                slot.toBuilder().setCurrent(version.toBuilder().clearActive()),
+                slot.toBuilder().setPending(version), slot.toBuilder().setOrdinaryScoped(version))) {
+            var error = assertThrows(StatusRuntimeException.class,
+                    () -> RootSnapshotSlotChecks.requireObservation(request, changed.build(), status));
+            assertEquals(Status.Code.DATA_LOSS, error.getStatus().getCode());
+        }
     }
 
     @Test

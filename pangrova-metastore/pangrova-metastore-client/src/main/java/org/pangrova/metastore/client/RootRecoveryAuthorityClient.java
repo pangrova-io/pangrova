@@ -14,13 +14,16 @@ import org.pangrova.protocol.meta.v1.ReadRootRecoveryActorRequest;
 import org.pangrova.protocol.meta.v1.ReadRootRecoveryActorResponse;
 import org.pangrova.protocol.meta.v1.ReadRootScopeStatusRequest;
 import org.pangrova.protocol.meta.v1.ReadRootScopeStatusResponse;
+import org.pangrova.protocol.meta.v1.ReadRootSnapshotSlotRequest;
+import org.pangrova.protocol.meta.v1.ReadRootSnapshotSlotResponse;
 import org.pangrova.protocol.meta.v1.ReadRoute;
 import org.pangrova.protocol.meta.v1.ResolveRootRecoveryOperationRequest;
 import org.pangrova.protocol.meta.v1.ResolveRootRecoveryOperationResponse;
 import org.pangrova.protocol.meta.v1.RootAcquireRecoveryAnchor;
 import org.pangrova.protocol.meta.v1.RootActorMutationReceipt;
-import org.pangrova.protocol.meta.v1.RootEnrollmentRole;
 import org.pangrova.protocol.meta.v1.RootEnrollActor;
+import org.pangrova.protocol.meta.v1.RootEnrollmentRole;
+import org.pangrova.protocol.meta.v1.RootFloorAdvanceAttempt;
 import org.pangrova.protocol.meta.v1.RootRecoveryActorFence;
 import org.pangrova.protocol.meta.v1.RootRecoveryAnchorMutationReceipt;
 import org.pangrova.protocol.meta.v1.RootRecoveryControlServiceGrpc;
@@ -42,6 +45,8 @@ import org.pangrova.protocol.meta.v1.RootSnapshotRecoveryGrantIssue;
 import org.pangrova.protocol.meta.v1.RootSnapshotRecoveryRoleIssue;
 import org.pangrova.protocol.meta.v1.RootSnapshotRoleChange;
 import org.pangrova.protocol.meta.v1.RootSnapshotRoleIssue;
+import org.pangrova.protocol.meta.v1.RootSnapshotRoleSlot;
+import org.pangrova.protocol.meta.v1.RootSnapshotSlotObservation;
 import org.pangrova.protocol.meta.v1.RootSnapshotTarget;
 
 import java.time.Instant;
@@ -76,6 +81,22 @@ public final class RootRecoveryAuthorityClient {
     private static final MethodDescriptor<ReadRootScopeStatusRequest, ReadRootScopeStatusResponse> READ_SCOPE =
             MetaWireCodec.strict(RootRecoveryControlServiceGrpc.getReadRootScopeStatusMethod(),
                     ReadRootScopeStatusResponse.parser(), MAX_FRAME);
+
+    private static final MethodDescriptor<ReadRootSnapshotSlotRequest, ReadRootSnapshotSlotResponse> READ_SLOT =
+            MetaWireCodec.strict(RootRecoveryControlServiceGrpc.getReadRootSnapshotSlotMethod(),
+                    ReadRootSnapshotSlotResponse.parser(), MAX_FRAME);
+
+    public sealed interface SnapshotAttempt permits NoPending, ScopeAttempt, FloorAttempt {}
+
+    public enum NoPending implements SnapshotAttempt { EXPECTED }
+
+    public record ScopeAttempt(ByteString scopeId, RaftLogId created) implements SnapshotAttempt {}
+
+    public record FloorAttempt(RaftLogId created, ByteString pendingSha256) implements SnapshotAttempt {}
+
+    public sealed interface SlotResult permits SnapshotSlot, Unavailable {}
+
+    public record SnapshotSlot(RootSnapshotSlotObservation observation) implements SlotResult {}
 
     public sealed interface MutationResult permits ActorReceipt, ScopeReceipt, AnchorReceipt, SnapshotReceipt,
             Unavailable {}
@@ -165,7 +186,7 @@ public final class RootRecoveryAuthorityClient {
         public byte[] intentSha256() { return intentSha256.clone(); }
     }
 
-    public record Unavailable(RootRecoveryUnavailableReason reason) implements MutationResult, ReadResult, Resolution {}
+    public record Unavailable(RootRecoveryUnavailableReason reason) implements MutationResult, ReadResult, Resolution, SlotResult {}
 
     public record Administrator(byte[] certificateSha256, long enrollmentRevision, String logicalId,
             String processIncarnation, long appliedIndex, Instant observedAt) implements ReadResult {
@@ -343,6 +364,51 @@ public final class RootRecoveryAuthorityClient {
                         .setMaximumTarget(maximumTarget).setExpiresAt(MetaWireCodec.encodeInstant(expiry)).build());
         var request = snapshotBase(chosen).setGrant(change).build();
         return mutate(request, workflow);
+    }
+
+    /** Observe one role slot. Absence is local to this cut and cannot settle an unknown submission. */
+    public SlotResult readRoleSlot(MetaRoute targetRoute, SnapshotAttempt expected, Instant deadline,
+            MetaCallDeadline workflow) {
+        return readSlot(targetRoute, expected, deadline, workflow,
+                ReadRootSnapshotSlotRequest.newBuilder().setRole(RootSnapshotRoleSlot.getDefaultInstance()));
+    }
+
+    /** Read the exact placement's grant without issuing or replaying a mutation. */
+    public SlotResult readGrantSlot(MetaRoute targetRoute, RootSnapshotTarget target, SnapshotAttempt expected,
+            Instant deadline, MetaCallDeadline workflow) {
+        requireTarget(target, targetRoute);
+        return readSlot(targetRoute, expected, deadline, workflow,
+                ReadRootSnapshotSlotRequest.newBuilder().setGrant(target));
+    }
+
+    private SlotResult readSlot(MetaRoute targetRoute, SnapshotAttempt expected, Instant deadline,
+            MetaCallDeadline workflow, ReadRootSnapshotSlotRequest.Builder builder) {
+        Instant chosen = deadline.truncatedTo(ChronoUnit.MICROS);
+        workflow.limit(chosen);
+        var target = MetaWireCodec.encodeRoute(targetRoute);
+        if (!route.getClusterIncarnation().equals(target.getClusterIncarnation())
+                || !route.getGroupId().equals(target.getGroupId())
+                || ROOT_SCOPE.equals(target.getScopeId()) && !route.equals(target)) {
+            throw new IllegalArgumentException("Snapshot target is outside the selected root group");
+        }
+        if (expected instanceof ScopeAttempt scope) {
+            builder.setExpectedAttempt(recoveryAttempt(scope.scopeId().toByteArray(), scope.created()));
+        } else if (expected instanceof FloorAttempt floor) {
+            requireLogId(floor.created(), "floor advance creation");
+            requireDigest(floor.pendingSha256().toByteArray(), "floor advance pending SHA-256");
+            builder.setExpectedFloorAdvance(RootFloorAdvanceAttempt.newBuilder()
+                    .setCreated(floor.created()).setPendingSha256(floor.pendingSha256()));
+        } else if (expected != NoPending.EXPECTED) {
+            throw new IllegalArgumentException("An explicit pending snapshot expectation is required");
+        }
+        var request = builder.setRootRoute(route).setTargetRoute(target)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(chosen)).build();
+        var response = unary(READ_SLOT, request, workflow);
+        if (response.hasUnavailable()) return new Unavailable(requireUnavailable(response.getUnavailable()));
+        if (!response.hasObservation()) throw invalid("Missing root snapshot slot observation");
+        RootSnapshotSlotChecks.requireObservation(request, response.getObservation(), chosen);
+        workflow.requireLive();
+        return new SnapshotSlot(response.getObservation());
     }
 
     /** Exact current pending or active root scope recovery observation through one pinned read. */
