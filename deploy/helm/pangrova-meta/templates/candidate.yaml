@@ -34,6 +34,7 @@
 {{- $probeReady := .Values.probeReady | default dict }}
 {{- if not (regexMatch "^[1-9][0-9]{0,4}$" (toString (default 0 (get $probeReady "timeoutMs")))) }}{{ fail "probeReady.timeoutMs must be 1..10000" }}{{ end }}
 {{- if gt (int (get $probeReady "timeoutMs")) 10000 }}{{ fail "probeReady.timeoutMs must be 1..10000" }}{{ end }}
+{{- $probeTimeoutSeconds := add (div (add (int (get $probeReady "timeoutMs")) 999) 1000) 1 }}
 {{- $probeRoot := dict }}
 {{- $clients := .Values.clients | default list }}
 {{- if eq $profile "root" }}
@@ -43,16 +44,16 @@
 {{- $value := default "" (get $probeRoot $key) }}
 {{- if or (not (regexMatch "^([0-9a-f]{2})+$" $value)) (gt (len $value) 256) }}{{ fail (printf "probeReady.root.%s must be bounded lowercase even hex" $key) }}{{ end }}
 {{- end }}
+{{- if ne (default "" (get $probeRoot "scopeIdHex")) "73797374656d2f726f6f742d6469726563746f72792f7631" }}{{ fail "probeReady.root.scopeIdHex must be the exact root directory scope" }}{{ end }}
 {{- range $key := list "ownerEpoch" "directoryRevision" "authorityEpoch" }}
 {{- if not (gt (int (default 0 (get $probeRoot $key))) 0) }}{{ fail (printf "probeReady.root.%s must be a positive integer" $key) }}{{ end }}
 {{- end }}
 {{- $probeCa := default "" (get $probeRoot "caPem") }}
 {{- $probeCert := default "" (get $probeRoot "clientCertificatePem") }}
 {{- $probeKey := default "" (get $probeRoot "clientPrivateKeyPem") }}
-{{- range $path := list $probeCa $probeCert $probeKey }}
-{{- if not (regexMatch "^/pangrova-meta-input/[a-z0-9][a-z0-9._-]*$" $path) }}{{ fail "probeReady.root certificate paths must be bounded files under /pangrova-meta-input/" }}{{ end }}
-{{- end }}
-{{- if or (eq $probeCa $probeCert) (eq $probeCa $probeKey) (eq $probeCert $probeKey) }}{{ fail "probeReady.root CA, client certificate and client key must be separate files" }}{{ end }}
+{{- if ne $probeCa "/pangrova-meta-input/user-ca.pem" }}{{ fail "probeReady.root.caPem must be /pangrova-meta-input/user-ca.pem" }}{{ end }}
+{{- if ne $probeCert "/pangrova-meta-input/probe-cert.pem" }}{{ fail "probeReady.root.clientCertificatePem must be /pangrova-meta-input/probe-cert.pem" }}{{ end }}
+{{- if ne $probeKey "/pangrova-meta-input/probe-key.pem" }}{{ fail "probeReady.root.clientPrivateKeyPem must be /pangrova-meta-input/probe-key.pem" }}{{ end }}
 {{- range $client := $clients }}
 {{- if or (empty (default "" $client.namespace)) (empty $client.podLabels) }}{{ fail "explicit client namespace and pod selector required" }}{{ end }}
 {{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" (default "" $client.namespace)) }}{{ fail "invalid client namespace selector" }}{{ end }}
@@ -298,7 +299,7 @@ spec:
               command: ["/bin/sh", "-ec", {{ $probeScript | quote }}]
             initialDelaySeconds: 5
             periodSeconds: 10
-            timeoutSeconds: 5
+            timeoutSeconds: {{ $probeTimeoutSeconds }}
             failureThreshold: 3
             successThreshold: 1
           resources:

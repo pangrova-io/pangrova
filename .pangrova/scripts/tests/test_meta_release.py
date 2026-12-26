@@ -87,6 +87,9 @@ class MetaReleaseTest(unittest.TestCase):
         )
         cls.project = project
         cls.source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=project, text=True).strip()
+        cls.tree = subprocess.check_output(
+            ["git", "rev-parse", "HEAD^{tree}"], cwd=project, text=True
+        ).strip()
         cls.epoch = int(subprocess.check_output(
             ["git", "show", "-s", "--format=%ct", "HEAD"], cwd=project, text=True).strip())
         cls.binary = compile_stub(base, "meta-server", "0.0.0")
@@ -241,6 +244,11 @@ class MetaReleaseTest(unittest.TestCase):
         wrong_digest = self.verify(archive, "--expected-sha256", "0" * 64, signed=False)
         self.assertNotEqual(wrong_digest.returncode, 0)
         self.assertIn("SHA-256", wrong_digest.stderr)
+        right_tree = self.verify(archive, "--source-tree", self.tree, signed=False)
+        self.assertEqual(right_tree.returncode, 0, right_tree.stderr)
+        wrong_tree = self.verify(archive, "--source-tree", "f" * 40, signed=False)
+        self.assertNotEqual(wrong_tree.returncode, 0)
+        self.assertIn("source tree", wrong_tree.stderr)
 
     def test_tampered_archive_binary_manifest_and_provenance_rejected(self):
         _, _, archive = self.assemble()
@@ -299,6 +307,21 @@ class MetaReleaseTest(unittest.TestCase):
         bad = self.verify(provenance_tampered, signed=False)
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("differs from expected", bad.stderr)
+        # Malformed or non-object provenance fails closed through the CLI
+        # without an unhandled exception traceback.
+        def malformed_provenance(root: Path):
+            (root / "release-provenance.json").write_text("{not-json")
+        malformed = self.rewrite(archive, malformed_provenance)
+        bad = self.verify(malformed, signed=False)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("Invalid release provenance JSON", bad.stderr)
+        self.assertNotIn("Traceback", bad.stderr)
+        def list_provenance(root: Path):
+            (root / "release-provenance.json").write_text("[]\n")
+        listed = self.rewrite(archive, list_provenance)
+        bad = self.verify(listed, signed=False)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("must be a JSON object", bad.stderr)
         # Tampered binary identity (wrong --version output) is rejected even
         # when provenance digest/size and SHA256SUMS are recomputed.
         def tamper_binary_identity(root: Path):
@@ -343,6 +366,18 @@ class MetaReleaseTest(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Tracked source changes", result.stderr)
+        dirty_untracked = tempfile.TemporaryDirectory(prefix="pangrova-meta-release-untracked-")
+        self.addCleanup(dirty_untracked.cleanup)
+        project = Path(dirty_untracked.name) / "project"
+        shutil.copytree(self.project, project)
+        (project / "unexpected-untracked-source.txt").write_text("not committed\n")
+        result = run_script(
+            "package-meta-release.py", "assemble",
+            "--project", project, "--source", self.source, "--output", self.base / "untracked-output",
+            "--binary", self.binary, "--target", self.target,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Untracked source files", result.stderr)
 
     def test_operator_configuration_schema_and_legacy_rejection(self):
         schema_path = self.project / "pangrova-metastore/pangrova-metastore-server/config/operator-config.schema.json"
@@ -381,6 +416,20 @@ class MetaReleaseTest(unittest.TestCase):
         # Legacy service URIs in any configured string are rejected.
         self.assertNotEqual(release.legacy_violation({"provider": {"uri": "postgresql://host/db"}}), None)
         self.assertNotEqual(release.legacy_violation({"provider": {"uri": "jdbc:postgresql://host/db"}}), None)
+
+    def test_signing_rejects_a_tampered_archive_before_creating_a_signature(self):
+        _, _, archive = self.assemble()
+        tampered = self.base / archive.name
+        tampered.write_bytes(archive.read_bytes() + b"tamper")
+        key = self.base / "signing-key"
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "s36-sign-tamper", "-f", str(key)],
+            check=True, capture_output=True, text=True,
+        )
+        os.chmod(key, 0o600)
+        result = run_script("package-meta-release.py", "sign", "--archive", tampered, "--key", key)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(tampered.with_name(tampered.name + ".sig").exists())
 
     def test_verified_artifact_config_examples_cannot_contain_legacy_settings(self):
         _, _, archive = self.assemble()

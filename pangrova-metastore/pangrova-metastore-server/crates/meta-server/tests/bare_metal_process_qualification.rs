@@ -457,7 +457,7 @@ fn process_executable(pid: u32) -> PathBuf {
     #[cfg(not(target_os = "linux"))]
     {
         let out = Command::new("ps")
-            .args(["-o", "command=", "-p", &pid.to_string()])
+            .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
             .output()
             .expect("query running process command");
         assert!(out.status.success(), "ps command failed: {}", String::from_utf8_lossy(&out.stderr));
@@ -654,26 +654,15 @@ fn spawn_serve(dir: &Path, node_id: u64) -> ManagedProcess {
 async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // Gate 1: Provenance of exact compiled executable
-    let bin_bytes = fs::read(bin_path()).expect("read compiled meta-server executable");
+    let bin = bin_path();
+    let bin_bytes = fs::read(&bin).expect("read compiled meta-server executable");
     let bin_sha = hex(&Sha256::digest(&bin_bytes));
-    let ver = Command::new(bin_path()).arg("--version").output().expect("run --version");
+    let ver = Command::new(&bin).arg("--version").output().expect("run --version");
     assert!(ver.status.success());
     let ver_text = String::from_utf8(ver.stdout).unwrap();
     assert!(ver_text.starts_with("meta-server "), "{ver_text}");
-    eprintln!(
-        "BARE_METAL_PROVENANCE bin={} sha256={bin_sha} version={} pid={pid0}",
-        bin_path().display(),
-        ver_text.trim()
-    );
-    // Running process identity must be the same verified executable bytes.
-    assert_eq!(
-        process_executable(pid0),
-        fs::canonicalize(bin_path()).unwrap(),
-        "running process executable differs from verified meta-server artifact"
-    );
     if let Ok(expected) = std::env::var("PANGROVA_META_RELEASE_BINARY_SHA256") {
         assert_eq!(bin_sha, expected, "release artifact binary digest differs from running process");
-        eprintln!("BARE_METAL_RELEASE_IDENTITY verified=true sha256={expected}");
     }
 
     let (root, cluster, _peers, users, user_leaves, admin_cert, key_sha, manifest, genesis, key_path, _prov) =
@@ -683,6 +672,20 @@ async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1(
 
     let mut proc0 = spawn_fresh(dir, 0, &manifest, &genesis, &key_path, key_sha);
     let pid0 = proc0.pid();
+    // Running process identity must be the same verified executable bytes.
+    assert_eq!(
+        process_executable(pid0),
+        fs::canonicalize(&bin).unwrap(),
+        "running process executable differs from verified meta-server artifact"
+    );
+    eprintln!(
+        "BARE_METAL_PROVENANCE bin={} sha256={bin_sha} version={} pid={pid0}",
+        bin.display(),
+        ver_text.trim()
+    );
+    if let Ok(expected) = std::env::var("PANGROVA_META_RELEASE_BINARY_SHA256") {
+        eprintln!("BARE_METAL_RELEASE_IDENTITY verified=true sha256={expected}");
+    }
     let genesis_rev = await_listener_ready(proc0.take_stderr(), Duration::from_secs(30))
         .expect("fresh-root must emit committed genesis index");
     assert!(genesis_rev >= 1);
@@ -735,7 +738,13 @@ async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1(
     proc0.stop_gracefully(Duration::from_secs(20));
 
     let mut restarted = spawn_serve(dir, 0);
-    assert_ne!(restarted.pid(), pid0, "restart must be a fresh OS process");
+    let restarted_pid = restarted.pid();
+    assert_ne!(restarted_pid, pid0, "restart must be a fresh OS process");
+    assert_eq!(
+        process_executable(restarted_pid),
+        fs::canonicalize(&bin).unwrap(),
+        "restarted process executable differs from verified meta-server artifact"
+    );
     let _ = await_listener_ready(restarted.take_stderr(), Duration::from_secs(30));
 
     // Read back exact original receipt WITHOUT repeating mutation (RPO=0 proof)

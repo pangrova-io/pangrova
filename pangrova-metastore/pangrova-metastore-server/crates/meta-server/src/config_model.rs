@@ -126,10 +126,29 @@ pub(crate) struct RaftConfig{
 }
 
 
+const LEGACY_SERVICE_SCHEMES:&[&str]=&[
+    "postgres://","postgresql://","jdbc:","zookeeper://","zk://","etcd://","mysql://","sqlite:",
+];
+
+fn legacy_service_uri(value:&serde_json::Value)->bool{
+    match value{
+        serde_json::Value::Object(fields)=>fields.values().any(legacy_service_uri),
+        serde_json::Value::Array(items)=>items.iter().any(legacy_service_uri),
+        serde_json::Value::String(text)=>{
+            let lowered=text.to_ascii_lowercase();
+            LEGACY_SERVICE_SCHEMES.iter().any(|scheme|lowered.contains(scheme))
+        }
+        _=>false,
+    }
+}
+
 impl OperatorConfig {
     pub fn parse(bytes:&[u8])->io::Result<Self>{
         if bytes.is_empty()||bytes.len()>CONFIG_MAX{return Err(invalid("operator config exceeds exact byte budget"))}
-        serde_json::from_slice(bytes).map_err(|e|io::Error::other(e.to_string()))
+        let config:Self=serde_json::from_slice(bytes).map_err(|e|io::Error::other(e.to_string()))?;
+        let raw:serde_json::Value=serde_json::from_slice(bytes).map_err(|e|io::Error::other(e.to_string()))?;
+        if legacy_service_uri(&raw){return Err(invalid("legacy database/coordination/recovery service URI is forbidden"))}
+        Ok(config)
     }
 }
 
@@ -186,6 +205,14 @@ pub(crate) mod tests {
         let mut legacy_nested=fixture();
         legacy_nested["authority"]["postgres"]=serde_json::json!({"jdbc_url":"jdbc:postgresql://localhost/meta"});
         assert!(OperatorConfig::parse(&serde_json::to_vec(&legacy_nested).unwrap()).is_err());
+        for legacy_uri in ["postgresql://localhost:5432/meta","jdbc:postgresql://localhost/meta",
+            "zookeeper://localhost:2181","etcd://localhost:2379","mysql://localhost/meta","sqlite:meta.db"]{
+            let mut value=fixture();
+            value["authority"]["backup_provider"]["https_uri"]=serde_json::json!(legacy_uri);
+            let error=OperatorConfig::parse(&serde_json::to_vec(&value).unwrap()).err()
+                .expect("legacy service URI must be rejected").to_string();
+            assert!(error.contains("legacy"),"legacy URI {legacy_uri} must be rejected: {error}");
+        }
         let duplicate=String::from_utf8(valid.clone()).unwrap().replacen("{","{\"peer_bind\":\"127.0.0.1:1\",",1);
         assert!(serde_json::from_str::<serde_json::Value>(&duplicate).is_ok()); // actual duplicate, not malformed JSON
         assert!(OperatorConfig::parse(duplicate.as_bytes()).is_err());

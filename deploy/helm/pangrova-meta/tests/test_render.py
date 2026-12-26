@@ -121,6 +121,7 @@ class Render(unittest.TestCase):
                     self.assertIn("/pangrova-meta-input/user-ca.pem", readiness[2])
                     self.assertIn("/pangrova-meta-input/probe-cert.pem", readiness[2])
                     self.assertIn("/pangrova-meta-input/probe-key.pem", readiness[2])
+                    self.assertGreater(container["readinessProbe"]["timeoutSeconds"], 2)
                     self.assertIn("636c7573746572", readiness[2])
                     self.assertIn("726f6f74", readiness[2])
                     self.assertIn(ROOT_SCOPE_HEX, readiness[2])
@@ -255,6 +256,7 @@ class Render(unittest.TestCase):
                     self.assertIn("/pangrova-meta-input/config.json", readiness[2])
                     self.assertIn("/pangrova-meta-input/group-id.hex", readiness[2])
                     self.assertIn("/pangrova-meta-input/process-incarnation.hex", readiness[2])
+                    self.assertGreater(container["readinessProbe"]["timeoutSeconds"], 2)
                 self.assertEqual(policy["spec"]["podSelector"]["matchLabels"]["pangrova.io/profile"], "remote")
                 self.assertEqual(policy["spec"]["ingress"], [
                     {"from": [{"podSelector": {"matchLabels": {
@@ -303,6 +305,10 @@ class Render(unittest.TestCase):
                     "ownerEpoch", "directoryRevision", "authorityEpoch"):
             a = values(3); del a["probeReady"]["root"][key]; bad.append(a)
         a = values(3); a["probeReady"]["root"]["caPem"] = "/etc/pangrova-meta/user-ca.pem"; bad.append(a)
+        a = values(3); a["probeReady"]["root"]["caPem"] = "/pangrova-meta-input/other-ca.pem"; bad.append(a)
+        a = values(3); a["probeReady"]["root"]["clientCertificatePem"] = "/pangrova-meta-input/other-cert.pem"; bad.append(a)
+        a = values(3); a["probeReady"]["root"]["clientPrivateKeyPem"] = "/pangrova-meta-input/other-key.pem"; bad.append(a)
+        a = values(3); a["probeReady"]["root"]["scopeIdHex"] = "00"; bad.append(a)
         a = values(3); a["probeReady"]["root"]["clientCertificatePem"] = a["probeReady"]["root"]["clientPrivateKeyPem"]; bad.append(a)
         for field in ("probeTlsServerName", "probeServerLeafSha256Hex"):
             a = values(3); del a["voters"][0][field]; bad.append(a)

@@ -66,7 +66,35 @@ use tonic::{
 #[path = "support/pki.rs"]
 mod pki;
 
-const BIN: &str = env!("CARGO_BIN_EXE_meta-server");
+const DEFAULT_BIN: &str = env!("CARGO_BIN_EXE_meta-server");
+
+/// Qualification may extract a verified release artifact and point the
+/// process tests at that exact binary. Unset means the Cargo-built executable.
+fn bin_path() -> PathBuf {
+    match std::env::var_os("PANGROVA_META_TEST_BINARY") {
+        Some(path) => PathBuf::from(path),
+        None => PathBuf::from(DEFAULT_BIN),
+    }
+}
+
+fn process_executable(pid: u32) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_link(format!("/proc/{pid}/exe")).expect("read running process executable link")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = Command::new("ps")
+            .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
+            .output()
+            .expect("query running process command");
+        assert!(out.status.success(), "ps command failed: {}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout);
+        let command = text.split_whitespace().next().expect("running process command path");
+        fs::canonicalize(command).expect("canonical running process executable")
+    }
+}
+
 const CLUSTER: &[u8] = b"remote-target-os-qualification";
 const ROOT_GROUP: &[u8] = b"root";
 const TARGET_GROUP: &[u8] = b"data";
@@ -916,13 +944,13 @@ fn remote_client(
 }
 
 fn cli_command(args: &[String]) -> Command {
-    let mut command = Command::new(BIN);
+    let mut command = Command::new(bin_path());
     command.args(args);
     command
 }
 
 fn run_probe_remote_ready(config: &Path, process: &[u8], timeout_ms: u64) -> std::process::Output {
-    Command::new(BIN)
+    Command::new(bin_path())
         .args([
             "probe-remote-ready",
             &config.display().to_string(),
@@ -968,6 +996,11 @@ impl ObservedProcess {
     fn spawn(mut command: Command, label: &str) -> Self {
         command.stdout(Stdio::null()).stderr(Stdio::piped());
         let mut child = command.spawn().expect("spawn actual meta-server process");
+        assert_eq!(
+            process_executable(child.id()),
+            fs::canonicalize(bin_path()).unwrap(),
+            "{label}: running process executable differs from verified meta-server artifact"
+        );
         let stderr = child.stderr.take().expect("piped child stderr");
         let (sender, events) = mpsc::channel();
         let transcript = Arc::new(Mutex::new(Vec::new()));
@@ -1224,6 +1257,25 @@ fn three_voter_remote_target_os_processes_fresh_activation_resume_and_restart() 
 
 async fn three_voter_remote_target_scenario() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let bin = bin_path();
+    let bin_bytes = fs::read(&bin).expect("read meta-server executable");
+    let bin_sha = hex(&Sha256::digest(&bin_bytes));
+    let ver = Command::new(&bin).arg("--version").output().expect("run --version");
+    assert!(ver.status.success());
+    let ver_text = String::from_utf8(ver.stdout).unwrap();
+    assert!(ver_text.starts_with("meta-server "), "{ver_text}");
+    let expected_release = std::env::var("PANGROVA_META_RELEASE_BINARY_SHA256").ok();
+    if let Some(expected) = &expected_release {
+        assert_eq!(&bin_sha, expected, "release artifact binary digest differs from running process");
+    }
+    eprintln!(
+        "REMOTE_TARGET_OS_PROVENANCE bin={} sha256={bin_sha} version={}",
+        bin.display(),
+        ver_text.trim()
+    );
+    if let Some(expected) = &expected_release {
+        eprintln!("REMOTE_TARGET_OS_RELEASE_IDENTITY verified=true sha256={expected}");
+    }
     let base = std::env::temp_dir().join(format!(
         "pangrova-remote-target-os-{}-{}",
         std::process::id(),
@@ -1894,7 +1946,7 @@ async fn three_voter_remote_target_scenario() {
     }
     let foreign_probe = run_probe_remote_ready(&target_configs[0], b"foreign-proc", 1500);
     assert!(!foreign_probe.status.success(), "foreign process passed probe-remote-ready");
-    let wrong_group_probe = Command::new(BIN)
+    let wrong_group_probe = Command::new(bin_path())
         .args([
             "probe-remote-ready",
             &target_configs[0].display().to_string(),

@@ -19,12 +19,12 @@ from pathlib import Path
 import platform
 import re
 import shutil
-import stat
 import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import zlib
 
 ARTIFACT = "pangrova-meta"
 SIGNATURE_NAMESPACE = "pangrova-meta-release"
@@ -149,10 +149,13 @@ def source_identity(project: Path, expected_source: str) -> tuple[str, int]:
     if actual != expected_source:
         fail(f"Source checkout {actual} differs from release revision {expected_source}")
     status = subprocess.check_output(
-        ["git", "-C", str(project), "status", "--porcelain", "--untracked-files=no"], text=True
+        ["git", "-C", str(project), "status", "--porcelain"], text=True
     )
     if status.strip():
-        fail("Tracked source changes would invalidate the exact-SHA release artifact")
+        tracked = [line for line in status.splitlines() if not line.startswith("?? ")]
+        if tracked:
+            fail("Tracked source changes would invalidate the exact-SHA release artifact")
+        fail("Untracked source files would invalidate the exact-SHA release artifact")
     tree = subprocess.check_output(
         ["git", "-C", str(project), "rev-parse", f"{expected_source}^{{tree}}"], text=True
     ).strip()
@@ -195,9 +198,7 @@ def host_target() -> str:
 
 def validate_tag(tag: str | None, package_version: str, candidate: bool) -> tuple[str, str, str]:
     if tag is None:
-        if not candidate:
-            # Untagged local packaging is always an explicit candidate.
-            pass
+        # Untagged packaging is always an explicit candidate, never a publish.
         return package_version, "", "candidate"
     if not re.fullmatch(r"v[0-9][A-Za-z0-9._-]*", tag):
         fail("Release tag must be a single v-prefixed version")
@@ -382,15 +383,28 @@ def validate_json_schema(instance, schema: dict, root: dict | None = None, path:
 def load_schema(path: Path) -> dict:
     if not path.is_file() or path.is_symlink():
         fail(f"Missing operator configuration schema: {path}")
-    try:
-        schema = json.loads(path.read_text())
-    except json.JSONDecodeError as error:
-        fail(f"Invalid operator configuration schema JSON: {error}")
-    if not isinstance(schema, dict) or schema.get("type") != "object":
+    schema = load_json(path, "operator configuration schema")
+    if schema.get("type") != "object":
         fail("Operator configuration schema must describe a JSON object")
     if schema.get("additionalProperties") is not False:
         fail("Operator configuration schema must reject unknown properties")
     return schema
+
+
+def load_json(path: Path, label: str):
+    if not path.is_file() or path.is_symlink():
+        fail(f"Missing {label}: {path}")
+    try:
+        return json.loads(path.read_text())
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as error:
+        fail(f"Invalid {label} JSON: {error}")
+
+
+def load_json_object(path: Path, label: str) -> dict:
+    payload = load_json(path, label)
+    if not isinstance(payload, dict):
+        fail(f"{label} must be a JSON object")
+    return payload
 
 
 def validate_operator_config(schema_path: Path, config: dict) -> None:
@@ -515,7 +529,7 @@ def assemble(
         "pangrova-metastore/pangrova-metastore-server/config/operator-config.example.json",
         "pangrova-metastore/pangrova-metastore-server/config/operator-config.remote.example.json",
     ):
-        payload = json.loads(tracked_file(project, relative).read_text())
+        payload = load_json_object(tracked_file(project, relative), f"config example {relative}")
         violation = legacy_violation(payload)
         if violation:
             fail(f"{relative}: {violation}")
@@ -635,7 +649,7 @@ def sign_archive(archive: Path, key: Path, namespace: str = SIGNATURE_NAMESPACE)
         fail("Signing key permissions must not grant group or other access (chmod 600)")
     if namespace != SIGNATURE_NAMESPACE:
         fail(f"Unsupported signature namespace: {namespace}")
-    verify_release_archive_only(archive, require_signature=False)
+    verify_release(archive, require_signature=False)
     signature = archive.with_name(archive.name + ".sig")
     if signature.exists():
         fail(f"Detached signature already exists: {signature}")
@@ -646,6 +660,33 @@ def sign_archive(archive: Path, key: Path, namespace: str = SIGNATURE_NAMESPACE)
     if result.returncode != 0 or not signature.is_file():
         fail(f"ssh-keygen signing failed: {result.stderr.strip()}")
     return signature
+
+
+def verify_gzip_member_exact(archive: Path) -> None:
+    """Reject truncated gzip streams or trailing bytes after the single member."""
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    eof = False
+    with archive.open("rb") as source:
+        while True:
+            chunk = source.read(1024 * 1024)
+            if not chunk:
+                break
+            if eof:
+                fail("Release archive has trailing data after the gzip member")
+            pending = chunk
+            while pending:
+                decompressor.decompress(pending, 1024 * 1024)
+                if decompressor.eof:
+                    eof = True
+                    if decompressor.unused_data or decompressor.unconsumed_tail:
+                        fail("Release archive has trailing data after the gzip member")
+                    pending = b""
+                    break
+                pending = decompressor.unconsumed_tail
+    if not eof:
+        fail("Release archive gzip stream is truncated")
+    if decompressor.unused_data or decompressor.unconsumed_tail:
+        fail("Release archive has trailing data after the gzip member")
 
 
 def _safe_extract(archive: Path, expected_root: str, work: Path) -> Path:
@@ -677,13 +718,16 @@ def _safe_extract(archive: Path, expected_root: str, work: Path) -> Path:
 
 
 def validate_provenance(provenance: dict, expected_source: str | None, expected_target: str | None,
-                        expected_tag: str | None, distribution: Path) -> None:
+                        expected_tag: str | None, distribution: Path,
+                        expected_source_tree: str | None = None) -> None:
+    if not isinstance(provenance, dict):
+        fail("Release provenance must be a JSON object")
     required = {
         "format", "artifact", "sourceCommit", "sourceTree", "releaseTag", "releaseMode",
         "releaseVersion", "cargoPackageVersion", "rustToolchainChannel", "target",
         "binary", "configSchema", "configExamples",
     }
-    if not isinstance(provenance, dict) or set(provenance) != required:
+    if set(provenance) != required:
         fail("Release provenance has missing or unexpected fields")
     if provenance["format"] != ARCHIVE_FORMAT or provenance["artifact"] != ARTIFACT:
         fail("Release provenance format or artifact identity mismatch")
@@ -693,6 +737,8 @@ def validate_provenance(provenance: dict, expected_source: str | None, expected_
         fail("Release provenance has invalid source tree")
     if expected_source is not None and provenance["sourceCommit"] != expected_source:
         fail(f"Release source commit {provenance['sourceCommit']} differs from expected {expected_source}")
+    if expected_source_tree is not None and provenance["sourceTree"] != expected_source_tree:
+        fail(f"Release source tree {provenance['sourceTree']} differs from expected {expected_source_tree}")
     if provenance["releaseMode"] not in ("candidate", "publish"):
         fail("Release provenance has invalid release mode")
     if not re.fullmatch(r"[0-9][A-Za-z0-9._-]*", str(provenance["releaseVersion"])):
@@ -711,6 +757,8 @@ def validate_provenance(provenance: dict, expected_source: str | None, expected_
             fail("Publish release version differs from the exact cargo package version")
     elif tag and (not isinstance(tag, str) or not tag.startswith("v") or tag[1:] != provenance["releaseVersion"]):
         fail("Candidate release provenance tag/version mismatch")
+    elif not tag and provenance["releaseVersion"] != provenance["cargoPackageVersion"]:
+        fail("Untagged candidate release version differs from the exact cargo package version")
     if expected_tag is not None and tag != expected_tag:
         fail(f"Release tag {tag} differs from expected {expected_tag}")
     if not re.fullmatch(r"[0-9][A-Za-z0-9._-]*", str(provenance["rustToolchainChannel"])):
@@ -732,19 +780,6 @@ def validate_provenance(provenance: dict, expected_source: str | None, expected_
         fail("Release provenance config example records are malformed")
 
 
-def verify_release_archive_only(archive: Path, require_signature: bool = False) -> dict:
-    """Check archive structure before signing; signature verification is separate."""
-    if not archive.is_file() or archive.is_symlink():
-        fail(f"Missing release archive: {archive}")
-    with tempfile.TemporaryDirectory(prefix="pangrova-meta-release-verify-") as work:
-        work_path = Path(work)
-        root_name = archive.name[:-7] if archive.name.endswith(".tar.gz") else archive.stem
-        distribution = _safe_extract(archive, root_name, work_path)
-        provenance = json.loads((distribution / PROVENANCE_NAME).read_text())
-        validate_provenance(provenance, None, None, None, distribution)
-        return provenance
-
-
 def verify_release(
     archive: Path,
     expected_source: str | None = None,
@@ -755,6 +790,7 @@ def verify_release(
     allowed_signers: Path | None = None,
     signer_identity: str | None = None,
     require_signature: bool = True,
+    expected_source_tree: str | None = None,
 ) -> dict:
     if not archive.is_file() or archive.is_symlink():
         fail(f"Missing release archive: {archive}")
@@ -769,6 +805,9 @@ def verify_release(
         fail("Signature arguments require signature verification; do not combine with --unsigned")
     if expected_source is not None and not re.fullmatch(r"[0-9a-f]{40}", expected_source):
         fail("Expected source must be a full 40-character commit")
+    if expected_source_tree is not None and not re.fullmatch(r"[0-9a-f]{40}", expected_source_tree):
+        fail("Expected source tree must be a full 40-character lowercase tree")
+    verify_gzip_member_exact(archive)
     with tempfile.TemporaryDirectory(prefix="pangrova-meta-release-verify-") as work:
         work_path = Path(work)
         root_name = archive.name[:-7] if archive.name.endswith(".tar.gz") else archive.stem
@@ -791,7 +830,12 @@ def verify_release(
             if relative not in EXECUTABLE_ARTIFACT_FILES and relative != "bin/meta-server" and mode & 0o111:
                 fail(f"Non-executable release file is executable: {relative}")
         manifest_path = distribution / MANIFEST_NAME
-        manifest_text = manifest_path.read_text()
+        if not manifest_path.is_file() or manifest_path.is_symlink():
+            fail("Release archive is missing SHA256SUMS")
+        try:
+            manifest_text = manifest_path.read_text()
+        except (UnicodeDecodeError, OSError) as error:
+            fail(f"Release SHA256SUMS is unreadable: {error}")
         actual_lines = manifest_text.splitlines()
         expected_lines = files_manifest(distribution).splitlines()
         if actual_lines != expected_lines:
@@ -799,8 +843,11 @@ def verify_release(
         for line in actual_lines:
             if not re.fullmatch(r"[0-9a-f]{64}  [A-Za-z0-9@._/+:-]+", line):
                 fail(f"Malformed SHA256SUMS entry: {line!r}")
-        provenance = json.loads((distribution / PROVENANCE_NAME).read_text())
-        validate_provenance(provenance, expected_source, expected_target, expected_tag, distribution)
+        provenance = load_json_object(distribution / PROVENANCE_NAME, "release provenance")
+        validate_provenance(
+            provenance, expected_source, expected_target, expected_tag, distribution,
+            expected_source_tree,
+        )
         expected_root = f"{ARTIFACT}-{provenance['releaseVersion']}-{provenance['target']}"
         if root_name != expected_root:
             fail(f"Release archive root {root_name} differs from provenance root {expected_root}")
@@ -810,13 +857,14 @@ def verify_release(
         schema = load_schema(schema_path)
         for example_name in provenance["configExamples"]:
             example_path = distribution / "config" / example_name
-            encoded = json.dumps(json.loads(example_path.read_text()), sort_keys=True, separators=(",", ":"))
+            example_payload = load_json_object(example_path, f"release configuration example {example_name}")
+            encoded = json.dumps(example_payload, sort_keys=True, separators=(",", ":"))
             if hashlib.sha256(encoded.encode()).hexdigest() != provenance["configExamples"][example_name]:
                 fail(f"Release configuration example digest differs: {example_name}")
-            violation = legacy_violation(json.loads(example_path.read_text()))
+            violation = legacy_violation(example_payload)
             if violation:
                 fail(f"{example_name}: {violation}")
-            errors = validate_json_schema(json.loads(example_path.read_text()), schema)
+            errors = validate_json_schema(example_payload, schema)
             if errors:
                 fail(f"{example_name}: " + "; ".join(errors[:8]))
         binary_path = distribution / "bin/meta-server"

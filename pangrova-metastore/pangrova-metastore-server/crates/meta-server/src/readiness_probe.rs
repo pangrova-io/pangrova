@@ -242,6 +242,7 @@ pub(crate) async fn run_with_clock(args: &[String], clock: &dyn TrustedReadClock
     let endpoint = Endpoint::from_shared(args[1].clone()).map_err(ioerr)?;
     if endpoint.uri().scheme_str() != Some("https")
         || endpoint.uri().authority().is_none()
+        || endpoint.uri().authority().is_some_and(|authority| authority.as_str().contains('@'))
         || endpoint.uri().path_and_query().is_some_and(|v| v.as_str() != "/")
         || args[2].is_empty()
     {

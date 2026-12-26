@@ -35,11 +35,13 @@ production binary path: `/usr/local/bin/meta-server`. The container build contra
   `probe-key.pem` are a separate read-only actor (for example an enrolled
   `BackupProvider` with root-directory scope) used by `meta-server probe-ready`; they
   must not be administrator or provider-control credentials. Supply:
-  - `probeReady.root`: `clusterHex`, `groupHex`, `scopeIdHex` (root directory scope
-    `73797374656d2f726f6f742d6469726563746f72792f7631`), `ownerEpoch`,
-    `directoryRevision`, `authorityEpoch`, `caPem`, `clientCertificatePem`,
-    `clientPrivateKeyPem` (all files under `/pangrova-meta-input/`), and
-    `probeReady.timeoutMs`;
+  - `probeReady.root`: `clusterHex`, `groupHex`, exact root directory `scopeIdHex`
+    (`73797374656d2f726f6f742d6469726563746f72792f7631`), `ownerEpoch`,
+    `directoryRevision`, `authorityEpoch`, exact staged paths
+    `caPem=/pangrova-meta-input/user-ca.pem`,
+    `clientCertificatePem=/pangrova-meta-input/probe-cert.pem`,
+    `clientPrivateKeyPem=/pangrova-meta-input/probe-key.pem`, and
+    `probeReady.timeoutMs` (`1..10000`, readiness timeout adds one second margin);
   - each root voter: `probeTlsServerName` and `probeServerLeafSha256Hex` (the exact
     user-listener leaf certificate SHA-256).
 - Remote-profile readiness uses `meta-server probe-remote-ready` with the mounted

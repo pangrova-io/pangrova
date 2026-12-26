@@ -156,6 +156,9 @@ class MetaDeploymentTest(unittest.TestCase):
             "META_GROUP_HEX=ABC\nMETA_PROCESS_HEX=726f6f74\nMETA_EXTRA_ARGS=\n",
             "META_MODE=serve\nMETA_CONFIG=/etc/pangrova-meta/root/config.json\n"
             "META_GROUP_HEX=726f6f74\nMETA_PROCESS_HEX=726f6f74\nMETA_EXTRA_ARGS=$(id)\n",
+            "META_MODE=serve\nMETA_CONFIG=/etc/pangrova-meta/root/config.json\n"
+            "META_GROUP_HEX=726f6f74\nMETA_PROCESS_HEX=726f6f74\nMETA_EXTRA_ARGS=\n"
+            "META_PROBE_KIND=root\n",
         ]
         for content in bad_contents:
             with self.subTest(content=content):
@@ -163,6 +166,33 @@ class MetaDeploymentTest(unittest.TestCase):
                 path.write_text(content)
                 with self.assertRaises(ValueError):
                     deployment.validate_env_file(path)
+        bad_probe_contents = [
+            # Server settings are not valid in the probe file.
+            "META_PROBE_KIND=root\nMETA_PROBE_TIMEOUT_MS=2000\nMETA_MODE=serve\n",
+            # Remote probes must not carry root-only readiness fields.
+            "META_PROBE_KIND=remote\nMETA_PROBE_TIMEOUT_MS=2000\n"
+            "META_PROBE_ENDPOINT=https://127.0.0.1:9403\n",
+            # Missing kind and malformed endpoint authority/ports.
+            "META_PROBE_TIMEOUT_MS=2000\n",
+            (DEPLOY / "probe-ready.env.example").read_text().replace(
+                "META_PROBE_ENDPOINT=https://127.0.0.1:9403\n",
+                "META_PROBE_ENDPOINT=https://user:pass@127.0.0.1:9403\n",
+            ),
+            (DEPLOY / "probe-ready.env.example").read_text().replace(
+                "META_PROBE_ENDPOINT=https://127.0.0.1:9403\n",
+                "META_PROBE_ENDPOINT=https://127.0.0.1:9403/path\n",
+            ),
+            (DEPLOY / "probe-ready.env.example").read_text().replace(
+                "META_PROBE_ENDPOINT=https://127.0.0.1:9403\n",
+                "META_PROBE_ENDPOINT=https://127.0.0.1\n",
+            ),
+        ]
+        for content in bad_probe_contents:
+            with self.subTest(probe_content=content):
+                path = self.base / "bad-probe.env"
+                path.write_text(content)
+                with self.assertRaises(ValueError):
+                    deployment.validate_env_file(path, probe_only=True)
 
     def test_systemd_unit_and_container_binary_path_contract(self):
         unit = (DEPLOY / "pangrova-meta@.service").read_text()
@@ -181,6 +211,10 @@ class MetaDeploymentTest(unittest.TestCase):
             unit.replace("KillSignal=SIGTERM", "KillSignal=SIGKILL"),
             unit + "\n# runs PostgreSQL\nAfter=postgresql.service\n",
             unit.replace("ExecStart=/usr/local/bin/meta-server", "ExecStart=/bin/sh -c /usr/local/bin/meta-server"),
+            unit.replace("ExecStart=/usr/local/bin/meta-server", "ExecStartPre=/usr/bin/true\nExecStart=/usr/local/bin/meta-server"),
+            unit + "\nExecStart=/usr/local/bin/meta-server serve /tmp/other.json\n",
+            unit.replace("User=pangrova-meta\n", ""),
+            unit.replace("Type=exec", "Type=simple"),
         ]
         for bad in bad_units:
             with self.assertRaises(ValueError):
@@ -193,9 +227,16 @@ class MetaDeploymentTest(unittest.TestCase):
             capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        bad_docker = dockerfile.read_text().replace("/usr/local/bin/meta-server", "/opt/meta-server")
-        with self.assertRaises(ValueError):
-            deployment.validate_dockerfile(self._write("Dockerfile.bad", bad_docker))
+        good_docker = dockerfile.read_text()
+        for bad_docker in (
+            good_docker.replace("/usr/local/bin/meta-server", "/opt/meta-server"),
+            good_docker.replace("STOPSIGNAL SIGTERM", "STOPSIGNAL SIGKILL"),
+            good_docker.replace("USER 10001:10001", "USER root"),
+            good_docker.replace("FROM ubuntu:22.04@sha256:0a9887931b0e38af2e3487ed39e29436b0535c4f3f52e57745baaf79d1898956 AS release",
+                                "FROM ubuntu:22.04 AS release"),
+        ):
+            with self.assertRaises(ValueError):
+                deployment.validate_dockerfile(self._write("Dockerfile.bad", bad_docker))
 
     def _write(self, name: str, text: str) -> Path:
         path = self.base / name
@@ -215,7 +256,8 @@ class MetaDeploymentTest(unittest.TestCase):
              "--operator-signer-sha256-hex", "c" * 64,
              "--probe-tls-server-name", "meta-0.example.invalid",
              "--probe-server-leaf-sha256-hex", "d" * 64,
-             "--probe-directory-revision", "1"],
+             "--probe-directory-revision", "1",
+             "--probe-owner-epoch", "1", "--probe-authority-epoch", "1"],
             capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -244,6 +286,8 @@ class MetaDeploymentTest(unittest.TestCase):
         self.assertIn("META_PROBE_ENDPOINT=https://127.0.0.1:9403", probe_env)
         self.assertIn("META_PROBE_SCOPE_ID_HEX=73797374656d2f726f6f742d6469726563746f72792f7631", probe_env)
         self.assertIn('META_PROBE_CLIENT_CERT=/etc/pangrova-meta/root/probe-cert.pem', probe_env)
+        self.assertIn("META_PROBE_OWNER_EPOCH=1", probe_env)
+        self.assertIn("META_PROBE_AUTHORITY_EPOCH=1", probe_env)
         # Validate the staged config with host-root mapping and the CLI.
         result = subprocess.run(
             [sys.executable, str(ROOT / "deploy/bare-metal/pangrova-meta/validate-deployment.py"),
@@ -266,7 +310,8 @@ class MetaDeploymentTest(unittest.TestCase):
              "--group-hex", "726f6f74", "--process-hex", "726f6f74",
              "--host-root", str(bad_host), "--release-binary", str(bad_bundle / "release-meta-server"),
              "--probe-tls-server-name", "meta-0.example.invalid",
-             "--probe-server-leaf-sha256-hex", "d" * 64, "--probe-directory-revision", "1"],
+             "--probe-server-leaf-sha256-hex", "d" * 64, "--probe-directory-revision", "1",
+             "--probe-owner-epoch", "1", "--probe-authority-epoch", "1"],
             capture_output=True, text=True, timeout=30,
         )
         self.assertNotEqual(result.returncode, 0)
@@ -283,7 +328,8 @@ class MetaDeploymentTest(unittest.TestCase):
              "--group-hex", "726f6f74", "--process-hex", "726f6f74",
              "--host-root", str(host2), "--release-binary", str(bundle2 / "release-meta-server"),
              "--probe-tls-server-name", "meta-0.example.invalid",
-             "--probe-server-leaf-sha256-hex", "d" * 64, "--probe-directory-revision", "1"],
+             "--probe-server-leaf-sha256-hex", "d" * 64, "--probe-directory-revision", "1",
+             "--probe-owner-epoch", "1", "--probe-authority-epoch", "1"],
             capture_output=True, text=True, timeout=30,
         )
         self.assertNotEqual(result.returncode, 0)
@@ -300,7 +346,8 @@ class MetaDeploymentTest(unittest.TestCase):
              "--group-hex", "726f6f74", "--process-hex", "726f6f74",
              "--host-root", str(host3), "--release-binary", str(bundle3 / "release-meta-server"),
              "--probe-tls-server-name", "meta-0.example.invalid",
-             "--probe-server-leaf-sha256-hex", "d" * 64, "--probe-directory-revision", "1"],
+             "--probe-server-leaf-sha256-hex", "d" * 64, "--probe-directory-revision", "1",
+             "--probe-owner-epoch", "1", "--probe-authority-epoch", "1"],
             capture_output=True, text=True, timeout=30,
         )
         self.assertNotEqual(result.returncode, 0)
@@ -318,7 +365,8 @@ class MetaDeploymentTest(unittest.TestCase):
              "--group-hex", "726f6f74", "--process-hex", "726f6f74",
              "--host-root", str(host4), "--release-binary", str(bundle4 / "release-meta-server"),
              "--probe-tls-server-name", "meta-0.example.invalid",
-             "--probe-server-leaf-sha256-hex", "d" * 64, "--probe-directory-revision", "1"],
+             "--probe-server-leaf-sha256-hex", "d" * 64, "--probe-directory-revision", "1",
+             "--probe-owner-epoch", "1", "--probe-authority-epoch", "1"],
             capture_output=True, text=True, timeout=30,
         )
         self.assertNotEqual(result.returncode, 0)
@@ -401,6 +449,25 @@ class MetaDeploymentTest(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cannot start in fresh-target", result.stderr)
+        # Remote hosts reject root readiness probe arguments instead of ignoring them.
+        bundle5 = self.base / "target-bundle-root-probe"
+        build_bundle(bundle5, self.remote_config(), profile="remote")
+        host5 = self.base / "target-host-root-probe"
+        host5.mkdir()
+        result = subprocess.run(
+            [sys.executable, str(DEPLOY / "provision.py"), "stage",
+             "--source-dir", str(bundle5), "--instance", "target-0", "--mode", "serve",
+             "--group-hex", "64617461", "--process-hex", "7461726765742d70726f632d30",
+             "--host-root", str(host5), "--release-binary", str(bundle5 / "release-meta-server"),
+             "--probe-tls-server-name", "meta-0.example.invalid",
+             "--probe-server-leaf-sha256-hex", "d" * 64,
+             "--probe-directory-revision", "1",
+             "--probe-owner-epoch", "1", "--probe-authority-epoch", "1"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must not supply root readiness probe arguments", result.stderr)
+        self.assertFalse((host5 / "etc/pangrova-meta/target-0").exists())
 
     def test_probe_ready_shell_rejects_invalid_env_before_exec(self):
         script = DEPLOY / "probe-ready.sh"
@@ -420,6 +487,21 @@ class MetaDeploymentTest(unittest.TestCase):
             self.assertIn("/usr/local/bin/meta-server", positive.stderr)
         else:
             self.assertIn(positive.returncode, (0, 1), positive.stderr)
+        remote_root_key_root = self.base / "remote-root-key"
+        remote_root_key_instance = remote_root_key_root / "root"
+        remote_root_key_instance.mkdir(parents=True)
+        (remote_root_key_instance / "meta-server.env").write_text(
+            "META_MODE=serve\nMETA_CONFIG=/etc/pangrova-meta/root/config.json\n"
+            "META_GROUP_HEX=726f6f74\nMETA_PROCESS_HEX=726f6f74\nMETA_EXTRA_ARGS=\n"
+        )
+        (remote_root_key_instance / "probe-ready.env").write_text(
+            (DEPLOY / "probe-ready.env.example").read_text().replace(
+                "META_PROBE_KIND=root", "META_PROBE_KIND=remote"
+            )
+        )
+        bad_remote = subprocess.run(["sh", str(script), "root", str(remote_root_key_root)],
+                                    capture_output=True, text=True, timeout=30)
+        self.assertEqual(bad_remote.returncode, 2, bad_remote.stderr)
         bad_variants = {
             "bad leaf": ("META_PROBE_SERVER_LEAF_SHA256_HEX=" + "0" * 64,
                          "META_PROBE_SERVER_LEAF_SHA256_HEX=" + "A" * 64),

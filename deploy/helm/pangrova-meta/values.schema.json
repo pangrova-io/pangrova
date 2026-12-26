@@ -222,9 +222,7 @@
             },
             "scopeIdHex": {
               "type": "string",
-              "pattern": "^([0-9a-f]{2})+$",
-              "minLength": 2,
-              "maxLength": 256
+              "const": "73797374656d2f726f6f742d6469726563746f72792f7631"
             },
             "ownerEpoch": {
               "type": "integer",
@@ -240,15 +238,15 @@
             },
             "caPem": {
               "type": "string",
-              "pattern": "^/pangrova-meta-input/[a-z0-9][a-z0-9._-]*$"
+              "const": "/pangrova-meta-input/user-ca.pem"
             },
             "clientCertificatePem": {
               "type": "string",
-              "pattern": "^/pangrova-meta-input/[a-z0-9][a-z0-9._-]*$"
+              "const": "/pangrova-meta-input/probe-cert.pem"
             },
             "clientPrivateKeyPem": {
               "type": "string",
-              "pattern": "^/pangrova-meta-input/[a-z0-9][a-z0-9._-]*$"
+              "const": "/pangrova-meta-input/probe-key.pem"
             }
           }
         }

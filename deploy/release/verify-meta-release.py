@@ -15,6 +15,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--source", required=True, help="Expected exact 40-character source commit")
+    parser.add_argument("--source-tree", help="Expected exact 40-character source tree")
     parser.add_argument("--target", choices=sorted(meta_release.TARGETS))
     parser.add_argument("--tag")
     parser.add_argument("--expected-sha256")
@@ -39,6 +40,7 @@ def main() -> int:
         summary = meta_release.verify_release(
             args.archive.resolve(),
             expected_source=args.source,
+            expected_source_tree=args.source_tree,
             expected_target=args.target,
             expected_tag=args.tag,
             expected_sha256=args.expected_sha256,

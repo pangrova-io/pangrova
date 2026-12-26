@@ -91,7 +91,7 @@ def leaf_sha256(openssl: str, cert: Path) -> str:
     return __import__("hashlib").sha256(der).hexdigest()
 
 
-def prepare_host_bundle(work: Path, extracted: Path) -> tuple[Path, str]:
+def prepare_host_bundle(work: Path) -> tuple[Path, str]:
     bundle = work / "voter-bundle"
     bundle.mkdir(parents=True)
     openssl = shutil.which("openssl")
@@ -131,6 +131,7 @@ def parse_measurements(text: str) -> list[str]:
     prefixes = (
         "BARE_METAL_PROVENANCE", "BARE_METAL_RELEASE_IDENTITY",
         "S1_SINGLE_VOTER_", "S1_THREE_VOTER_", "S1_FIVE_VOTER_",
+        "REMOTE_TARGET_OS_PROVENANCE", "REMOTE_TARGET_OS_RELEASE_IDENTITY",
         "REMOTE_TARGET_OS_QUALIFICATION", "test result:",
     )
     return [line.strip() for line in text.splitlines() if line.strip().startswith(prefixes)]
@@ -193,9 +194,9 @@ def main(argv: list[str] | None = None) -> int:
         evidence["releaseBinary"] = {"path": str(release_binary), "sha256": binary_sha}
 
         # Deterministic exact-SHA packaging, signature and verification.
-        output_one = work / "release-one"
-        output_two = work / "release-two"
-        for output in (output_one, output_two):
+        outputs = [work / f"release-{label}" for label in ("one", "two", "three")]
+        payload = None
+        for output in outputs:
             packed = command_record(
                 "assemble-release-artifact",
                 [sys.executable, str(project / "deploy/release/package-meta-release.py"), "assemble",
@@ -207,26 +208,18 @@ def main(argv: list[str] | None = None) -> int:
                 "name": packed["name"], "command": packed["command"],
                 "exit": packed["exit"], "durationSeconds": packed["durationSeconds"],
             })
-        payload = json.loads(
-            command_record(
-                "assemble-release-artifact",
-                [sys.executable, str(project / "deploy/release/package-meta-release.py"), "assemble",
-                 "--project", str(project), "--source", commit, "--output", str(work / "release-three"),
-                 "--binary", str(release_binary), "--target", target],
-                cwd=project, timeout=300,
-            )["stdout"]
-        )
+            payload = json.loads(packed["stdout"])
         archive = Path(payload["archive"])
         archive_sha = meta_release.sha256(archive)
-        archive_two = output_two / archive.name
-        archive_one = output_one / archive.name
-        if not (meta_release.sha256(archive_one) == archive_sha == meta_release.sha256(archive_two)):
+        repeat_shas = [meta_release.sha256(output / archive.name) for output in outputs]
+        if len(set(repeat_shas)) != 1 or repeat_shas[2] != archive_sha:
             raise RuntimeError("release packaging is not deterministic for identical inputs")
         evidence["artifact"] = {
             "root": payload["root"],
             "archive": str(archive),
             "sha256": archive_sha,
-            "deterministicRepeatSha256": archive_sha,
+            "deterministicRepeatSha256": repeat_shas[0],
+            "deterministicRepeats": repeat_shas,
             "provenance": payload["provenance"],
         }
 
@@ -259,7 +252,8 @@ def main(argv: list[str] | None = None) -> int:
         signature = Path(signed["signature"])
         verified_command = [
             sys.executable, str(project / "deploy/release/verify-meta-release.py"), str(archive),
-            "--source", commit, "--target", target, "--signature", str(signature),
+            "--source", commit, "--source-tree", tree, "--target", target,
+            "--signature", str(signature),
             "--allowed-signers", str(allowed), "--signer-identity", "s36-qualification",
         ]
         verified = command_record("verify-release-signature", verified_command, timeout=120)
@@ -274,7 +268,8 @@ def main(argv: list[str] | None = None) -> int:
         tampered_result = command_record(
             "verify-tampered-archive-rejected",
             [sys.executable, str(project / "deploy/release/verify-meta-release.py"), str(tampered),
-             "--source", commit, "--target", target, "--signature", str(signature),
+             "--source", commit, "--source-tree", tree, "--target", target,
+             "--signature", str(signature),
              "--allowed-signers", str(allowed), "--signer-identity", "s36-qualification"],
             timeout=120, check=False,
         )
@@ -287,7 +282,7 @@ def main(argv: list[str] | None = None) -> int:
         extracted_binary = extracted / "bin/meta-server"
         if meta_release.sha256(extracted_binary) != binary_sha:
             raise RuntimeError("extracted release binary SHA-256 differs from built release binary")
-        bundle, probe_leaf = prepare_host_bundle(work, extracted)
+        bundle, probe_leaf = prepare_host_bundle(work)
         host_root = work / "host-root"
         host_root.mkdir()
         staged = json.loads(
@@ -299,7 +294,8 @@ def main(argv: list[str] | None = None) -> int:
                  "--host-root", str(host_root), "--release-binary", str(extracted_binary),
                  "--probe-tls-server-name", "meta-0.example.invalid",
                  "--probe-server-leaf-sha256-hex", probe_leaf,
-                 "--probe-directory-revision", "1"],
+                 "--probe-directory-revision", "1",
+                 "--probe-owner-epoch", "1", "--probe-authority-epoch", "1"],
                 timeout=120,
             )["stdout"]
         )

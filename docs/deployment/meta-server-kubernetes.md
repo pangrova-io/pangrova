@@ -48,11 +48,14 @@ Provide:
     `peer-key.pem`, `user-ca.pem`, `user-cert.pem`, `user-key.pem`, `provider-ca.pem`,
     `provider-admin-cert.pem`, `provider-admin-key.pem`, `probe-cert.pem`,
     `probe-key.pem`;
-  - `probeReady.root`: `clusterHex`, `groupHex`, `scopeIdHex` (root directory scope
-    hex `73797374656d2f726f6f742d6469726563746f72792f7631`), `ownerEpoch`,
-    `directoryRevision`, `authorityEpoch`, distinct bounded `caPem`,
-    `clientCertificatePem` and `clientPrivateKeyPem` paths under
-    `/pangrova-meta-input/`, plus `probeReady.timeoutMs` (`1..10000`);
+  - `probeReady.root`: `clusterHex`, `groupHex`, exact root directory `scopeIdHex`
+    (`73797374656d2f726f6f742d6469726563746f72792f7631`), `ownerEpoch`,
+    `directoryRevision`, `authorityEpoch`, and the exact staged probe paths
+    `caPem=/pangrova-meta-input/user-ca.pem`,
+    `clientCertificatePem=/pangrova-meta-input/probe-cert.pem`,
+    `clientPrivateKeyPem=/pangrova-meta-input/probe-key.pem`, plus
+    `probeReady.timeoutMs` (`1..10000`; the readiness probe timeout includes a one
+    second margin);
   - per voter `probeTlsServerName` and `probeServerLeafSha256Hex` for the exact user
     listener certificate.
 - For the `remote` profile: per-voter Secret keys `config.json`, `group-id.hex`,

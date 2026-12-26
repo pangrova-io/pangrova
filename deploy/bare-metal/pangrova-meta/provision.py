@@ -28,6 +28,23 @@ def require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
+def validate_source(source: Path, *, private: bool, label: str, pem: bool = True,
+                    allow_public_key: bool = False) -> None:
+    require(source.is_file() and not source.is_symlink(), f"{label}: missing regular input file: {source}")
+    mode = source.stat().st_mode
+    require(mode & 0o022 == 0, f"{label}: file is group/world writable: {source}")
+    if private:
+        require(mode & 0o077 == 0, f"{label}: private key source must be owner-only: {source}")
+    data = source.read_bytes()
+    require(0 < len(data) <= 1024 * 1024, f"{label}: invalid input size: {source}")
+    if pem:
+        if private:
+            require(b"PRIVATE KEY-----" in data, f"{label}: private key PEM block missing: {source}")
+        else:
+            markers = (b"-----BEGIN CERTIFICATE-----", b"-----BEGIN PUBLIC KEY-----") if allow_public_key else (b"-----BEGIN CERTIFICATE-----",)
+            require(any(marker in data for marker in markers), f"{label}: certificate PEM block missing: {source}")
+
+
 def copy_private(source: Path, destination: Path) -> None:
     require(source.is_file() and not source.is_symlink(), f"missing regular input file: {source}")
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -36,16 +53,17 @@ def copy_private(source: Path, destination: Path) -> None:
     os.chmod(destination, 0o600)
 
 
-def install_file(source: Path, destination: Path, mode: int) -> None:
+def install_file(source: Path, destination: Path, mode: int) -> bool:
     require(source.is_file() and not source.is_symlink(), f"missing template file: {source}")
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
         require(destination.is_file() and not destination.is_symlink()
                 and destination.read_bytes() == source.read_bytes(),
                 f"existing host file differs from approved template: {destination}")
-        return
+        return False
     shutil.copyfile(source, destination)
     os.chmod(destination, mode)
+    return True
 
 
 def write_env(path: Path, values: dict[str, str]) -> None:
@@ -62,10 +80,22 @@ def write_env(path: Path, values: dict[str, str]) -> None:
     os.chmod(path, 0o600)
 
 
+def positive_u64(value, label: str) -> int:
+    require(value is not None and re.fullmatch(r"[1-9][0-9]{0,19}", str(value)) is not None,
+            f"{label} must be a positive decimal u64")
+    parsed = int(value)
+    require(parsed <= 2**64 - 1, f"{label} exceeds u64")
+    return parsed
+
+
 def probe_values(config: dict, instance: str, source_dir: Path, args, target_dir: str) -> dict[str, str]:
+    timeout = str(args.probe_timeout_ms)
+    require(timeout.isdigit() and 1 <= int(timeout) <= 10000, "invalid --probe-timeout-ms")
     if config["authority"]["kind"] == "remote":
-        timeout = str(args.probe_timeout_ms)
-        require(timeout.isdigit() and 1 <= int(timeout) <= 10000, "invalid --probe-timeout-ms")
+        require(all(value is None for value in (
+            args.probe_tls_server_name, args.probe_server_leaf_sha256_hex,
+            args.probe_directory_revision, args.probe_owner_epoch, args.probe_authority_epoch,
+        )), "remote deployment must not supply root readiness probe arguments")
         return {"META_PROBE_KIND": "remote", "META_PROBE_TIMEOUT_MS": timeout}
     for name in ("probe-cert.pem", "probe-key.pem"):
         require((source_dir / name).is_file(), f"root deployment bundle requires readiness credential {name}")
@@ -73,10 +103,9 @@ def probe_values(config: dict, instance: str, source_dir: Path, args, target_dir
             "--probe-tls-server-name must be a DNS name")
     require(args.probe_server_leaf_sha256_hex and meta.SHA256_RE.fullmatch(args.probe_server_leaf_sha256_hex),
             "--probe-server-leaf-sha256-hex must be 64 lowercase hex")
-    require(args.probe_directory_revision is not None and str(args.probe_directory_revision).isdigit()
-            and int(args.probe_directory_revision) > 0, "--probe-directory-revision must be positive")
-    timeout = str(args.probe_timeout_ms)
-    require(timeout.isdigit() and 1 <= int(timeout) <= 10000, "invalid --probe-timeout-ms")
+    directory_revision = positive_u64(args.probe_directory_revision, "--probe-directory-revision")
+    owner_epoch = positive_u64(args.probe_owner_epoch, "--probe-owner-epoch")
+    authority_epoch = positive_u64(args.probe_authority_epoch, "--probe-authority-epoch")
     user = config["authority"]["user_listener"]
     host, port = user["bind"].rsplit(":", 1)
     if host in ("0.0.0.0", "::", "[::]"):
@@ -94,9 +123,9 @@ def probe_values(config: dict, instance: str, source_dir: Path, args, target_dir
         "META_PROBE_CLUSTER_HEX": config["cluster_incarnation_hex"],
         "META_PROBE_GROUP_HEX": group_hex,
         "META_PROBE_SCOPE_ID_HEX": meta.ROOT_SCOPE_HEX,
-        "META_PROBE_OWNER_EPOCH": "1",
-        "META_PROBE_DIRECTORY_REVISION": str(args.probe_directory_revision),
-        "META_PROBE_AUTHORITY_EPOCH": "1",
+        "META_PROBE_OWNER_EPOCH": str(owner_epoch),
+        "META_PROBE_DIRECTORY_REVISION": str(directory_revision),
+        "META_PROBE_AUTHORITY_EPOCH": str(authority_epoch),
     }
 
 
@@ -172,73 +201,101 @@ def stage(args) -> dict:
         raise ValueError("ordinary/recovery mode must not supply bootstrap arguments")
     probe = probe_values(config, instance, source_dir, args, target_dir)
 
-    # Stage private input files first; fail closed before writing any host files.
+    # Validate every input before writing any host file so a rejected bundle
+    # never leaves a partial deployment layout behind.
+    validate_source(bundle, private=False, label="operator configuration", pem=False)
+    for name, (source, private) in sorted(source_map.items()):
+        validate_source(source, private=private, label=f"config input {name}", allow_public_key=True)
+    for filename, source in bootstrap_files:
+        validate_source(source, private=False, label=f"bootstrap input {filename}", pem=False)
+    if authority == "root":
+        validate_source(source_dir / "probe-cert.pem", private=False, label="readiness certificate")
+        validate_source(source_dir / "probe-key.pem", private=True, label="readiness private key")
+
     binaries = root / "usr/local/bin/meta-server"
+    binary_source = None
     if args.release_binary is not None:
-        binary = args.release_binary.resolve()
-        require(binary.is_file() and not binary.is_symlink(), "release binary must be a regular file")
-        require(os.access(binary, os.X_OK), "release binary must be executable")
+        binary_source = args.release_binary.resolve()
+        require(binary_source.is_file() and not binary_source.is_symlink(), "release binary must be a regular file")
+        require(binary_source.stat().st_mode & 0o022 == 0, "release binary must not be group/world writable")
+        require(os.access(binary_source, os.X_OK), "release binary must be executable")
         if binaries.exists():
-            require(binaries.is_file() and meta_release.sha256(binaries) == meta_release.sha256(binary),
+            require(binaries.is_file() and meta_release.sha256(binaries) == meta_release.sha256(binary_source),
                     "installed production binary differs from the approved release binary")
-        else:
-            binaries.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(binary, binaries)
-            os.chmod(binaries, 0o755)
     else:
         require(binaries.is_file() and os.access(binaries, os.X_OK),
                 f"install the release binary at {root}/usr/local/bin/meta-server or pass --release-binary")
 
-    staged_input.mkdir(parents=True, mode=0o750)
-    staged_storage.mkdir(parents=True, mode=0o750)
-    for name, (source, private) in sorted(source_map.items()):
-        destination = staged_input / name
-        if private:
-            require(source.stat().st_mode & 0o077 == 0, f"private key source must be owner-only: {source}")
-            copy_private(source, destination)
-            data = destination.read_bytes()
-            require(b"PRIVATE KEY-----" in data, f"private key PEM block missing: {destination}")
-        else:
-            copy_private(source, destination)
-            data = destination.read_bytes()
-            require(b"-----BEGIN CERTIFICATE-----" in data or b"-----BEGIN PUBLIC KEY-----" in data,
-                    f"certificate PEM block missing: {destination}")
-    for filename, source in bootstrap_files:
-        copy_private(source, staged_input / filename)
-        require((staged_input / filename).stat().st_size > 0, f"bootstrap input is empty: {filename}")
-    if authority == "root":
-        for name, private in (("probe-cert.pem", False), ("probe-key.pem", True)):
-            source = source_dir / name
-            if private:
-                require(source.stat().st_mode & 0o077 == 0, f"probe private key source must be owner-only: {source}")
+    created_files: list[Path] = []
+    created_dirs: list[Path] = []
+    created_binary_dirs: list[Path] = []
+    try:
+        if binary_source is not None and not binaries.exists():
+            missing_parents = [path for path in binaries.parents if not path.exists()]
+            binaries.parent.mkdir(parents=True, exist_ok=True)
+            created_binary_dirs.extend(missing_parents)
+            shutil.copyfile(binary_source, binaries)
+            os.chmod(binaries, 0o755)
+            created_files.append(binaries)
+        staged_input.mkdir(parents=True, mode=0o750)
+        created_dirs.append(staged_input)
+        staged_storage.mkdir(parents=True, mode=0o750)
+        created_dirs.append(staged_storage)
+        for name, (source, private) in sorted(source_map.items()):
             copy_private(source, staged_input / name)
-    copy_private(bundle, staged_input / "config.json")
-    meta.validate_config(
-        json.loads((staged_input / "config.json").read_text()), args.schema,
-        expect_authority=authority, check_files=True,
-        storage_root=storage_root, input_root=input_root, host_root=root,
-    )
-    # Verify every staged config path exists at the exact installed location.
-    for path, _ in meta.config_paths(config):
-        staged = root / path.lstrip("/")
-        require(staged.is_file(), f"staged config input missing: {staged}")
-    env_values = {
-        "META_MODE": mode,
-        "META_CONFIG": f"{input_root}/config.json",
-        "META_GROUP_HEX": args.group_hex,
-        "META_PROCESS_HEX": args.process_hex,
-        "META_EXTRA_ARGS": " ".join(extra_args),
-    }
-    write_env(staged_input / "meta-server.env", env_values)
-    write_env(staged_input / "probe-ready.env", probe)
-    meta.validate_env_file(staged_input / "meta-server.env", expected_authority=authority)
-    meta.validate_env_file(staged_input / "probe-ready.env", expected_authority=authority, probe_only=True)
+        for filename, source in bootstrap_files:
+            copy_private(source, staged_input / filename)
+        if authority == "root":
+            for name in ("probe-cert.pem", "probe-key.pem"):
+                copy_private(source_dir / name, staged_input / name)
+        copy_private(bundle, staged_input / "config.json")
+        meta.validate_config(
+            json.loads((staged_input / "config.json").read_text()), args.schema,
+            expect_authority=authority, check_files=True,
+            storage_root=storage_root, input_root=input_root, host_root=root,
+        )
+        # Verify every staged config path exists at the exact installed location.
+        for path, _ in meta.config_paths(config):
+            staged = root / path.lstrip("/")
+            require(staged.is_file(), f"staged config input missing: {staged}")
+        env_values = {
+            "META_MODE": mode,
+            "META_CONFIG": f"{input_root}/config.json",
+            "META_GROUP_HEX": args.group_hex,
+            "META_PROCESS_HEX": args.process_hex,
+            "META_EXTRA_ARGS": " ".join(extra_args),
+        }
+        write_env(staged_input / "meta-server.env", env_values)
+        write_env(staged_input / "probe-ready.env", probe)
+        meta.validate_env_file(staged_input / "meta-server.env", expected_authority=authority)
+        meta.validate_env_file(staged_input / "probe-ready.env", expected_authority=authority, probe_only=True)
 
-    templates = Path(__file__).resolve().parent
-    install_file(templates / "pangrova-meta@.service", root / "etc/systemd/system/pangrova-meta@.service", 0o644)
-    install_file(templates / "pangrova-meta.sysusers", root / "etc/sysusers.d/pangrova-meta.conf", 0o644)
-    install_file(templates / "pangrova-meta.tmpfiles", root / "etc/tmpfiles.d/pangrova-meta.conf", 0o644)
-    meta.validate_systemd_unit((root / "etc/systemd/system/pangrova-meta@.service").read_text())
+        templates = Path(__file__).resolve().parent
+        for source_name, target_name, mode_bit in (
+            ("pangrova-meta@.service", "etc/systemd/system/pangrova-meta@.service", 0o644),
+            ("pangrova-meta.sysusers", "etc/sysusers.d/pangrova-meta.conf", 0o644),
+            ("pangrova-meta.tmpfiles", "etc/tmpfiles.d/pangrova-meta.conf", 0o644),
+        ):
+            destination = root / target_name
+            if install_file(templates / source_name, destination, mode_bit):
+                created_files.append(destination)
+        meta.validate_systemd_unit((root / "etc/systemd/system/pangrova-meta@.service").read_text())
+    except BaseException:
+        for path in reversed(created_files):
+            try:
+                if path.exists() and not path.is_symlink():
+                    path.unlink()
+            except OSError:
+                pass
+        for path in reversed(created_dirs):
+            shutil.rmtree(path, ignore_errors=True)
+        for path in created_binary_dirs:
+            try:
+                if path.is_dir() and not any(path.iterdir()):
+                    path.rmdir()
+            except OSError:
+                pass
+        raise
     return {
         "instance": instance,
         "authority": authority,
@@ -271,6 +328,8 @@ def main(argv: list[str]) -> int:
     stage_cmd.add_argument("--probe-tls-server-name")
     stage_cmd.add_argument("--probe-server-leaf-sha256-hex")
     stage_cmd.add_argument("--probe-directory-revision", type=int)
+    stage_cmd.add_argument("--probe-owner-epoch", type=int)
+    stage_cmd.add_argument("--probe-authority-epoch", type=int)
     stage_cmd.add_argument("--probe-timeout-ms", type=int, default=2000)
     args = parser.parse_args(argv)
     try:

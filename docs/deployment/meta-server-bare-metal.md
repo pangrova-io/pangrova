@@ -171,7 +171,9 @@ python3 deploy/bare-metal/pangrova-meta/provision.py stage \
   --host-root / --release-binary /path/to/verified/pangrova-meta/bin/meta-server \
   --probe-tls-server-name meta-0.example.invalid \
   --probe-server-leaf-sha256-hex <64-hex-user-listener-leaf-sha256> \
-  --probe-directory-revision <committed-genesis-directory-revision>
+  --probe-directory-revision <committed-genesis-directory-revision> \
+  --probe-owner-epoch <committed-owner-epoch> \
+  --probe-authority-epoch <committed-authority-epoch>
 ```
 
 For `fresh-root`/`resume-root`, the bundle also contains `signed-manifest`,
@@ -179,9 +181,13 @@ For `fresh-root`/`resume-root`, the bundle also contains `signed-manifest`,
 `--operator-signer-sha256-hex <64-hex-public-key-sha256>`. For `fresh-target`/
 `resume-target`, the remote bundle contains `signed-target-bootstrap`, and the command
 adds `--root-created-term`, `--root-created-node` and `--root-created-index` from the
-original root commit. `provision.py` rejects legacy config, mismatched profile/mode,
-missing or malformed TLS/PEM files, non-owner-only private keys, wrong storage root,
-missing bootstrap/probe inputs and writes no partial host layout on validation failure.
+original root commit. Root readiness probe epochs, directory revision, TLS server name
+and exact leaf pin are explicit flags with no implicit defaults; remote deployments
+reject root probe flags instead of ignoring them. `provision.py` rejects legacy
+config, mismatched profile/mode, missing or malformed TLS/PEM files, non-owner-only
+private keys, wrong storage root, missing bootstrap/probe inputs, validates the whole
+bundle before writing and rolls back on failure, so validation failures write no
+partial host layout.
 
 The staged service uses:
 
@@ -223,8 +229,10 @@ sh deploy/bare-metal/pangrova-meta/probe-ready.sh root
 ```
 
 The wrapper strictly parses `/etc/pangrova-meta/<instance>/meta-server.env` and
-`probe-ready.env` without sourcing or shell evaluation, rejects unknown/legacy keys
-and malformed values, then executes the canonical binary:
+`probe-ready.env` without sourcing or shell evaluation, rejects unknown/legacy keys,
+malformed values, server keys placed in `probe-ready.env`, probe keys placed in
+`meta-server.env`, duplicate keys across either file, and inconsistent mode/probe
+kind, then executes the canonical binary:
 
 ```text
 /usr/local/bin/meta-server probe-ready <https-endpoint> <tls-server-name> \

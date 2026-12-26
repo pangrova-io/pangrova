@@ -31,7 +31,9 @@ python3 deploy/bare-metal/pangrova-meta/provision.py stage \
   --release-binary /path/to/verified/pangrova-meta/bin/meta-server \
   --probe-tls-server-name meta-0.example.invalid \
   --probe-server-leaf-sha256-hex <64-hex-user-leaf-sha256> \
-  --probe-directory-revision <committed-genesis-directory-revision>
+  --probe-directory-revision <committed-genesis-directory-revision> \
+  --probe-owner-epoch <committed-owner-epoch> \
+  --probe-authority-epoch <committed-authority-epoch>
 ```
 
 Legacy PostgreSQL, ZooKeeper, etcd, JDBC and recovery-daemon keys or service URIs

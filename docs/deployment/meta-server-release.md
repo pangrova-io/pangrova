@@ -117,9 +117,11 @@ python3 deploy/release/package-meta-release.py sign \
   --key /secure/operator/pangrova-meta-release-2026
 ```
 
-This validates the archive structure and writes a detached `<archive>.sig` using the
-namespace `pangrova-meta-release`. It refuses group/world-readable keys and existing
-signature files, and never prints key material.
+This runs the full structural/content verification (including the `SHA256SUMS`
+manifest, exact file set, provenance, binary format/version digest and shipped
+configuration examples) and writes a detached `<archive>.sig` using the namespace
+`pangrova-meta-release`. It refuses invalid or tampered archives, group/world-readable
+keys and existing signature files, and never prints key material.
 
 ## Operator verification
 
@@ -131,6 +133,7 @@ and examples, canonical systemd binary path, and detached Ed25519 signature:
 python3 deploy/release/verify-meta-release.py \
   /tmp/pangrova-meta-release/pangrova-meta-0.0.0-aarch64-apple-darwin.tar.gz \
   --source "$(git rev-parse HEAD)" \
+  --source-tree "$(git rev-parse HEAD^{tree})" \
   --target aarch64-apple-darwin \
   --signature /tmp/pangrova-meta-release/pangrova-meta-0.0.0-aarch64-apple-darwin.tar.gz.sig \
   --allowed-signers /secure/release/pangrova-meta-allowed-signers \
@@ -139,11 +142,11 @@ python3 deploy/release/verify-meta-release.py \
 
 A detached signature is required unless `--unsigned` is passed explicitly; `--unsigned`
 is only for local candidate inspection and reports `signatureVerified: false`.
-`--expected-sha256` additionally pins the archive digest, and `--tag` pins a release
-tag. Verification rejects:
+`--expected-sha256` additionally pins the archive digest, `--source-tree` pins the
+exact source tree, and `--tag` pins a release tag. Verification rejects:
 
-- tampered archive bytes, tampered signature bytes, wrong signer key or identity, and
-  missing signature arguments;
+- tampered archive bytes (including truncated or trailing gzip data), tampered
+  signature bytes, wrong signer key or identity, and missing signature arguments;
 - unexpected archive roots/members, symlinks, traversal paths, wrong file set, mode
   drift, missing/unlisted files, or a mismatch between `SHA256SUMS` and content;
 - provenance commit/tree/target/tag/version mismatch with expected identity;
@@ -160,9 +163,11 @@ python3 -B -m unittest discover -s .pangrova/scripts/tests -p 'test_meta_release
 ```
 
 They cover deterministic repeated packaging, signed verification, tampered archive,
-binary, manifest and provenance rejection, wrong executable version identity, wrong
-expected source/target/digest, missing/wrong signature, dirty tracked tree, and
-legacy configuration rejection with small synthetic fixtures, not production binaries.
+binary, manifest, provenance, trailing gzip data and malformed provenance rejection,
+signing refusal for tampered archives, wrong executable version identity, wrong
+expected source/tree/target/digest, missing/wrong signature, dirty tracked or
+untracked source trees, and legacy configuration rejection with small synthetic
+fixtures, not production binaries.
 
 ## Container image
 

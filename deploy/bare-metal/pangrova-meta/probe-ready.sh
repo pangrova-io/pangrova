@@ -34,8 +34,11 @@ META_PROBE_OWNER_EPOCH=
 META_PROBE_DIRECTORY_REVISION=
 META_PROBE_AUTHORITY_EPOCH=
 
+all_seen=" "
+
 load_env() {
   file=$1
+  kind=$2
   [ -f "$file" ] && [ ! -L "$file" ] || { echo "missing regular env file: $file" >&2; exit 2; }
   seen=" "
   while IFS= read -r line || [ -n "$line" ]; do
@@ -49,10 +52,19 @@ load_env() {
     case "$key" in
       ''|*[!A-Z0-9_]*) echo "invalid env key in $file" >&2; exit 2 ;;
     esac
+    case "$kind:$key" in
+      server:META_MODE|server:META_CONFIG|server:META_GROUP_HEX|server:META_PROCESS_HEX|server:META_EXTRA_ARGS) ;;
+      probe:META_PROBE_*) ;;
+      *) echo "unexpected env setting $key for $kind file $file" >&2; exit 2 ;;
+    esac
     case "$seen" in
       *" $key "*) echo "duplicate env key $key in $file" >&2; exit 2 ;;
     esac
     seen="$seen$key "
+    case "$all_seen" in
+      *" $key "*) echo "duplicate env key $key across deployment env files" >&2; exit 2 ;;
+    esac
+    all_seen="$all_seen$key "
     case "$value" in
       \"*\")
         value=${value#\"}; value=${value%\"}
@@ -121,12 +133,17 @@ require_positive() {
   [ "$value" -ge 1 ] && [ "$value" -le "$limit" ] || { echo "$label out of range" >&2; exit 2; }
 }
 
-load_env "$env_dir/meta-server.env"
-load_env "$env_dir/probe-ready.env"
+load_env "$env_dir/meta-server.env" server
+load_env "$env_dir/probe-ready.env" probe
 
 case "$META_MODE" in
   serve|fresh-root|resume-root|root-recover|fresh-target|resume-target) ;;
   *) echo "invalid META_MODE" >&2; exit 2 ;;
+esac
+case "$META_MODE:$META_PROBE_KIND" in
+  fresh-root:root|resume-root:root|fresh-target:remote|resume-target:remote) ;;
+  serve:*|root-recover:root) ;;
+  *) echo "META_MODE and META_PROBE_KIND are inconsistent" >&2; exit 2 ;;
 esac
 require_path "$META_CONFIG" META_CONFIG
 require_hex "$META_GROUP_HEX" META_GROUP_HEX
@@ -135,6 +152,24 @@ require_positive "$META_PROBE_TIMEOUT_MS" META_PROBE_TIMEOUT_MS 10000
 
 case "$META_PROBE_KIND" in
   remote)
+    for setting in \
+      "META_PROBE_ENDPOINT=$META_PROBE_ENDPOINT" \
+      "META_PROBE_TLS_SERVER_NAME=$META_PROBE_TLS_SERVER_NAME" \
+      "META_PROBE_SERVER_LEAF_SHA256_HEX=$META_PROBE_SERVER_LEAF_SHA256_HEX" \
+      "META_PROBE_CA_PEM=$META_PROBE_CA_PEM" \
+      "META_PROBE_CLIENT_CERT=$META_PROBE_CLIENT_CERT" \
+      "META_PROBE_CLIENT_KEY=$META_PROBE_CLIENT_KEY" \
+      "META_PROBE_CLUSTER_HEX=$META_PROBE_CLUSTER_HEX" \
+      "META_PROBE_GROUP_HEX=$META_PROBE_GROUP_HEX" \
+      "META_PROBE_SCOPE_ID_HEX=$META_PROBE_SCOPE_ID_HEX" \
+      "META_PROBE_OWNER_EPOCH=$META_PROBE_OWNER_EPOCH" \
+      "META_PROBE_DIRECTORY_REVISION=$META_PROBE_DIRECTORY_REVISION" \
+      "META_PROBE_AUTHORITY_EPOCH=$META_PROBE_AUTHORITY_EPOCH"; do
+      case "$setting" in
+        *=) ;;
+        *) echo "remote probe must not declare ${setting%%=*}" >&2; exit 2 ;;
+      esac
+    done
     exec /usr/local/bin/meta-server probe-remote-ready \
       "$META_CONFIG" "$META_GROUP_HEX" "$META_PROCESS_HEX" "$META_PROBE_TIMEOUT_MS"
     ;;

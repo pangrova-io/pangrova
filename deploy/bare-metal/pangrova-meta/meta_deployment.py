@@ -6,8 +6,8 @@ import json
 from pathlib import Path
 import posixpath
 import re
-import stat
 import sys
+import urllib.parse
 
 RELEASE_DIR = Path(__file__).resolve().parents[2] / "release"
 if str(RELEASE_DIR) not in sys.path:
@@ -58,6 +58,7 @@ def canonical_absolute(path: str, label: str) -> str:
     require("\x00" not in path and not any(ord(ch) < 32 for ch in path), f"{label}: control character in path")
     require(path == posixpath.normpath(path), f"{label}: path is not canonical: {path}")
     require(not path.endswith("/") or path == "/", f"{label}: trailing slash in path: {path}")
+    require(not any(ch.isspace() for ch in path), f"{label}: whitespace in path: {path}")
     return path
 
 
@@ -183,6 +184,14 @@ def parse_env_file(path: Path) -> dict[str, str]:
 
 def validate_env_file(path: Path, *, expected_authority: str | None = None, probe_only: bool = False) -> dict:
     values = parse_env_file(path)
+    if probe_only:
+        for key in values:
+            require(key.startswith("META_PROBE_"),
+                    f"{path}: non-probe setting {key} is forbidden in probe-ready.env")
+    else:
+        for key in values:
+            require(not key.startswith("META_PROBE_"),
+                    f"{path}: readiness probe setting {key} belongs in probe-ready.env")
     mode = None
     config_path = None
     group_hex = values.get("META_GROUP_HEX")
@@ -221,6 +230,8 @@ def validate_env_file(path: Path, *, expected_authority: str | None = None, prob
         if mode == "root-recover" and expected_authority:
             require(expected_authority == "root", f"{path}: root-recover requires root authority")
     probe_kind = values.get("META_PROBE_KIND")
+    if probe_only:
+        require(probe_kind in ("root", "remote"), f"{path}: missing or invalid META_PROBE_KIND")
     if probe_kind is not None:
         require(probe_kind in ("root", "remote"), f"{path}: META_PROBE_KIND must be root or remote")
         timeout = values.get("META_PROBE_TIMEOUT_MS", "")
@@ -229,6 +240,13 @@ def validate_env_file(path: Path, *, expected_authority: str | None = None, prob
             if mode is not None:
                 require(mode in ("serve", "fresh-target", "resume-target"), f"{path}: remote probe requires remote mode")
             require(expected_authority in (None, "remote"), f"{path}: remote probe requires remote authority")
+            for key in (
+                "META_PROBE_ENDPOINT", "META_PROBE_TLS_SERVER_NAME", "META_PROBE_SERVER_LEAF_SHA256_HEX",
+                "META_PROBE_CA_PEM", "META_PROBE_CLIENT_CERT", "META_PROBE_CLIENT_KEY",
+                "META_PROBE_CLUSTER_HEX", "META_PROBE_GROUP_HEX", "META_PROBE_SCOPE_ID_HEX",
+                "META_PROBE_OWNER_EPOCH", "META_PROBE_DIRECTORY_REVISION", "META_PROBE_AUTHORITY_EPOCH",
+            ):
+                require(key not in values, f"{path}: remote probe must not declare {key}")
         else:
             require(expected_authority in (None, "root"), f"{path}: root probe requires root authority")
             for key in (
@@ -239,6 +257,18 @@ def validate_env_file(path: Path, *, expected_authority: str | None = None, prob
             ):
                 require(key in values and values[key], f"{path}: missing {key} for root readiness probe")
             require(values["META_PROBE_ENDPOINT"].startswith("https://"), f"{path}: probe endpoint must use HTTPS")
+            endpoint = urllib.parse.urlsplit(values["META_PROBE_ENDPOINT"])
+            try:
+                endpoint_port = endpoint.port
+            except ValueError:
+                endpoint_port = None
+            require(
+                endpoint.scheme == "https" and bool(endpoint.hostname)
+                and endpoint.username is None and endpoint.password is None
+                and endpoint.path in ("", "/") and not endpoint.query and not endpoint.fragment
+                and endpoint_port is not None and 1 <= endpoint_port <= 65535,
+                f"{path}: probe endpoint must be an explicit HTTPS authority",
+            )
             require(DNS_RE.fullmatch(values["META_PROBE_TLS_SERVER_NAME"]) is not None, f"{path}: invalid probe TLS server name")
             require(SHA256_RE.fullmatch(values["META_PROBE_SERVER_LEAF_SHA256_HEX"]) is not None, f"{path}: invalid probe server leaf SHA-256")
             for key in ("META_PROBE_CA_PEM", "META_PROBE_CLIENT_CERT", "META_PROBE_CLIENT_KEY"):
@@ -253,6 +283,9 @@ def validate_env_file(path: Path, *, expected_authority: str | None = None, prob
 
 def validate_systemd_unit(text: str, path: str = "pangrova-meta@.service") -> None:
     required_lines = (
+        "Type=exec",
+        "User=pangrova-meta",
+        "Group=pangrova-meta",
         "ExecStart=/usr/local/bin/meta-server $META_MODE $META_CONFIG $META_GROUP_HEX $META_PROCESS_HEX $META_EXTRA_ARGS",
         "EnvironmentFile=/etc/pangrova-meta/%i/meta-server.env",
         "KillSignal=SIGTERM",
@@ -265,8 +298,15 @@ def validate_systemd_unit(text: str, path: str = "pangrova-meta@.service") -> No
         "MemoryAccounting=true",
         "CPUAccounting=true",
     )
+    lines = text.splitlines()
     for line in required_lines:
-        require(line in text.splitlines(), f"{path}: missing systemd contract line: {line}")
+        require(line in lines, f"{path}: missing systemd contract line: {line}")
+    exec_lines = [line for line in lines if line.startswith("ExecStart=")]
+    require(exec_lines == [
+        "ExecStart=/usr/local/bin/meta-server $META_MODE $META_CONFIG $META_GROUP_HEX $META_PROCESS_HEX $META_EXTRA_ARGS"
+    ], f"{path}: exactly one direct canonical ExecStart line is required")
+    require(not any(line.startswith(("ExecStartPre=", "ExecStartPost=")) for line in lines),
+            f"{path}: startup pre/post commands are not part of the deployment contract")
     require("TimeoutStopSec=" in text, f"{path}: missing graceful stop timeout")
     require("MemoryMax=" in text and "CPUQuota=" in text, f"{path}: missing resource limits")
     lowered = text.lower()
@@ -281,11 +321,7 @@ def validate_probe_env_shell(etc_root: Path, instance: str) -> None:
     env_dir = etc_root / instance
     require(env_dir.is_dir(), f"missing instance directory: {env_dir}")
     validate_env_file(env_dir / "meta-server.env")
-    probe_env = env_dir / "probe-ready.env"
-    require(probe_env.is_file(), f"missing probe-ready.env for {instance}")
-    values = parse_env_file(probe_env)
-    require("META_PROBE_KIND" in values, "probe-ready.env must declare META_PROBE_KIND")
-    require(values.get("META_PROBE_TIMEOUT_MS", "").isdigit(), "probe-ready.env must declare numeric META_PROBE_TIMEOUT_MS")
+    validate_env_file(env_dir / "probe-ready.env", probe_only=True)
 
 
 def validate_deployment_layout(etc_root: Path, instance: str) -> dict:
@@ -295,12 +331,17 @@ def validate_deployment_layout(etc_root: Path, instance: str) -> dict:
 
 def validate_dockerfile(path: Path) -> None:
     text = path.read_text()
-    require("COPY bin/meta-server /usr/local/bin/meta-server" in text,
+    lines = text.splitlines()
+    require(re.search(r"(?m)^FROM\s+\S+@sha256:[0-9a-f]{64}(?:\s+AS\s+[A-Za-z0-9_.-]+)?\s*$", text) is not None,
+            "Meta container image must use an exact digest-pinned base image")
+    require("COPY bin/meta-server /usr/local/bin/meta-server" in lines,
             "Meta container image must install the release binary at /usr/local/bin/meta-server")
-    require("ENTRYPOINT [\"/usr/local/bin/meta-server\"]" in text,
+    require(lines.count("ENTRYPOINT [\"/usr/local/bin/meta-server\"]") == 1,
             "Meta container image must execute /usr/local/bin/meta-server directly")
+    require("STOPSIGNAL SIGTERM" in lines, "Meta container image must stop the server with SIGTERM")
+    require("USER 10001:10001" in lines, "Meta container image must run as non-root 10001:10001")
     lowered = text.lower()
-    for forbidden in ("postgres", "zookeeper", "etcd", "recovery-daemon", "recovery_daemon"):
+    for forbidden in ("postgres", "zookeeper", "etcd", "java", "recovery-daemon", "recovery_daemon"):
         require(forbidden not in lowered, f"Dockerfile references forbidden legacy service: {forbidden}")
 
 
