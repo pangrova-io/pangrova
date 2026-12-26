@@ -463,10 +463,10 @@ storage-profile scope rules in both the Rust read path and the Java
 observation scope) and `CoordinatorMetaFileAccessControl` (FILE/Stage and
 storage-profile checks, delegating other domains to the injected authorization
 provider) into SQL DDL permission checks, `FileSpaceAccessService`,
-`FileSpaceFilesResource`, Volume/Stage/storage-profile tasks and
-`StageImportCurrentAuthority`. A revocation is visible on the next authority
-read; no PostgreSQL tenant/role/grant lookup is used for those FILE decisions in
-Meta mode.
+`FileSpaceFilesResource`, Volume/Stage/storage-profile tasks,
+`StageImportCurrentAuthority` and copy-source read-admission authorization. A
+revocation is visible on the next authority read; no PostgreSQL
+tenant/role/grant lookup is used for those wired FILE decisions in Meta mode.
 
 The Coordinator still composes directory index/refresh, `StageImportJob`/
 multipart FILE ingress, original physical grants/receipts, exact

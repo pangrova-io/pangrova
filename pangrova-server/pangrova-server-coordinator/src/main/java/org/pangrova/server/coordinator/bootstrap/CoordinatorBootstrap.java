@@ -594,7 +594,7 @@ public final class CoordinatorBootstrap {
         }
         var paimonSourceAuthority = paimonCatalogFactory.map(PaimonAuthoritativeCatalogFactory::datasetSourceAuthority);
         org.pangrova.security.api.authorization.AccessControl queryAccessControl =
-                metaFileAccessControl != null ? metaFileAccessControl : security.accessControl();
+                effectiveFileAccessControl();
         var result = new QueryBootstrap(config,
                 observability.tracingProvider(), observability.metricsProvider(),
                 queryAccessControl,
@@ -666,14 +666,19 @@ public final class CoordinatorBootstrap {
     }
 
     org.pangrova.server.coordinator.http.endpoint.copy.CopySourceReadResource copySourceReadResource() {
-        if (metadataDataSource == null || security.accessControl() == null || ha == null) {
+        var accessControl = effectiveFileAccessControl();
+        if (metadataDataSource == null || accessControl == null || ha == null) {
             return null;
         }
         return new org.pangrova.server.coordinator.http.endpoint.copy.CopySourceReadResource(
                 new org.pangrova.persistence.file.postgresql.copy.JdbcCopySourceReadAdmissions(
-                        metadataDataSource, security.accessControl(),
+                        metadataDataSource, accessControl,
                         new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence()),
                 ha.haService());
+    }
+
+    private org.pangrova.security.api.authorization.AccessControl effectiveFileAccessControl() {
+        return metaFileAccessControl != null ? metaFileAccessControl : security.accessControl();
     }
 
     /**
@@ -705,8 +710,7 @@ public final class CoordinatorBootstrap {
         org.pangrova.file.api.profile.CurrentStorageProfile profiles = metaRuntime != null
                 ? new MetaStorageProfileRegistry(metaRuntime)
                 : new org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry(metadataDataSource);
-        var fileAccessControl = metaFileAccessControl != null
-                ? metaFileAccessControl : security.accessControl();
+        var fileAccessControl = effectiveFileAccessControl();
         var access = new org.pangrova.file.access.FileSpaceAccessService(
                 spaces, profiles, fileAccessControl, context);
         return new org.pangrova.server.coordinator.http.endpoint.file.FileSpaceFilesResource(

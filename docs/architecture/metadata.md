@@ -95,10 +95,12 @@ namespace allowlists; checks and observations remain exact-cut, revocable and
 bounded. Coordinator Meta mode wires `CoordinatorMetaFileAuthority` and
 `CoordinatorMetaFileAccessControl` into SQL DDL permission checks,
 `FileSpaceAccessService`, `FileSpaceFilesResource`, Volume/Stage/storage-profile
-tasks and `StageImportCurrentAuthority`, so those FILE decisions and subject
-tenant resolution no longer consult PostgreSQL grants or tenants. Other domains
-continue through their existing authorization provider until their own Meta
-cutover.
+tasks, `StageImportCurrentAuthority` and copy-source read-admission
+authorization, so those wired FILE decisions and subject tenant resolution no
+longer consult PostgreSQL grants or tenants. Other domains continue through
+their existing authorization provider until their own Meta cutover; durable
+copy-source admission, Stage import jobs and directory pages remain in their
+existing stores.
 
 Directory index/refresh, Stage import jobs, multipart `FILE` ingress, original
 physical grants/receipts, exact retention/cleanup, the public Stage-import
