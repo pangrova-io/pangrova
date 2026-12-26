@@ -2,6 +2,8 @@
 //! ACL precheck, copied grants, external I/O or independent commit.
 #[path="managed_format_apply.rs"]
 mod managed_format_apply;
+#[path="managed_iceberg_catalog_apply.rs"]
+mod managed_iceberg_catalog_apply;
 #[path="managed_native_policy_apply.rs"]
 mod managed_native_policy_apply;
 #[path="worker_execution_authority_read.rs"]
@@ -613,6 +615,16 @@ pub fn read_file_acl(
  read_effective_acl(view,g,applied,target,tenant,principal,None,check,expected_authorization_revision,
   transport,now,membership,limits)
 }
+/// Bounded read of managed Iceberg namespace/table bindings and current
+/// metadata-location pointers for one authenticated Coordinator actor.
+pub fn read_managed_iceberg_catalog(
+ view:&ReadView<'_>,g:u64,applied:meta_protocol::storage_model::PersistedLogId,target:&MetaScopeRoute,
+ tenant:&str,principal:&str,catalog:&str,query:&meta_protocol::managed_iceberg_catalog::ManagedIcebergCatalogQuery,
+ transport:&meta_protocol::source_transport_model::SourceTransportActor,now:meta_protocol::command_model::InstantValue,
+ membership:meta_protocol::storage_model::PersistedStoredMembership,limits:super::typed_apply::ApplyLimits,
+)->io::Result<Option<meta_protocol::managed_iceberg_catalog::ManagedIcebergCatalogRead>>{
+ managed_iceberg_catalog_apply::read(view,g,applied,target,tenant,principal,catalog,query,transport,now,membership,limits)
+}
 /// Original keyed OPEN lookup. The caller supplies no candidate session UUID
 /// or prior transport deadline. Only an exact original committed receipt
 /// after selected private current issuer/tenant can return the original revision zero.
@@ -753,6 +765,7 @@ pub fn qualify_source_transport(
    let Some(CatalogCell::Current(c))=selected.catalog(catalog::catalog_current_key(g,&i.source.table.catalog).map_err(err)?)?else{no!()};
    if c.require_lance_source(&i.source.table,&i.source.deployment_incarnation,i.source.deployment_revision,&i.source.dataset_uri).is_err(){no!()}
   },
+  SourceIntent::ManagedIcebergCatalog(i)=>{if !managed_iceberg_catalog_apply::authorize(&mut selected,i,target,now)?{no!()}},
   // Dedicated pending root-admin entry is not an ordinary status/prepare.
   SourceIntent::ManagedFormat(i)=>{if managed_format_apply::select(&mut selected,i,target,now)?.is_none(){no!()}},
   SourceIntent::FileSpace(_)|SourceIntent::StorageProfile(_)=>{if !source_file_apply::require_authority(&mut selected,target,now,intent)?{no!()}},
@@ -1341,6 +1354,25 @@ pub fn stage_source_authority(view:&ReadView<'_>,g:u64,previous_id:Option<meta_p
    let Ok((new,receipt))=cmd.plan_freeze_query(&current,old,revision)else{deny!()};
    let mut changes=Vec::new();if let Some(v)=new{changes.push(Change::Put(sql::sql_query_admission_key(g,&v.query_operation_id).map_err(err)?,v.encode(revision).map_err(err)?));}
    Mutation{changes,receipt,entered_now:false}
+  }
+  SourceIntent::ManagedIcebergCatalog(i)=>{
+   if !managed_iceberg_catalog_apply::authorize(&mut selected,i,&route,clock)?{deny!();}
+   let decision=gate_here!();let old=old_receipt(&decision)?;
+   if let Some(old_receipt)=old{
+    let SourceOutcome::ManagedIcebergCatalog(outcome)=&old_receipt.outcome else{return Err(err("managed Iceberg replay changed receipt outcome kind"))};
+    if !i.matches_outcome(outcome){deny!();}
+    Mutation{changes:Vec::new(),receipt:old_receipt.clone(),entered_now:false}
+   }else{
+    match managed_iceberg_catalog_apply::plan(&mut selected,i,revision)?{
+     managed_iceberg_catalog_apply::PlanDecision::Conflict=>{selected.compare(batch)?;return Ok(reject(SourceAuthorityRejection::Conflict));},
+     managed_iceberg_catalog_apply::PlanDecision::Applied{changes,outcome}=>{
+      let receipt=SourceAuthorityReceipt{operation_id:cmd.operation_id.clone(),intent_sha256:cmd.intent_sha256,
+       applied_revision:revision,absolute_deadline:cmd.absolute_deadline,
+       outcome:SourceOutcome::ManagedIcebergCatalog(outcome)};
+      Mutation{changes,receipt,entered_now:false}
+     },
+    }
+   }
   }
   SourceIntent::ManagedFormat(i)=>{
    let Some(facts)=managed_format_apply::select(&mut selected,i,&route,clock)?else{deny!()};

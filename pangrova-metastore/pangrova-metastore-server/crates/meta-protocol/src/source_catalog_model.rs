@@ -420,4 +420,20 @@ mod interop_current_catalog{
   println!("MATCHED_EVENT={}",event_raw.iter().map(|b|format!("{b:02x}")).collect::<String>());
   let mut changed=d;changed.storage.as_mut().unwrap().revision=i32::MAX as u32+1;assert!(changed.commitment().is_err());
  }
+ #[test]fn exact_managed_iceberg_catalog_java_fixture(){
+  let d=CatalogDescriptor{native_format_owner:Some(crate::managed_format_model::ManagedNativeAuthority::InternalMetaManaged{namespace_id:b"native-ns".to_vec()}),
+   name:"lake".into(),catalog_type:CatalogType::Connector,provider:"iceberg".into(),state:CatalogState::Active,
+   deployment_use:DeploymentUse::Serving,incarnation:"iceberg-inc".into(),revision:1,allowed_tenants:vec!["tenant-a".into()],
+   storage:Some(CatalogStorageContract{provider:"iceberg".into(),revision:1,s3:RoutePolicy::RequireStandardBinding,oss:RoutePolicy::RequireStandardBinding,other:RoutePolicy::ValidateOnly}),
+   content:ImmutableObjectRef{provider:ObjectProvider::S3,scope_sha256:[0x22;32],object_key:"private/config/descriptor".into(),version_id:"immutable-version".into(),size_bytes:42,content_sha256:[0x33;32]},
+   configuration_fingerprint_sha256:[0x44;32],verified_descriptor_receipt:[0x55;32]};
+  let cell=CatalogCell::Current(d.clone());let raw=cell.encode(19).unwrap();let key=cell.key(1).unwrap();
+  assert_eq!(CatalogCell::decode(&raw).unwrap(),(19,cell));
+  assert_eq!(u64::from_be_bytes(raw[4..12].try_into().unwrap()),crate::managed_format_model::MANAGED_SOURCE_FEATURES);
+  println!("MANAGED_CELL={}\nMANAGED_COMMITMENT={}\nMANAGED_KEY={}",raw.iter().map(|b|format!("{b:02x}")).collect::<String>(),crate::source_publication_model::hex(&d.commitment().unwrap()),key[9..].iter().map(|b|format!("{b:02x}")).collect::<String>());
+  let mut external=d;external.native_format_owner=Some(crate::managed_format_model::ManagedNativeAuthority::ExternalProvider);
+  let external_cell=CatalogCell::Current(external.clone()).encode(19).unwrap();
+  assert_eq!(CatalogCell::decode(&external_cell).unwrap().0,19);
+  println!("EXTERNAL_CELL={}\nEXTERNAL_COMMITMENT={}",external_cell.iter().map(|b|format!("{b:02x}")).collect::<String>(),crate::source_publication_model::hex(&external.commitment().unwrap()));
+ }
 }

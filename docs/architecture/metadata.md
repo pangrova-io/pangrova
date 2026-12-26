@@ -188,6 +188,57 @@ on their existing configured authority; the catalog/ACL protocol currently
 models the four SQL metadata visibility privileges above rather than policy
 masks or DDL grants.
 
+### Meta-managed Iceberg catalog bindings
+
+In explicit Meta mode a serving Iceberg catalog is Meta-managed only when its
+verified current Meta catalog descriptor records the `InternalMetaManaged`
+native-format owner with a bounded native namespace id and its materialized
+configuration selects `type=meta` (or `catalog-type=meta`). The catalog cell
+verifier decodes the managed source feature pair and this owner marker;
+baseline materialization rejects a mismatch between the descriptor owner and the
+configured selector. A descriptor with `ExternalProvider` ownership remains an
+external Iceberg catalog, keeps its configured JDBC/REST/Hadoop catalog as the
+sole commit authority, and never receives the managed authority port.
+
+For a managed catalog, `MetaIcebergCatalog` implements the official Apache
+Iceberg 1.12.0 `BaseMetastoreCatalog`/`SupportsNamespaces` and
+`MetaIcebergTableOperations` extends `BaseMetastoreTableOperations`. The SDK
+continues to write and own metadata JSON, manifests, snapshots, history,
+statistics and data files in the warehouse; Meta stores only bounded namespace
+bindings and the per-table UUID, location, current/previous metadata-location
+pointer, format version and monotonic revision. These values use the canonical
+managed Iceberg catalog intent (SourceAuthority command discriminator 40,
+SourceCell tags 19/20, receipt outcome tag 19) with create/alter/drop namespace
+and create/commit/rename/drop table actions. Each mutation compares the expected
+namespace revision or the table UUID, head revision and current metadata
+location; a stale comparison returns a conflict without moving the pointer.
+Exact original operation replay returns the original receipt, and an unknown
+application acknowledgement is reconciled by resolving that exact original
+operation id over the selected mTLS channel rather than resending the mutation.
+
+`SourceAuthorityService.ReadManagedIcebergCatalog` returns one cut-limited typed
+observation (exact catalog name, incarnation and revision; presence and
+canonical bounded namespace/table rosters) after verifying the enrolled active
+Coordinator actor, selected route and clock, active tenant membership and the
+action or read privilege at the exact catalog/schema/table scope. The Java
+client verifies the read cut, expiry, catalog identity and query shape before
+decoding. The connector-owner `ManagedTableCatalogAuthority` port is present
+only for the verified internal descriptor and is propagated through the
+isolated connector host context. Metadata/DDL calls assert the authenticated
+session tenant and principal and propagate that actor scope to split planning
+and page source/sink resolution; an absent or foreign actor scope fails closed.
+No PostgreSQL `iceberg_tables` connection, metadata/manifest copy into Meta,
+dual write or local catalog fallback is used on this path.
+
+The current qualification covers the fixed official SDK on a local warehouse
+fixture, the Rust Meta state-machine over persisted state including replicated
+apply convergence and restart, the production TLS listener handler-mount audit,
+and the Java typed mTLS client protocol fixture. A live external REST catalog
+deployment, full SQL path on a live Rust MetaServer with an operator-provisioned
+managed catalog descriptor, and full replacement of the historical PostgreSQL
+publication journal and compaction/object-owner paths remain separate
+qualification work.
+
 The historical generic object-dependency graph (metadata relation service,
 catalog dependency store, and optional maintenance lineage adapter) has been
 retired: it had no production entry point or bootstrap registration, and its V9

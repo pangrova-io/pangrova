@@ -18,10 +18,12 @@ public final class IcebergPreparedTableCreate implements PreparedTableCreate {
     private final ConnectorOutputTableHandle output;
     private final java.util.Optional<org.pangrova.connector.api.write.InitialWriteIdentity> initial;
     private final AtomicBoolean committedOrUnknown = new AtomicBoolean();
+    private final org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Actor actor;
 
     /** Binds the SDK create transaction to its exact output handle and original empty layout. */
     public IcebergPreparedTableCreate(SchemaTableName name, Schema schema, Transaction transaction) {
         this.transaction = Objects.requireNonNull(transaction, "transaction");
+        this.actor = org.pangrova.connector.iceberg.IcebergCatalogSessionScope.currentOrNull();
         // Transaction.table() exposes the staged metadata. Do not re-open its public
         // name after commit: a concurrent drop/recreate could then return a different UUID.
         var metadata = ((org.apache.iceberg.HasTableOperations) transaction.table()).operations().refresh();
@@ -44,7 +46,8 @@ public final class IcebergPreparedTableCreate implements PreparedTableCreate {
         if (!committedOrUnknown.compareAndSet(false, true)) {
             throw new IllegalStateException("Original Iceberg CREATE transaction was already consumed");
         }
-        transaction.commitTransaction();
+        org.pangrova.connector.iceberg.IcebergCatalogSessionScope.runCaptured(
+                actor, transaction::commitTransaction);
         return output;
     }
 }

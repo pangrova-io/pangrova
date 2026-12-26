@@ -21,6 +21,7 @@ import org.pangrova.metastore.client.SourcePublicationIntentCodec.StageAction;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.Write;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.ManagedFormatOperationIntent;
+import org.pangrova.protocol.meta.v1.ManagedIcebergOperationIntent;
 import org.pangrova.protocol.meta.v1.OriginalTaskFrameReference;
 import org.pangrova.protocol.meta.v1.OriginalTaskPartition;
 import org.pangrova.protocol.meta.v1.ReadRoute;
@@ -62,6 +63,7 @@ public final class SourcePublicationAuthorityClient {
     private static final int MAX_REQUEST = 512 * 1024 + 4096;
     private static final int MAX_REGISTER_REQUEST = 8 * 1024 * 1024;
     private static final int MAX_RESPONSE = 16 * 1024;
+    private static final long BYTE_MASK_LONG = 0xffL;
     private static final byte[] TASK_REGISTRATION_OP_DOMAIN =
             "PANGROVA-META-ORIGINAL-SOURCE-TASK-SELECTION-OP-V17\0"
                     .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
@@ -110,6 +112,7 @@ public final class SourcePublicationAuthorityClient {
         private final StageAction stage;
         private final TaskReceipt task;
         private final NativeReceipt nativeFormat;
+        private final ManagedIcebergCatalogIntentCodec.Intent managedIceberg;
 
         private OriginalCall(
                 SourcePublicationAuthorityClient owner,
@@ -122,6 +125,22 @@ public final class SourcePublicationAuthorityClient {
                 StageAction stage,
                 TaskReceipt task,
                 NativeReceipt nativeFormat) {
+            this(owner, intent, request, write, preparation, acceptance, manifestSha256, stage, task,
+                    nativeFormat, null);
+        }
+
+        private OriginalCall(
+                SourcePublicationAuthorityClient owner,
+                EncodedIntent intent,
+                SourceAuthorityMutationRequest request,
+                Write write,
+                Preparation preparation,
+                Acceptance acceptance,
+                String manifestSha256,
+                StageAction stage,
+                TaskReceipt task,
+                NativeReceipt nativeFormat,
+                ManagedIcebergCatalogIntentCodec.Intent managedIceberg) {
             this.owner = owner;
             this.intent = intent;
             this.request = request;
@@ -132,6 +151,7 @@ public final class SourcePublicationAuthorityClient {
             this.stage = stage;
             this.task = task;
             this.nativeFormat = nativeFormat;
+            this.managedIceberg = managedIceberg;
         }
 
         public ByteString operationId() {
@@ -281,6 +301,23 @@ public final class SourcePublicationAuthorityClient {
                         write.format(),
                         action.tag(),
                         action instanceof ManagedFormatIntentCodec.SlotEffect));
+    }
+
+    /** Freeze one bounded managed native catalog pointer/binding action. */
+    public OriginalCall originalManagedIceberg(
+            ManagedIcebergCatalogIntentCodec.Intent intent,
+            ByteString operation,
+            Instant absoluteDeadline) {
+        Objects.requireNonNull(intent, "managed Iceberg intent");
+        var encoded = ManagedIcebergCatalogIntentCodec.original(intent, operation, absoluteDeadline);
+        var request =
+                request(encoded)
+                        .setManagedIceberg(
+                                ManagedIcebergOperationIntent.newBuilder()
+                                        .setCanonicalOriginalBody(encoded.canonicalOriginalBody()))
+                        .build();
+        return new OriginalCall(
+                this, encoded, request, null, null, null, null, null, null, null, intent);
     }
 
     /**
@@ -679,6 +716,21 @@ public final class SourcePublicationAuthorityClient {
                 throw invalid("Wrong exact original task receipt");
             }
             SourceAuthorityChecks.digest(value.getStateSha256());
+        } else if (original.managedIceberg != null) {
+            var value = receipt.getManagedIcebergCatalog();
+            if (!receipt.hasManagedIcebergCatalog()
+                    || value.getAction() == 0
+                    || value.getNamespaceRevision() == 0
+                    || !ManagedIcebergCatalogIntentCodec.matches(
+                            original.managedIceberg.action(), value.getAction(), value.getCatalog(),
+                            original.managedIceberg.catalog(), value.getNamespace(), value.getTable(),
+                            uuidHex(value.getTableUuid()), value.getNamespaceRevision(),
+                            value.getHeadRevision(), value.getMetadataLocation())) {
+                throw invalid("Wrong exact managed Iceberg catalog receipt");
+            }
+            if (value.getTableUuid().size() != 16 && !value.getTableUuid().isEmpty()) {
+                throw invalid("Wrong managed Iceberg catalog table UUID");
+            }
         } else if (original.nativeFormat instanceof NativeFormatReceipt nativeFormat) {
             var value = receipt.getManagedFormat();
             if (!receipt.hasManagedFormat()
@@ -718,6 +770,19 @@ public final class SourcePublicationAuthorityClient {
             case 9 -> phase == 6;
             default -> false;
         };
+    }
+
+    private static String uuidHex(ByteString value) {
+        if (value.isEmpty()) return "";
+        if (value.size() != 16) throw invalid("Invalid managed Iceberg catalog table UUID");
+        byte[] raw = value.toByteArray();
+        long most = 0;
+        long least = 0;
+        for (int i = 0; i < 8; i++) {
+            most = most << 8 | raw[i] & BYTE_MASK_LONG;
+            least = least << 8 | raw[i + 8] & BYTE_MASK_LONG;
+        }
+        return new java.util.UUID(most, least).toString();
     }
 
     private static SourceAuthorityMissing requireMissing(

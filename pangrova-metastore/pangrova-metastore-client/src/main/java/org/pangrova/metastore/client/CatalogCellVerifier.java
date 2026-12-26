@@ -29,7 +29,10 @@ public final class CatalogCellVerifier {
     private static final int SOURCE_CATALOG_KIND = 50;
     private static final int SOURCE_CATALOG_RELATIVE_TAG = 38;
     private static final long SOURCE_FEATURE = 256;
+    private static final long FEATURE_MANAGED_FORMAT = 2048;
+    private static final long MANAGED_SOURCE_FEATURE = SOURCE_FEATURE | FEATURE_MANAGED_FORMAT;
     private static final int MAX_PAYLOAD_BYTES = 64 * 1024;
+    private static final int MAX_NATIVE_NAMESPACE_BYTES = 128;
     private static final int MAX_TEXT_BYTES = 2048;
     private static final int MAX_TENANTS = 4096;
     private static final long MAX_CONFIG_BYTES = 4 * 1024 * 1024L;
@@ -52,6 +55,20 @@ public final class CatalogCellVerifier {
     public record CatalogStorageContract(String provider, int revision, CatalogRouting s3,
             CatalogRouting oss, CatalogRouting other) {}
 
+    /** Exact native-format ownership marker persisted with the current descriptor. */
+    public record NativeFormatOwner(boolean internalMetaManaged, ByteString namespaceId) {
+        public NativeFormatOwner {
+            if (namespaceId == null) namespaceId = ByteString.EMPTY;
+            if (internalMetaManaged) {
+                if (namespaceId.isEmpty() || namespaceId.size() > MAX_NATIVE_NAMESPACE_BYTES) {
+                    throw invalid();
+                }
+            } else if (!namespaceId.isEmpty()) {
+                throw invalid();
+            }
+        }
+    }
+
     /** Only produced after strict exact wire verification; no public constructor. */
     public static final class VerifiedCurrentCatalog {
         private final long recordRevision;
@@ -64,6 +81,7 @@ public final class CatalogCellVerifier {
         private final long descriptorRevision;
         private final List<String> tenants;
         private final Optional<CatalogStorageContract> storage;
+        private final Optional<NativeFormatOwner> nativeFormatOwner;
         private final ObjectRef config;
         private final String configurationFingerprintSha256;
         private final String verifiedDescriptorReceiptSha256;
@@ -72,7 +90,7 @@ public final class CatalogCellVerifier {
 
         private VerifiedCurrentCatalog(long recordRevision, String name, String provider, String incarnation,
                 CatalogType type, CatalogState state, CatalogUse use, long descriptorRevision, List<String> tenants,
-                Optional<CatalogStorageContract> storage,
+                Optional<CatalogStorageContract> storage, Optional<NativeFormatOwner> nativeFormatOwner,
                 ObjectRef config, String fingerprint, String receipt, ByteString commitment, ByteString key) {
             this.recordRevision = recordRevision;
             this.name = name;
@@ -84,6 +102,7 @@ public final class CatalogCellVerifier {
             this.descriptorRevision = descriptorRevision;
             this.tenants = List.copyOf(tenants);
             this.storage = storage;
+            this.nativeFormatOwner = nativeFormatOwner;
             this.config = config;
             this.configurationFingerprintSha256 = fingerprint;
             this.verifiedDescriptorReceiptSha256 = receipt;
@@ -101,6 +120,7 @@ public final class CatalogCellVerifier {
         public long descriptorRevision() { return descriptorRevision; }
         public List<String> tenants() { return tenants; }
         public Optional<CatalogStorageContract> storage() { return storage; }
+        public Optional<NativeFormatOwner> nativeFormatOwner() { return nativeFormatOwner; }
         public ObjectRef config() { return config; }
         public String configurationFingerprintSha256() { return configurationFingerprintSha256; }
         public String verifiedDescriptorReceiptSha256() { return verifiedDescriptorReceiptSha256; }
@@ -117,28 +137,39 @@ public final class CatalogCellVerifier {
             throw invalid();
         }
         try {
-            var envelope = readEnvelope(raw, SOURCE_CATALOG_KIND, SOURCE_FEATURE, MAX_PAYLOAD_BYTES);
+            var envelope = readEnvelope(raw, SOURCE_CATALOG_KIND, SOURCE_FEATURE, MANAGED_SOURCE_FEATURE,
+                    MAX_PAYLOAD_BYTES);
             byte[] payload = envelope.payload();
             if (payload.length <= 1 || payload[0] != 1) throw invalid();
             byte[] commitment = digest(DESCRIPTOR_DOMAIN, Arrays.copyOfRange(payload, 1, payload.length));
             if (!MessageDigest.isEqual(wire.getDescriptorSha256().toByteArray(), commitment)) throw invalid();
-            return descriptor(payload, envelope.revision(), ByteString.copyFrom(commitment), wire);
+            return descriptor(payload, envelope.revision(), envelope.features(), ByteString.copyFrom(commitment),
+                    wire);
         } catch (IOException | IllegalArgumentException malformed) {
             throw invalid();
         }
     }
 
     /** Shared private canonical envelope validation, not a generic storage authority. */
-    record VerifiedCatalogEnvelope(long revision, byte[] payload) {}
+    record VerifiedCatalogEnvelope(long revision, byte[] payload, long features) {}
 
     static VerifiedCatalogEnvelope readEnvelope(ByteString raw, int kind, long features, int maximumPayload)
             throws IOException {
+        return readEnvelope(raw, kind, features, features, maximumPayload);
+    }
+
+    private static VerifiedCatalogEnvelope readEnvelope(ByteString raw, int kind, long features,
+            long alternateFeatures, int maximumPayload) throws IOException {
         if (raw.size() < HEADER_BYTES + HASH_BYTES || raw.size() > maximumPayload + HEADER_BYTES + HASH_BYTES) {
             throw invalid();
         }
         byte[] bytes = raw.toByteArray();
         try (var in = new DataInputStream(new ByteArrayInputStream(bytes))) {
-            if (in.readUnsignedShort() != kind || in.readUnsignedShort() != 0 || in.readLong() != features) {
+            if (in.readUnsignedShort() != kind || in.readUnsignedShort() != 0) {
+                throw invalid();
+            }
+            long actualFeatures = in.readLong();
+            if (actualFeatures != features && actualFeatures != alternateFeatures) {
                 throw invalid();
             }
             long recordRevision = in.readLong();
@@ -151,12 +182,12 @@ public final class CatalogCellVerifier {
                     digest(ENVELOPE_DOMAIN, Arrays.copyOf(bytes, bytes.length - HASH_BYTES)))) {
                 throw invalid();
             }
-            return new VerifiedCatalogEnvelope(recordRevision, payload);
+            return new VerifiedCatalogEnvelope(recordRevision, payload, actualFeatures);
         }
     }
 
-    private static VerifiedCurrentCatalog descriptor(byte[] payload, long recordRevision, ByteString commitment,
-            CoordinatorCatalogRecord wire) throws IOException {
+    private static VerifiedCurrentCatalog descriptor(byte[] payload, long recordRevision, long features,
+            ByteString commitment, CoordinatorCatalogRecord wire) throws IOException {
         try (var in = new DataInputStream(new ByteArrayInputStream(payload, 1, payload.length - 1))) {
             String name = text(in);
             String provider = text(in);
@@ -173,13 +204,17 @@ public final class CatalogCellVerifier {
             }
             List<String> tenants = tenants(in);
             Optional<CatalogStorageContract> storage = storage(in, type, provider);
+            NativeFormatOwner owner = nativeFormatOwner(in, provider, type);
             ObjectRef config = ImmutableRootRefCodec.readObject(in);
             config.requireLimit(MAX_CONFIG_BYTES);
             String fingerprint = hash(in);
             String receipt = hash(in);
             if (in.read() != -1) throw invalid();
+            long expectedFeatures = owner == null ? SOURCE_FEATURE : MANAGED_SOURCE_FEATURE;
+            if (features != expectedFeatures) throw invalid();
             return new VerifiedCurrentCatalog(recordRevision, name, provider, incarnation, type, state, use, revision,
-                    tenants, storage, config, fingerprint, receipt, commitment, key(name));
+                    tenants, storage, Optional.ofNullable(owner), config, fingerprint, receipt, commitment,
+                    key(name));
         }
     }
 
@@ -196,6 +231,18 @@ public final class CatalogCellVerifier {
             previous = current;
         }
         return List.copyOf(tenants);
+    }
+
+    private static NativeFormatOwner nativeFormatOwner(DataInputStream in, String provider, CatalogType type)
+            throws IOException {
+        if (!provider.equals("iceberg") && !provider.equals("paimon")) return null;
+        if (type != CatalogType.CONNECTOR) throw invalid();
+        int tag = in.readUnsignedByte();
+        if (tag == 2) return new NativeFormatOwner(false, ByteString.EMPTY);
+        if (tag != 1) throw invalid();
+        int length = in.readUnsignedShort();
+        if (length == 0 || length > MAX_NATIVE_NAMESPACE_BYTES) throw invalid();
+        return new NativeFormatOwner(true, ByteString.copyFrom(exact(in, length)));
     }
 
     private static Optional<CatalogStorageContract> storage(DataInputStream in, CatalogType type,

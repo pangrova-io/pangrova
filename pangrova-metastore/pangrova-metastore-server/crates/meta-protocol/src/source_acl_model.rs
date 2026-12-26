@@ -399,6 +399,26 @@ impl CurrentAcl<'_>{
         }
         Ok(())
     }
+    /// Scoped catalog/schema/table DDL or read privilege using the original
+    /// privilege hierarchy, tenant allowlists and wildcard scope coverage.
+    pub fn require_scope_privilege(&self,principal:&str,tenant:&str,catalog:&str,schema:Option<&str>,table:Option<&str>,privilege:&str)->Result<(),CodecError>{
+        if !matches!(privilege,"SELECT"|"INSERT"|"ALTER"|"DROP"|"CREATE_TABLE"|"CREATE_SCHEMA"|"DROP_SCHEMA"|"ALTER_SCHEMA"|"RENAME_TABLE"|"SHOW_SCHEMAS"|"SHOW_TABLES"|"SHOW_COLUMNS"){return Err(CodecError::Kind);}
+        object_text(catalog)?;if let Some(s)=schema{object_text(s)?;}if let Some(t)=table{object_text(t)?;}
+        if table.is_some()&&schema.is_none(){return Err(CodecError::Inconsistent);}
+        self.require_active(principal,tenant)?;
+        if !self.tenant.allowed_catalogs.is_empty()&&!self.tenant.allowed_catalogs.contains(&catalog.to_owned()){
+            return Err(CodecError::Inconsistent);
+        }
+        if let Some(schema)=schema{
+            if !self.tenant.allowed_schemas.is_empty()&&!self.tenant.allowed_schemas.contains(&schema.to_owned()){
+                return Err(CodecError::Inconsistent);
+            }
+        }
+        if !self.role_grants.iter().flat_map(|r|&r.grants).any(|g|g.implies(privilege)&&g.covers_scope(Some(catalog),schema,table)){
+            return Err(CodecError::Inconsistent);
+        }
+        Ok(())
+    }
     pub fn require_insert(&self,principal:&str,t:&TableIdentity)->Result<(),CodecError>{
         self.require_roles(principal,t)?;
         if !self.role_grants.iter().flat_map(|r|&r.grants).any(|g|g.implies_insert()&&g.covers_table(t)){

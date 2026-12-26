@@ -50,6 +50,7 @@ pub mod source_input_frame;
 pub mod source_prepare_model;
 
 pub mod source_publication_model;
+pub mod managed_iceberg_catalog;
 pub mod managed_format_model;
 pub mod managed_format_slots;
 pub mod managed_format_policy;

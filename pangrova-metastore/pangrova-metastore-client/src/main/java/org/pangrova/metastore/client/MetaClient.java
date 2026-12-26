@@ -202,6 +202,13 @@ public final class MetaClient implements AutoCloseable {
         return new QueryJournalAuthorityClient(channel, executionRoute);
     }
 
+    /** Managed Iceberg namespace/table pointer authority on this authenticated channel. */
+    public ManagedIcebergCatalogAuthorityClient managedIcebergCatalogAuthority(MetaRoute route) {
+        requireRoute(route);
+        return new ManagedIcebergCatalogAuthorityClient(channel, route,
+                java.util.HexFormat.of().formatHex(actualLocalLeafSha256.toByteArray()));
+    }
+
     /** Sole original source catalog authority through this authenticated channel. */
     public SourceCatalogAuthorityClient sourceCatalogAuthority(MetaRoute route) {
         requireRoute(route);

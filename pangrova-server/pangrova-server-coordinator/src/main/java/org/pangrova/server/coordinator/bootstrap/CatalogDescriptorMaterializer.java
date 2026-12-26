@@ -155,7 +155,8 @@ final class CatalogDescriptorMaterializer {
                     frame.state(), frame.properties(), frame.comment(), Set.copyOf(frame.allowedTenants()),
                     frame.catalogIncarnation(), frame.descriptorRevision(), frame.deploymentUse(),
                     frame.storageContract() == null ? null : frame.storageContract().original());
-            if (!Arrays.equals(encode(descriptor), original)
+            if (!nativeOwnerMatches(descriptor, current)
+                    || !Arrays.equals(encode(descriptor), original)
                     || !Sha256Digests.equalSha256(fingerprint(descriptor),
                             current.configurationFingerprintSha256())) {
                 throw invalid();
@@ -166,6 +167,24 @@ final class CatalogDescriptorMaterializer {
             // raw provider payload or a parsing exception that prints it.
             throw invalid();
         }
+    }
+
+    private static boolean nativeOwnerMatches(CatalogDescriptor descriptor,
+            VerifiedCurrentCatalog current) {
+        boolean nativeProvider = "iceberg".equals(descriptor.provider())
+                || "paimon".equals(descriptor.provider());
+        var owner = current.nativeFormatOwner();
+        if (!nativeProvider) return owner.isEmpty();
+        if (owner.isEmpty()) return false;
+        return owner.get().internalMetaManaged() == selectsMetaCatalogType(descriptor.properties());
+    }
+
+    private static boolean selectsMetaCatalogType(Map<String, String> properties) {
+        for (String key : List.of("type", "catalog-type")) {
+            String value = properties.get(key);
+            if (value != null && "meta".equalsIgnoreCase(value.trim())) return true;
+        }
+        return false;
     }
 
     private static IOException invalid() {

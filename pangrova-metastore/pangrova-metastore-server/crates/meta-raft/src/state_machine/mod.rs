@@ -108,6 +108,7 @@ pub use root_snapshot_slot_read::{RootSnapshotPendingAttempt,RootSnapshotSlot,Ro
 #[cfg(test)] mod scoped_archive_qualification;
 #[cfg(test)] mod source_archive_qualification;
 #[cfg(test)] mod source_catalog_acl_qualification;
+#[cfg(test)] mod managed_iceberg_catalog_qualification;
 
 pub(crate) mod directory_route_read;
 pub use directory_route_read::ResolvedScopeRoute;

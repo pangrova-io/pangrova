@@ -855,6 +855,28 @@ public final class CoordinatorBootstrap {
         return java.util.Optional.of(control);
     }
 
+    /** Explicitly selected Meta-managed Iceberg catalog authority; external SDK catalogs stay external. */
+    private java.util.Optional<org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority>
+            managedIcebergCatalogAuthority(org.pangrova.metadata.api.catalog.CatalogDescriptor descriptor) {
+        if (metaRuntime == null || !"iceberg".equals(descriptor.provider())
+                || descriptor.type() != org.pangrova.metadata.api.enums.CatalogType.CONNECTOR
+                || descriptor.state() != org.pangrova.metadata.api.enums.CatalogState.ACTIVE
+                || descriptor.deploymentUse() != org.pangrova.metadata.api.enums.CatalogDeploymentUse.SERVING
+                || descriptor.revision() <= 0
+                || !selectsMetaCatalogType(descriptor.properties())) {
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of(new CoordinatorMetaIcebergCatalogAuthority(metaRuntime, descriptor));
+    }
+
+    private static boolean selectsMetaCatalogType(java.util.Map<String, String> properties) {
+        for (String key : java.util.List.of("type", "catalog-type")) {
+            String value = properties.get(key);
+            if (value != null && "meta".equalsIgnoreCase(value.trim())) return true;
+        }
+        return false;
+    }
+
     private void startMetadata(IcebergEqualityReadQualification equalityRead,
             org.pangrova.protocol.catalog.IcebergMixedReadQualification mixedRead) {
         if (!config.metadataEnabled()) {
@@ -934,7 +956,8 @@ public final class CoordinatorBootstrap {
                     config.core().pluginDirectory(),
                     catalog -> externalMetadata.flatMap(role -> role.forCatalog(catalog)),
                     catalog -> externalMetadata.flatMap(role -> role.forReadDiscovery(catalog)),
-                    catalog -> externalMetadata.flatMap(role -> role.forLanceRead(catalog)));
+                    catalog -> externalMetadata.flatMap(role -> role.forLanceRead(catalog)),
+                    this::managedIcebergCatalogAuthority);
             externalMetadata.ifPresent(ExternalTableMetadataControl::requireInstalledArtifacts);
             if (compactionDeployment != null && !compactionDeployment.ordinaryIceberg().isEmpty()) {
                 icebergCompactionCatalogs = java.util.Optional.of(new IcebergCompactionCatalogs(

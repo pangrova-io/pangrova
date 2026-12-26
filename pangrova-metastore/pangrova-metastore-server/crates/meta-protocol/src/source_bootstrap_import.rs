@@ -51,7 +51,7 @@ impl SourceBootstrapCell{
    // No baseline importer may manufacture a live format journal or a
    // destination full LogId. A verified native SDK migration/retained
    // historical proof is a separate qualification not yet installed.
-   Self::Source(SourceCell::IcebergHead(_)|SourceCell::PaimonHead(_)|SourceCell::NativeNameIndex(_)|SourceCell::ManagedFormatJournal(_)|SourceCell::NativeNameCustody(_))=>return Err(CodecError::Inconsistent),
+   Self::Source(SourceCell::IcebergHead(_)|SourceCell::PaimonHead(_)|SourceCell::NativeNameIndex(_)|SourceCell::ManagedFormatJournal(_)|SourceCell::NativeNameCustody(_)|SourceCell::ManagedIcebergNamespace(_)|SourceCell::ManagedIcebergTable(_))=>return Err(CodecError::Inconsistent),
    Self::Source(SourceCell::TaskPlan(v))if v.source.lance().is_err()=>return Err(CodecError::Inconsistent),
    Self::Source(SourceCell::TaskFrame(v))if v.owner.source.lance().is_err()=>return Err(CodecError::Inconsistent),
    Self::Source(v)=>(v.key(generation)?,v.encode(revision)?),

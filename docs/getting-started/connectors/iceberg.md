@@ -201,6 +201,34 @@ particular query used the index.
 | `hive` | Hive Metastore backed catalog | `warehouse`, `uri` |
 | `rest` | REST catalog (e.g., Polaris, Unity) | `uri` |
 | `jdbc` | JDBC backed catalog | `warehouse`, `uri`, `jdbc.user`, `jdbc.password` |
+| `meta` | Internal Meta-managed catalog (official SDK with Meta pointer CAS) | `warehouse`; verified Meta descriptor with internal native-format owner |
+
+### Meta-managed catalog
+
+In explicit Coordinator Meta mode, a serving Iceberg catalog may select
+`type=meta` only when its verified Meta catalog descriptor records internal Meta
+native-format ownership (and selects the matching `meta` configuration). The
+Coordinator then binds the catalog-owner authority port and routes every
+namespace/table binding and current metadata-location compare-and-set through
+the selected mTLS SourceAuthority channel. A configured `type=meta` without that
+verified owner, or an internally owned descriptor configured as an external
+catalog type, is rejected. External `jdbc`, `rest`, `hive` and `hadoop`
+catalogs keep their own catalog as sole commit authority and are never routed
+through Meta-managed table operations.
+
+For a Meta-managed catalog the official Iceberg SDK still writes metadata JSON,
+manifests, snapshots, history, statistics and data files to the configured
+warehouse. Meta stores only small namespace bindings and the current/previous
+metadata-location pointer with a monotonic head revision. Create, append,
+atomic commit, schema evolution, history/tags, snapshot retention, rename and
+drop use the normal SDK catalog and table APIs; a concurrent writer whose
+expected pointer or revision is stale receives a commit conflict, and an
+unknown acknowledgement is reconciled against the exact original operation id.
+Meta never receives manifest lists, manifest files, snapshot bodies or data
+files, and no PostgreSQL JDBC `iceberg_tables` connection is opened for this
+catalog type. The current qualified scope uses a local warehouse SDK fixture
+plus typed client/state-machine qualification; live external REST deployment
+and a full SQL deployment path remain separate qualification work.
 
 For a PostgreSQL-backed JDBC catalog, a query that names a table using its exact catalog spelling can resolve it without enumerating the namespace. The planner still binds the selected snapshot and authorizes the source. Case-insensitive aliases use the catalog spelling.
 

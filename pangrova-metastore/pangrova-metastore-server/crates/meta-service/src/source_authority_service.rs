@@ -26,7 +26,7 @@ fn decode(w:wire::SourceAuthorityMutationRequest)->Result<SourceAuthorityOrigina
  use wire::source_authority_mutation_request::Action;
  let route=route(required(w.route,"original source route")?)?;
  let(tag,body)=match required(w.action,"exact original source action")?{
- Action::Accept(v)=>(22,v.canonical_original_body),Action::Revoke(v)=>(23,v.canonical_original_body),Action::Subject(v)=>(24,v.canonical_original_body),Action::Session(v)=>(25,v.canonical_original_body),Action::FreezeQuery(v)=>(26,v.canonical_original_body),Action::Catalog(v)=>(27,v.canonical_original_body),Action::Prepare(v)=>(28,v.canonical_original_body),Action::Stage(v)=>(29,v.canonical_original_body),Action::Task(v)=>(30,v.canonical_original_body),Action::Qualify(v)=>(31,v.canonical_original_body),Action::ManagedFormat(v)=>(37,v.canonical_original_body),Action::FileSpace(v)=>(meta_protocol::source_file_model::FILE_SPACE_INTENT_TAG,v.canonical_original_body),Action::StorageProfile(v)=>(meta_protocol::source_file_model::STORAGE_PROFILE_INTENT_TAG,v.canonical_original_body)};
+ Action::Accept(v)=>(22,v.canonical_original_body),Action::Revoke(v)=>(23,v.canonical_original_body),Action::Subject(v)=>(24,v.canonical_original_body),Action::Session(v)=>(25,v.canonical_original_body),Action::FreezeQuery(v)=>(26,v.canonical_original_body),Action::Catalog(v)=>(27,v.canonical_original_body),Action::Prepare(v)=>(28,v.canonical_original_body),Action::Stage(v)=>(29,v.canonical_original_body),Action::Task(v)=>(30,v.canonical_original_body),Action::Qualify(v)=>(31,v.canonical_original_body),Action::ManagedFormat(v)=>(37,v.canonical_original_body),Action::FileSpace(v)=>(meta_protocol::source_file_model::FILE_SPACE_INTENT_TAG,v.canonical_original_body),Action::StorageProfile(v)=>(meta_protocol::source_file_model::STORAGE_PROFILE_INTENT_TAG,v.canonical_original_body),Action::ManagedIceberg(v)=>(meta_protocol::managed_iceberg_catalog::MANAGED_ICEBERG_INTENT_TAG,v.canonical_original_body)};
  let intent=SourceIntent::decode_body(tag,&body).map_err(|_|invalid("invalid canonical original source action body"))?;
  if matches!(&intent,SourceIntent::QualifyCatalogConfig(_)){return Err(invalid("pending qualifier requires dedicated source bootstrap action"))}
  let operation_id=w.operation_id;if meta_protocol::state_model::receipt_key(1,&route.scope_id,&operation_id).is_err(){return Err(invalid("invalid original source operation identity"))}
@@ -93,6 +93,7 @@ fn receipt(r:SourceAuthorityReceipt)->Result<wire::SourceAuthorityMutationReceip
  SourceOutcome::FileSpace{action,space,changed}=>O::FileSpace(wire::SourceFileSpaceOutcome{action:action.into(),space:space.as_deref().map(wire_file_space),changed}),
  SourceOutcome::StorageProfile{action,profile,changed}=>O::StorageProfile(wire::SourceStorageProfileOutcome{action:action.into(),profile:profile.as_deref().map(wire_storage_profile),changed}),
  SourceOutcome::NativeProofPolicyQualified{policy_sha256,exclusive_namespace_sha256,custody_root_sha256}=>O::NativeProofPolicyQualified(wire::NativeProofPolicyQualifiedOutcome{policy_sha256:policy_sha256.to_vec(),exclusive_namespace_sha256:exclusive_namespace_sha256.to_vec(),custody_root_sha256:custody_root_sha256.to_vec()}),
+ SourceOutcome::ManagedIcebergCatalog(outcome)=>O::ManagedIcebergCatalog(wire::ManagedIcebergCatalogOutcome{action:outcome.action.into(),catalog:outcome.catalog,namespace:outcome.namespace,table:outcome.table,table_uuid:outcome.table_uuid.to_vec(),namespace_revision:outcome.namespace_revision,head_revision:outcome.head_revision,metadata_location:outcome.metadata_location}),
  SourceOutcome::CatalogConfigQualified{..}|SourceOutcome::BootstrapPage{..}|SourceOutcome::BootstrapComplete{..}=>return Err(ReadFailure::PermissionDenied)
  };
  Ok(wire::SourceAuthorityMutationReceipt{operation_id:r.operation_id,intent_sha256:r.intent_sha256.to_vec(),original_deadline:Some(wire_time(r.absolute_deadline)),applied_revision:Some(r.applied_revision),outcome:Some(outcome)})
@@ -322,6 +323,50 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
    })
   }.await.unwrap_or_else(|e|R::Unavailable(failure(e)));Ok(Response::new(wire::ReadFileRegistryResponse{result:Some(result),route:Some(route_for_response)}))
  }
+ async fn read_managed_iceberg_catalog(&self,request:Request<wire::ReadManagedIcebergCatalogRequest>)->Result<Response<wire::ReadManagedIcebergCatalogResponse>,Status>{
+ use wire::read_managed_iceberg_catalog_request::Query;
+ use wire::read_managed_iceberg_catalog_response::Result as R;
+ use meta_protocol::managed_iceberg_catalog::ManagedIcebergCatalogQuery as Q;
+ let certificate=certificate(&request)?;let _permit=self.admission.try_acquire().map_err(|_|Status::resource_exhausted("source authority admission"))?;
+ let w=request.into_inner();let absolute=time(required(w.absolute_deadline,"exact managed Iceberg read deadline")?)?;
+ let target=route(required(w.route,"exact source route")?)?;
+ let identifier=meta_protocol::managed_iceberg_catalog::MAX_IDENTIFIER_BYTES;
+ if w.tenant.is_empty()||w.tenant.len()>identifier||w.tenant.contains('\0')||w.principal.is_empty()||w.principal.len()>identifier||w.principal.contains('\0')
+   ||w.catalog.is_empty()||w.catalog.len()>identifier||w.catalog.contains('\0'){
+  return Err(invalid("exact managed Iceberg catalog tenant/principal identity"));
+ }
+ let query=match required(w.query,"exact managed Iceberg read query")?{
+  Query::ListNamespaces(_)=>Q::ListNamespaces,
+  Query::Namespace(v)=>{if v.namespace.is_empty()||v.namespace.len()>identifier||v.namespace.contains('\0'){return Err(invalid("managed Iceberg namespace identity"));}Q::Namespace{namespace:v.namespace}},
+  Query::ListTables(v)=>{if v.namespace.is_empty()||v.namespace.len()>identifier||v.namespace.contains('\0'){return Err(invalid("managed Iceberg namespace identity"));}Q::ListTables{namespace:v.namespace}},
+  Query::Table(v)=>{if v.namespace.is_empty()||v.namespace.len()>identifier||v.namespace.contains('\0')||v.table.is_empty()||v.table.len()>identifier||v.table.contains('\0'){return Err(invalid("managed Iceberg table identity"));}Q::Table{namespace:v.namespace,table:v.table}},
+ };
+ let result=async{
+  let d=self.deadline(absolute)?;
+  let v=self.root.read_managed_iceberg_catalog(target,w.tenant,w.principal,w.catalog,query,certificate,d,self.clock.clone()).await?;
+  let value=&v.value;
+  let namespaces=value.namespaces.iter().map(|n|wire::ManagedIcebergNamespaceObservation{
+   namespace:n.namespace.clone(),
+   properties:n.properties.iter().map(|(key,value)|wire::ManagedIcebergProperty{key:key.clone(),value:value.clone()}).collect(),
+   revision:n.revision,
+  }).collect();
+  let tables=value.tables.iter().map(|t|wire::ManagedIcebergTableObservation{
+   namespace:t.namespace.clone(),table:t.table.clone(),table_uuid:t.table_uuid.to_vec(),
+   location:t.location.clone(),metadata_location:t.metadata_location.clone(),
+   previous_metadata_location:t.previous_metadata_location.clone(),
+   format_version:u32::from(t.format_version),head_revision:t.head_revision,
+  }).collect();
+  let response=wire::ReadManagedIcebergCatalogResponse{result:Some(R::Observation(wire::ManagedIcebergCatalogObservation{
+   route:Some(wire_route(v.route)),applied:Some(wire::RaftLogId{term:Some(v.applied.term),node_id:Some(v.applied.node_id),index:Some(v.applied.index)}),
+   observed_at:Some(wire_time(v.observed)),observation_expires_at:Some(wire_time(v.expires_at)),
+   catalog:value.catalog.clone(),catalog_incarnation:value.catalog_incarnation.clone(),catalog_revision:value.catalog_revision,
+   present:value.present,namespaces,tables,
+  }))};
+  if prost::Message::encoded_len(&response)>MAX_MANAGED_ICEBERG_RESPONSE_BYTES{return Err(ReadFailure::Unavailable);}
+  Ok::<_,ReadFailure>(response)
+ }.await.unwrap_or_else(|e|wire::ReadManagedIcebergCatalogResponse{result:Some(R::Unavailable(failure(e)))});
+ Ok(Response::new(result))
+}
  async fn register_original_source_task(&self,request:Request<wire::RegisterOriginalSourceTaskRequest>)->Result<Response<wire::SourceAuthorityMutationResponse>,Status>{
   use wire::source_authority_mutation_response::Result as R;
   use meta_protocol::{original_v2::pangrova::protocol::v2::{TaskRequest,TaskAdmissionSealRequest,WriteOutputBinding},
@@ -395,23 +440,26 @@ const SELF_ACTOR_PATH:&str="/pangrova.protocol.meta.v1.SourceAuthorityService/Re
 const FILE_REGISTRY_READ_PATH:&str="/pangrova.protocol.meta.v1.SourceAuthorityService/ReadFileRegistry";
 const SQL_SESSION_READ_PATH:&str="/pangrova.protocol.meta.v1.SourceAuthorityService/ReadSourceSqlSession";
 const CATALOG_ACL_READ_PATH:&str="/pangrova.protocol.meta.v1.SourceAuthorityService/ReadSourceCatalogAcl";
+const MANAGED_ICEBERG_READ_PATH:&str="/pangrova.protocol.meta.v1.SourceAuthorityService/ReadManagedIcebergCatalog";
+const MAX_MANAGED_ICEBERG_RESPONSE_BYTES:usize=meta_protocol::managed_iceberg_catalog::MAX_MANAGED_ICEBERG_RESPONSE_BYTES;
 const REGISTER_TASK_PATH:&str="/pangrova.protocol.meta.v1.SourceAuthorityService/RegisterOriginalSourceTask";
 const ORDINARY_BYTES:usize=16*1024;
 const FILE_REGISTRY_REPLY_BYTES:usize=4*1024*1024+64*1024;
-pub struct SourceAuthorityTransport<T:SourceRpc>{ordinary:SourceAuthorityServiceServer<T>,file_registry:SourceAuthorityServiceServer<T>,source:SourceAuthorityServiceServer<T>,catalog_acl:SourceAuthorityServiceServer<T>,register:SourceAuthorityServiceServer<T>}
-impl<T:SourceRpc> Clone for SourceAuthorityTransport<T>{fn clone(&self)->Self{Self{ordinary:self.ordinary.clone(),file_registry:self.file_registry.clone(),source:self.source.clone(),catalog_acl:self.catalog_acl.clone(),register:self.register.clone()}}}
+pub struct SourceAuthorityTransport<T:SourceRpc>{ordinary:SourceAuthorityServiceServer<T>,file_registry:SourceAuthorityServiceServer<T>,source:SourceAuthorityServiceServer<T>,catalog_acl:SourceAuthorityServiceServer<T>,managed_iceberg:SourceAuthorityServiceServer<T>,register:SourceAuthorityServiceServer<T>}
+impl<T:SourceRpc> Clone for SourceAuthorityTransport<T>{fn clone(&self)->Self{Self{ordinary:self.ordinary.clone(),file_registry:self.file_registry.clone(),source:self.source.clone(),catalog_acl:self.catalog_acl.clone(),managed_iceberg:self.managed_iceberg.clone(),register:self.register.clone()}}}
 impl<T:SourceRpc> SourceAuthorityTransport<T>{pub fn new(service:T)->Self{let inner=Arc::new(service);Self{
  ordinary:SourceAuthorityServiceServer::from_arc(inner.clone()).max_decoding_message_size(ORDINARY_BYTES).max_encoding_message_size(ORDINARY_BYTES),
  file_registry:SourceAuthorityServiceServer::from_arc(inner.clone()).max_decoding_message_size(ORDINARY_BYTES).max_encoding_message_size(FILE_REGISTRY_REPLY_BYTES),
  source:SourceAuthorityServiceServer::from_arc(inner.clone()).max_decoding_message_size(MAX_SOURCE_COMMAND_BYTES+4096).max_encoding_message_size(ORDINARY_BYTES),
  catalog_acl:SourceAuthorityServiceServer::from_arc(inner.clone()).max_decoding_message_size(ORDINARY_BYTES).max_encoding_message_size(MAX_CATALOG_ACL_RESPONSE_BYTES),
+ managed_iceberg:SourceAuthorityServiceServer::from_arc(inner.clone()).max_decoding_message_size(ORDINARY_BYTES).max_encoding_message_size(MAX_MANAGED_ICEBERG_RESPONSE_BYTES),
  register:SourceAuthorityServiceServer::from_arc(inner).max_decoding_message_size(MAX_REGISTER_ORIGINAL_TASK_BYTES).max_encoding_message_size(ORDINARY_BYTES),
 }}}
 impl<T:SourceRpc> NamedService for SourceAuthorityTransport<T>{const NAME:&'static str=<SourceAuthorityServiceServer<T> as NamedService>::NAME;}
 impl<T:SourceRpc,B> Service<http::Request<B>> for SourceAuthorityTransport<T> where B:Body+Send+'static,B::Error:Into<StdError>+Send+'static{
  type Response=http::Response<TonicBody>;type Error=Infallible;type Future=BoxFuture<Self::Response,Self::Error>;
  fn poll_ready(&mut self,_:&mut Context<'_>)->Poll<Result<(),Self::Error>>{Poll::Ready(Ok(()))}
- fn call(&mut self,req:http::Request<B>)->Self::Future{if req.uri().path()==FILE_REGISTRY_READ_PATH{self.file_registry.call(req)}else if matches!(req.uri().path(),SELF_ACTOR_PATH|SQL_SESSION_READ_PATH){self.ordinary.call(req)}else if req.uri().path()==CATALOG_ACL_READ_PATH{self.catalog_acl.call(req)}else if req.uri().path()==REGISTER_TASK_PATH{self.register.call(req)}else{self.source.call(req)}}
+ fn call(&mut self,req:http::Request<B>)->Self::Future{if req.uri().path()==FILE_REGISTRY_READ_PATH{self.file_registry.call(req)}else if matches!(req.uri().path(),SELF_ACTOR_PATH|SQL_SESSION_READ_PATH){self.ordinary.call(req)}else if req.uri().path()==CATALOG_ACL_READ_PATH{self.catalog_acl.call(req)}else if req.uri().path()==MANAGED_ICEBERG_READ_PATH{self.managed_iceberg.call(req)}else if req.uri().path()==REGISTER_TASK_PATH{self.register.call(req)}else{self.source.call(req)}}
 }
 #[cfg(test)]mod transport_tests{
  use super::*;use std::sync::atomic::{AtomicUsize,Ordering};use tokio::{net::TcpListener,sync::oneshot};
@@ -424,6 +472,7 @@ impl<T:SourceRpc,B> Service<http::Request<B>> for SourceAuthorityTransport<T> wh
   async fn read_source_sql_session(&self,_:Request<wire::ReadSourceSqlSessionRequest>)->Result<Response<wire::ReadSourceSqlSessionResponse>,Status>{self.entered.fetch_add(1,Ordering::SeqCst);Ok(Response::new(wire::ReadSourceSqlSessionResponse{result:None}))}
   async fn read_current_source_actor(&self,_:Request<wire::ReadCurrentSourceActorRequest>)->Result<Response<wire::ReadCurrentSourceActorResponse>,Status>{self.entered.fetch_add(1,Ordering::SeqCst);Ok(Response::new(wire::ReadCurrentSourceActorResponse{result:None}))}
  async fn read_source_catalog_acl(&self,_:Request<wire::ReadSourceCatalogAclRequest>)->Result<Response<wire::ReadSourceCatalogAclResponse>,Status>{self.entered.fetch_add(1,Ordering::SeqCst);Ok(Response::new(wire::ReadSourceCatalogAclResponse{result:None}))}
+ async fn read_managed_iceberg_catalog(&self,_:Request<wire::ReadManagedIcebergCatalogRequest>)->Result<Response<wire::ReadManagedIcebergCatalogResponse>,Status>{self.entered.fetch_add(1,Ordering::SeqCst);Ok(Response::new(wire::ReadManagedIcebergCatalogResponse{result:None}))}
  async fn register_original_source_task(&self,_:Request<wire::RegisterOriginalSourceTaskRequest>)->Result<Response<wire::SourceAuthorityMutationResponse>,Status>{self.entered.fetch_add(1,Ordering::SeqCst);Ok(Response::new(wire::SourceAuthorityMutationResponse{result:None}))}
  async fn read_file_registry(&self,_:Request<wire::ReadFileRegistryRequest>)->Result<Response<wire::ReadFileRegistryResponse>,Status>{Err(Status::unimplemented("transport probe only"))}
  }
@@ -438,6 +487,8 @@ impl<T:SourceRpc,B> Service<http::Request<B>> for SourceAuthorityTransport<T> wh
   client.read_source_sql_session(wire::ReadSourceSqlSessionRequest::default()).await.unwrap();assert_eq!(entered.load(Ordering::SeqCst),2);
   let oversized_catalog=wire::ReadSourceCatalogAclRequest{tenant:"a".repeat(ORDINARY_BYTES+1),..Default::default()};let status=client.read_source_catalog_acl(oversized_catalog).await.unwrap_err();assert!(matches!(status.code(),tonic::Code::OutOfRange|tonic::Code::ResourceExhausted));assert_eq!(entered.load(Ordering::SeqCst),2);
   client.read_source_catalog_acl(wire::ReadSourceCatalogAclRequest::default()).await.unwrap();assert_eq!(entered.load(Ordering::SeqCst),3);
+  let oversized_iceberg=wire::ReadManagedIcebergCatalogRequest{route:Some(wire::ReadRoute{scope_id:vec![1;ORDINARY_BYTES+1],..Default::default()}),..Default::default()};let status=client.read_managed_iceberg_catalog(oversized_iceberg).await.unwrap_err();assert!(matches!(status.code(),tonic::Code::OutOfRange|tonic::Code::ResourceExhausted));assert_eq!(entered.load(Ordering::SeqCst),3);
+  client.read_managed_iceberg_catalog(wire::ReadManagedIcebergCatalogRequest::default()).await.unwrap();assert_eq!(entered.load(Ordering::SeqCst),4);
   drop(client);let _=stop.send(());task.await.unwrap().unwrap();
  }
  #[test]fn original_task_operation_id_binds_the_complete_unmodified_request(){

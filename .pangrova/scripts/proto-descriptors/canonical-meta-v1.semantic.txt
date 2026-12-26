@@ -2498,6 +2498,10 @@ file {
     field { name: "canonical_original_body" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOriginalBody" }
   }
   message_type {
+    name: "ManagedIcebergOperationIntent"
+    field { name: "canonical_original_body" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOriginalBody" }
+  }
+  message_type {
     name: "SourceAuthorityMutationRequest"
     field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
     field { name: "operation_id" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
@@ -2516,6 +2520,7 @@ file {
     field { name: "managed_format" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedFormatOperationIntent" oneof_index: 0 json_name: "managedFormat" }
     field { name: "file_space" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceFileSpaceOperationIntent" oneof_index: 0 json_name: "fileSpace" }
     field { name: "storage_profile" number: 22 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceStorageProfileOperationIntent" oneof_index: 0 json_name: "storageProfile" }
+    field { name: "managed_iceberg" number: 23 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergOperationIntent" oneof_index: 0 json_name: "managedIceberg" }
     oneof_decl { name: "action" }
   }
   message_type {
@@ -2627,6 +2632,17 @@ file {
     oneof_decl { name: "_effect_state_sha256" }
   }
   message_type {
+    name: "ManagedIcebergCatalogOutcome"
+    field { name: "action" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "action" }
+    field { name: "catalog" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalog" }
+    field { name: "namespace" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "namespace" }
+    field { name: "table" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "table" }
+    field { name: "table_uuid" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tableUuid" }
+    field { name: "namespace_revision" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "namespaceRevision" }
+    field { name: "head_revision" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "headRevision" }
+    field { name: "metadata_location" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "metadataLocation" }
+  }
+  message_type {
     name: "NativeProofPolicyQualifiedOutcome"
     field { name: "policy_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "policySha256" }
     field { name: "exclusive_namespace_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "exclusiveNamespaceSha256" }
@@ -2702,6 +2718,7 @@ file {
     field { name: "native_proof_policy_qualified" number: 23 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.NativeProofPolicyQualifiedOutcome" oneof_index: 0 json_name: "nativeProofPolicyQualified" }
     field { name: "file_space" number: 24 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceFileSpaceOutcome" oneof_index: 0 json_name: "fileSpace" }
     field { name: "storage_profile" number: 25 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceStorageProfileOutcome" oneof_index: 0 json_name: "storageProfile" }
+    field { name: "managed_iceberg_catalog" number: 26 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergCatalogOutcome" oneof_index: 0 json_name: "managedIcebergCatalog" }
     oneof_decl { name: "outcome" }
     oneof_decl { name: "_applied_revision" }
   }
@@ -2998,6 +3015,75 @@ file {
   message_type {
     name: "ReadSourceCatalogAclResponse"
     field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceCatalogAclObservation" oneof_index: 0 json_name: "observation" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "ReadManagedIcebergCatalogRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "tenant" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenant" }
+    field { name: "principal" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "principal" }
+    field { name: "catalog" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalog" }
+    field { name: "absolute_deadline" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "list_namespaces" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergListNamespaces" oneof_index: 0 json_name: "listNamespaces" }
+    field { name: "namespace" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergNamespaceQuery" oneof_index: 0 json_name: "namespace" }
+    field { name: "list_tables" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergListTables" oneof_index: 0 json_name: "listTables" }
+    field { name: "table" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergTableQuery" oneof_index: 0 json_name: "table" }
+    oneof_decl { name: "query" }
+  }
+  message_type { name: "ManagedIcebergListNamespaces" }
+  message_type {
+    name: "ManagedIcebergNamespaceQuery"
+    field { name: "namespace" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "namespace" }
+  }
+  message_type {
+    name: "ManagedIcebergListTables"
+    field { name: "namespace" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "namespace" }
+  }
+  message_type {
+    name: "ManagedIcebergTableQuery"
+    field { name: "namespace" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "namespace" }
+    field { name: "table" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "table" }
+  }
+  message_type {
+    name: "ManagedIcebergProperty"
+    field { name: "key" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "key" }
+    field { name: "value" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "value" }
+  }
+  message_type {
+    name: "ManagedIcebergNamespaceObservation"
+    field { name: "namespace" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "namespace" }
+    field { name: "properties" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergProperty" json_name: "properties" }
+    field { name: "revision" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "revision" }
+  }
+  message_type {
+    name: "ManagedIcebergTableObservation"
+    field { name: "namespace" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "namespace" }
+    field { name: "table" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "table" }
+    field { name: "table_uuid" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tableUuid" }
+    field { name: "location" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "location" }
+    field { name: "metadata_location" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "metadataLocation" }
+    field { name: "previous_metadata_location" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "previousMetadataLocation" proto3_optional: true }
+    field { name: "format_version" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "formatVersion" }
+    field { name: "head_revision" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "headRevision" }
+    oneof_decl { name: "_previous_metadata_location" }
+  }
+  message_type {
+    name: "ManagedIcebergCatalogObservation"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "observation_expires_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observationExpiresAt" }
+    field { name: "catalog" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalog" }
+    field { name: "catalog_incarnation" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalogIncarnation" }
+    field { name: "catalog_revision" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "catalogRevision" }
+    field { name: "present" number: 8 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "present" }
+    field { name: "namespaces" number: 9 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergNamespaceObservation" json_name: "namespaces" }
+    field { name: "tables" number: 10 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergTableObservation" json_name: "tables" }
+  }
+  message_type {
+    name: "ReadManagedIcebergCatalogResponse"
+    field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergCatalogObservation" oneof_index: 0 json_name: "observation" }
     field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityUnavailable" oneof_index: 0 json_name: "unavailable" }
     oneof_decl { name: "result" }
   }
@@ -4040,6 +4126,7 @@ file {
     method { name: "ReadCurrentSourceActor" input_type: ".pangrova.protocol.meta.v1.ReadCurrentSourceActorRequest" output_type: ".pangrova.protocol.meta.v1.ReadCurrentSourceActorResponse" }
     method { name: "ReadSourceSqlSession" input_type: ".pangrova.protocol.meta.v1.ReadSourceSqlSessionRequest" output_type: ".pangrova.protocol.meta.v1.ReadSourceSqlSessionResponse" }
     method { name: "ReadSourceCatalogAcl" input_type: ".pangrova.protocol.meta.v1.ReadSourceCatalogAclRequest" output_type: ".pangrova.protocol.meta.v1.ReadSourceCatalogAclResponse" }
+    method { name: "ReadManagedIcebergCatalog" input_type: ".pangrova.protocol.meta.v1.ReadManagedIcebergCatalogRequest" output_type: ".pangrova.protocol.meta.v1.ReadManagedIcebergCatalogResponse" }
     method { name: "RegisterOriginalSourceTask" input_type: ".pangrova.protocol.meta.v1.RegisterOriginalSourceTaskRequest" output_type: ".pangrova.protocol.meta.v1.SourceAuthorityMutationResponse" }
     method { name: "ReadFileRegistry" input_type: ".pangrova.protocol.meta.v1.ReadFileRegistryRequest" output_type: ".pangrova.protocol.meta.v1.ReadFileRegistryResponse" }
   }

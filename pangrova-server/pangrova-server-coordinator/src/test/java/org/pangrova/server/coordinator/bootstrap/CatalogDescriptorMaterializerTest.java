@@ -53,6 +53,27 @@ class CatalogDescriptorMaterializerTest {
             + "5555555555555555555555555555555555555555277680039b228348f8af89b8198875b1edfe418efd9683af"
             + "2e9e8319dbcb877f";
 
+    private static final String MANAGED_CELL =
+            "0032000000000000000009000000000000000013000001080100046c616b65000769636562657267000b696365626572"
+            + "672d696e6302020100000000000000010001000874656e616e742d610100076963656265726700000001030302010009"
+            + "6e61746976652d6e73012222222222222222222222222222222222222222222222222222222222222222001970726976"
+            + "6174652f636f6e6669672f64657363726970746f720011696d6d757461626c652d76657273696f6e000000000000002a"
+            + "333333333333333333333333333333333333333333333333333333333333333344444444444444444444444444444444"
+            + "444444444444444444444444444444445555555555555555555555555555555555555555555555555555555555555555"
+            + "8490a33a0f2e577bf26f51a4c8b655e857d3710118f69b9859a18b4d4b3ce609";
+    private static final String EXTERNAL_CELL =
+            "0032000000000000000009000000000000000013000000fd0100046c616b65000769636562657267000b696365626572"
+            + "672d696e6302020100000000000000010001000874656e616e742d610100076963656265726700000001030302020122"
+            + "222222222222222222222222222222222222222222222222222222222222220019707269766174652f636f6e6669672f"
+            + "64657363726970746f720011696d6d757461626c652d76657273696f6e000000000000002a3333333333333333333333"
+            + "333333333333333333333333333333333333333333444444444444444444444444444444444444444444444444444444"
+            + "444444444455555555555555555555555555555555555555555555555555555555555555550aee83e21917bb87c1e94a"
+            + "c30426087d70a0057fed1a2052a9f46c3db7c66529";
+    private static final ConnectorStorageContract ICEBERG_STORAGE = new ConnectorStorageContract("iceberg", 1,
+            Map.of(WarehouseRoute.S3, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                    WarehouseRoute.OSS, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                    WarehouseRoute.OTHER, RoutePolicy.VALIDATE_ONLY));
+
     @Test
     void exactOriginalConfigurationFingerprintAndSelectedRouteOnly() throws Exception {
         var descriptor = new CatalogDescriptor("lake-地", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
@@ -151,6 +172,52 @@ class CatalogDescriptorMaterializerTest {
         }
     }
 
+    @Test
+    void nativeOwnerAndMetaCatalogTypeMustMatchVerifiedDescriptor() throws Exception {
+        var location = ObjectLocation.forRoot("catalog-config", StorageType.S3, "s3://bucket/private/config",
+                "https://fixture.invalid", "region", Map.of(), Map.of());
+        var managed = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
+                Map.of("type", "meta", "warehouse", "/warehouse/lake"), "", Set.of("tenant-a"),
+                "iceberg-inc", 1, CatalogDeploymentUse.SERVING, ICEBERG_STORAGE);
+        byte[] config = CatalogDescriptorMaterializer.encode(managed);
+        var cancellation = new ScheduledThreadPoolExecutor(1);
+        try {
+            var current = selectedFromCell(MANAGED_CELL, config, location,
+                    CatalogDescriptorMaterializer.fingerprint(managed));
+            var loaded = CatalogDescriptorMaterializer.load(current,
+                    exactAccessor(config, new AtomicInteger(), new AtomicInteger()), location, deadline(),
+                    cancellation, ignored -> {}, () -> {});
+            assertThat(loaded).isEqualTo(managed);
+            assertThat(current.nativeFormatOwner().orElseThrow().internalMetaManaged()).isTrue();
+
+            var externalConfig = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg",
+                    CatalogState.ACTIVE, Map.of("type", "jdbc", "warehouse", "/warehouse/lake",
+                            "uri", "jdbc:postgresql://fixture/lake"), "", Set.of("tenant-a"),
+                    "iceberg-inc", 1, CatalogDeploymentUse.SERVING, ICEBERG_STORAGE);
+            byte[] externalBytes = CatalogDescriptorMaterializer.encode(externalConfig);
+            var external = selectedFromCell(EXTERNAL_CELL, externalBytes, location,
+                    CatalogDescriptorMaterializer.fingerprint(externalConfig));
+            assertThat(CatalogDescriptorMaterializer.load(external,
+                    exactAccessor(externalBytes, new AtomicInteger(), new AtomicInteger()), location, deadline(),
+                    cancellation, ignored -> {}, () -> {})).isEqualTo(externalConfig);
+            assertThat(external.nativeFormatOwner().orElseThrow().internalMetaManaged()).isFalse();
+
+            assertThatThrownBy(() -> CatalogDescriptorMaterializer.load(
+                    selectedFromCell(MANAGED_CELL, externalBytes, location,
+                            CatalogDescriptorMaterializer.fingerprint(externalConfig)),
+                    exactAccessor(externalBytes, new AtomicInteger(), new AtomicInteger()), location, deadline(),
+                    cancellation, ignored -> {}, () -> {})).isInstanceOf(IOException.class);
+            byte[] managedBytes = CatalogDescriptorMaterializer.encode(managed);
+            assertThatThrownBy(() -> CatalogDescriptorMaterializer.load(
+                    selectedFromCell(EXTERNAL_CELL, managedBytes, location,
+                            CatalogDescriptorMaterializer.fingerprint(managed)),
+                    exactAccessor(managedBytes, new AtomicInteger(), new AtomicInteger()), location, deadline(),
+                    cancellation, ignored -> {}, () -> {})).isInstanceOf(IOException.class);
+        } finally {
+            cancellation.shutdownNow();
+        }
+    }
+
     private static MetaCallDeadline deadline() {
         return MetaCallDeadline.start(Instant.now().plusSeconds(5), Duration.ofSeconds(5));
     }
@@ -182,6 +249,23 @@ class CatalogDescriptorMaterializerTest {
                     }
                     default -> throw new AssertionError("Unexpected non-exact provider call");
                 });
+    }
+
+    private static CatalogCellVerifier.VerifiedCurrentCatalog selectedFromCell(String cellHex, byte[] config,
+            ObjectLocation location, String fingerprint) throws Exception {
+        byte[] raw = HEX.parseHex(cellHex);
+        replace(raw, "22".repeat(32), location.revisionScopeSha256());
+        int content = replace(raw, "33".repeat(32), Sha256Digests.sha256Hex(config));
+        ByteBuffer.wrap(raw, content - Long.BYTES, Long.BYTES).putLong(config.length);
+        replace(raw, "44".repeat(32), fingerprint);
+        byte[] commitment = digest("PANGROVA-META-CURRENT-CATALOG-DESCRIPTOR-V17\0",
+                Arrays.copyOfRange(raw, 25, raw.length - 32));
+        byte[] checksum = digest("PANGROVA-META-STORAGE-V1\0", Arrays.copyOf(raw, raw.length - 32));
+        System.arraycopy(checksum, 0, raw, raw.length - 32, 32);
+        return CatalogCellVerifier.verify(CoordinatorCatalogRecord.newBuilder().setCatalogName("lake")
+                .setCatalogIncarnation("iceberg-inc").setDescriptorRevision(1)
+                .setDescriptorSha256(ByteString.copyFrom(commitment)).setCanonicalCatalogCell(ByteString.copyFrom(raw))
+                .build());
     }
 
     /** Change only test fixture physical ref and original fingerprint. The

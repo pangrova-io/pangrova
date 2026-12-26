@@ -280,6 +280,14 @@ impl<'a,'b> SourceSnapshotContext<'a,'b>{
       if head.revision()==next{if head.commitment().map_err(err)?!=*head_sha256{return Err(err("managed accepted journal/current pointer mismatch"))}preparation.require_published_head(w,&head,*published_reference).map_err(err)?;}
     }
    },
+   SourceRelativeValue::Source(SourceCell::ManagedIcebergNamespace(n))=>{
+    let _=n;
+   },
+   SourceRelativeValue::Source(SourceCell::ManagedIcebergTable(t))=>{
+    let key=meta_protocol::managed_iceberg_catalog::namespace_key(self.generation,&t.tenant,&t.catalog,&t.namespace).map_err(err)?;
+    let SourceCell::ManagedIcebergNamespace(namespace)=self.source(key)?else{return Err(err("managed Iceberg table lacks selected namespace binding"))};
+    if namespace.tenant!=t.tenant||namespace.catalog!=t.catalog||namespace.namespace!=t.namespace{return Err(err("managed Iceberg table namespace differs from selected binding"))}
+   },
    SourceRelativeValue::Source(SourceCell::Head(h))=>{
     self.catalog_revision(&h.source)?;
     if let Some(root)=&h.accepted{

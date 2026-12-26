@@ -367,6 +367,15 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         return client.sourcePublicationAuthority(sourceRoute);
     }
 
+    /** Managed Iceberg current-pointer CAS authority on the same authenticated channel. */
+    synchronized org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient
+            managedIcebergCatalogAuthority() {
+        if (closed || retired) {
+            throw new IllegalStateException("Coordinator Meta runtime is closed");
+        }
+        return client.managedIcebergCatalogAuthority(sourceRoute);
+    }
+
     /** Selected source catalog/ACL read client on the same authenticated channel. */
     synchronized org.pangrova.metastore.client.SourceCatalogAuthorityClient sourceCatalogAuthority() {
         if (closed || retired) {

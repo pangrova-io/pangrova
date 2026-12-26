@@ -111,6 +111,16 @@ public class IcebergSplitManager implements ConnectorSplitManager {
             ConnectorTableHandle table,
             DynamicFilter dynamicFilter,
             Constraint constraint) {
+        return IcebergCatalogSessionScope.withCatalog(catalog, session,
+                () -> getSplitsScoped(transaction, session, table, dynamicFilter, constraint));
+    }
+
+    private ConnectorSplitSource getSplitsScoped(
+            ConnectorTransactionHandle transaction,
+            ConnectorSession session,
+            ConnectorTableHandle table,
+            DynamicFilter dynamicFilter,
+            Constraint constraint) {
         if (table instanceof IcebergFileTableHandle files) {
             IcebergFileReadSelector.validate(files, resolveTable(files.baseTable()));
             return ConnectorSplitSource.fixed(files.manifests().stream()
@@ -176,6 +186,14 @@ public class IcebergSplitManager implements ConnectorSplitManager {
 
     @Override
     public ConnectorSplitSource getBoundSplits(ConnectorTransactionHandle transaction,
+            ConnectorSession session, ConnectorMetadata metadata, ConnectorReadSelection binding,
+            DynamicFilter dynamicFilter, Constraint constraint, SplitPlanningBudget budget) {
+        return IcebergCatalogSessionScope.withCatalog(catalog, session,
+                () -> getBoundSplitsScoped(transaction, session, metadata, binding, dynamicFilter, constraint,
+                        budget));
+    }
+
+    private ConnectorSplitSource getBoundSplitsScoped(ConnectorTransactionHandle transaction,
             ConnectorSession session, ConnectorMetadata metadata, ConnectorReadSelection binding,
             DynamicFilter dynamicFilter, Constraint constraint, SplitPlanningBudget budget) {
         budget.check(0);

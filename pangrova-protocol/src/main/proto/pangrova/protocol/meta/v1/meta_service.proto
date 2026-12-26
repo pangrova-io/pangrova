@@ -2029,6 +2029,9 @@ service SourceAuthorityService {
   // Exact current effective catalog/ACL view for one authenticated tenant/principal.
   // This read never grants a mutation, provider START or ACL/role change.
   rpc ReadSourceCatalogAcl(ReadSourceCatalogAclRequest) returns (ReadSourceCatalogAclResponse);
+  // Bounded current namespace/table bindings and metadata-location pointer for
+  // one authenticated Coordinator actor. No native metadata or manifest bytes.
+  rpc ReadManagedIcebergCatalog(ReadManagedIcebergCatalogRequest) returns (ReadManagedIcebergCatalogResponse);
   // Exact original task admission selection for one canonical network TaskRequest
   // and its externally uploaded immutable write/request frames. No new authority.
   rpc RegisterOriginalSourceTask(RegisterOriginalSourceTaskRequest) returns (SourceAuthorityMutationResponse);
@@ -2073,6 +2076,7 @@ message RegisterOriginalSourceTaskRequest {
 }
 message SourceQualificationOperationIntent { bytes canonical_original_body = 1; }
 message ManagedFormatOperationIntent { bytes canonical_original_body = 1; }
+message ManagedIcebergOperationIntent { bytes canonical_original_body = 1; }
 message SourceAuthorityMutationRequest {
   ReadRoute route = 1;
   bytes operation_id = 2;
@@ -2092,6 +2096,7 @@ message SourceAuthorityMutationRequest {
     ManagedFormatOperationIntent managed_format = 20;
     SourceFileSpaceOperationIntent file_space = 21;
     SourceStorageProfileOperationIntent storage_profile = 22;
+    ManagedIcebergOperationIntent managed_iceberg = 23;
   }
 }
 message SourceAcceptedOutcome {
@@ -2168,6 +2173,16 @@ message ManagedFormatOutcome {
   bytes head_sha256 = 4;
   optional bytes effect_state_sha256 = 5;
 }
+message ManagedIcebergCatalogOutcome {
+  uint32 action = 1;
+  string catalog = 2;
+  string namespace = 3;
+  string table = 4;
+  bytes table_uuid = 5;
+  uint64 namespace_revision = 6;
+  uint64 head_revision = 7;
+  string metadata_location = 8;
+}
 message NativeProofPolicyQualifiedOutcome {
   bytes policy_sha256 = 1;
   bytes exclusive_namespace_sha256 = 2;
@@ -2236,6 +2251,7 @@ message SourceAuthorityMutationReceipt {
     NativeProofPolicyQualifiedOutcome native_proof_policy_qualified = 23;
     SourceFileSpaceOutcome file_space = 24;
     SourceStorageProfileOutcome storage_profile = 25;
+    ManagedIcebergCatalogOutcome managed_iceberg_catalog = 26;
   }
 }
 message SourceAuthorityEntered {
@@ -2534,6 +2550,57 @@ message SourceCatalogAclObservation {
 message ReadSourceCatalogAclResponse {
   oneof result {
     SourceCatalogAclObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+message ReadManagedIcebergCatalogRequest {
+  ReadRoute route = 1;
+  string tenant = 2;
+  string principal = 3;
+  string catalog = 4;
+  AnchorInstant absolute_deadline = 5;
+  oneof query {
+    ManagedIcebergListNamespaces list_namespaces = 6;
+    ManagedIcebergNamespaceQuery namespace = 7;
+    ManagedIcebergListTables list_tables = 8;
+    ManagedIcebergTableQuery table = 9;
+  }
+}
+message ManagedIcebergListNamespaces {}
+message ManagedIcebergNamespaceQuery { string namespace = 1; }
+message ManagedIcebergListTables { string namespace = 1; }
+message ManagedIcebergTableQuery { string namespace = 1; string table = 2; }
+message ManagedIcebergProperty { string key = 1; string value = 2; }
+message ManagedIcebergNamespaceObservation {
+  string namespace = 1;
+  repeated ManagedIcebergProperty properties = 2;
+  uint64 revision = 3;
+}
+message ManagedIcebergTableObservation {
+  string namespace = 1;
+  string table = 2;
+  bytes table_uuid = 3;
+  string location = 4;
+  string metadata_location = 5;
+  optional string previous_metadata_location = 6;
+  uint32 format_version = 7;
+  uint64 head_revision = 8;
+}
+message ManagedIcebergCatalogObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  string catalog = 5;
+  string catalog_incarnation = 6;
+  uint64 catalog_revision = 7;
+  bool present = 8;
+  repeated ManagedIcebergNamespaceObservation namespaces = 9;
+  repeated ManagedIcebergTableObservation tables = 10;
+}
+message ReadManagedIcebergCatalogResponse {
+  oneof result {
+    ManagedIcebergCatalogObservation observation = 1;
     SourceAuthorityUnavailable unavailable = 2;
   }
 }

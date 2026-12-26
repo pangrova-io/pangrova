@@ -103,6 +103,18 @@ row/column policy and other SQL objects. DML, row filters, column masks and REST
 catalog DDL retain their existing configured authority until their separate Meta
 cutover.
 
+For a serving Iceberg catalog whose verified Meta baseline descriptor records
+internal Meta native ownership and whose configuration selects `type=meta`, the
+Coordinator binds the managed table-catalog authority on the same selected mTLS
+channel for namespace/table bindings and current metadata-location
+compare-and-set operations. The typed mutating command carries the expected
+namespace revision or table UUID/head revision/current metadata location and
+returns an exact operation receipt; unknown acknowledgements are reconciled by
+the original operation id, without a cache, retry that reissues the mutation, or
+PostgreSQL `iceberg_tables` lookup. External Iceberg JDBC/REST/Hadoop catalogs
+keep their existing catalog authority. Baseline materialization rejects a
+management-owner/config-type mismatch.
+
 Worker discovery in Meta mode reads the authoritative Meta WorkerRegistry fixed
 List projection on a bounded interval and replaces the Coordinator `WorkerManager`
 topology without any registry write. Only Workers with a live Ready lease,

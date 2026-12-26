@@ -1,6 +1,7 @@
 package org.pangrova.connector.runtime.lifecycle;
 
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
+import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.plugin.ConnectorContext;
@@ -26,6 +27,7 @@ final class ConnectorHostContext implements ConnectorContext {
     private final ConnectorServiceLease.HostContext host;
     private final ClassLoader owner;
     private final Map<Object, ManagedSourceCatalog> sources = new IdentityHashMap<>();
+    private final Map<Object, ManagedTableCatalogAuthority> tableCatalogs = new IdentityHashMap<>();
     private final Map<Object, NativeDatasetControlPlane> nativePorts = new IdentityHashMap<>();
     private final Map<Object, ExternalSourceRegistrationService> externalRegistrations = new IdentityHashMap<>();
 
@@ -43,6 +45,12 @@ final class ConnectorHostContext implements ConnectorContext {
     public Optional<ManagedSourceCatalog> managedSourceCatalog() {
         return host.call(context::managedSourceCatalog)
                 .map(source -> rootPort(ManagedSourceCatalog.class, source, sources));
+    }
+
+    @Override
+    public Optional<ManagedTableCatalogAuthority> managedTableCatalogAuthority() {
+        return host.call(context::managedTableCatalogAuthority)
+                .map(port -> rootPort(ManagedTableCatalogAuthority.class, port, tableCatalogs));
     }
 
     @Override
