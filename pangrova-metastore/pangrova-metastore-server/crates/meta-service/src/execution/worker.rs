@@ -52,7 +52,15 @@ impl ExecutionOwnerService {
                 .try_acquire()
                 .map_err(|_| ReadFailure::Unavailable)?;
             let deadline = ReadDeadline::for_request(self.clock.as_ref(), absolute)?;
-            let exact = intent.clone();
+            // The state machine takes ownership of the task and its canonical
+            // attempt body. Only these fixed-width fields are echoed.
+            let WorkerExecutionProofIntent {
+                attempt_sha256,
+                request_sha256,
+                seal_sha256,
+                original_control_epoch,
+                ..
+            } = intent;
             let v = self
                 .root
                 .read_worker_execution_authority(
@@ -76,14 +84,15 @@ impl ExecutionOwnerService {
                 selected_worker: Some(crate::registry::wire_worker_fence(v.selected.worker_fence)),
                 worker_enrollment_revision: Some(v.selected.worker_enrollment_revision),
                 worker_registration_revision: Some(v.selected.worker_registration_revision),
-                attempt_sha256: exact.attempt_sha256.to_vec(),
-                original_request_sha256: exact.request_sha256.to_vec(),
-                admission_seal_sha256: exact.seal_sha256.to_vec(),
-                original_control_epoch: Some(exact.original_control_epoch),
+                attempt_sha256: attempt_sha256.to_vec(),
+                original_request_sha256: request_sha256.to_vec(),
+                admission_seal_sha256: seal_sha256.to_vec(),
+                original_control_epoch: Some(original_control_epoch),
             };
             if observation.encoded_len() > 4096 {
                 return Err(ReadFailure::Unavailable);
             }
+            v.publication.check(self.clock.as_ref())?;
             Ok(W::Observation(observation))
         }
         .await

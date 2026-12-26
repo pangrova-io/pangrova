@@ -20,28 +20,81 @@ fn selected_route(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u
  let Some(directory)=decode_scope(inner,view,selected,scope,cluster,applied)?else{return Ok(Err(ReadFailure::StaleRoute))};
  let route=directory.binding().map_err(err)?;
  if route.group_id!=group||!directory.permits_ordinary(&route).map_err(err)?{return Ok(Err(ReadFailure::StaleRoute))}
- if let Err(e)=exact_scope(inner,view,selected,cluster,group,applied,observed,&route)?{return Ok(Err(e))}
+ // exact_scope checks this binding and applied revision on the same
+ // physical row from which it returns the activation version.
+ let activation=match exact_scope(inner,view,selected,cluster,group,applied,observed,&route)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
  if scope!=ROOT_DIRECTORY_SCOPE{
   let key=meta_protocol::scope_recovery_release::scope_recovery_qualified_key(selected.generation,scope).map_err(err)?;
   let Some(raw)=view.read(Family::State,&key).map_err(err)?else{return inner.corrupt("active source transport scope missing recovery qualification")};
   let q=meta_protocol::scope_recovery_release::ScopeRecoveryQualified::decode(&raw).map_err(err)?;
   if q.require_route(&directory,applied).is_err(){return Ok(Err(ReadFailure::StaleRoute))}
  }
- let Some(raw)=view.read(Family::State,&state_model::route_key(selected.generation,scope).map_err(err)?).map_err(err)?else{return inner.corrupt("active source transport physical route absent")};
- let(revision,physical,activation)=state_model::decode_route(&raw).map_err(err)?;if revision>applied.index||physical!=route{return inner.corrupt("source transport selected route mismatch")}
  Ok(Ok((route,activation)))
 }
-pub(super) fn select_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,expected_route:&MetaScopeRoute,role:&RootActorRole,certificate:[u8;32],expected_revision:Option<u64>)->io::Result<Result<(MetaScopeRoute,u64,SourceTransportActor),ReadFailure>>{
- Ok(select_enrolled_actor(inner,view,selected,cluster,group,applied,observed,expected_route,role,certificate,expected_revision)?
-  .map(|(route,activation,transport,_)|(route,activation,transport)))
+
+/// Registry routing is fixed by the role. Administrator, issuer and
+/// provider roles can name one of the two already checked bindings.
+fn actor_registry(
+    role: &RootActorRole,
+    root: &MetaScopeRoute,
+    target: &MetaScopeRoute,
+    select: impl FnOnce(&[u8]) -> io::Result<Result<(MetaScopeRoute, u64), ReadFailure>>,
+) -> io::Result<Result<MetaScopeRoute, ReadFailure>> {
+    let scope = registry_scope(role).map_err(err)?;
+    if scope == root.scope_id {
+        return Ok(Ok(root.clone()));
+    }
+    if scope == target.scope_id {
+        return Ok(Ok(target.clone()));
+    }
+    Ok(select(scope)?.map(|(route, _)| route))
 }
-fn select_enrolled_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,expected_route:&MetaScopeRoute,role:&RootActorRole,certificate:[u8;32],expected_revision:Option<u64>)->io::Result<Result<(MetaScopeRoute,u64,SourceTransportActor,RootActorEnrollment),ReadFailure>>{
- let target_scope=expected_route.scope_id.as_slice();
- if target_scope!=SECURITY_SOURCE_PUBLICATION_SCOPE
-  &&!(target_scope==meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE
-      &&matches!(role,RootActorRole::Coordinator|RootActorRole::QueryJournalProvider)){
-  return Ok(Err(ReadFailure::StaleRoute))
- }
+
+enum ActorTarget<'a> {
+    Expected(&'a MetaScopeRoute),
+    WorkerExecution,
+}
+
+struct EnrolledActor {
+    target: MetaScopeRoute,
+    activation: u64,
+    transport: SourceTransportActor,
+    enrollment: RootActorEnrollment,
+    execution: Option<MetaScopeRoute>,
+}
+
+pub(super) fn select_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,expected_route:&MetaScopeRoute,role:&RootActorRole,certificate:[u8;32],expected_revision:Option<u64>)->io::Result<Result<(MetaScopeRoute,u64,SourceTransportActor),ReadFailure>>{
+ Ok(select_enrolled_actor(inner,view,selected,cluster,group,applied,observed,ActorTarget::Expected(expected_route),role,certificate,expected_revision)?
+  .map(|v|(v.target,v.activation,v.transport)))
+}
+fn select_enrolled_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,request:ActorTarget<'_>,role:&RootActorRole,certificate:[u8;32],expected_revision:Option<u64>)->io::Result<Result<EnrolledActor,ReadFailure>>{
+ let route = |scope: &[u8]| selected_route(inner, view, selected, cluster, group, applied, observed, scope);
+ // A Worker does not supply a source or execution route. Both must be
+ // selected before the actor from this very view. No caller can pass a
+ // previously checked route or reuse it across barriers.
+ let (source, execution) = match request {
+    ActorTarget::WorkerExecution => {
+        if *role != RootActorRole::Worker { return Ok(Err(ReadFailure::PermissionDenied)); }
+        let source = match route(SECURITY_SOURCE_PUBLICATION_SCOPE)? {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e)),
+        };
+        let (execution, _) = match route(root_directory_model::EXECUTION_OWNER_SCOPE)? {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e)),
+        };
+        (Some(source), Some(execution))
+    }
+    ActorTarget::Expected(expected) => {
+        if expected.scope_id != SECURITY_SOURCE_PUBLICATION_SCOPE
+            && !(expected.scope_id == root_directory_model::EXECUTION_OWNER_SCOPE
+                && matches!(role, RootActorRole::Coordinator | RootActorRole::QueryJournalProvider))
+        {
+            return Ok(Err(ReadFailure::StaleRoute));
+        }
+        (None, None)
+    }
+ };
  if certificate==[0;32]{return Ok(Err(ReadFailure::PermissionDenied))}
  if let Err(e)=require_ready_root(inner,view,selected,applied)?{return Ok(Err(e))}
  let Some(raw)=view.read(Family::HardState,meta_protocol::root_genesis::ROOT_GENESIS_KEY).map_err(err)?else{return inner.corrupt("source actor root marker missing")};
@@ -49,19 +102,24 @@ fn select_enrolled_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,clus
  if marker.retention_released.as_ref().is_none_or(|r|!r.released_at.at_or_before(applied)){return Ok(Err(ReadFailure::Unavailable))}
  let Some(descriptor)=decode_group(inner,view,selected,group,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};
  if let Err(e)=exact_membership(selected,&descriptor,cluster,group,applied){return Ok(Err(e))}
- let(root,_)=match selected_route(inner,view,selected,cluster,group,applied,observed,ROOT_DIRECTORY_SCOPE)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+ let(root,_)=match route(ROOT_DIRECTORY_SCOPE)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
  let g=selected.generation;
  let Some(actor_raw)=view.read(Family::State,&root_directory_model::actor_enrollment_key(g,certificate).map_err(err)?).map_err(err)?else{return Ok(Err(ReadFailure::PermissionDenied))};
  let(revision,actor)=RootActorEnrollment::decode(&actor_raw).map_err(err)?;
  if actor.certificate_sha256!=certificate||actor.role!=*role||!actor.active||actor.cluster_incarnation!=cluster||actor.root_authority_epoch!=root.authority_epoch||expected_revision.is_some_and(|r|r!=revision){return Ok(Err(ReadFailure::PermissionDenied))}
  let process=RootActorProcess::for_actor(&actor).map_err(err)?;
  let Some(process_raw)=view.read(Family::State,&process.key(g).map_err(err)?).map_err(err)?else{return inner.corrupt("source transport actual root actor process missing")};
- let(target,activation)=match selected_route(inner,view,selected,cluster,group,applied,observed,target_scope)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
- if &target!=expected_route{return Ok(Err(ReadFailure::StaleRoute))}
- let registry_id=registry_scope(role).map_err(err)?;
- let(registry,_)=match selected_route(inner,view,selected,cluster,group,applied,observed,registry_id)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+ let (target, activation) = match request {
+    ActorTarget::WorkerExecution => source.ok_or_else(|| err("missing selected Worker source"))?,
+    ActorTarget::Expected(expected) => match route(&expected.scope_id)? {
+        Ok(v) if &v.0 == expected => v,
+        Ok(_) => return Ok(Err(ReadFailure::StaleRoute)),
+        Err(e) => return Ok(Err(e)),
+    },
+ };
+ let registry=match actor_registry(role,&root,&target,route)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
  let Ok(transport_actor)=SourceTransportActor::from_selected(role,root,registry,&target,certificate,&actor_raw,&process_raw,applied)else{return Ok(Err(ReadFailure::PermissionDenied))};
- Ok(Ok((target,activation,transport_actor,actor)))
+ Ok(Ok(EnrolledActor{target,activation,transport:transport_actor,enrollment:actor,execution}))
 }
 fn select_transport(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,original:&SourceAuthorityOriginal,certificate:[u8;32])->io::Result<Result<SourceAuthorityCommand,ReadFailure>>{
  if original.route.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE{return Ok(Err(ReadFailure::StaleRoute))}
@@ -370,8 +428,8 @@ where
             if route.scope_id != SECURITY_SOURCE_PUBLICATION_SCOPE {
                 return Ok(Err(ReadFailure::StaleRoute));
             }
-            let (target, _, transport, enrollment) = match select_enrolled_actor(
-                inner, view, selected, cluster, group, applied, observed, &route,
+            let EnrolledActor { target, transport, enrollment, .. } = match select_enrolled_actor(
+                inner, view, selected, cluster, group, applied, observed, ActorTarget::Expected(&route),
                 &RootActorRole::Coordinator, certificate, None,
             )? {
                 Ok(v) => v,
@@ -454,4 +512,57 @@ pub(crate) async fn read_source_sql_session(root:&ActualRaft,route:MetaScopeRout
    SelectedSqlSessionRead::Unavailable=>Ok(Err(ReadFailure::PermissionDenied)),
   }
  }).await?;Ok(cut.value)
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    use meta_protocol::{
+        coordinator_model::COORDINATOR_REGISTRY_SCOPE,
+        root_directory_model::EXECUTION_OWNER_SCOPE,
+        worker_model::WORKER_REGISTRY_SCOPE,
+    };
+
+    fn binding(scope: &[u8]) -> MetaScopeRoute {
+        MetaScopeRoute {
+            cluster_incarnation: b"source-cluster".to_vec(),
+            group_id: b"source-root".to_vec(),
+            scope_id: scope.to_vec(),
+            owner_epoch: 3,
+            directory_revision: 5,
+            authority_epoch: 7,
+        }
+    }
+
+    #[test]
+    fn role_registry_reuses_only_the_already_selected_scope() {
+        use RootActorRole::*;
+        let root = binding(ROOT_DIRECTORY_SCOPE);
+        let source = binding(SECURITY_SOURCE_PUBLICATION_SCOPE);
+        let execution = binding(EXECUTION_OWNER_SCOPE);
+        for (role, target, expected) in [
+            (Administrator, &source, &root),
+            (AuthenticationIssuer, &source, &source),
+            (CatalogConfigProvider, &source, &source),
+            (QueryJournalProvider, &execution, &execution),
+        ] {
+            let selected = actor_registry(&role, &root, target, |_| panic!("duplicate route read"));
+            assert_eq!(selected.unwrap().unwrap(), *expected);
+        }
+        for (role, scope) in [(Worker, WORKER_REGISTRY_SCOPE), (Coordinator, COORDINATOR_REGISTRY_SCOPE)] {
+            let mut reads = 0;
+            let selected = actor_registry(&role, &root, &source, |key| {
+                reads += 1;
+                assert_eq!(key, scope);
+                Ok(Ok((binding(key), 13)))
+            });
+            assert_eq!(selected.unwrap().unwrap(), binding(scope));
+            assert_eq!(reads, 1);
+            assert_eq!(
+                actor_registry(&role, &root, &source, |_| Ok(Err(ReadFailure::StaleRoute))).unwrap(),
+                Err(ReadFailure::StaleRoute)
+            );
+            assert!(actor_registry(&role, &root, &source, |_| Err(err("physical route read"))).is_err());
+        }
+    }
 }

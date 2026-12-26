@@ -166,6 +166,12 @@ checks. The local limit is five seconds. The caller's earlier deadline wins.
 Catalog bootstrap and recovery retain their explicit budgets. A failed or
 noncanonical trusted clock makes the ordinary operation unavailable.
 
+A Worker execution proof uses one pinned state view. When the caller's role
+registry is the exact root or target scope already selected, that selection
+also supplies its route and lifecycle. A different registry still requires
+its own lookup. The service checks the original request budget, lease and
+proof expiry again after bounding the encoded reply and before publishing it.
+
 Execution ownership and Worker task proofs share an execution service while
 retaining different authorization rules and message limits. Missing state at
 an observed revision, rejected requests and unavailable authority are distinct.
