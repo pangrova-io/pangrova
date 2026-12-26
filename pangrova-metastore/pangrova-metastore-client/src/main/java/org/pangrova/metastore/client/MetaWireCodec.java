@@ -1,5 +1,6 @@
 package org.pangrova.metastore.client;
 
+import com.google.protobuf.ByteString;
 import com.google.protobuf.Descriptors.FieldDescriptor;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Message;
@@ -9,10 +10,14 @@ import io.grpc.Channel;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.stub.ClientCalls;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.protocol.meta.v1.AnchorInstant;
+import org.pangrova.protocol.meta.v1.ReadRoute;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -20,7 +25,32 @@ import java.util.concurrent.TimeUnit;
 /** The shared strict original Meta generated-message boundary. */
 @org.pangrova.common.api.annotation.Internal
 public final class MetaWireCodec {
+    private static final int NANOS_PER_SECOND = 1_000_000_000;
+
     private MetaWireCodec() {}
+
+    static ReadRoute encodeRoute(MetaRoute route) {
+        return ReadRoute.newBuilder()
+                .setClusterIncarnation(ByteString.copyFrom(route.clusterIncarnation()))
+                .setGroupId(ByteString.copyFrom(route.groupId()))
+                .setScopeId(ByteString.copyFrom(route.scopeId()))
+                .setOwnerEpoch(route.ownerEpoch())
+                .setDirectoryRevision(route.directoryRevision())
+                .setAuthorityEpoch(route.authorityEpoch())
+                .build();
+    }
+
+    static AnchorInstant encodeInstant(Instant instant) {
+        return AnchorInstant.newBuilder().setEpochSecond(instant.getEpochSecond()).setNano(instant.getNano()).build();
+    }
+
+    static Instant decodeInstant(AnchorInstant value) {
+        if (!value.hasEpochSecond() || !value.hasNano()
+                || Integer.compareUnsigned(value.getNano(), NANOS_PER_SECOND) >= 0) {
+            throw new IllegalArgumentException("Invalid instant");
+        }
+        return Instant.ofEpochSecond(value.getEpochSecond(), value.getNano());
+    }
 
     /** One bounded dispatch. The supplied descriptor enforces the method's response limit. */
     static <Q extends Message, S extends Message> S unary(Channel channel, MethodDescriptor<Q, S> method,

@@ -1,13 +1,10 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
-import com.google.protobuf.Message;
-import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
-import io.grpc.stub.ClientCalls;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
@@ -58,7 +55,6 @@ import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Original query journal actions on the single selected authenticated Meta channel. */
@@ -96,7 +92,7 @@ public final class QueryJournalAuthorityClient {
 
     QueryJournalAuthorityClient(Channel channel, MetaRoute route) {
         this.channel = Objects.requireNonNull(channel);
-        this.route = CurrentAnchorReplyCodec.encodeRoute(route);
+        this.route = MetaWireCodec.encodeRoute(route);
         if (!EXECUTION_SCOPE.equals(this.route.getScopeId())) throw new IllegalArgumentException("Wrong journal scope");
     }
 
@@ -105,8 +101,8 @@ public final class QueryJournalAuthorityClient {
             MetaCallDeadline workflow) {
         workflow.limit(deadline);
         long started = System.nanoTime();
-        var response = unary(SELF, ReadCurrentJournalProviderActorRequest.newBuilder().setExecutionRoute(route)
-                .setAbsoluteDeadline(instant(deadline)).build(), workflow);
+        var response = MetaWireCodec.unary(channel, SELF, ReadCurrentJournalProviderActorRequest.newBuilder().setExecutionRoute(route)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build(), MAX_FRAME, workflow);
         if (!response.hasObservation()) throw Status.PERMISSION_DENIED.asRuntimeException();
         return SourceAuthorityActorClient.verifyCurrentObservation(channel, route, ROLE, response.getObservation(),
                 deadline, workflow, started);
@@ -179,7 +175,7 @@ public final class QueryJournalAuthorityClient {
         var request = request(original);
         QueryJournalMutationResponse result;
         try {
-            result = unary(MUTATE, request, workflow);
+            result = MetaWireCodec.unary(channel, MUTATE, request, MAX_FRAME, workflow);
         } catch (StatusRuntimeException uncertain) {
             if (uncertain.getStatus().getCode() != Status.Code.UNAVAILABLE || !receiptOnly(original)) {
                 throw uncertain;
@@ -223,8 +219,8 @@ public final class QueryJournalAuthorityClient {
     /** Separate current status deadline never changes the original immutable mutation. No automatic retry. */
     public ResolutionResult resolve(EncodedJournalIntent original, Instant statusDeadline, MetaCallDeadline workflow) {
         workflow.limit(statusDeadline);
-        var response = unary(RESOLVE, ResolveQueryJournalRequest.newBuilder().setOriginal(request(original))
-                .setStatusDeadline(instant(statusDeadline)).build(), workflow);
+        var response = MetaWireCodec.unary(channel, RESOLVE, ResolveQueryJournalRequest.newBuilder().setOriginal(request(original))
+                .setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).build(), MAX_FRAME, workflow);
         return switch (response.getResultCase()) {
             case RECEIPT -> new Committed(receipt(original, response.getReceipt()));
             case UNAVAILABLE -> unavailable(response.getUnavailable());
@@ -284,7 +280,7 @@ public final class QueryJournalAuthorityClient {
                     || !SourceAuthorityChecks.digestMatches(selector.draftSha256(),
                             observation.getOriginalDraftSha256())
                     || !observation.hasOriginalLiveValidThrough()
-                    || originalDeadline.isAfter(CurrentAnchorReplyCodec.decodeInstant(
+                    || originalDeadline.isAfter(MetaWireCodec.decodeInstant(
                             observation.getOriginalLiveValidThrough()))) {
                 throw invalid();
             }
@@ -308,10 +304,10 @@ public final class QueryJournalAuthorityClient {
         }
         workflow.limit(deadline);
         long started = System.nanoTime();
-        var response = unary(TRANSFER, ReadQueryJournalTransferRequest.newBuilder().setExecutionRoute(route)
+        var response = MetaWireCodec.unary(channel, TRANSFER, ReadQueryJournalTransferRequest.newBuilder().setExecutionRoute(route)
                 .setQueryId(selector.queryId()).setEventId(event(selector.eventId()))
                 .setOriginalDraftSha256(digest(selector.draftSha256()))
-                .setTerminal(terminal).setPurpose(purpose).setAbsoluteDeadline(instant(deadline)).build(), workflow);
+                .setTerminal(terminal).setPurpose(purpose).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build(), MAX_FRAME, workflow);
         if (response.hasUnavailable()) return unavailable(response.getUnavailable());
         if (!response.hasObservation()) throw invalid();
         var value = response.getObservation();
@@ -330,12 +326,12 @@ public final class QueryJournalAuthorityClient {
                 || !value.hasProviderPolicy()) throw invalid();
         Instant observed = SourceAuthorityChecks.requireCut(route, value.getExecutionRoute(), value.getApplied(),
                 value.hasPrimaryRevision(), value.getPrimaryRevision(), value.getObservedAt(), deadline);
-        Instant expiry = CurrentAnchorReplyCodec.decodeInstant(value.getObservationExpiresAt());
+        Instant expiry = MetaWireCodec.decodeInstant(value.getObservationExpiresAt());
         if (!observed.isBefore(expiry) || expiry.isAfter(deadline) || expiry.isAfter(observed.plusSeconds(5))
                 || !Instant.now().isBefore(expiry)) throw invalid();
         boolean live = purpose == QueryJournalTransferPurpose.QUERY_JOURNAL_TRANSFER_LIVE_ORIGINAL_OWNER;
         if (value.hasOriginalLiveValidThrough() != live
-                || (live && expiry.isAfter(CurrentAnchorReplyCodec.decodeInstant(
+                || (live && expiry.isAfter(MetaWireCodec.decodeInstant(
                         value.getOriginalLiveValidThrough())))) {
             throw invalid();
         }
@@ -358,7 +354,7 @@ public final class QueryJournalAuthorityClient {
         if (startedPhase) {
             var actor = new ProviderActor(SourceAuthorityChecks.digest(value.getOriginalStartCertificateSha256()),
                     value.getOriginalStartEnrollmentRevision());
-            var originalDeadline = CurrentAnchorReplyCodec.decodeInstant(value.getOriginalStartDeadline());
+            var originalDeadline = MetaWireCodec.decodeInstant(value.getOriginalStartDeadline());
             if (!SourceAuthorityChecks.digestMatches(
                     QueryJournalIntentCodec.startCommitment(selector, actor, target, terminal, originalDeadline),
                     value.getOriginalStartSha256())) {
@@ -411,7 +407,7 @@ public final class QueryJournalAuthorityClient {
             QueryJournalAuthorityClient dedicatedProvider,
             SourceAuthorityActorClient.VerifiedCurrentActor intendedProvider,
             Instant deadline, MetaCallDeadline workflow) throws IOException {
-        var source = CurrentAnchorReplyCodec.encodeRoute(sourceRoute);
+        var source = MetaWireCodec.encodeRoute(sourceRoute);
         requireSameGroup(source);
         issuer.require(channel, source, ISSUER, workflow);
         if (!route.equals(dedicatedProvider.route)) throw invalid();
@@ -423,8 +419,8 @@ public final class QueryJournalAuthorityClient {
                 .setOriginalIdempotencyKeySha256(digest(originalKeySha256))
                 .setOriginalScopedRequestSha256(digest(originalScopedRequestSha256))
                 .setExpectedJournalProviderCertificateSha256(digest(provider.certificateSha256()))
-                .setAbsoluteDeadline(instant(deadline)).build();
-        var response = unary(ACCEPTANCE, request, workflow);
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build();
+        var response = MetaWireCodec.unary(channel, ACCEPTANCE, request, MAX_FRAME, workflow);
         return switch (response.getResultCase()) {
             case CONDITION -> {
                 var condition = response.getCondition();
@@ -535,7 +531,6 @@ public final class QueryJournalAuthorityClient {
             return remaining;
         }
 
-
         public void requireLive(MetaCallDeadline sameWorkflow) {
             original.requireLive(sameWorkflow);
             if (workflow != sameWorkflow || !expiry.live(Instant.now(), System.nanoTime())) throw invalid();
@@ -554,8 +549,8 @@ public final class QueryJournalAuthorityClient {
         currentProvider.requireSameActor(claim.getIntendedProvider());
         workflow.limit(deadline);
         long started = System.nanoTime();
-        var response = unary(FRAME, ReadQueryJournalAcceptedFrameRequest.newBuilder().setOriginalClaim(claim)
-                .setAbsoluteDeadline(instant(deadline)).build(), workflow);
+        var response = MetaWireCodec.unary(channel, FRAME, ReadQueryJournalAcceptedFrameRequest.newBuilder().setOriginalClaim(claim)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build(), MAX_FRAME, workflow);
         if (response.hasUnavailable()) return unavailable(response.getUnavailable());
         if (!response.hasObservation()) throw invalid();
         var value = response.getObservation();
@@ -570,7 +565,7 @@ public final class QueryJournalAuthorityClient {
         var cap = readExpiry(value.getExecutionRoute(), value.getApplied(), value.hasPrimaryRevision(),
                 value.getPrimaryRevision(), value.getObservedAt(), value.getObservationExpiresAt(),
                 deadline, workflow, started);
-        if (cap.wallExpiry().isAfter(CurrentAnchorReplyCodec.decodeInstant(claim.getExpiresAt()))) throw invalid();
+        if (cap.wallExpiry().isAfter(MetaWireCodec.decodeInstant(claim.getExpiresAt()))) throw invalid();
         requireHorizon(original.record(), value.hasOriginalReplayValidThrough(), value.getOriginalReplayValidThrough(),
                 cap);
         var policy = value.getProviderPolicy();
@@ -585,7 +580,7 @@ public final class QueryJournalAuthorityClient {
             AnchorInstant expiresAt, Instant deadline, MetaCallDeadline workflow, long started) {
         Instant observed = SourceAuthorityChecks.requireCut(route, selectedRoute, applied, hasRevision, revision,
                 observedAt, deadline);
-        Instant expiry = CurrentAnchorReplyCodec.decodeInstant(expiresAt);
+        Instant expiry = MetaWireCodec.decodeInstant(expiresAt);
         if (!observed.isBefore(expiry) || expiry.isAfter(deadline) || expiry.isAfter(observed.plusSeconds(5))
                 || !Instant.now().isBefore(expiry)) throw invalid();
         var cap = SourceAuthorityActorClient.ActorProofExpiry.from(started, observed, expiry, Instant.now(),
@@ -609,7 +604,7 @@ public final class QueryJournalAuthorityClient {
             AnchorInstant horizon, SourceAuthorityActorClient.ActorProofExpiry cap) {
         var expected = record.replayValidThrough();
         if (hasHorizon != expected.isPresent() || (expected.isPresent()
-                && (!CurrentAnchorReplyCodec.decodeInstant(horizon).equals(expected.get())
+                && (!MetaWireCodec.decodeInstant(horizon).equals(expected.get())
                 || cap.wallExpiry().isAfter(expected.get())))) {
             throw invalid();
         }
@@ -632,7 +627,7 @@ public final class QueryJournalAuthorityClient {
     private QueryJournalMutationRequest request(EncodedJournalIntent original) {
         var body = original.canonicalOriginalBody();
         var request = QueryJournalMutationRequest.newBuilder().setRoute(route).setOperationId(original.operationId())
-                .setIntentSha256(original.intentSha256()).setAbsoluteDeadline(instant(original.originalDeadline()));
+                .setIntentSha256(original.intentSha256()).setAbsoluteDeadline(MetaWireCodec.encodeInstant(original.originalDeadline()));
         return switch (original.action()) {
             case 2 -> request.setReserve(JournalReserveIntent.newBuilder().setCanonicalOriginalBody(body)).build();
             case 3 -> request.setStart(JournalStartIntent.newBuilder().setCanonicalOriginalBody(body)).build();
@@ -655,22 +650,13 @@ public final class QueryJournalAuthorityClient {
 
     private static QueryJournalMutationReceipt receipt(EncodedJournalIntent original, QueryJournalMutationReceipt r) {
         if (!r.getOperationId().equals(original.operationId()) || !r.getIntentSha256().equals(original.intentSha256())
-                || !r.hasOriginalDeadline() || !r.getOriginalDeadline().equals(instant(original.originalDeadline()))
+                || !r.hasOriginalDeadline() || !r.getOriginalDeadline().equals(MetaWireCodec.encodeInstant(original.originalDeadline()))
                 || !r.hasAppliedRevision() || r.getAppliedRevision() == 0 || !r.hasProgress()
                 || r.getProgress().getActionValue() != original.action()
                 || !r.getProgress().getQueryId().equals(original.selector().queryId())
                 || !r.getProgress().getEventId().equals(event(original.selector().eventId()))) throw invalid();
         SourceAuthorityChecks.digest(r.getProgress().getPrimarySha256());
         return r;
-    }
-
-    private <Q extends Message, S extends Message> S unary(MethodDescriptor<Q, S> method, Q request,
-            MetaCallDeadline workflow) {
-        if (request.getSerializedSize() > MAX_FRAME) throw new IllegalArgumentException("Journal frame bound");
-        var response = ClientCalls.blockingUnaryCall(channel, method, CallOptions.DEFAULT
-                .withDeadlineAfter(workflow.remainingNanos(), TimeUnit.NANOSECONDS), request);
-        workflow.requireLive();
-        return response;
     }
 
     private static Unavailable unavailable(SourceAuthorityUnavailable value) {
@@ -683,10 +669,6 @@ public final class QueryJournalAuthorityClient {
     private static ByteString event(UUID event) {
         return ByteString.copyFrom(ByteBuffer.allocate(16).putLong(event.getMostSignificantBits())
                 .putLong(event.getLeastSignificantBits()).array());
-    }
-
-    private static AnchorInstant instant(Instant value) {
-        return AnchorInstant.newBuilder().setEpochSecond(value.getEpochSecond()).setNano(value.getNano()).build();
     }
 
     private static RuntimeException invalid() {

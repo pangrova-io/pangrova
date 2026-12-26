@@ -81,7 +81,7 @@ public final class SourcePublicationAuthorityClient {
 
     SourcePublicationAuthorityClient(Channel channel, MetaRoute route) {
         this.channel = Objects.requireNonNull(channel);
-        this.route = CurrentAnchorReplyCodec.encodeRoute(route);
+        this.route = MetaWireCodec.encodeRoute(route);
         if (!SOURCE_SCOPE.equals(this.route.getScopeId())) {
             throw new IllegalArgumentException("Wrong source scope");
         }
@@ -369,13 +369,12 @@ public final class SourcePublicationAuthorityClient {
             taskRequest = Objects.requireNonNull(taskRequest, "taskRequest").clone();
             admissionSeal = Objects.requireNonNull(admissionSeal, "admissionSeal").clone();
             originalWriteBinding = Objects.requireNonNull(originalWriteBinding, "originalWriteBinding").clone();
-            authorizationReceiptSha256 =
-                    Objects.requireNonNull(authorizationReceiptSha256, "authorizationReceiptSha256").clone();
+            authorizationReceiptSha256 = SourceAuthorityChecks.copyDigest(
+                    Objects.requireNonNull(authorizationReceiptSha256, "authorizationReceiptSha256"),
+                    "authorization receipt SHA-256");
             if (taskRequest.length == 0 || taskRequest.length > 16 * 1024 * 1024
                     || originalWriteBinding.length == 0 || originalWriteBinding.length > 16 * 1024 * 1024
-                    || admissionSeal.length == 0 || admissionSeal.length > 64 * 1024
-                    || authorizationReceiptSha256.length != 32
-                    || java.util.Arrays.equals(authorizationReceiptSha256, new byte[32])) {
+                    || admissionSeal.length == 0 || admissionSeal.length > 64 * 1024) {
                 throw new IllegalArgumentException("Original source task registration exceeds its exact frame bounds");
             }
             partitions = List.copyOf(Objects.requireNonNull(partitions, "partitions"));
@@ -385,8 +384,7 @@ public final class SourcePublicationAuthorityClient {
             }
             Partition previous = null;
             for (Partition partition : partitions) {
-                if (partition == null || partition.stage < 0 || partition.partition < 0
-                        || previous != null && previous.compareTo(partition) >= 0) {
+                if (previous != null && previous.compareTo(partition) >= 0) {
                     throw new IllegalArgumentException("Original source task partitions must be sorted and unique");
                 }
                 previous = partition;
@@ -455,7 +453,7 @@ public final class SourcePublicationAuthorityClient {
     private RegisterOriginalSourceTaskRequest registrationRequest(OriginalTaskRegistration original) {
         var builder = RegisterOriginalSourceTaskRequest.newBuilder()
                 .setRoute(route)
-                .setAbsoluteDeadline(CurrentAnchorReplyCodec.encodeInstant(original.absoluteDeadline()))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(original.absoluteDeadline()))
                 .setExecutionId(original.executionId())
                 .setTaskId(original.taskId())
                 .setWorkerId(original.workerId())
@@ -519,7 +517,7 @@ public final class SourcePublicationAuthorityClient {
         if (!receipt.getOperationId().equals(operationId)
                 || receipt.getIntentSha256().size() != 32
                 || !receipt.hasOriginalDeadline()
-                || !receipt.getOriginalDeadline().equals(CurrentAnchorReplyCodec.encodeInstant(deadline))
+                || !receipt.getOriginalDeadline().equals(MetaWireCodec.encodeInstant(deadline))
                 || !receipt.hasAppliedRevision()
                 || Long.compareUnsigned(receipt.getAppliedRevision(), route.getDirectoryRevision()) <= 0
                 || !receipt.hasTaskProgress()
@@ -624,7 +622,7 @@ public final class SourcePublicationAuthorityClient {
         requireOriginal(original);
         workflow.limit(statusDeadline);
         var result = MetaWireCodec.unary(channel, RESOLVE, ResolveSourceAuthorityRequest.newBuilder()
-                .setOriginal(original.request).setStatusDeadline(CurrentAnchorReplyCodec.encodeInstant(statusDeadline)).build(),
+                .setOriginal(original.request).setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).build(),
                 MAX_REQUEST, workflow);
         return switch (result.getResultCase()) {
             case RECEIPT -> new Known(requireReceipt(original, result.getReceipt()));

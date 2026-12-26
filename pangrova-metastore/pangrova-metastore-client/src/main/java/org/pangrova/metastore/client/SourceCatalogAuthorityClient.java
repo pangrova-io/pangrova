@@ -68,7 +68,7 @@ public final class SourceCatalogAuthorityClient {
 
     SourceCatalogAuthorityClient(Channel channel, MetaRoute route) {
         this.channel = Objects.requireNonNull(channel);
-        this.route = CurrentAnchorReplyCodec.encodeRoute(route);
+        this.route = MetaWireCodec.encodeRoute(route);
         if (!SOURCE_SCOPE.equals(this.route.getScopeId())) throw new IllegalArgumentException("Wrong source scope");
     }
 
@@ -174,7 +174,7 @@ public final class SourceCatalogAuthorityClient {
         statusWorkflow.limit(statusDeadline);
         var request = request(original, subject, action, originalDeadline);
         var response = MetaWireCodec.unary(channel, RESOLVE, ResolveSourceAuthorityRequest.newBuilder()
-                .setOriginal(request).setStatusDeadline(CurrentAnchorReplyCodec.encodeInstant(statusDeadline)).build(), MAX_FRAME, statusWorkflow);
+                .setOriginal(request).setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).build(), MAX_FRAME, statusWorkflow);
         return switch (response.getResultCase()) {
             case RECEIPT -> new Committed(requireReceipt(request, original, action, response.getReceipt()));
             case MISSING -> new Missing(SourceAuthorityChecks.requireMissing(request, statusDeadline, response.getMissing()));
@@ -233,7 +233,7 @@ public final class SourceCatalogAuthorityClient {
         }
         var request = request(original, subject, action, originalDeadline);
         var response = MetaWireCodec.unary(channel, READ, ReadCatalogConfigTransferRequest.newBuilder()
-                .setOriginal(request).setStatusDeadline(CurrentAnchorReplyCodec.encodeInstant(statusDeadline)).setPurpose(purpose).build(),
+                .setOriginal(request).setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).setPurpose(purpose).build(),
                 MAX_FRAME, workflow);
         if (response.hasUnavailable()) return unavailable(response.getUnavailable());
         if (!response.hasObservation()) throw invalid("Missing original catalog transfer observation");
@@ -260,7 +260,7 @@ public final class SourceCatalogAuthorityClient {
         }
         workflow.limit(absoluteDeadline);
         var builder = ReadSourceCatalogAclRequest.newBuilder().setRoute(route).setTenant(tenant)
-                .setPrincipal(principal).setAbsoluteDeadline(CurrentAnchorReplyCodec.encodeInstant(absoluteDeadline));
+                .setPrincipal(principal).setAbsoluteDeadline(MetaWireCodec.encodeInstant(absoluteDeadline));
         if (check.isPresent()) {
             var selected = check.orElseThrow();
             builder.setPrivilege(protoPrivilege(selected.privilege())).setCatalog(selected.catalog());
@@ -281,7 +281,7 @@ public final class SourceCatalogAuthorityClient {
         }
         Instant observed = SourceAuthorityChecks.requireReadCut(route, value.getRoute(),
                 value.getApplied(), value.getObservedAt(), absoluteDeadline);
-        Instant expires = CurrentAnchorReplyCodec.decodeInstant(value.getObservationExpiresAt());
+        Instant expires = MetaWireCodec.decodeInstant(value.getObservationExpiresAt());
         if (!observed.isBefore(expires) || expires.isAfter(absoluteDeadline)
                 || expires.isAfter(observed.plusSeconds(5)) || !Instant.now().isBefore(expires)) {
             throw invalid("Invalid effective catalog ACL observation lifetime");
@@ -321,7 +321,7 @@ public final class SourceCatalogAuthorityClient {
         }
         workflow.limit(absoluteDeadline);
         var builder = ReadSourceCatalogAclRequest.newBuilder().setRoute(route).setPrincipal(principal)
-                .setAbsoluteDeadline(CurrentAnchorReplyCodec.encodeInstant(absoluteDeadline));
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(absoluteDeadline));
         if (tenant.isPresent()) {
             builder.setTenant(tenant.orElseThrow());
         } else {
@@ -350,7 +350,7 @@ public final class SourceCatalogAuthorityClient {
         }
         Instant observed = SourceAuthorityChecks.requireReadCut(route, value.getRoute(),
                 value.getApplied(), value.getObservedAt(), absoluteDeadline);
-        Instant expires = CurrentAnchorReplyCodec.decodeInstant(value.getObservationExpiresAt());
+        Instant expires = MetaWireCodec.decodeInstant(value.getObservationExpiresAt());
         if (!observed.isBefore(expires) || expires.isAfter(absoluteDeadline)
                 || expires.isAfter(observed.plusSeconds(5)) || !Instant.now().isBefore(expires)) {
             throw invalid("Invalid effective catalog ACL observation lifetime");

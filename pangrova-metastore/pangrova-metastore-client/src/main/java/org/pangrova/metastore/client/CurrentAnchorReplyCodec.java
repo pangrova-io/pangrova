@@ -1,14 +1,11 @@
 package org.pangrova.metastore.client;
 
-import com.google.protobuf.ByteString;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.api.MetaRoute;
-import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CurrentAnchorObservation;
 import org.pangrova.protocol.meta.v1.CurrentExecutionAnchor;
 import org.pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorRequest;
 import org.pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorResponse;
-import org.pangrova.protocol.meta.v1.ReadRoute;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -21,7 +18,6 @@ final class CurrentAnchorReplyCodec {
     private static final int MAX_EXECUTION_ID_CHARACTERS = 128;
     private static final int MAX_OWNER_ID_CHARACTERS = 128;
     private static final int MAX_INCARNATION_CHARACTERS = 64;
-    private static final int NANOS_PER_SECOND = 1_000_000_000;
 
     private CurrentAnchorReplyCodec() {}
 
@@ -29,9 +25,9 @@ final class CurrentAnchorReplyCodec {
             MetaRoute route, String executionId, Instant deadline, OptionalLong minimumRevision) {
         requireId(executionId, MAX_EXECUTION_ID_CHARACTERS);
         var builder = ReadCurrentExecutionAnchorRequest.newBuilder()
-                .setRoute(encodeRoute(route))
+                .setRoute(MetaWireCodec.encodeRoute(route))
                 .setExecutionId(executionId)
-                .setAbsoluteDeadline(encodeInstant(deadline));
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline));
         if (minimumRevision.isPresent()) {
             if (minimumRevision.getAsLong() == 0) {
                 throw new IllegalArgumentException("A prior verified revision must be nonzero");
@@ -47,29 +43,6 @@ final class CurrentAnchorReplyCodec {
                 || id.getBytes(StandardCharsets.UTF_8).length > MAX_ID_UTF8_BYTES) {
             throw new IllegalArgumentException("Invalid original identifier");
         }
-    }
-
-    static ReadRoute encodeRoute(MetaRoute route) {
-        return ReadRoute.newBuilder()
-                .setClusterIncarnation(ByteString.copyFrom(route.clusterIncarnation()))
-                .setGroupId(ByteString.copyFrom(route.groupId()))
-                .setScopeId(ByteString.copyFrom(route.scopeId()))
-                .setOwnerEpoch(route.ownerEpoch())
-                .setDirectoryRevision(route.directoryRevision())
-                .setAuthorityEpoch(route.authorityEpoch())
-                .build();
-    }
-
-    static AnchorInstant encodeInstant(Instant instant) {
-        return AnchorInstant.newBuilder().setEpochSecond(instant.getEpochSecond()).setNano(instant.getNano()).build();
-    }
-
-    static Instant decodeInstant(AnchorInstant value) {
-        if (!value.hasEpochSecond() || !value.hasNano()
-                || Integer.compareUnsigned(value.getNano(), NANOS_PER_SECOND) >= 0) {
-            throw new IllegalArgumentException("Invalid instant");
-        }
-        return Instant.ofEpochSecond(value.getEpochSecond(), value.getNano());
     }
 
     static final int MAX_WIRE_BYTES = 16_384;
@@ -92,8 +65,8 @@ final class CurrentAnchorReplyCodec {
                 || !observation.hasObservedAt()) {
             throw new IllegalStateException("Meta observation does not match the exact request");
         }
-        Instant observedAt = decodeInstant(observation.getObservedAt());
-        if (!observedAt.isBefore(decodeInstant(request.getAbsoluteDeadline()))) {
+        Instant observedAt = MetaWireCodec.decodeInstant(observation.getObservedAt());
+        if (!observedAt.isBefore(MetaWireCodec.decodeInstant(request.getAbsoluteDeadline()))) {
             throw new IllegalStateException("Meta observation exceeded the request deadline");
         }
         return switch (observation.getValueCase()) {
@@ -108,7 +81,7 @@ final class CurrentAnchorReplyCodec {
                 requireId(live.getOwnerIncarnation(), MAX_INCARNATION_CHARACTERS);
                 ExecutionAnchor anchor = new ExecutionAnchor(live.getExecutionId(), live.getOwnerId(),
                         live.getOwnerIncarnation(), live.getFencingToken(),
-                        decodeInstant(live.getAcquiredAt()), decodeInstant(live.getExpiresAt()));
+                        MetaWireCodec.decodeInstant(live.getAcquiredAt()), MetaWireCodec.decodeInstant(live.getExpiresAt()));
                 if (anchor.acquiredAt().isAfter(observedAt) || !anchor.expiresAt().isAfter(observedAt)) {
                     throw new IllegalStateException("Meta observation cannot contain a non-live anchor");
                 }

@@ -10,12 +10,47 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /** Cross-language canonical artifacts accepted by the production Rust MetaServer. */
 final class SourceBootstrapCodecTest {
     private static byte[] fill(int value) { byte[] out = new byte[32]; java.util.Arrays.fill(out, (byte) value); return out; }
     private static String hex(byte[] value) { return HexFormat.of().formatHex(value); }
     private static byte[] bytes(String value) { return value.getBytes(StandardCharsets.UTF_8); }
+
+    @Test
+    void signerAndRecoveryCommitmentsOwnAllDigestBytes() {
+        var route = new MetaRoute(bytes("cluster"), bytes("root"),
+                SourceBootstrapCodec.SOURCE_SCOPE.toByteArray(), 1, 9, 1);
+        byte[] input = fill(17);
+        var pending = new SourceBootstrapCodec.Pending(route,
+                new SourceBootstrapCodec.LogId(1, 0, 9), new SourceBootstrapCodec.LogId(1, 0, 1), input);
+        var manifest = new SourceBootstrapCodec.ManifestRef(1, input, "private/source.pb", "v1", 1, input);
+        var authority = new SourceBootstrapCodec.InitialAuthority(
+                manifest, input, input, 3, 431, 1, 87, 91, 16, 65536, 1);
+        var frame = new SourceBootstrapCodec.FramePolicy(1, input, "private/frame", 15);
+        var config = new SourceBootstrapCodec.CatalogConfigPolicy(1, input, "private/config");
+        var policy = new SourceBootstrapCodec.SourcePolicy(64, 1048576, 128, 64, 262144, frame, config,
+                input, input, input, input, authority);
+        byte[] expectedPolicy = policy.commitment();
+        byte[] expectedPending = pending.encode();
+
+        input[0] = 0;
+        for (byte[] digest : List.of(pending.groupDescriptorSha256(), manifest.scopeSha256(),
+                manifest.contentSha256(), authority.semanticRosterSha256(), authority.originAuthoritySha256(),
+                frame.scopeSha256(), config.scopeSha256(), policy.nativeReleaseSignerSha256(),
+                policy.frameProviderSignerSha256(), policy.bootstrapAuthoritySignerSha256(),
+                policy.catalogConfigSignerSha256())) {
+            assertArrayEquals(fill(17), digest);
+            digest[0] = 0;
+        }
+        assertArrayEquals(expectedPolicy, policy.commitment());
+        assertArrayEquals(expectedPending, pending.encode());
+        for (byte[] invalid : List.of(new byte[31], new byte[32], new byte[33])) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> new SourceBootstrapCodec.FramePolicy(1, invalid, "private/frame", 15));
+        }
+    }
 
     @Test
     void canonicalSourceBootstrapArtifactsMatchRustGolden() {
@@ -61,6 +96,19 @@ final class SourceBootstrapCodecTest {
         assertEquals("0035000000000000000000400000000000000009000000ac00156a6176612d727573742d696e7465726f702d7631370004726f6f74002573797374656d2f73656375726974792d736f757263652d7075626c69636174696f6e2f76310000000000000001000000000000000900000000000000010000000000000001000000000000000000000000000000090000000000000001000000000000000000000000000000010a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a3cd771894fc8bb054173a10a255a0a82be078c433513d8a45fa19ed4c556fc31",
                 hex(pending.encode()));
         byte[] pageBody = SourceBootstrapCodec.pageSignedBody(pending, policy, authority, 0, rows);
+        var independent = new SourceBootstrapCodec.InitialAuthority(
+                new SourceBootstrapCodec.ManifestRef(1, fill(17), "private/import/fixture/source.pb",
+                        "fixture-v1", 1, summary.hash()),
+                summary.hash(), fill(18), 3, 431, 1, 87, 91, 16, 65536, 1);
+        assertArrayEquals(pageBody, SourceBootstrapCodec.pageSignedBody(pending, policy, independent, 0, rows));
+        assertArrayEquals(SourceBootstrapCodec.evidenceSignedBody(pending, pending.created(), policy, authority),
+                SourceBootstrapCodec.evidenceSignedBody(pending, pending.created(), policy, independent));
+        var changedOrigin = new SourceBootstrapCodec.InitialAuthority(
+                authority.manifest(), summary.hash(), fill(19), 3, 431, 1, 87, 91, 16, 65536, 1);
+        assertThrows(IllegalArgumentException.class,
+                () -> SourceBootstrapCodec.pageSignedBody(pending, policy, changedOrigin, 0, rows));
+        assertThrows(IllegalArgumentException.class,
+                () -> SourceBootstrapCodec.evidenceSignedBody(pending, pending.created(), policy, changedOrigin));
         assertEquals("50414e47524f56412d4d4554412d4f524947494e414c2d534f555243452d424f4f5453545241502d504147452d56313700",
                 hex(java.util.Arrays.copyOf(pageBody, 49)));
         assertEquals("b862ac12c3d7fb34709a94e10356300ad11375cfc4a4355778280fafde4395c4",

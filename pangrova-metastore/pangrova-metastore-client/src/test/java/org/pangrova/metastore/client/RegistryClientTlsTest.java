@@ -95,7 +95,7 @@ final class RegistryClientTlsTest {
     @TempDir Path temporary;
     private static final ByteString SCOPE = ByteString.copyFromUtf8("system/worker-registry/v1");
     private static final MetaRoute ROUTE = new MetaRoute(new byte[]{1}, new byte[]{2}, SCOPE.toByteArray(), 1, 1, 1);
-    private static final ReadRoute WIRE_ROUTE = CurrentAnchorReplyCodec.encodeRoute(ROUTE);
+    private static final ReadRoute WIRE_ROUTE = MetaWireCodec.encodeRoute(ROUTE);
     private static final ByteString DIGEST = ByteString.copyFrom(new byte[32]);
 
     private static AnchorInstant at(Instant t) {

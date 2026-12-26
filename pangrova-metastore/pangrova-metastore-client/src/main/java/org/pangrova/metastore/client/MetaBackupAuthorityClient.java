@@ -72,7 +72,7 @@ public final class MetaBackupAuthorityClient {
                 || !java.util.UUID.fromString(processIncarnation).toString().equals(processIncarnation)) {
             throw new IllegalArgumentException("Invalid actual provider process identity");
         }
-        this.route = CurrentAnchorReplyCodec.encodeRoute(route);
+        this.route = MetaWireCodec.encodeRoute(route);
         if (!ByteString.copyFromUtf8("system/root-directory/v1").equals(this.route.getScopeId())) {
             throw new IllegalArgumentException("Backup provider requires the canonical root scope");
         }
@@ -350,7 +350,7 @@ public final class MetaBackupAuthorityClient {
             case OPERATION_NOT_SET -> throw new IllegalArgumentException("Missing exact backup operation");
         };
         deadline.limit(absolute);
-        return requireObservation(request, unary(READ, request, deadline, MAX_FRAME), absolute, deadline);
+        return requireObservation(request, MetaWireCodec.unary(channel, READ, request, MAX_FRAME, deadline), absolute, deadline);
     }
 
     private void requireBackupClaim(MetaBackupSlotClaim claim) {
@@ -439,7 +439,7 @@ public final class MetaBackupAuthorityClient {
         MetaWireCodec.requireKnown(request);
         Instant absolute = instant(request.getStarted().getClaim().getAbsoluteDeadline());
         deadline.limit(absolute);
-        var result = unary(ADMIT, request, deadline, MAX_FRAME);
+        var result = MetaWireCodec.unary(channel, ADMIT, request, MAX_FRAME, deadline);
         requireProcess(result.getProviderLogicalId(), result.getProviderProcessIncarnation());
         var admission = result.getAdmission();
         if (!result.hasStarted() || !result.getStarted().equals(request.getStarted())
@@ -502,7 +502,7 @@ public final class MetaBackupAuthorityClient {
             absolute = instant(reconcile.getAbsoluteDeadline());
         }
         deadline.limit(absolute);
-        var response = unary(COVERAGE_READ, request, deadline, MAX_FRAME);
+        var response = MetaWireCodec.unary(channel, COVERAGE_READ, request, MAX_FRAME, deadline);
         requireProcess(response.getProviderLogicalId(), response.getProviderProcessIncarnation());
         if (!response.hasRequest() || !response.getRequest().equals(request) || !response.hasObservedApplied()
                 || !response.hasExpiresAt()) throw invalid("Coverage authority exact observation differs");
@@ -560,7 +560,7 @@ public final class MetaBackupAuthorityClient {
         }
         var absolute = instant(start.getAbsoluteDeadline());
         deadline.limit(absolute);
-        var response = unary(COVERAGE_ADMIT, request, deadline, MAX_FRAME);
+        var response = MetaWireCodec.unary(channel, COVERAGE_ADMIT, request, MAX_FRAME, deadline);
         requireProcess(response.getProviderLogicalId(), response.getProviderProcessIncarnation());
         if (!response.hasOriginalStart() || !response.getOriginalStart().equals(start)
                 || !response.hasAdmission() || !response.hasExpiresAt()) {
@@ -618,17 +618,6 @@ public final class MetaBackupAuthorityClient {
         }
     }
 
-    private <Q extends com.google.protobuf.Message, S extends com.google.protobuf.Message> S unary(
-            MethodDescriptor<Q, S> method, Q request, MetaCallDeadline deadline, int frameBound) {
-        if (request.getSerializedSize() > frameBound) {
-            throw new IllegalArgumentException("Backup authority frame bound");
-        }
-        var response = ClientCalls.blockingUnaryCall(channel, method, CallOptions.DEFAULT
-                .withDeadlineAfter(deadline.remainingNanos(), TimeUnit.NANOSECONDS), request);
-        deadline.requireLive();
-        return response;
-    }
-
     private void requireProcess(String logical, String incarnation) {
         if (!logicalId.equals(logical) || !processIncarnation.equals(incarnation)) {
             throw invalid("Current root enrollment does not name this actual provider process");
@@ -640,7 +629,7 @@ public final class MetaBackupAuthorityClient {
     }
 
     private static Instant instant(AnchorInstant value) {
-        return CurrentAnchorReplyCodec.decodeInstant(value);
+        return MetaWireCodec.decodeInstant(value);
     }
 
     private static void requireDigest(ByteString value) {

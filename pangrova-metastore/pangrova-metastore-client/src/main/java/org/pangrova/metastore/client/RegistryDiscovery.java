@@ -1,7 +1,6 @@
 package org.pangrova.metastore.client;
 
 import org.pangrova.metastore.api.MetaRoute;
-import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.GetWorkerRequest;
 import org.pangrova.protocol.meta.v1.ListWorkersRequest;
 import org.pangrova.protocol.meta.v1.RaftLogId;
@@ -87,7 +86,7 @@ public final class RegistryDiscovery implements AutoCloseable {
         enter();
         invalidateSelectedViews();
         try (RegistryListSession session = client.listWorkers(route, ListWorkersRequest.newBuilder()
-                .setRoute(CurrentAnchorReplyCodec.encodeRoute(route)).setAbsoluteDeadline(at(deadline))
+                .setRoute(MetaWireCodec.encodeRoute(route)).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
                 .setMaxMembers(pageMembers).setMaxResponseBytes(pageBytes)
                 .setFresh(StartWorkerList.newBuilder()).build(),
                 maxRoster)) {
@@ -132,8 +131,8 @@ public final class RegistryDiscovery implements AutoCloseable {
         try {
             Cursor initial = selected().orElseThrow(() -> new IllegalStateException("Registry resync required"))
                     .cursor();
-            var request = WatchWorkersRequest.newBuilder().setRoute(CurrentAnchorReplyCodec.encodeRoute(route))
-                    .setAbsoluteDeadline(at(deadline)).setCursor(wireCursor(initial))
+            var request = WatchWorkersRequest.newBuilder().setRoute(MetaWireCodec.encodeRoute(route))
+                    .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).setCursor(wireCursor(initial))
                     .setMaxEvents(pageMembers).setMaxResponseBytes(pageBytes).build();
             try (RegistryWatchSession session = client.watchWorkers(route, request)) {
                 attach(session);
@@ -189,9 +188,9 @@ public final class RegistryDiscovery implements AutoCloseable {
             if (closed) throw new IllegalStateException("Registry discovery closed");
         }
         var request = GetWorkerRequest.newBuilder()
-                .setRoute(CurrentAnchorReplyCodec.encodeRoute(route))
+                .setRoute(MetaWireCodec.encodeRoute(route))
                 .setWorkerId(id).setExpected(expected)
-                .setAbsoluteDeadline(at(deadline));
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline));
         if (minimumApplied != null) request.setMinimumApplied(wireLog(minimumApplied));
         return client.getWorker(route, request.build());
     }
@@ -202,8 +201,8 @@ public final class RegistryDiscovery implements AutoCloseable {
             requireOpen();
         }
         return client.getWorker(route, GetWorkerRequest.newBuilder()
-                .setRoute(CurrentAnchorReplyCodec.encodeRoute(route)).setWorkerId(workerId)
-                .setAbsoluteDeadline(at(deadline)).build());
+                .setRoute(MetaWireCodec.encodeRoute(route)).setWorkerId(workerId)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build());
     }
 
     /** Internal Coordinator receiver: same authenticated selected channel, no separately selected certificate map. */
@@ -232,8 +231,8 @@ public final class RegistryDiscovery implements AutoCloseable {
         try {
             var result = client.verifyWorkerTelemetryPeer(route,
                     org.pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerRequest.newBuilder()
-                            .setRoute(CurrentAnchorReplyCodec.encodeRoute(route)).setOriginalLeafSha256(originalLeaf)
-                            .setExpected(expected).setAbsoluteDeadline(at(deadline)).build());
+                            .setRoute(MetaWireCodec.encodeRoute(route)).setOriginalLeafSha256(originalLeaf)
+                            .setExpected(expected).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build());
             if (result instanceof WorkerTelemetryVerification.Unavailable unavailable) {
                 var status = unavailable.reason().getReason()
                         == org.pangrova.protocol.meta.v1.WorkerUnavailable.Reason.PERMISSION_DENIED
@@ -272,8 +271,8 @@ public final class RegistryDiscovery implements AutoCloseable {
             if (selected().isEmpty()) return Optional.empty();
         }
         var response = client.readWorkerSoftTelemetry(route, ReadWorkerSoftTelemetryRequest.newBuilder()
-                .setRoute(CurrentAnchorReplyCodec.encodeRoute(route)).setWorkerId(member.workerId())
-                .setAbsoluteDeadline(at(deadline)).build());
+                .setRoute(MetaWireCodec.encodeRoute(route)).setWorkerId(member.workerId())
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build());
         if (response.hasUnavailable() || response.hasAbsent()) return Optional.empty();
         var observation = response.getObservation();
         synchronized (this) {
@@ -324,8 +323,8 @@ public final class RegistryDiscovery implements AutoCloseable {
             requireOpen();
         }
         var request = org.pangrova.protocol.meta.v1.VerifyWorkerPrivatePeerRequest.newBuilder()
-                .setRoute(CurrentAnchorReplyCodec.encodeRoute(route)).setOriginalLeafSha256(originalLeaf)
-                .setPurpose(purpose).setAbsoluteDeadline(at(deadline));
+                .setRoute(MetaWireCodec.encodeRoute(route)).setOriginalLeafSha256(originalLeaf)
+                .setPurpose(purpose).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline));
         expected.ifPresent(request::setExpected);
         var verified = client.verifyWorkerPrivatePeer(route, coordinator, request.build());
         synchronized (this) {
@@ -336,9 +335,9 @@ public final class RegistryDiscovery implements AutoCloseable {
 
     private Member reopen(WorkerLease expected, WorkerReadCut minimum, Instant deadline) {
         var response = client.getWorker(route, GetWorkerRequest.newBuilder()
-                .setRoute(CurrentAnchorReplyCodec.encodeRoute(route))
+                .setRoute(MetaWireCodec.encodeRoute(route))
                 .setWorkerId(expected.getFence().getIdentity().getWorkerId()).setExpected(expected.getFence())
-                .setMinimumApplied(minimum.getApplied()).setAbsoluteDeadline(at(deadline)).build());
+                .setMinimumApplied(minimum.getApplied()).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build());
         if (!response.hasObservation() || !response.getObservation().hasMember()) {
             throw new IllegalStateException("exact Watch static record no longer available");
         }
@@ -374,13 +373,13 @@ public final class RegistryDiscovery implements AutoCloseable {
         };
         return new Lease(fence(value.getFence()), value.getRevision(), value.getRegistrationRevision(),
                 value.getRegistrationRecordSha256(), lifecycle,
-                CurrentAnchorReplyCodec.decodeInstant(value.getCommittedExpiresAt()));
+                MetaWireCodec.decodeInstant(value.getCommittedExpiresAt()));
     }
 
     private static Cut cut(WorkerReadCut value) {
         return new Cut(route(value.getRoute()), value.getGeneration(), value.getActivationVersion(),
-                log(value.getApplied()), CurrentAnchorReplyCodec.decodeInstant(value.getObservedAt()),
-                CurrentAnchorReplyCodec.decodeInstant(value.getExpiresAt()));
+                log(value.getApplied()), MetaWireCodec.decodeInstant(value.getObservedAt()),
+                MetaWireCodec.decodeInstant(value.getExpiresAt()));
     }
 
     private static Cursor cursor(WorkerWatchCursor value) {
@@ -417,10 +416,6 @@ public final class RegistryDiscovery implements AutoCloseable {
     private static Position position(WorkerWatchPosition value) {
         return new Position(value.getSequence(), log(value.getProducingLog()));
     }
-    private static AnchorInstant at(Instant value) {
-        return AnchorInstant.newBuilder().setEpochSecond(value.getEpochSecond()).setNano(value.getNano()).build();
-    }
-
     private void enter() {
         synchronized (this) {
             if (closed || !busy.compareAndSet(false, true)) {

@@ -483,7 +483,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     assertTrue(response.hasPage(), "List page expected: " + response);
                     var page = response.getPage();
                     assertTrue(page.getMembersCount() <= 1);
-                    assertEquals(CurrentAnchorReplyCodec.encodeRoute(workerRoute), page.getCut().getRoute());
+                    assertEquals(MetaWireCodec.encodeRoute(workerRoute), page.getCut().getRoute());
                     pageApplied.add(page.getCut().getApplied().getIndex());
                     for (WorkerMemberObservation member : page.getMembersList()) {
                         listed.add(member.getRegistration().getIdentity().getWorkerId());
@@ -512,19 +512,19 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             assertTrue(deniedList.hasUnavailable());
             assertEquals(WorkerUnavailable.Reason.PERMISSION_DENIED, deniedList.getUnavailable().getReason());
             var deniedPoint = alphaClient.getWorker(workerRoute, GetWorkerRequest.newBuilder()
-                    .setRoute(CurrentAnchorReplyCodec.encodeRoute(workerRoute)).setWorkerId("worker-beta")
+                    .setRoute(MetaWireCodec.encodeRoute(workerRoute)).setWorkerId("worker-beta")
                     .setAbsoluteDeadline(at(deadline(10))).build());
             assertTrue(deniedPoint.hasUnavailable());
             assertEquals(WorkerUnavailable.Reason.PERMISSION_DENIED, deniedPoint.getUnavailable().getReason());
             // Foreign admission-domain Worker with the same logical id cannot read the member row.
             var foreignSelf = foreignClient.getWorker(workerRoute, GetWorkerRequest.newBuilder()
-                    .setRoute(CurrentAnchorReplyCodec.encodeRoute(workerRoute)).setWorkerId("worker-alpha")
+                    .setRoute(MetaWireCodec.encodeRoute(workerRoute)).setWorkerId("worker-alpha")
                     .setAbsoluteDeadline(at(deadline(10))).build());
             assertTrue(foreignSelf.hasUnavailable());
             assertEquals(WorkerUnavailable.Reason.PERMISSION_DENIED, foreignSelf.getUnavailable().getReason());
             // Exact Worker self-read succeeds for its own live member without granting List/Watch.
             var exactSelf = alphaClient.getWorker(workerRoute, GetWorkerRequest.newBuilder()
-                    .setRoute(CurrentAnchorReplyCodec.encodeRoute(workerRoute)).setWorkerId("worker-alpha")
+                    .setRoute(MetaWireCodec.encodeRoute(workerRoute)).setWorkerId("worker-alpha")
                     .setAbsoluteDeadline(at(deadline(10))).build());
             assertTrue(exactSelf.hasObservation() && exactSelf.getObservation().hasMember());
             var selfMember = exactSelf.getObservation().getMember();
@@ -620,7 +620,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             assertTrue(stalePoint.hasObservation() && stalePoint.getObservation().hasFenced(),
                     "stale expected fence must reselect Fenced: " + stalePoint);
             WorkerMutationRequest staleDraft = WorkerMutationRequest.newBuilder()
-                    .setRoute(CurrentAnchorReplyCodec.encodeRoute(workerRoute))
+                    .setRoute(MetaWireCodec.encodeRoute(workerRoute))
                     .setOperationId(ByteString.copyFromUtf8(UUID.randomUUID().toString()))
                     .setAbsoluteDeadline(at(deadline(10)))
                     .setRenew(RenewWorker.newBuilder().setExpected(staleFence).setLeaseMillis(180_000)).build();
@@ -665,7 +665,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             var epsilon = workerSession(epsilonClient, workerRoute, "worker-epsilon", DOMAIN, epsilonInc,
                     Duration.ofMillis(500), inventory, true);
             var epsilonLease = epsilon.current().orElseThrow();
-            Instant epsilonExpiry = CurrentAnchorReplyCodec.decodeInstant(epsilonLease.getCommittedExpiresAt());
+            Instant epsilonExpiry = MetaWireCodec.decodeInstant(epsilonLease.getCommittedExpiresAt());
             long remainingNanos = Duration.between(Instant.now(), epsilonExpiry).toNanos();
             assertTrue(remainingNanos > 0, "short Worker lease must still be live after MarkReady");
             var expiryTimer = new CountDownLatch(1);
@@ -676,7 +676,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             assertTrue(expiredPoint.hasObservation() && expiredPoint.getObservation().hasFenced(),
                     "expired lease must reselect Fenced: " + expiredPoint);
             WorkerMutationRequest expiredDraft = WorkerMutationRequest.newBuilder()
-                    .setRoute(CurrentAnchorReplyCodec.encodeRoute(workerRoute))
+                    .setRoute(MetaWireCodec.encodeRoute(workerRoute))
                     .setOperationId(ByteString.copyFromUtf8(UUID.randomUUID().toString()))
                     .setAbsoluteDeadline(at(deadline(10)))
                     .setRenew(RenewWorker.newBuilder().setExpected(epsilonLease.getFence())
@@ -745,7 +745,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
     }
 
     private static ListWorkersResponse listOnce(MetaClient client, MetaRoute route, Instant deadline) {
-        var request = ListWorkersRequest.newBuilder().setRoute(CurrentAnchorReplyCodec.encodeRoute(route))
+        var request = ListWorkersRequest.newBuilder().setRoute(MetaWireCodec.encodeRoute(route))
                 .setAbsoluteDeadline(at(deadline)).setMaxMembers(1).setMaxResponseBytes(MAX_PAGE_BYTES)
                 .setFresh(StartWorkerList.getDefaultInstance()).build();
         try (RegistryListSession session = client.listWorkers(route, request, 16)) {
@@ -754,21 +754,21 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
     }
 
     private static ListWorkersRequest freshList(MetaRoute route, Instant deadline, int maxMembers) {
-        return ListWorkersRequest.newBuilder().setRoute(CurrentAnchorReplyCodec.encodeRoute(route))
+        return ListWorkersRequest.newBuilder().setRoute(MetaWireCodec.encodeRoute(route))
                 .setAbsoluteDeadline(at(deadline)).setMaxMembers(maxMembers).setMaxResponseBytes(MAX_PAGE_BYTES)
                 .setFresh(StartWorkerList.getDefaultInstance()).build();
     }
 
     private static WatchWorkersRequest watchRequest(MetaRoute route, Instant deadline, WorkerWatchCursor cursor,
             int maxEvents) {
-        return WatchWorkersRequest.newBuilder().setRoute(CurrentAnchorReplyCodec.encodeRoute(route))
+        return WatchWorkersRequest.newBuilder().setRoute(MetaWireCodec.encodeRoute(route))
                 .setAbsoluteDeadline(at(deadline)).setCursor(cursor).setMaxEvents(maxEvents)
                 .setMaxResponseBytes(MAX_PAGE_BYTES).build();
     }
 
     private static WorkerWatchCursor toWireCursor(Cursor cursor) {
         var builder = WorkerWatchCursor.newBuilder()
-                .setRoute(CurrentAnchorReplyCodec.encodeRoute(new MetaRoute(cursor.route().cluster().toByteArray(),
+                .setRoute(MetaWireCodec.encodeRoute(new MetaRoute(cursor.route().cluster().toByteArray(),
                         cursor.route().group().toByteArray(), cursor.route().scope().toByteArray(),
                         cursor.route().ownerEpoch(), cursor.route().directoryRevision(),
                         cursor.route().authorityEpoch())))

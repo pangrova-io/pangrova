@@ -117,7 +117,7 @@ final class WorkerRegistryIntentCodec {
     }
 
     private static void writeInstant(DataOutputStream out, AnchorInstant value) throws IOException {
-        CurrentAnchorReplyCodec.decodeInstant(value);
+        MetaWireCodec.decodeInstant(value);
         out.writeLong(value.getEpochSecond());
         out.writeInt(value.getNano());
     }

@@ -3,13 +3,10 @@ package org.pangrova.metastore.client;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.CodedOutputStream;
 import com.google.protobuf.Message;
-import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.MethodDescriptor;
-import io.grpc.stub.ClientCalls;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
-import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CurrentExecutionAnchor;
 import org.pangrova.protocol.meta.v1.CurrentRootRecoveryActor;
 import org.pangrova.protocol.meta.v1.ProvisionRootScope;
@@ -57,7 +54,6 @@ import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
 import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
@@ -197,7 +193,7 @@ public final class RootRecoveryAuthorityClient {
             long administratorEnrollmentRevision) {
         this.selected = Objects.requireNonNull(selected);
         this.expectedRoute = Objects.requireNonNull(route);
-        this.route = CurrentAnchorReplyCodec.encodeRoute(route);
+        this.route = MetaWireCodec.encodeRoute(route);
         if (!ROOT_SCOPE.equals(this.route.getScopeId())) {
             throw new IllegalArgumentException("Root recovery control requires the root directory scope");
         }
@@ -298,9 +294,9 @@ public final class RootRecoveryAuthorityClient {
         Instant chosen = deadline.truncatedTo(ChronoUnit.MICROS);
         Instant expiry = requireFuture(expiresAt, chosen, "role expiry");
         var change = RootSnapshotRoleChange.newBuilder()
-                .setTargetRoute(CurrentAnchorReplyCodec.encodeRoute(Objects.requireNonNull(targetRoute, "targetRoute")))
+                .setTargetRoute(MetaWireCodec.encodeRoute(Objects.requireNonNull(targetRoute, "targetRoute")))
                 .setIssue(RootSnapshotRoleIssue.newBuilder().setAnchor(anchor.wire())
-                        .setCapabilities(capabilities).setExpiresAt(at(expiry)));
+                        .setCapabilities(capabilities).setExpiresAt(MetaWireCodec.encodeInstant(expiry)));
         if (expectedRoleSha256 != null && expectedRoleSha256.length != 0) {
             requireDigest(expectedRoleSha256, "expected role SHA-256");
             change.setExpectedRoleSha256(ByteString.copyFrom(expectedRoleSha256));
@@ -317,9 +313,9 @@ public final class RootRecoveryAuthorityClient {
         Instant chosen = deadline.truncatedTo(ChronoUnit.MICROS);
         Instant expiry = requireFuture(expiresAt, chosen, "recovery role expiry");
         var change = RootSnapshotRoleChange.newBuilder()
-                .setTargetRoute(CurrentAnchorReplyCodec.encodeRoute(Objects.requireNonNull(targetRoute, "targetRoute")))
+                .setTargetRoute(MetaWireCodec.encodeRoute(Objects.requireNonNull(targetRoute, "targetRoute")))
                 .setIssueRecovery(RootSnapshotRecoveryRoleIssue.newBuilder().setAttempt(attempt)
-                        .setAnchor(anchor.wire()).setExpiresAt(at(expiry)));
+                        .setAnchor(anchor.wire()).setExpiresAt(MetaWireCodec.encodeInstant(expiry)));
         var request = snapshotBase(chosen).setRole(change).build();
         return mutate(request, workflow);
     }
@@ -335,7 +331,7 @@ public final class RootRecoveryAuthorityClient {
         Instant chosen = deadline.truncatedTo(ChronoUnit.MICROS);
         Instant expiry = requireFuture(expiresAt, chosen, "grant expiry");
         var change = grantChange(targetRoute, expectedRoleSha256, expectedGrantSha256, anchor, target,
-                RootSnapshotGrantIssue.newBuilder().setMaximumTarget(maximumTarget).setExpiresAt(at(expiry)).build());
+                RootSnapshotGrantIssue.newBuilder().setMaximumTarget(maximumTarget).setExpiresAt(MetaWireCodec.encodeInstant(expiry)).build());
         var request = snapshotBase(chosen).setGrant(change).build();
         return mutate(request, workflow);
     }
@@ -353,7 +349,7 @@ public final class RootRecoveryAuthorityClient {
         Instant expiry = requireFuture(expiresAt, chosen, "recovery grant expiry");
         var change = grantChange(targetRoute, expectedRoleSha256, expectedGrantSha256, anchor, target,
                 RootSnapshotRecoveryGrantIssue.newBuilder().setAttempt(attempt)
-                        .setMaximumTarget(maximumTarget).setExpiresAt(at(expiry)).build());
+                        .setMaximumTarget(maximumTarget).setExpiresAt(MetaWireCodec.encodeInstant(expiry)).build());
         var request = snapshotBase(chosen).setGrant(change).build();
         return mutate(request, workflow);
     }
@@ -367,7 +363,7 @@ public final class RootRecoveryAuthorityClient {
         Instant chosen = deadline.truncatedTo(ChronoUnit.MICROS);
         workflow.limit(chosen);
         var request = ReadRootScopeStatusRequest.newBuilder().setRootRoute(route)
-                .setScopeId(scopeId).setAbsoluteDeadline(at(chosen)).build();
+                .setScopeId(scopeId).setAbsoluteDeadline(MetaWireCodec.encodeInstant(chosen)).build();
         var response = unary(READ_SCOPE, request, workflow);
         if (response.hasUnavailable()) {
             return new ScopeUnavailable(requireUnavailable(response.getUnavailable()));
@@ -379,7 +375,7 @@ public final class RootRecoveryAuthorityClient {
                 || status.getApplied().getIndex() == 0) {
             throw invalid("Incomplete root scope status cut");
         }
-        CurrentAnchorReplyCodec.decodeInstant(status.getObservedAt());
+        MetaWireCodec.decodeInstant(status.getObservedAt());
         return switch (status.getStateCase()) {
             case PENDING -> {
                 RootScopePendingRecovery pending = status.getPending();
@@ -417,7 +413,7 @@ public final class RootRecoveryAuthorityClient {
                 requireLogId(active.getRecoverableFloor(), "active scope floor");
                 yield new ActiveScope(activeRoute, active.getCreated(), active.getActivated(),
                         active.getRecoverableFloor(), active.getProofSha256().toByteArray(),
-                        CurrentAnchorReplyCodec.decodeInstant(active.getRetainedThrough()));
+                        MetaWireCodec.decodeInstant(active.getRetainedThrough()));
             }
             default -> throw invalid("Missing root scope status state");
         };
@@ -429,7 +425,7 @@ public final class RootRecoveryAuthorityClient {
         workflow.limit(chosen);
         var request = ReadRootRecoveryActorRequest.newBuilder()
                 .setRoute(route)
-                .setAbsoluteDeadline(at(chosen))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(chosen))
                 .build();
         var response = unary(READ_ACTOR, request, workflow);
         if (response.hasUnavailable()) {
@@ -449,7 +445,7 @@ public final class RootRecoveryAuthorityClient {
                 || !actor.hasObservedAt()) {
             throw invalid("Changed current root recovery actor");
         }
-        Instant observed = CurrentAnchorReplyCodec.decodeInstant(actor.getObservedAt());
+        Instant observed = MetaWireCodec.decodeInstant(actor.getObservedAt());
         if (!observed.isBefore(chosen) || observed.isAfter(Instant.now())) {
             throw invalid("Invalid root recovery actor observation time");
         }
@@ -461,14 +457,14 @@ public final class RootRecoveryAuthorityClient {
     private RootRecoveryMutationRequest.Builder snapshotBase(Instant chosen) {
         return RootRecoveryMutationRequest.newBuilder()
                 .setRoute(route)
-                .setAbsoluteDeadline(at(chosen));
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(chosen));
     }
 
     private RootSnapshotGrantChange.Builder grantChange(MetaRoute targetRoute, byte[] expectedRoleSha256,
             byte[] expectedGrantSha256, AnchorFence anchor, RootSnapshotTarget target,
             com.google.protobuf.Message issue) {
         var builder = RootSnapshotGrantChange.newBuilder()
-                .setTargetRoute(CurrentAnchorReplyCodec.encodeRoute(Objects.requireNonNull(targetRoute, "targetRoute")))
+                .setTargetRoute(MetaWireCodec.encodeRoute(Objects.requireNonNull(targetRoute, "targetRoute")))
                 .setTarget(target).setAnchor(anchor.wire())
                 .setExpectedRoleSha256(ByteString.copyFrom(expectedRoleSha256));
         if (expectedGrantSha256 != null && expectedGrantSha256.length != 0) {
@@ -514,13 +510,13 @@ public final class RootRecoveryAuthorityClient {
                 || !wire.hasAcquiredAt() || !wire.hasExpiresAt()) {
             throw invalid("Incomplete root recovery anchor receipt");
         }
-        Instant acquired = CurrentAnchorReplyCodec.decodeInstant(wire.getAcquiredAt());
-        Instant expires = CurrentAnchorReplyCodec.decodeInstant(wire.getExpiresAt());
+        Instant acquired = MetaWireCodec.decodeInstant(wire.getAcquiredAt());
+        Instant expires = MetaWireCodec.decodeInstant(wire.getExpiresAt());
         var anchor = new AnchorFence(wire.getExecutionId(), wire.getOwnerId(), wire.getOwnerIncarnation(),
                 wire.getFencingToken(), acquired, expires);
         return new AnchorReceipt(receipt.getOperationId().toByteArray(), receipt.getIntentSha256().toByteArray(),
                 receipt.getAppliedRevision(),
-                CurrentAnchorReplyCodec.decodeInstant(receipt.getOriginalDeadline()), anchor,
+                MetaWireCodec.decodeInstant(receipt.getOriginalDeadline()), anchor,
                 receipt.getAnchorVersion());
     }
 
@@ -594,13 +590,13 @@ public final class RootRecoveryAuthorityClient {
         return RootRecoveryMutationRequest.newBuilder()
                 .setRoute(route)
                 .setOperationId(ByteString.copyFrom(operationId))
-                .setAbsoluteDeadline(at(chosen))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(chosen))
                 .setOriginalAdminCertificateSha256(localLeaf)
                 .setOriginalAdminEnrollmentRevision(administratorEnrollmentRevision);
     }
 
     private MutationResult mutate(RootRecoveryMutationRequest request, MetaCallDeadline workflow) {
-        workflow.limit(CurrentAnchorReplyCodec.decodeInstant(request.getAbsoluteDeadline()));
+        workflow.limit(MetaWireCodec.decodeInstant(request.getAbsoluteDeadline()));
         var response = unary(MUTATE, request, workflow);
         return switch (response.getResultCase()) {
             case ACTOR -> actorReceipt(request, response.getActor());
@@ -617,7 +613,7 @@ public final class RootRecoveryAuthorityClient {
         Instant status = statusDeadline.truncatedTo(ChronoUnit.MICROS);
         workflow.limit(status);
         var request = ResolveRootRecoveryOperationRequest.newBuilder()
-                .setOriginal(original).setStatusDeadline(at(status)).build();
+                .setOriginal(original).setStatusDeadline(MetaWireCodec.encodeInstant(status)).build();
         var response = unary(RESOLVE, request, workflow);
         return switch (response.getResultCase()) {
             case ACTOR -> actorReceipt(original, response.getActor());
@@ -660,7 +656,7 @@ public final class RootRecoveryAuthorityClient {
         }
         return new ActorReceipt(receipt.getOperationId().toByteArray(), receipt.getIntentSha256().toByteArray(),
                 receipt.getAppliedRevision(),
-                CurrentAnchorReplyCodec.decodeInstant(receipt.getOriginalDeadline()),
+                MetaWireCodec.decodeInstant(receipt.getOriginalDeadline()),
                 receipt.getCertificateSha256().toByteArray(), receipt.getActive());
     }
 
@@ -695,7 +691,7 @@ public final class RootRecoveryAuthorityClient {
                 provisioned.getOwnerEpoch(), provisioned.getDirectoryRevision(), provisioned.getAuthorityEpoch());
         return new ScopeReceipt(receipt.getOperationId().toByteArray(), receipt.getIntentSha256().toByteArray(),
                 receipt.getAppliedRevision(),
-                CurrentAnchorReplyCodec.decodeInstant(receipt.getOriginalDeadline()), route);
+                MetaWireCodec.decodeInstant(receipt.getOriginalDeadline()), route);
     }
 
     static RootRecoveryUnavailableReason requireUnavailable(RootRecoveryUnavailable unavailable) {
@@ -758,13 +754,6 @@ public final class RootRecoveryAuthorityClient {
             if (b != 0) return false;
         }
         return true;
-    }
-
-    private static AnchorInstant at(Instant instant) {
-        return AnchorInstant.newBuilder()
-                .setEpochSecond(instant.getEpochSecond())
-                .setNano(instant.getNano())
-                .build();
     }
 
     /**
@@ -835,12 +824,6 @@ public final class RootRecoveryAuthorityClient {
     private <Q extends Message, S extends Message> S unary(MethodDescriptor<Q, S> method, Q request,
             MetaCallDeadline workflow) {
         MetaWireCodec.requireKnown(request);
-        if (request.getSerializedSize() > MAX_FRAME) {
-            throw new IllegalArgumentException("Root recovery request exceeds frame bound");
-        }
-        var response = ClientCalls.blockingUnaryCall(selected, method, CallOptions.DEFAULT
-                .withDeadlineAfter(workflow.remainingNanos(), TimeUnit.NANOSECONDS), request);
-        workflow.requireLive();
-        return response;
+        return MetaWireCodec.unary(selected, method, request, MAX_FRAME, workflow);
     }
 }

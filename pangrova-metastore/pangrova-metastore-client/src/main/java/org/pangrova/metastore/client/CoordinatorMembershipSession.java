@@ -213,7 +213,7 @@ public final class CoordinatorMembershipSession {
     private static Instant boundedDeadline(Instant requested, WorkerReadCut cut, MetaCallDeadline workflow) {
         Instant sampled = Instant.now();
         Instant monotonicExpiry = sampled.plusNanos(workflow.remainingNanos());
-        Instant expiry = CurrentAnchorReplyCodec.decodeInstant(cut.getExpiresAt());
+        Instant expiry = MetaWireCodec.decodeInstant(cut.getExpiresAt());
         if (monotonicExpiry.isBefore(expiry)) expiry = monotonicExpiry;
         return requested.isAfter(expiry) ? expiry : requested;
     }
@@ -366,9 +366,9 @@ public final class CoordinatorMembershipSession {
         }
         var observation = observed.getObservation();
         var actual = observation.getOwner().getAnchor();
-        Instant acquired = CurrentAnchorReplyCodec.decodeInstant(actual.getAcquiredAt());
-        Instant expires = CurrentAnchorReplyCodec.decodeInstant(actual.getExpiresAt());
-        Instant sampled = CurrentAnchorReplyCodec.decodeInstant(observation.getObservedAt());
+        Instant acquired = MetaWireCodec.decodeInstant(actual.getAcquiredAt());
+        Instant expires = MetaWireCodec.decodeInstant(actual.getExpiresAt());
+        Instant sampled = MetaWireCodec.decodeInstant(observation.getObservedAt());
         if (!actual.getExecutionId().equals(expected.executionId())
                 || !actual.getOwnerId().equals(expected.ownerId())
                 || !actual.getOwnerIncarnation().equals(expected.ownerIncarnation())
@@ -491,8 +491,8 @@ public final class CoordinatorMembershipSession {
                         current.getRegistrationSha256()))) {
             throw new IllegalStateException("Coordinator receipt changed exact current process or registration");
         }
-        Instant expiry = CurrentAnchorReplyCodec.decodeInstant(receipt.getExpiresAt());
-        Instant oldExpiry = current == null ? null : CurrentAnchorReplyCodec.decodeInstant(current.getExpiresAt());
+        Instant expiry = MetaWireCodec.decodeInstant(receipt.getExpiresAt());
+        Instant oldExpiry = current == null ? null : MetaWireCodec.decodeInstant(current.getExpiresAt());
         if (oldExpiry != null && (expiry.isBefore(oldExpiry)
                 || pending.getActionCase() != CoordinatorMembershipMutationRequest.ActionCase.RENEW
                 && !expiry.equals(oldExpiry))) {

@@ -8,7 +8,6 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.ClientCalls;
 import org.pangrova.metastore.api.MetaRoute;
-import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.ReadRoute;
 import org.pangrova.protocol.meta.v1.ResolveScopeRouteRequest;
 import org.pangrova.protocol.meta.v1.ResolveScopeRouteResponse;
@@ -36,12 +35,11 @@ final class RootDirectoryReadClient {
     }
 
     MetaRoute resolve(MetaRoute root, ByteString scope, Instant absoluteDeadline) {
-        ReadRoute rootWire = CurrentAnchorReplyCodec.encodeRoute(root);
+        ReadRoute rootWire = MetaWireCodec.encodeRoute(root);
         require(ROOT_SCOPE.equals(rootWire.getScopeId()), "Not the selected canonical root directory");
         WorkerRegistryIntentCodec.requireOpaque(scope);
         var request = ResolveScopeRouteRequest.newBuilder().setRootRoute(rootWire).setScopeId(scope)
-                .setAbsoluteDeadline(AnchorInstant.newBuilder().setEpochSecond(absoluteDeadline.getEpochSecond())
-                        .setNano(absoluteDeadline.getNano())).build();
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(absoluteDeadline)).build();
         var deadline = MetaCallDeadline.start(absoluteDeadline, Duration.ofSeconds(10));
         var response = ClientCalls.blockingUnaryCall(channel, RESOLVE, CallOptions.DEFAULT.withDeadlineAfter(
                 deadline.remainingNanos(), TimeUnit.NANOSECONDS), request);
@@ -68,8 +66,8 @@ final class RootDirectoryReadClient {
                     && Long.compareUnsigned(wire.getDirectoryRevision(), selected.getRootApplied().getIndex()) <= 0
                     && wire.hasOwnerEpoch() && wire.getOwnerEpoch() != 0
                     && wire.hasAuthorityEpoch() && wire.getAuthorityEpoch() != 0, "Invalid current route cut");
-            var observed = CurrentAnchorReplyCodec.decodeInstant(selected.getObservedAt());
-            var expires = CurrentAnchorReplyCodec.decodeInstant(selected.getExpiresAt());
+            var observed = MetaWireCodec.decodeInstant(selected.getObservedAt());
+            var expires = MetaWireCodec.decodeInstant(selected.getExpiresAt());
             var now = Instant.now();
             require(!observed.isAfter(now) && observed.isBefore(expires) && now.isBefore(expires)
                     && !expires.isAfter(absoluteDeadline), "Expired or future root route cut");

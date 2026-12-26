@@ -61,8 +61,8 @@ final class LiveMetaBackupProviderPeer implements AutoCloseable {
                     StreamObserver<MetaBackupPreflightResponse> out) {
                 run(out, () -> {
                     var claim = request.getClaim();
-                    Instant deadline = CurrentAnchorReplyCodec.decodeInstant(claim.getAbsoluteDeadline());
-                    Instant required = CurrentAnchorReplyCodec.decodeInstant(claim.getRequiredThrough());
+                    Instant deadline = MetaWireCodec.decodeInstant(claim.getAbsoluteDeadline());
+                    Instant required = MetaWireCodec.decodeInstant(claim.getRequiredThrough());
                     Instant now = micros();
                     Instant available = now.plusSeconds(3600);
                     if (!required.isAfter(now) || required.isAfter(available)) {
@@ -131,7 +131,7 @@ final class LiveMetaBackupProviderPeer implements AutoCloseable {
                                     || target.getContentSha256().size() != 32) {
                                 throw Status.INVALID_ARGUMENT.withDescription("staged bytes differ from claim").asRuntimeException();
                             }
-                            Instant deadline = CurrentAnchorReplyCodec.decodeInstant(claim.getAbsoluteDeadline());
+                            Instant deadline = MetaWireCodec.decodeInstant(claim.getAbsoluteDeadline());
                             var previewObservation = authority.read(MetaBackupAuthorityRequest.newBuilder()
                                     .setOriginalPeerCertificateSha256(ByteString.copyFrom(adminLeaf))
                                     .setPreviewPut(started).build(), MetaCallDeadline.start(deadline, Duration.ofSeconds(10)));
@@ -158,7 +158,7 @@ final class LiveMetaBackupProviderPeer implements AutoCloseable {
             @Override public void verifyReservedBackup(MetaBackupVerifyRequest request,
                     StreamObserver<MetaBackupVerifyResponse> out) {
                 run(out, () -> {
-                    Instant deadline = CurrentAnchorReplyCodec.decodeInstant(request.getAbsoluteDeadline());
+                    Instant deadline = MetaWireCodec.decodeInstant(request.getAbsoluteDeadline());
                     var observation = authority.read(MetaBackupAuthorityRequest.newBuilder()
                             .setOriginalPeerCertificateSha256(ByteString.copyFrom(adminLeaf))
                             .setVerify(request).build(), MetaCallDeadline.start(deadline, Duration.ofSeconds(10)));

@@ -41,7 +41,14 @@ final class SourceAuthorityChecks {
     static SourceAuthorityMutationRequest.Builder original(ReadRoute route, ByteString operationId,
             ByteString intentSha256, Instant deadline) {
         return SourceAuthorityMutationRequest.newBuilder().setRoute(route).setOperationId(operationId)
-                .setIntentSha256(intentSha256).setAbsoluteDeadline(CurrentAnchorReplyCodec.encodeInstant(deadline));
+                .setIntentSha256(intentSha256).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline));
+    }
+
+    static byte[] copyDigest(byte[] value, String label) {
+        requireDigestSize(value, label);
+        byte[] digest = value.clone();
+        rejectZeroDigest(digest, label);
+        return digest;
     }
 
     static void requireNonzeroDigest(byte[] value, String label) {
@@ -116,7 +123,7 @@ final class SourceAuthorityChecks {
         }
         Instant observed;
         try {
-            observed = CurrentAnchorReplyCodec.decodeInstant(observedAt);
+            observed = MetaWireCodec.decodeInstant(observedAt);
         } catch (IllegalArgumentException | DateTimeException malformed) {
             throw Status.DATA_LOSS.withDescription("Invalid source observation timestamp")
                     .withCause(malformed).asRuntimeException();

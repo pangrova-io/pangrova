@@ -246,7 +246,37 @@ final class SourcePublicationAuthorityClientTlsTest {
         }
     }
 
+    @Test
+    void registrationRejectsZeroOrMalformedDigestsAndNoncanonicalPartitions() {
+        var first = new SourcePublicationAuthorityClient.Partition(0, 0);
+        var second = new SourcePublicationAuthorityClient.Partition(0, Integer.MAX_VALUE);
+        var deadline = Instant.ofEpochSecond(200);
+        for (int length : new int[]{31, 32, 33}) {
+            byte[] invalid = new byte[length];
+            if (length != 32) invalid[0] = 1;
+            assertThrows(IllegalArgumentException.class, () -> registration(deadline, invalid, List.of(first)));
+        }
+        assertThrows(IllegalArgumentException.class, () -> new SourcePublicationAuthorityClient.Partition(-1, 0));
+        assertThrows(IllegalArgumentException.class, () -> new SourcePublicationAuthorityClient.Partition(0, -1));
+        byte[] digest = new byte[32];
+        digest[31] = 1;
+        assertThrows(IllegalArgumentException.class, () -> registration(deadline, digest, List.of(first, first)));
+        assertThrows(IllegalArgumentException.class, () -> registration(deadline, digest, List.of(second, first)));
+        var registration = registration(deadline, digest, List.of(first, second));
+        digest[31] = 0;
+        registration.authorizationReceiptSha256()[31] = 0;
+        assertEquals(1, registration.authorizationReceiptSha256()[31]);
+        assertEquals(List.of(first, second), registration.partitions());
+    }
+
     private static SourcePublicationAuthorityClient.OriginalTaskRegistration registration(Instant deadline) {
+        return registration(deadline, java.util.HexFormat.of().parseHex("07".repeat(32)),
+                List.of(new SourcePublicationAuthorityClient.Partition(0, 0),
+                        new SourcePublicationAuthorityClient.Partition(1, 2)));
+    }
+
+    private static SourcePublicationAuthorityClient.OriginalTaskRegistration registration(
+            Instant deadline, byte[] digest, List<SourcePublicationAuthorityClient.Partition> partitions) {
         var writeRef = new ObjectRef(new ExactObjectRevision(StorageType.S3, "11".repeat(32),
                 "private/source-frames/" + "22".repeat(32) + "/1/logical/" + "33".repeat(32) + ".pb",
                 "write-version", 32), "33".repeat(32));
@@ -256,10 +286,7 @@ final class SourcePublicationAuthorityClientTlsTest {
         return new SourcePublicationAuthorityClient.OriginalTaskRegistration("execution", "task-1", "worker-a",
                 new byte[]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
                         17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32},
-                new byte[32], new byte[32], new byte[]{7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
-                        7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7},
-                writeRef, requestRef, List.of(new SourcePublicationAuthorityClient.Partition(0, 0),
-                new SourcePublicationAuthorityClient.Partition(1, 2)),
+                new byte[32], new byte[32], digest, writeRef, requestRef, partitions,
                 deadline.truncatedTo(java.time.temporal.ChronoUnit.MILLIS));
     }
 
@@ -276,6 +303,9 @@ final class SourcePublicationAuthorityClientTlsTest {
                     "5d".repeat(32));
             var namespace = new ManagedFormatIntentCodec.Namespace("s3://control/private/native-proof",
                     "5a".repeat(32), "5c".repeat(32), "5b".repeat(32), policy);
+            assertThrows(IllegalArgumentException.class, () -> new ManagedFormatIntentCodec.Namespace(
+                    namespace.rootUri(), "5a".repeat(31) + "5f", namespace.exclusiveNamespaceSha256(),
+                    namespace.signedPolicySha256(), policy));
             var owner = new SourceCatalogIntentCodec.DdlOwner(new ExecutionAnchor("query", "coordinator", "process", 1,
                     Instant.ofEpochSecond(1), deadline.plusSeconds(10)), f.certificate, 1);
             var write = new ManagedFormatIntentCodec.Write(ManagedFormatIntentCodec.Format.PAIMON, identity, namespace,

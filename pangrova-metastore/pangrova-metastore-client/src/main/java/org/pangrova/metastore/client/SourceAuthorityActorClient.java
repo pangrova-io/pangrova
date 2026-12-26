@@ -7,7 +7,6 @@ import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.stub.ClientCalls;
 import org.pangrova.common.api.annotation.Internal;
-import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CurrentSourceActorObservation;
 import org.pangrova.protocol.meta.v1.ReadCurrentSourceActorRequest;
 import org.pangrova.protocol.meta.v1.ReadCurrentSourceActorResponse;
@@ -78,8 +77,7 @@ public final class SourceAuthorityActorClient {
         workflow.limit(deadline);
         long started = System.nanoTime();
         var request = ReadCurrentSourceActorRequest.newBuilder().setRoute(route).setExpectedRole(role)
-                .setAbsoluteDeadline(AnchorInstant.newBuilder().setEpochSecond(deadline.getEpochSecond())
-                        .setNano(deadline.getNano())).build();
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build();
         var response = ClientCalls.blockingUnaryCall(channel, READ,
                 CallOptions.DEFAULT.withDeadlineAfter(workflow.remainingNanos(), TimeUnit.NANOSECONDS), request);
         workflow.requireLive();
@@ -100,7 +98,7 @@ public final class SourceAuthorityActorClient {
         }
         Instant observed = SourceAuthorityChecks.requireCut(route, selected.getRoute(), selected.getApplied(),
                 selected.hasEnrollmentRevision(), selected.getEnrollmentRevision(), selected.getObservedAt(), deadline);
-        Instant expires = CurrentAnchorReplyCodec.decodeInstant(selected.getExpiresAt());
+        Instant expires = MetaWireCodec.decodeInstant(selected.getExpiresAt());
         if (Long.compareUnsigned(selected.getApplied().getIndex(), selected.getRootRoute().getDirectoryRevision()) < 0
                 || selected.getEnrollmentRevision() <= 0 || !observed.isBefore(expires)
                 || expires.isAfter(deadline) || expires.isAfter(observed.plusSeconds(5))

@@ -15,6 +15,8 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 
+import static org.pangrova.metastore.client.SourceAuthorityChecks.copyDigest;
+
 /**
  * Canonical original source bootstrap and catalog-configuration qualification
  * encodings. These are the exact typed operator artifacts accepted by the
@@ -106,12 +108,15 @@ public final class SourceBootstrapCodec {
                               long sizeBytes, byte[] contentSha256) {
         public ManifestRef {
             requireProvider(provider);
-            requireDigest(scopeSha256, "manifest scope");
-            requireDigest(contentSha256, "manifest content");
+            scopeSha256 = copyDigest(scopeSha256, "manifest scope");
+            contentSha256 = copyDigest(contentSha256, "manifest content");
             requireText(objectKey, "manifest object key", MAX_OBJECT_KEY_BYTES);
             requireText(versionId, "manifest version", MAX_VERSION_BYTES);
             if (sizeBytes < 1) throw new IllegalArgumentException("Invalid manifest size");
         }
+
+        @Override public byte[] scopeSha256() { return scopeSha256.clone(); }
+        @Override public byte[] contentSha256() { return contentSha256.clone(); }
 
         void append(ByteArrayOutputStream out) {
             out.write(provider);
@@ -126,12 +131,14 @@ public final class SourceBootstrapCodec {
     public record FramePolicy(int provider, byte[] scopeSha256, String keyPrefix, int purposeMask) {
         public FramePolicy {
             requireProvider(provider);
-            requireDigest(scopeSha256, "frame scope");
+            scopeSha256 = copyDigest(scopeSha256, "frame scope");
             requirePrefix(keyPrefix);
             if (purposeMask != ALL_FRAME_PURPOSES) {
                 throw new IllegalArgumentException("Source frame policy must authorize all roles");
             }
         }
+
+        @Override public byte[] scopeSha256() { return scopeSha256.clone(); }
 
         /** Hash of the canonical frame-provider policy commitment. */
         public byte[] commitment() {
@@ -152,9 +159,11 @@ public final class SourceBootstrapCodec {
     public record CatalogConfigPolicy(int provider, byte[] scopeSha256, String keyPrefix) {
         public CatalogConfigPolicy {
             requireProvider(provider);
-            requireDigest(scopeSha256, "catalog config scope");
+            scopeSha256 = copyDigest(scopeSha256, "catalog config scope");
             requirePrefix(keyPrefix);
         }
+
+        @Override public byte[] scopeSha256() { return scopeSha256.clone(); }
 
         /** Hash of the canonical catalog-config provider policy commitment. */
         public byte[] commitment() {
@@ -176,8 +185,8 @@ public final class SourceBootstrapCodec {
             long maxKeyBytes, long maxValueBytes, long referenceRecords, long referenceBytes, int pages) {
         public InitialAuthority {
             Objects.requireNonNull(manifest);
-            requireDigest(semanticRosterSha256, "semantic roster");
-            requireDigest(originAuthoritySha256, "origin authority");
+            semanticRosterSha256 = copyDigest(semanticRosterSha256, "semantic roster");
+            originAuthoritySha256 = copyDigest(originAuthoritySha256, "origin authority");
             if (records <= 0 || records > MAX_INITIAL_RECORDS || bytes <= 0 || bytes > MAX_INITIAL_BYTES
                     || authorizationRevision == 0 || maxKeyBytes == 0 || maxValueBytes == 0
                     || maxKeyBytes > bytes || maxValueBytes > bytes
@@ -188,6 +197,9 @@ public final class SourceBootstrapCodec {
                 throw new IllegalArgumentException("Invalid initial source authority checkpoint");
             }
         }
+
+        @Override public byte[] semanticRosterSha256() { return semanticRosterSha256.clone(); }
+        @Override public byte[] originAuthoritySha256() { return originAuthoritySha256.clone(); }
 
         void append(ByteArrayOutputStream out) {
             manifest.append(out);
@@ -218,10 +230,10 @@ public final class SourceBootstrapCodec {
             Objects.requireNonNull(frame);
             Objects.requireNonNull(catalogConfig);
             Objects.requireNonNull(initialAuthority);
-            requireDigest(nativeReleaseSignerSha256, "native release signer");
-            requireDigest(frameProviderSignerSha256, "frame provider signer");
-            requireDigest(bootstrapAuthoritySignerSha256, "bootstrap authority signer");
-            requireDigest(catalogConfigSignerSha256, "catalog config signer");
+            nativeReleaseSignerSha256 = copyDigest(nativeReleaseSignerSha256, "native release signer");
+            frameProviderSignerSha256 = copyDigest(frameProviderSignerSha256, "frame provider signer");
+            bootstrapAuthoritySignerSha256 = copyDigest(bootstrapAuthoritySignerSha256, "bootstrap authority signer");
+            catalogConfigSignerSha256 = copyDigest(catalogConfigSignerSha256, "catalog config signer");
             if (frame.provider == catalogConfig.provider
                     && Arrays.equals(frame.scopeSha256, catalogConfig.scopeSha256)) {
                 String framePrefix = frame.keyPrefix;
@@ -235,6 +247,11 @@ public final class SourceBootstrapCodec {
                 throw new IllegalArgumentException("Initial authority exceeds source scope policy");
             }
         }
+
+        @Override public byte[] nativeReleaseSignerSha256() { return nativeReleaseSignerSha256.clone(); }
+        @Override public byte[] frameProviderSignerSha256() { return frameProviderSignerSha256.clone(); }
+        @Override public byte[] bootstrapAuthoritySignerSha256() { return bootstrapAuthoritySignerSha256.clone(); }
+        @Override public byte[] catalogConfigSignerSha256() { return catalogConfigSignerSha256.clone(); }
 
         /** Hash of the complete canonical source scope policy commitment. */
         public byte[] commitment() {
@@ -265,13 +282,15 @@ public final class SourceBootstrapCodec {
             Objects.requireNonNull(route);
             Objects.requireNonNull(created);
             Objects.requireNonNull(membership);
-            requireDigest(groupDescriptorSha256, "group descriptor");
+            groupDescriptorSha256 = copyDigest(groupDescriptorSha256, "group descriptor");
             if (!Arrays.equals(route.scopeId(), SOURCE_SCOPE.toByteArray())
                     || route.ownerEpoch() != 1 || route.authorityEpoch() != 1
                     || route.directoryRevision() != created.index) {
                 throw new IllegalArgumentException("Invalid pending source scope route");
             }
         }
+
+        @Override public byte[] groupDescriptorSha256() { return groupDescriptorSha256.clone(); }
 
         /** Encode the exact pending recovery record accepted by canonical signing. */
         public byte[] encode() {
@@ -381,6 +400,9 @@ public final class SourceBootstrapCodec {
             throw new IllegalArgumentException("Invalid bootstrap page row count");
         }
         List<Row> rows = new ArrayList<>(input);
+        if (rows.isEmpty() || rows.size() > MAX_BOOTSTRAP_ROWS) {
+            throw new IllegalArgumentException("Invalid bootstrap page row count");
+        }
         rows.sort(Comparator.comparing(Row::relativeKey, Arrays::compareUnsigned));
         for (int i = 1; i < rows.size(); i++) {
             if (Arrays.equals(rows.get(i - 1).relativeKey(), rows.get(i).relativeKey())) {
@@ -452,21 +474,10 @@ public final class SourceBootstrapCodec {
         if (ordinal < 0 || ordinal >= authority.pages || rows.isEmpty() || rows.size() > MAX_BOOTSTRAP_ROWS) {
             throw new IllegalArgumentException("Invalid source bootstrap page position");
         }
-        if (!Arrays.equals(authority.semanticRosterSha256, policy.initialAuthority.semanticRosterSha256)
-                || authority.records != policy.initialAuthority.records
-                || authority.bytes != policy.initialAuthority.bytes
-                || !Objects.equals(authority.manifest, policy.initialAuthority.manifest)
-                || authority.authorizationRevision != policy.initialAuthority.authorizationRevision
-                || authority.maxKeyBytes != policy.initialAuthority.maxKeyBytes
-                || authority.maxValueBytes != policy.initialAuthority.maxValueBytes
-                || authority.referenceRecords != policy.initialAuthority.referenceRecords
-                || authority.referenceBytes != policy.initialAuthority.referenceBytes
-                || authority.pages != policy.initialAuthority.pages) {
-            throw new IllegalArgumentException("Bootstrap page authority differs from scope policy");
-        }
+        requireOriginalAuthority(policy, authority);
         RosterSummary summary = rosterSummary(rows);
-        if (authority.records == rows.size()) {
-            if (!Arrays.equals(summary.hash(), policy.initialAuthority.semanticRosterSha256)
+        if (authority.records == summary.records()) {
+            if (!MessageDigest.isEqual(summary.hash(), policy.initialAuthority.semanticRosterSha256)
                     || summary.bytes() != policy.initialAuthority.bytes
                     || summary.maxKeyBytes() != policy.initialAuthority.maxKeyBytes
                     || summary.maxValueBytes() != policy.initialAuthority.maxValueBytes) {
@@ -475,23 +486,19 @@ public final class SourceBootstrapCodec {
         }
         var out = new ByteArrayOutputStream();
         out.writeBytes(PAGE_DOMAIN);
-        appendPageFields(out, pending, policy.commitment(), authority, ordinal, rows);
+        appendPageFields(out, pending, policy.commitment(), authority, ordinal, summary.rows());
         return out.toByteArray();
     }
 
     /** Encode the canonical page wire artifact with the exact signer key and signature. */
     public static byte[] encodePage(Pending pending, SourcePolicy policy, InitialAuthority authority,
             int ordinal, List<Row> rows, byte[] signerPublicKey, byte[] signature) {
-        requireDigest(signerPublicKey, "page signer key");
+        signerPublicKey = copyDigest(signerPublicKey, "page signer key");
         if (signature == null || signature.length != 64) {
             throw new IllegalArgumentException("Invalid page signature");
         }
-        pageSignedBody(pending, policy, authority, ordinal, rows);
-        var out = new ByteArrayOutputStream();
-        appendPageFields(out, pending, policy.commitment(), authority, ordinal, rows);
-        out.writeBytes(signerPublicKey);
-        out.writeBytes(signature);
-        return out.toByteArray();
+        byte[] body = pageSignedBody(pending, policy, authority, ordinal, rows);
+        return signedArtifact(body, PAGE_DOMAIN.length, signerPublicKey, signature);
     }
 
     /** Compute the stable operation ID for a page import at its exact ordinal. */
@@ -511,9 +518,7 @@ public final class SourceBootstrapCodec {
         authority.append(out);
         writeU32(out, ordinal);
         writeU16(out, rows.size());
-        List<Row> sorted = new ArrayList<>(rows);
-        sorted.sort(Comparator.comparing(Row::relativeKey, Arrays::compareUnsigned));
-        for (Row row : sorted) {
+        for (Row row : rows) {
             out.write(row.cellTag);
             byte[] raw = row.value();
             writeU32(out, raw.length);
@@ -539,9 +544,7 @@ public final class SourceBootstrapCodec {
         if (observedCut.index < pending.created.index) {
             throw new IllegalArgumentException("Evidence cut precedes pending creation");
         }
-        if (!Arrays.equals(policy.initialAuthority.semanticRosterSha256, authority.semanticRosterSha256)) {
-            throw new IllegalArgumentException("Evidence authority differs from scope policy");
-        }
+        requireOriginalAuthority(policy, authority);
         var out = new ByteArrayOutputStream();
         out.writeBytes(EVIDENCE_DOMAIN);
         appendEvidenceFields(out, pending, observedCut, policy.commitment(), authority);
@@ -551,16 +554,34 @@ public final class SourceBootstrapCodec {
     /** Encode the canonical evidence wire artifact with the exact signer key and signature. */
     public static byte[] encodeEvidence(Pending pending, LogId observedCut, SourcePolicy policy,
             InitialAuthority authority, byte[] signerPublicKey, byte[] signature) {
-        requireDigest(signerPublicKey, "evidence signer key");
+        signerPublicKey = copyDigest(signerPublicKey, "evidence signer key");
         if (signature == null || signature.length != 64) {
             throw new IllegalArgumentException("Invalid evidence signature");
         }
-        evidenceSignedBody(pending, observedCut, policy, authority);
-        var out = new ByteArrayOutputStream();
-        appendEvidenceFields(out, pending, observedCut, policy.commitment(), authority);
-        out.writeBytes(signerPublicKey);
-        out.writeBytes(signature);
-        return out.toByteArray();
+        byte[] body = evidenceSignedBody(pending, observedCut, policy, authority);
+        return signedArtifact(body, EVIDENCE_DOMAIN.length, signerPublicKey, signature);
+    }
+
+    private static void requireOriginalAuthority(SourcePolicy policy, InitialAuthority authority) {
+        if (policy.initialAuthority == authority) return;
+        // Java record equality compares array references. Rust binds the complete canonical authority.
+        var expected = new ByteArrayOutputStream();
+        var actual = new ByteArrayOutputStream();
+        policy.initialAuthority.append(expected);
+        authority.append(actual);
+        if (!MessageDigest.isEqual(expected.toByteArray(), actual.toByteArray())) {
+            throw new IllegalArgumentException("Bootstrap authority differs from scope policy");
+        }
+    }
+
+    private static byte[] signedArtifact(byte[] body, int domainLength, byte[] signer, byte[] signature) {
+        // The domain participates in signing only. Emit the exact validated fields once.
+        int fields = body.length - domainLength;
+        byte[] artifact = new byte[fields + signer.length + signature.length];
+        System.arraycopy(body, domainLength, artifact, 0, fields);
+        System.arraycopy(signer, 0, artifact, fields, signer.length);
+        System.arraycopy(signature, 0, artifact, fields + signer.length, signature.length);
+        return artifact;
     }
 
     /** Compute the stable operation ID completing the initial source bootstrap. */
@@ -575,7 +596,7 @@ public final class SourceBootstrapCodec {
     /** Compute the stable root intent digest for one signed source bootstrap import or completion. */
     public static byte[] bootstrapIntentDigest(byte[] administratorCertificate, long administratorRevision,
             Instant deadline, MetaRoute targetRoute, boolean importPage, byte[] signedArtifact) {
-        requireDigest(administratorCertificate, "administrator certificate");
+        administratorCertificate = copyDigest(administratorCertificate, "administrator certificate");
         if (administratorRevision <= 0) {
             throw new IllegalArgumentException("Invalid administrator revision");
         }
@@ -631,8 +652,8 @@ public final class SourceBootstrapCodec {
         Objects.requireNonNull(targetRoute);
         Objects.requireNonNull(operationId);
         Objects.requireNonNull(deadline);
-        requireDigest(administratorCertificate, "administrator certificate");
-        requireDigest(signerPublicKey, "catalog signer key");
+        administratorCertificate = copyDigest(administratorCertificate, "administrator certificate");
+        signerPublicKey = copyDigest(signerPublicKey, "catalog signer key");
         if (administratorRevision <= 0 || operationId.length == 0 || operationId.length > MAX_ID) {
             throw new IllegalArgumentException("Invalid catalog config qualification identity");
         }
@@ -802,16 +823,6 @@ public final class SourceBootstrapCodec {
         if (provider != PROVIDER_S3 && provider != PROVIDER_OSS) {
             throw new IllegalArgumentException("Unsupported object provider");
         }
-    }
-
-    private static void requireDigest(byte[] value, String label) {
-        if (value == null || value.length != 32) {
-            throw new IllegalArgumentException("Invalid " + label);
-        }
-        for (byte b : value) {
-            if (b != 0) return;
-        }
-        throw new IllegalArgumentException("Zero " + label);
     }
 
     private static void requireText(String value, String label, int maxBytes) {

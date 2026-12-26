@@ -133,7 +133,7 @@ public final class WorkerRegistryWatchProjection {
             this.revision = revision;
             this.registration = Objects.requireNonNull(registration);
             this.qualifiedWorkerPoolId = Objects.requireNonNull(qualifiedWorkerPoolId);
-            this.registeredAt = CurrentAnchorReplyCodec.decodeInstant(registeredAt);
+            this.registeredAt = MetaWireCodec.decodeInstant(registeredAt);
             ByteString canonical = WorkerRegistryIntentCodec.staticRecord(
                     wireFence, revision, registeredAt, registration, qualifiedWorkerPoolId);
             if (canonical.size() > MAX_STATIC_BYTES) {

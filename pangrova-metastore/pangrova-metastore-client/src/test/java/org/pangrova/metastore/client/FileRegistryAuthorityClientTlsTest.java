@@ -84,6 +84,21 @@ final class FileRegistryAuthorityClientTlsTest {
             "111111111111111111111111111111111111111111111111111111111111111100000000000000030005636f6f72640003696e630100056d656469610200066275636b65740006707265666978001268747470733a2f2f73332e6578616d706c65000975732d656173742d310002001565787065637465642d6275636b65742d6f776e6572000c3132333435363738393031320011706174682d7374796c652d616363657373000566616c7365";
 
     @Test
+    void coordinatorCertificateRequiresAnExactNonzeroDigestAndIsPrivate() {
+        for (int length : new int[]{31, 32, 33}) {
+            byte[] invalid = new byte[length];
+            if (length != 32) invalid[0] = 1;
+            assertThrows(IllegalArgumentException.class, () -> new CoordinatorActor(invalid, 3, "coord", "inc"));
+        }
+        byte[] valid = new byte[32];
+        valid[31] = 1;
+        var actor = new CoordinatorActor(valid, 3, "coord", "inc");
+        valid[31] = 0;
+        actor.certificateSha256()[31] = 0;
+        assertEquals(1, actor.certificateSha256()[31]);
+    }
+
+    @Test
     void canonicalIntentBodiesMatchRustGoldenVectors() {
         Instant deadline = Instant.ofEpochSecond(200);
         FileSpaceAction create = new Create(SpaceType.STAGE, "lake", "raw", "events", false, "",

@@ -67,7 +67,7 @@ final class SourceCatalogAuthorityClientTlsTest {
 
     @Test
     void sharedMutationAndResolutionDecodersKeepTheirOwnInclusiveBounds() {
-        var original = SourceAuthorityChecks.original(CurrentAnchorReplyCodec.encodeRoute(ROUTE),
+        var original = SourceAuthorityChecks.original(MetaWireCodec.encodeRoute(ROUTE),
                 ByteString.copyFromUtf8("catalog-op"), ByteString.copyFromUtf8("a".repeat(32)), Instant.now()).build();
         var receipt = FixtureService.receipt(original);
         var mutation = SourceAuthorityMutationResponse.newBuilder().setReceipt(receipt).build();

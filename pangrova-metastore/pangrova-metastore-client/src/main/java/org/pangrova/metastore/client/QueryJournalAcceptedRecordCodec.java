@@ -66,10 +66,10 @@ public final class QueryJournalAcceptedRecordCodec {
                 if (state < 1 || state > 3) throw invalid();
                 var event = new TerminalEvent(state, eventId(in), nonnegative(in), reference(in, maximumEventBytes));
                 if (event.eventId().equals(accepted.eventId())
-                        || event.timestampMillis() < accepted.timestampMillis()) {
+                        || event.timestampMillis() < accepted.timestampMillis()
+                        || event.timestampMillis() > Long.MAX_VALUE - retention) {
                     throw invalid();
                 }
-                Math.addExact(event.timestampMillis(), retention);
                 terminal = Optional.of(event);
             }
             if (in.read() != -1) throw invalid();

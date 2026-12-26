@@ -42,7 +42,9 @@ public final class ManagedIcebergCatalogIntentCodec {
     public record CreateNamespace(String namespace, Map<String, String> properties) implements Action {
         public CreateNamespace {
             identifier(namespace, "namespace");
-            properties = validateProperties(properties);
+            if (properties.size() > MAX_PROPERTIES) throw invalid("property count");
+            properties = Map.copyOf(properties);
+            validateProperties(properties);
         }
         @Override public int tag() { return 1; }
     }
@@ -52,8 +54,12 @@ public final class ManagedIcebergCatalogIntentCodec {
         public AlterNamespace {
             identifier(namespace, "namespace");
             if (expectedRevision <= 0) throw invalid("namespace expected revision");
-            updates = validateProperties(updates);
-            removals = validateRemovals(removals);
+            if (updates.size() > MAX_PROPERTIES) throw invalid("property count");
+            if (removals.size() > MAX_PROPERTIES) throw invalid("removal count");
+            updates = Map.copyOf(updates);
+            removals = List.copyOf(removals);
+            validateProperties(updates);
+            validateRemovals(removals);
         }
         @Override public int tag() { return 2; }
     }
@@ -282,23 +288,19 @@ public final class ManagedIcebergCatalogIntentCodec {
         }
     }
 
-    private static Map<String, String> validateProperties(Map<String, String> properties) {
-        Objects.requireNonNull(properties, "properties");
+    private static void validateProperties(Map<String, String> properties) {
         if (properties.size() > MAX_PROPERTIES) throw invalid("property count");
         for (Map.Entry<String, String> entry : properties.entrySet()) {
             boundedBytes(entry.getKey(), MAX_PROPERTY_BYTES, "property key");
             boundedBytes(entry.getValue(), MAX_PROPERTY_BYTES, "property value");
         }
-        return Map.copyOf(properties);
     }
 
-    private static List<String> validateRemovals(List<String> removals) {
-        Objects.requireNonNull(removals, "removals");
+    private static void validateRemovals(List<String> removals) {
         if (removals.size() > MAX_PROPERTIES) throw invalid("removal count");
         for (String removal : removals) {
             boundedBytes(removal, MAX_IDENTIFIER_BYTES, "removal");
         }
-        return List.copyOf(removals);
     }
 
     private static List<String> sortedRemovals(List<String> removals) {

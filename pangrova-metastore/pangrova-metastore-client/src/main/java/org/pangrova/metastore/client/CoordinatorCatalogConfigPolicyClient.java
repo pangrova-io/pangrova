@@ -6,7 +6,6 @@ import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.stub.ClientCalls;
 import org.pangrova.metastore.api.MetaRoute;
-import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogConfigPolicy;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipReceipt;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipServiceGrpc;
@@ -40,14 +39,13 @@ final class CoordinatorCatalogConfigPolicyClient {
         CoordinatorMembershipIntentCodec.requireFence(member.getFence());
         long remaining = workflow.remainingNanos();
         Instant absolute = Instant.now().plusNanos(remaining);
-        Instant cutExpiry = CurrentAnchorReplyCodec.decodeInstant(selected.getExpiresAt());
+        Instant cutExpiry = MetaWireCodec.decodeInstant(selected.getExpiresAt());
         if (cutExpiry.isBefore(absolute)) {
             absolute = cutExpiry;
         }
         var request = ReadCoordinatorCatalogConfigPolicyRequest.newBuilder()
-                .setRegistryRoute(CurrentAnchorReplyCodec.encodeRoute(registry)).setExpected(member.getFence())
-                .setAbsoluteDeadline(AnchorInstant.newBuilder().setEpochSecond(absolute.getEpochSecond())
-                        .setNano(absolute.getNano())).build();
+                .setRegistryRoute(MetaWireCodec.encodeRoute(registry)).setExpected(member.getFence())
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(absolute)).build();
         var response = ClientCalls.blockingUnaryCall(channel, READ, CallOptions.DEFAULT.withDeadlineAfter(
                 Math.min(workflow.remainingNanos(), TimeUnit.SECONDS.toNanos(5)), TimeUnit.NANOSECONDS), request);
         workflow.requireLive();

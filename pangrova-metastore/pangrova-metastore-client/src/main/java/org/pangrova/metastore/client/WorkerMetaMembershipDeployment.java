@@ -4,7 +4,6 @@ import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.metastore.api.MetaRoute;
-import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.GetWorkerRequest;
 import org.pangrova.protocol.meta.v1.ReportWorkerSoftTelemetryRequest;
 import org.pangrova.protocol.meta.v1.WorkerLease;
@@ -112,9 +111,9 @@ public final class WorkerMetaMembershipDeployment implements AutoCloseable {
      */
     private ResolvedPredecessor resolveMetaPredecessor(WorkerRegistration registration) {
         var response = client.getWorker(workers, GetWorkerRequest.newBuilder()
-                .setRoute(CurrentAnchorReplyCodec.encodeRoute(workers))
+                .setRoute(MetaWireCodec.encodeRoute(workers))
                 .setWorkerId(registration.getIdentity().getWorkerId())
-                .setAbsoluteDeadline(at(Instant.now().plus(cap).truncatedTo(ChronoUnit.MICROS)))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(Instant.now().plus(cap).truncatedTo(ChronoUnit.MICROS)))
                 .build());
         if (response.hasUnavailable()) {
             throw new IllegalStateException("Meta current Worker member read unavailable: "
@@ -147,10 +146,6 @@ public final class WorkerMetaMembershipDeployment implements AutoCloseable {
         return fence;
     }
 
-    private static AnchorInstant at(Instant value) {
-        return AnchorInstant.newBuilder().setEpochSecond(value.getEpochSecond()).setNano(value.getNano()).build();
-    }
-
     private record ResolvedPredecessor(Optional<WorkerProcessFence> fence, boolean metaAbsent) {
         private ResolvedPredecessor {
             Objects.requireNonNull(fence, "fence");
@@ -172,9 +167,9 @@ public final class WorkerMetaMembershipDeployment implements AutoCloseable {
             throw new IllegalStateException("Worker hard Meta lease is not Ready for soft telemetry");
         }
         var request = ReportWorkerSoftTelemetryRequest.newBuilder()
-                .setRoute(CurrentAnchorReplyCodec.encodeRoute(workers))
+                .setRoute(MetaWireCodec.encodeRoute(workers))
                 .setExpected(current.getFence())
-                .setAbsoluteDeadline(at(Instant.now().plus(cap).truncatedTo(ChronoUnit.MICROS)))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(Instant.now().plus(cap).truncatedTo(ChronoUnit.MICROS)))
                 .setSample(sample)
                 .build();
         var response = client.reportWorkerSoftTelemetry(workers, request);

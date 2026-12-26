@@ -1,10 +1,8 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
-import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.MethodDescriptor;
-import io.grpc.stub.ClientCalls;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
@@ -24,7 +22,6 @@ import org.pangrova.protocol.meta.v1.SourceBootstrapServiceGrpc;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Objects;
-import java.util.concurrent.TimeUnit;
 
 import static org.pangrova.metastore.client.RootRecoveryAuthorityClient.requireMissing;
 import static org.pangrova.metastore.client.RootRecoveryAuthorityClient.requireUnavailable;
@@ -123,7 +120,7 @@ public final class SourceBootstrapAuthorityClient {
         var request = qualification(targetRoute, operationId, policy, signerPublicKey, acceptanceBody,
                 signature, deadline);
         return Expected.qualification(request).mutation(unary(INSTALL_QUALIFICATION, request,
-                CurrentAnchorReplyCodec.decodeInstant(request.getAbsoluteDeadline()), workflow));
+                MetaWireCodec.decodeInstant(request.getAbsoluteDeadline()), workflow));
     }
 
     /** Read the receipt for the original independently signed provider qualification. */
@@ -134,7 +131,7 @@ public final class SourceBootstrapAuthorityClient {
                 signature, originalDeadline);
         Instant status = statusDeadline.truncatedTo(ChronoUnit.MICROS);
         var request = ResolveCatalogConfigQualificationRequest.newBuilder()
-                .setOriginal(original).setStatusDeadline(at(status)).build();
+                .setOriginal(original).setStatusDeadline(MetaWireCodec.encodeInstant(status)).build();
         return Expected.qualification(original).resolution(unary(RESOLVE_QUALIFICATION, request, status, workflow));
     }
 
@@ -155,12 +152,12 @@ public final class SourceBootstrapAuthorityClient {
         byte[] intent = SourceBootstrapCodec.catalogConfigIntentDigest(targetRoute, operationId, chosen, policy,
                 localLeaf.toByteArray(), administratorRevision, signerPublicKey, acceptanceBody, signature);
         return InstallCatalogConfigQualificationRequest.newBuilder()
-                .setRootRoute(CurrentAnchorReplyCodec.encodeRoute(rootRoute))
-                .setTargetRoute(CurrentAnchorReplyCodec.encodeRoute(targetRoute))
+                .setRootRoute(MetaWireCodec.encodeRoute(rootRoute))
+                .setTargetRoute(MetaWireCodec.encodeRoute(targetRoute))
                 .setOperationId(ByteString.copyFrom(operationId))
                 .setOriginalAdminCertificateSha256(localLeaf)
                 .setOriginalAdminEnrollmentRevision(administratorRevision)
-                .setAbsoluteDeadline(at(chosen))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(chosen))
                 .setIntentSha256(ByteString.copyFrom(intent))
                 .setScopePolicySha256(ByteString.copyFrom(policy.commitment()))
                 .setSignerPublicKey(ByteString.copyFrom(signerPublicKey))
@@ -212,11 +209,11 @@ public final class SourceBootstrapAuthorityClient {
         byte[] intent = SourceBootstrapCodec.bootstrapIntentDigest(localLeaf.toByteArray(), administratorRevision,
                 chosen, targetRoute, importPage, signedArtifact);
         var request = SourceBootstrapMutationRequest.newBuilder()
-                .setRootRoute(CurrentAnchorReplyCodec.encodeRoute(rootRoute))
-                .setTargetRoute(CurrentAnchorReplyCodec.encodeRoute(targetRoute))
+                .setRootRoute(MetaWireCodec.encodeRoute(rootRoute))
+                .setTargetRoute(MetaWireCodec.encodeRoute(targetRoute))
                 .setOriginalAdminCertificateSha256(localLeaf)
                 .setOriginalAdminEnrollmentRevision(administratorRevision)
-                .setAbsoluteDeadline(at(chosen))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(chosen))
                 .setIntentSha256(ByteString.copyFrom(intent));
         ByteString artifact = ByteString.copyFrom(signedArtifact);
         if (importPage) {
@@ -229,14 +226,14 @@ public final class SourceBootstrapAuthorityClient {
 
     private Result mutate(SourceBootstrapMutationRequest request, byte[] operation, MetaCallDeadline workflow) {
         return Expected.bootstrap(request, operation).mutation(unary(MUTATE, request,
-                CurrentAnchorReplyCodec.decodeInstant(request.getAbsoluteDeadline()), workflow));
+                MetaWireCodec.decodeInstant(request.getAbsoluteDeadline()), workflow));
     }
 
     private Resolution resolve(SourceBootstrapMutationRequest original, byte[] operation,
             Instant statusDeadline, MetaCallDeadline workflow) {
         Instant status = statusDeadline.truncatedTo(ChronoUnit.MICROS);
         var request = ResolveSourceBootstrapRequest.newBuilder().setOriginal(original)
-                .setStatusDeadline(at(status)).build();
+                .setStatusDeadline(MetaWireCodec.encodeInstant(status)).build();
         return Expected.bootstrap(original, operation).resolution(unary(RESOLVE, request, status, workflow));
     }
 
@@ -310,30 +307,15 @@ public final class SourceBootstrapAuthorityClient {
                 default -> throw invalid("Missing source bootstrap receipt outcome");
             };
             return new Receipt(receipt.getOperationId().toByteArray(), receipt.getIntentSha256().toByteArray(),
-                    CurrentAnchorReplyCodec.decodeInstant(receipt.getOriginalDeadline()),
+                    MetaWireCodec.decodeInstant(receipt.getOriginalDeadline()),
                     receipt.getAppliedRevision(), outcome);
-        }
-    }
-
-    private void requireRequest(com.google.protobuf.Message request) {
-        MetaWireCodec.requireKnown(request);
-        if (request.getSerializedSize() > MAX_REQUEST) {
-            throw new IllegalArgumentException("Source bootstrap request exceeds frame bound");
         }
     }
 
     private <Q extends com.google.protobuf.Message, S extends com.google.protobuf.Message> S unary(
             MethodDescriptor<Q, S> method, Q request, Instant chosen, MetaCallDeadline workflow) {
         workflow.limit(chosen);
-        requireRequest(request);
-        var response = ClientCalls.blockingUnaryCall(selected, method, CallOptions.DEFAULT
-                .withDeadlineAfter(workflow.remainingNanos(), TimeUnit.NANOSECONDS), request);
-        workflow.requireLive();
-        return response;
-    }
-
-    private static AnchorInstant at(Instant value) {
-        return AnchorInstant.newBuilder()
-                .setEpochSecond(value.getEpochSecond()).setNano(value.getNano()).build();
+        MetaWireCodec.requireKnown(request);
+        return MetaWireCodec.unary(selected, method, request, MAX_REQUEST, workflow);
     }
 }

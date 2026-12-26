@@ -129,14 +129,14 @@ final class RootRecoveryResolutionTest {
         assertEquals(missing, assertInstanceOf(RootRecoveryAuthorityClient.Missing.class,
                 revoke(status, workflow())).observation());
         var original = observedRoot.getOriginal();
-        assertEquals(CurrentAnchorReplyCodec.encodeRoute(ROOT), original.getRoute());
+        assertEquals(MetaWireCodec.encodeRoute(ROOT), original.getRoute());
         assertEquals(ADMIN, original.getOriginalAdminCertificateSha256());
         assertEquals(7, original.getOriginalAdminEnrollmentRevision());
         assertEquals(TARGET, original.getRevoke().getCertificateSha256());
         assertEquals(5, original.getRevoke().getExpectedEnrollmentRevision());
         assertEquals(ORIGINAL.truncatedTo(ChronoUnit.MICROS),
-                CurrentAnchorReplyCodec.decodeInstant(original.getAbsoluteDeadline()));
-        assertEquals(status, CurrentAnchorReplyCodec.decodeInstant(observedRoot.getStatusDeadline()));
+                MetaWireCodec.decodeInstant(original.getAbsoluteDeadline()));
+        assertEquals(status, MetaWireCodec.decodeInstant(observedRoot.getStatusDeadline()));
         var receipt = RootActorMutationReceipt.newBuilder().setOperationId(OPERATION)
                 .setIntentSha256(TARGET).setOriginalDeadline(original.getAbsoluteDeadline())
                 .setAppliedRevision(10).setActive(false).setCertificateSha256(TARGET);
@@ -199,8 +199,8 @@ final class RootRecoveryResolutionTest {
         assertEquals(ADMIN, original.getOriginalAdminCertificateSha256());
         assertEquals(7, original.getOriginalAdminEnrollmentRevision());
         assertEquals(ORIGINAL.truncatedTo(ChronoUnit.MICROS),
-                CurrentAnchorReplyCodec.decodeInstant(original.getAbsoluteDeadline()));
-        assertEquals(status, CurrentAnchorReplyCodec.decodeInstant(observedSource.getStatusDeadline()));
+                MetaWireCodec.decodeInstant(original.getAbsoluteDeadline()));
+        assertEquals(status, MetaWireCodec.decodeInstant(observedSource.getStatusDeadline()));
         var missing = RootRecoveryOperationMissing.newBuilder().setApplied(CUT)
                 .setOperationId(ByteString.copyFrom(SourceBootstrapCodec.pageOperationId(pending, policy, 0)))
                 .setIntentSha256(original.getIntentSha256());

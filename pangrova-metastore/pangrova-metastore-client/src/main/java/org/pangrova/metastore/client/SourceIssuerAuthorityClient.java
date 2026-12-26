@@ -74,7 +74,7 @@ public final class SourceIssuerAuthorityClient {
 
     SourceIssuerAuthorityClient(Channel channel, MetaRoute route) {
         this.channel = Objects.requireNonNull(channel);
-        this.route = CurrentAnchorReplyCodec.encodeRoute(route);
+        this.route = MetaWireCodec.encodeRoute(route);
         if (!SOURCE_SCOPE.equals(this.route.getScopeId())) throw new IllegalArgumentException("Wrong source scope");
     }
 
@@ -166,7 +166,7 @@ public final class SourceIssuerAuthorityClient {
             throw invalid("Wrong original close outcome");
         }
         return new SessionCommitted(session, value.getRevision(),
-                CurrentAnchorReplyCodec.decodeInstant(value.getExpiresAt()), properties, value.getClosed(), receipt);
+                MetaWireCodec.decodeInstant(value.getExpiresAt()), properties, value.getClosed(), receipt);
     }
 
     /** Exact selected session value; neither current head nor old receipt admits a query by itself. */
@@ -269,7 +269,7 @@ public final class SourceIssuerAuthorityClient {
         SourceIssuerIntentCodec.requireOwner(owner);
         workflow.limit(deadline);
         builder.setRoute(route).setTenant(owner.tenant()).setPrincipal(owner.principal())
-                .setAbsoluteDeadline(CurrentAnchorReplyCodec.encodeInstant(deadline));
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline));
         if (!builder.hasOpenReceipt()) builder.setSessionId(SourceIssuerIntentCodec.sessionId(session));
         var original = builder.build();
         long started = System.nanoTime();
@@ -306,8 +306,8 @@ public final class SourceIssuerAuthorityClient {
                 || !selectedProperties.equals(properties(original.getOpenReceipt().getOriginalPropertiesList())))) {
             throw invalid("Changed original keyed OPEN receipt");
         }
-        Instant expires = CurrentAnchorReplyCodec.decodeInstant(value.getExpiresAt());
-        Instant cutExpires = CurrentAnchorReplyCodec.decodeInstant(value.getObservationExpiresAt());
+        Instant expires = MetaWireCodec.decodeInstant(value.getExpiresAt());
+        Instant cutExpires = MetaWireCodec.decodeInstant(value.getObservationExpiresAt());
         Instant horizon = head ? expires : expires.plus(Duration.ofDays(7));
         if (!observed.isBefore(cutExpires) || cutExpires.isAfter(deadline)
                 || cutExpires.isAfter(observed.plusSeconds(5)) || cutExpires.isAfter(horizon)) {
@@ -396,7 +396,7 @@ public final class SourceIssuerAuthorityClient {
         workflow.limit(statusDeadline);
         var response = MetaWireCodec.unary(channel, READ, ReadSourceQueryAdmissionRequest.newBuilder()
                 .setOriginal(request(SourceIssuerIntentCodec.freeze(query, originalDeadline)))
-                .setStatusDeadline(CurrentAnchorReplyCodec.encodeInstant(statusDeadline)).build(), MAX_FRAME, workflow);
+                .setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).build(), MAX_FRAME, workflow);
         if (response.hasUnavailable()) return rejected(response.getUnavailable());
         if (!response.hasObservation()) throw invalid("Missing selected original query admission");
         var value = response.getObservation();
@@ -467,7 +467,7 @@ public final class SourceIssuerAuthorityClient {
             }
             case MISSING -> {
                 SourceAuthorityChecks.requireMissing(request,
-                        CurrentAnchorReplyCodec.decodeInstant(request.getAbsoluteDeadline()), status.getMissing());
+                        MetaWireCodec.decodeInstant(request.getAbsoluteDeadline()), status.getMissing());
                 yield java.util.Optional.empty();
             }
             case UNAVAILABLE -> {
@@ -495,8 +495,8 @@ public final class SourceIssuerAuthorityClient {
     private static VerifiedAdmission admission(FreezeQuery query, AnchorInstant admittedAt, AnchorInstant expiresAt,
             ByteString sha256, MetaCallDeadline workflow) {
         try {
-            return new VerifiedAdmission(new FrozenAdmission(query, CurrentAnchorReplyCodec.decodeInstant(admittedAt),
-                    CurrentAnchorReplyCodec.decodeInstant(expiresAt), SourceAuthorityChecks.digest(sha256)), workflow);
+            return new VerifiedAdmission(new FrozenAdmission(query, MetaWireCodec.decodeInstant(admittedAt),
+                    MetaWireCodec.decodeInstant(expiresAt), SourceAuthorityChecks.digest(sha256)), workflow);
         } catch (IllegalArgumentException malformed) {
             throw invalid("Invalid exact original committed query admission");
         }

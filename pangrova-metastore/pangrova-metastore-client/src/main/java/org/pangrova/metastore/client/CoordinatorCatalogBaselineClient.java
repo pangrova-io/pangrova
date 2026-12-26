@@ -8,7 +8,6 @@ import io.grpc.Status;
 import io.grpc.stub.ClientCalls;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
-import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogBaselineComplete;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogRecord;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipReceipt;
@@ -69,9 +68,8 @@ public final class CoordinatorCatalogBaselineClient {
         CoordinatorMembershipIntentCodec.nonzeroDigest(member.getRegistrationSha256());
         var deadline = MetaCallDeadline.start(absoluteDeadline, WORKFLOW_CAP);
         var base = ReadCoordinatorCatalogBaselineRequest.newBuilder()
-                .setRegistryRoute(CurrentAnchorReplyCodec.encodeRoute(registry))
-                .setExpected(member.getFence()).setAbsoluteDeadline(AnchorInstant.newBuilder()
-                        .setEpochSecond(absoluteDeadline.getEpochSecond()).setNano(absoluteDeadline.getNano()))
+                .setRegistryRoute(MetaWireCodec.encodeRoute(registry))
+                .setExpected(member.getFence()).setAbsoluteDeadline(MetaWireCodec.encodeInstant(absoluteDeadline))
                 .setMaxPageRecords(limits.maxPageRecords()).setMaxResponseBytes(limits.maxPageBytes()).build();
         var request = base.toBuilder().setFresh(StartWorkerList.getDefaultInstance()).build();
         var roster = new RosterAccumulator(limits);
@@ -148,8 +146,8 @@ public final class CoordinatorCatalogBaselineClient {
         RegistryReplyCodec.requireLog(cut.getApplied());
         require(cut.getApplied().getIndex() != 0 && Long.compareUnsigned(cut.getRoute().getDirectoryRevision(),
                 cut.getApplied().getIndex()) <= 0, "Catalog route revision exceeds selected applied log");
-        Instant observed = CurrentAnchorReplyCodec.decodeInstant(cut.getObservedAt());
-        Instant expires = CurrentAnchorReplyCodec.decodeInstant(cut.getExpiresAt());
+        Instant observed = MetaWireCodec.decodeInstant(cut.getObservedAt());
+        Instant expires = MetaWireCodec.decodeInstant(cut.getExpiresAt());
         Instant now = Instant.now();
         require(!observed.isAfter(now) && observed.isBefore(expires) && now.isBefore(expires)
                 && !expires.isAfter(absoluteDeadline), "Expired or future catalog baseline cut");

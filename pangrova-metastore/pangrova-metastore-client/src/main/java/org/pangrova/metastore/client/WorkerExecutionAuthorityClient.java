@@ -10,7 +10,6 @@ import io.grpc.stub.ClientCalls;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.metastore.api.MetaRoute;
-import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerServiceGrpc;
 import org.pangrova.protocol.meta.v1.ReadRoute;
 import org.pangrova.protocol.meta.v1.ReadWorkerExecutionAuthorityRequest;
@@ -124,7 +123,7 @@ public final class WorkerExecutionAuthorityClient {
                 ByteString.copyFrom(Sha256Digests.sha256().digest(attempt.toByteArray()));
         ByteString sealSha = ByteString.copyFrom(Sha256Digests.sha256().digest(seal.toByteArray()));
         Instant absolute = Instant.ofEpochMilli(seal.getDeadlineEpochMs());
-        var localExpiry = CurrentAnchorReplyCodec.decodeInstant(localLease.getCommittedExpiresAt());
+        var localExpiry = MetaWireCodec.decodeInstant(localLease.getCommittedExpiresAt());
         if (localExpiry.isBefore(absolute)) {
             absolute = localExpiry;
         }
@@ -134,8 +133,8 @@ public final class WorkerExecutionAuthorityClient {
         var workflow = MetaCallDeadline.start(statusDeadline, cap);
         var original =
                 ReadWorkerExecutionAuthorityRequest.newBuilder()
-                        .setRootRoute(CurrentAnchorReplyCodec.encodeRoute(root))
-                        .setWorkerRegistryRoute(CurrentAnchorReplyCodec.encodeRoute(registry))
+                        .setRootRoute(MetaWireCodec.encodeRoute(root))
+                        .setWorkerRegistryRoute(MetaWireCodec.encodeRoute(registry))
                         .setExecutionId(attempt.getQueryOrJobId())
                         .setTaskId(attempt.getTaskId())
                         .setOwnerId(owner.getOwnerId())
@@ -147,9 +146,7 @@ public final class WorkerExecutionAuthorityClient {
                         .setAdmissionSealSha256(sealSha)
                         .setOriginalControlEpoch(attempt.getControlEpoch())
                         .setStatusDeadline(
-                                AnchorInstant.newBuilder()
-                                        .setEpochSecond(statusDeadline.getEpochSecond())
-                                        .setNano(statusDeadline.getNano()))
+                                MetaWireCodec.encodeInstant(statusDeadline))
                         .build();
         if (original.getSerializedSize() > MAX_BYTES) throw denied();
         var response =
@@ -209,8 +206,8 @@ public final class WorkerExecutionAuthorityClient {
         var source = selected(v.getSelectedSourceRoute(), SOURCE);
         var execution = selected(v.getSelectedExecutionRoute(), EXECUTION);
         if (execution.authorityEpoch() != attempt.getControlEpoch()) throw denied();
-        Instant observed = CurrentAnchorReplyCodec.decodeInstant(v.getObservedAt());
-        Instant expiry = CurrentAnchorReplyCodec.decodeInstant(v.getExpiresAt());
+        Instant observed = MetaWireCodec.decodeInstant(v.getObservedAt());
+        Instant expiry = MetaWireCodec.decodeInstant(v.getExpiresAt());
         if (observed.isAfter(Instant.now())
                 || !expiry.isAfter(observed)
                 || expiry.isAfter(statusDeadline)

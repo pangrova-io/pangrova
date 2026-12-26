@@ -83,6 +83,16 @@ final class QueryJournalAuthorityClientTlsTest {
     private static final String EVENT_ACCEPTANCE = "0c".repeat(32);
 
     @Test
+    void retainedTerminalDeadlineAcceptsTheLastExactMillisecondAndRejectsOverflow() throws IOException {
+        var service = new FixtureService();
+        long last = Long.MAX_VALUE - service.draft.retentionMillis();
+        var record = QueryJournalAcceptedRecordCodec.decode(service.acceptedBody(last), 65536);
+        assertEquals(Instant.ofEpochMilli(Long.MAX_VALUE), record.replayValidThrough().orElseThrow());
+        assertThrows(IOException.class,
+                () -> QueryJournalAcceptedRecordCodec.decode(service.acceptedBody(last + 1), 65536));
+    }
+
+    @Test
     void exactSelectedStarterAndOriginalDeadlineAllowOnlyOneClaim() throws Exception {
         try (var f = new Fixture()) {
             Instant deadline = Instant.now().plusSeconds(20);
@@ -360,6 +370,10 @@ final class QueryJournalAuthorityClientTlsTest {
         }
 
         private ByteString acceptedBody() {
+            return acceptedBody(null);
+        }
+
+        private ByteString acceptedBody(Long terminalTimestamp) {
             try (var bytes = new ByteArrayOutputStream(); var out = new DataOutputStream(bytes)) {
                 SourceCatalogIntentCodec.writeOwner(out, draft.owner());
                 SourceIssuerIntentCodec.writeOwner(out, draft.subject());
@@ -374,7 +388,14 @@ final class QueryJournalAuthorityClientTlsTest {
                 ImmutableRootRefCodec.writeObject(out, new ObjectRef(
                         draft.target().target().acknowledged("original-accepted"), CONTENT));
                 out.write(HexFormat.of().parseHex(EVENT_ACCEPTANCE));
-                out.writeByte(0);
+                out.writeBoolean(terminalTimestamp != null);
+                if (terminalTimestamp != null) {
+                    out.writeByte(1);
+                    SourceIssuerIntentCodec.writeUuid(out, new UUID(1, 1));
+                    out.writeLong(terminalTimestamp);
+                    ImmutableRootRefCodec.writeObject(out, new ObjectRef(
+                            draft.target().target().acknowledged("original-terminal"), CONTENT));
+                }
                 return ByteString.copyFrom(bytes.toByteArray());
             } catch (IOException e) {
                 throw new AssertionError(e);

@@ -77,7 +77,7 @@ public final class ManagedFormatIntentCodec {
             digestBytes(exclusiveNamespaceSha256);
             digestBytes(signedPolicySha256);
             originalSignedPolicy.requireLimit(MAX_NATIVE_POLICY);
-            if (!originalSignedPolicy.revision().scopeSha256().equals(providerScopeSha256)) {
+            if (!Sha256Digests.equalSha256(originalSignedPolicy.revision().scopeSha256(), providerScopeSha256)) {
                 throw invalid();
             }
         }

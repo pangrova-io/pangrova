@@ -60,9 +60,9 @@ public final class SourceFileRegistryIntentCodec {
     public record CoordinatorActor(byte[] certificateSha256, long enrollmentRevision,
             String coordinatorId, String coordinatorIncarnation) {
         public CoordinatorActor {
-            certificateSha256 = Objects.requireNonNull(certificateSha256, "certificate").clone();
-            if (certificateSha256.length != 32 || Arrays.equals(certificateSha256, new byte[32])
-                    || enrollmentRevision <= 0) throw invalid();
+            certificateSha256 = SourceAuthorityChecks.copyDigest(
+                    Objects.requireNonNull(certificateSha256, "certificate"), "coordinator certificate SHA-256");
+            if (enrollmentRevision <= 0) throw invalid();
             named(coordinatorId, MAX_COORDINATOR_CHARS);
             named(coordinatorIncarnation, MAX_COORDINATOR_CHARS);
             try {

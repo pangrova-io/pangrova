@@ -30,7 +30,7 @@ final class ExecutionOwnerIntentCodec {
         WorkerRegistryIntentCodec.requireOpaque(request.getOperationId());
         require(request.hasOwner() && request.hasAbsoluteDeadline(), "Missing exact execution owner intent");
         CoordinatorMembershipIntentCodec.requireFence(request.getOwner());
-        var time = CurrentAnchorReplyCodec.decodeInstant(request.getAbsoluteDeadline());
+        var time = MetaWireCodec.decodeInstant(request.getAbsoluteDeadline());
         requireMicros(time);
         boolean bulk = request.hasRenewOwned() || request.hasYieldOwned() || request.hasClaimExpired();
         if (bulk) require(request.getExecutionId().isEmpty(), "Bulk operation has no individual execution identity");

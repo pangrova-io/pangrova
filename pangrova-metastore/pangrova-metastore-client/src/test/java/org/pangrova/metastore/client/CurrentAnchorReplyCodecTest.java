@@ -26,7 +26,7 @@ final class CurrentAnchorReplyCodecTest {
 
     private static CurrentAnchorObservation.Builder observation() {
         return CurrentAnchorObservation.newBuilder()
-                .setRoute(CurrentAnchorReplyCodec.encodeRoute(route()))
+                .setRoute(MetaWireCodec.encodeRoute(route()))
                 .setAppliedRevision(-2L).setObservedAt(at(10, 1))
                 .setExecutionId("exec-执行");
     }

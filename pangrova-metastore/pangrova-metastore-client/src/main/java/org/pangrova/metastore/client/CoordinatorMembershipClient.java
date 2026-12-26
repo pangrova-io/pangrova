@@ -61,7 +61,7 @@ public final class CoordinatorMembershipClient {
         this.localTlsLeafSha256 = Objects.requireNonNull(localTlsLeafSha256);
         CoordinatorMembershipIntentCodec.requireIdentity(identity);
         CoordinatorMembershipIntentCodec.nonzeroDigest(localTlsLeafSha256);
-        require(CurrentAnchorReplyCodec.encodeRoute(route).getScopeId().equals(SCOPE),
+        require(MetaWireCodec.encodeRoute(route).getScopeId().equals(SCOPE),
                 "not the Coordinator registry selected route");
     }
 
@@ -72,7 +72,7 @@ public final class CoordinatorMembershipClient {
     /** Reopen the current exact self-enrollment on this selected TLS channel. */
     public ReadCoordinatorEnrollmentResponse readEnrollment(Instant deadline) {
         var request = ReadCoordinatorEnrollmentRequest.newBuilder()
-                .setRoute(CurrentAnchorReplyCodec.encodeRoute(route)).setAbsoluteDeadline(at(deadline)).build();
+                .setRoute(MetaWireCodec.encodeRoute(route)).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build();
         return unary(READ, request, deadline, response -> {
             switch (response.getResultCase()) {
                 case ENROLLMENT -> requireEnrollment(response.getEnrollment(), deadline);
@@ -90,8 +90,8 @@ public final class CoordinatorMembershipClient {
                 && action.getOriginalCertificateSha256().isEmpty() && !action.hasOriginalEnrollmentRevision()
                 && !action.hasRoute() && !action.hasAbsoluteDeadline(),
                 "cannot replace an original Coordinator intent");
-        var draft = action.toBuilder().setRoute(CurrentAnchorReplyCodec.encodeRoute(route))
-                .setAbsoluteDeadline(at(originalDeadline)).setOriginalCertificateSha256(localTlsLeafSha256)
+        var draft = action.toBuilder().setRoute(MetaWireCodec.encodeRoute(route))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(originalDeadline)).setOriginalCertificateSha256(localTlsLeafSha256)
                 .setOriginalEnrollmentRevision(enrollment.getEnrollmentRevision()).build();
         var frozen = draft.toBuilder().setIntentSha256(CoordinatorMembershipIntentCodec.intentSha256(draft)).build();
         requireOriginal(frozen);
@@ -101,7 +101,7 @@ public final class CoordinatorMembershipClient {
     /** No automatic retry. Any missing ACK goes only through exact original status. */
     public CoordinatorMembershipMutationResponse mutate(CoordinatorMembershipMutationRequest original) {
         requireOriginal(original);
-        Instant deadline = CurrentAnchorReplyCodec.decodeInstant(original.getAbsoluteDeadline());
+        Instant deadline = MetaWireCodec.decodeInstant(original.getAbsoluteDeadline());
         return unary(MUTATE, original, deadline, response -> {
             switch (response.getResultCase()) {
                 case RECEIPT -> requireReceipt(original, response.getReceipt());
@@ -123,7 +123,7 @@ public final class CoordinatorMembershipClient {
             Instant statusDeadline) {
         requireOriginal(original);
         var request = ResolveCoordinatorMembershipRequest.newBuilder().setOriginal(original)
-                .setStatusDeadline(at(statusDeadline)).build();
+                .setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).build();
         return unary(RESOLVE, request, statusDeadline, response -> {
             switch (response.getResultCase()) {
                 case RECEIPT -> requireReceipt(original, response.getReceipt());
@@ -163,7 +163,7 @@ public final class CoordinatorMembershipClient {
     }
 
     private void requireEnrollment(CurrentCoordinatorEnrollment enrollment, Instant deadline) {
-        require(enrollment.hasRoute() && enrollment.getRoute().equals(CurrentAnchorReplyCodec.encodeRoute(route))
+        require(enrollment.hasRoute() && enrollment.getRoute().equals(MetaWireCodec.encodeRoute(route))
                 && enrollment.hasIdentity() && enrollment.getIdentity().equals(identity)
                 && enrollment.hasEnrollmentRevision() && enrollment.getEnrollmentRevision() != 0
                 && CoordinatorMembershipIntentCodec.digestEquals(enrollment.getCertificateSha256(), localTlsLeafSha256),
@@ -175,7 +175,7 @@ public final class CoordinatorMembershipClient {
     }
 
     private void requireOriginal(CoordinatorMembershipMutationRequest original) {
-        require(original.hasRoute() && original.getRoute().equals(CurrentAnchorReplyCodec.encodeRoute(route))
+        require(original.hasRoute() && original.getRoute().equals(MetaWireCodec.encodeRoute(route))
                 && original.hasAbsoluteDeadline()
                 && CoordinatorMembershipIntentCodec.actor(original).equals(identity)
                 && CoordinatorMembershipIntentCodec.digestEquals(original.getOriginalCertificateSha256(),
@@ -197,7 +197,7 @@ public final class CoordinatorMembershipClient {
                 && receipt.hasExpiresAt(), "different immutable Coordinator receipt");
         CoordinatorMembershipIntentCodec.requireFence(receipt.getFence());
         CoordinatorMembershipIntentCodec.nonzeroDigest(receipt.getRegistrationSha256());
-        var expiry = CurrentAnchorReplyCodec.decodeInstant(receipt.getExpiresAt());
+        var expiry = MetaWireCodec.decodeInstant(receipt.getExpiresAt());
         require(expiry.getNano() % 1_000 == 0, "noncanonical Coordinator lease expiry");
         switch (original.getActionCase()) {
             case REGISTER -> requireRegisteredReceipt(original, receipt);
@@ -269,7 +269,7 @@ public final class CoordinatorMembershipClient {
     }
 
     private static void requireObserved(AnchorInstant value, Instant absoluteDeadline) {
-        Instant observed = CurrentAnchorReplyCodec.decodeInstant(value);
+        Instant observed = MetaWireCodec.decodeInstant(value);
         Instant now = Instant.now();
         require(!observed.isAfter(now) && observed.isBefore(absoluteDeadline) && now.isBefore(absoluteDeadline),
                 "Coordinator observation outside live absolute deadline");
@@ -294,10 +294,5 @@ public final class CoordinatorMembershipClient {
         }
         deadline.requireLive();
         return result;
-    }
-
-    private static AnchorInstant at(Instant value) {
-        Objects.requireNonNull(value);
-        return AnchorInstant.newBuilder().setEpochSecond(value.getEpochSecond()).setNano(value.getNano()).build();
     }
 }

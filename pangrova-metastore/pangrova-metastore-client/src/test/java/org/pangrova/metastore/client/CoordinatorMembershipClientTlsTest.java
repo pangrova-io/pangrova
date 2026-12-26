@@ -351,7 +351,7 @@ final class CoordinatorMembershipClientTlsTest {
                 Instant begin = Instant.now();
                 var mutation = executor.submit(() -> session.markReady(baseline, workflowEnd));
                 assertTrue(fixture.service.markReadyEntered.await(5, TimeUnit.SECONDS));
-                Instant frozen = CurrentAnchorReplyCodec.decodeInstant(
+                Instant frozen = MetaWireCodec.decodeInstant(
                         fixture.service.markReadyDeadline);
                 assertTrue(!frozen.isAfter(begin.plusSeconds(11)));
                 assertTrue(frozen.isBefore(workflowEnd));
@@ -373,7 +373,7 @@ final class CoordinatorMembershipClientTlsTest {
                         mutation.get(5, TimeUnit.SECONDS).getLifecycle());
                 assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY,
                         maintenance.get(5, TimeUnit.SECONDS).orElseThrow().getLifecycle());
-                Instant renewed = CurrentAnchorReplyCodec.decodeInstant(fixture.service.renewDeadline);
+                Instant renewed = MetaWireCodec.decodeInstant(fixture.service.renewDeadline);
                 assertTrue(!renewed.isBefore(resumed.plusSeconds(9)));
                 assertTrue(session.registeredLeaseLive());
                 assertFalse(session.readyLeaseLive());
@@ -550,7 +550,7 @@ final class CoordinatorMembershipClientTlsTest {
         }
 
         private ReadRoute catalogRoute() {
-            return CurrentAnchorReplyCodec.encodeRoute(ROUTE).toBuilder()
+            return MetaWireCodec.encodeRoute(ROUTE).toBuilder()
                     .setScopeId(ByteString.copyFromUtf8("system/security-source-publication/v1")).build();
         }
 
@@ -683,7 +683,7 @@ final class CoordinatorMembershipClientTlsTest {
         @Override public void readExecutionOwnership(org.pangrova.protocol.meta.v1.ReadExecutionOwnershipRequest request,
                 StreamObserver<org.pangrova.protocol.meta.v1.ReadExecutionOwnershipResponse> out) {
             if (!leaf.equals(TLS_LEAF.get())) throw Status.PERMISSION_DENIED.asRuntimeException();
-            assertEquals(CurrentAnchorReplyCodec.encodeRoute(EXECUTION_ROUTE), request.getRoute());
+            assertEquals(MetaWireCodec.encodeRoute(EXECUTION_ROUTE), request.getRoute());
             assertEquals(anchor.executionId(), request.getExecutionId());
             reads++;
             var response = org.pangrova.protocol.meta.v1.ReadExecutionOwnershipResponse.newBuilder();

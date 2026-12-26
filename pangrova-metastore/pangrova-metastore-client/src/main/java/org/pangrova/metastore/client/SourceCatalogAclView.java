@@ -429,7 +429,7 @@ public final class SourceCatalogAclView {
                         grant.hasColumn() ? grant.getColumn() : null,
                         grant.getWithGrantOption(), grant.getCascadeRevoke(),
                         grant.hasGrantedBy() ? grant.getGrantedBy() : null,
-                        CurrentAnchorReplyCodec.decodeInstant(grant.getGrantedAt()),
+                        MetaWireCodec.decodeInstant(grant.getGrantedAt()),
                         grant.hasParentGrantId() ? grant.getParentGrantId() : null));
             }
             roleGrants.add(new RoleGrants(role.getRole(), grants));
@@ -451,8 +451,8 @@ public final class SourceCatalogAclView {
                 || !value.hasObservationExpiresAt() || !value.hasObservedAt()) {
             throw new IllegalArgumentException("Changed ACL observation identity");
         }
-        Instant observed = CurrentAnchorReplyCodec.decodeInstant(value.getObservedAt());
-        Instant expires = CurrentAnchorReplyCodec.decodeInstant(value.getObservationExpiresAt());
+        Instant observed = MetaWireCodec.decodeInstant(value.getObservedAt());
+        Instant expires = MetaWireCodec.decodeInstant(value.getObservationExpiresAt());
         var observation = new Observation(value.getTenant(), value.getPrincipal(),
                 value.getAuthorizationRevision(), value.getApplied().getIndex(), observed, expires,
                 value.getTenantActive(), value.getAllowedCatalogsList(), value.getAllowedSchemasList(),

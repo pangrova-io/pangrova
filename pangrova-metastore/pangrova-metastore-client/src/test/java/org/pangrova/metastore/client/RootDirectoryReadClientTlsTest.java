@@ -84,7 +84,7 @@ final class RootDirectoryReadClientTlsTest {
         @Override public void resolveScopeRoute(ResolveScopeRouteRequest request,
                 StreamObserver<ResolveScopeRouteResponse> out) {
             calls++;
-            assertEquals(CurrentAnchorReplyCodec.encodeRoute(ROOT_ROUTE), request.getRootRoute());
+            assertEquals(MetaWireCodec.encodeRoute(ROOT_ROUTE), request.getRootRoute());
             assertEquals(WORKER, request.getScopeId());
             if (mode == 5) {
                 out.onNext(ResolveScopeRouteResponse.newBuilder().setUnavailable(WorkerUnavailable.newBuilder()

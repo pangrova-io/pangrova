@@ -10,7 +10,6 @@ import io.grpc.stub.ClientCalls;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.SourcePublicationAuthorityClient.OriginalCall;
-import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.ManagedIcebergCatalogObservation;
 import org.pangrova.protocol.meta.v1.ManagedIcebergNamespaceObservation;
 import org.pangrova.protocol.meta.v1.ManagedIcebergProperty;
@@ -63,7 +62,7 @@ public final class ManagedIcebergCatalogAuthorityClient {
     ManagedIcebergCatalogAuthorityClient(Channel channel, MetaRoute route,
                                          String coordinatorCertificateSha256) {
         this.channel = Objects.requireNonNull(channel, "channel");
-        this.route = CurrentAnchorReplyCodec.encodeRoute(route);
+        this.route = MetaWireCodec.encodeRoute(route);
         if (!SOURCE_SCOPE.equals(this.route.getScopeId())) {
             throw new IllegalArgumentException("Wrong source scope");
         }
@@ -156,7 +155,7 @@ public final class ManagedIcebergCatalogAuthorityClient {
         workflow.limit(absoluteDeadline);
         var builder = ReadManagedIcebergCatalogRequest.newBuilder().setRoute(route)
                 .setTenant(tenant).setPrincipal(principal).setCatalog(catalog)
-                .setAbsoluteDeadline(instant(absoluteDeadline));
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(absoluteDeadline));
         if (query instanceof ListNamespaces) {
             builder.setListNamespaces(org.pangrova.protocol.meta.v1.ManagedIcebergListNamespaces.getDefaultInstance());
         } else if (query instanceof NamespaceName value) {
@@ -187,7 +186,7 @@ public final class ManagedIcebergCatalogAuthorityClient {
         }
         Instant observed = SourceAuthorityChecks.requireReadCut(route, value.getRoute(), value.getApplied(),
                 value.getObservedAt(), absoluteDeadline);
-        Instant expires = CurrentAnchorReplyCodec.decodeInstant(value.getObservationExpiresAt());
+        Instant expires = MetaWireCodec.decodeInstant(value.getObservationExpiresAt());
         if (!observed.isBefore(expires) || expires.isAfter(absoluteDeadline)
                 || expires.isAfter(observed.plusSeconds(5)) || !Instant.now().isBefore(expires)) {
             throw invalid("Invalid managed Iceberg catalog observation lifetime");
@@ -454,10 +453,6 @@ public final class ManagedIcebergCatalogAuthorityClient {
                 || value.indexOf('\0') >= 0 || value.chars().anyMatch(c -> c < PRINTABLE_MIN || c > PRINTABLE_MAX)) {
             throw invalid("Invalid managed Iceberg catalog location");
         }
-    }
-
-    private static AnchorInstant instant(Instant value) {
-        return AnchorInstant.newBuilder().setEpochSecond(value.getEpochSecond()).setNano(value.getNano()).build();
     }
 
     private static RuntimeException invalid(String message) {

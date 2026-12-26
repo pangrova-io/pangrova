@@ -8,7 +8,6 @@ import io.grpc.Status;
 import io.grpc.stub.ClientCalls;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.metastore.api.MetaRoute;
-import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipReceipt;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogInvalidationRecord;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipServiceGrpc;
@@ -46,9 +45,8 @@ final class CoordinatorCatalogInvalidationClient {
         RegistryReplyCodec.requirePageLimits(128, maximumBytes);
         var deadline = MetaCallDeadline.start(absoluteDeadline, CoordinatorCatalogBaselineClient.WORKFLOW_CAP);
         var request = ReadCoordinatorCatalogInvalidationRequest.newBuilder()
-                .setRegistryRoute(CurrentAnchorReplyCodec.encodeRoute(route)).setExpected(member.getFence())
-                .setAbsoluteDeadline(AnchorInstant.newBuilder().setEpochSecond(absoluteDeadline.getEpochSecond())
-                        .setNano(absoluteDeadline.getNano())).setMaxResponseBytes(maximumBytes).build();
+                .setRegistryRoute(MetaWireCodec.encodeRoute(route)).setExpected(member.getFence())
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(absoluteDeadline)).setMaxResponseBytes(maximumBytes).build();
         var response = ClientCalls.blockingUnaryCall(channel, READ, CallOptions.DEFAULT.withDeadlineAfter(
                 Math.min(deadline.remainingNanos(), TimeUnit.SECONDS.toNanos(5)), TimeUnit.NANOSECONDS), request);
         deadline.requireLive();

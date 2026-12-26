@@ -35,7 +35,7 @@ final class CoordinatorMembershipIntentCodec {
         nonzeroDigest(value.getOriginalCertificateSha256());
         require(value.hasOriginalEnrollmentRevision() && value.getOriginalEnrollmentRevision() != 0,
                 "missing exact original enrollment revision");
-        var deadline = CurrentAnchorReplyCodec.decodeInstant(value.getAbsoluteDeadline());
+        var deadline = MetaWireCodec.decodeInstant(value.getAbsoluteDeadline());
         return digest(out -> {
             out.write(MEMBERSHIP_DOMAIN);
             frame(out, value.getOperationId().toByteArray());

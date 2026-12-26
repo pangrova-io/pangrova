@@ -55,9 +55,9 @@ final class RegistryReplyCodec {
     private RegistryReplyCodec() {}
 
     static Instant requireRoute(MetaRoute route, ReadRoute request, AnchorInstant deadline) {
-        require(request.equals(CurrentAnchorReplyCodec.encodeRoute(route)) && request.getScopeId().equals(WORKER_SCOPE),
+        require(request.equals(MetaWireCodec.encodeRoute(route)) && request.getScopeId().equals(WORKER_SCOPE),
                 "Registry request differs from selected directory route");
-        return CurrentAnchorReplyCodec.decodeInstant(deadline);
+        return MetaWireCodec.decodeInstant(deadline);
     }
 
     static void requirePageLimits(int count, int bytes) {
@@ -125,7 +125,7 @@ final class RegistryReplyCodec {
         require(r.getOperationId().equals(operation) && r.getIntentSha256().equals(digest)
                 && r.hasAppliedRevision() && r.getAppliedRevision() != 0 && r.hasAbsoluteDeadline(),
                 "different original operation receipt");
-        CurrentAnchorReplyCodec.decodeInstant(r.getAbsoluteDeadline());
+        MetaWireCodec.decodeInstant(r.getAbsoluteDeadline());
         switch (r.getOutcomeCase()) {
             case MEMBER -> {
                 var member = r.getMember();
@@ -510,7 +510,7 @@ final class RegistryReplyCodec {
                 && (term > 0 || term == 0 && Long.compareUnsigned(next.getNodeId(), old.getNodeId()) >= 0);
     }
 
-    private static Instant time(AnchorInstant time) { return CurrentAnchorReplyCodec.decodeInstant(time); }
+    private static Instant time(AnchorInstant time) { return MetaWireCodec.decodeInstant(time); }
     private static void unavailable(WorkerUnavailable u) {
         require(u.getReasonValue() > 0 && u.getReasonValue() <= 6, "unknown Worker unavailable reason");
     }

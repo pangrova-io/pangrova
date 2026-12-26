@@ -63,7 +63,7 @@ public final class ExecutionOwnerClient {
         this.owner = Objects.requireNonNull(owner);
         this.maxAnchors = maxAnchors;
         CoordinatorMembershipIntentCodec.requireFence(owner);
-        require(maxAnchors > 0 && CurrentAnchorReplyCodec.encodeRoute(route).getScopeId().equals(SCOPE),
+        require(maxAnchors > 0 && MetaWireCodec.encodeRoute(route).getScopeId().equals(SCOPE),
                 "Missing exact selected execution owner scope/bound");
     }
 
@@ -79,9 +79,9 @@ public final class ExecutionOwnerClient {
     public ReadExecutionOwnershipResponse read(String executionId, Instant deadline) {
         ExecutionOwnerIntentCodec.requireExecution(executionId);
         var request = ReadExecutionOwnershipRequest.newBuilder()
-                .setRoute(CurrentAnchorReplyCodec.encodeRoute(route)).setExecutionId(executionId)
-                .setAbsoluteDeadline(at(deadline.truncatedTo(ChronoUnit.MICROS))).build();
-        return unary(READ, request, CurrentAnchorReplyCodec.decodeInstant(request.getAbsoluteDeadline()), response -> {
+                .setRoute(MetaWireCodec.encodeRoute(route)).setExecutionId(executionId)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline.truncatedTo(ChronoUnit.MICROS))).build();
+        return unary(READ, request, MetaWireCodec.decodeInstant(request.getAbsoluteDeadline()), response -> {
             switch (response.getResultCase()) {
                 case OBSERVATION -> {
                     var observation = response.getObservation();
@@ -93,7 +93,7 @@ public final class ExecutionOwnerClient {
                     switch (observation.getValueCase()) {
                         case OWNER -> {
                             requirePersisted(observation.getOwner(), executionId);
-                            require(!CurrentAnchorReplyCodec.decodeInstant(
+                            require(!MetaWireCodec.decodeInstant(
                                     observation.getOwner().getAnchor().getAcquiredAt()).isAfter(observed),
                                     "Ownership acquired after exact observed cut");
                         }
@@ -111,8 +111,8 @@ public final class ExecutionOwnerClient {
     public ExecutionOwnerOperation begin(ExecutionOwnerMutationRequest action, Instant originalDeadline) {
         require(!action.hasRoute() && !action.hasOwner() && !action.hasAbsoluteDeadline()
                 && action.getIntentSha256().isEmpty(), "Expected a new unbound execution action, not an old intent");
-        var draft = action.toBuilder().setRoute(CurrentAnchorReplyCodec.encodeRoute(route)).setOwner(owner)
-                .setAbsoluteDeadline(at(originalDeadline.truncatedTo(ChronoUnit.MICROS))).clearIntentSha256().build();
+        var draft = action.toBuilder().setRoute(MetaWireCodec.encodeRoute(route)).setOwner(owner)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(originalDeadline.truncatedTo(ChronoUnit.MICROS))).clearIntentSha256().build();
         var original = draft.toBuilder().setIntentSha256(ExecutionOwnerIntentCodec.digest(draft)).build();
         requireOriginal(original);
         return new ExecutionOwnerOperation(this, original);
@@ -136,7 +136,7 @@ public final class ExecutionOwnerClient {
 
     ExecutionOwnerMutationResponse mutate(ExecutionOwnerMutationRequest original) {
         requireOriginal(original);
-        Instant absolute = CurrentAnchorReplyCodec.decodeInstant(original.getAbsoluteDeadline());
+        Instant absolute = MetaWireCodec.decodeInstant(original.getAbsoluteDeadline());
         return unary(MUTATE, original, absolute, response -> {
             switch (response.getResultCase()) {
                 case RECEIPT -> requireReceipt(original, response.getReceipt());
@@ -151,8 +151,8 @@ public final class ExecutionOwnerClient {
     ResolveExecutionOwnerResponse resolve(ExecutionOwnerMutationRequest original, Instant statusDeadline) {
         requireOriginal(original);
         var request = ResolveExecutionOwnerRequest.newBuilder().setOriginal(original)
-                .setStatusDeadline(at(statusDeadline.truncatedTo(ChronoUnit.MICROS))).build();
-        return unary(RESOLVE, request, CurrentAnchorReplyCodec.decodeInstant(request.getStatusDeadline()), response -> {
+                .setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline.truncatedTo(ChronoUnit.MICROS))).build();
+        return unary(RESOLVE, request, MetaWireCodec.decodeInstant(request.getStatusDeadline()), response -> {
             switch (response.getResultCase()) {
                 case RECEIPT -> requireReceipt(original, response.getReceipt());
                 case MISSING -> {
@@ -170,7 +170,7 @@ public final class ExecutionOwnerClient {
     }
 
     private void requireOriginal(ExecutionOwnerMutationRequest request) {
-        require(request.getRoute().equals(CurrentAnchorReplyCodec.encodeRoute(route))
+        require(request.getRoute().equals(MetaWireCodec.encodeRoute(route))
                 && request.getOwner().equals(owner)
                 && CoordinatorMembershipIntentCodec.digestEquals(request.getIntentSha256(),
                         ExecutionOwnerIntentCodec.digest(request)), "Foreign or changed exact execution intent");
@@ -211,8 +211,8 @@ public final class ExecutionOwnerClient {
         var anchor = persisted.getAnchor();
         requirePersisted(persisted, original.getExecutionId());
         requireOwn(anchor);
-        var acquired = CurrentAnchorReplyCodec.decodeInstant(anchor.getAcquiredAt());
-        var expires = CurrentAnchorReplyCodec.decodeInstant(anchor.getExpiresAt());
+        var acquired = MetaWireCodec.decodeInstant(anchor.getAcquiredAt());
+        var expires = MetaWireCodec.decodeInstant(anchor.getExpiresAt());
         switch (original.getActionCase()) {
             case ACQUIRE_FRESH -> require(persisted.getVersion() == 1 && persisted.getRecoveryDrainState() == 0
                     && expires.equals(acquired.plusMillis(original.getAcquireFresh().getLeaseMillis())),
@@ -244,8 +244,8 @@ public final class ExecutionOwnerClient {
         for (var anchor : anchors) {
             requireAnchor(anchor, anchor.getExecutionId());
             requireOwn(anchor);
-            var acquired = CurrentAnchorReplyCodec.decodeInstant(anchor.getAcquiredAt());
-            var expires = CurrentAnchorReplyCodec.decodeInstant(anchor.getExpiresAt());
+            var acquired = MetaWireCodec.decodeInstant(anchor.getAcquiredAt());
+            var expires = MetaWireCodec.decodeInstant(anchor.getExpiresAt());
             ByteString id = ByteString.copyFromUtf8(anchor.getExecutionId());
             require(tokens.add(anchor.getFencingToken()) && expires.isAfter(acquired)
                     && (commonExpiry == null || commonExpiry.equals(expires))
@@ -272,8 +272,8 @@ public final class ExecutionOwnerClient {
     private static void requireAnchor(CurrentExecutionAnchor anchor, String executionId) {
         ExecutionOwnerIntentCodec.requireExecution(executionId);
         ExecutionOwnerIntentCodec.requireIdentity(anchor.getOwnerId(), anchor.getOwnerIncarnation());
-        var acquired = CurrentAnchorReplyCodec.decodeInstant(anchor.getAcquiredAt());
-        var expiry = CurrentAnchorReplyCodec.decodeInstant(anchor.getExpiresAt());
+        var acquired = MetaWireCodec.decodeInstant(anchor.getAcquiredAt());
+        var expiry = MetaWireCodec.decodeInstant(anchor.getExpiresAt());
         ExecutionOwnerIntentCodec.requireMicros(acquired);
         ExecutionOwnerIntentCodec.requireMicros(expiry);
         require(anchor.getExecutionId().equals(executionId) && anchor.hasFencingToken() && anchor.getFencingToken() > 0
@@ -287,9 +287,9 @@ public final class ExecutionOwnerClient {
     }
 
     private static Instant requireObserved(AnchorInstant observed, AnchorInstant deadline) {
-        var time = CurrentAnchorReplyCodec.decodeInstant(observed);
+        var time = MetaWireCodec.decodeInstant(observed);
         ExecutionOwnerIntentCodec.requireMicros(time);
-        require(!time.isAfter(Instant.now()) && time.isBefore(CurrentAnchorReplyCodec.decodeInstant(deadline)),
+        require(!time.isAfter(Instant.now()) && time.isBefore(MetaWireCodec.decodeInstant(deadline)),
                 "Future or expired exact ownership observation");
         return time;
     }
@@ -297,10 +297,6 @@ public final class ExecutionOwnerClient {
     private static void requireUnavailable(CurrentAnchorUnavailable unavailable) {
         require(unavailable.getReasonValue() > 0 && unavailable.getReasonValue() <= 5,
                 "Unknown exact execution authority unavailable reason");
-    }
-
-    private static AnchorInstant at(Instant instant) {
-        return AnchorInstant.newBuilder().setEpochSecond(instant.getEpochSecond()).setNano(instant.getNano()).build();
     }
 
     private <Q extends Message, S extends Message> S unary(MethodDescriptor<Q, S> method, Q request, Instant absolute,

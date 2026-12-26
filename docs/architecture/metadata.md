@@ -84,6 +84,13 @@ creation/replay/conflict, concurrent reservation capacity, cross-scope
 isolation, stale fences, leader failover with quorum loss/denial, and restart
 durability of committed occupancy; it does not substitute for cross-host failure-domain qualification.
 
+In the Java client, `MetaWireCodec` encodes the exact directory route and
+converts timestamps shared by the generated RPCs. Route epochs and revisions
+retain their unsigned 64-bit representation. Both timestamp fields are
+required. The nanosecond fraction must be between 0 and 999,999,999. Each
+operation selects its own precision and deadline before encoding. The
+execution-anchor decoder checks the anchor identity and lease separately.
+
 The Java issuer, catalog, publication and file registry clients share the
 generated `SourceAuthorityService` mutation protocol. Each client enforces
 its own request and response size limits. The original route, operation ID,

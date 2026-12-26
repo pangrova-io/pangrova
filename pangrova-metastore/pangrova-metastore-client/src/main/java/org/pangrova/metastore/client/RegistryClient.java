@@ -128,8 +128,8 @@ final class RegistryClient {
                 response -> RegistryReplyCodec.telemetryPeer(request, response));
         if (verified.hasUnavailable()) return new WorkerTelemetryVerification.Unavailable(verified.getUnavailable());
         var grant = verified.getGrant();
-        deadline.limit(CurrentAnchorReplyCodec.decodeInstant(grant.getCut().getExpiresAt()));
-        deadline.limit(CurrentAnchorReplyCodec.decodeInstant(grant.getLease().getCommittedExpiresAt()));
+        deadline.limit(MetaWireCodec.decodeInstant(grant.getCut().getExpiresAt()));
+        deadline.limit(MetaWireCodec.decodeInstant(grant.getLease().getCommittedExpiresAt()));
         return new WorkerTelemetryVerification.Verified(grant, deadline);
     }
 
@@ -149,8 +149,8 @@ final class RegistryClient {
             return new WorkerPrivatePeerVerification.Unavailable(response.getUnavailable());
         }
         var observation = response.getObservation();
-        deadline.limit(CurrentAnchorReplyCodec.decodeInstant(observation.getCut().getExpiresAt()));
-        deadline.limit(CurrentAnchorReplyCodec.decodeInstant(observation.getLease().getCommittedExpiresAt()));
+        deadline.limit(MetaWireCodec.decodeInstant(observation.getCut().getExpiresAt()));
+        deadline.limit(MetaWireCodec.decodeInstant(observation.getLease().getCommittedExpiresAt()));
         return new WorkerPrivatePeerVerification.Verified(observation, deadline);
     }
 
@@ -317,7 +317,7 @@ final class RegistryClient {
                         if (cut == null) {
                             cut = page.getCut();
                             cutDeadline = MetaCallDeadline.start(
-                                    CurrentAnchorReplyCodec.decodeInstant(cut.getExpiresAt()), CALL_CAP);
+                                    MetaWireCodec.decodeInstant(cut.getExpiresAt()), CALL_CAP);
                         }
                         cutDeadline.requireLive();
                         for (var m : page.getMembersList()) {
@@ -415,7 +415,7 @@ final class RegistryClient {
                         pendingCut = response.getPage().getCut();
                         if (!pendingCut.equals(previousCut)) {
                             cutDeadline = MetaCallDeadline.start(
-                                    CurrentAnchorReplyCodec.decodeInstant(pendingCut.getExpiresAt()), WATCH_CALL_CAP);
+                                    MetaWireCodec.decodeInstant(pendingCut.getExpiresAt()), WATCH_CALL_CAP);
                         }
                         cutDeadline.requireLive();
                     } else close();

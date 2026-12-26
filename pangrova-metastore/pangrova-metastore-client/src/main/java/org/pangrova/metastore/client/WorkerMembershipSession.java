@@ -2,7 +2,6 @@ package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.metastore.api.MetaRoute;
-import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.BeginWorkerDrain;
 import org.pangrova.protocol.meta.v1.MarkWorkerReady;
 import org.pangrova.protocol.meta.v1.RegisterWorker;
@@ -112,7 +111,7 @@ public final class WorkerMembershipSession {
         samplePendingClock();
         var response = client.resolveWorkerOperation(route, ResolveWorkerOperationRequest.newBuilder()
                 .setRoute(pending.getRoute()).setOperationId(pending.getOperationId())
-                .setIntentSha256(pending.getIntentSha256()).setAbsoluteDeadline(at(deadline)).build());
+                .setIntentSha256(pending.getIntentSha256()).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build());
         if (!response.hasReceipt()) return Optional.empty();
         return Optional.of(accept(response.getReceipt()));
     }
@@ -205,7 +204,7 @@ public final class WorkerMembershipSession {
         }
         // A recovered historic positive never extends a previous same expiry.
         samplePendingClock();
-        Instant expiry = CurrentAnchorReplyCodec.decodeInstant(next.getCommittedExpiresAt());
+        Instant expiry = MetaWireCodec.decodeInstant(next.getCommittedExpiresAt());
         if (pendingClockFailed) {
             leaseDeadline = null;
         } else if (current == null || !next.getCommittedExpiresAt().equals(current.getCommittedExpiresAt())) {
@@ -238,9 +237,9 @@ public final class WorkerMembershipSession {
     }
 
     private WorkerMutationRequest.Builder base(Instant deadline) {
-        return WorkerMutationRequest.newBuilder().setRoute(CurrentAnchorReplyCodec.encodeRoute(route))
+        return WorkerMutationRequest.newBuilder().setRoute(MetaWireCodec.encodeRoute(route))
                 .setOperationId(ByteString.copyFromUtf8(UUID.randomUUID().toString()))
-                .setAbsoluteDeadline(at(deadline));
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline));
     }
 
     private void requireAvailable() {
@@ -257,9 +256,5 @@ public final class WorkerMembershipSession {
         synchronized (leaseDeadline) {
             leaseDeadline.requireLive();
         }
-    }
-
-    private static AnchorInstant at(Instant value) {
-        return AnchorInstant.newBuilder().setEpochSecond(value.getEpochSecond()).setNano(value.getNano()).build();
     }
 }

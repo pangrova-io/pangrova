@@ -64,7 +64,7 @@ public final class FileRegistryAuthorityClient {
 
     FileRegistryAuthorityClient(Channel channel, MetaRoute route) {
         this.channel = Objects.requireNonNull(channel);
-        this.route = CurrentAnchorReplyCodec.encodeRoute(route);
+        this.route = MetaWireCodec.encodeRoute(route);
         if (!SOURCE_SCOPE.equals(this.route.getScopeId())) {
             throw new IllegalArgumentException("Wrong source scope");
         }
@@ -187,7 +187,7 @@ public final class FileRegistryAuthorityClient {
             MetaCallDeadline workflow) {
         Objects.requireNonNull(id);
         var query = ReadFileRegistryRequest.newBuilder()
-                .setRoute(route).setAbsoluteDeadline(CurrentAnchorReplyCodec.encodeInstant(deadline))
+                .setRoute(route).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
                 .setFileSpaceById(FileRegistryFileSpaceById.newBuilder()
                         .setFileSpaceId(ByteString.copyFrom(uuidBytes(id))))
                 .build();
@@ -211,7 +211,7 @@ public final class FileRegistryAuthorityClient {
     public ReadResult<FileSpaceSnapshot> findFileSpaceByName(SpaceType type, String catalog,
             String schema, String name, Instant deadline, MetaCallDeadline workflow) {
         var query = ReadFileRegistryRequest.newBuilder()
-                .setRoute(route).setAbsoluteDeadline(CurrentAnchorReplyCodec.encodeInstant(deadline))
+                .setRoute(route).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
                 .setFileSpaceByName(FileRegistryFileSpaceByName.newBuilder()
                         .setSpaceType(type.tag()).setCatalog(catalog).setSchema(schema).setName(name))
                 .build();
@@ -235,7 +235,7 @@ public final class FileRegistryAuthorityClient {
     public ReadResult<List<FileSpaceSnapshot>> listFileSpaces(SpaceType type, String catalog,
             String schema, Instant deadline, MetaCallDeadline workflow) {
         var builder = ReadFileRegistryRequest.newBuilder()
-                .setRoute(route).setAbsoluteDeadline(CurrentAnchorReplyCodec.encodeInstant(deadline))
+                .setRoute(route).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
                 .setListFileSpaces(FileRegistryListFileSpaces.newBuilder().setSpaceType(type.tag()));
         if (catalog != null) builder.getListFileSpacesBuilder().setCatalog(catalog);
         if (schema != null) builder.getListFileSpacesBuilder().setSchema(schema);
@@ -262,7 +262,7 @@ public final class FileRegistryAuthorityClient {
     public ReadResult<StorageProfileSnapshot> findStorageProfileCurrent(String name, Instant deadline,
             MetaCallDeadline workflow) {
         var query = ReadFileRegistryRequest.newBuilder()
-                .setRoute(route).setAbsoluteDeadline(CurrentAnchorReplyCodec.encodeInstant(deadline))
+                .setRoute(route).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
                 .setStorageProfileCurrent(FileRegistryStorageProfileCurrent.newBuilder().setName(name))
                 .build();
         var response = read(query, deadline, workflow);
@@ -285,7 +285,7 @@ public final class FileRegistryAuthorityClient {
     public ReadResult<StorageProfileSnapshot> findStorageProfileRevision(String name, UUID incarnationId,
             long revision, Instant deadline, MetaCallDeadline workflow) {
         var query = ReadFileRegistryRequest.newBuilder()
-                .setRoute(route).setAbsoluteDeadline(CurrentAnchorReplyCodec.encodeInstant(deadline))
+                .setRoute(route).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
                 .setStorageProfileRevision(FileRegistryStorageProfileRevision.newBuilder()
                         .setName(name).setIncarnationId(ByteString.copyFrom(uuidBytes(incarnationId)))
                         .setRevision(revision))
@@ -310,7 +310,7 @@ public final class FileRegistryAuthorityClient {
     public ReadResult<List<StorageProfileSnapshot>> listStorageProfiles(Instant deadline,
             MetaCallDeadline workflow) {
         var query = ReadFileRegistryRequest.newBuilder()
-                .setRoute(route).setAbsoluteDeadline(CurrentAnchorReplyCodec.encodeInstant(deadline))
+                .setRoute(route).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
                 .setListStorageProfiles(FileRegistryListStorageProfiles.getDefaultInstance())
                 .build();
         var response = read(query, deadline, workflow);
@@ -370,8 +370,8 @@ public final class FileRegistryAuthorityClient {
         return new FileSpaceSnapshot(uuid(id), type, value.getCatalog(), value.getSchema(),
                 value.getName(), value.getExternal(), value.getStorageProfile(), value.getLocation(),
                 value.getManagedRoot(), value.getDirectoryEnabled(), value.getComment(),
-                value.getOwner(), CurrentAnchorReplyCodec.decodeInstant(value.getCreatedAt()),
-                CurrentAnchorReplyCodec.decodeInstant(value.getUpdatedAt()));
+                value.getOwner(), MetaWireCodec.decodeInstant(value.getCreatedAt()),
+                MetaWireCodec.decodeInstant(value.getUpdatedAt()));
     }
 
     private static StorageProfileSnapshot profile(FileRegistryStorageProfile value) {
