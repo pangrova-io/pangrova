@@ -89,7 +89,7 @@ final class FileRegistryAuthorityClientTlsTest {
                 "", true, "first", "writer", false);
         var file = SourceFileRegistryIntentCodec.fileSpace(ACTOR, create,
                 ByteString.copyFromUtf8("op-1"), deadline);
-        assertEquals(38, file.discriminator());
+        assertEquals(41, file.discriminator());
         assertEquals(FILE_GOLDEN, HexFormat.of().formatHex(file.canonicalOriginalBody().toByteArray()));
         assertEquals(deadline, file.originalDeadline());
         var profile = new StorageProfile("media", StorageType.S3, "bucket", "prefix",
@@ -97,7 +97,7 @@ final class FileRegistryAuthorityClientTlsTest {
                 "expected-bucket-owner", "123456789012"));
         var stored = SourceFileRegistryIntentCodec.storageProfile(ACTOR,
                 new CreateIfAbsent(profile), ByteString.copyFromUtf8("op-2"), deadline);
-        assertEquals(39, stored.discriminator());
+        assertEquals(42, stored.discriminator());
         assertEquals(PROFILE_GOLDEN, HexFormat.of().formatHex(stored.canonicalOriginalBody().toByteArray()));
         assertThrows(IllegalArgumentException.class, () -> new Create(SpaceType.VOLUME, "lake", "raw", "v",
                 true, "", "", false, "", "writer", false));
