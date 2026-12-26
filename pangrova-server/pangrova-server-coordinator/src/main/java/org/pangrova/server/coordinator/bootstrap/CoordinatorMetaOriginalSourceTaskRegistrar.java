@@ -113,16 +113,13 @@ final class CoordinatorMetaOriginalSourceTaskRegistrar implements CoordinatorMet
         byte[] taskBytes = canonicalBytes(task);
         byte[] sealBytes = canonicalBytes(canonicalSeal);
         byte[] writeBytes = selection.originalWriteBinding();
-        var roster = selection.partitions();
+        var partitions = selection.partitions();
         try {
             SourcePublicationAuthorityClient.OriginalTaskRegistration.requireInputs(
-                    executionId, taskId, worker.workerId(), taskBytes, sealBytes, writeBytes, roster.size(), deadline);
+                    executionId, taskId, worker.workerId(), taskBytes, sealBytes, writeBytes, partitions, deadline);
         } catch (IllegalArgumentException invalid) {
             throw new IllegalStateException("Invalid original source task registration inputs", invalid);
         }
-        var partitions = roster.stream()
-                .map(p -> new SourcePublicationAuthorityClient.Partition(p.stage(), p.partition()))
-                .toList();
         Runnable live = () -> {
             runtime.requireLive();
             workflow.requireLive();

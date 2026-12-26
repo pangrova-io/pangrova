@@ -4,6 +4,7 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan;
+import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.Partition;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.v2.LanceWriteBinding;
 import org.pangrova.protocol.v2.TaskKind;
@@ -42,21 +43,6 @@ public final class OriginalSourceTaskSelection {
     public byte[] authorizationReceiptSha256() { return authorizationReceiptSha256.clone(); }
 
     public List<Partition> partitions() { return partitions; }
-
-    /** Exact original planner partition identity. */
-    public record Partition(int stage, int partition) implements Comparable<Partition> {
-        public Partition {
-            if (stage < 0 || partition < 0) {
-                throw new IllegalArgumentException("Invalid original source task partition");
-            }
-        }
-
-        @Override
-        public int compareTo(Partition other) {
-            int stageCompare = Integer.compare(stage, other.stage);
-            return stageCompare == 0 ? Integer.compare(partition, other.partition) : stageCompare;
-        }
-    }
 
     /**
      * Resolves the original selection only for an exact bound original-input
@@ -156,14 +142,14 @@ public final class OriginalSourceTaskSelection {
                 throw new IllegalArgumentException(
                         "Original source query contains a different issued write task");
             }
-            Partition key = new Partition(task.getAttempt().getStageId(), task.getAttempt().getPartitionId());
+            Partition key = Partition.from(task.getAttempt());
             String previous = roster.putIfAbsent(key, task.getAttempt().getTaskId());
             if (previous != null && !previous.equals(task.getAttempt().getTaskId())) {
                 throw new IllegalArgumentException(
                         "Original source query has conflicting issued attempts for one partition");
             }
         }
-        Partition selected = new Partition(attempt.getStageId(), attempt.getPartitionId());
+        Partition selected = Partition.from(attempt);
         if (!roster.containsKey(selected)) {
             throw new IllegalStateException(
                     "Original source task is absent from its issued partition roster");

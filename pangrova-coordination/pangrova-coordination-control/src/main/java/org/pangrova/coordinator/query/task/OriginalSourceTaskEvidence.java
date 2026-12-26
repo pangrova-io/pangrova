@@ -10,6 +10,7 @@ import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.catalog.OriginalArrowInputReceiptCodec;
 import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan;
+import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.Partition;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.LanceOriginalArrowInputFragment;
 import org.pangrova.protocol.v2.LanceWriteBinding;
@@ -42,7 +43,6 @@ import java.util.List;
  * a subject, grant provider access or treat a public DTO as authority.
  */
 final class OriginalSourceTaskEvidence {
-    private static final int MAX_WINNERS = 256;
     private static final long MAX_ROWS = 4096;
     private static final long MAX_BYTES = 256L * 1024 * 1024;
     private static final int MAX_FRAME_BYTES = 16 * 1024 * 1024;
@@ -146,18 +146,6 @@ final class OriginalSourceTaskEvidence {
         return new Completed(issuance, selectedTerminal.reportSequence(), fragment, fragmentBytes);
     }
 
-    /** Exact original planner partition identity, not a caller-supplied result count. */
-    record Partition(int stage, int partition) implements Comparable<Partition> {
-        Partition {
-            if (stage < 0 || partition < 0) throw new IllegalArgumentException("Invalid original partition");
-        }
-        @Override
-        public int compareTo(Partition other) {
-            int stageCompare = Integer.compare(stage, other.stage);
-            return stageCompare == 0 ? Integer.compare(partition, other.partition) : stageCompare;
-        }
-    }
-
     static Election elect(WriteCommitEntry entry, QualifiedTableName target,
             List<Partition> selectedPlan, List<Completed> selectedCompleted) {
         if (entry.state() != WriteCommitState.PENDING || entry.publication() != null
@@ -165,7 +153,7 @@ final class OriginalSourceTaskEvidence {
                 || entry.ownerId() == null || entry.executionFencingToken() <= 0
                 || !entry.catalogName().equals(target.catalog())
                 || !entry.tableName().equals(target.schema() + "." + target.table())
-                || selectedPlan.isEmpty() || selectedPlan.size() > MAX_WINNERS
+                || selectedPlan.isEmpty() || selectedPlan.size() > Partition.MAX_COUNT
                 || selectedCompleted.size() != selectedPlan.size()) {
             throw new IllegalArgumentException("Typed source requires the complete original eager PENDING write");
         }
@@ -175,10 +163,10 @@ final class OriginalSourceTaskEvidence {
         String allocation = Sha256Digests.sha256Hex(original.getOriginalInputAllocation().toByteArray());
         var ordered = selectedCompleted.stream().sorted(Comparator.comparing(Completed::partition)).toList();
         var expected = selectedPlan.stream().sorted().toList();
+        Partition.requireRoster(expected);
         var raw = entry.fragments().stream().map(Sha256Digests::sha256Hex).sorted().toList();
         var selected = ordered.stream().map(Completed::fragmentSha256).sorted().toList();
         if (!expected.equals(ordered.stream().map(Completed::partition).toList())
-                || new HashSet<>(expected).size() != expected.size()
                 || !raw.equals(selected)) {
             throw new IllegalArgumentException(
                     "Original commit journal differs from its exact elected partition roster");
@@ -289,7 +277,7 @@ final class OriginalSourceTaskEvidence {
         }
         Partition partition() {
             var attempt = fragment.getTaskAttempt();
-            return new Partition(attempt.getStageId(), attempt.getPartitionId());
+            return Partition.from(attempt);
         }
         String fragmentSha256() { return Sha256Digests.sha256Hex(originalBytes); }
         long reportSequence() { return reportSequence; }

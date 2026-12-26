@@ -218,6 +218,11 @@ owner uses the ordinary execution ID rules, including the reserved recovery
 name exclusion. Its historical coordinator name and incarnation keep their
 original 4096-byte limits.
 
+The Coordinator, task publisher and registration client use the same
+ordered partition list from `OriginalArrowInputTaskPlan`. A partition
+describes the planned input. Object counts belong to the winning result
+and do not participate in the partition identity.
+
 Before uploading an original Source task, the Coordinator checks the
 execution, task and worker selectors against the 128-byte UTF-8 limit for
 this RPC. It also checks the millisecond deadline, frame sizes and the

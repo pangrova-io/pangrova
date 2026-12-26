@@ -17,6 +17,7 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.client.SourcePublicationAuthorityClient.OriginalTaskRegistration;
+import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.Partition;
 import org.pangrova.protocol.meta.v1.ManagedFormatOutcome;
 import org.pangrova.protocol.meta.v1.OriginalTaskFrameReference;
 import org.pangrova.protocol.meta.v1.OriginalTaskPartition;
@@ -316,17 +317,17 @@ final class SourcePublicationAuthorityClientTlsTest {
             for (String invalid : List.of(exact + "x", "a".repeat(129), "x\0", "x\ud800", "\udc00x")) {
                 assertThrows(IllegalArgumentException.class, () -> OriginalTaskRegistration.requireInputs(
                         invalid, "task", "worker", source.taskRequest(), source.admissionSeal(),
-                        source.originalWriteBinding(), source.partitions().size(), deadline));
+                        source.originalWriteBinding(), source.partitions(), deadline));
                 assertThrows(IllegalArgumentException.class, () -> OriginalTaskRegistration.requireInputs(
                         "execution", invalid, "worker", source.taskRequest(), source.admissionSeal(),
-                        source.originalWriteBinding(), source.partitions().size(), deadline));
+                        source.originalWriteBinding(), source.partitions(), deadline));
                 assertThrows(IllegalArgumentException.class, () -> OriginalTaskRegistration.requireInputs(
                         "execution", "task", invalid, source.taskRequest(), source.admissionSeal(),
-                        source.originalWriteBinding(), source.partitions().size(), deadline));
+                        source.originalWriteBinding(), source.partitions(), deadline));
             }
             assertThrows(IllegalArgumentException.class, () -> OriginalTaskRegistration.requireInputs(
                     AnchorIdentity.ROOT_RECOVERY_EXECUTION, "task", "worker", source.taskRequest(),
-                    source.admissionSeal(), source.originalWriteBinding(), source.partitions().size(), deadline));
+                    source.admissionSeal(), source.originalWriteBinding(), source.partitions(), deadline));
             assertEquals(1, f.service.registrations.get());
         }
     }
@@ -355,45 +356,46 @@ final class SourcePublicationAuthorityClientTlsTest {
                 input.executionId(), input.taskId(), input.workerId(), input.taskRequest(), input.admissionSeal(),
                 input.originalWriteBinding(), input.authorizationReceiptSha256(), input.writeBindingFrame(),
                 larger, input.partitions(), deadline));
-        OriginalTaskRegistration.requireInputs("e", "t", "w", task, new byte[65536], write, 1, deadline);
+        OriginalTaskRegistration.requireInputs(
+                "e", "t", "w", task, new byte[65536], write, input.partitions(), deadline);
         assertThrows(IllegalArgumentException.class, () -> OriginalTaskRegistration.requireInputs(
-                "e", "t", "w", task, new byte[65537], write, 1, deadline));
+                "e", "t", "w", task, new byte[65537], write, input.partitions(), deadline));
         assertThrows(IllegalArgumentException.class, () -> OriginalTaskRegistration.requireInputs(
-                "e", "t", "w", task, input.admissionSeal(), write, 1, deadline.plusNanos(1)));
+                "e", "t", "w", task, input.admissionSeal(), write, input.partitions(), deadline.plusNanos(1)));
         assertThrows(IllegalArgumentException.class, () -> OriginalTaskRegistration.requireInputs(
-                "e", "t", "w", task, input.admissionSeal(), write, 1,
+                "e", "t", "w", task, input.admissionSeal(), write, input.partitions(),
                 Instant.ofEpochMilli(Long.MAX_VALUE).plusMillis(1)));
         byte[] half = new byte[4 * 1024 * 1024];
         assertThrows(IllegalArgumentException.class, () -> OriginalTaskRegistration.requireInputs(
-                "e", "t", "w", half, input.admissionSeal(), half, 1, deadline));
+                "e", "t", "w", half, input.admissionSeal(), half, input.partitions(), deadline));
     }
 
     @Test
     void registrationRetainsExactly256PartitionsAndRejectsAnEmptyOrLargerRoster() {
         var deadline = Instant.ofEpochSecond(200);
         var digest = registration(deadline).authorizationReceiptSha256();
-        var roster = new java.util.ArrayList<SourcePublicationAuthorityClient.Partition>();
+        var roster = new java.util.ArrayList<Partition>();
         assertThrows(IllegalArgumentException.class, () -> registration(deadline, digest, roster));
-        for (int i = 0; i < 256; i++) roster.add(new SourcePublicationAuthorityClient.Partition(0, i));
+        for (int i = 0; i < 256; i++) roster.add(new Partition(0, i));
         var accepted = registration(deadline, digest, roster);
-        roster.add(new SourcePublicationAuthorityClient.Partition(0, 256));
+        roster.add(new Partition(0, 256));
         assertEquals(256, accepted.partitions().size());
-        assertEquals(new SourcePublicationAuthorityClient.Partition(0, 255), accepted.partitions().get(255));
+        assertEquals(new Partition(0, 255), accepted.partitions().get(255));
         assertThrows(IllegalArgumentException.class, () -> registration(deadline, digest, roster));
     }
 
     @Test
     void registrationRejectsZeroOrMalformedDigestsAndNoncanonicalPartitions() {
-        var first = new SourcePublicationAuthorityClient.Partition(0, 0);
-        var second = new SourcePublicationAuthorityClient.Partition(0, Integer.MAX_VALUE);
+        var first = new Partition(0, 0);
+        var second = new Partition(0, Integer.MAX_VALUE);
         var deadline = Instant.ofEpochSecond(200);
         for (int length : new int[]{31, 32, 33}) {
             byte[] invalid = new byte[length];
             if (length != 32) invalid[0] = 1;
             assertThrows(IllegalArgumentException.class, () -> registration(deadline, invalid, List.of(first)));
         }
-        assertThrows(IllegalArgumentException.class, () -> new SourcePublicationAuthorityClient.Partition(-1, 0));
-        assertThrows(IllegalArgumentException.class, () -> new SourcePublicationAuthorityClient.Partition(0, -1));
+        assertThrows(IllegalArgumentException.class, () -> new Partition(-1, 0));
+        assertThrows(IllegalArgumentException.class, () -> new Partition(0, -1));
         byte[] digest = new byte[32];
         digest[31] = 1;
         assertThrows(IllegalArgumentException.class, () -> registration(deadline, digest, List.of(first, first)));
@@ -407,12 +409,12 @@ final class SourcePublicationAuthorityClientTlsTest {
 
     private static SourcePublicationAuthorityClient.OriginalTaskRegistration registration(Instant deadline) {
         return registration(deadline, java.util.HexFormat.of().parseHex("07".repeat(32)),
-                List.of(new SourcePublicationAuthorityClient.Partition(0, 0),
-                        new SourcePublicationAuthorityClient.Partition(1, 2)));
+                List.of(new Partition(0, 0),
+                        new Partition(1, 2)));
     }
 
     private static SourcePublicationAuthorityClient.OriginalTaskRegistration registration(
-            Instant deadline, byte[] digest, List<SourcePublicationAuthorityClient.Partition> partitions) {
+            Instant deadline, byte[] digest, List<Partition> partitions) {
         byte[] task = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
                 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32};
         byte[] write = new byte[32];

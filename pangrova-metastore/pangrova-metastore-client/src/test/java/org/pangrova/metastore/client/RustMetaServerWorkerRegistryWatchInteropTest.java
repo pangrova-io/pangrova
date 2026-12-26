@@ -24,6 +24,7 @@ import org.pangrova.metastore.client.RootRecoveryAuthorityClient.SnapshotSlot;
 import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Cursor;
 import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Member;
 import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Snapshot;
+import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.Partition;
 import org.pangrova.protocol.meta.v1.CoordinatorMemberLifecycle;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipReceipt;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
@@ -852,7 +853,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 .build().toByteArray();
         var original = new SourcePublicationAuthorityClient.OriginalTaskRegistration(
                 selector, selector, selector, task, seal, write, fill(31), registrationFrame(write),
-                registrationFrame(task), List.of(new SourcePublicationAuthorityClient.Partition(0, 0)), end);
+                registrationFrame(task), List.of(new Partition(0, 0)), end);
 
         // Rust checks the exact wire frames before selecting the Coordinator certificate. Only the
         // enrolled Coordinator can then reach the deliberately stale route check. Neither can submit.

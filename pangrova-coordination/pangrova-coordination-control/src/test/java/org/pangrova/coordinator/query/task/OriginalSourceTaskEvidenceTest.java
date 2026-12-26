@@ -12,6 +12,7 @@ import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.catalog.NativeWriteBinder;
 import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan;
+import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.Partition;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
@@ -75,7 +76,7 @@ class OriginalSourceTaskEvidenceTest {
             var completed = OriginalSourceTaskEvidence.completed(issued, f.terminal(), f.report(), f.fragment());
             var entry = journal(f);
             var election = OriginalSourceTaskEvidence.elect(entry, TABLE,
-                    List.of(new OriginalSourceTaskEvidence.Partition(1, 0)), List.of(completed));
+                    List.of(new Partition(1, 0)), List.of(completed));
             assertThat(election.fingerprint()).isEqualTo(entry.commitFingerprint());
             assertThat(election.authorizationReceiptSha256())
                     .isEqualTo(Sha256Digests.sha256Hex(entry.authorizationReceipt().authorizationScope()));
@@ -83,7 +84,7 @@ class OriginalSourceTaskEvidenceTest {
             assertThat(election.electedCohortSha256()).isNotEqualTo(election.electedFragmentsSha256());
             assertThat(f.original().getWriteId()).isNotEqualTo(EXECUTION);
             assertThatThrownBy(() -> OriginalSourceTaskEvidence.elect(entry, TABLE,
-                    List.of(new OriginalSourceTaskEvidence.Partition(1, 1)), List.of(completed)))
+                    List.of(new Partition(1, 1)), List.of(completed)))
                     .isInstanceOf(IllegalArgumentException.class);
             byte[] wrong = f.fragment().clone();
             wrong[wrong.length - 1] ^= 1;
@@ -107,7 +108,7 @@ class OriginalSourceTaskEvidenceTest {
             var completed = OriginalSourceTaskEvidence.completed(issued, changed.terminal(),
                     changed.report(), changed.fragment());
             assertThatThrownBy(() -> OriginalSourceTaskEvidence.elect(journal(changed), TABLE,
-                    List.of(new OriginalSourceTaskEvidence.Partition(1, 0)), List.of(completed)))
+                    List.of(new Partition(1, 0)), List.of(completed)))
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining("authenticated write target");
         }

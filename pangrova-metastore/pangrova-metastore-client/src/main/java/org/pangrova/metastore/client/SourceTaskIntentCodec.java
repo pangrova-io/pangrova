@@ -8,6 +8,7 @@ import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.EncodedIntent;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.SourceIdentity;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.StageWorker;
+import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.Partition;
 
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -27,8 +28,8 @@ public final class SourceTaskIntentCodec {
     private static final byte[] PLAN_DOMAIN = ascii("PANGROVA-META-ORIGINAL-SOURCE-TASK-PLAN-V17\0");
     private static final int COMMAND = 30;
     private static final int MAX_TEXT = 4096;
-    static final int MAX_PARTITIONS = 256;
     private static final int MAX_ROWS = 4096;
+    private static final int MAX_WINNER_OBJECTS = 256;
     static final long MAX_FRAME = 16L * 1024 * 1024;
     private static final long MAX_WINNER_FRAME = 4L * 1024 * 1024;
     private static final long MAX_WINNER_BYTES = 256L * 1024 * 1024;
@@ -50,19 +51,6 @@ public final class SourceTaskIntentCodec {
         }
     }
 
-    public record Partition(int stage, int partition) implements Comparable<Partition> {
-        public Partition {
-            if (stage < 0 || partition < 0) {
-                throw invalid();
-            }
-        }
-        @Override
-        public int compareTo(Partition other) {
-            int byStage = Integer.compare(stage, other.stage);
-            return byStage != 0 ? byStage : Integer.compare(partition, other.partition);
-        }
-    }
-
     public record Plan(Owner owner, String logicalAllocationSha256, ObjectRef exactWriteBinding,
             List<Partition> partitions) {
         public Plan {
@@ -70,14 +58,7 @@ public final class SourceTaskIntentCodec {
             digestBytes(logicalAllocationSha256);
             Objects.requireNonNull(exactWriteBinding).requireLimit(MAX_FRAME);
             partitions = List.copyOf(partitions);
-            if (partitions.isEmpty() || partitions.size() > MAX_PARTITIONS) {
-                throw invalid();
-            }
-            for (int i = 1; i < partitions.size(); i++) {
-                if (partitions.get(i - 1).compareTo(partitions.get(i)) >= 0) {
-                    throw invalid();
-                }
-            }
+            Partition.requireRoster(partitions);
         }
 
         /** Same original selected plan identity; not itself a task admission. */
@@ -107,7 +88,7 @@ public final class SourceTaskIntentCodec {
             long rows, long bytes, int objects) {
         public Terminal {
             if (reportSequence <= 0 || rows <= 0 || rows > MAX_ROWS || bytes <= 0 || bytes > MAX_WINNER_BYTES
-                    || objects <= 0 || objects > MAX_PARTITIONS) {
+                    || objects <= 0 || objects > MAX_WINNER_OBJECTS) {
                 throw invalid();
             }
             digestBytes(reportSha256);

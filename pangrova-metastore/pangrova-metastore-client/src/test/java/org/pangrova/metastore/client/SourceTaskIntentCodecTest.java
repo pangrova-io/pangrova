@@ -7,6 +7,7 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
+import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.Partition;
 
 import java.security.MessageDigest;
 import java.time.Instant;
@@ -19,7 +20,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 final class SourceTaskIntentCodecTest {
     private static final Instant DEADLINE = Instant.ofEpochSecond(20);
-    private static final SourceTaskIntentCodec.Partition PARTITION = new SourceTaskIntentCodec.Partition(0, 1);
+    private static final Partition PARTITION = new Partition(0, 1);
     private static final SourceTaskIntentCodec.Owner OWNER = owner();
 
     private record Vector(int bytes, String body, String intent) {}
@@ -75,6 +76,16 @@ final class SourceTaskIntentCodecTest {
                     .digest(action.canonicalOriginalBody().toByteArray()))).isEqualTo(expected.body());
             assertThat(HexFormat.of().formatHex(action.intentSha256().toByteArray())).isEqualTo(expected.intent());
         }
+    }
+
+    @Test
+    void winnerObjectCountHasItsOwnLimitEvenForOnePartition() {
+        var winner = ref("frames/winner", "v3", 512, "23");
+        String report = "24".repeat(32);
+        assertThat(new SourceTaskIntentCodec.Terminal(1, report, winner, 256, 8192, 256).objects())
+                .isEqualTo(256);
+        assertThatThrownBy(() -> new SourceTaskIntentCodec.Terminal(1, report, winner, 257, 8192, 257))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

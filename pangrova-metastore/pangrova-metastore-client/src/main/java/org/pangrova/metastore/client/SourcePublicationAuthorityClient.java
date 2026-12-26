@@ -15,6 +15,7 @@ import org.pangrova.metastore.client.SourcePublicationIntentCodec.EncodedIntent;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.Preparation;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.StageAction;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.Write;
+import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.Partition;
 import org.pangrova.protocol.meta.v1.ManagedFormatOperationIntent;
 import org.pangrova.protocol.meta.v1.ManagedIcebergOperationIntent;
 import org.pangrova.protocol.meta.v1.OriginalTaskFrameReference;
@@ -365,31 +366,21 @@ public final class SourcePublicationAuthorityClient {
         public OriginalTaskRegistration {
             partitions = List.copyOf(Objects.requireNonNull(partitions, "partitions"));
             requireInputs(executionId, taskId, workerId, taskRequest, admissionSeal, originalWriteBinding,
-                    partitions.size(), absoluteDeadline);
+                    partitions, absoluteDeadline);
             taskRequest = taskRequest.clone();
             admissionSeal = admissionSeal.clone();
             originalWriteBinding = originalWriteBinding.clone();
             authorizationReceiptSha256 = SourceAuthorityChecks.copyDigest(
                     authorizationReceiptSha256, "authorization receipt SHA-256");
-            Partition previous = null;
-            for (Partition partition : partitions) {
-                if (previous != null && previous.compareTo(partition) >= 0) {
-                    throw new IllegalArgumentException("Original source task partitions must be sorted and unique");
-                }
-                previous = partition;
-            }
             requireFrame(writeBindingFrame, originalWriteBinding);
             requireFrame(requestFrame, taskRequest);
         }
 
-        /** Check selectors, roster size and frame sizes before the Coordinator uploads either object. */
+        /** Check selectors, the exact roster and frame sizes before the Coordinator uploads either object. */
         public static void requireInputs(String executionId, String taskId, String workerId,
                 byte[] taskRequest, byte[] admissionSeal, byte[] originalWriteBinding,
-                int partitionCount, Instant deadline) {
-            if (partitionCount < 1 || partitionCount > SourceTaskIntentCodec.MAX_PARTITIONS) {
-                throw new IllegalArgumentException(
-                        "Original source task registration requires its exact partition roster");
-            }
+                List<Partition> partitions, Instant deadline) {
+            Partition.requireRoster(partitions);
             AnchorIdentity.requireOrdinaryExecution(executionId);
             AnchorIdentity.requireId(taskId);
             AnchorIdentity.requireId(workerId);
@@ -424,21 +415,6 @@ public final class SourcePublicationAuthorityClient {
         public byte[] originalWriteBinding() { return originalWriteBinding.clone(); }
         @Override
         public byte[] authorizationReceiptSha256() { return authorizationReceiptSha256.clone(); }
-    }
-
-    /** One original planner partition selected by the exact source task plan. */
-    public record Partition(int stage, int partition) implements Comparable<Partition> {
-        public Partition {
-            if (stage < 0 || partition < 0) {
-                throw new IllegalArgumentException("Original source task partition must be non-negative");
-            }
-        }
-
-        @Override
-        public int compareTo(Partition other) {
-            int stageCompare = Integer.compare(stage, other.stage);
-            return stageCompare == 0 ? Integer.compare(partition, other.partition) : stageCompare;
-        }
     }
 
     public sealed interface TaskRegistration permits TaskRegistered, Unavailable {}
