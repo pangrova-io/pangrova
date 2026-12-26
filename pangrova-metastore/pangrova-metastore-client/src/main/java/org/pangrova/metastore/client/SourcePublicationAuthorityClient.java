@@ -8,7 +8,6 @@ import io.grpc.MethodDescriptor;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.Acceptance;
@@ -39,6 +38,7 @@ import org.pangrova.protocol.meta.v1.SourceTaskOperationIntent;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.security.DigestOutputStream;
 import java.time.Instant;
 import java.util.HexFormat;
@@ -63,7 +63,7 @@ public final class SourcePublicationAuthorityClient {
     private static final long BYTE_MASK_LONG = 0xffL;
     private static final byte[] TASK_REGISTRATION_OP_DOMAIN =
             "PANGROVA-META-ORIGINAL-SOURCE-TASK-SELECTION-OP-V17\0"
-                    .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+                    .getBytes(StandardCharsets.US_ASCII);
     private static final MethodDescriptor<SourceAuthorityMutationRequest, SourceAuthorityMutationResponse> MUTATE =
             SourceAuthorityChecks.mutationMethod(MAX_RESPONSE);
     private static final MethodDescriptor<ResolveSourceAuthorityRequest, ResolveSourceAuthorityResponse> RESOLVE =
@@ -359,29 +359,18 @@ public final class SourcePublicationAuthorityClient {
             ObjectRef requestFrame,
             List<Partition> partitions,
             Instant absoluteDeadline) {
+        private static final int MAX_SELECTOR_BYTES = 128;
+        private static final int MAX_SEAL_BYTES = 64 * 1024;
+
         public OriginalTaskRegistration {
-            if (executionId == null || executionId.isBlank() || executionId.length() > 128
-                    || taskId == null || taskId.isBlank() || taskId.length() > 128
-                    || workerId == null || workerId.isBlank() || workerId.length() > 128
-                    || absoluteDeadline == null || writeBindingFrame == null || requestFrame == null) {
-                throw new IllegalArgumentException("Original source task registration requires exact bounded identity");
-            }
-            taskRequest = Objects.requireNonNull(taskRequest, "taskRequest").clone();
-            admissionSeal = Objects.requireNonNull(admissionSeal, "admissionSeal").clone();
-            originalWriteBinding = Objects.requireNonNull(originalWriteBinding, "originalWriteBinding").clone();
-            authorizationReceiptSha256 = SourceAuthorityChecks.copyDigest(
-                    Objects.requireNonNull(authorizationReceiptSha256, "authorizationReceiptSha256"),
-                    "authorization receipt SHA-256");
-            if (taskRequest.length == 0 || taskRequest.length > 16 * 1024 * 1024
-                    || originalWriteBinding.length == 0 || originalWriteBinding.length > 16 * 1024 * 1024
-                    || admissionSeal.length == 0 || admissionSeal.length > 64 * 1024) {
-                throw new IllegalArgumentException("Original source task registration exceeds its exact frame bounds");
-            }
             partitions = List.copyOf(Objects.requireNonNull(partitions, "partitions"));
-            if (partitions.isEmpty() || partitions.size() > 256) {
-                throw new IllegalArgumentException(
-                        "Original source task registration requires its exact partition roster");
-            }
+            requireInputs(executionId, taskId, workerId, taskRequest, admissionSeal, originalWriteBinding,
+                    partitions.size(), absoluteDeadline);
+            taskRequest = taskRequest.clone();
+            admissionSeal = admissionSeal.clone();
+            originalWriteBinding = originalWriteBinding.clone();
+            authorizationReceiptSha256 = SourceAuthorityChecks.copyDigest(
+                    authorizationReceiptSha256, "authorization receipt SHA-256");
             Partition previous = null;
             for (Partition partition : partitions) {
                 if (previous != null && previous.compareTo(partition) >= 0) {
@@ -389,8 +378,42 @@ public final class SourcePublicationAuthorityClient {
                 }
                 previous = partition;
             }
-            requireFrame(writeBindingFrame);
-            requireFrame(requestFrame);
+            requireFrame(writeBindingFrame, originalWriteBinding);
+            requireFrame(requestFrame, taskRequest);
+        }
+
+        /** Check selectors, roster size and frame sizes before the Coordinator uploads either object. */
+        public static void requireInputs(String executionId, String taskId, String workerId,
+                byte[] taskRequest, byte[] admissionSeal, byte[] originalWriteBinding,
+                int partitionCount, Instant deadline) {
+            if (partitionCount < 1 || partitionCount > SourceTaskIntentCodec.MAX_PARTITIONS) {
+                throw new IllegalArgumentException(
+                        "Original source task registration requires its exact partition roster");
+            }
+            AnchorIdentity.requireOrdinaryExecution(executionId);
+            AnchorIdentity.requireId(taskId);
+            AnchorIdentity.requireId(workerId);
+            // RegisterOriginalSourceTask bounds each selector by encoded bytes.
+            // Ordinary execution and Worker identity limits alone count Unicode scalars.
+            if (executionId.getBytes(StandardCharsets.UTF_8).length > MAX_SELECTOR_BYTES
+                    || taskId.getBytes(StandardCharsets.UTF_8).length > MAX_SELECTOR_BYTES
+                    || workerId.getBytes(StandardCharsets.UTF_8).length > MAX_SELECTOR_BYTES) {
+                throw new IllegalArgumentException("Original source task selector exceeds 128 UTF-8 bytes");
+            }
+            if (deadline == null || deadline.isBefore(Instant.EPOCH) || deadline.getNano() % 1_000_000 != 0
+                    || deadline.isAfter(Instant.ofEpochMilli(Long.MAX_VALUE))) {
+                throw new IllegalArgumentException("Original source task requires an exact millisecond deadline");
+            }
+            // The encoded request also carries the route, references and partition roster.
+            // Its final size is checked once the exact uploaded revisions are available.
+            if (taskRequest == null || taskRequest.length == 0 || taskRequest.length > SourceTaskIntentCodec.MAX_FRAME
+                    || originalWriteBinding == null || originalWriteBinding.length == 0
+                    || originalWriteBinding.length > SourceTaskIntentCodec.MAX_FRAME
+                    || admissionSeal == null || admissionSeal.length == 0 || admissionSeal.length > MAX_SEAL_BYTES
+                    || (long) taskRequest.length + originalWriteBinding.length + admissionSeal.length
+                            >= MAX_REGISTER_REQUEST) {
+                throw new IllegalArgumentException("Original source task registration exceeds its exact frame bounds");
+            }
         }
 
         @Override
@@ -457,10 +480,10 @@ public final class SourcePublicationAuthorityClient {
                 .setExecutionId(original.executionId())
                 .setTaskId(original.taskId())
                 .setWorkerId(original.workerId())
-                .setTaskRequest(ByteString.copyFrom(original.taskRequest()))
-                .setAdmissionSeal(ByteString.copyFrom(original.admissionSeal()))
-                .setOriginalWriteBinding(ByteString.copyFrom(original.originalWriteBinding()))
-                .setAuthorizationReceiptSha256(ByteString.copyFrom(original.authorizationReceiptSha256()))
+                .setTaskRequest(ByteString.copyFrom(original.taskRequest))
+                .setAdmissionSeal(ByteString.copyFrom(original.admissionSeal))
+                .setOriginalWriteBinding(ByteString.copyFrom(original.originalWriteBinding))
+                .setAuthorizationReceiptSha256(ByteString.copyFrom(original.authorizationReceiptSha256))
                 .setWriteBindingFrame(frame(original.writeBindingFrame()))
                 .setRequestFrame(frame(original.requestFrame()));
         for (Partition partition : original.partitions()) {
@@ -472,13 +495,8 @@ public final class SourcePublicationAuthorityClient {
 
     private static OriginalTaskFrameReference frame(ObjectRef value) {
         var revision = value.revision();
-        int provider = revision.provider() == StorageType.S3 ? 1
-                : revision.provider() == StorageType.OSS ? 2 : 0;
-        if (provider == 0 || revision.sizeBytes() <= 0 || revision.sizeBytes() > 16L * 1024 * 1024) {
-            throw new IllegalArgumentException("Original task frame requires an exact bounded S3 or OSS revision");
-        }
         return OriginalTaskFrameReference.newBuilder()
-                .setProvider(provider)
+                .setProvider(ImmutableRootRefCodec.provider(revision.provider()))
                 .setScopeSha256(ByteString.copyFrom(HexFormat.of().parseHex(revision.scopeSha256())))
                 .setObjectKey(revision.objectKey())
                 .setVersionId(revision.versionId())
@@ -487,15 +505,11 @@ public final class SourcePublicationAuthorityClient {
                 .build();
     }
 
-    private static void requireFrame(ObjectRef value) {
-        if (value == null) throw new IllegalArgumentException("Original task frame is required");
-        var revision = value.revision();
-        if (revision.sizeBytes() <= 0 || revision.sizeBytes() > 16L * 1024 * 1024
-                || revision.provider() != StorageType.S3 && revision.provider() != StorageType.OSS) {
-            throw new IllegalArgumentException("Original task frame requires an exact bounded S3 or OSS revision");
+    private static void requireFrame(ObjectRef value, byte[] bytes) {
+        if (value == null || value.revision().sizeBytes() != bytes.length
+                || !Sha256Digests.matchesSha256(bytes, value.contentSha256())) {
+            throw new IllegalArgumentException("Original task frame reference differs from its exact bytes");
         }
-        HexFormat.of().parseHex(revision.scopeSha256());
-        HexFormat.of().parseHex(value.contentSha256());
     }
 
     private static ByteString registrationOperationId(RegisterOriginalSourceTaskRequest request) {

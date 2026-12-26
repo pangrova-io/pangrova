@@ -18,8 +18,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Objects;
 
 /**
@@ -33,7 +31,6 @@ import java.util.Objects;
 final class CoordinatorMetaOriginalSourceTaskRegistrar implements CoordinatorMetaTaskSelectionRegistrar {
     private static final Duration MAX_CALL_BUDGET = Duration.ofSeconds(10);
     private static final Duration MAX_FRAME_IO_BUDGET = Duration.ofSeconds(30);
-    private static final int MAX_SEAL_BYTES = 64 * 1024;
 
     private final ObjectLocation frameLocation;
     private final ObjectStoreAccessorProvider frameAccessor;
@@ -115,9 +112,17 @@ final class CoordinatorMetaOriginalSourceTaskRegistrar implements CoordinatorMet
         var selection = OriginalSourceTaskSelection.resolve(exactRequest, writeTracker, taskTracker);
         byte[] taskBytes = canonicalBytes(task);
         byte[] sealBytes = canonicalBytes(canonicalSeal);
-        if (sealBytes.length == 0 || sealBytes.length > MAX_SEAL_BYTES) {
-            throw new IllegalStateException("Meta original source task seal exceeds its exact bound");
+        byte[] writeBytes = selection.originalWriteBinding();
+        var roster = selection.partitions();
+        try {
+            SourcePublicationAuthorityClient.OriginalTaskRegistration.requireInputs(
+                    executionId, taskId, worker.workerId(), taskBytes, sealBytes, writeBytes, roster.size(), deadline);
+        } catch (IllegalArgumentException invalid) {
+            throw new IllegalStateException("Invalid original source task registration inputs", invalid);
         }
+        var partitions = roster.stream()
+                .map(p -> new SourcePublicationAuthorityClient.Partition(p.stage(), p.partition()))
+                .toList();
         Runnable live = () -> {
             runtime.requireLive();
             workflow.requireLive();
@@ -130,21 +135,16 @@ final class CoordinatorMetaOriginalSourceTaskRegistrar implements CoordinatorMet
         };
         try {
             var writeFrame = CoordinatorMetaSourceFrameObjects.upload(
-                    selection.originalWriteBinding(), executionId, null,
+                    writeBytes, executionId, null,
                     CoordinatorMetaSourceFrameObjects.Role.LOGICAL, frameLocation, frameAccessor, live,
                     frameBudget(workflow));
             var requestFrame = CoordinatorMetaSourceFrameObjects.upload(
                     taskBytes, executionId, taskId,
                     CoordinatorMetaSourceFrameObjects.Role.REQUEST, frameLocation, frameAccessor, live,
                     frameBudget(workflow));
-            List<SourcePublicationAuthorityClient.Partition> partitions = new ArrayList<>();
-            for (var partition : selection.partitions()) {
-                partitions.add(new SourcePublicationAuthorityClient.Partition(
-                        partition.stage(), partition.partition()));
-            }
             var registration = new SourcePublicationAuthorityClient.OriginalTaskRegistration(
                     executionId, taskId, worker.workerId(), taskBytes, sealBytes,
-                    selection.originalWriteBinding(), selection.authorizationReceiptSha256(),
+                    writeBytes, selection.authorizationReceiptSha256(),
                     writeFrame, requestFrame, partitions, deadline);
             var result = sourceClient.registerOriginalTask(registration, workflow);
             if (result instanceof SourcePublicationAuthorityClient.Unavailable unavailable) {

@@ -202,7 +202,7 @@ execution-anchor decoder checks the anchor identity and lease separately.
 The Java client checks execution and process IDs against the server limit
 of 128 Unicode scalar values and process incarnations against 64. It rejects
 unpaired surrogates before encoding. It treats a malformed identity in a
-server reply as data loss. A scoped role write with a stale slot selection
+root recovery anchor receipt as data loss. A scoped role write with a stale slot selection
 and a new intent is denied. Reading the slot after restart returns the
 original role alongside the independent installation role. To issue any
 snapshot role or grant, the client requires the dedicated root recovery
@@ -210,6 +210,14 @@ execution ID. The server checks the current actor and fence. A retained DDL
 owner uses the ordinary execution ID rules, including the reserved recovery
 name exclusion. Its historical coordinator name and incarnation keep their
 original 4096-byte limits.
+
+Before uploading an original Source task, the Coordinator checks the
+execution, task and worker selectors against the 128-byte UTF-8 limit for
+this RPC. It also checks the millisecond deadline, frame sizes and the
+partition count (1 through 256). Registration checks the length and SHA-256
+of both immutable references against the original task and write binding.
+These limits apply to the task selector. They do not change historical
+receipt decoding.
 
 The Java issuer, catalog, publication and file registry clients share the
 generated `SourceAuthorityService` mutation protocol. Each client enforces

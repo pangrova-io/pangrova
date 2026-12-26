@@ -201,7 +201,7 @@ final class ImmutableRootRefCodec {
                 readText(in, MAX_OBJECT_TEXT), readText(in, MAX_OBJECT_TEXT), in.readLong()), readDigest(in));
     }
 
-    private static int provider(StorageType provider) {
+    static int provider(StorageType provider) {
         return switch (provider) {
             case S3 -> 1;
             case OSS -> 2;

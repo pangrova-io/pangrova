@@ -27,9 +27,9 @@ public final class SourceTaskIntentCodec {
     private static final byte[] PLAN_DOMAIN = ascii("PANGROVA-META-ORIGINAL-SOURCE-TASK-PLAN-V17\0");
     private static final int COMMAND = 30;
     private static final int MAX_TEXT = 4096;
-    private static final int MAX_PARTITIONS = 256;
+    static final int MAX_PARTITIONS = 256;
     private static final int MAX_ROWS = 4096;
-    private static final long MAX_FRAME = 16L * 1024 * 1024;
+    static final long MAX_FRAME = 16L * 1024 * 1024;
     private static final long MAX_WINNER_FRAME = 4L * 1024 * 1024;
     private static final long MAX_WINNER_BYTES = 256L * 1024 * 1024;
 

@@ -7,6 +7,9 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.RegistryDiscovery;
 import org.pangrova.metastore.client.RootRecoveryAuthorityClient.ActiveScope;
@@ -49,6 +52,7 @@ import org.pangrova.protocol.meta.v1.RootSourceFramePolicy;
 import org.pangrova.protocol.meta.v1.RootSnapshotSlotObservation;
 import org.pangrova.protocol.meta.v1.RootSnapshotTarget;
 import org.pangrova.protocol.meta.v1.RootWorkerScopePolicy;
+import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.protocol.meta.v1.StartWorkerList;
 import org.pangrova.protocol.meta.v1.WatchWorkersRequest;
 import org.pangrova.protocol.meta.v1.WatchWorkersResponse;
@@ -64,6 +68,12 @@ import org.pangrova.protocol.meta.v1.WorkerRegistration;
 import org.pangrova.protocol.meta.v1.WorkerUnavailable;
 import org.pangrova.protocol.meta.v1.WorkerWatchCursor;
 import org.pangrova.protocol.meta.v1.WorkerWatchPage;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.LanceWriteBinding;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
 import java.nio.charset.StandardCharsets;
@@ -498,6 +508,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     inventory, true);
             assertEquals(workerRoute, coordAClient.resolveScopeRoute(rootRoute, WORKER_SCOPE, deadline(10)));
             assertEquals(coordRoute, coordAClient.resolveScopeRoute(rootRoute, COORD_SCOPE, deadline(10)));
+            verifyOriginalTaskSelectorIngress(coordAClient, alphaClient, sourceRoute);
 
             // 8. Fixed-cut paged List + Watch cursor/events, multiple clients, bounded ack, denials and restart.
             ListWorkersRequest freshList = freshList(workerRoute, deadline(15), 1);
@@ -823,6 +834,42 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         byte[] token = cursor.getSealedToken().toByteArray();
         token[0] ^= 1;
         return cursor.toBuilder().setSealedToken(ByteString.copyFrom(token)).build();
+    }
+
+    private static void verifyOriginalTaskSelectorIngress(
+            MetaClient coordinator, MetaClient worker, MetaRoute sourceRoute) {
+        String selector = Character.toString(0x1f680).repeat(32);
+        assertEquals(128, ByteString.copyFromUtf8(selector).size());
+        Instant end = deadline(10).truncatedTo(ChronoUnit.MILLIS);
+        var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(selector).setTaskId(selector).build();
+        byte[] task = TaskRequest.newBuilder().setAttempt(attempt).setDeadlineEpochMs(end.toEpochMilli())
+                .build().toByteArray();
+        byte[] seal = TaskAdmissionSealRequest.newBuilder().setAttempt(attempt).setDeadlineEpochMs(end.toEpochMilli())
+                .setCanonicalRequestChecksum(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(Sha256Digests.sha256().digest(task))))
+                .build().toByteArray();
+        byte[] write = WriteOutputBinding.newBuilder().setLance(LanceWriteBinding.newBuilder().setWriteId("logical"))
+                .build().toByteArray();
+        var original = new SourcePublicationAuthorityClient.OriginalTaskRegistration(
+                selector, selector, selector, task, seal, write, fill(31), registrationFrame(write),
+                registrationFrame(task), List.of(new SourcePublicationAuthorityClient.Partition(0, 0)), end);
+
+        // Rust checks the exact wire frames before selecting the Coordinator certificate. Only the
+        // enrolled Coordinator can then reach the deliberately stale route check. Neither can submit.
+        MetaRoute stale = staleRoute(sourceRoute);
+        var workflow = call(end);
+        var denied = assertInstanceOf(SourcePublicationAuthorityClient.Unavailable.class,
+                worker.sourcePublicationAuthority(stale).registerOriginalTask(original, workflow));
+        assertEquals(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED, denied.reason());
+        var changed = assertInstanceOf(SourcePublicationAuthorityClient.Unavailable.class,
+                coordinator.sourcePublicationAuthority(stale).registerOriginalTask(original, workflow));
+        assertEquals(SourceAuthorityUnavailable.Reason.STALE_ROUTE, changed.reason());
+    }
+
+    private static ObjectRef registrationFrame(byte[] bytes) {
+        String digest = Sha256Digests.sha256Hex(bytes);
+        return new ObjectRef(new ExactObjectRevision(StorageType.S3, "11".repeat(32),
+                "private/source-frames/" + digest + ".pb", "original-version", bytes.length), digest);
     }
 
     private static MetaRoute staleRoute(MetaRoute route) {

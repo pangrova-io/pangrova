@@ -333,6 +333,12 @@ final class CoordinatorMetaRuntimeTlsTest {
             assertThat(first.getRequestFrame().getProvider()).isEqualTo(1);
             assertThat(first.getWriteBindingFrame().getVersionId()).isEqualTo("source-frame-version-1");
             assertThat(first.getRequestFrame().getVersionId()).isEqualTo("source-frame-version-2");
+            assertThat(first.getWriteBindingFrame().getSizeBytes()).isEqualTo(first.getOriginalWriteBinding().size());
+            assertThat(first.getRequestFrame().getSizeBytes()).isEqualTo(first.getTaskRequest().size());
+            assertThat(first.getWriteBindingFrame().getContentSha256()).isEqualTo(ByteString.copyFrom(
+                    Sha256Digests.sha256().digest(first.getOriginalWriteBinding().toByteArray())));
+            assertThat(first.getRequestFrame().getContentSha256()).isEqualTo(ByteString.copyFrom(
+                    Sha256Digests.sha256().digest(first.getTaskRequest().toByteArray())));
             assertThat(first.getPartitionsList()).containsExactly(
                     org.pangrova.protocol.meta.v1.OriginalTaskPartition.newBuilder()
                             .setStage(0).setPartition(0).build());
@@ -379,6 +385,12 @@ final class CoordinatorMetaRuntimeTlsTest {
             assertThatThrownBy(() -> emitter.emit(wrongOwner, harness.worker))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("execution owner");
+            var tooWide = OriginalTaskHarness.worker(Character.toString(0x1f680).repeat(32) + "x");
+            assertThatThrownBy(() -> emitter.emit(harness.request, tooWide))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("registration inputs");
+            assertThat(harness.accessor.puts).hasValue(0);
+            assertThat(harness.accessor.verifiedHeads).hasValue(0);
             assertThat(fixture.sourceAuthority.registrations).hasValue(0);
 
             fixture.sourceAuthority.denied = true;
@@ -421,17 +433,35 @@ final class CoordinatorMetaRuntimeTlsTest {
         }
     }
 
+    @Test
+    void productionRegistrarRejects257PartitionsBeforeUploadingEitherFrame() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            var harness = new OriginalTaskHarness(fixture.runtime, 257);
+            var emitter = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
+                    harness.location, harness.accessor, harness.tasks, harness.writes);
+            assertThatThrownBy(() -> emitter.emit(harness.request, harness.worker))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("registration inputs")
+                    .cause().isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("partition roster");
+            assertThat(harness.accessor.puts).hasValue(0);
+            assertThat(harness.accessor.verifiedHeads).hasValue(0);
+            assertThat(fixture.sourceAuthority.registrations).hasValue(0);
+        }
+    }
+
     private static final class OriginalTaskHarness {
         final String executionId = "original-task-execution-" + UUID.randomUUID();
         final String taskId = "original-task";
-        final WorkerInfo worker = workerA();
+        final WorkerInfo worker = worker("worker-a");
         final CoordinatorTaskTracker tasks = new CoordinatorTaskTracker();
         final NativeWriteCommitTracker writes = new NativeWriteCommitTracker();
         final FrameObjectProvider accessor = new FrameObjectProvider();
         final ObjectLocation location = location();
         final SubmitTaskRequest request;
 
-        private OriginalTaskHarness(CoordinatorMetaRuntime runtime) throws Exception {
+        private OriginalTaskHarness(CoordinatorMetaRuntime runtime, int partitionCount) throws Exception {
             var table = new QualifiedTableName("catalog", "db", "records");
             var schema = ProtocolChecksums.sha256(new byte[]{1});
             var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("catalog")
@@ -483,13 +513,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                                     .setWriteMode("INSERT").setOutputBinding(
                                             WriteOutputBinding.newBuilder().setLance(original))))
                     .build();
-            String root = "s3://bucket/table.lance/"
-                    + org.pangrova.protocol.catalog.NativeWriteBinder.attemptPrefix(
-                            original.getAllocationStagingPrefix(), attempt) + "/original-arrow";
-            var storage = ArtifactStorageAuthority.newBuilder().setCatalog(catalog).setRootUri(root)
-                    .setRequireS3Version(true).setExactRevisionScopeSha256(schema.getDigest()).build();
-            var bound = OriginalArrowInputTaskPlan.bind(initial, allocation, storage);
-            request = SubmitTaskRequest.from(bound);
+            request = bind(initial);
             writes.registerWriteContext(executionId, "catalog", new ConnectorOutputTableHandle() { },
                     new ConnectorSession() {
                         @Override public String getUser() { return "writer"; }
@@ -502,6 +526,24 @@ final class CoordinatorMetaRuntimeTlsTest {
                     authorizationReceipt(), new WriteAllocationIntent("INSERT", Map.of()), null, null);
             tasks.registerTask(executionId, taskId);
             tasks.registerTaskRequest(taskId, request);
+            for (int partition = 1; partition < partitionCount; partition++) {
+                var id = taskId + "-" + partition;
+                var next = attempt.toBuilder().setTaskId(id).setPartitionId(partition);
+                tasks.registerTask(executionId, id);
+                tasks.registerTaskRequest(id, bind(initial.toBuilder().setAttempt(next).build()));
+            }
+        }
+
+        private static SubmitTaskRequest bind(TaskRequest input) {
+            var original = input.getExecutionOptions().getWrite().getOutputBinding().getLance();
+            String root = original.getDatasetUri() + "/"
+                    + org.pangrova.protocol.catalog.NativeWriteBinder.attemptPrefix(
+                            original.getAllocationStagingPrefix(), input.getAttempt()) + "/original-arrow";
+            var storage = ArtifactStorageAuthority.newBuilder().setCatalog(original.getCatalog()).setRootUri(root)
+                    .setRequireS3Version(true)
+                    .setExactRevisionScopeSha256(original.getBaseSnapshot().getExactRevisionScopeSha256()).build();
+            return SubmitTaskRequest.from(OriginalArrowInputTaskPlan.bind(
+                    input, original.getOriginalInputAllocation(), storage));
         }
 
         SubmitTaskRequest withAttempt(java.util.function.UnaryOperator<TaskAttemptId.Builder> change) {
@@ -512,7 +554,7 @@ final class CoordinatorMetaRuntimeTlsTest {
         }
 
         static OriginalTaskHarness create(CoordinatorMetaRuntime runtime) throws Exception {
-            return new OriginalTaskHarness(runtime);
+            return new OriginalTaskHarness(runtime, 1);
         }
 
         static ObjectLocation location() {
@@ -540,10 +582,10 @@ final class CoordinatorMetaRuntimeTlsTest {
             return DeferredAuthorizationScopeCodec.encodeWriteReceipt(scope);
         }
 
-        private static WorkerInfo workerA() {
+        private static WorkerInfo worker(String id) {
             var identity = new WorkerExecutionIdentity("00000000-0000-0000-0000-000000000001",
                     "00000000-0000-0000-0000-000000000002");
-            return new WorkerInfo("worker-a", "worker.example", 8090, 8091, 0,
+            return new WorkerInfo(id, "worker.example", 8090, 8091, 0,
                     org.pangrova.scheduler.api.enums.HealthState.ACTIVE,
                     org.pangrova.common.enums.MemoryPressure.NONE, 0.1, 0, 4L * 1024 * 1024 * 1024,
                     Instant.now(), 0.9, null, 2, null, List.of(), null,

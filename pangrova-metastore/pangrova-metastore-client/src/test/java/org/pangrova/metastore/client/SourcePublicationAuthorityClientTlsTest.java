@@ -16,6 +16,7 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
+import org.pangrova.metastore.client.SourcePublicationAuthorityClient.OriginalTaskRegistration;
 import org.pangrova.protocol.meta.v1.ManagedFormatOutcome;
 import org.pangrova.protocol.meta.v1.OriginalTaskFrameReference;
 import org.pangrova.protocol.meta.v1.OriginalTaskPartition;
@@ -296,6 +297,92 @@ final class SourcePublicationAuthorityClientTlsTest {
     }
 
     @Test
+    void registrationSelectorsRequireAtMost128Utf8BytesEachBeforeDispatch() throws Exception {
+        String exact = Character.toString(0x1f680).repeat(32);
+        try (var f = new Fixture()) {
+            var deadline = Instant.now().plusSeconds(30).truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+            var source = registration(deadline);
+            var input = new OriginalTaskRegistration(exact, exact, exact, source.taskRequest(),
+                    source.admissionSeal(), source.originalWriteBinding(), source.authorizationReceiptSha256(),
+                    source.writeBindingFrame(), source.requestFrame(), source.partitions(), deadline);
+            var api = f.client.sourcePublicationAuthority(ROUTE);
+            assertInstanceOf(SourcePublicationAuthorityClient.TaskRegistered.class,
+                    api.registerOriginalTask(input, workflow(deadline)));
+            var expected = ByteString.copyFromUtf8(exact);
+            assertEquals(128, expected.size());
+            assertEquals(expected, f.service.last.getExecutionIdBytes());
+            assertEquals(expected, f.service.last.getTaskIdBytes());
+            assertEquals(expected, f.service.last.getWorkerIdBytes());
+            for (String invalid : List.of(exact + "x", "a".repeat(129), "x\0", "x\ud800", "\udc00x")) {
+                assertThrows(IllegalArgumentException.class, () -> OriginalTaskRegistration.requireInputs(
+                        invalid, "task", "worker", source.taskRequest(), source.admissionSeal(),
+                        source.originalWriteBinding(), source.partitions().size(), deadline));
+                assertThrows(IllegalArgumentException.class, () -> OriginalTaskRegistration.requireInputs(
+                        "execution", invalid, "worker", source.taskRequest(), source.admissionSeal(),
+                        source.originalWriteBinding(), source.partitions().size(), deadline));
+                assertThrows(IllegalArgumentException.class, () -> OriginalTaskRegistration.requireInputs(
+                        "execution", "task", invalid, source.taskRequest(), source.admissionSeal(),
+                        source.originalWriteBinding(), source.partitions().size(), deadline));
+            }
+            assertThrows(IllegalArgumentException.class, () -> OriginalTaskRegistration.requireInputs(
+                    AnchorIdentity.ROOT_RECOVERY_EXECUTION, "task", "worker", source.taskRequest(),
+                    source.admissionSeal(), source.originalWriteBinding(), source.partitions().size(), deadline));
+            assertEquals(1, f.service.registrations.get());
+        }
+    }
+
+    @Test
+    void registrationBindsBothFramesAndRejectsInexactDeadlinesAndExcessiveBytes() {
+        var deadline = Instant.ofEpochSecond(200);
+        var input = registration(deadline);
+        byte[] task = input.taskRequest();
+        byte[] write = input.originalWriteBinding();
+        task[0] ^= 1;
+        write[0] ^= 1;
+        assertThrows(IllegalArgumentException.class, () -> new OriginalTaskRegistration(
+                input.executionId(), input.taskId(), input.workerId(), task, input.admissionSeal(),
+                input.originalWriteBinding(), input.authorizationReceiptSha256(), input.writeBindingFrame(),
+                input.requestFrame(), input.partitions(), deadline));
+        assertThrows(IllegalArgumentException.class, () -> new OriginalTaskRegistration(
+                input.executionId(), input.taskId(), input.workerId(), input.taskRequest(), input.admissionSeal(),
+                write, input.authorizationReceiptSha256(), input.writeBindingFrame(), input.requestFrame(),
+                input.partitions(), deadline));
+        var revision = input.requestFrame().revision();
+        var larger = new ObjectRef(new ExactObjectRevision(revision.provider(), revision.scopeSha256(),
+                revision.objectKey(), revision.versionId(), revision.sizeBytes() + 1),
+                input.requestFrame().contentSha256());
+        assertThrows(IllegalArgumentException.class, () -> new OriginalTaskRegistration(
+                input.executionId(), input.taskId(), input.workerId(), input.taskRequest(), input.admissionSeal(),
+                input.originalWriteBinding(), input.authorizationReceiptSha256(), input.writeBindingFrame(),
+                larger, input.partitions(), deadline));
+        OriginalTaskRegistration.requireInputs("e", "t", "w", task, new byte[65536], write, 1, deadline);
+        assertThrows(IllegalArgumentException.class, () -> OriginalTaskRegistration.requireInputs(
+                "e", "t", "w", task, new byte[65537], write, 1, deadline));
+        assertThrows(IllegalArgumentException.class, () -> OriginalTaskRegistration.requireInputs(
+                "e", "t", "w", task, input.admissionSeal(), write, 1, deadline.plusNanos(1)));
+        assertThrows(IllegalArgumentException.class, () -> OriginalTaskRegistration.requireInputs(
+                "e", "t", "w", task, input.admissionSeal(), write, 1,
+                Instant.ofEpochMilli(Long.MAX_VALUE).plusMillis(1)));
+        byte[] half = new byte[4 * 1024 * 1024];
+        assertThrows(IllegalArgumentException.class, () -> OriginalTaskRegistration.requireInputs(
+                "e", "t", "w", half, input.admissionSeal(), half, 1, deadline));
+    }
+
+    @Test
+    void registrationRetainsExactly256PartitionsAndRejectsAnEmptyOrLargerRoster() {
+        var deadline = Instant.ofEpochSecond(200);
+        var digest = registration(deadline).authorizationReceiptSha256();
+        var roster = new java.util.ArrayList<SourcePublicationAuthorityClient.Partition>();
+        assertThrows(IllegalArgumentException.class, () -> registration(deadline, digest, roster));
+        for (int i = 0; i < 256; i++) roster.add(new SourcePublicationAuthorityClient.Partition(0, i));
+        var accepted = registration(deadline, digest, roster);
+        roster.add(new SourcePublicationAuthorityClient.Partition(0, 256));
+        assertEquals(256, accepted.partitions().size());
+        assertEquals(new SourcePublicationAuthorityClient.Partition(0, 255), accepted.partitions().get(255));
+        assertThrows(IllegalArgumentException.class, () -> registration(deadline, digest, roster));
+    }
+
+    @Test
     void registrationRejectsZeroOrMalformedDigestsAndNoncanonicalPartitions() {
         var first = new SourcePublicationAuthorityClient.Partition(0, 0);
         var second = new SourcePublicationAuthorityClient.Partition(0, Integer.MAX_VALUE);
@@ -326,16 +413,19 @@ final class SourcePublicationAuthorityClientTlsTest {
 
     private static SourcePublicationAuthorityClient.OriginalTaskRegistration registration(
             Instant deadline, byte[] digest, List<SourcePublicationAuthorityClient.Partition> partitions) {
+        byte[] task = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+                17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32};
+        byte[] write = new byte[32];
+        String writeHash = Sha256Digests.sha256Hex(write);
+        String taskHash = Sha256Digests.sha256Hex(task);
         var writeRef = new ObjectRef(new ExactObjectRevision(StorageType.S3, "11".repeat(32),
-                "private/source-frames/" + "22".repeat(32) + "/1/logical/" + "33".repeat(32) + ".pb",
-                "write-version", 32), "33".repeat(32));
+                "private/source-frames/" + "22".repeat(32) + "/1/logical/" + writeHash + ".pb",
+                "write-version", write.length), writeHash);
         var requestRef = new ObjectRef(new ExactObjectRevision(StorageType.OSS, "44".repeat(32),
-                "private/source-frames/" + "22".repeat(32) + "/2/" + "55".repeat(32) + "/" + "66".repeat(32) + ".pb",
-                "request-version", 32), "66".repeat(32));
-        return new SourcePublicationAuthorityClient.OriginalTaskRegistration("execution", "task-1", "worker-a",
-                new byte[]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
-                        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32},
-                new byte[32], new byte[32], digest, writeRef, requestRef, partitions,
+                "private/source-frames/" + "22".repeat(32) + "/2/" + "55".repeat(32) + "/" + taskHash + ".pb",
+                "request-version", task.length), taskHash);
+        return new OriginalTaskRegistration("execution", "task-1", "worker-a",
+                task, new byte[32], write, digest, writeRef, requestRef, partitions,
                 deadline.truncatedTo(java.time.temporal.ChronoUnit.MILLIS));
     }
 
