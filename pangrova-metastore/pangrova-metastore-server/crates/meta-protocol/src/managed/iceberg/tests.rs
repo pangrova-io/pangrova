@@ -130,6 +130,31 @@ fn managed_iceberg_keys_order_namespaces_and_tables_by_exact_bytes() {
     );
 }
 
+#[test]
+fn ordered_leaves_preserve_utf8_order_and_reject_non_names() {
+    let ns = |name| namespace_key(1, "tenant-a", "lake", name);
+    let table = |name| table_key(1, "tenant-a", "lake", "raw", name);
+    let names = ["a", "a ", "aa", "z", "é", "éa", "雪", "𐀀"];
+    for pair in names.windows(2) {
+        assert!(ns(pair[0]).unwrap() < ns(pair[1]).unwrap());
+        assert!(table(pair[0]).unwrap() < table(pair[1]).unwrap());
+    }
+    // A maximum-length leaf still sorts by its content, not its width.
+    let max = "é".repeat(MAX_IDENTIFIER_BYTES / 2);
+    assert!(ns(&max).unwrap() < ns("雪").unwrap());
+    assert!(table(&max).unwrap() < table("雪").unwrap());
+    let over = format!("{max}x");
+    for bad in ["", " ", "*", "\0", "a\0b", "a\x1f", "a\x7f", &over] {
+        assert!(ns(bad).is_err());
+        assert!(table(bad).is_err());
+    }
+    // The namespace in a table prefix is an exact parent, not a leaf.
+    let parent = table_prefix(1, "tenant-a", "lake", "a").unwrap();
+    assert!(!table_key(1, "tenant-a", "lake", "aa", "e")
+        .unwrap()
+        .starts_with(&parent));
+}
+
 fn catalog_intent(action: ManagedIcebergCatalogAction) -> ManagedIcebergCatalogIntent {
     ManagedIcebergCatalogIntent {
         coordinator_certificate_sha256: [3; 32],
@@ -236,6 +261,19 @@ fn digest(intent: SourceIntent) -> [u8; 32] {
         &intent,
     )
     .unwrap()
+}
+
+#[test]
+fn unicode_namespace_matches_java_intent_digest() {
+    let action = ManagedIcebergCatalogAction::CreateNamespace {
+        namespace: "雪🌱".into(),
+        properties: vec![("owner".into(), "数据".into())],
+    };
+    let intent = SourceIntent::ManagedIcebergCatalog(catalog_intent(action));
+    assert_eq!(
+        meta_common::hex::encode_lower(&digest(intent)),
+        "ec41a7311a16756ea17fcf077fabcbfc116aec67f7cba211116a52c69e5fde5e"
+    );
 }
 
 #[test]
@@ -376,6 +414,10 @@ fn catalog_revision_never_wraps_or_exceeds_signed_long_range() {
 
 #[test]
 fn namespace_budgets_apply_to_utf8_content_and_canonical_sets() {
+    for bad in ["key\0", "line\nbreak", "foo\u{7f}"] {
+        assert!(require_property_budget(&[(bad.into(), "v".into())]).is_err());
+        assert!(require_property_budget(&[("k".into(), bad.into())]).is_err());
+    }
     let mut record = ManagedIcebergNamespace {
         tenant: "tenant-a".into(),
         catalog: "lake".into(),
@@ -443,7 +485,8 @@ fn namespace_removal_limit_is_identical_for_encode_and_decode() {
 }
 
 #[test]
-fn stored_namespace_and_table_keep_their_original_keys_and_bytes() {
+fn stored_bindings_use_ordered_keys_and_keep_original_cell_bytes() {
+    use crate::source::publication::validate_source_relative_record;
     use sha2::{Digest, Sha256};
     let mut bytes = Sha256::new();
     let namespace = ManagedIcebergNamespace {
@@ -453,17 +496,40 @@ fn stored_namespace_and_table_keep_their_original_keys_and_bytes() {
         properties: properties(),
         revision: 5,
     };
-    for record in [
-        SourceCell::ManagedIcebergNamespace(Box::new(namespace)),
-        SourceCell::ManagedIcebergTable(Box::new(binding())),
+    for (record, prefix, name) in [
+        (
+            SourceCell::ManagedIcebergNamespace(Box::new(namespace)),
+            namespace_prefix(12, "tenant-a", "lake").unwrap(),
+            "raw",
+        ),
+        (
+            SourceCell::ManagedIcebergTable(Box::new(binding())),
+            table_prefix(12, "tenant-a", "lake", "raw").unwrap(),
+            "events",
+        ),
     ] {
         let key = record.key(12).unwrap();
         let value = record.encode(19).unwrap();
+        assert_eq!(key, [prefix.as_slice(), name.as_bytes(), &[0, 2]].concat());
+        let relative = &key[9..];
+        let checked = validate_source_relative_record(false, relative, &value).unwrap();
+        assert_eq!(checked.revision, 19);
+        let mut wrong_version = relative.to_vec();
+        *wrong_version.last_mut().unwrap() = 3;
+        assert!(validate_source_relative_record(false, &wrong_version, &value).is_err());
         let (revision, restored) = SourceCell::decode(&value).unwrap();
         assert_eq!(revision, 19);
         assert_eq!(restored, record);
         assert_eq!(restored.key(12).unwrap(), key);
-        bytes.update(key);
+
+        // Keep the original golden digest over the previous keys and the
+        // current encoded values. The two layouts must never be admitted
+        // together or change source budget accounting.
+        let mut previous = prefix;
+        crate::command::framed(&mut previous, name.as_bytes()).unwrap();
+        assert_eq!(previous.len(), key.len());
+        assert!(validate_source_relative_record(false, &previous[9..], &value).is_err());
+        bytes.update(previous);
         bytes.update(value);
     }
     assert_eq!(

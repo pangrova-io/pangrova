@@ -26,17 +26,18 @@ public final class ManagedIcebergCatalogIntentCodec {
     public static final int DISCRIMINATOR = 40;
     private static final int MAX_IDENTIFIER_BYTES = 256;
     private static final int MAX_LOCATION_BYTES = 4096;
-    private static final int MAX_PROPERTIES = 128;
+    static final int MAX_PROPERTIES = 128;
     private static final int MAX_PROPERTY_BYTES = 1024;
     private static final int MAX_PROPERTY_TOTAL_BYTES = 16 * 1024;
     private static final int PRINTABLE_MIN = 0x20;
-    private static final int PRINTABLE_MAX = 0x7e;
+    private static final int DELETE = 0x7f;
 
     private ManagedIcebergCatalogIntentCodec() {}
 
     public sealed interface Action permits CreateNamespace, AlterNamespace, DropNamespace,
             CreateTable, CommitTable, RenameTable, DropTable {
         int tag();
+        String namespace();
     }
 
     public record CreateNamespace(String namespace, Map<String, String> properties) implements Action {
@@ -220,14 +221,6 @@ public final class ManagedIcebergCatalogIntentCodec {
         entries.sort((left, right) -> Arrays.compareUnsigned(
                 left.getKey().getBytes(StandardCharsets.UTF_8),
                 right.getKey().getBytes(StandardCharsets.UTF_8)));
-        if (entries.size() > MAX_PROPERTIES) throw invalid("property count");
-        int total = 0;
-        for (Map.Entry<String, String> entry : entries) {
-            byte[] key = boundedBytes(entry.getKey(), MAX_PROPERTY_BYTES, "property key");
-            byte[] value = boundedBytes(entry.getValue(), MAX_PROPERTY_BYTES, "property value");
-            total = Math.addExact(total, Math.addExact(key.length, value.length));
-        }
-        if (total > MAX_PROPERTY_TOTAL_BYTES) throw invalid("property total bytes");
         out.writeShort(entries.size());
         for (Map.Entry<String, String> entry : entries) {
             bounded(out, entry.getKey(), MAX_PROPERTY_BYTES);
@@ -236,7 +229,7 @@ public final class ManagedIcebergCatalogIntentCodec {
     }
 
     private static void writeLocation(DataOutputStream out, String value) throws IOException {
-        byte[] bytes = locationBytes(value);
+        byte[] bytes = boundedBytes(value, MAX_LOCATION_BYTES, "location");
         out.writeShort(bytes.length);
         out.write(bytes);
     }
@@ -247,35 +240,36 @@ public final class ManagedIcebergCatalogIntentCodec {
         out.write(bytes);
     }
 
+    // Unpaired surrogates would silently become replacement bytes and change the signed intent.
+    private static boolean validText(String value, int max) {
+        return value != null && value.length() <= max && !value.isBlank()
+                && value.codePoints().noneMatch(c -> c < PRINTABLE_MIN || c == DELETE
+                        || (c >= Character.MIN_SURROGATE && c <= Character.MAX_SURROGATE));
+    }
+
     private static byte[] boundedBytes(String value, int max, String name) {
-        if (value == null || value.isEmpty() || value.isBlank()) throw invalid(name);
-        if (value.length() > max || value.indexOf('\0') >= 0
-                || value.chars().anyMatch(c -> c < PRINTABLE_MIN || c > PRINTABLE_MAX)) {
-            throw invalid(name);
-        }
+        if (!validText(value, max)) throw invalid(name);
         byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-        if (bytes.length == 0 || bytes.length > max) throw invalid(name);
+        if (bytes.length > max) throw invalid(name);
         return bytes;
     }
 
-    private static byte[] locationBytes(String value) {
-        if (value == null || value.isEmpty() || value.isBlank() || value.length() > MAX_LOCATION_BYTES
-                || value.indexOf('\0') >= 0
-                || value.chars().anyMatch(c -> c < PRINTABLE_MIN || c > PRINTABLE_MAX)) {
-            throw invalid("location");
-        }
-        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-        if (bytes.length == 0 || bytes.length > MAX_LOCATION_BYTES) throw invalid("location");
-        return bytes;
+    static boolean validIdentifier(String value) {
+        return validText(value, MAX_IDENTIFIER_BYTES) && !value.equals("*")
+                && value.getBytes(StandardCharsets.UTF_8).length <= MAX_IDENTIFIER_BYTES;
+    }
+
+    static boolean validLocation(String value) {
+        return validText(value, MAX_LOCATION_BYTES)
+                && value.getBytes(StandardCharsets.UTF_8).length <= MAX_LOCATION_BYTES;
     }
 
     private static void identifier(String value, String name) {
-        boundedBytes(value, MAX_IDENTIFIER_BYTES, name);
-        if (value.contains("*")) throw invalid(name + " wildcard is not allowed");
+        if (!validIdentifier(value)) throw invalid(name);
     }
 
     private static void checkLocation(String value, String name) {
-        locationBytes(value);
+        if (!validLocation(value)) throw invalid(name);
     }
 
     private static void checkFormatVersion(int value) {
@@ -288,18 +282,20 @@ public final class ManagedIcebergCatalogIntentCodec {
         }
     }
 
-    private static void validateProperties(Map<String, String> properties) {
+    static void validateProperties(Map<String, String> properties) {
         if (properties.size() > MAX_PROPERTIES) throw invalid("property count");
+        int total = 0;
         for (Map.Entry<String, String> entry : properties.entrySet()) {
-            boundedBytes(entry.getKey(), MAX_PROPERTY_BYTES, "property key");
-            boundedBytes(entry.getValue(), MAX_PROPERTY_BYTES, "property value");
+            total += boundedBytes(entry.getKey(), MAX_PROPERTY_BYTES, "property key").length;
+            total += boundedBytes(entry.getValue(), MAX_PROPERTY_BYTES, "property value").length;
+            if (total > MAX_PROPERTY_TOTAL_BYTES) throw invalid("property total bytes");
         }
     }
 
     private static void validateRemovals(List<String> removals) {
         if (removals.size() > MAX_PROPERTIES) throw invalid("removal count");
         for (String removal : removals) {
-            boundedBytes(removal, MAX_IDENTIFIER_BYTES, "removal");
+            identifier(removal, "removal");
         }
     }
 
@@ -322,49 +318,43 @@ public final class ManagedIcebergCatalogIntentCodec {
                            String namespace, String table, String tableUuid, long namespaceRevision,
                            long headRevision, String metadataLocation) {
         if (actualTag != action.tag() || !catalog.equals(expectedCatalog)
+                || !namespace.equals(action.namespace())
                 || !validReceiptRevisions(namespaceRevision, headRevision)) return false;
-        if (action instanceof CreateNamespace a) {
-            return actualTag == 1 && namespace.equals(a.namespace())
-                    && table.isEmpty() && zeroUuid(tableUuid) && namespaceRevision == 1
-                    && headRevision == 0 && metadataLocation.isEmpty();
+        if (table.isEmpty()) {
+            return zeroUuid(tableUuid) && headRevision == 0 && metadataLocation.isEmpty()
+                    && matchesNamespace(action, namespaceRevision);
         }
-        if (action instanceof AlterNamespace a) {
-            return actualTag == 2 && namespace.equals(a.namespace())
-                    && table.isEmpty() && zeroUuid(tableUuid)
-                    && SourceAuthorityChecks.nextRevision(a.expectedRevision(), namespaceRevision)
-                    && headRevision == 0 && metadataLocation.isEmpty();
+        return !zeroUuid(tableUuid) && matchesTable(action, table, tableUuid, headRevision, metadataLocation);
+    }
+
+    private static boolean matchesNamespace(Action action, long revision) {
+        if (action instanceof CreateNamespace) return revision == 1;
+        if (action instanceof AlterNamespace alter) {
+            return SourceAuthorityChecks.nextRevision(alter.expectedRevision(), revision);
         }
-        if (action instanceof DropNamespace a) {
-            return actualTag == 3 && namespace.equals(a.namespace())
-                    && table.isEmpty() && zeroUuid(tableUuid)
-                    && namespaceRevision == a.expectedRevision()
-                    && headRevision == 0 && metadataLocation.isEmpty();
+        return action instanceof DropNamespace drop && revision == drop.expectedRevision();
+    }
+
+    private static boolean matchesTable(Action action, String table, String uuid, long head, String location) {
+        if (action instanceof CreateTable create) {
+            return table.equals(create.table()) && uuid.equals(uuidHex(create.tableUuid()))
+                    && head == 1 && location.equals(create.metadataLocation());
         }
-        if (action instanceof CreateTable a) {
-            return actualTag == 4 && namespace.equals(a.namespace())
-                    && table.equals(a.table()) && tableUuid.equals(uuidHex(a.tableUuid()))
-                    && headRevision == 1
-                    && metadataLocation.equals(a.metadataLocation());
+        if (action instanceof CommitTable commit) {
+            return table.equals(commit.table()) && uuid.equals(uuidHex(commit.tableUuid()))
+                    && SourceAuthorityChecks.nextRevision(commit.expectedHeadRevision(), head)
+                    && location.equals(commit.nextMetadataLocation());
         }
-        if (action instanceof CommitTable a) {
-            return actualTag == 5 && namespace.equals(a.namespace())
-                    && table.equals(a.table()) && tableUuid.equals(uuidHex(a.tableUuid()))
-                    && SourceAuthorityChecks.nextRevision(a.expectedHeadRevision(), headRevision)
-                    && metadataLocation.equals(a.nextMetadataLocation());
+        return matchesRenameOrDrop(action, table, head, location);
+    }
+
+    private static boolean matchesRenameOrDrop(Action action, String table, long head, String location) {
+        if (action instanceof RenameTable rename) {
+            return table.equals(rename.table()) && location.equals(rename.expectedMetadataLocation())
+                    && SourceAuthorityChecks.nextRevision(rename.expectedHeadRevision(), head);
         }
-        if (action instanceof RenameTable a) {
-            return actualTag == 6 && namespace.equals(a.namespace())
-                    && table.equals(a.table()) && !zeroUuid(tableUuid)
-                    && SourceAuthorityChecks.nextRevision(a.expectedHeadRevision(), headRevision)
-                    && metadataLocation.equals(a.expectedMetadataLocation());
-        }
-        if (action instanceof DropTable a) {
-            return actualTag == 7 && namespace.equals(a.namespace())
-                    && table.equals(a.table()) && !zeroUuid(tableUuid)
-                    && headRevision == a.expectedHeadRevision()
-                    && metadataLocation.isEmpty();
-        }
-        return false;
+        return action instanceof DropTable drop && table.equals(drop.table())
+                && head == drop.expectedHeadRevision() && location.isEmpty();
     }
 
     private static boolean zeroUuid(String value) {

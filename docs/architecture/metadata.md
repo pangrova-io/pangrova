@@ -85,14 +85,14 @@ These checks issue no additional directory requests.
 
 The receiving voter checks the sender's certificate against the claimed
 member and the current membership revision before dispatch. A mismatched
-identity or stale route returns `PermissionDenied`. An authenticated
+identity or stale route returns gRPC status `PERMISSION_DENIED`. An authenticated
 candidate with an older term receives a negative vote and the voter's
 current vote and last log ID. Pre-voting leaves the durable vote unchanged.
 A heartbeat with the exact committed predecessor acknowledges that log
 position. A second header in a snapshot stream aborts the transfer with
-`InvalidArgument` and leaves the selected snapshot unchanged.
+gRPC status `INVALID_ARGUMENT` and leaves the selected snapshot unchanged.
 
-For `GetWorker`, the Root directory selects the authenticated certificate's
+For `WorkerRegistryService.GetWorker`, the Root directory selects the authenticated certificate's
 role and enrollment on the same committed view. A Worker can read only
 its own ID and cannot supply an expected fence or a minimum applied log
 position. A Coordinator still needs a live registry credential and lease.
@@ -198,7 +198,7 @@ the list owner again at page boundaries and reads fresh epochs for a new view.
 For a live Worker registry, execution owner or source publication scope,
 `readScopedArchiveRoleSlot` requests the activation witness and digest of
 the entire retention policy record at the same applied position. The v1
-`ReadRootSnapshotSlot` request sets `include_archive_selection` to true
+`RootRecoveryControlService.ReadRootSnapshotSlot` request sets `include_archive_selection` to true
 only for an explicit role selection. An ordinary read omits the field.
 The service rejects explicit false and selection on a grant. The client
 rejects a missing or unsolicited pair, including a response from an older
@@ -450,7 +450,7 @@ These limits apply to the task selector. They do not change historical
 receipt decoding.
 
 The Java issuer, catalog, publication and file registry clients share the
-generated `SourceAuthorityService` mutation protocol. Each client enforces
+generated `SourceAuthorityService.MutateSourceAuthority` method. Each client enforces
 its own request and response size limits. The original route, operation ID,
 intent digest and absolute deadline travel together. The transport also
 checks the remaining monotonic budget before dispatch and after the reply.
@@ -781,10 +781,28 @@ and page source/sink resolution; an absent or foreign actor scope fails closed.
 No PostgreSQL `iceberg_tables` connection, metadata/manifest copy into Meta,
 dual write or local catalog fallback is used on this path.
 
+Namespace lists within a catalog and table lists within a namespace use
+unsigned UTF-8 byte order. Each parent component has a length prefix. The
+final name ends with a zero byte and layout version 2. This keeps names in
+the same order across RocksDB pages, including a name and its extensions.
+Point reads and lists use the same key. Use this layout on a fresh cluster.
+Opening a store or validating a snapshot with a length-prefixed final name
+fails the record check.
+
+The Java client checks UTF-8 byte limits, rejects unpaired surrogates
+before encoding an intent and checks the returned order. Both endpoints
+reject ASCII control characters in names, locations and properties.
+A previous metadata location, when present, must be nonempty and differ
+from the current location. The unary read remains bounded to 1,024
+entries and a 4 MiB response.
+
 The current qualification covers the fixed official SDK on a local warehouse
 fixture, the Rust Meta state-machine over persisted state including replicated
-apply convergence and restart, the production TLS listener handler-mount audit,
-and the Java typed mTLS client protocol fixture. A live external REST catalog
+apply convergence and restart, and the Java typed mTLS client protocol
+fixture. On the production mTLS listener, a registered Coordinator creates
+namespace and table bindings, resolves the original receipt, reads across a
+storage page boundary and verifies the same bindings after restart. The
+listener denies an unauthorized principal, a Worker and an expired member. A live external REST catalog
 deployment, full SQL path on a live Rust MetaServer with an operator-provisioned
 managed catalog descriptor, and full replacement of the historical PostgreSQL
 publication journal and compaction/object-owner paths remain separate

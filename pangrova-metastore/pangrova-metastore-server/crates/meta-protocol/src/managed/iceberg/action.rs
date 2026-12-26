@@ -1,6 +1,6 @@
 //! Typed operations share catalog name and revision checks with stored records.
 use super::{
-    binding::{append_location, checked_format, read_location, require_advance, uuid_bytes},
+    table::{append_location, checked_format, read_location, require_advance, uuid_bytes},
     catalog::{append_name, read_name, revision},
     namespace::{append_properties, append_removals, read_properties, read_removals},
 };

@@ -213,6 +213,24 @@ impl Fixture {
             (db, sm, execution)
         })
     }
+
+    async fn reopen(&self) -> std::io::Result<(GroupDb, StateMachine)> {
+        let db = GroupDb::open_existing(&self.dir, &physical_identity(&self.place)?, self.batch)
+            .unwrap();
+        let reopened = StateMachine::claim(
+            db.clone(),
+            self.batch,
+            self.entry,
+            self.apply,
+            self.snapshot,
+            self.runtime,
+            Arc::new(tokio::sync::Semaphore::new(2)),
+            &self.place,
+            self.crypto.clone(),
+        )
+        .await?;
+        Ok((db, reopened))
+    }
 }
 
 impl Drop for Fixture {
@@ -543,6 +561,169 @@ fn read_state(
         fixture.apply,
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn actual_managed_iceberg_lists_follow_utf8_name_order() {
+    let fixture = Fixture::new();
+    let (db, sm, mut f) = fixture.qualified().await;
+    let (route, activation) = source_route(&db);
+    install_managed_catalog(&db, &fixture);
+    install_grants(&db, &fixture, vec![original_grant(1, "ALL", "CATALOG", "lake")]);
+
+    use meta_protocol::{
+        managed::iceberg::{namespace_key, namespace_prefix, table_key, table_prefix},
+        source::budget::{source_domain_budget_key, SourceDomainBudget},
+    };
+    use meta_storage::{ScanStart, StateFamily};
+    let g = generation(&db);
+    let budget_key = source_domain_budget_key(g).unwrap();
+    let budget = |db: &GroupDb| {
+        SourceDomainBudget::decode(&value(db, Family::State, &budget_key))
+            .unwrap()
+            .1
+    };
+    let initial = budget(&db);
+
+    // Use the tenant's authorized schema "raw" for all table writes. The
+    // former length prefix placed "z" before "aa" in both lists.
+    let created = ["raw", "z", "aa", "a", "雪", "é", "éa"];
+    for (i, name) in created.into_iter().enumerate() {
+        let location = format!("/warehouse/lake/raw/{name}");
+        let actions = [
+            ManagedIcebergCatalogAction::CreateNamespace {
+                namespace: name.into(),
+                properties: vec![],
+            },
+            ManagedIcebergCatalogAction::CreateTable {
+                namespace: "raw".into(),
+                table: name.into(),
+                table_uuid: [(i + 1) as u8; 16],
+                metadata_location: format!("{location}/metadata/00000.json"),
+                location,
+                format_version: 2,
+            },
+        ];
+        for (kind, action) in actions.into_iter().enumerate() {
+            let create = intent(&f, action);
+            let operation = format!("list-order-{i}-{kind}");
+            let reply = apply_intent(
+                &sm,
+                &mut f,
+                &db,
+                &route,
+                activation,
+                create,
+                operation.as_bytes(),
+                4,
+            )
+            .await;
+            assert!(matches!(reply, TypedResponse::SourceAuthority(_)), "{reply:?}");
+        }
+    }
+
+    let expected = ["a", "aa", "raw", "z", "é", "éa", "雪"];
+    let schemas = read_state(
+        &db,
+        &fixture,
+        &f,
+        &route,
+        ManagedIcebergCatalogQuery::ListNamespaces,
+    )
+    .expect("authorized namespace list");
+    assert!(schemas.present);
+    assert_eq!(
+        schemas
+            .namespaces
+            .iter()
+            .map(|n| n.namespace.as_str())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    let tables = read_state(
+        &db,
+        &fixture,
+        &f,
+        &route,
+        ManagedIcebergCatalogQuery::ListTables {
+            namespace: "raw".into(),
+        },
+    )
+    .expect("authorized table list");
+    assert!(tables.present);
+    assert_eq!(
+        tables.tables.iter().map(|t| t.table.as_str()).collect::<Vec<_>>(),
+        expected
+    );
+
+    for table in &tables.tables {
+        let i = created.iter().position(|name| *name == table.table).unwrap();
+        assert_eq!(table.table_uuid, [(i + 1) as u8; 16]);
+    }
+
+    // Read the same ordered keys one at a time, with a single pinned view.
+    // Every point lookup must return that page's exact value. No sorting or
+    // full result buffering can hide a page boundary or a missing mapping.
+    drop((sm, db));
+    let (db, reopened) = fixture.reopen().await.unwrap();
+    let mut bytes = 0;
+    {
+        let view = db.read_view().unwrap();
+        let schema_prefix = namespace_prefix(g, "tenant-a", "lake").unwrap();
+        let raw_prefix = table_prefix(g, "tenant-a", "lake", "raw").unwrap();
+        for (prefix, is_table) in [(schema_prefix, false), (raw_prefix, true)] {
+            let end = state::prefix_upper_bound(&prefix).unwrap();
+            let mut cursor = view
+                .state_cursor(StateFamily::State, ScanStart::Inclusive(&prefix), Some(&end))
+                .unwrap();
+            for (i, name) in expected.iter().enumerate() {
+                let page = cursor.next_page(1, fixture.apply.scan_bytes).unwrap();
+                assert_eq!(page.records.len(), 1);
+                assert_eq!(page.has_more, i + 1 < expected.len());
+                let row = &page.records[0];
+                let key = if is_table {
+                    table_key(g, "tenant-a", "lake", "raw", name).unwrap()
+                } else {
+                    namespace_key(g, "tenant-a", "lake", name).unwrap()
+                };
+                assert_eq!(row.key, key);
+                assert_eq!(view.read(Family::State, &key).unwrap().unwrap(), row.value);
+                bytes += (key.len() + row.value.len()) as u64;
+            }
+            assert!(cursor
+                .next_page(1, fixture.apply.scan_bytes)
+                .unwrap()
+                .records
+                .is_empty());
+        }
+    }
+    let current = budget(&db);
+    assert_eq!(
+        current.used_records - initial.used_records,
+        2 * expected.len() as u64
+    );
+    assert_eq!(current.used_bytes - initial.used_bytes, bytes);
+
+    // A previous-format key of identical size must fail the same validation
+    // used for snapshot publication. A point lookup must never mistake it
+    // for a missing binding in a successfully reopened generation.
+    let key = table_key(g, "tenant-a", "lake", "raw", "aa").unwrap();
+    let mut previous = table_prefix(g, "tenant-a", "lake", "raw").unwrap();
+    previous.extend(b"\0\x02aa");
+    assert_eq!(key.len(), previous.len());
+    let mut batch = AtomicBatch::new(fixture.batch);
+    batch.delete(Family::State, &key).unwrap();
+    batch
+        .put(Family::State, &previous, &value(&db, Family::State, &key))
+        .unwrap();
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    drop((reopened, db));
+    let error = fixture
+        .reopen()
+        .await
+        .err()
+        .expect("rejected previous-format binding");
+    assert!(error.to_string().contains("Inconsistent"), "{error}");
 }
 
 #[tokio::test]
@@ -925,20 +1106,7 @@ async fn actual_managed_iceberg_pointer_replicates_and_survives_restart() {
 
     drop((sm1, sm2, sm3, db2, db3));
     drop(db1);
-    let db = GroupDb::open_existing(&f1.dir, &physical_identity(&f1.place).unwrap(), f1.batch).unwrap();
-    let reopened = StateMachine::claim(
-        db.clone(),
-        f1.batch,
-        f1.entry,
-        f1.apply,
-        f1.snapshot,
-        f1.runtime,
-        Arc::new(tokio::sync::Semaphore::new(2)),
-        &f1.place,
-        f1.crypto.clone(),
-    )
-    .await
-    .unwrap();
+    let (db, reopened) = f1.reopen().await.unwrap();
     let loaded = read_state(
         &db,
         &f1,

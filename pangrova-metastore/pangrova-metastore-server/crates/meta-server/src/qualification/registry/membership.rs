@@ -534,6 +534,12 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
             SqlTenantRoster::empty("tenant-a").unwrap(),
         )),
     ];
+    let catalog_config_provider = CatalogConfigProviderPolicy {
+        provider: ObjectProvider::S3,
+        scope_sha256: [12; 32],
+        key_prefix: "private/catalog-config".into(),
+    };
+    iceberg::add_catalog(&mut source_rows, &catalog_config_provider, base_now);
     source_rows.sort_by_key(|row| row.encode_selected(1, 1).unwrap().0);
     let mut source_roster = InitialSourceRoster::new();
     let (mut max_key, mut max_value) = (0usize, 0usize);
@@ -556,11 +562,7 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
             key_prefix: "private/source-frame".into(),
             purpose_mask: 15,
         },
-        catalog_config_provider: CatalogConfigProviderPolicy {
-            provider: ObjectProvider::S3,
-            scope_sha256: [12; 32],
-            key_prefix: "private/catalog-config".into(),
-        },
+        catalog_config_provider,
         native_release_signer_sha256: Sha256::digest(source_pub).into(),
         frame_provider_signer_sha256: Sha256::digest(source_pub).into(),
         bootstrap_authority_signer_sha256: Sha256::digest(source_pub).into(),
@@ -1909,6 +1911,9 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
     metadata::ready(&coord2_channel, &source_route, w_deadline(), &ready_renew).await;
     metadata::denied(&coord1_channel, &source_route, w_deadline()).await;
     metadata::denied(&worker_c_channel, &source_route, w_deadline()).await;
+    let last_binding = iceberg::create_bindings(&coord2_channel, coord2_leaf, &source_route, w_deadline()).await;
+    iceberg::verify(&coord2_channel, &source_route, w_deadline(), &ready_renew, last_binding).await;
+    iceberg::denied(&worker_c_channel, &source_route, w_deadline()).await;
 
     // Real generated Worker Registry List/Get/Watch on the same listener,
     // authenticated by the current Ready Coordinator mTLS leaf.
@@ -3257,6 +3262,7 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
         .expect("restart production user listener");
     let restarted_channel = mtls_channel(dir, user_addr, "coord-3").await;
     metadata::ready(&restarted_channel, &source_route, w_deadline(), &ready3).await;
+    iceberg::verify(&restarted_channel, &source_route, w_deadline(), &ready3, last_binding).await;
     let mut task_client_restarted = TaskWindowClient::new(restarted_channel.clone());
     let after_restart = live_window_read(&mut task_client_restarted, &execution_route_live, &after_change, window_deadline())
         .await
@@ -3289,8 +3295,10 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
     assert!(expires_in > advancing.offset() + 2);
     advancing.set_offset(expires_in - 2);
     metadata::ready(&restarted_channel, &source_route, w_deadline(), &ready3).await;
+    iceberg::verify(&restarted_channel, &source_route, w_deadline(), &ready3, last_binding).await;
     advancing.set_offset(expires_in + 1);
     metadata::denied(&restarted_channel, &source_route, w_deadline()).await;
+    iceberg::denied(&restarted_channel, &source_route, w_deadline()).await;
     drop(restarted_channel);
     let _ = provider_stop.send(());
     let _ = tokio::time::timeout(Duration::from_secs(5), provider_task).await;

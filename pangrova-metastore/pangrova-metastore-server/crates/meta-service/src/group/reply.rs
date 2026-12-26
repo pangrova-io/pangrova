@@ -5,7 +5,7 @@ use meta_protocol::{
     command::InstantValue,
     group::provision::{
         GroupProvisionWitness, QualifiedGroupProvision, RootGroupOutcome, RootGroupReceipt,
-        RootGroupReceiptBinding,
+        ExpectedGroupReceipt,
     },
     rpc as wire,
     storage::PersistedLogId,
@@ -62,7 +62,7 @@ pub(super) struct Expected {
     pub intent_sha256: [u8; 32],
     pub absolute_deadline: InstantValue,
     pub group_id: Vec<u8>,
-    pub binding: RootGroupReceiptBinding,
+    pub expected_receipt: ExpectedGroupReceipt,
 }
 
 impl Expected {
@@ -92,7 +92,7 @@ impl Expected {
             commitment_sha256: digest(r.commitment_sha256)?,
             outcome,
         };
-        self.binding.require(&receipt).map_err(|_| invalid())?;
+        self.expected_receipt.require(&receipt).map_err(|_| invalid())?;
         receipt.encode(512).map_err(|_| invalid())
     }
 

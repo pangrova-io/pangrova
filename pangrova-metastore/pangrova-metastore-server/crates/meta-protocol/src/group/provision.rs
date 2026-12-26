@@ -487,14 +487,14 @@ impl RootGroupCommand{
 /// The action commits to its own canonical body. The full signed intent
 /// binds the operation, administrator and deadline separately.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RootGroupReceiptBinding {
+pub struct ExpectedGroupReceipt {
     pub outcome: RootGroupOutcome,
     pub created: Option<PersistedLogId>,
     pub commitment_sha256: [u8; 32],
 }
 
 impl RootGroupAction {
-    pub fn receipt_binding(&self) -> Result<RootGroupReceiptBinding, CodecError> {
+    pub fn expected_receipt(&self) -> Result<ExpectedGroupReceipt, CodecError> {
         use RootGroupOutcome::*;
         let (outcome, created, commitment_sha256) = match self {
             Self::Provision(signed) => (Provisioned, None, signed.manifest.digest()?),
@@ -503,11 +503,11 @@ impl RootGroupAction {
             }
             Self::Activate { proof, .. } => (Activated, Some(proof.root_created), proof.digest()?),
         };
-        Ok(RootGroupReceiptBinding { outcome, created, commitment_sha256 })
+        Ok(ExpectedGroupReceipt { outcome, created, commitment_sha256 })
     }
 }
 
-impl RootGroupReceiptBinding {
+impl ExpectedGroupReceipt {
     pub fn require(&self, receipt: &RootGroupReceipt) -> Result<(), CodecError> {
         if receipt.outcome != self.outcome
             || receipt.created != self.created.unwrap_or(receipt.changed)
@@ -536,7 +536,7 @@ impl RootGroupReceipt{
      if self.absolute_deadline != intent.absolute_deadline || self.group_id != intent.group_id() {
          return Err(bad());
      }
-     intent.action.receipt_binding()?.require(self)?;
+     intent.action.expected_receipt()?.require(self)?;
      Ok(true)
  }
 

@@ -125,7 +125,7 @@ impl GroupCommand {
         if operation == GroupOperation::Read {
             return Ok(Self(Prepared::Read { route, group_id }));
         }
-        let binding = intent.action.receipt_binding().map_err(|_| bad_intent())?;
+        let expected_receipt = intent.action.expected_receipt().map_err(|_| bad_intent())?;
         let action = match intent.action {
             RootGroupAction::Provision(v) => Action::Provision(wire::RootGroupProvision {
                 signed_canonical_manifest: v.encode().map_err(|_| bad_intent())?,
@@ -152,7 +152,7 @@ impl GroupCommand {
             operation_id: intent.operation_id,
             intent_sha256,
             group_id,
-            binding,
+            expected_receipt,
         };
         Ok(Self(if operation == GroupOperation::Submit {
             Prepared::Submit {

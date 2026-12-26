@@ -1,4 +1,4 @@
-//! Stable catalog names, revisions and existing generation-scoped keys.
+//! Stable catalog names, revisions and generation-scoped name indexes.
 use crate::{
     command::{framed, read_frame, text},
     storage::{CodecError, Cursor},
@@ -51,8 +51,18 @@ pub fn next_revision(current: u64) -> Result<Option<u64>, CodecError> {
     Ok((current < i64::MAX as u64).then(|| current + 1))
 }
 
-/// Storage keys retain their original length-prefixed UTF-8 components.
-/// Listing order is checked on decoded names, independently of key lengths.
+// Only the leaf is ordered. All parent names remain framed for exact prefix
+// scans, as do names in commands, receipts and state values. NUL is excluded
+// by require_name, so a shorter name sorts before every extension. The NUL
+// and layout version occupy the same two bytes as the old length prefix.
+fn append_ordered_leaf(key: &mut Vec<u8>, name: &str) -> Result<(), CodecError> {
+    const ORDERED_NAME_VERSION: u8 = 2;
+    require_name(name)?;
+    key.extend(name.as_bytes());
+    key.extend([0, ORDERED_NAME_VERSION]);
+    Ok(())
+}
+
 pub fn namespace_key(
     generation: u64,
     tenant: &str,
@@ -60,7 +70,7 @@ pub fn namespace_key(
     namespace: &str,
 ) -> Result<Vec<u8>, CodecError> {
     let mut key = namespace_prefix(generation, tenant, catalog)?;
-    append_name(&mut key, namespace)?;
+    append_ordered_leaf(&mut key, namespace)?;
     Ok(key)
 }
 
@@ -83,7 +93,7 @@ pub fn table_key(
     table: &str,
 ) -> Result<Vec<u8>, CodecError> {
     let mut key = table_prefix(generation, tenant, catalog, namespace)?;
-    append_name(&mut key, table)?;
+    append_ordered_leaf(&mut key, table)?;
     Ok(key)
 }
 

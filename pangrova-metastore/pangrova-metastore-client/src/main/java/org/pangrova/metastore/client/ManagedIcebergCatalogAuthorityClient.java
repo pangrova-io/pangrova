@@ -45,10 +45,7 @@ public final class ManagedIcebergCatalogAuthorityClient {
             ByteString.copyFromUtf8("system/security-source-publication/v1");
     private static final int MAX_READ_FRAME = 4 * 1024 * 1024;
     private static final int MAX_REQUEST_FRAME = 16 * 1024;
-    private static final int MAX_IDENTIFIER_BYTES = 256;
-    private static final int MAX_LOCATION_BYTES = 4096;
-    private static final int PRINTABLE_MIN = 0x20;
-    private static final int PRINTABLE_MAX = 0x7e;
+    private static final int MAX_LIST_RECORDS = 1024;
     private static final long BYTE_MASK_LONG = 0xffL;
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final MethodDescriptor<ReadManagedIcebergCatalogRequest, ReadManagedIcebergCatalogResponse> READ =
@@ -92,6 +89,7 @@ public final class ManagedIcebergCatalogAuthorityClient {
         public Namespace {
             requireIdentifier(namespace, "namespace");
             properties = Map.copyOf(properties);
+            ManagedIcebergCatalogIntentCodec.validateProperties(properties);
             if (revision <= 0) throw invalid("namespace revision");
         }
     }
@@ -105,7 +103,10 @@ public final class ManagedIcebergCatalogAuthorityClient {
             requireIdentifier(tableUuid, "table UUID");
             requireLocation(location);
             requireLocation(metadataLocation);
-            if (previousMetadataLocation != null) requireLocation(previousMetadataLocation);
+            if (previousMetadataLocation != null) {
+                requireLocation(previousMetadataLocation);
+                if (previousMetadataLocation.equals(metadataLocation)) throw invalid("Unchanged table pointer");
+            }
             if (formatVersion < 1 || formatVersion > 3 || headRevision <= 0) {
                 throw invalid("table pointer bounds");
             }
@@ -156,6 +157,39 @@ public final class ManagedIcebergCatalogAuthorityClient {
         Objects.requireNonNull(absoluteDeadline, "absoluteDeadline");
         Objects.requireNonNull(workflow, "workflow");
         workflow.limit(absoluteDeadline);
+        var request = readRequest(tenant, principal, catalog, query, absoluteDeadline);
+        var response = ClientCalls.blockingUnaryCall(channel, READ,
+                CallOptions.DEFAULT.withDeadlineAfter(workflow.remainingNanos(), TimeUnit.NANOSECONDS), request);
+        workflow.requireLive();
+        if (response.hasUnavailable()) return unavailableRead(response.getUnavailable());
+        if (!response.hasObservation()) throw invalid("Missing managed Iceberg catalog observation");
+        var value = response.getObservation();
+        if (!value.hasRoute() || !value.hasApplied() || !value.hasObservedAt()
+                || !value.hasObservationExpiresAt()) {
+            throw invalid("Incomplete managed Iceberg catalog observation");
+        }
+        Instant observed = ReadObservationChecks.requireReadCut(route, value.getRoute(), value.getApplied(),
+                value.getObservedAt(), absoluteDeadline);
+        Instant expires = ReadObservationChecks.requireExpiry(observed, value.getObservationExpiresAt(),
+                absoluteDeadline, "Invalid managed Iceberg catalog observation lifetime");
+        try {
+            if (!catalog.equals(value.getCatalog())
+                    || !catalogIncarnation.equals(value.getCatalogIncarnation())
+                    || value.getCatalogRevision() != catalogRevision
+                    || !shapeMatches(query, value)) {
+                throw invalid("Managed Iceberg catalog observation identity or purpose mismatch");
+            }
+            var decoded = decode(value);
+            workflow.limit(expires);
+            return new Observation(decoded, expires);
+        } catch (IllegalArgumentException malformed) {
+            throw Status.DATA_LOSS.withDescription("Malformed managed Iceberg catalog observation")
+                    .withCause(malformed).asRuntimeException();
+        }
+    }
+
+    private ReadManagedIcebergCatalogRequest readRequest(String tenant, String principal, String catalog,
+                                                         Query query, Instant absoluteDeadline) {
         var builder = ReadManagedIcebergCatalogRequest.newBuilder().setRoute(route)
                 .setTenant(tenant).setPrincipal(principal).setCatalog(catalog)
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(absoluteDeadline));
@@ -177,35 +211,7 @@ public final class ManagedIcebergCatalogAuthorityClient {
         if (request.getSerializedSize() > MAX_REQUEST_FRAME) {
             throw new IllegalArgumentException("Managed Iceberg catalog read request exceeds bounded frame");
         }
-        var response = ClientCalls.blockingUnaryCall(channel, READ,
-                CallOptions.DEFAULT.withDeadlineAfter(workflow.remainingNanos(), TimeUnit.NANOSECONDS), request);
-        workflow.requireLive();
-        if (response.hasUnavailable()) return unavailableRead(response.getUnavailable());
-        if (!response.hasObservation()) throw invalid("Missing managed Iceberg catalog observation");
-        var value = response.getObservation();
-        if (!value.hasRoute() || !value.hasApplied() || !value.hasObservedAt()
-                || !value.hasObservationExpiresAt()) {
-            throw invalid("Incomplete managed Iceberg catalog observation");
-        }
-        Instant observed = ReadObservationChecks.requireReadCut(route, value.getRoute(), value.getApplied(),
-                value.getObservedAt(), absoluteDeadline);
-        Instant expires = ReadObservationChecks.requireExpiry(observed, value.getObservationExpiresAt(),
-                absoluteDeadline, "Invalid managed Iceberg catalog observation lifetime");
-        try {
-            if (!catalog.equals(value.getCatalog())
-                    || !catalogIncarnation.equals(value.getCatalogIncarnation())
-                    || value.getCatalogRevision() != catalogRevision
-                    || !value.hasApplied()
-                    || !shapeMatches(query, value)) {
-                throw invalid("Managed Iceberg catalog observation identity or purpose mismatch");
-            }
-            var decoded = decode(value);
-            workflow.limit(expires);
-            return new Observation(decoded, expires);
-        } catch (IllegalArgumentException malformed) {
-            throw Status.DATA_LOSS.withDescription("Malformed managed Iceberg catalog observation")
-                    .withCause(malformed).asRuntimeException();
-        }
+        return request;
     }
 
     public sealed interface Query permits ListNamespaces, NamespaceName, ListTables, LoadTable {}
@@ -343,7 +349,7 @@ public final class ManagedIcebergCatalogAuthorityClient {
 
     private static boolean shapeMatches(Query query, ManagedIcebergCatalogObservation value) {
         if (query instanceof ListNamespaces) {
-            return value.getTablesCount() == 0;
+            return value.getPresent() && value.getTablesCount() == 0;
         }
         if (query instanceof NamespaceName name) {
             if (value.getTablesCount() != 0) return false;
@@ -354,10 +360,7 @@ public final class ManagedIcebergCatalogAuthorityClient {
         if (query instanceof ListTables tables) {
             if (value.getNamespacesCount() != 0) return false;
             if (!value.getPresent()) return value.getTablesCount() == 0;
-            for (ManagedIcebergTableObservation table : value.getTablesList()) {
-                if (!table.getNamespace().equals(tables.namespace())) return false;
-            }
-            return true;
+            return value.getTablesList().stream().allMatch(table -> table.getNamespace().equals(tables.namespace()));
         }
         if (query instanceof LoadTable load) {
             if (value.getNamespacesCount() != 0) return false;
@@ -370,6 +373,9 @@ public final class ManagedIcebergCatalogAuthorityClient {
     }
 
     private static ManagedObservation decode(ManagedIcebergCatalogObservation value) {
+        if (value.getNamespacesCount() + value.getTablesCount() > MAX_LIST_RECORDS) {
+            throw invalid("Oversized managed Iceberg catalog roster");
+        }
         List<Namespace> namespaces = new ArrayList<>(value.getNamespacesCount());
         String previous = null;
         for (ManagedIcebergNamespaceObservation item : value.getNamespacesList()) {
@@ -379,26 +385,31 @@ public final class ManagedIcebergCatalogAuthorityClient {
                 throw invalid("Noncanonical namespace roster");
             }
             previous = item.getNamespace();
-            Map<String, String> properties = new LinkedHashMap<>();
-            String previousKey = null;
-            for (ManagedIcebergProperty property : item.getPropertiesList()) {
-                if (property.getKey().isEmpty() || property.getKey().isBlank()
-                        || property.getValue().isEmpty() || property.getValue().isBlank()
-                        || property.getKey().indexOf('\0') >= 0 || property.getValue().indexOf('\0') >= 0) {
-                    throw invalid("Invalid managed Iceberg namespace property");
-                }
-                if (previousKey != null && Arrays.compareUnsigned(
-                        previousKey.getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                        property.getKey().getBytes(java.nio.charset.StandardCharsets.UTF_8)) >= 0) {
-                    throw invalid("Noncanonical namespace property roster");
-                }
-                previousKey = property.getKey();
-                if (properties.put(property.getKey(), property.getValue()) != null) {
-                    throw invalid("Duplicate namespace property");
-                }
-            }
+            var properties = decodeProperties(item);
             namespaces.add(new Namespace(item.getNamespace(), properties, item.getRevision()));
         }
+        return new ManagedObservation(value.getPresent(), namespaces, decodeTables(value));
+    }
+
+    private static Map<String, String> decodeProperties(ManagedIcebergNamespaceObservation item) {
+        if (item.getPropertiesCount() > ManagedIcebergCatalogIntentCodec.MAX_PROPERTIES) {
+            throw invalid("Oversized namespace property roster");
+        }
+        Map<String, String> properties = new LinkedHashMap<>();
+        String previousKey = null;
+        for (ManagedIcebergProperty property : item.getPropertiesList()) {
+            if (previousKey != null && Arrays.compareUnsigned(
+                    previousKey.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    property.getKey().getBytes(java.nio.charset.StandardCharsets.UTF_8)) >= 0) {
+                throw invalid("Noncanonical namespace property roster");
+            }
+            previousKey = property.getKey();
+            properties.put(property.getKey(), property.getValue());
+        }
+        return properties;
+    }
+
+    private static List<Table> decodeTables(ManagedIcebergCatalogObservation value) {
         List<Table> tables = new ArrayList<>(value.getTablesCount());
         String previousTable = null;
         for (ManagedIcebergTableObservation item : value.getTablesList()) {
@@ -418,13 +429,12 @@ public final class ManagedIcebergCatalogAuthorityClient {
             }
             previousTable = key;
             String previousLocation = item.hasPreviousMetadataLocation()
-                    && !item.getPreviousMetadataLocation().isEmpty()
                     ? item.getPreviousMetadataLocation() : null;
             tables.add(new Table(item.getNamespace(), item.getTable(), uuid, item.getLocation(),
                     item.getMetadataLocation(), previousLocation, item.getFormatVersion(),
                     item.getHeadRevision()));
         }
-        return new ManagedObservation(value.getPresent(), namespaces, tables);
+        return tables;
     }
 
     private static UUID uuid(ByteString value) {
@@ -439,18 +449,13 @@ public final class ManagedIcebergCatalogAuthorityClient {
     }
 
     private static void requireIdentifier(String value, String name) {
-        if (value == null || value.isEmpty() || value.isBlank()
-                || value.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_IDENTIFIER_BYTES
-                || value.indexOf('\0') >= 0 || value.equals("*")
-                || value.chars().anyMatch(c -> c < PRINTABLE_MIN || c > PRINTABLE_MAX)) {
+        if (!ManagedIcebergCatalogIntentCodec.validIdentifier(value)) {
             throw invalid("Invalid managed Iceberg catalog " + name);
         }
     }
 
     private static void requireLocation(String value) {
-        if (value == null || value.isEmpty() || value.isBlank()
-                || value.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_LOCATION_BYTES
-                || value.indexOf('\0') >= 0 || value.chars().anyMatch(c -> c < PRINTABLE_MIN || c > PRINTABLE_MAX)) {
+        if (!ManagedIcebergCatalogIntentCodec.validLocation(value)) {
             throw invalid("Invalid managed Iceberg catalog location");
         }
     }

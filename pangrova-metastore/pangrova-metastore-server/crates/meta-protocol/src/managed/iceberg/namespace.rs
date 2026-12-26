@@ -1,7 +1,7 @@
 //! Namespace records and the bounded property sets used in creation and alteration.
-use super::catalog::{read_name, require_name, revision};
+use super::catalog::{printable, read_name, require_name, revision};
 use crate::{
-    command::{framed, read_frame, text},
+    command::{framed, read_frame},
     storage::{CodecError, Cursor},
 };
 
@@ -24,11 +24,8 @@ fn read_count(r: &mut Cursor<'_>) -> Result<usize, CodecError> {
 
 // Only UTF-8 content counts against the aggregate budget, excluding frame headers.
 fn property_bytes(total: usize, key: &str, value: &str) -> Result<usize, CodecError> {
-    if key.len() > MAX_PROPERTY_BYTES || value.len() > MAX_PROPERTY_BYTES {
-        return Err(CodecError::Bounds);
-    }
-    text(key)?;
-    text(value)?;
+    printable(key, MAX_PROPERTY_BYTES)?;
+    printable(value, MAX_PROPERTY_BYTES)?;
     total
         .checked_add(key.len())
         .and_then(|n| n.checked_add(value.len()))

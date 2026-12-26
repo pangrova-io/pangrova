@@ -98,6 +98,7 @@ use tonic::{
     Code, Request, Response, Status,
 };
 
+mod iceberg;
 mod membership;
 mod metadata;
 

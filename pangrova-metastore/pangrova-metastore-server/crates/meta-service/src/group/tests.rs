@@ -2,7 +2,7 @@ use super::reply::{Expected, State, observation};
 use crate::codec::{wire_log, wire_time};
 use meta_protocol::{
     command::InstantValue,
-    group::provision::{RootGroupOutcome, RootGroupReceipt, RootGroupReceiptBinding},
+    group::provision::{RootGroupOutcome, RootGroupReceipt, ExpectedGroupReceipt},
     rpc as wire,
     storage::PersistedLogId,
 };
@@ -27,7 +27,7 @@ fn expected() -> Expected {
         intent_sha256: [2; 32],
         absolute_deadline: time(4),
         group_id: vec![5],
-        binding: RootGroupReceiptBinding {
+        expected_receipt: ExpectedGroupReceipt {
             outcome: RootGroupOutcome::Refreshed,
             commitment_sha256: [6; 32],
             created: Some(at(8)),

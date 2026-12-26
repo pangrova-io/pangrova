@@ -307,6 +307,32 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
     }
 
     @Test
+    void unicodeRosterUsesUnsignedUtf8AndEnforcesItemLimit() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.managedIcebergCatalogAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(20);
+            var query = new ManagedIcebergCatalogAuthorityClient.ListNamespaces();
+            f.service.namespaceNames = List.of("a", "aa", "z", "é", "éa", "雪", "\uE000", "🌱");
+            var result = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Observation.class,
+                    client.read("tenant-a", "alice", "lake", "inc", 3, query, deadline, workflow(deadline)));
+            assertEquals(f.service.namespaceNames, result.value().namespaces().stream()
+                    .map(ManagedIcebergCatalogAuthorityClient.Namespace::namespace).toList());
+            f.service.absentRoster = true;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.read("tenant-a", "alice", "lake", "inc", 3, query, deadline,
+                            workflow(deadline))).getStatus().getCode());
+            f.service.absentRoster = false;
+            for (var names : List.of(List.of("🌱", "\uE000"), List.of("é", "é"),
+                    java.util.stream.IntStream.range(0, 1025).mapToObj(i -> "n" + (1000 + i)).toList())) {
+                f.service.namespaceNames = names;
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> client.read("tenant-a", "alice", "lake", "inc", 3, query, deadline,
+                                workflow(deadline))).getStatus().getCode());
+            }
+        }
+    }
+
+    @Test
     void boundedReadObservationDecodesPointerAndFailsClosedOnDenialOrMalformedCut() throws Exception {
         try (var f = new Fixture()) {
             Instant deadline = Instant.now().plusSeconds(20);
@@ -325,6 +351,14 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
             assertEquals("file:///warehouse/raw/events/metadata/00001.metadata.json", table.metadataLocation());
             assertEquals("file:///warehouse/raw/events", table.location());
             IdentifierCheck.check(f.service.lastRead);
+            for (String bad : List.of("", table.metadataLocation())) {
+                f.service.previousLocation = bad;
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> client.read("tenant-a", "alice", "lake", "inc", 3,
+                                new ManagedIcebergCatalogAuthorityClient.LoadTable("raw", "events"),
+                                deadline, workflow(deadline))).getStatus().getCode());
+            }
+            f.service.previousLocation = null;
 
             f.service.readMode = FixtureService.READ_DENIED;
             var denied = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.ReadUnavailable.class,
@@ -389,6 +423,9 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
         static final int READ_WRONG_REVISION = 6;
         static final int READ_WRONG_SHAPE = 7;
         static final int READ_BAD_TIME = 8;
+        volatile String previousLocation;
+        volatile boolean absentRoster;
+        volatile List<String> namespaceNames = List.of();
 
         volatile ManagedIcebergCatalogOutcome catalogReceipt = ManagedIcebergCatalogOutcome.newBuilder()
                 .setAction(1).setCatalog("lake").setNamespace("raw").setNamespaceRevision(1).build();
@@ -486,7 +523,13 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
             if (readMode == READ_BAD_TIME) {
                 observation.setObservationExpiresAt(at(now).toBuilder().setEpochSecond(Long.MAX_VALUE));
             }
-            if (readMode == READ_WRONG_SHAPE || request.hasTable() || request.hasListTables()) {
+            if (!namespaceNames.isEmpty()) {
+                observation.setPresent(!absentRoster);
+                for (String name : namespaceNames) {
+                    observation.addNamespaces(ManagedIcebergNamespaceObservation.newBuilder()
+                            .setNamespace(name).setRevision(1));
+                }
+            } else if (readMode == READ_WRONG_SHAPE || request.hasTable() || request.hasListTables()) {
                 observation.addTables(readMode == READ_WRONG_SHAPE
                         ? ManagedIcebergTableObservation.newBuilder()
                                 .setNamespace("raw").setTable("foreign")
@@ -507,6 +550,9 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
                                 .setKey(readMode == READ_UNSORTED_PROPERTIES ? "z" : "a").setValue("b"))
                         .addProperties(ManagedIcebergProperty.newBuilder().setKey("m").setValue("n"))
                         .setRevision(2));
+            }
+            if (previousLocation != null) {
+                observation.getTablesBuilder(0).setPreviousMetadataLocation(previousLocation);
             }
             var selected = observation.build();
             if (readMode == READ_WRONG_TENANT) {
