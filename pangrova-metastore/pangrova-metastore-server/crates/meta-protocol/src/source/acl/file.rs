@@ -346,3 +346,84 @@ fn file_acl_check_shapes_reject_unbounded_or_mixed_targets() {
         assert!(invalid.validate().is_err(), "unexpected valid file ACL check: {invalid:?}");
     }
 }
+
+#[test]
+fn membership_prefix_is_framed_and_disjoint_from_all_other_identities() {
+    let prefix = source_membership_prefix(1, "ab").unwrap();
+    let scope = source_acl_prefix(1).unwrap();
+    assert_eq!(&prefix[scope.len()..], &[0, 0, 2, 0, 2, b'a', b'b']);
+    let key = |g, principal: &str, tenant: &str| {
+        AclIdentity::Membership(tenant.into(), principal.into())
+            .key(g)
+            .unwrap()
+    };
+    assert!(key(1, "ab", "c").starts_with(&prefix));
+    assert!(key(1, "ab", "tenant-b").starts_with(&prefix));
+    for other in [
+        key(1, "a", "bc"),
+        key(1, "abc", "d"),
+        key(2, "ab", "c"),
+        key(1, "c", "ab"),
+    ] {
+        assert!(!other.starts_with(&prefix));
+    }
+    for name in ["a".to_owned(), "z".repeat(MAX_TEXT)] {
+        for identity in [
+            AclIdentity::Tenant(name.clone()),
+            AclIdentity::DirectRoles(name.clone()),
+            AclIdentity::RoleGrants(name.clone()),
+            AclIdentity::GrantChildren(1),
+            AclIdentity::AuthorizationRevision,
+        ] {
+            let other = identity.key(1).unwrap();
+            let suffix = other.strip_prefix(scope.as_slice()).unwrap();
+            assert_ne!(&suffix[..2], &[0, 0]);
+            assert_eq!(
+                usize::from(u16::from_be_bytes([suffix[0], suffix[1]])),
+                suffix.len() - 2
+            );
+        }
+    }
+    assert!(source_membership_prefix(0, "ab").is_err());
+    for invalid in ["", " ", "a\0b", &"u".repeat(MAX_TEXT + 1)] {
+        assert!(source_membership_prefix(1, invalid).is_err());
+    }
+}
+
+#[test]
+fn membership_import_and_snapshot_reconcile_the_same_relative_key() {
+    use crate::{
+        source::bootstrap::import::SourceBootstrapCell,
+        source::publication::{validate_source_relative_record, SourceRelativeValue},
+        source::policy::InitialSourceRoster,
+    };
+    let cell = AclCell::Membership(TenantMembership {
+        tenant: "xyz".into(),
+        principal: "ab".into(),
+        role: "r".into(),
+    });
+    // The delivered cell stays tenant-first. Only its physical key is principal-first.
+    assert_eq!(
+        cell.payload().unwrap(),
+        b"\x02\x00\x03xyz\x00\x02ab\x00\x01r"
+    );
+    let row = SourceBootstrapCell::Acl(cell.clone());
+    let read = |generation, revision| {
+        let (key, value) = row.encode_selected(generation, revision).unwrap();
+        assert_eq!(key, cell.identity().key(generation).unwrap());
+        assert_eq!(value, cell.encode(revision).unwrap());
+        let mut prefix = source_membership_prefix(generation, "ab").unwrap();
+        prefix.extend(b"\x00\x03xyz");
+        assert_eq!(key, prefix);
+        let mut roster = InitialSourceRoster::new();
+        roster.observe(&key[9..], &value).unwrap();
+        let selected = validate_source_relative_record(false, &key[9..], &value).unwrap();
+        assert_eq!(selected.revision, revision);
+        assert!(matches!(selected.value, SourceRelativeValue::Acl(v) if v==cell));
+        let mut wrong = key[9..].to_vec();
+        *wrong.last_mut().unwrap() ^= 1;
+        assert!(validate_source_relative_record(false, &wrong, &value).is_err());
+        roster.finish()
+    };
+    assert_eq!(read(1, 1), read(9, 11));
+}

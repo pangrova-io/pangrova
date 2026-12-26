@@ -107,6 +107,7 @@ import org.pangrova.config.MetaSqlSessionSettings;
 import org.pangrova.coordination.api.membership.WorkerShuffleDeployment;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.coordinator.worker.WorkerManager;
+import org.pangrova.metadata.api.exception.CatalogBackendException;
 import org.pangrova.metastore.client.CoordinatorCatalogBaselineClient;
 import org.pangrova.metastore.client.CoordinatorMembershipSession.CatalogPublication;
 import org.pangrova.metastore.client.VerifiedCoordinatorCatalogInvalidation;
@@ -926,6 +927,7 @@ final class CoordinatorMetaRuntimeTlsTest {
         final AtomicInteger aclReads = new AtomicInteger();
         volatile Duration aclLifetime = Duration.ofSeconds(4);
         volatile Instant aclExpiresAt;
+        volatile java.util.function.Consumer<Runnable> deliverAcl = Runnable::run;
         volatile boolean externalStage;
 
         @Override
@@ -967,8 +969,11 @@ final class CoordinatorMetaRuntimeTlsTest {
                             .addAllGrants(catalogAclGrants))
                     .addCatalogs(catalogAclCatalog)
                     .setChecked(checked).setAuthorized(false);
-            out.onNext(ReadSourceCatalogAclResponse.newBuilder().setObservation(observation).build());
-            out.onCompleted();
+            var response = ReadSourceCatalogAclResponse.newBuilder().setObservation(observation).build();
+            deliverAcl.accept(() -> {
+                out.onNext(response);
+                out.onCompleted();
+            });
         }
 
         @Override
@@ -1264,6 +1269,88 @@ final class CoordinatorMetaRuntimeTlsTest {
                     registry.shutdown();
                 }
             }
+        }
+    }
+
+    private static CoordinatorMetaCatalogAuthority catalogReader(Fixture fixture) {
+        var source = fixture.sourceAuthority;
+        source.catalogAclCatalog = source.catalogAclCatalog.toBuilder()
+                .setDescriptorSha256(ByteString.copyFrom(HexFormat.of().parseHex("aa".repeat(32)))).build();
+        source.catalogAclGrants = List.of(catalogGrant(1, "SELECT", "CATALOG", "lake", null, null,
+                Instant.now().truncatedTo(ChronoUnit.MICROS)));
+        return new CoordinatorMetaCatalogAuthority(fixture.runtime);
+    }
+
+    @Test
+    void drainingRevokesCatalogAccessBeforeTheRemoteObservationExpires() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var authority = catalogReader(fixture);
+            var access = authority.read("tenant-a", "alice");
+            assertThat(access.visibleCatalogNames()).containsExactly("lake");
+            assertThat(access.canSelectTable("lake", "raw", "events")).isTrue();
+            fixture.runtime.beginDrain();
+            assertThat(fixture.runtime.readyLeaseLive()).isFalse();
+            assertThat(fixture.runtime.registeredLeaseLive()).isTrue();
+            assertThatThrownBy(access::visibleCatalogNames).isInstanceOf(CatalogBackendException.class);
+            assertThatThrownBy(() -> access.catalog("lake")).isInstanceOf(CatalogBackendException.class);
+            assertThatThrownBy(() -> access.canAccessCatalog("lake")).isInstanceOf(CatalogBackendException.class);
+            assertThatThrownBy(() -> access.canAccessSchema("lake", "raw"))
+                    .isInstanceOf(CatalogBackendException.class);
+            assertThatThrownBy(() -> access.canShowSchemas("lake")).isInstanceOf(CatalogBackendException.class);
+            assertThatThrownBy(() -> access.canShowTables("lake", "raw"))
+                    .isInstanceOf(CatalogBackendException.class);
+            assertThatThrownBy(() -> access.canShowColumns("lake", "raw", "events"))
+                    .isInstanceOf(CatalogBackendException.class);
+            assertThatThrownBy(() -> access.canSelectTable("lake", "raw", "events"))
+                    .isInstanceOf(CatalogBackendException.class);
+            assertThatThrownBy(() -> authority.read("tenant-a", "alice"))
+                    .isInstanceOf(CatalogBackendException.class);
+            assertThat(fixture.sourceAuthority.aclExpiresAt).isAfter(Instant.now());
+            assertThat(fixture.sourceAuthority.aclReads).hasValue(1);
+        }
+    }
+
+    @Test
+    void drainingBeforeCatalogReplySuppressesTheInFlightObservation() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var authority = catalogReader(fixture);
+            var reply = new java.util.concurrent.CompletableFuture<Runnable>();
+            fixture.sourceAuthority.deliverAcl = reply::complete;
+            var reader = java.util.concurrent.Executors.newSingleThreadExecutor();
+            try {
+                var pending = reader.submit(() -> authority.read("tenant-a", "alice"));
+                Runnable deliver = reply.get(3, java.util.concurrent.TimeUnit.SECONDS);
+                fixture.runtime.beginDrain();
+                assertThat(fixture.runtime.readyLeaseLive()).isFalse();
+                assertThat(fixture.runtime.registeredLeaseLive()).isTrue();
+                deliver.run();
+                assertThatThrownBy(() -> pending.get(3, java.util.concurrent.TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(CatalogBackendException.class)
+                        .hasRootCauseMessage("Coordinator Meta hard lease is not Ready");
+                assertThat(fixture.sourceAuthority.aclExpiresAt).isAfter(Instant.now());
+                assertThat(fixture.sourceAuthority.aclReads).hasValue(1);
+            } finally {
+                reader.shutdownNow();
+                assertThat(reader.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
+    @Test
+    void catalogAccessCannotRefreshAnExpiredObservationWhileCoordinatorRemainsReady() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var authority = catalogReader(fixture);
+            fixture.sourceAuthority.aclLifetime = Duration.ofSeconds(1);
+            var access = authority.read("tenant-a", "alice");
+            assertThat(access.canAccessCatalog("lake")).isTrue();
+            await().atMost(Duration.ofSeconds(3))
+                    .until(() -> !Instant.now().isBefore(fixture.sourceAuthority.aclExpiresAt));
+            assertThat(fixture.runtime.readyLeaseLive()).isTrue();
+            assertThatThrownBy(access::visibleCatalogNames).isInstanceOf(CatalogBackendException.class);
+            assertThat(fixture.sourceAuthority.aclReads).hasValue(1);
         }
     }
 
@@ -1795,6 +1882,68 @@ final class CoordinatorMetaRuntimeTlsTest {
                 authority.require(user, read);
                 return null;
             });
+            assertThat(fixture.sourceAuthority.aclReads).hasValue(2);
+        }
+    }
+
+    @Test
+    void renewalCannotReopenAFileIssuanceThatObservedLostReadiness() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            var authority = fileReader(fixture);
+            var user = new UserIdentity("alice", java.util.Set.of(), Map.of(), Instant.EPOCH);
+            var check = org.pangrova.metastore.client.SourceCatalogAclView.FileCheck.stage(
+                    "READ_STAGE", "lake", "raw", "events");
+            var entered = new java.util.concurrent.CountDownLatch(1);
+            var release = new java.util.concurrent.CountDownLatch(1);
+            assertThatThrownBy(() -> authority.read(() -> {
+                authority.require(user, check);
+                fixture.coordinator.beforeRenewalReply.set(() -> {
+                    entered.countDown();
+                    await().pollInterval(Duration.ofMillis(10)).atMost(Duration.ofSeconds(3))
+                            .until(() -> release.getCount() == 0);
+                });
+                try {
+                    await().pollInterval(Duration.ofMillis(10)).atMost(Duration.ofSeconds(2))
+                            .until(() -> entered.getCount() == 0);
+                    assertThat(fixture.runtime.readyLeaseLive()).isFalse();
+                    assertThatThrownBy(() -> authority.activeTenant(user))
+                            .isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class);
+                } finally {
+                    release.countDown();
+                }
+                await().pollInterval(Duration.ofMillis(10)).atMost(Duration.ofSeconds(2))
+                        .until(fixture.runtime::readyLeaseLive);
+                assertThat(fixture.sourceAuthority.aclExpiresAt).isAfter(Instant.now());
+                return "grant after losing readiness";
+            })).isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class)
+                    .hasMessageContaining("no longer live");
+            assertThat(entered.getCount()).isZero();
+            assertThat(release.getCount()).isZero();
+            assertThat(fixture.sourceAuthority.aclReads).hasValue(1);
+            authority.require(user, check);
+            assertThat(fixture.sourceAuthority.aclReads).hasValue(2);
+        }
+    }
+
+    @Test
+    void unavailableFileAclCannotBeFetchedAgainInsideTheSameIssuance() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var authority = fileReader(fixture);
+            var user = new UserIdentity("alice", java.util.Set.of(), Map.of(), Instant.EPOCH);
+            fixture.sourceAuthority.catalogAclUnavailableReason = SourceAuthorityUnavailable.Reason.UNAVAILABLE;
+            fixture.sourceAuthority.catalogAclUnavailable = true;
+            assertThatThrownBy(() -> authority.read(() -> {
+                assertThatThrownBy(() -> authority.activeTenant(user))
+                        .isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class)
+                        .hasMessageContaining("UNAVAILABLE");
+                fixture.sourceAuthority.catalogAclUnavailable = false;
+                return authority.activeTenant(user);
+            })).isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class)
+                    .hasMessageContaining("no longer live");
+            assertThat(fixture.sourceAuthority.aclReads).hasValue(1);
+            assertThat(authority.activeTenant(user)).isEqualTo("tenant-a");
             assertThat(fixture.sourceAuthority.aclReads).hasValue(2);
         }
     }

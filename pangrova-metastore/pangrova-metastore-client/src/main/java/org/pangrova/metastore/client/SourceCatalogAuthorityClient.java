@@ -247,7 +247,9 @@ public final class SourceCatalogAuthorityClient {
 
     /**
      * Read the exact current effective catalog/ACL view for one SQL session
-     * tenant/principal. The selected mTLS actor is the only caller identity;
+     * tenant/principal. Only a request without a check returns the complete
+     * serving catalog roster. A target check selects at most its catalog.
+     * The selected mTLS actor is the only caller identity;
      * unavailable or denied authority is never an empty or permissive view.
      */
     public CatalogAclResult readCatalogAcl(String tenant, String principal,
@@ -277,7 +279,8 @@ public final class SourceCatalogAuthorityClient {
 
     /**
      * Read the exact current effective ACL view for one tenant/principal and
-     * an optional FILE/Stage/storage-profile target. When {@code tenant} is
+     * an optional FILE/Stage/storage-profile target. A checked response
+     * projects only the target catalog, if applicable. When {@code tenant} is
      * empty, the server resolves the unique current active membership for the
      * principal inside the same pinned selected snapshot. The selected mTLS
      * actor remains the only caller identity.

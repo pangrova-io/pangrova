@@ -527,8 +527,9 @@ pub struct CatalogAclCheck {
     pub schema: Option<String>,
     pub table: Option<String>,
 }
-/// Complete effective ACL and tenant-visible current catalog view for one
-/// selected SourceAuthority snapshot. No copy is cached across reads.
+/// Complete effective ACL on one selected SourceAuthority snapshot. A checked
+/// read projects only its target catalog. Unchecked reads carry the full
+/// tenant-visible serving roster. No copy is cached across reads.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EffectiveCatalogAcl {
     pub tenant: TenantAuthority,
@@ -540,68 +541,58 @@ pub struct EffectiveCatalogAcl {
     pub checked: bool,
     pub authorized: bool,
 }
-/// Resolve exactly one current membership by principal inside the same pinned
-/// selected view. The ACL roster is bounded by the configured selected scan
-/// capacity; duplicate memberships fail closed rather than selecting one.
+/// One selected membership belongs to one complete principal prefix. The
+/// native cursor looks ahead at the second key within the exclusive bound,
+/// so ambiguity is detected even when only one value fits the byte budget.
 fn resolve_principal_tenant(
-    view: &ReadView<'_>,
-    g: u64,
-    applied: meta_protocol::storage::PersistedLogId,
+    selected: &mut Selected<'_, '_>,
     principal: &str,
-    limits: crate::ApplyLimits,
-) -> io::Result<Option<String>> {
-    let prefix = source_acl_prefix(g).map_err(err)?;
-    let end = meta_protocol::state::prefix_upper_bound(&prefix).map_err(err)?;
-    let mut cursor = view
+) -> io::Result<Option<TenantMembership>> {
+    if !selected.has_record_capacity() {
+        return Ok(None);
+    }
+    let prefix = source_membership_prefix(selected.generation, principal).map_err(err)?;
+    let end = state::prefix_upper_bound(&prefix).map_err(err)?;
+    let page = selected
+        .view
         .state_cursor(
             StateFamily::State,
             ScanStart::Inclusive(&prefix),
             Some(&end),
         )
+        .map_err(err)?
+        .next_page(1, selected.max_bytes)
         .map_err(err)?;
-    let max_records = MAX_SOURCE_SELECTED_RECORDS;
-    let max_bytes = limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES);
-    let (mut records, mut bytes, mut found) = (0usize, 0usize, None::<String>);
-    loop {
-        let page = cursor
-            .next_page(SOURCE_PAGE_RECORDS, max_bytes.max(1))
-            .map_err(err)?;
-        if page.has_more && page.records.is_empty() {
-            return Err(err("ACL membership scan made no progress"));
-        }
-        for record in &page.records {
-            if !record.key.starts_with(&prefix) {
-                return Ok(found);
-            }
-            records = records
-                .checked_add(1)
-                .ok_or_else(|| err("ACL membership scan record overflow"))?;
-            bytes = bytes
-                .checked_add(record.key.len())
-                .and_then(|n| n.checked_add(record.value.len()))
-                .ok_or_else(|| err("ACL membership scan byte overflow"))?;
-            if records > max_records || bytes > max_bytes {
-                return Err(err("ACL membership scan exceeds selected bound"));
-            }
-            let (rev, cell) = AclCell::decode(&record.value).map_err(err)?;
-            prior(rev, applied.index)?;
-            if cell.identity().key(g).map_err(err)? != record.key {
-                return Err(err("ACL membership scan key/body mismatch"));
-            }
-            if let AclCell::Membership(m) = cell {
-                if m.principal == principal && found.replace(m.tenant).is_some() {
-                    return Err(err("duplicate principal tenant membership"));
-                }
-            }
-        }
-        if !page.has_more {
-            return Ok(found);
-        }
+    if page.has_more {
+        return Err(err("duplicate principal tenant membership"));
     }
+    let Some(record) = page.records.into_iter().next() else {
+        return Ok(None);
+    };
+    let (revision, cell) = AclCell::decode(&record.value).map_err(err)?;
+    prior(revision, selected.previous)?;
+    if cell.identity().key(selected.generation).map_err(err)? != record.key {
+        return Err(err("ACL membership key/body mismatch"));
+    }
+    let AclCell::Membership(membership) = cell else {
+        return Err(err("unexpected ACL membership row kind"));
+    };
+    if membership.principal != principal {
+        return Err(err("ACL membership principal mismatch"));
+    }
+    // Charge the same preimage as an explicit-tenant point read, without
+    // fetching or decoding the membership a second time.
+    if selected
+        .cache_preimage((Family::State, record.key), Some(record.value))?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(membership))
 }
 /// Shared exact selected ACL read for SQL metadata and FILE/Stage checks.
 /// Tenant resolution, membership validation, complete direct-role grants,
-/// authorization revision and catalog roster come from one pinned snapshot.
+/// authorization revision and catalog selection come from one pinned snapshot.
 #[allow(clippy::too_many_arguments)]
 fn read_effective_acl(
     view: &ReadView<'_>,
@@ -621,18 +612,7 @@ fn read_effective_acl(
     if metadata_check.is_some() && file_check.is_some() {
         return Err(err("ambiguous selected ACL check"));
     }
-    let mut selected = Selected {
-        view,
-        generation: g,
-        previous: applied.index,
-        raw: BTreeMap::new(),
-        bytes: 0,
-        max_records: limits.scan_records.min(MAX_SOURCE_SELECTED_RECORDS),
-        max_bytes: limits.scan_bytes.min(MAX_SOURCE_SELECTED_BYTES),
-        exhausted: false,
-        membership,
-        applied,
-    };
+    let mut selected = Selected::at_prior(view, g, applied, membership, limits);
     if !selected.require_transport_subject(
         &RootActorRole::Coordinator,
         transport.certificate_sha256,
@@ -659,37 +639,33 @@ fn read_effective_acl(
     if now < floor {
         return Ok(None);
     }
-    let tenant_owned = match tenant {
-        Some(t) => {
-            if t.is_empty() {
-                return Ok(None);
-            }
-            t.to_owned()
-        }
-        None => {
-            if metadata_check.is_some() {
-                return Ok(None);
-            }
-            let Some(resolved) = resolve_principal_tenant(view, g, applied, principal, limits)?
-            else {
-                return Ok(None);
-            };
-            resolved
-        }
+    let resolved = match tenant {
+        Some("") => return Ok(None),
+        Some(_) => None,
+        None if metadata_check.is_some() => return Ok(None),
+        None => resolve_principal_tenant(&mut selected, principal)?,
     };
-    let tenant = tenant_owned.as_str();
+    let Some(tenant) = tenant.or_else(|| resolved.as_ref().map(|m| m.tenant.as_str())) else {
+        return Ok(None);
+    };
     let Some(AclCell::Tenant(t)) = selected.acl(AclIdentity::Tenant(tenant.to_owned()))? else {
         return Ok(None);
     };
     if t.tenant != tenant || !t.active {
         return Ok(None);
     }
-    let Some(AclCell::Membership(m)) = selected.acl(AclIdentity::Membership(
-        tenant.to_owned(),
-        principal.to_owned(),
-    ))?
-    else {
-        return Ok(None);
+    let tenant = t.tenant.as_str();
+    let m = match resolved {
+        Some(membership) => membership,
+        None => {
+            let Some(AclCell::Membership(membership)) = selected.acl(AclIdentity::Membership(
+                tenant.to_owned(),
+                principal.to_owned(),
+            ))? else {
+                return Ok(None);
+            };
+            membership
+        }
     };
     let Some(AclCell::DirectRoles(d)) =
         selected.acl(AclIdentity::DirectRoles(principal.to_owned()))?
@@ -726,28 +702,36 @@ fn read_effective_acl(
     if acl.require_active(principal, tenant).is_err() {
         return Ok(None);
     }
-    let mut catalogs = Vec::new();
-    let scan = crate::catalog::baseline::scan::scan_current_catalogs(
-        view,
-        g,
-        applied,
-        limits.scan_bytes,
-        |descriptor, _record| {
-            if descriptor.deployment_use == catalog::DeploymentUse::Serving
-                && (descriptor.allowed_tenants.is_empty()
-                    || descriptor.allowed_tenants.contains(&tenant.to_owned()))
-                && (t.allowed_catalogs.is_empty() || t.allowed_catalogs.contains(&descriptor.name))
-            {
-                catalogs.push(descriptor);
-            }
-            Ok(())
-        },
-    );
-    match scan {
-        Ok(_) => {}
-        Err(failure) => return Err(failure),
-    }
     let checked = metadata_check.is_some() || file_check.is_some();
+    let visible = |descriptor: &catalog::CatalogDescriptor| {
+        descriptor.deployment_use == catalog::DeploymentUse::Serving
+            && (descriptor.allowed_tenants.is_empty()
+                || descriptor.allowed_tenants.contains(&t.tenant))
+            && (t.allowed_catalogs.is_empty() || t.allowed_catalogs.contains(&descriptor.name))
+    };
+    let mut catalogs = Vec::new();
+    if checked {
+        let name = metadata_check
+            .map(|c| c.catalog.as_str())
+            .or_else(|| file_check.and_then(|c| c.catalog.as_deref()));
+        catalogs.extend(checked_acl_catalog(&mut selected, name)?.filter(visible));
+    } else {
+        crate::catalog::baseline::scan::scan_current_catalogs(
+            view,
+            g,
+            applied,
+            limits.scan_bytes,
+            |descriptor, _record| {
+                if visible(&descriptor) {
+                    catalogs.push(descriptor);
+                }
+                Ok(())
+            },
+        )?;
+        // The baseline digest uses length-prefixed physical keys. ACL consumers
+        // require UTF-8 name order for the returned tenant-visible descriptors.
+        catalogs.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    }
     let authorized = if let Some(c) = file_check {
         acl.require_file_acl(principal, tenant, c).is_ok()
     } else if let Some(c) = metadata_check {
@@ -777,11 +761,78 @@ fn read_effective_acl(
         authorized,
     }))
 }
+
+/// An explicit check consumes the committed budget and at most one current
+/// descriptor. Only a roster read can attest to total occupancy and order.
+fn checked_acl_catalog(
+    selected: &mut Selected<'_, '_>,
+    name: Option<&str>,
+) -> io::Result<Option<catalog::CatalogDescriptor>> {
+    let key = source_domain_budget_key(selected.generation).map_err(err)?;
+    let raw = selected
+        .get(key)?
+        .ok_or_else(|| err("missing ACL source domain budget"))?;
+    let (rev, budget) = SourceDomainBudget::decode(&raw).map_err(err)?;
+    prior(rev, selected.previous)?;
+    // Even an unvisited row needs a non-empty name and a storage envelope.
+    // Reserve that lower bound for every row before spending any surplus on
+    // the selected descriptor. The actual descriptor payload is larger.
+    let key_floor = catalog::catalog_current_key(selected.generation, "a")
+        .map_err(err)?
+        .len();
+    let envelope = meta_protocol::storage::max_encoded_envelope_bytes(0).map_err(err)?;
+    let row_floor = key_floor
+        .checked_add(envelope)
+        .and_then(|n| u64::try_from(n).ok())
+        .ok_or_else(|| err("ACL catalog row size overflow"))?;
+    let surplus = budget
+        .used_catalog_records
+        .checked_mul(row_floor)
+        .and_then(|min| budget.used_catalog_bytes.checked_sub(min))
+        .ok_or_else(|| err("ACL catalog budget cannot hold committed row count"))?;
+    let Some(name) = name else {
+        // Storage profiles carry no catalog.
+        return Ok(None);
+    };
+    let key = match catalog::catalog_current_key(selected.generation, name) {
+        Ok(key) => key,
+        // An unrepresentable target cannot match a current descriptor.
+        Err(meta_protocol::storage::CodecError::Bounds) => return Ok(None),
+        Err(failure) => return Err(err(failure)),
+    };
+    let Some(cell) = selected.catalog(key.clone())? else {
+        if selected.exhausted {
+            return Err(err("ACL catalog exceeds selected read bound"));
+        }
+        return Ok(None);
+    };
+    let CatalogCell::Current(descriptor) = cell else {
+        return Err(err("ACL catalog is not a current descriptor"));
+    };
+    let key_bytes = key.len();
+    let bytes = selected
+        .raw
+        .get(&(Family::State, key))
+        .and_then(Option::as_ref)
+        .and_then(|raw| key_bytes.checked_add(raw.len()))
+        .and_then(|n| u64::try_from(n).ok())
+        .ok_or_else(|| err("invalid selected ACL catalog size"))?;
+    if budget.used_catalog_records == 0
+        || bytes
+            .checked_sub(row_floor)
+            .is_none_or(|extra| extra > surplus)
+        || (budget.used_catalog_records == 1 && bytes != budget.used_catalog_bytes)
+    {
+        return Err(err("ACL catalog inconsistent with committed occupancy"));
+    }
+    Ok(Some(descriptor))
+}
+
 /// Exact current tenant ACL view on one pinned selected source snapshot.
 /// A missing/inactive tenant or membership, absent direct roles/role grants,
 /// missing authorization revision or stale expected revision is denied (None).
-/// Catalog rows are tenant-filtered only when the complete canonical roster
-/// validates through the committed source domain budget.
+/// Without an explicit check the complete canonical roster must validate
+/// against the committed source domain budget before the view is returned.
 #[allow(clippy::too_many_arguments)]
 pub fn read_catalog_acl(
     view: &ReadView<'_>,

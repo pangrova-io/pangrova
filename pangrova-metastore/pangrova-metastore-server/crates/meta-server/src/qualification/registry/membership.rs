@@ -1,17 +1,29 @@
 use super::*;
+use meta_protocol::source::bootstrap::import::MAX_SOURCE_BOOTSTRAP_PAGE_ROWS;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Scenario {
+    RegistryLifecycle,
+    Principal513,
+}
 
 #[test]
 fn actual_user_listener_worker_registry_and_coordinator_membership() {
     run_qualification(
         "meta-user-listener-qualification",
-        actual_user_listener_worker_registry_and_coordinator_membership_inner,
+        || exercise_listener(Scenario::RegistryLifecycle),
     );
 }
 
-async fn actual_user_listener_worker_registry_and_coordinator_membership_inner() {
+#[test]
+fn actual_user_listener_resolves_principal_with_513_signed_memberships() {
+    run_qualification("meta-signed-membership-513", || exercise_listener(Scenario::Principal513));
+}
+
+async fn exercise_listener(scenario: Scenario) {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let path = std::env::temp_dir().join(format!(
-        "pangrova-registry-membership-qual-{}-{}",
+        "pangrova-registry-membership-qual-{scenario:?}-{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -540,6 +552,9 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
         key_prefix: "private/catalog-config".into(),
     };
     iceberg::add_catalog(&mut source_rows, &catalog_config_provider, base_now);
+    if scenario == Scenario::Principal513 {
+        metadata::extend_signed_memberships(&mut source_rows);
+    }
     source_rows.sort_by_key(|row| row.encode_selected(1, 1).unwrap().0);
     let mut source_roster = InitialSourceRoster::new();
     let (mut max_key, mut max_value) = (0usize, 0usize);
@@ -550,8 +565,15 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
         max_value = max_value.max(raw.len());
     }
     let (roster_hash, roster_records, roster_bytes) = source_roster.finish();
+    // Only the independently signed bootstrap comparison and its storage
+    // reservation grow. The live selected-read limit remains 512 in both runs.
+    let (maximum_records, reference_records, reference_bytes) = match scenario {
+        Scenario::RegistryLifecycle => (64, 16, 65536),
+        Scenario::Principal513 => (roster_records, roster_records, 128 * 1024),
+    };
+    let pages = source_rows.chunks(MAX_SOURCE_BOOTSTRAP_PAGE_ROWS);
     let source_policy = SourceScopePolicy {
-        maximum_records: 64,
+        maximum_records,
         maximum_bytes: 1024 * 1024,
         watch_events: 128,
         catalog_baseline_max_records: 64,
@@ -583,9 +605,9 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
             authorization_revision: 1,
             max_key_bytes: max_key as u64,
             max_value_bytes: max_value as u64,
-            reference_records: 16,
-            reference_bytes: 65536,
-            pages: 1,
+            reference_records,
+            reference_bytes,
+            pages: u32::try_from(pages.len()).unwrap(),
         },
     };
     let source_policy_sha = source_policy.commitment().unwrap();
@@ -647,51 +669,61 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
         },
         other => panic!("catalog qualification failed: {other:?}"),
     }
-    // Import the signed page, then complete and verify the signed authority.
-    let mut page = SourceBootstrapImportPage {
-        pending: source_pending.clone(),
-        policy_sha256: source_policy_sha,
-        verified_original_authority: source_policy.initial_authority.clone(),
-        ordinal: 0,
-        rows: source_rows.clone(),
-        signer_key: source_pub,
-        signature: [0; 64],
-    };
-    let page_body = page.canonical_signed_body().unwrap();
-    page.signature = sign_ed25519(dir, "source-signer", &page_body);
-    let page_bytes = page.encode().unwrap();
-    let page_deadline = shift(clock.now().unwrap(), 30);
-    let page_intent = meta_protocol::source::bootstrap::command::SourceBootstrapIntent {
-        administrator_certificate: admin_leaf,
-        administrator_revision: admin_rev,
-        absolute_deadline: page_deadline,
-        target_route: source_pending.route.clone(),
-        action: SourceBootstrapAction::ImportPage(page.clone()),
-    };
-    let page_digest = page_intent.digest().unwrap();
-    let page_reply = source_client
-        .mutate_source_bootstrap(wire::SourceBootstrapMutationRequest {
-            root_route: Some(wire_route(&root_route)),
-            target_route: Some(wire_route(&source_pending.route)),
-            original_admin_certificate_sha256: admin_leaf.to_vec(),
-            original_admin_enrollment_revision: Some(admin_rev),
-            absolute_deadline: Some(wire_time(page_deadline)),
-            intent_sha256: page_digest.to_vec(),
-            action: Some(wire::source_bootstrap_mutation_request::Action::ImportPage(
-                wire::SourceBootstrapImport {
-                    signed_canonical_page: page_bytes,
-                },
-            )),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    match page_reply.result {
-        Some(wire::source_bootstrap_mutation_response::Result::Receipt(r)) => match r.outcome {
-            Some(wire::source_bootstrap_mutation_receipt::Outcome::Page(_)) => {}
-            other => panic!("source page outcome differs: {other:?}"),
-        },
-        other => panic!("source page import failed: {other:?}"),
+    // Sign every page in the committed roster order before sealing the cut.
+    for (ordinal, rows) in pages.enumerate() {
+        let mut page = SourceBootstrapImportPage {
+            pending: source_pending.clone(),
+            policy_sha256: source_policy_sha,
+            verified_original_authority: source_policy.initial_authority.clone(),
+            ordinal: u32::try_from(ordinal).unwrap(),
+            rows: rows.to_vec(),
+            signer_key: source_pub,
+            signature: [0; 64],
+        };
+        let page_body = page.canonical_signed_body().unwrap();
+        page.signature = sign_ed25519(dir, "source-signer", &page_body);
+        let page_bytes = page.encode().unwrap();
+        let page_deadline = shift(clock.now().unwrap(), 30);
+        let page_intent = meta_protocol::source::bootstrap::command::SourceBootstrapIntent {
+            administrator_certificate: admin_leaf,
+            administrator_revision: admin_rev,
+            absolute_deadline: page_deadline,
+            target_route: source_pending.route.clone(),
+            action: SourceBootstrapAction::ImportPage(page),
+        };
+        let page_digest = page_intent.digest().unwrap();
+        let page_reply = source_client
+            .mutate_source_bootstrap(wire::SourceBootstrapMutationRequest {
+                root_route: Some(wire_route(&root_route)),
+                target_route: Some(wire_route(&source_pending.route)),
+                original_admin_certificate_sha256: admin_leaf.to_vec(),
+                original_admin_enrollment_revision: Some(admin_rev),
+                absolute_deadline: Some(wire_time(page_deadline)),
+                intent_sha256: page_digest.to_vec(),
+                action: Some(wire::source_bootstrap_mutation_request::Action::ImportPage(
+                    wire::SourceBootstrapImport {
+                        signed_canonical_page: page_bytes,
+                    },
+                )),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        match page_reply.result {
+            Some(wire::source_bootstrap_mutation_response::Result::Receipt(r)) => {
+                assert_eq!(r.operation_id, page_intent.operation_id().unwrap());
+                assert_eq!(r.intent_sha256, page_digest);
+                assert_eq!(r.original_deadline, Some(wire_time(page_deadline)));
+                match r.outcome {
+                    Some(wire::source_bootstrap_mutation_receipt::Outcome::Page(p)) => {
+                        assert_eq!(p.progress_sha256.len(), 32);
+                        assert_ne!(p.progress_sha256, [0; 32]);
+                    }
+                    other => panic!("source page outcome differs: {other:?}"),
+                }
+            }
+            other => panic!("source page import failed: {other:?}"),
+        }
     }
     let mut evidence = SourceBootstrapEvidence {
         pending: source_pending.clone(),
@@ -1908,6 +1940,19 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
         invalidated.result,
         Some(wire::list_workers_response::Result::ResyncRequired(_))
     ));
+    if scenario == Scenario::Principal513 {
+        metadata::check_memberships(&coord2_channel, &source_route, w_deadline(), &ready_renew).await;
+        drop((registry_client, denied_coord, coord1_client, coord2_client));
+        drop((worker_a1_client, worker_a2_client, worker_a3_client, worker_foreign_client,
+              worker_b_client, worker_c_client));
+        drop((worker_a1_channel, worker_a2_channel, worker_a3_channel, worker_foreign_channel,
+              worker_b_channel, worker_c_channel, coord1_channel, coord2_channel));
+        drop((journal_admin, admin, source_client, admin_channel));
+        serving.shutdown().await.unwrap();
+        provider_stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), provider_task).await.unwrap().unwrap();
+        return;
+    }
     metadata::ready(&coord2_channel, &source_route, w_deadline(), &ready_renew).await;
     metadata::denied(&coord1_channel, &source_route, w_deadline()).await;
     metadata::denied(&worker_c_channel, &source_route, w_deadline()).await;

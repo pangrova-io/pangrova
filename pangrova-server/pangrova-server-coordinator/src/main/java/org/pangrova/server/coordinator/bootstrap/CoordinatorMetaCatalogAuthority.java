@@ -19,6 +19,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.function.Function;
 
 /**
  * Effective catalog/ACL metadata authority for explicit Meta mode. Every read
@@ -61,8 +62,7 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
             var result = client.readCatalogAcl(tenantId, principal, Optional.empty(),
                     OptionalLong.empty(), deadline, workflow);
             if (result instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl verified) {
-                verified.requireLive();
-                return new Access(verified.observation(), workflow);
+                return new Access(verified);
             }
             var unavailable = (SourceCatalogAuthorityClient.Unavailable) result;
             if (unavailable.reason() == Reason.PERMISSION_DENIED) {
@@ -88,68 +88,72 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
                 Set.copyOf(catalog.allowedTenants()));
     }
 
-    private static final class Access implements CatalogAccess {
-        private final SourceCatalogAclView.Observation observation;
-        private final MetaCallDeadline workflow;
+    private final class Access implements CatalogAccess {
+        private final SourceCatalogAuthorityClient.VerifiedCatalogAcl verified;
 
-        Access(SourceCatalogAclView.Observation observation, MetaCallDeadline workflow) {
-            this.observation = Objects.requireNonNull(observation, "observation");
-            this.workflow = Objects.requireNonNull(workflow, "workflow");
+        Access(SourceCatalogAuthorityClient.VerifiedCatalogAcl verified) {
+            this.verified = verified;
+            // Draining can start while the server is answering this read.
+            requireLive();
         }
 
         private void requireLive() {
-            workflow.requireLive();
+            try {
+                runtime.requireLive();
+                verified.requireLive();
+            } catch (IllegalStateException | StatusRuntimeException unavailable) {
+                throw new CatalogBackendException("Meta catalog ACL authority is no longer live", unavailable);
+            }
+        }
+
+        private <T> T evaluate(Function<SourceCatalogAclView.Observation, T> decision) {
+            requireLive();
+            T result = decision.apply(verified.observation());
+            requireLive();
+            return result;
         }
 
         @Override
         public List<String> visibleCatalogNames() {
-            requireLive();
-            return observation.visibleCatalogNames();
+            return evaluate(SourceCatalogAclView.Observation::visibleCatalogNames);
         }
 
         @Override
         public Optional<CatalogSnapshot> catalog(String name) {
-            requireLive();
-            if (name == null) return Optional.empty();
-            return observation.findCatalog(name).map(CoordinatorMetaCatalogAuthority::snapshot);
+            return evaluate(acl -> name == null ? Optional.empty()
+                    : acl.findCatalog(name).map(CoordinatorMetaCatalogAuthority::snapshot));
         }
 
         @Override
         public boolean canAccessCatalog(String catalog) {
-            requireLive();
-            return catalog != null && observation.canAccessCatalog(catalog);
+            return evaluate(acl -> catalog != null && acl.canAccessCatalog(catalog));
         }
 
         @Override
         public boolean canAccessSchema(String catalog, String schema) {
-            requireLive();
-            return catalog != null && schema != null && observation.canAccessSchema(catalog, schema);
+            return evaluate(acl -> catalog != null && schema != null && acl.canAccessSchema(catalog, schema));
         }
 
         @Override
         public boolean canShowSchemas(String catalog) {
-            requireLive();
-            return catalog != null && observation.canShowSchemas(catalog);
+            return evaluate(acl -> catalog != null && acl.canShowSchemas(catalog));
         }
 
         @Override
         public boolean canShowTables(String catalog, String schema) {
-            requireLive();
-            return catalog != null && schema != null && observation.canShowTables(catalog, schema);
+            return evaluate(acl -> catalog != null && schema != null && acl.canShowTables(catalog, schema));
         }
 
         @Override
         public boolean canShowColumns(String catalog, String schema, String table) {
-            requireLive();
-            return catalog != null && schema != null && table != null
-                    && observation.canShowColumns(catalog, schema, table);
+            return evaluate(acl -> catalog != null && schema != null && table != null
+                    && acl.canShowColumns(catalog, schema, table));
         }
 
         @Override
         public boolean canSelectTable(String catalog, String schema, String table) {
-            requireLive();
-            return catalog != null && schema != null && table != null
-                    && observation.canSelectTable(catalog, schema, table);
+            return evaluate(acl -> catalog != null && schema != null && table != null
+                    && acl.canSelectTable(catalog, schema, table));
         }
     }
 }

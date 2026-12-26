@@ -54,7 +54,7 @@ use meta_protocol::{
     },
     source::acl::{
         AclCell, AclIdentity, CurrentAcl, DirectRoleAssignments, RoleGrants,
-        TenantAuthority, TenantMembership, source_acl_prefix,
+        TenantAuthority, TenantMembership, source_membership_prefix,
     },
     source::catalog::{self, CatalogCell, CatalogMutation, CurrentCatalogProof},
     source::budget::{SourceDomainBudget, source_domain_budget_key},

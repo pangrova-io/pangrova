@@ -709,6 +709,14 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
     assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
     assert!(actual_gate(prior_id));
     assert!(actual_gate(incoming)); // genuine prior survives normal leader change
+    check_file_membership_selection(
+        &db,
+        limits,
+        &target,
+        &membership,
+        applied,
+        &transport(&target),
+    );
     assert!(!check(t(1), membership.clone())); // observed before committed registry clock
     let mut wrong = membership.clone();
     wrong.membership.nodes[0].1 = "other:1".into();
@@ -1036,4 +1044,221 @@ fn original_task_selection_preflight_fails_closed_without_exact_current_source_s
     );
     drop(db);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Exercise the FILE authorization entry with the same authenticated
+/// Coordinator, physical root and selected security route as its caller.
+fn check_file_membership_selection(
+    db: &GroupDb,
+    batch_limits: BatchLimits,
+    target: &MetaScopeRoute,
+    membership: &PersistedStoredMembership,
+    applied: PersistedLogId,
+    transport: &meta_protocol::source::transport::SourceTransportActor,
+) {
+    use meta_protocol::{
+        source::acl::{FileAclObject, OriginalGrant},
+        source::bootstrap::import::SourceBootstrapCell,
+        source::policy::InitialSourceRoster,
+    };
+    let limits = crate::ApplyLimits {
+        max_anchors: 10,
+        max_receipt_bytes: 32768,
+        scan_records: 64,
+        scan_bytes: 1024 * 1024,
+    };
+    let check = FileAclCheck {
+        privilege: "USAGE_STAGE".into(),
+        object: FileAclObject::Stage,
+        catalog: Some("lake".into()),
+        schema: Some("raw".into()),
+        name: Some("events".into()),
+    };
+    let read = |view: &ReadView<'_>, tenant: Option<&str>, principal: &str| {
+        read::read_file_acl(
+            view,
+            1,
+            applied,
+            target,
+            tenant,
+            principal,
+            Some(&check),
+            Some(5),
+            transport,
+            t(3),
+            membership.clone(),
+            limits,
+        )
+    };
+    let member = |tenant: &str, principal: &str| {
+        AclCell::Membership(TenantMembership {
+            tenant: tenant.into(),
+            principal: principal.into(),
+            role: "writer".into(),
+        })
+    };
+    let mut rows = vec![
+        AclCell::Tenant(TenantAuthority {
+            tenant: "tenant-a".into(),
+            active: true,
+            allowed_catalogs: vec!["lake".into()],
+            allowed_schemas: vec!["raw".into()],
+        }),
+        AclCell::DirectRoles(DirectRoleAssignments {
+            principal: "alice".into(),
+            roles: vec!["writer".into()],
+        }),
+        AclCell::RoleGrants(RoleGrants {
+            role: "writer".into(),
+            grants: vec![OriginalGrant {
+                id: 1,
+                privilege: check.privilege.clone(),
+                object_type: "STAGE".into(),
+                catalog: check.catalog.clone(),
+                schema: check.schema.clone(),
+                table: check.name.clone(),
+                column: None,
+                with_grant_option: false,
+                cascade_revoke: false,
+                granted_by: Some("owner".into()),
+                granted_at: t(1),
+                parent_grant_id: None,
+            }],
+        }),
+        AclCell::AuthorizationRevision(5),
+        member("tenant-a", "alice"),
+        member("tenant-a", "alice-guest"),
+        member("tenant-a", "ali"),
+    ];
+    // Cross both the complete ACL-cell and the membership-only boundaries.
+    while rows.len() < 517 {
+        rows.push(member("tenant-a", &format!("user-{}", rows.len())));
+    }
+    let physical: Vec<_> = rows
+        .into_iter()
+        .map(|cell| {
+            SourceBootstrapCell::Acl(cell)
+                .encode_selected(1, 5)
+                .unwrap()
+        })
+        .collect();
+    let mut initial = AtomicBatch::new(batch_limits);
+    initial
+        .put(
+            Family::State,
+            &state::clock_key(1, &target.scope_id).unwrap(),
+            &state::encode_clock(t(2), 5).unwrap(),
+        )
+        .unwrap();
+    let other = member("tenant-b", "alice");
+    initial
+        .put(
+            Family::State,
+            &other.identity().key(2).unwrap(),
+            &other.encode(5).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(db.commit(initial).unwrap(), CommitOutcome::Applied);
+    let mut inserted = 0;
+    for count in 511..=517 {
+        for chunk in physical[inserted..count].chunks(96) {
+            let mut batch = AtomicBatch::new(batch_limits);
+            for (key, raw) in chunk {
+                batch.put(Family::State, key, raw).unwrap();
+            }
+            assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+        }
+        inserted = count;
+        let budget = SourceDomainBudget {
+            max_records: 1024,
+            max_bytes: 1024 * 1024,
+            used_records: count as u64,
+            used_bytes: physical[..count]
+                .iter()
+                .map(|(k, v)| (k.len() + v.len()) as u64)
+                .sum(),
+            max_catalog_records: 32,
+            max_catalog_bytes: 65536,
+            used_catalog_records: 0,
+            used_catalog_bytes: 0,
+            native_identity_highwater: 0,
+            reserved_native_bytes: 0,
+        };
+        let mut batch = AtomicBatch::new(batch_limits);
+        batch
+            .put(
+                Family::State,
+                &source_domain_budget_key(1).unwrap(),
+                &budget.encode(5).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+        let view = db.read_view().unwrap();
+        let inferred = read(&view, None, "alice").unwrap().unwrap();
+        assert!(inferred.checked && inferred.authorized);
+        assert_eq!(inferred.membership.tenant, "tenant-a");
+        assert_eq!(
+            Some(inferred),
+            read(&view, Some("tenant-a"), "alice").unwrap()
+        );
+        assert!(read(&view, None, "alic").unwrap().is_none());
+    }
+    let mut ordered = physical;
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+    let pinned = db.read_view().unwrap();
+    let mut expected = InitialSourceRoster::new();
+    let mut actual = InitialSourceRoster::new();
+    for (key, value) in &ordered {
+        expected.observe(&key[9..], value).unwrap();
+        let raw = pinned.read(Family::State, key).unwrap().unwrap();
+        actual.observe(&key[9..], &raw).unwrap();
+    }
+    assert_eq!(actual.finish(), expected.finish());
+
+    let key = member("tenant-a", "alice").identity().key(1).unwrap();
+    let other_key = other.identity().key(1).unwrap();
+    let mut duplicate = AtomicBatch::new(batch_limits);
+    duplicate
+        .put(Family::State, &other_key, &other.encode(5).unwrap())
+        .unwrap();
+    assert_eq!(db.commit(duplicate).unwrap(), CommitOutcome::Applied);
+    let ambiguous = db.read_view().unwrap();
+    assert!(read(&ambiguous, None, "alice")
+        .unwrap_err()
+        .to_string()
+        .contains("duplicate principal"));
+    assert!(
+        read(&ambiguous, Some("tenant-a"), "alice")
+            .unwrap()
+            .unwrap()
+            .authorized
+    );
+    assert!(read(&pinned, None, "alice").unwrap().unwrap().authorized);
+
+    let mut corrupt = member("tenant-a", "alice").encode(5).unwrap();
+    *corrupt.last_mut().unwrap() ^= 1;
+    for invalid in [
+        corrupt,
+        other.encode(5).unwrap(),
+        member("tenant-a", "mallory").encode(5).unwrap(),
+        member("tenant-a", "alice")
+            .encode(applied.index + 1)
+            .unwrap(),
+        AclCell::AuthorizationRevision(5).encode(5).unwrap(),
+    ] {
+        let mut batch = AtomicBatch::new(batch_limits);
+        batch.delete(Family::State, &other_key).unwrap();
+        batch.put(Family::State, &key, &invalid).unwrap();
+        assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+        let view = db.read_view().unwrap();
+        assert!(read(&view, None, "alice").is_err());
+        assert!(read(&view, Some("tenant-a"), "alice").is_err());
+    }
+    let mut missing = AtomicBatch::new(batch_limits);
+    missing.delete(Family::State, &key).unwrap();
+    assert_eq!(db.commit(missing).unwrap(), CommitOutcome::Applied);
+    assert!(read(&db.read_view().unwrap(), None, "alice")
+        .unwrap()
+        .is_none());
+    assert!(read(&pinned, None, "alice").unwrap().unwrap().authorized);
 }

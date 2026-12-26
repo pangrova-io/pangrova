@@ -12,6 +12,8 @@ use meta_protocol::{
     },
     snapshot::SnapshotLimits,
     source::acl::{AclCell, OriginalGrant, RoleGrants},
+    source::catalog::{CatalogCell, CatalogDescriptor, catalog_current_key},
+    source::budget::{SourceDomainBudget, source_domain_budget_key},
     state::{self, GroupPlacementIdentity},
     storage::{MembershipLimits, PersistedLogId, PersistedStoredMembership},
     source::transport::SourceTransportActor,
@@ -256,6 +258,40 @@ fn put_cell(db: &GroupDb, fixture: &Fixture, cell: &AclCell, revision: u64) {
     assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
 }
 
+fn append_catalogs(
+    db: &GroupDb,
+    fixture: &Fixture,
+    revision: u64,
+    descriptors: impl IntoIterator<Item = CatalogDescriptor>,
+) {
+    let g = generation(db);
+    let budget_key = source_domain_budget_key(g).unwrap();
+    let (_, budget) = SourceDomainBudget::decode(&value(db, Family::State, &budget_key)).unwrap();
+    let mut batch = AtomicBatch::new(fixture.batch);
+    let mut charges = Vec::new();
+    for descriptor in descriptors {
+        let cell = CatalogCell::Current(descriptor);
+        let key = cell.key(g).unwrap();
+        assert!(db.read(Family::State, &key).unwrap().is_none());
+        let raw = cell.encode(revision).unwrap();
+        charges.push((
+            None,
+            Some(u64::try_from(key.len() + raw.len()).unwrap()),
+            true,
+        ));
+        batch.put(Family::State, &key, &raw).unwrap();
+    }
+    let updated = budget.apply(&charges).unwrap().unwrap();
+    batch
+        .put(
+            Family::State,
+            &budget_key,
+            &updated.encode(revision).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+}
+
 fn original_grant(
     id: u64,
     privilege: &str,
@@ -378,6 +414,12 @@ async fn actual_source_catalog_acl_read_enforces_current_grants_revocation_and_a
     let allowed = read(&view, Some(select.clone()), Some(2)).unwrap();
     assert!(allowed.checked && allowed.authorized);
     assert_eq!(allowed.authorization_revision, 2);
+    assert_eq!(allowed.catalogs, initial.catalogs);
+    let absent = read(&view, Some(meta_state_machine::source::CatalogAclCheck {
+        catalog: "missing".into(),
+        ..select.clone()
+    }), Some(2)).unwrap();
+    assert!(absent.checked && !absent.authorized && absent.catalogs.is_empty());
     let stale = read(&view, Some(select.clone()), Some(1));
     assert!(stale.is_none(), "stale expected ACL revision is denied");
     let show_schemas = meta_state_machine::source::CatalogAclCheck {
@@ -409,6 +451,31 @@ async fn actual_source_catalog_acl_read_enforces_current_grants_revocation_and_a
         table: Some("events".into()),
     };
     assert!(!read(&view, Some(wrong_shape), Some(2)).unwrap().authorized);
+    drop(view);
+
+    // The physical baseline visits "z" before "aa", whereas Java validates
+    // ACL observations in strictly increasing UTF-8 name order.
+    assert!(catalog_current_key(g, "z").unwrap() < catalog_current_key(g, "aa").unwrap());
+    append_catalogs(&db, &fixture, applied.index, ["z", "aa"].map(|name| CatalogDescriptor {
+        name: name.into(),
+        ..initial.catalogs[0].clone()
+    }));
+    let view = db.read_view().unwrap();
+    let hidden = read(&view, Some(meta_state_machine::source::CatalogAclCheck {
+        catalog: "aa".into(),
+        ..select.clone()
+    }), Some(2)).unwrap();
+    assert!(hidden.checked && !hidden.authorized && hidden.catalogs.is_empty());
+    drop(view);
+    let mut tenant = initial.tenant.clone();
+    tenant.allowed_catalogs.clear();
+    put_cell(&db, &fixture, &AclCell::Tenant(tenant), applied.index);
+    let view = db.read_view().unwrap();
+    let roster = read(&view, None, Some(2)).unwrap();
+    assert_eq!(
+        roster.catalogs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+        ["aa", "lake", "z"],
+    );
     drop(view);
 
     // Revocation removes the effective grants and advances the ACL revision.
@@ -446,6 +513,189 @@ async fn actual_source_catalog_acl_read_enforces_current_grants_revocation_and_a
     let view = db.read_view().unwrap();
     assert!(read(&view, None, None).is_none());
     drop(view);
+    drop(sm);
+    drop(db);
+}
+
+#[tokio::test]
+async fn actual_checked_acl_reads_only_its_target_under_the_committed_budget() {
+    let fixture = Fixture::new();
+    let (db, sm, f) = fixture.qualified().await;
+    let g = generation(&db);
+    let (source, _) = source_route(&db);
+    let applied = PersistedLogId::decode(&value(
+        &db,
+        Family::HardState,
+        state::LAST_APPLIED_KEY,
+    ))
+    .unwrap();
+    let membership = PersistedStoredMembership::decode(
+        &value(&db, Family::HardState, state::APPLIED_MEMBERSHIP_KEY),
+        fixture.entry.membership,
+    )
+    .unwrap();
+    let now = InstantValue {
+        epoch_second: f.root.base.epoch_second + 5,
+        nano: f.root.base.nano,
+    };
+    let transport = coordinator_transport(&db, &f, &source);
+    let read = |view: &meta_storage::ReadView<'_>,
+                check: Option<&meta_state_machine::source::CatalogAclCheck>,
+                scan_records| {
+        meta_state_machine::source::read_catalog_acl(
+            view,
+            g,
+            applied,
+            &source,
+            "tenant-a",
+            "alice",
+            check,
+            Some(2),
+            &transport,
+            now,
+            membership.clone(),
+            ApplyLimits {
+                scan_records,
+                ..fixture.apply
+            },
+        )
+    };
+    let select = meta_state_machine::source::CatalogAclCheck {
+        privilege: "SELECT".into(),
+        catalog: "lake".into(),
+        schema: Some("raw".into()),
+        table: Some("events".into()),
+    };
+    put_cell(
+        &db,
+        &fixture,
+        &AclCell::RoleGrants(RoleGrants {
+            role: "writer".into(),
+            grants: vec![original_grant(
+                11,
+                "SELECT",
+                "TABLE",
+                "lake",
+                Some("raw"),
+                Some("events"),
+            )],
+        }),
+        applied.index,
+    );
+    put_cell(
+        &db,
+        &fixture,
+        &AclCell::AuthorizationRevision(2),
+        applied.index,
+    );
+    let view = db.read_view().unwrap();
+    let max = fixture.apply.scan_records;
+    let initial = read(&view, None, max).unwrap().unwrap();
+    assert_eq!(initial.catalogs.len(), 1);
+    let mut tenant = initial.tenant.clone();
+    tenant.allowed_catalogs.clear();
+    drop(view);
+    put_cell(&db, &fixture, &AclCell::Tenant(tenant), applied.index);
+
+    // Unique selected-key cost of route, actor and ACL. The unchecked
+    // baseline uses a separate physical cursor and budget.
+    let view = db.read_view().unwrap();
+    let acl_records = (1..=max)
+        .find(|&n| matches!(read(&view, None, n), Ok(Some(_))))
+        .unwrap();
+    let check_cost = |view: &meta_storage::ReadView<'_>| {
+        // Two more selected keys: the budget and current descriptor.
+        assert!(read(view, Some(&select), acl_records + 1).is_err());
+        let selected = read(view, Some(&select), acl_records + 2).unwrap().unwrap();
+        assert!(selected.checked && selected.authorized);
+        assert_eq!(selected.catalogs, initial.catalogs);
+        assert_eq!(selected.role_grants, initial.role_grants);
+    };
+    check_cost(&view);
+    drop(view);
+
+    // Grow to the signed fixture's full catalog capacity. One unrelated
+    // descriptor independently excludes this tenant.
+    let budget_key = source_domain_budget_key(g).unwrap();
+    let (_, budget) = SourceDomainBudget::decode(&value(&db, Family::State, &budget_key)).unwrap();
+    assert_eq!(budget.max_catalog_records, 32);
+    append_catalogs(
+        &db,
+        &fixture,
+        applied.index,
+        (1..budget.max_catalog_records).map(|i| {
+            let mut descriptor = initial.catalogs[0].clone();
+            descriptor.name = format!("other-{i}");
+            if i == 3 {
+                descriptor.allowed_tenants = vec!["tenant-b".into()];
+            }
+            descriptor
+        }),
+    );
+    let view = db.read_view().unwrap();
+    assert_eq!(read(&view, None, max).unwrap().unwrap().catalogs.len(), 31);
+    check_cost(&view);
+    let other = meta_state_machine::source::CatalogAclCheck {
+        catalog: "other-3".into(),
+        ..select.clone()
+    };
+    let hidden = read(&view, Some(&other), max).unwrap().unwrap();
+    assert!(hidden.checked && !hidden.authorized && hidden.catalogs.is_empty());
+
+    // A foreign key/body mismatch is observable on a full read and on that
+    // exact target. It must not be visited while checking "lake".
+    let key = catalog_current_key(g, &other.catalog).unwrap();
+    let raw = value(&db, Family::State, &key);
+    let (rev, CatalogCell::Current(mut descriptor)) = CatalogCell::decode(&raw).unwrap() else {
+        panic!("fixture current catalog missing");
+    };
+    descriptor.name = "other-4".into();
+    let misplaced = CatalogCell::Current(descriptor).encode(rev).unwrap();
+    assert_eq!(misplaced.len(), raw.len());
+    let mut batch = AtomicBatch::new(fixture.batch);
+    batch.put(Family::State, &key, &misplaced).unwrap();
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    let damaged = db.read_view().unwrap();
+    check_cost(&damaged);
+    assert!(read(&damaged, Some(&other), max).is_err());
+    assert!(read(&damaged, None, max).is_err());
+    assert_eq!(read(&view, None, max).unwrap().unwrap().catalogs.len(), 31);
+    drop(damaged);
+    drop(view);
+
+    // Restore the unrelated row, then understate physical occupancy.
+    let (rev, mut budget) =
+        SourceDomainBudget::decode(&value(&db, Family::State, &budget_key)).unwrap();
+    let lake = catalog_current_key(g, &select.catalog).unwrap();
+    let lake_bytes = u64::try_from(lake.len() + value(&db, Family::State, &lake).len()).unwrap();
+    let mut batch = AtomicBatch::new(fixture.batch);
+    batch.put(Family::State, &key, &raw).unwrap();
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    // A single surplus byte cannot contain the 31 remaining descriptors.
+    // Even if all minimum row costs fit, the exact target can exceed its share.
+    let floor = u64::try_from(
+        catalog_current_key(g, "z").unwrap().len()
+            + meta_protocol::storage::max_encoded_envelope_bytes(0).unwrap(),
+    )
+    .unwrap();
+    assert!(lake_bytes > floor);
+    for (rows, bytes) in [
+        (32, lake_bytes + 1),
+        (32, lake_bytes + 31 * floor - 1),
+        (1, lake_bytes + 1),
+        (0, 0),
+    ] {
+        budget.used_catalog_records = rows;
+        budget.used_catalog_bytes = bytes;
+        let mut batch = AtomicBatch::new(fixture.batch);
+        batch
+            .put(Family::State, &budget_key, &budget.encode(rev).unwrap())
+            .unwrap();
+        assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+        let damaged = db.read_view().unwrap();
+        assert!(read(&damaged, Some(&select), max).is_err());
+        assert!(read(&damaged, None, max).is_err());
+    }
     drop(sm);
     drop(db);
 }
@@ -516,6 +766,7 @@ async fn actual_source_file_acl_read_enforces_file_profile_grants_and_tenant_res
     assert!(resolved.tenant.active);
     assert_eq!(resolved.membership.principal, "alice");
     assert!(!resolved.checked && !resolved.authorized);
+    assert_eq!(resolved.catalogs.len(), 1);
     let denied = read(&view, None, Some(stage("USAGE_STAGE", "lake", "raw", Some("events")))).unwrap();
     assert!(denied.checked && !denied.authorized, "INSERT never satisfies FILE ACL");
     let unknown = meta_state_machine::source::read_file_acl(
@@ -535,8 +786,12 @@ async fn actual_source_file_acl_read_enforces_file_profile_grants_and_tenant_res
             original_grant(25, "OWNER", "STAGE", "lake", Some("raw"), Some("owned")),
             original_grant(26, "READ_STORAGE_PROFILE", "STORAGE_PROFILE", "media", None, None),
             original_grant(27, "MANAGE_STORAGE_PROFILE", "STORAGE_PROFILE", "*", None, None),
+            original_grant(28, "READ_STAGE", "SCHEMA", "other", Some("raw"), None),
         ],
     };
+    let mut tenant = resolved.tenant.clone();
+    tenant.allowed_catalogs.push("other".into());
+    put_cell(&db, &fixture, &AclCell::Tenant(tenant), applied.index);
     put_cell(&db, &fixture, &AclCell::RoleGrants(grants), applied.index);
     put_cell(&db, &fixture, &AclCell::AuthorizationRevision(2), applied.index);
     let view = db.read_view().unwrap();
@@ -544,9 +799,14 @@ async fn actual_source_file_acl_read_enforces_file_profile_grants_and_tenant_res
     assert!(allowed.checked && allowed.authorized);
     assert_eq!(allowed.authorization_revision, 2);
     assert_eq!(allowed.tenant.tenant, "tenant-a");
+    assert_eq!(allowed.catalogs, resolved.catalogs);
     assert!(read(&view, Some("tenant-a"), Some(stage("USAGE_STAGE", "lake", "raw", Some("events")))).unwrap().authorized);
     // SCHEMA namespace grants cascade to any Stage in that schema.
     assert!(read(&view, None, Some(stage("READ_STAGE", "lake", "raw", Some("other")))).unwrap().authorized);
+    // FILE decisions use the grants and tenant namespace, independently
+    // of whether a SQL catalog descriptor is currently serving.
+    let other = read(&view, None, Some(stage("READ_STAGE", "other", "raw", Some("x")))).unwrap();
+    assert!(other.checked && other.authorized && other.catalogs.is_empty());
     assert!(read(&view, None, Some(stage("CREATE_STAGE", "lake", "raw", None))).unwrap().authorized);
     assert!(read(&view, None, Some(volume("READ_VOLUME", "lake", "raw", Some("vol")))).unwrap().authorized);
     assert!(read(&view, None, Some(stage("OWNER", "lake", "raw", Some("owned")))).unwrap().authorized);
@@ -561,7 +821,8 @@ async fn actual_source_file_acl_read_enforces_file_profile_grants_and_tenant_res
     ).unwrap().is_none());
     // Storage-profile coverage is exact object type, wildcard or explicit name, and the
     // original VIEW rule admits MANAGE_STORAGE_PROFILE explicitly.
-    assert!(read(&view, None, Some(profile("READ_STORAGE_PROFILE", "media"))).unwrap().authorized);
+    let media = read(&view, None, Some(profile("READ_STORAGE_PROFILE", "media"))).unwrap();
+    assert!(media.checked && media.authorized && media.catalogs.is_empty());
     assert!(read(&view, None, Some(profile("VIEW_STORAGE_PROFILE", "other"))).unwrap().authorized);
     assert!(!read(&view, None, Some(profile("READ_STORAGE_PROFILE", "other"))).unwrap().authorized);
     assert!(meta_state_machine::source::read_file_acl(

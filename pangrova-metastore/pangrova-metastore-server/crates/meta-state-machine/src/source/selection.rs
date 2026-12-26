@@ -31,25 +31,47 @@ impl<'a, 'b> Selected<'a, 'b> {
         family: Family,
         key: Vec<u8>,
     ) -> io::Result<Option<Vec<u8>>> {
-        let index = (family, key.clone());
+        let index = (family, key);
         if let Some(raw) = self.raw.get(&index) {
             return Ok(raw.clone());
         }
-        if self.exhausted || self.raw.len() >= self.max_records {
-            self.exhausted = true;
+        if !self.has_record_capacity() {
             return Ok(None);
         }
-        let raw = self.view.read(family, &key).map_err(err)?;
+        let raw = self.view.read(family, &index.1).map_err(err)?;
+        Ok(self.cache_preimage(index, raw)?.cloned())
+    }
+    pub(super) fn has_record_capacity(&mut self) -> bool {
+        self.exhausted |= self.raw.len() >= self.max_records;
+        !self.exhausted
+    }
+    /// Point reads and bounded selections share one accounting unit. Only
+    /// admitted preimages may be reused or compared in a subsequent batch.
+    pub(super) fn cache_preimage(
+        &mut self,
+        index: (Family, Vec<u8>),
+        raw: Option<Vec<u8>>,
+    ) -> io::Result<Option<&Vec<u8>>> {
+        use std::collections::btree_map::Entry;
+        let row = match self.raw.entry(index) {
+            Entry::Occupied(row) => {
+                if row.get() != &raw {
+                    return Err(err("source preimage changed inside pinned view"));
+                }
+                return Ok(row.into_mut().as_ref());
+            }
+            Entry::Vacant(row) => row,
+        };
         self.bytes = self
             .bytes
-            .checked_add(key.len() + raw.as_ref().map_or(0, Vec::len))
+            .checked_add(row.key().1.len())
+            .and_then(|n| n.checked_add(raw.as_ref().map_or(0, Vec::len)))
             .ok_or_else(|| err("source authority read budget overflow"))?;
         if self.bytes > self.max_bytes {
             self.exhausted = true;
             return Ok(None);
         }
-        self.raw.insert(index, raw.clone());
-        Ok(raw)
+        Ok(row.insert(raw).as_ref())
     }
     pub(super) fn acl(&mut self, id: AclIdentity) -> io::Result<Option<AclCell>> {
         let Some(raw) = self.get(id.key(self.generation).map_err(err)?)? else {

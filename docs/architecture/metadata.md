@@ -704,15 +704,34 @@ deadline before acknowledging the installation. This policy authorizes the
 configuration namespace only. User access still requires a current
 SourceAuthority ACL decision.
 
-The server verifies the current route, active tenant authority, exact tenant membership,
-non-empty direct roles, complete role-grant rows and the present monotonic
-authorization revision. It returns that effective ACL view together with the
-tenant-filtered current serving catalog roster; missing/inactive tenant or
-membership, missing role grants, a stale expected revision, a foreign scope or a
-wrong/inactive actor is denied. An explicit target check applies the original
-`OWNER`/`ALL`/specific privilege hierarchy and wildcard object coverage; a shape
-that does not match the selected privilege (for example `SHOW_TABLES` on a table
-target) is never authorized.
+The server verifies the route, active tenant, exact membership, direct
+roles, all applicable role grants and the current authorization revision
+on one pinned view. A missing grant record, stale requested revision,
+foreign scope or inactive actor prevents authorization.
+
+An explicit tenant and principal select one membership key. When a FILE
+request omits the tenant, the server seeks the exact length-framed
+principal prefix in the selected generation. It reads one membership and
+checks for a second key before accepting the result. Missing or ambiguous
+membership grants no access. Other principals do not consume the request's
+512-record selection budget. The key layout applies to fresh deployments.
+Bootstrap and snapshot verification derive the same physical key from
+each membership record.
+
+A request without a target returns the complete tenant-visible serving
+catalog roster in UTF-8 byte order after reconciling catalog occupancy.
+An explicit target check reads the committed budget and at most the named
+catalog. This projection cannot stand in for a complete roster. The role
+and grant checks still apply to the original target. A storage profile
+has no catalog key. FILE authorization uses its own object scope even
+when no SQL catalog exists. A mismatched privilege shape, such as
+`SHOW_TABLES` on a table, is never authorized.
+
+The Coordinator checks local readiness and the original observation
+deadline before and after a catalog decision or FILE grant. Beginning a
+drain invalidates previously issued catalog access. If FILE issuance
+observes lost readiness or fails to load its ACL, a later renewal cannot
+revive that issuance. A new operation selects a fresh observation.
 
 `SHOW CATALOGS`, `SHOW SCHEMAS`, `SHOW TABLES` and `DESCRIBE CATALOG` in Meta
 mode consume one fresh observation each and filter using the returned effective

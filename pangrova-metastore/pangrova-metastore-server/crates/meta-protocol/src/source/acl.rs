@@ -208,10 +208,23 @@ impl AclCell{
 pub enum AclIdentity{Tenant(String),Membership(String,String),DirectRoles(String),RoleGrants(String),GrantChildren(u64),AuthorizationRevision}
 /// Shared exact prefix for every ACL cell in the selected source generation.
 /// No caller may scan another scope through this helper.
-pub fn source_acl_prefix(generation:u64)->Result<Vec<u8>,CodecError>{
+fn source_acl_prefix(generation:u64)->Result<Vec<u8>,CodecError>{
     let mut p=crate::state::generation_prefix(generation)?;p.extend([30,1]);
     framed(&mut p,crate::root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE)?;Ok(p)
 }
+/// Physical membership rows share a complete, length-framed principal prefix.
+/// Every other ACL key starts after the scope with a nonempty framed identity
+/// (at least its tag). A zero frame followed by membership tag 2 therefore
+/// cannot collide with any of those lengths, even if their limits increase.
+/// The cell payload still encodes tenant, principal, role in that order.
+pub fn source_membership_prefix(generation: u64, principal: &str) -> Result<Vec<u8>, CodecError> {
+    let mut key = source_acl_prefix(generation)?;
+    framed(&mut key, &[])?;
+    key.push(2);
+    string(&mut key, principal)?;
+    Ok(key)
+}
+
 /// Original FILE/Stage/storage-profile target kinds. The names match the
 /// original grant object types; no new object kind is introduced.
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
@@ -273,19 +286,39 @@ impl FileAclCheck{
         Ok(())
     }
 }
-impl AclIdentity{
-    fn canonical(&self)->Result<Vec<u8>,CodecError>{
-        let mut p=Vec::new();match self{
-            Self::Tenant(t)=>{p.push(1);string(&mut p,t)?;},
-            Self::Membership(t,u)=>{p.push(2);string(&mut p,t)?;string(&mut p,u)?;},
-            Self::DirectRoles(u)=>{p.push(3);string(&mut p,u)?;},
-            Self::RoleGrants(r)=>{p.push(4);string(&mut p,r)?;},
-            Self::GrantChildren(id)=>{if *id==0||*id>i64::MAX as u64{return Err(CodecError::Bounds);}p.push(5);p.extend(id.to_be_bytes());},
-            Self::AuthorizationRevision=>p.push(6),
-        }Ok(p)
-    }
-    pub fn key(&self,generation:u64)->Result<Vec<u8>,CodecError>{
-        let mut p=source_acl_prefix(generation)?;framed(&mut p,&self.canonical()?)?;Ok(p)
+impl AclIdentity {
+    pub fn key(&self, generation: u64) -> Result<Vec<u8>, CodecError> {
+        let mut identity = Vec::new();
+        match self {
+            Self::Membership(tenant, principal) => {
+                let mut key = source_membership_prefix(generation, principal)?;
+                string(&mut key, tenant)?;
+                return Ok(key);
+            }
+            Self::Tenant(tenant) => {
+                identity.push(1);
+                string(&mut identity, tenant)?;
+            }
+            Self::DirectRoles(principal) => {
+                identity.push(3);
+                string(&mut identity, principal)?;
+            }
+            Self::RoleGrants(role) => {
+                identity.push(4);
+                string(&mut identity, role)?;
+            }
+            Self::GrantChildren(id) => {
+                if *id == 0 || *id > i64::MAX as u64 {
+                    return Err(CodecError::Bounds);
+                }
+                identity.push(5);
+                identity.extend(id.to_be_bytes());
+            }
+            Self::AuthorizationRevision => identity.push(6),
+        }
+        let mut key = source_acl_prefix(generation)?;
+        framed(&mut key, &identity)?;
+        Ok(key)
     }
 }
 
