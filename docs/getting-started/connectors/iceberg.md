@@ -222,8 +222,17 @@ warehouse. Meta stores only small namespace bindings and the current/previous
 metadata-location pointer with a monotonic head revision. Create, append,
 atomic commit, schema evolution, history/tags, snapshot retention, rename and
 drop use the normal SDK catalog and table APIs; a concurrent writer whose
-expected pointer or revision is stale receives a commit conflict, and an
-unknown acknowledgement is reconciled against the exact original operation id.
+expected pointer or revision is stale receives a commit conflict.
+
+If a mutation acknowledgement is lost, the client can query the exact
+original operation once within the remaining request deadline, for at most
+two seconds. It never resends the mutation. An absent receipt at the observed
+revision does not exclude a later commit. If the result of a table creation
+or pointer update remains uncertain, the Iceberg SDK raises
+`CommitStateUnknownException` and preserves the files that the commit may
+reference. Check the current table metadata and snapshot history before
+retrying or removing any files.
+
 Meta never receives manifest lists, manifest files, snapshot bodies or data
 files, and no PostgreSQL JDBC `iceberg_tables` connection is opened for this
 catalog type. The current qualified scope uses a local warehouse SDK fixture

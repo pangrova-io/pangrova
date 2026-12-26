@@ -4,9 +4,9 @@ import org.apache.iceberg.BaseMetastoreTableOperations;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
-import org.apache.iceberg.exceptions.NotAuthorizedException;
 import org.apache.iceberg.exceptions.ServiceUnavailableException;
 import org.apache.iceberg.io.FileIO;
 import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority;
@@ -112,17 +112,12 @@ final class MetaIcebergTableOperations extends BaseMetastoreTableOperations {
     }
 
     private static void requireApplied(ManagedTableCatalogAuthority.Receipt receipt, String action) {
-        switch (receipt.outcome()) {
-            case APPLIED -> {
-                return;
-            }
-            case CONFLICT -> throw new CommitFailedException(
-                    "Managed Meta catalog compare-and-set conflict during %s", action);
-            case DENIED -> throw new NotAuthorizedException(
-                    "Managed Meta catalog denied %s", action);
-            case UNAVAILABLE -> throw new ServiceUnavailableException(
-                    "Managed Meta catalog authority unavailable during %s", action);
-            default -> throw new IllegalStateException("Unknown managed Meta catalog mutation outcome");
+        if (receipt.outcome() == ManagedTableCatalogAuthority.Outcome.UNKNOWN) {
+            // Iceberg cleans speculative manifests on ordinary service failures.
+            // This pointer may already reference them, even after a lost reply.
+            throw new CommitStateUnknownException(
+                    new IllegalStateException("Unconfirmed " + action + ": " + receipt.detail()));
         }
+        MetaIcebergCatalog.requireApplied(receipt, action);
     }
 }

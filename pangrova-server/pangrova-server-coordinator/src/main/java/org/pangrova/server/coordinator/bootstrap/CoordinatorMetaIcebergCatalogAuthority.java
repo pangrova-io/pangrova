@@ -162,9 +162,14 @@ final class CoordinatorMetaIcebergCatalogAuthority implements ManagedTableCatalo
                 return Receipt.denied(denied.detail());
             }
             var unavailable = (ManagedIcebergCatalogAuthorityClient.Unavailable) result;
-            return Receipt.unavailable(unavailable.detail());
+            return unavailable.mayHaveCommitted()
+                    ? Receipt.unknown(unavailable.detail())
+                    : Receipt.unavailable(unavailable.detail());
         } catch (StatusRuntimeException rpc) {
             var code = rpc.getStatus().getCode();
+            if (code == Status.Code.DATA_LOSS) {
+                return Receipt.unknown("Invalid managed Meta catalog Iceberg mutation receipt: " + code);
+            }
             if (code == Status.Code.PERMISSION_DENIED || code == Status.Code.UNAUTHENTICATED) {
                 return Receipt.denied("Managed Meta catalog denied Iceberg mutation");
             }

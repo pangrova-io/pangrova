@@ -68,7 +68,11 @@ public interface ManagedTableCatalogAuthority {
         }
     }
 
-    enum Outcome { APPLIED, CONFLICT, DENIED, UNAVAILABLE }
+    enum Outcome {
+        APPLIED, CONFLICT, DENIED, UNAVAILABLE,
+        /** The original mutation may have committed. Preserve its files and do not replay it. */
+        UNKNOWN
+    }
 
     /** Result of one bounded pointer/binding mutation. */
     record Receipt(Outcome outcome, long namespaceRevision, long headRevision,
@@ -92,6 +96,9 @@ public interface ManagedTableCatalogAuthority {
         }
         public static Receipt unavailable(String detail) {
             return new Receipt(Outcome.UNAVAILABLE, 0, 0, null, detail);
+        }
+        public static Receipt unknown(String detail) {
+            return new Receipt(Outcome.UNKNOWN, 0, 0, null, detail);
         }
     }
 

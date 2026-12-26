@@ -23,7 +23,6 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 
 import java.security.SecureRandom;
-import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -121,8 +120,17 @@ public final class ManagedIcebergCatalogAuthorityClient {
 
     public record Denied(String detail) implements MutationOutcome {}
 
-    public record Unavailable(SourceAuthorityUnavailable.Reason reason, String detail)
-            implements MutationOutcome {}
+    /** A failed status read leaves the original in doubt and cannot authorize cleanup or replay. */
+    public record Unavailable(SourceAuthorityUnavailable.Reason reason, String detail, boolean mayHaveCommitted)
+            implements MutationOutcome {
+        public Unavailable(SourceAuthorityUnavailable.Reason reason, String detail) {
+            this(reason, detail, false);
+        }
+
+        private static Unavailable unconfirmed(SourceAuthorityUnavailable.Reason reason, String detail) {
+            return new Unavailable(reason, detail, true);
+        }
+    }
 
     public record Receipt(long namespaceRevision, long headRevision, String metadataLocation) {
         public Receipt {
@@ -248,48 +256,56 @@ public final class ManagedIcebergCatalogAuthorityClient {
         try {
             result = publication.mutate(original, workflow);
         } catch (StatusRuntimeException failure) {
-            if (unknownAck(failure.getStatus().getCode()) && Instant.now().isBefore(absoluteDeadline)) {
-                return reconcileUnknown(original, absoluteDeadline);
+            if (unknownAck(failure.getStatus().getCode())) {
+                return reconcileUnknown(original, workflow);
             }
             throw failure;
         }
-        return outcome(original, result);
-    }
-
-    private MutationOutcome reconcileUnknown(OriginalCall original, Instant deadline) {
-        var statusDeadline = Instant.now().plusSeconds(2).isBefore(deadline)
-                ? Instant.now().plusSeconds(2) : deadline;
-        var workflow = MetaCallDeadline.start(deadline, Duration.between(Instant.now(), deadline));
-        SourcePublicationAuthorityClient.Resolution result;
-        try {
-            result = publication.resolve(original, statusDeadline, workflow);
-        } catch (RuntimeException failure) {
-            return new Unavailable(SourceAuthorityUnavailable.Reason.UNAVAILABLE,
-                    "Unknown managed Iceberg mutation outcome could not be reconciled");
-        }
-        if (result instanceof SourcePublicationAuthorityClient.Known known) {
-            return outcome(original, known);
-        }
-        if (result instanceof SourcePublicationAuthorityClient.Missing) {
-            return new Unavailable(SourceAuthorityUnavailable.Reason.UNAVAILABLE,
-                    "Original managed Iceberg mutation was not admitted");
-        }
-        var unavailable = (SourcePublicationAuthorityClient.Unavailable) result;
-        return unavailable(unavailable.reason());
-    }
-
-    private MutationOutcome outcome(OriginalCall original, SourcePublicationAuthorityClient.Mutation result) {
         if (result instanceof SourcePublicationAuthorityClient.Known known) {
             return committed(known.receipt());
         }
         if (result instanceof SourcePublicationAuthorityClient.Unavailable unavailable) {
-            return unavailable(unavailable.reason());
+            // The server can also lose its reply after submitting to Raft.
+            return switch (unavailable.reason()) {
+                case DEADLINE, UNAVAILABLE -> reconcileUnknown(original, workflow);
+                default -> unavailable(unavailable.reason());
+            };
         }
         throw invalid("Unexpected managed Iceberg mutation entry result");
     }
 
-    private MutationOutcome outcome(OriginalCall original, SourcePublicationAuthorityClient.Known known) {
-        return committed(known.receipt());
+    private MutationOutcome reconcileUnknown(OriginalCall original, MetaCallDeadline workflow) {
+        // A status read can only spend what remains of this invocation.
+        // Preserve both the original clock sample and any narrower caller cap.
+        SourcePublicationAuthorityClient.Resolution result;
+        try {
+            var now = Instant.now();
+            long nanos = Math.min(TimeUnit.SECONDS.toNanos(2), workflow.remainingNanos());
+            var statusDeadline = now.plusNanos(nanos);
+            if (statusDeadline.isAfter(original.originalDeadline())) statusDeadline = original.originalDeadline();
+            result = publication.resolve(original, statusDeadline, workflow);
+        } catch (StatusRuntimeException failure) {
+            var code = failure.getStatus().getCode();
+            if (code == Status.Code.DATA_LOSS) throw failure;
+            var reason = switch (code) {
+                case DEADLINE_EXCEEDED -> SourceAuthorityUnavailable.Reason.DEADLINE;
+                case UNAUTHENTICATED, PERMISSION_DENIED -> SourceAuthorityUnavailable.Reason.PERMISSION_DENIED;
+                default -> SourceAuthorityUnavailable.Reason.UNAVAILABLE;
+            };
+            return Unavailable.unconfirmed(reason, "Managed Iceberg mutation status read failed: " + code);
+        }
+        if (result instanceof SourcePublicationAuthorityClient.Known known) {
+            return committed(known.receipt());
+        }
+        if (result instanceof SourcePublicationAuthorityClient.Missing) {
+            // The read only establishes absence at that applied prefix. The
+            // original proposal can still complete after this observation.
+            return Unavailable.unconfirmed(SourceAuthorityUnavailable.Reason.UNAVAILABLE,
+                    "Managed Iceberg mutation receipt absent at the observed revision");
+        }
+        var unavailable = (SourcePublicationAuthorityClient.Unavailable) result;
+        return Unavailable.unconfirmed(unavailable.reason(), "Managed Iceberg mutation status unavailable: "
+                + unavailable.reason());
     }
 
     private static MutationOutcome committed(SourceAuthorityMutationReceipt receipt) {
@@ -319,7 +335,9 @@ public final class ManagedIcebergCatalogAuthorityClient {
 
     private static boolean unknownAck(Status.Code code) {
         return switch (code) {
-            case UNKNOWN, DEADLINE_EXCEEDED, UNAVAILABLE, ABORTED, CANCELLED, INTERNAL -> true;
+            // RESOURCE_EXHAUSTED can also come from the client's inbound frame
+            // limit after the mutation has reached the authority.
+            case UNKNOWN, DEADLINE_EXCEEDED, UNAVAILABLE, ABORTED, CANCELLED, INTERNAL, RESOURCE_EXHAUSTED -> true;
             default -> false;
         };
     }

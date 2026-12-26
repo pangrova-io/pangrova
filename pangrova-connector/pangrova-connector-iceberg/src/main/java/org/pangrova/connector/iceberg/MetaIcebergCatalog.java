@@ -184,7 +184,8 @@ final class MetaIcebergCatalog extends BaseMetastoreCatalog implements SupportsN
             case APPLIED -> { }
             case CONFLICT -> throw new AlreadyExistsException("Namespace already exists: %s", namespace);
             case DENIED -> throw new NotAuthorizedException("Namespace creation denied: %s", namespace);
-            case UNAVAILABLE -> throw new ServiceUnavailableException("Namespace creation unavailable: %s", namespace);
+            case UNAVAILABLE, UNKNOWN -> throw new ServiceUnavailableException(
+                    "Namespace creation unavailable: %s (%s)", namespace, receipt.detail());
             default -> throw new IllegalStateException("Unknown namespace creation outcome");
         }
     }
@@ -257,7 +258,8 @@ final class MetaIcebergCatalog extends BaseMetastoreCatalog implements SupportsN
             }
             case CONFLICT -> throw new CommitFailedException("Namespace changed during drop: %s", namespace);
             case DENIED -> throw new NotAuthorizedException("Namespace drop denied: %s", namespace);
-            case UNAVAILABLE -> throw new ServiceUnavailableException("Namespace drop unavailable: %s", namespace);
+            case UNAVAILABLE, UNKNOWN -> throw new ServiceUnavailableException(
+                    "Namespace drop unavailable: %s (%s)", namespace, receipt.detail());
             default -> throw new IllegalStateException("Unknown namespace drop outcome");
         }
     }
@@ -314,16 +316,16 @@ final class MetaIcebergCatalog extends BaseMetastoreCatalog implements SupportsN
         return value;
     }
 
-    private static void requireApplied(Receipt receipt, String action) {
+    static void requireApplied(Receipt receipt, String action) {
         switch (receipt.outcome()) {
             case APPLIED -> {
                 return;
             }
             case CONFLICT -> throw new CommitFailedException(
                     "Managed Meta catalog compare-and-set conflict during %s", action);
-            case DENIED -> throw new NotAuthorizedException("Managed Meta catalog denied %s", action);
-            case UNAVAILABLE -> throw new ServiceUnavailableException(
-                    "Managed Meta catalog authority unavailable during %s", action);
+            case DENIED -> throw new NotAuthorizedException("Managed Meta catalog denied %s (%s)", action, receipt.detail());
+            case UNAVAILABLE, UNKNOWN -> throw new ServiceUnavailableException(
+                    "Managed Meta catalog authority unavailable during %s (%s)", action, receipt.detail());
             default -> throw new IllegalStateException("Unknown managed Meta catalog mutation outcome");
         }
     }

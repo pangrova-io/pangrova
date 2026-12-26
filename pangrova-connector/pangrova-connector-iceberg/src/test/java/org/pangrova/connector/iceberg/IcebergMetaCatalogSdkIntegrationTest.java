@@ -10,6 +10,7 @@ import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.exceptions.NotAuthorizedException;
 import org.apache.iceberg.parquet.Parquet;
@@ -85,6 +86,45 @@ class IcebergMetaCatalogSdkIntegrationTest {
         assertThatThrownBy(() -> factory.create(CATALOG, config, null))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("verified internal Meta managed catalog authority");
+    }
+
+    @Test
+    void lostTableAcknowledgementPreservesTheCommittedSnapshotAndManifests() throws Exception {
+        var authority = new FixtureAuthority();
+        var connector = createConnector(authority);
+        try {
+            var metadata = (IcebergMetadata) connector.getMetadata(SESSION);
+            metadata.createSchema(SESSION, NAMESPACE, Map.of());
+            var catalog = metadata.catalog();
+            IcebergCatalogSessionScope.run(SESSION, () -> {
+                authority.loseTableAck = true;
+                assertThatThrownBy(() -> catalog.createTable(TABLE, INITIAL_SCHEMA))
+                        .isInstanceOf(CommitStateUnknownException.class)
+                        .hasMessageContaining("create table");
+                var table = catalog.loadTable(TABLE);
+                var record = GenericRecord.create(table.schema()).copy(Map.of("id", 7L, "name", "seven"));
+                assertThatThrownBy(() -> append(table, record))
+                        .hasCauseInstanceOf(CommitStateUnknownException.class);
+
+                var reloaded = catalog.loadTable(TABLE);
+                var snapshot = reloaded.currentSnapshot();
+                assertThat(snapshot).isNotNull();
+                assertThat(reloaded.io().newInputFile(snapshot.manifestListLocation()).exists()).isTrue();
+                assertThat(snapshot.allManifests(reloaded.io())).isNotEmpty().allSatisfy(manifest ->
+                        assertThat(reloaded.io().newInputFile(manifest.path()).exists()).isTrue());
+                assertThat(readIds(reloaded, OptionalLong.empty())).containsExactly(7L);
+                assertThat(authority.table(NAMESPACE, TABLE.name()).orElseThrow().headRevision()).isEqualTo(2);
+
+                authority.loseTableAck = false;
+                authority.denyTableCommit = true;
+                assertThatThrownBy(() -> reloaded.updateProperties().set("denied", "yes").commit())
+                        .isInstanceOf(NotAuthorizedException.class)
+                        .hasMessageContaining("permission revoked");
+                assertThat(authority.table(NAMESPACE, TABLE.name()).orElseThrow().headRevision()).isEqualTo(2);
+            });
+        } finally {
+            connector.shutdown();
+        }
     }
 
     @Test
@@ -299,6 +339,8 @@ class IcebergMetaCatalogSdkIntegrationTest {
         private final Map<String, Long> headRevisions = new LinkedHashMap<>();
         private final Map<String, String> tabledUuid = new LinkedHashMap<>();
         volatile boolean deny;
+        volatile boolean loseTableAck;
+        volatile boolean denyTableCommit;
         volatile int conflictNextTableCommits;
         int observedConflicts;
 
@@ -415,6 +457,7 @@ class IcebergMetaCatalogSdkIntegrationTest {
             tbl.put(key, new TableRecord(namespace, table, tableUuid, location, metadataLocation,
                     null, formatVersion));
             headRevisions.put(key, 1L);
+            if (loseTableAck) return Receipt.unknown("creation acknowledgement lost");
             return new ManagedTableCatalogAuthority.Receipt(ManagedTableCatalogAuthority.Outcome.APPLIED, namespaceRevisions.get(namespace), 1,
                     metadataLocation, "applied");
         }
@@ -424,6 +467,7 @@ class IcebergMetaCatalogSdkIntegrationTest {
                                                           String expectedMetadataLocation, int formatVersion,
                                                           String nextMetadataLocation) {
             check(actor);
+            if (denyTableCommit) return Receipt.denied("permission revoked");
             String key = key(namespace, table);
             var record = tbl.get(key);
             if (conflictNextTableCommits > 0) {
@@ -440,6 +484,7 @@ class IcebergMetaCatalogSdkIntegrationTest {
             tbl.put(key, new TableRecord(namespace, table, tableUuid, record.location(),
                     nextMetadataLocation, record.metadataLocation(), formatVersion));
             headRevisions.put(key, next);
+            if (loseTableAck) return Receipt.unknown("commit acknowledgement lost");
             return new ManagedTableCatalogAuthority.Receipt(ManagedTableCatalogAuthority.Outcome.APPLIED, namespaceRevisions.get(namespace), next,
                     nextMetadataLocation, "applied");
         }

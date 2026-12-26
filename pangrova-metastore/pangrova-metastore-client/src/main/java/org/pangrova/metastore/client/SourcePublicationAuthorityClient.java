@@ -7,6 +7,7 @@ import com.google.protobuf.Message;
 import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.MethodDescriptor;
+import io.grpc.Status;
 import io.grpc.stub.ClientCalls;
 
 import org.pangrova.common.api.annotation.Internal;
@@ -44,6 +45,7 @@ import org.pangrova.protocol.meta.v1.SourceTaskOperationIntent;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.security.DigestOutputStream;
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
@@ -798,11 +800,17 @@ public final class SourcePublicationAuthorityClient {
                 || Long.compareUnsigned(
                                 cut.getIndex(), original.request.getRoute().getDirectoryRevision())
                         < 0
-                || !missing.hasObservedAt()
-                || !CurrentAnchorReplyCodec.decodeInstant(missing.getObservedAt())
-                        .isBefore(deadline)
-                || CurrentAnchorReplyCodec.decodeInstant(missing.getObservedAt())
-                        .isAfter(Instant.now())) {
+                || !missing.hasObservedAt()) {
+            throw invalid("Wrong exact original source absence");
+        }
+        Instant observed;
+        try {
+            observed = CurrentAnchorReplyCodec.decodeInstant(missing.getObservedAt());
+        } catch (IllegalArgumentException | DateTimeException malformed) {
+            throw Status.DATA_LOSS.withDescription("Invalid original source absence timestamp")
+                    .withCause(malformed).asRuntimeException();
+        }
+        if (!observed.isBefore(deadline) || observed.isAfter(Instant.now())) {
             throw invalid("Wrong exact original source absence");
         }
         return missing;

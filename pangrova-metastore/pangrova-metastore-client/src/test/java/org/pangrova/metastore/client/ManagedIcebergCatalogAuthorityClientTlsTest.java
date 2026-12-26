@@ -42,6 +42,8 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -88,7 +90,106 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
     }
 
     @Test
-    void unknownAckMissingOriginalIsReportedUnavailableNeverAdmitted() throws Exception {
+    void oversizedMutationReplyDoesNotProveTheOriginalWasRejected() throws Exception {
+        try (var f = new Fixture()) {
+            Instant deadline = Instant.now().plusSeconds(20);
+            var client = f.client.managedIcebergCatalogAuthority(ROUTE);
+            f.service.mutationMode = FixtureService.OVERSIZED_ACK;
+            f.service.resolveMode = FixtureService.RESOLVE_MISSING;
+            var outcome = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Unavailable.class,
+                    client.mutate(intent(client), deadline, workflow(deadline)));
+            assertTrue(outcome.mayHaveCommitted());
+            assertEquals(f.service.lastMutation, f.service.lastResolvedOriginal);
+            assertEquals(1, f.service.mutations.get());
+            assertEquals(1, f.service.resolutions.get());
+        }
+    }
+
+    @Test
+    void lostAckCannotStartAStatusReadAfterTheOriginalMonotonicCap() throws Exception {
+        try (var f = new Fixture()) {
+            Instant now = Instant.now();
+            Instant deadline = now.plusSeconds(20);
+            var elapsed = new AtomicLong();
+            var cap = Duration.ofSeconds(5);
+            var workflow = MetaCallDeadline.fromOriginalSample(deadline, cap, now, 0, now,
+                    Instant::now, elapsed::get);
+            var client = f.client.managedIcebergCatalogAuthority(ROUTE);
+            f.service.mutationMode = FixtureService.UNKNOWN_ACK;
+            f.service.beforeUnknownAck = () -> elapsed.set(cap.toNanos());
+            var outcome = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Unavailable.class,
+                    client.mutate(intent(client), deadline, workflow));
+            assertEquals(SourceAuthorityUnavailable.Reason.DEADLINE, outcome.reason());
+            assertTrue(outcome.mayHaveCommitted());
+            assertEquals(1, f.service.mutations.get());
+            assertEquals(0, f.service.resolutions.get());
+        }
+    }
+
+    @Test
+    void statusDeadlineAndReturnedReceiptStayWithinOriginalRemainingBudget() throws Exception {
+        try (var f = new Fixture()) {
+            Instant now = Instant.now();
+            Instant deadline = now.plusSeconds(20);
+            var elapsed = new AtomicLong();
+            var cap = Duration.ofSeconds(5);
+            var workflow = MetaCallDeadline.fromOriginalSample(deadline, cap, now, 0, now,
+                    Instant::now, elapsed::get);
+            var client = f.client.managedIcebergCatalogAuthority(ROUTE);
+            f.service.mutationMode = FixtureService.UNKNOWN_ACK;
+            f.service.beforeUnknownAck = () -> elapsed.set(cap.minusSeconds(1).toNanos());
+            f.service.beforeStatusReply = () -> elapsed.set(cap.toNanos());
+            var outcome = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Unavailable.class,
+                    client.mutate(intent(client), deadline, workflow));
+            assertEquals(SourceAuthorityUnavailable.Reason.DEADLINE, outcome.reason());
+            assertTrue(outcome.mayHaveCommitted());
+            assertEquals(1, f.service.mutations.get());
+            assertEquals(1, f.service.resolutions.get());
+            assertEquals(f.service.lastMutation, f.service.lastResolvedOriginal);
+            var status = f.service.lastResolvedStatusDeadline;
+            assertFalse(Instant.ofEpochSecond(status.getEpochSecond(), status.getNano())
+                    .isAfter(f.service.statusReceivedAt.plusSeconds(1)));
+        }
+    }
+
+    @Test
+    void malformedStatusReceiptIsDataLossEvenWhenMutationAckWasLost() throws Exception {
+        try (var f = new Fixture()) {
+            Instant deadline = Instant.now().plusSeconds(20);
+            var client = f.client.managedIcebergCatalogAuthority(ROUTE);
+            f.service.mutationMode = FixtureService.UNKNOWN_ACK;
+            f.service.resolveMode = FixtureService.WRONG_RECEIPT_HEAD;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.mutate(intent(client), deadline, workflow(deadline))).getStatus().getCode());
+            assertEquals(1, f.service.mutations.get());
+            assertEquals(1, f.service.resolutions.get());
+        }
+    }
+
+    @Test
+    void malformedMissingReceiptTimeAfterLostAckIsDataLoss() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.managedIcebergCatalogAuthority(ROUTE);
+            f.service.mutationMode = FixtureService.UNKNOWN_ACK;
+            f.service.resolveMode = FixtureService.RESOLVE_MISSING;
+            var invalidTimes = List.of(
+                    AnchorInstant.newBuilder().setEpochSecond(1).build(),
+                    AnchorInstant.newBuilder().setEpochSecond(1).setNano(1_000_000_000).build(),
+                    AnchorInstant.newBuilder().setEpochSecond(Long.MAX_VALUE).setNano(0).build());
+            for (var invalid : invalidTimes) {
+                var deadline = Instant.now().plusSeconds(20);
+                f.service.missingObservedAt = () -> invalid;
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> client.mutate(intent(client), deadline, workflow(deadline))).getStatus().getCode());
+                assertEquals(f.service.lastMutation, f.service.lastResolvedOriginal);
+            }
+            assertEquals(invalidTimes.size(), f.service.mutations.get());
+            assertEquals(invalidTimes.size(), f.service.resolutions.get());
+        }
+    }
+
+    @Test
+    void missingReceiptAtOneRevisionDoesNotExcludeALaterCommit() throws Exception {
         try (var f = new Fixture()) {
             Instant deadline = Instant.now().plusSeconds(20);
             var client = f.client.managedIcebergCatalogAuthority(ROUTE);
@@ -97,6 +198,24 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
             var outcome = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Unavailable.class,
                     client.mutate(intent(client), ByteString.copyFromUtf8("op-2"), deadline, workflow(deadline)));
             assertEquals(SourceAuthorityUnavailable.Reason.UNAVAILABLE, outcome.reason());
+            assertTrue(outcome.mayHaveCommitted());
+            assertEquals(1, f.service.mutations.get());
+            assertEquals(1, f.service.resolutions.get());
+        }
+    }
+
+    @Test
+    void statusDenialAfterServerTimeoutCannotProveTheMutationWasDenied() throws Exception {
+        try (var f = new Fixture()) {
+            Instant deadline = Instant.now().plusSeconds(20);
+            var client = f.client.managedIcebergCatalogAuthority(ROUTE);
+            f.service.mutationMode = FixtureService.DEADLINE;
+            f.service.resolveMode = FixtureService.DENIED;
+            var outcome = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Unavailable.class,
+                    client.mutate(intent(client), deadline, workflow(deadline)));
+            assertTrue(outcome.mayHaveCommitted());
+            assertEquals(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED, outcome.reason());
+            assertEquals(f.service.lastMutation, f.service.lastResolvedOriginal);
             assertEquals(1, f.service.mutations.get());
             assertEquals(1, f.service.resolutions.get());
         }
@@ -118,6 +237,8 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
             var unavailable = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Unavailable.class,
                     client.mutate(intent, ByteString.copyFromUtf8("op-5"), deadline, workflow(deadline)));
             assertEquals(SourceAuthorityUnavailable.Reason.CAPACITY, unavailable.reason());
+            assertFalse(unavailable.mayHaveCommitted());
+            assertEquals(0, f.service.resolutions.get());
             f.service.mutationMode = FixtureService.WRONG_RECEIPT_HEAD;
             assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
                     () -> client.mutate(intent, ByteString.copyFromUtf8("op-6"), deadline,
@@ -194,6 +315,8 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
         static final int DENIED = 3;
         static final int UNAVAILABLE = 4;
         static final int WRONG_RECEIPT_HEAD = 5;
+        static final int DEADLINE = 6;
+        static final int OVERSIZED_ACK = 7;
         static final int RESOLVE_KNOWN = 0;
         static final int RESOLVE_MISSING = 1;
         static final int READ_OK = 0;
@@ -208,6 +331,10 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
         volatile int mutationMode;
         volatile int resolveMode;
         volatile int readMode;
+        volatile Runnable beforeUnknownAck = () -> {};
+        volatile Runnable beforeStatusReply = () -> {};
+        volatile Supplier<AnchorInstant> missingObservedAt = () -> at(Instant.now().minusMillis(10));
+        volatile Instant statusReceivedAt;
         volatile SourceAuthorityMutationRequest lastMutation;
         volatile SourceAuthorityMutationRequest lastResolvedOriginal;
         volatile AnchorInstant lastResolvedStatusDeadline;
@@ -222,6 +349,7 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
             mutations.incrementAndGet();
             lastMutation = request;
             if (mutationMode == UNKNOWN_ACK) {
+                beforeUnknownAck.run();
                 out.onError(Status.UNKNOWN.withDescription("simulated lost acknowledgement").asRuntimeException());
                 return;
             }
@@ -233,6 +361,10 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
                         .setReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED));
                 case UNAVAILABLE -> response.setUnavailable(SourceAuthorityUnavailable.newBuilder()
                         .setReason(SourceAuthorityUnavailable.Reason.CAPACITY));
+                case DEADLINE -> response.setUnavailable(SourceAuthorityUnavailable.newBuilder()
+                        .setReason(SourceAuthorityUnavailable.Reason.DEADLINE));
+                case OVERSIZED_ACK -> response.setReceipt(receipt(request, false).toBuilder()
+                        .setOperationId(ByteString.copyFrom(new byte[RegistryClient.MAX_CHANNEL_MESSAGE_BYTES])));
                 default -> response.setReceipt(receipt(request, mutationMode == WRONG_RECEIPT_HEAD));
             }
             out.onNext(response.build());
@@ -243,18 +375,23 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
         public void resolveSourceAuthority(ResolveSourceAuthorityRequest request,
                 StreamObserver<ResolveSourceAuthorityResponse> out) {
             resolutions.incrementAndGet();
+            statusReceivedAt = Instant.now();
             lastResolvedOriginal = request.getOriginal();
             lastResolvedStatusDeadline = request.getStatusDeadline();
             var response = ResolveSourceAuthorityResponse.newBuilder();
-            if (resolveMode == RESOLVE_MISSING) {
+            if (resolveMode == DENIED) {
+                response.setUnavailable(SourceAuthorityUnavailable.newBuilder()
+                        .setReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED));
+            } else if (resolveMode == RESOLVE_MISSING) {
                 response.setMissing(SourceAuthorityMissing.newBuilder()
                         .setOperationId(request.getOriginal().getOperationId())
                         .setIntentSha256(request.getOriginal().getIntentSha256())
                         .setApplied(RaftLogId.newBuilder().setTerm(1).setNodeId(1).setIndex(8))
-                        .setObservedAt(at(Instant.now().minusMillis(10))));
+                        .setObservedAt(missingObservedAt.get()));
             } else {
-                response.setReceipt(receipt(request.getOriginal(), false));
+                response.setReceipt(receipt(request.getOriginal(), resolveMode == WRONG_RECEIPT_HEAD));
             }
+            beforeStatusReply.run();
             out.onNext(response.build());
             out.onCompleted();
         }
