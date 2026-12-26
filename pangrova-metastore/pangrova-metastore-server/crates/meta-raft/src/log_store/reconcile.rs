@@ -7,7 +7,7 @@ use std::io;
 impl LogStoreReader<crate::codec::MetaConfig, CanonicalLogCodec> {
     pub(crate) async fn verify_startup_state(
         &self,
-        state: &crate::replica::StartupStateReader,
+        state: &crate::replica::LocalReplicaReader,
     ) -> io::Result<StartupRelation> {
         let applied = state.applied_for(self.0 .0.db.clone()).await?;
         self.0

@@ -4,14 +4,14 @@ use super::{
 };
 use crate::replica::{
     authority::selection::{authorize_worker_point, authorize_worker_self, PointActor},
-    worker::projection::WorkerPoint,
+    worker::view::WorkerPoint,
 };
 use crate::{
     replica::{
         authority::selection::{authorize_live as authorize, exact_membership, short_deadline_until},
         read::{with_verified_view, ReadFailure, TrustedReadClock},
         read::deadline::ReadDeadline,
-        worker::projection::SelectedWorkerScope,
+        worker::view::SelectedWorkerScope,
         ReadPublication,
     },
     ActualRaft,

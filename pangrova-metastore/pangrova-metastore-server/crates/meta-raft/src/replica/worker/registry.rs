@@ -14,7 +14,7 @@ use crate::replica::{
     authority::selection::{VerifiedActorContext, VerifiedWorkerSelfContext},
     read::{ReadFailure, TrustedReadClock},
     read::deadline::ReadDeadline,
-    worker::projection::{WorkerListLimits, WorkerPage, WorkerPoint, WorkerReadError, WorkerReadRevision, WorkerWatchPage},
+    worker::view::{WorkerListLimits, WorkerPage, WorkerPoint, WorkerReadError, WorkerReadRevision, WorkerWatchPage},
     ReadPublication,
 };
 use meta_protocol::{

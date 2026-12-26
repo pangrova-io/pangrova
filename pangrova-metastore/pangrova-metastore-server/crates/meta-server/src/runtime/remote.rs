@@ -8,7 +8,7 @@ use crate::{
     authority::{expected_membership, require_placement},
     bootstrap::PendingTargetBootstrapInput,
     config::{ValidatedGroup, ValidatedHost},
-    authority::remote::{RemoteHostAuthority, RemotePendingRootAuthority, RemoteRootAuthority},
+    authority::{RemoteHostAuthority, RemotePendingRootAuthority, RemoteRootAuthority},
 };
 use meta_protocol::{
     command::TypedResponse, state::GroupPlacementIdentity,

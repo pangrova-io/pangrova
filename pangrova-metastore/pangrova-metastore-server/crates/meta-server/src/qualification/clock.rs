@@ -7,7 +7,7 @@
 //! and a restart whose fresh clock starts behind the persisted committed
 //! clock floor.
 use crate::{
-    config::OperatorConfig, authority::current::CurrentRootAuthority,
+    config::OperatorConfig, authority::LocalRootAuthority,
     runtime::{self, RootStart},
     clock::SystemReadClock,
 };
@@ -276,7 +276,7 @@ async fn start_fresh_root(
         verified,
         command,
         b"proc-0",
-        Arc::new(CurrentRootAuthority::new(clock_trait.clone())),
+        Arc::new(LocalRootAuthority::new(clock_trait.clone())),
         clock_trait.clone(),
         crypto.clone(),
     )
@@ -318,7 +318,7 @@ async fn start_existing_root(
         validated,
         GROUP,
         b"proc-0",
-        Arc::new(CurrentRootAuthority::new(clock_trait.clone())),
+        Arc::new(LocalRootAuthority::new(clock_trait.clone())),
         crypto.clone(),
         clock_trait.clone(),
     )

@@ -1,4 +1,4 @@
-//! Concrete current committed root authority for the same host's consensus
+//! Local committed root authority for the same host's consensus
 //! transport and trusted local placement startup. There is no configuration
 //! roster or cached route fallback. Root election uses local committed state;
 //! nonroot placement always obtains a fresh root quorum ReadIndex.
@@ -13,8 +13,8 @@ use meta_service::peer::{
 use std::{future::Future,io,sync::{Arc,OnceLock,Weak}};
 fn denied()->io::Error{io::Error::new(io::ErrorKind::PermissionDenied,"exact current root directory authority denied")}
 fn unavailable()->io::Error{io::Error::other("current root directory authority unavailable")}
-pub struct CurrentRootAuthority{root:OnceLock<Weak<RunningGroup>>,clock:Arc<dyn TrustedReadClock>}
-impl CurrentRootAuthority{
+pub struct LocalRootAuthority{root:OnceLock<Weak<RunningGroup>>,clock:Arc<dyn TrustedReadClock>}
+impl LocalRootAuthority{
  pub fn new(clock:Arc<dyn TrustedReadClock>)->Self{Self{root:OnceLock::new(),clock}}
  pub(crate) fn bind_local_root(&self, group: &Arc<RunningGroup>) -> io::Result<()> {
      self.root.set(Arc::downgrade(group)).map_err(|_| denied())
@@ -35,7 +35,7 @@ impl CurrentRootAuthority{
   d.replica_nodes.iter().find(|n|n.placement==*p).ok_or_else(denied)
  }
 }
-impl CommittedPeerResolver for CurrentRootAuthority{
+impl CommittedPeerResolver for LocalRootAuthority{
  fn resolve_peer<'a>(&'a self,leaf:[u8;32],target:&'a GroupPlacementIdentity)->impl Future<Output=io::Result<PeerAssignment>>+Send+'a{
   async move{
    let d=self.descriptor(&target.group_id,&target.cluster_incarnation).await?;Self::exact_node(&d,target)?;
@@ -44,12 +44,12 @@ impl CommittedPeerResolver for CurrentRootAuthority{
   }
  }
 }
-impl PeerEndpointResolver for CurrentRootAuthority{
+impl PeerEndpointResolver for LocalRootAuthority{
  fn resolve_endpoint<'a>(&'a self,local:&'a GroupPlacementIdentity,target:u64)->impl Future<Output=io::Result<PeerEndpoint>>+Send+'a{
   async move{let d=self.descriptor(&local.group_id,&local.cluster_incarnation).await?;Self::exact_node(&d,local)?;descriptor_endpoint(&d,local,target)}
  }
 }
-impl LocalPlacementAuthorizer for CurrentRootAuthority {
+impl LocalPlacementAuthorizer for LocalRootAuthority {
     async fn authorize_local(
         &self,
         placement: &GroupPlacementIdentity,

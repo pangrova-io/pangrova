@@ -7,7 +7,7 @@ use crate::replica::{
     authority::selection::{authorize_live as authorize, authorize_worker_self_root, exact_membership, short_deadline_until, WorkerSelfCut},
     read::{check_publication, exact_scope, with_verified_view, ReadFailure, TrustedReadClock},
     read::deadline::ReadDeadline,
-    worker::projection::WorkerReadRevision,
+    worker::view::WorkerReadRevision,
 };
 use meta_protocol::{
     command::{InstantValue, MetaScopeRoute},

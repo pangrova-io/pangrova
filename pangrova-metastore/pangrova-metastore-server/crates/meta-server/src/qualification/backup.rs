@@ -7,7 +7,7 @@
 //! 3-voter quorum bootstrap, leader failover, release idempotence and
 //! insufficient-quorum denial.
 use crate::{
-    authority::current::CurrentRootAuthority,
+    authority::LocalRootAuthority,
     config::OperatorConfig,
     runtime::{self, RootStart},
 };
@@ -221,7 +221,7 @@ impl ProviderStub {
                 operation: Some(operation),
             })
             .await?;
-        crate::backup_test::require_observation(response.into_inner())
+        crate::backup_observation::require_observation(response.into_inner())
     }
 }
 
@@ -963,7 +963,7 @@ async fn start_bootstrap_root_node(
         verified,
         command,
         process,
-        Arc::new(CurrentRootAuthority::new(clock.clone())),
+        Arc::new(LocalRootAuthority::new(clock.clone())),
         clock,
         crypto,
     )
@@ -997,7 +997,7 @@ async fn start_existing_serving_node(
         validated,
         ROOT_GROUP,
         process,
-        Arc::new(CurrentRootAuthority::new(clock.clone())),
+        Arc::new(LocalRootAuthority::new(clock.clone())),
         crypto.clone(),
         clock.clone(),
     )

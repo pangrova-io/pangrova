@@ -3,14 +3,14 @@
 use super::{map_read, now, WorkerListRequest, WorkerListSession, WorkerRegistryPage};
 use crate::replica::{
     read::checked_clock,
-    worker::projection::{WorkerListLimits, WorkerPage, WorkerReadRevision},
+    worker::view::{WorkerListLimits, WorkerPage, WorkerReadRevision},
 };
 use crate::{
     replica::{
         authority::selection::{authorize_live as authorize, exact_membership, short_deadline_until},
         read::{exact_scope, with_verified_view, ReadFailure, TrustedReadClock},
         read::deadline::ReadDeadline,
-        worker::projection::WorkerReadSession,
+        worker::view::WorkerReadSession,
         ReadPublication,
     },
     ActualRaft,

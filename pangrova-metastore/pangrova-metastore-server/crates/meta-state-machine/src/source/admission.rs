@@ -1,9 +1,38 @@
 use super::*;
 
-/// A Coordinator lease must continue to bound dispatch and receipt delivery
-/// after the selected storage view is released.
+/// Dispatch and receipt delivery must precede the earliest selected lease
+/// expiry, including the execution anchor when an owner is required.
 pub struct SourceAuthorization {
-    pub coordinator_expires_at: Option<meta_protocol::command::InstantValue>,
+    pub expires_at: Option<meta_protocol::command::InstantValue>,
+}
+
+impl SourceAuthorization {
+    fn bounded_by(self, limit: meta_protocol::command::InstantValue) -> Self {
+        Self {
+            expires_at: Some(self.expires_at.map_or(limit, |end| end.min(limit))),
+        }
+    }
+
+    pub(super) fn with_subject(
+        self,
+        current: &CurrentSubjectIssuer<'_>,
+        subject: &SourceSubjectAttestation,
+    ) -> Option<Self> {
+        // The issuer also verifies the original admission covers this subject.
+        current.require(current.route, subject).ok()?;
+        Some(self.bounded_by(subject.expires_at))
+    }
+
+    pub(super) fn with_worker(
+        self,
+        current: CurrentStageWorker<'_>,
+        expected: &StageWorker,
+        stable: [u8; 32],
+        issuing: bool,
+    ) -> Option<Self> {
+        current.require_stable(expected, stable, issuing).ok()?;
+        Some(self.bounded_by(current.selected_worker.expires_at))
+    }
 }
 
 /// Same actual source transport, root/registry and original domain
@@ -70,12 +99,12 @@ pub fn qualify_source_transport(
         owner: &published::DdlExecutionOwner,
         target: &MetaScopeRoute,
         now: meta_protocol::command::InstantValue,
-    ) -> io::Result<bool> {
-        if s.ddl_owner(owner, target, now)?.is_none() {
-            return Ok(false);
-        }
+    ) -> io::Result<Option<(SourceAuthorization, [u8; 32])>> {
+        let Some(authorization) = s.ddl_authorization(owner, target, now)? else {
+            no!()
+        };
         let Some(acl) = load_acl(s, &source.table.tenant, principal)? else {
-            return Ok(false);
+            no!()
         };
         let refs = acl.refs();
         if acl
@@ -83,13 +112,13 @@ pub fn qualify_source_transport(
             .require_insert(principal, &source.table)
             .is_err()
         {
-            return Ok(false);
+            no!()
         }
         let Some(CatalogCell::Current(c)) = s.catalog(
             catalog::catalog_current_key(s.generation, &source.table.catalog).map_err(err)?,
         )?
         else {
-            return Ok(false);
+            no!()
         };
         if c.require_lance_source(
             &source.table,
@@ -99,37 +128,58 @@ pub fn qualify_source_transport(
         )
         .is_err()
         {
-            return Ok(false);
+            no!()
         }
-        let Some(SourceCell::Head(h)) = s.source(
-            published::source_head_key(s.generation, source).map_err(err)?,
-        )?
+        let Some(SourceCell::Head(h)) =
+            s.source(published::source_head_key(s.generation, source).map_err(err)?)?
         else {
-            return Ok(false);
+            no!()
         };
-        Ok(&h.source == source)
+        Ok((&h.source == source).then_some((authorization, h.schema_sha256)))
     }
-    fn require_task_subject(
+    fn require_task_write<'a>(
         s: &mut Selected<'_, '_>,
-        p: &meta_protocol::source::task::OriginalTaskOwner,
+        p: &'a meta_protocol::source::task::OriginalTaskOwner,
         target: &MetaScopeRoute,
         now: meta_protocol::command::InstantValue,
-    ) -> io::Result<bool> {
-        let Ok(lance) = p.source.lance() else {
-            return Ok(false);
+    ) -> io::Result<Option<(SourceAuthorization, &'a published::SourceIdentity)>> {
+        let Ok(lance) = p.source.lance() else { no!() };
+        let Some((authorization, _)) = require_write(
+            s,
+            lance,
+            &p.principal,
+            &owner(
+                &p.execution,
+                &p.owner,
+                &p.owner_incarnation,
+                p.fence,
+                p.coordinator_certificate_sha256,
+                p.coordinator_enrollment_revision,
+            ),
+            target,
+            now,
+        )?
+        else {
+            no!()
         };
         let Some(o) = load_subject(s, p.execution.as_bytes())? else {
-            return Ok(false);
+            no!()
         };
-        Ok(o.current(target, now)?.require(target, &o.subject).is_ok()
-            && o.subject.principal == p.principal
-            && o.subject.tenant == lance.table.tenant
-            && o.subject.original_query_admission_sha256 == p.query_admission_sha256)
+        let Some(authorization) = authorization.with_subject(&o.current(target, now)?, &o.subject)
+        else {
+            no!()
+        };
+        if o.subject.principal != p.principal
+            || o.subject.tenant != lance.table.tenant
+            || o.subject.original_query_admission_sha256 != p.query_admission_sha256
+        {
+            no!()
+        }
+        Ok(Some((authorization, lance)))
     }
-    let mut coordinator_expires_at = None;
-    match intent {
+    let authorization = match intent {
         SourceIntent::Accept(i) => {
-            if !require_write(
+            let Some((authorization, _)) = require_write(
                 &mut selected,
                 &i.source,
                 &i.principal,
@@ -143,12 +193,14 @@ pub fn qualify_source_transport(
                 ),
                 target,
                 now,
-            )? {
+            )?
+            else {
                 no!()
-            }
+            };
+            authorization
         }
         SourceIntent::Prepare(i) => {
-            if !require_write(
+            let Some((authorization, _)) = require_write(
                 &mut selected,
                 &i.source,
                 &i.principal,
@@ -162,13 +214,15 @@ pub fn qualify_source_transport(
                 ),
                 target,
                 now,
-            )? {
+            )?
+            else {
                 no!()
-            }
+            };
+            authorization
         }
         SourceIntent::Stage(i) => {
             let w = &i.write;
-            if !require_write(
+            let Some((authorization, schema_sha256)) = require_write(
                 &mut selected,
                 &w.source,
                 &w.principal,
@@ -182,22 +236,15 @@ pub fn qualify_source_transport(
                 ),
                 target,
                 now,
-            )? {
-                no!()
-            }
-            let Some(SourceCell::Head(h)) = selected
-                .source(published::source_head_key(g, &w.source).map_err(err)?)?
+            )?
             else {
                 no!()
             };
-            let stable = w.source.stable_scope(&h.schema_sha256).map_err(err)?;
-            let stage = selected.source(
-                published::original_stage_key(g, &w.fingerprint).map_err(err)?,
-            )?;
-            let transfer = selected.source(
-                published::original_frame_transfer_key(g, &w.fingerprint)
-                    .map_err(err)?,
-            )?;
+            let stable = w.source.stable_scope(&schema_sha256).map_err(err)?;
+            let stage =
+                selected.source(published::original_stage_key(g, &w.fingerprint).map_err(err)?)?;
+            let transfer = selected
+                .source(published::original_frame_transfer_key(g, &w.fingerprint).map_err(err)?)?;
             let worker = match &i.action {
                 SourceStageAction::Issue(v) => v.producer.clone(),
                 SourceStageAction::FrameReserve { stage_issue, .. } => stage_issue.producer.clone(),
@@ -228,40 +275,27 @@ pub fn qualify_source_transport(
             else {
                 no!()
             };
-            if current
-                .current(target, now)
-                .require_stable(&worker, stable, i.action.may_enter_io())
-                .is_err()
-            {
+            let Some(authorization) = authorization.with_worker(
+                current.current(target, now),
+                &worker,
+                stable,
+                i.action.may_enter_io(),
+            ) else {
                 no!()
-            }
+            };
             let (role, cert, _) = intent.transport_subject();
             if role == RootActorRole::Worker && cert != worker.certificate_sha256 {
                 no!()
             }
+            authorization
         }
         SourceIntent::Task(i) => {
             use meta_protocol::source::task::SourceTaskAction;
             let p = &i.plan.authority;
-            let Ok(lance) = p.source.lance() else { no!() };
-            if !require_write(
-                &mut selected,
-                lance,
-                &p.principal,
-                &owner(
-                    &p.execution,
-                    &p.owner,
-                    &p.owner_incarnation,
-                    p.fence,
-                    p.coordinator_certificate_sha256,
-                    p.coordinator_enrollment_revision,
-                ),
-                target,
-                now,
-            )? || !require_task_subject(&mut selected, p, target, now)?
-            {
+            let Some((authorization, lance)) = require_task_write(&mut selected, p, target, now)?
+            else {
                 no!()
-            }
+            };
             let worker = match &i.action {
                 SourceTaskAction::Issue { task } => Some((task.worker.clone(), true)),
                 SourceTaskAction::Register { task } => {
@@ -272,8 +306,7 @@ pub fn qualify_source_transport(
                 }
                 SourceTaskAction::Finish { task_id, .. } => {
                     let Some(SourceCell::Task(t)) = selected.source(
-                        published::original_task_key(g, &p.execution, task_id)
-                            .map_err(err)?,
+                        published::original_task_key(g, &p.execution, task_id).map_err(err)?,
                     )?
                     else {
                         no!()
@@ -289,40 +322,29 @@ pub fn qualify_source_transport(
                 else {
                     no!()
                 };
-                if current
-                    .current(target, now)
-                    .require_stable(&worker, stable, issuing)
-                    .is_err()
-                {
+                let Some(authorization) = authorization.with_worker(
+                    current.current(target, now),
+                    &worker,
+                    stable,
+                    issuing,
+                ) else {
                     no!()
-                }
+                };
                 let (role, cert, _) = intent.transport_subject();
                 if role == RootActorRole::Worker && cert != worker.certificate_sha256 {
                     no!()
                 }
+                authorization
+            } else {
+                authorization
             }
         }
         SourceIntent::TaskFrame(i) => {
             let p = &i.owner;
-            let Ok(lance) = p.source.lance() else { no!() };
-            if !require_write(
-                &mut selected,
-                lance,
-                &p.principal,
-                &owner(
-                    &p.execution,
-                    &p.owner,
-                    &p.owner_incarnation,
-                    p.fence,
-                    p.coordinator_certificate_sha256,
-                    p.coordinator_enrollment_revision,
-                ),
-                target,
-                now,
-            )? || !require_task_subject(&mut selected, p, target, now)?
-            {
+            let Some((authorization, lance)) = require_task_write(&mut selected, p, target, now)?
+            else {
                 no!()
-            }
+            };
             if selected
                 .qualification(
                     lance.stable_scope(&p.base_schema_sha256).map_err(err)?,
@@ -332,18 +354,24 @@ pub fn qualify_source_transport(
             {
                 no!()
             }
+            authorization
         }
         SourceIntent::RevokeInsertRestrict(i) => {
-            if selected.ddl_owner(&i.owner, target, now)?.is_none()
-                || !active_tenant_member(&mut selected, &i.table.tenant, &i.actor_principal)?
-            {
+            let Some(authorization) = selected.ddl_authorization(&i.owner, target, now)? else {
+                no!()
+            };
+            if !active_tenant_member(&mut selected, &i.table.tenant, &i.actor_principal)? {
                 no!()
             }
             let Some(o) = load_subject(&mut selected, i.owner.execution_id.as_bytes())? else {
                 no!()
             };
-            if o.current(target, now)?.require(target, &o.subject).is_err()
-                || o.subject.principal != i.actor_principal
+            let Some(authorization) =
+                authorization.with_subject(&o.current(target, now)?, &o.subject)
+            else {
+                no!()
+            };
+            if o.subject.principal != i.actor_principal
                 || o.subject.tenant != i.table.tenant
                 || o.subject.commitment().map_err(err)? != i.subject_attestation_sha256
                 || o.subject.statement_sha256
@@ -352,6 +380,7 @@ pub fn qualify_source_transport(
             {
                 no!()
             }
+            authorization
         }
         SourceIntent::Catalog(i) => {
             let Some(subject) = exact_catalog_subject(&mut selected, i, &policy)? else {
@@ -386,6 +415,7 @@ pub fn qualify_source_transport(
             } else if !live_catalog_authority(&mut selected, i, &subject, target, now)? {
                 no!()
             }
+            SourceAuthorization { expires_at: None }
         }
         SourceIntent::AttestSubject(i) => {
             let Some(admission) = selected.admission(&i.query_operation_id)? else {
@@ -404,11 +434,15 @@ pub fn qualify_source_transport(
                 original_admission: admission.evidence().map_err(err)?,
                 current_at: now,
             };
-            if current.require(target, i).is_err()
-                || !active_tenant_member(&mut selected, &i.tenant, &i.principal)?
-            {
+            let Some(authorization) =
+                (SourceAuthorization { expires_at: None }).with_subject(&current, i)
+            else {
+                no!()
+            };
+            if !active_tenant_member(&mut selected, &i.tenant, &i.principal)? {
                 no!()
             }
+            authorization
         }
         SourceIntent::SqlSession(i) => {
             let Some((enrollment, enrollment_revision, root)) =
@@ -441,15 +475,17 @@ pub fn qualify_source_transport(
             {
                 no!()
             }
+            SourceAuthorization { expires_at: None }
         }
         SourceIntent::FreezeQuery(i) => {
             if !live_query_issuer(&mut selected, i, target, now)? {
                 no!()
             }
+            SourceAuthorization { expires_at: None }
         }
         SourceIntent::Qualify(i) => {
-            let Some(SourceCell::Head(h)) = selected
-                .source(published::source_head_key(g, &i.source).map_err(err)?)?
+            let Some(SourceCell::Head(h)) =
+                selected.source(published::source_head_key(g, &i.source).map_err(err)?)?
             else {
                 no!()
             };
@@ -474,24 +510,30 @@ pub fn qualify_source_transport(
             {
                 no!()
             }
+            SourceAuthorization { expires_at: None }
         }
         SourceIntent::ManagedIcebergCatalog(i) => {
             let Some(expires) = iceberg::authorize(&mut selected, i, target, now)? else {
                 no!()
             };
-            coordinator_expires_at = Some(expires);
+            SourceAuthorization {
+                expires_at: Some(expires),
+            }
         }
         // Dedicated pending root-admin entry is not an ordinary status/prepare.
         SourceIntent::ManagedFormat(i) => {
             if format::select(&mut selected, i, target, now)?.is_none() {
                 no!()
             }
+            SourceAuthorization { expires_at: None }
         }
         SourceIntent::FileSpace(_) | SourceIntent::StorageProfile(_) => {
             let Some(expires) = file::require_authority(&mut selected, target, now, intent)? else {
                 no!()
             };
-            coordinator_expires_at = Some(expires);
+            SourceAuthorization {
+                expires_at: Some(expires),
+            }
         }
         SourceIntent::QualifyCatalogConfig(_) => no!(),
         SourceIntent::QualifyNativeProofPolicy(i) => {
@@ -499,8 +541,8 @@ pub fn qualify_source_transport(
                 proof_policy::verify_signature_cut(&mut selected, i, target, now, provider)?;
             no!()
         }
-    }
-    Ok((!selected.exhausted).then_some(SourceAuthorization { coordinator_expires_at }))
+    };
+    Ok((!selected.exhausted).then_some(authorization))
 }
 
 /// Exact original task-selection verification outside replicated apply. Raw
@@ -529,12 +571,10 @@ pub fn prepare_original_task_selection(
     use meta_protocol::source::acl::TableIdentity;
     use meta_protocol::source::publication::SourceIdentity;
     use meta_protocol::source::task::{
-        CurrentSourceTask, OriginalSourceTaskPlan, OriginalTaskOwner, OriginalTaskSource,
-        TaskFrameRole, frames,
+        frames, CurrentSourceTask, OriginalSourceTaskPlan, OriginalTaskOwner, OriginalTaskSource,
+        TaskFrameRole,
     };
-    use meta_protocol::worker::{
-        WorkerIdentity, WorkerLeaseRecord, WorkerRegistrationRecord,
-    };
+    use meta_protocol::worker::{WorkerIdentity, WorkerLeaseRecord, WorkerRegistrationRecord};
     use sha2::Digest;
     macro_rules! no {
         () => {
@@ -776,18 +816,15 @@ pub fn prepare_original_task_selection(
     if member.registration.identity != worker_identity {
         no!()
     }
-    let Some(process_raw) = selected.get(
-        directory::RootActorProcess::worker_identity_key(g, &worker_identity)
-            .map_err(err)?,
-    )?
+    let Some(process_raw) = selected
+        .get(directory::RootActorProcess::worker_identity_key(g, &worker_identity).map_err(err)?)?
     else {
         no!()
     };
     let (process_revision, process) = RootActorProcess::decode(&process_raw).map_err(err)?;
     prior(process_revision, selected.previous)?;
-    let Some(actor_raw) = selected.get(
-        directory::actor_enrollment_key(g, process.certificate_sha256).map_err(err)?,
-    )?
+    let Some(actor_raw) = selected
+        .get(directory::actor_enrollment_key(g, process.certificate_sha256).map_err(err)?)?
     else {
         no!()
     };
@@ -818,8 +855,7 @@ pub fn prepare_original_task_selection(
         .require_task_target(
             &OriginalTaskOwner {
                 source: OriginalTaskSource::Lance(source.clone()),
-                execution_scope: meta_protocol::root::directory::EXECUTION_OWNER_SCOPE
-                    .to_vec(),
+                execution_scope: meta_protocol::root::directory::EXECUTION_OWNER_SCOPE.to_vec(),
                 execution: request.execution_id.clone(),
                 principal: sec.principal.clone(),
                 owner: owner.owner_id.clone(),
@@ -875,10 +911,8 @@ pub fn prepare_original_task_selection(
     {
         no!()
     }
-    let logical_allocation_sha256: [u8; 32] = sha2::Sha256::digest(
-        frames::encode_original_arrow_input_allocation(allocation),
-    )
-    .into();
+    let logical_allocation_sha256: [u8; 32] =
+        sha2::Sha256::digest(frames::encode_original_arrow_input_allocation(allocation)).into();
     let plan = OriginalSourceTaskPlan {
         authority,
         logical_allocation_sha256,

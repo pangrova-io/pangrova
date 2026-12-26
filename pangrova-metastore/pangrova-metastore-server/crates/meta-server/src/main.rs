@@ -2,7 +2,7 @@
 //! Ready-existing root startup; no fallback creation or old service runtime.
 mod shutdown;
 use std::{io::{self,Write},path::Path,sync::Arc,time::Duration};
-use meta_server::{config::OperatorConfig,bootstrap::VerifiedBootstrapInput,authority::current::CurrentRootAuthority,
+use meta_server::{config::OperatorConfig,bootstrap::VerifiedBootstrapInput,authority::LocalRootAuthority,
  runtime::{self,RootStart,TargetStart},clock::SystemReadClock};
 use meta_raft::replica::{TrustedReadClock,ReadDeadline};
 use meta_protocol::{command::InstantValue,storage::PersistedLogId};
@@ -160,7 +160,7 @@ async fn serve()->io::Result<()>{
  provider.clone().install_default().map_err(|_|io::Error::other("actual TLS crypto provider already installed"))?;
  let provider=Arc::new(provider);
  let clock:Arc<dyn TrustedReadClock>=Arc::new(SystemReadClock::default());
- let current=Arc::new(CurrentRootAuthority::new(clock.clone()));
+ let current=Arc::new(LocalRootAuthority::new(clock.clone()));
  let root_id=OperatorConfig::decode_identity_hex(&args[2])?;
  let process=OperatorConfig::decode_identity_hex(&args[3])?;
  let operator=OperatorConfig::load(Path::new(&args[1]))?;

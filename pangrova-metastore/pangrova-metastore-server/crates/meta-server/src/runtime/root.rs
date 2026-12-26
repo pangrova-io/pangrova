@@ -6,7 +6,7 @@ use super::{
 use crate::{
     authority::{expected_membership, require_placement},
     config::ValidatedHost,
-    authority::current::{transition::RootPeerTransition, CurrentRootAuthority},
+    authority::{LocalRootAuthority, RootPeerTransition},
 };
 use meta_raft::node::{PreparedGroup, RunningGroup};
 use meta_service::peer::{PeerNetworkFactory, PeerService};
@@ -280,7 +280,7 @@ pub async fn start_root(
     verified: Arc<meta_protocol::root::bootstrap::VerifiedRootBootstrap>,
     genesis_command: meta_protocol::root::genesis::RootGenesisCommand,
     actual_process_incarnation: &[u8],
-    current: Arc<CurrentRootAuthority>,
+    current: Arc<LocalRootAuthority>,
     clock: Arc<dyn meta_raft::replica::TrustedReadClock>,
     provider: Arc<CryptoProvider>,
 ) -> io::Result<BootstrappingHost> {
@@ -515,7 +515,7 @@ pub async fn start_existing_root(
     mut validated: ValidatedHost,
     root_group_id: &[u8],
     actual_process_incarnation: &[u8],
-    current: Arc<CurrentRootAuthority>,
+    current: Arc<LocalRootAuthority>,
     provider: Arc<CryptoProvider>,
     clock: Arc<dyn meta_raft::replica::TrustedReadClock>,
 ) -> io::Result<RunningHost> {

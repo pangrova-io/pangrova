@@ -332,6 +332,22 @@ fn actual_original_session_open_replay_set_close_freeze_and_subject_issuer() {
         original_admission: admission.evidence().unwrap(),
         current_at: at(10),
     };
+    let authorize = |prior| {
+        crate::source::SourceAuthorization { expires_at: prior }
+            .with_subject(&current, &subject)
+            .unwrap()
+            .expires_at
+    };
+    assert_eq!(authorize(None), Some(subject.expires_at));
+    assert_eq!(authorize(Some(at(11))), Some(at(11)));
+    let expired = CurrentSubjectIssuer {
+        current_at: subject.expires_at,
+        original_admission: admission.evidence().unwrap(),
+        ..current
+    };
+    assert!((crate::source::SourceAuthorization { expires_at: None })
+        .with_subject(&expired, &subject)
+        .is_none());
     let mut issuance = command(
         SourceIntent::AttestSubject(subject.clone()),
         &subject.issuance_operation_id().unwrap(),

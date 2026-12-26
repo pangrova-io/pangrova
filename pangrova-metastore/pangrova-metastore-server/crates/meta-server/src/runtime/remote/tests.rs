@@ -178,11 +178,11 @@ async fn local_startup_rechecks_the_active_enrollment_on_each_observation() {
 #[tokio::test]
 async fn unbound_colocated_root_cannot_authorize_a_local_open() {
     use crate::{
-        authority::current::CurrentRootAuthority, authority::require_placement,
+        authority::LocalRootAuthority, authority::require_placement,
         clock::SystemReadClock,
     };
 
-    let root = CurrentRootAuthority::new(Arc::new(SystemReadClock::default()));
+    let root = LocalRootAuthority::new(Arc::new(SystemReadClock::default()));
     let error = require_placement(
         &root,
         &place(b"group", 2),

@@ -1,7 +1,12 @@
 //! Local startup checks a qualified placement independently of peer routing.
 //! The issuer owns the I/O, freshness checks and validation of the root witness.
-pub mod current;
-pub mod remote;
+mod local;
+mod remote;
+
+pub(crate) use local::transition::RootPeerTransition;
+pub use local::LocalRootAuthority;
+pub(crate) use remote::RemoteHostAuthority;
+pub use remote::{RemotePendingRootAuthority, RemoteRootAuthority};
 
 use meta_protocol::{
     root::directory::GroupDescriptor,

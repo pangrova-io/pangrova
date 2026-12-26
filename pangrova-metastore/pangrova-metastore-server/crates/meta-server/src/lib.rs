@@ -13,8 +13,8 @@ pub mod runtime;
 mod pki;
 
 #[cfg(test)]
-#[path = "../../testing/backup.rs"]
-mod backup_test;
+#[path = "../../testing/backup_observation.rs"]
+mod backup_observation;
 
 #[cfg(test)]
 mod qualification;

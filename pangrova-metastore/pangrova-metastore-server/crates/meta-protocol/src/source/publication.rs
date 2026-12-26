@@ -607,10 +607,10 @@ impl SourceAuthorityRejection{
 #[cfg(test)]
 use crate as protocol;
 #[cfg(test)]
-#[path = "../../../testing/source.rs"]
-mod fixture;
+#[path = "../../../testing/source_actor.rs"]
+mod source_actor;
 #[cfg(test)]
-pub(crate) use fixture::test_transport_actor;
+pub(crate) use source_actor::test_transport_actor;
 
 /// Decode exactly one original source/security primary snapshot row. This is
 /// structural; the sole snapshot closure must separately prove full linked

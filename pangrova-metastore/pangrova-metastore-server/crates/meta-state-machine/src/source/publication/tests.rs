@@ -1,8 +1,8 @@
 use meta_protocol as protocol;
-#[path = "../../../../testing/source.rs"]
-mod fixture;
+#[path = "../../../../testing/source_actor.rs"]
+mod source_actor;
 use super::*;
-use fixture::test_transport_actor;
+use source_actor::test_transport_actor;
 use meta_protocol::command::AnchorReceipt;
 use meta_protocol::source::acl::{
     DirectRoleAssignments, OriginalGrant, TenantAuthority, TenantMembership,

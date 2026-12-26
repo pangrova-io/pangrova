@@ -233,7 +233,7 @@ async fn exercise_listener(scenario: Scenario) {
         verified,
         command,
         b"proc-0",
-        Arc::new(CurrentRootAuthority::new(clock.clone())),
+        Arc::new(LocalRootAuthority::new(clock.clone())),
         clock.clone(),
         crypto.clone(),
     )
@@ -3289,7 +3289,7 @@ async fn exercise_listener(scenario: Scenario) {
     let restarted_config = config(dir, peer_addr, user_addr, provider_addr, provider_leaf)
         .validate()
         .unwrap();
-    let restarted_current = Arc::new(CurrentRootAuthority::new(clock.clone()));
+    let restarted_current = Arc::new(LocalRootAuthority::new(clock.clone()));
     let restarted_host = runtime::start_existing_root(
         restarted_config, GROUP, b"proc-0", restarted_current,
         crypto.clone(), clock.clone(),

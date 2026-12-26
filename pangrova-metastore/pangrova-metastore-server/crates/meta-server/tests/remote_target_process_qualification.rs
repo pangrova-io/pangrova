@@ -33,7 +33,7 @@ use meta_raft::replica::{
 };
 use meta_server::{
     config::OperatorConfig,
-    authority::current::CurrentRootAuthority,
+    authority::LocalRootAuthority,
     runtime::{self, RootStart},
     clock::SystemReadClock,
 };
@@ -64,8 +64,8 @@ use tonic::{
     Request, Response, Status,
 };
 
-#[path = "../../testing/backup.rs"]
-mod backup_test;
+#[path = "../../testing/backup_observation.rs"]
+mod backup_observation;
 #[path = "../../testing/pki.rs"]
 mod pki;
 #[path = "support/denied.rs"]
@@ -581,7 +581,7 @@ impl ProviderStub {
                 operation: Some(operation),
             })
             .await?;
-        crate::backup_test::require_observation(response.into_inner())
+        crate::backup_observation::require_observation(response.into_inner())
     }
 }
 
@@ -1513,7 +1513,7 @@ async fn three_voter_remote_target_scenario() {
         verified.clone(),
         command.clone(),
         ROOT_PROCESS,
-        Arc::new(CurrentRootAuthority::new(clock.clone())),
+        Arc::new(LocalRootAuthority::new(clock.clone())),
         clock.clone(),
         crypto.clone(),
     )

@@ -2,7 +2,7 @@
 //! No actor/transport or actual quorum ReadIndex is claimed by these tests;
 //! the existing real ReadIndex suite separately qualifies that barrier.
 use super::*;
-use crate::replica::{worker::projection::{WorkerReadSession,WorkerReadError,WorkerListLimits},read::deadline::ReadDeadline};
+use crate::replica::{worker::view::{WorkerReadSession,WorkerReadError,WorkerListLimits},read::deadline::ReadDeadline};
 use meta_protocol::watch::{self,WatchWatermark,WatchEvent};
 use crate::codec::log_from_library;
 
@@ -63,7 +63,7 @@ async fn actual_watch_replay_and_receipt_full_only_advance_applied_progress(){
 async fn actual_root_revocation_fences_worker_transport_without_retiring_lease(){
  use meta_protocol::{root::actor::{RootActorCommand,RootActorIntent,RootActorChange},
   root::directory::{self,RootActorEnrollment,ROOT_DIRECTORY_SCOPE},watch::WatchChange};
- use crate::replica::worker::projection::WorkerPoint;
+ use crate::replica::worker::view::WorkerPoint;
  use sha2::{Digest,Sha256};
  let mut f=Fixture::new(16);let id=worker("revoked-worker",1);let next=worker("revoked-worker",2);
  f.qualified_pools.insert(id.incarnation_id.clone(),"gpu".into());

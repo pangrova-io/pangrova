@@ -16,6 +16,24 @@ fn t(epoch_second: i64) -> InstantValue {
         nano: 0,
     }
 }
+fn execution_anchor(expires_at: InstantValue) -> AnchorState {
+    AnchorState {
+        anchor: meta_protocol::command::AnchorReceipt {
+            execution_id: "query".into(),
+            owner_id: "owner".into(),
+            owner_incarnation: "inc".into(),
+            fencing_token: 3,
+            acquired_at: t(1),
+            expires_at,
+        },
+        version: 4,
+        recovery_drain_state: 0,
+        coordinator_work_token: None,
+        coordinator_work_identity: None,
+        coordinator_work_exited: false,
+        quality_parent: None,
+    }
+}
 #[test]
 fn actual_source_global_execution_anchor_requires_exact_owner_index_never_target_scope() {
     let root =
@@ -48,22 +66,7 @@ fn actual_source_global_execution_anchor_requires_exact_owner_index_never_target
             nodes: vec![(1, "node:1".into())],
         },
     };
-    let anchor = AnchorState {
-        anchor: meta_protocol::command::AnchorReceipt {
-            execution_id: "query".into(),
-            owner_id: "owner".into(),
-            owner_incarnation: "inc".into(),
-            fencing_token: 3,
-            acquired_at: t(1),
-            expires_at: t(100),
-        },
-        version: 4,
-        recovery_drain_state: 0,
-        coordinator_work_token: None,
-        coordinator_work_identity: None,
-        coordinator_work_exited: false,
-        quality_parent: None,
-    };
+    let anchor = execution_anchor(t(100));
     let check = |id, owner, inc, fence| {
         let view = db.read_view().unwrap();
         let mut selected = Selected {
@@ -537,7 +540,7 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
         },
     };
     let intent = QueryJournalIntent::Reserve(QueryJournalDraft {
-        owner,
+        owner: owner.clone(),
         subject: sql::SqlOwner {
             tenant: "tenant".into(),
             principal: "owner".into(),
@@ -721,6 +724,46 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
     let mut wrong = membership.clone();
     wrong.membership.nodes[0].1 = "other:1".into();
     assert!(!check(t(3), wrong));
+    // A draining member can still serve an existing execution. Either lease
+    // cuts off the selected authorization, including at the exact boundary.
+    let mut draining = cell.clone();
+    draining.member = coordinator::begin_drain(&cell.member, &cell.member.fence, t(3)).unwrap();
+    let authorize = |now| {
+        let view = db.read_view().unwrap();
+        Selected::at_prior(&view, 1, prior_id, membership.clone(), selected_limits)
+            .ddl_authorization(&owner, &target, now)
+            .unwrap()
+    };
+    let key = state::authoritative_anchor_key(1, "query").unwrap();
+    let index = state::authoritative_owner_index_key(1, "owner", "inc", "query").unwrap();
+    for (revision, member, anchor_expiry, expected) in
+        [(7, &cell, t(9), t(9)), (8, &draining, t(60), t(31))]
+    {
+        let mut anchor = execution_anchor(anchor_expiry);
+        anchor.version = revision as i64;
+        let owner_index = state::OwnerIndex {
+            token: owner.fence,
+            version: anchor.version,
+        };
+        let mut b = AtomicBatch::new(limits);
+        b.put(
+            Family::State,
+            &coordinator::member_key(1, "owner").unwrap(),
+            &member.encode(revision).unwrap(),
+        )
+        .unwrap();
+        b.put(Family::State, &key, &anchor.encode(revision).unwrap())
+            .unwrap();
+        b.put(
+            Family::Auxiliary,
+            &index,
+            &owner_index.encode(revision).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+        assert_eq!(authorize(t(3)).unwrap().expires_at, Some(expected));
+        assert!(authorize(expected).is_none());
+    }
     let mut b = AtomicBatch::new(limits);
     b.put(
         Family::State,
@@ -800,6 +843,125 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
     drop(db);
     std::fs::remove_dir_all(root).unwrap();
 }
+#[test]
+fn source_worker_authorization_stops_at_lease_expiry_for_issue_and_finish() {
+    use meta_protocol::{
+        object::ObjectProvider,
+        source::input::FrameProviderPolicy,
+        worker::{WorkerFence, WorkerIdentity, WorkerLifecycle, WorkerRegistration},
+    };
+    use sha2::{Digest, Sha256};
+
+    let route = |scope: &[u8]| MetaScopeRoute {
+        cluster_incarnation: b"cluster".to_vec(),
+        group_id: b"group".to_vec(),
+        scope_id: scope.to_vec(),
+        owner_epoch: 1,
+        directory_revision: 1,
+        authority_epoch: 2,
+    };
+    let source = route(SECURITY_SOURCE_PUBLICATION_SCOPE);
+    let identity = WorkerIdentity {
+        worker_id: "worker".into(),
+        admission_domain_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
+        incarnation_id: "12345678-89ab-cdef-0123-456789abcdef".into(),
+    };
+    let worker = StageWorker {
+        fence: WorkerFence {
+            identity: identity.clone(),
+            generation: 1,
+            token: 2,
+        },
+        certificate_sha256: [3; 32],
+        enrollment_revision: 3,
+        registration_revision: 5,
+    };
+    let enrollment = RootActorEnrollment {
+        qualified_worker_pool_id: None,
+        cluster_incarnation: source.cluster_incarnation.clone(),
+        certificate_sha256: worker.certificate_sha256,
+        role: RootActorRole::Worker,
+        logical_id: identity.worker_id.clone(),
+        process_incarnation: identity.incarnation_id.clone(),
+        worker_admission_domain_id: Some(identity.admission_domain_id.clone()),
+        root_authority_epoch: 2,
+        registry_authority_epoch: 2,
+        active: true,
+        allowed_scopes: vec![WORKER_REGISTRY_SCOPE.to_vec()],
+    };
+    let member = WorkerMember {
+        qualified_worker_pool_id: None,
+        registration: WorkerRegistration {
+            identity,
+            host: "worker".into(),
+            http_port: 1,
+            transport_port: 2,
+            protocol_version: 2,
+            rack_id: None,
+            data_locality: vec![],
+            result_port: 3,
+            capability_inventory: vec![1, 2, 3],
+            copy_tls_port: 4,
+            shuffle: None,
+            cdc_ingest_supported: false,
+            stage: None,
+        },
+        fence: worker.fence.clone(),
+        lifecycle: WorkerLifecycle::Ready,
+        registered_at: t(1),
+        expires_at: t(8),
+        revision: 6,
+        registration_revision: worker.registration_revision,
+    };
+    let stable = [17; 32];
+    let qualification = SignedSourceQualification {
+        stable_scope_sha256: stable,
+        acceptance_sha256: [18; 32],
+        inventory_sha256: Sha256::digest(&member.registration.capability_inventory).into(),
+        retirement_enabled: true,
+        frame_provider: FrameProviderPolicy {
+            provider: ObjectProvider::S3,
+            scope_sha256: [30; 32],
+            key_prefix: "private/original-frames".into(),
+            purpose_mask: 15,
+        },
+        frame_authority_sha256: [19; 32],
+    };
+    let (registration, mut lease) = member.split_records().unwrap();
+    let mut selected = OwnedStageWorker {
+        root: route(ROOT_DIRECTORY_SCOPE),
+        registry: route(WORKER_REGISTRY_SCOPE),
+        enrollment_revision: worker.enrollment_revision,
+        enrollment,
+        member: WorkerMember::join_records(registration.clone(), lease.clone()).unwrap(),
+        qualification,
+    };
+    let authorize = |selected: &OwnedStageWorker, now, issuing, prior| {
+        SourceAuthorization {
+            expires_at: Some(prior),
+        }
+        .with_worker(selected.current(&source, now), &worker, stable, issuing)
+    };
+    assert_eq!(
+        authorize(&selected, t(3), true, t(31)).unwrap().expires_at,
+        Some(t(8))
+    );
+    assert_eq!(
+        authorize(&selected, t(3), true, t(6)).unwrap().expires_at,
+        Some(t(6))
+    );
+    assert!(authorize(&selected, t(8), true, t(31)).is_none());
+    lease.lifecycle = WorkerLifecycle::Draining;
+    lease.revision += 1;
+    selected.member = WorkerMember::join_records(registration, lease).unwrap();
+    assert!(authorize(&selected, t(3), true, t(31)).is_none());
+    assert_eq!(
+        authorize(&selected, t(3), false, t(31)).unwrap().expires_at,
+        Some(t(8))
+    );
+    assert!(authorize(&selected, t(8), false, t(31)).is_none());
+}
+
 #[test]
 fn original_task_selection_preflight_fails_closed_without_exact_current_source_state() {
     use meta_protocol::{

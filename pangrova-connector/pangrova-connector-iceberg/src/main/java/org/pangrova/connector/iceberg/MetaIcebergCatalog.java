@@ -323,7 +323,8 @@ final class MetaIcebergCatalog extends BaseMetastoreCatalog implements SupportsN
             }
             case CONFLICT -> throw new CommitFailedException(
                     "Managed Meta catalog compare-and-set conflict during %s", action);
-            case DENIED -> throw new NotAuthorizedException("Managed Meta catalog denied %s (%s)", action, receipt.detail());
+            case DENIED -> throw new NotAuthorizedException(
+                    "Managed Meta catalog denied %s (%s)", action, receipt.detail());
             case UNAVAILABLE, UNKNOWN -> throw new ServiceUnavailableException(
                     "Managed Meta catalog authority unavailable during %s (%s)", action, receipt.detail());
             default -> throw new IllegalStateException("Unknown managed Meta catalog mutation outcome");

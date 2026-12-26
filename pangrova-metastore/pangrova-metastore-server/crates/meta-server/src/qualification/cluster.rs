@@ -2,7 +2,7 @@
 //! pinned mTLS peer listeners. No provider enrollment/backup is fabricated:
 //! the test stops at Ready, restarts every node without signed input, proves
 //! a new root quorum and confirms the unreleased floor remains unavailable.
-use crate::{config::OperatorConfig,authority::current::CurrentRootAuthority,runtime::{self,RootStart,RunningHost},clock::SystemReadClock};
+use crate::{config::OperatorConfig,authority::LocalRootAuthority,runtime::{self,RootStart,RunningHost},clock::SystemReadClock};
 use meta_protocol::{root::bootstrap::{RootBootstrapManifest,VerifiedRootBootstrap},command::InstantValue,object::ObjectProvider,
  receipt::archive::transfer::ArchiveNamespace,root::directory::{DirectoryBudget,GroupDescriptor,ReplicaNode,RootActorEnrollment,RootActorRole,ROOT_DIRECTORY_SCOPE},
  root::genesis::{RootGenesisBody,RootGenesisCommand},state::{GroupPlacementIdentity,ReceiptBudget},storage::PersistedLogId};
@@ -108,24 +108,24 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
  let mut insufficient=config(dir,0,addrs[0],addrs[3],provider,provider_cert).validate().unwrap();
  insufficient.groups[0].storage.snapshot.max_value_bytes=1024*1024;
  let denied=runtime::start_root(insufficient,RootStart::Fresh,verified.clone(),command.clone(),b"process-0",
-  Arc::new(CurrentRootAuthority::new(clock.clone())),clock.clone(),crypto.clone()).await;
+  Arc::new(LocalRootAuthority::new(clock.clone())),clock.clone(),crypto.clone()).await;
  match denied{Err(e)=>assert_eq!(e.to_string(),"local physical snapshot cannot cover original backup/floor authority"),Ok(_)=>panic!("undersized local root snapshot unexpectedly started")}
  assert!(!dir.join("node-0").join("group-zero").exists());
- let first_authority=Arc::new(CurrentRootAuthority::new(clock.clone()));
+ let first_authority=Arc::new(LocalRootAuthority::new(clock.clone()));
  let mut starts=tokio::task::JoinSet::new();
  for n in 0..3u64{let c=config(dir,n,addrs[n as usize],addrs[3+n as usize],provider,provider_cert).validate().unwrap();let v=verified.clone();let cmd=command.clone();let crypto=crypto.clone();let clock=clock.clone();
-  let authority=if n==0{first_authority.clone()}else{Arc::new(CurrentRootAuthority::new(clock.clone()))};
+  let authority=if n==0{first_authority.clone()}else{Arc::new(LocalRootAuthority::new(clock.clone()))};
   starts.spawn(async move{runtime::start_root(c,RootStart::Fresh,v,cmd,format!("process-{n}").as_bytes(),authority,clock,crypto).await});
  }
  let mut boots=Vec::new();while let Some(r)=starts.join_next().await{boots.push(r.unwrap().unwrap());}
  // A valid signed roster alone cannot admit traffic before its physical
  // owner and durable marker have been bound to this exact transition,
  // even if the supplied resolver is already bound by a different one.
- for authority in [Arc::new(CurrentRootAuthority::new(clock.clone())), first_authority.clone()] {
+ for authority in [Arc::new(LocalRootAuthority::new(clock.clone())), first_authority.clone()] {
   use meta_service::peer::{CommittedPeerResolver, PeerEndpointResolver};
   let local = &descriptor.replica_nodes[0];
   let peer = &descriptor.replica_nodes[1];
-  let unbound = crate::authority::current::transition::RootPeerTransition::new(
+  let unbound = crate::authority::RootPeerTransition::new(
       verified.clone(), local.placement.clone(), local.peer_certificate_sha256,
       &local.process_incarnation, authority, clock.clone(),
   ).unwrap();
@@ -159,7 +159,7 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
  // as Ready. Same original files are then reopened only by explicit signed
  // pending recovery using the still-current original enrollment.
  let denied=config(dir,0,addrs[0],addrs[3],provider,provider_cert).validate().unwrap();
- match runtime::start_existing_root(denied,b"root",b"process-0",Arc::new(CurrentRootAuthority::new(clock.clone())),crypto.clone(),clock.clone()).await{
+ match runtime::start_existing_root(denied,b"root",b"process-0",Arc::new(LocalRootAuthority::new(clock.clone())),crypto.clone(),clock.clone()).await{
   Err(e)=>assert_eq!(e.to_string(),"initial root all-voter readiness pending"),Ok(_)=>panic!("ordinary startup incorrectly accepted pending root")};
  // A process-local authority is one-use. Rebinding it fails after the actual
  // Raft owner starts. The unused proposal handles must release that owner
@@ -174,7 +174,7 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
  }
  let mut resumes=tokio::task::JoinSet::new();
  for n in 0..3u64{let c=config(dir,n,addrs[n as usize],addrs[3+n as usize],provider,provider_cert).validate().unwrap();let v=verified.clone();let cmd=command.clone();let crypto=crypto.clone();let clock=clock.clone();
-  resumes.spawn(async move{runtime::start_root(c,RootStart::ResumePending,v,cmd,format!("process-{n}").as_bytes(),Arc::new(CurrentRootAuthority::new(clock.clone())),clock,crypto).await});
+  resumes.spawn(async move{runtime::start_root(c,RootStart::ResumePending,v,cmd,format!("process-{n}").as_bytes(),Arc::new(LocalRootAuthority::new(clock.clone())),clock,crypto).await});
  }
  let mut boots=Vec::new();while let Some(r)=resumes.join_next().await{boots.push(r.unwrap().unwrap());}
  let mut ready=tokio::task::JoinSet::new();
@@ -196,7 +196,7 @@ async fn actual_signed_three_root_voters_ready_restart_before_release(){
  let mut reopened=tokio::task::JoinSet::new();
  let mut authorities=Vec::new();
  for n in 0..3u64{let c=config(dir,n,addrs[n as usize],addrs[3+n as usize],provider,provider_cert).validate().unwrap();let clock=clock.clone();let crypto=crypto.clone();
-  let authority=Arc::new(CurrentRootAuthority::new(clock.clone()));authorities.push(authority.clone());
+  let authority=Arc::new(LocalRootAuthority::new(clock.clone()));authorities.push(authority.clone());
   reopened.spawn(async move{runtime::start_existing_root(c,b"root",format!("process-{n}").as_bytes(),authority,crypto,clock).await});
  }
  let mut hosts=Vec::new();while let Some(r)=reopened.join_next().await{hosts.push(r.unwrap().unwrap());}

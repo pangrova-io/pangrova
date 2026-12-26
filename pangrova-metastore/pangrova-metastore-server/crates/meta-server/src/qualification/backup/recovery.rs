@@ -149,7 +149,7 @@ async fn actual_root_backup_provider_reverse_authority_and_restart_recovery_inne
         verified,
         command,
         b"root-proc",
-        Arc::new(CurrentRootAuthority::new(clock.clone())),
+        Arc::new(LocalRootAuthority::new(clock.clone())),
         clock.clone(),
         crypto.clone(),
     )
@@ -562,7 +562,7 @@ async fn actual_root_backup_completed_state_restart_before_release_inner() {
         verified,
         command,
         b"root-proc",
-        Arc::new(CurrentRootAuthority::new(clock.clone())),
+        Arc::new(LocalRootAuthority::new(clock.clone())),
         clock.clone(),
         crypto.clone(),
     )

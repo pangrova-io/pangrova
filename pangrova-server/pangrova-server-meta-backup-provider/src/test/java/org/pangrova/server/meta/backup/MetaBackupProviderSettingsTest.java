@@ -15,7 +15,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class MetaBackupProviderSettingsTest {
-    @Test void explicitOriginalRouteAndBoundedPrivateSpoolOnly(@TempDir Path directory) throws Exception {
+    @Test void explicitOriginalRouteAndBoundedPrivateSpoolOnly(@TempDir Path temp) throws Exception {
+        Path directory = temp.toRealPath();
         var settings = input(directory);
         String digest = MetaBackupProviderSettings.inspectScope(PangrovaConfiguration.fromYaml(settings));
         settings.put("meta.backup-provider.storage.scope-sha256", digest);
@@ -54,8 +55,21 @@ class MetaBackupProviderSettingsTest {
         assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.requirePrivateFile(secret));
     }
 
+    @Test void rejectsDirectoryBelowSymlinkedAncestor(@TempDir Path temp) throws Exception {
+        Path directory = temp.toRealPath();
+        var settings = input(directory);
+        settings.put("meta.backup-provider.storage.scope-sha256",
+                MetaBackupProviderSettings.inspectScope(PangrovaConfiguration.fromYaml(settings)));
+        MetaBackupProviderSettings.from(PangrovaConfiguration.fromYaml(settings));
+        var alias = Files.createSymbolicLink(directory.resolve("alias"), directory);
+        Path aliasedReady = alias.resolve("ready");
+        assertTrue(Files.isSameFile(aliasedReady, directory.resolve("ready")));
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                changed(settings, "meta.backup-provider.enrollment-ready-directory", aliasedReady.toString())));
+    }
+
     @Test void capturedWitnessBudgetDoesNotRaiseOriginalObjectCap(@TempDir Path directory) throws Exception {
-        var values = input(directory);
+        var values = input(directory.toRealPath());
         values.put("meta.backup-provider.storage.scope-sha256",
                 MetaBackupProviderSettings.inspectScope(PangrovaConfiguration.fromYaml(values)));
         values.put("meta.backup-provider.max-object-bytes", "8388608");
@@ -86,7 +100,7 @@ class MetaBackupProviderSettingsTest {
     }
 
     @Test void capturedRoutesRequireExplicitUniqueExactReadScopes(@TempDir Path directory) throws Exception {
-        var values = input(directory);
+        var values = input(directory.toRealPath());
         String primary = MetaBackupProviderSettings.inspectScope(PangrovaConfiguration.fromYaml(values));
         values.put("meta.backup-provider.storage.scope-sha256", primary);
         var missing = new HashMap<>(values);

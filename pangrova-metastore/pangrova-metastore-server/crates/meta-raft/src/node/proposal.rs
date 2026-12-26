@@ -81,7 +81,14 @@ impl RunningGroup {
                 TypedCommand::SourceAuthority(c)
                     if matches!(
                         c.intent,
-                        SourceIntent::ManagedIcebergCatalog(_)
+                        SourceIntent::AttestSubject(_)
+                            | SourceIntent::Accept(_)
+                            | SourceIntent::Prepare(_)
+                            | SourceIntent::Stage(_)
+                            | SourceIntent::Task(_)
+                            | SourceIntent::TaskFrame(_)
+                            | SourceIntent::RevokeInsertRestrict(_)
+                            | SourceIntent::ManagedIcebergCatalog(_)
                             | SourceIntent::FileSpace(_)
                             | SourceIntent::StorageProfile(_)
                     ) =>

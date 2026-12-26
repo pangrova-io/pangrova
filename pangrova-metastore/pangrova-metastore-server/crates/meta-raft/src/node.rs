@@ -80,7 +80,7 @@ pub struct PreparedGroup {
     receiver: SnapshotReceiver,
     limits: PeerTransportLimits,
     membership: meta_protocol::storage::PersistedStoredMembership,
-    state: crate::replica::StartupStateReader,
+    state: crate::replica::LocalReplicaReader,
 }
 pub struct RunningGroup {
     activity: Arc<metrics::Activity>,
@@ -93,7 +93,7 @@ pub struct RunningGroup {
     guard: PeerFrameGuard,
     receiver: SnapshotReceiver,
     limits: PeerTransportLimits,
-    state: crate::replica::StartupStateReader,
+    state: crate::replica::LocalReplicaReader,
 }
 /// Only exact authorized existing membership can produce a running owner.
 pub struct AuthorizedExistingGroup(PreparedGroup);
@@ -140,7 +140,7 @@ impl PreparedGroup{
         log.verify_placement(placement).await?;
         log.verify_startup_state(&state).await?;
         log.arm_live(&state,horizon,recovery).await?;
-        let log_read=log.startup_reader();let state_read=state.startup_reader();
+        let log_read=log.reader();let state_read=state.local_reader();
         // Actual upstream recovers once here but starts no election/task.
         let raft=Raft::build(placement.node_id,config,network,log,state).await.map_err(err)?;
         let startup=log_read.verify_startup_state(&state_read).await?;

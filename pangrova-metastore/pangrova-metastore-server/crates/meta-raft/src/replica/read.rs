@@ -5,11 +5,11 @@ mod clock;
 pub mod deadline;
 mod diagnostics;
 mod scope;
-mod startup;
+mod local;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use startup::StartupStateReader;
+pub(crate) use local::LocalReplicaReader;
 
 pub(super) use barrier::{with_verified_view, PinnedResult};
 pub use clock::{check_publication, ReadPublication, TrustedReadClock};

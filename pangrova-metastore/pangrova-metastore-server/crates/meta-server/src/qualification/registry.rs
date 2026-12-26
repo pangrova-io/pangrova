@@ -30,7 +30,7 @@ use super::{
 };
 use crate::pki::{self, issue_cert as cert, sign_ed25519, signer_key};
 use crate::{
-    authority::current::CurrentRootAuthority,
+    authority::LocalRootAuthority,
     clock::SystemReadClock,
     config::OperatorConfig,
     runtime::{self, RootStart},
@@ -584,7 +584,7 @@ impl ProviderStub {
                 operation: Some(operation),
             })
             .await?;
-        crate::backup_test::require_observation(response.into_inner())
+        crate::backup_observation::require_observation(response.into_inner())
     }
 }
 

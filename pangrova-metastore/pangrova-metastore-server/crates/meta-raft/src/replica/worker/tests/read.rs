@@ -4,7 +4,7 @@ use super::*;
 /// these known committed log identities deliberately do not fake consensus.
 #[tokio::test]
 async fn actual_worker_fixed_revision_list_does_not_mix_later_registry_write(){
- use crate::replica::{worker::projection::{WorkerReadSession,WorkerReadError,WorkerListLimits,WorkerPoint},read::deadline::ReadDeadline};
+ use crate::replica::{worker::view::{WorkerReadSession,WorkerReadError,WorkerListLimits,WorkerPoint},read::deadline::ReadDeadline};
  use crate::codec::log_from_library;
  let mut f=Fixture::new(16);let a=worker("worker-a",1);let b=worker("worker-b",2);let c=worker("worker-c",3);
  let(db,mut sm)=f.create(&[a.clone(),b.clone(),c.clone()],8).await;
@@ -57,7 +57,7 @@ async fn actual_worker_fixed_revision_list_does_not_mix_later_registry_write(){
 
 #[tokio::test]
 async fn actual_worker_point_and_list_never_translate_missing_lease_into_absence(){
- use crate::replica::{worker::projection::{WorkerReadSession,WorkerReadError,WorkerListLimits},read::deadline::ReadDeadline};
+ use crate::replica::{worker::view::{WorkerReadSession,WorkerReadError,WorkerListLimits},read::deadline::ReadDeadline};
  use crate::codec::log_from_library;
  use meta_storage::AtomicBatch;
  let mut f=Fixture::new(8);let id=worker("worker-pair",1);let(db,mut sm)=f.create(&[id.clone()],8).await;
@@ -77,7 +77,7 @@ async fn actual_worker_point_and_list_never_translate_missing_lease_into_absence
 
 #[tokio::test]
 async fn actual_worker_future_registration_is_never_ready_in_a_pinned_read(){
- use crate::replica::{worker::projection::{WorkerReadSession,WorkerReadError,WorkerListLimits},read::deadline::ReadDeadline};
+ use crate::replica::{worker::view::{WorkerReadSession,WorkerReadError,WorkerListLimits},read::deadline::ReadDeadline};
  use crate::codec::log_from_library;
  use meta_storage::AtomicBatch;
  let mut f=Fixture::new(8);let id=worker("worker-future",1);let(db,mut sm)=f.create(&[id.clone()],8).await;
@@ -105,7 +105,7 @@ async fn actual_worker_future_registration_is_never_ready_in_a_pinned_read(){
 async fn actual_worker_list_checks_each_process_and_reloads_directory_on_new_pin() {
     use crate::replica::{
         read::deadline::ReadDeadline,
-        worker::projection::{WorkerListLimits, WorkerReadError, WorkerReadSession},
+        worker::view::{WorkerListLimits, WorkerReadError, WorkerReadSession},
     };
     use crate::codec::log_from_library;
     use meta_protocol::root::directory::{self, RootActorProcess};

@@ -11,7 +11,7 @@
 //! The environment is a single host with three real production runtime
 //! instances (distinct stores and TLS leaves, not OS processes).
 use crate::{
-    authority::current::CurrentRootAuthority,
+    authority::LocalRootAuthority,
     config::OperatorConfig,
     runtime::{self, RootStart},
 };
@@ -633,7 +633,7 @@ async fn start_bootstrap_root_node(
         verified,
         command,
         process,
-        Arc::new(CurrentRootAuthority::new(clock.clone())),
+        Arc::new(LocalRootAuthority::new(clock.clone())),
         clock,
         crypto,
     ).await
@@ -658,7 +658,7 @@ async fn start_existing_serving_node(
         validated,
         ROOT_GROUP,
         process,
-        Arc::new(CurrentRootAuthority::new(clock.clone())),
+        Arc::new(LocalRootAuthority::new(clock.clone())),
         crypto.clone(),
         clock.clone(),
     ).await?;

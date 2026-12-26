@@ -451,12 +451,12 @@ impl RaftLogStore<crate::codec::MetaConfig,CanonicalLogCodec> {
     /// Local exclusive pre-Raft verification before any RPC and election.
     pub async fn verify_startup_state(&mut self,state:&crate::replica::RaftReplica)
         ->io::Result<StartupRelation>{
-        self.startup_reader().verify_startup_state(&state.startup_reader()).await
+        self.reader().verify_startup_state(&state.local_reader()).await
     }
     pub(crate) fn peer_guard(&self,horizon:crate::live_horizon::LiveHorizon,config:&openraft::Config)->io::Result<crate::peer::PeerFrameGuard>{
         crate::peer::PeerFrameGuard::new(horizon,self.0.codec,self.0.limits,config)
     }
-    pub(crate) fn startup_reader(&self)->LogStoreReader<crate::codec::MetaConfig,CanonicalLogCodec>{
+    pub(crate) fn reader(&self)->LogStoreReader<crate::codec::MetaConfig,CanonicalLogCodec>{
         LogStoreReader(Self(self.0.clone()))
     }
     pub(crate) async fn verify_placement(&self,placement:&meta_protocol::state::GroupPlacementIdentity)->io::Result<()>{

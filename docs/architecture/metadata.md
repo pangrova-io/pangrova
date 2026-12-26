@@ -37,7 +37,8 @@ The host hands recovered groups to `meta-service`. Each service builds its
 own transport through `into_server()` and applies its wire limits before
 decoding a request. The host owns listener capacity and shutdown order.
 Only the reverse backup authority stays available during maintenance drain.
-RPC handlers reach metadata through typed operations on `RunningGroup`.
+RPC handlers reach metadata through typed operations on
+`meta_raft::node::RunningGroup`.
 The service depends on `meta-protocol` and `meta-raft`. It has no direct
 dependency on RocksDB, `meta-storage` or `meta-state-machine`.
 
@@ -45,10 +46,19 @@ Within `meta-raft`, `node` owns group lifecycle, peer ingress and the
 proposal queue. `log_store` implements the OpenRaft log reader and writer.
 It persists votes and commit markers, checks log ordering and bounds
 purging by the durable recovery floor. `replica::RaftReplica` implements
-`RaftStateMachine`. It serializes application with snapshot installation,
-tracks the applied position and establishes linearizable reads.
+`openraft::storage::RaftStateMachine`. It serializes application with
+snapshot installation, tracks the applied position and establishes linearizable reads.
 The log and replica share a physical group. Only `meta-storage` opens
 RocksDB and manages WAL files, atomic batches and snapshot artifacts.
+The replica's private local reader supplies startup, admission and retention
+facts. Client reads still require a quorum barrier.
+
+The host exposes local and remote root authorities through
+`meta_server::authority`. The local implementation reads the committed root
+on this host. The remote implementation obtains a directory witness from a
+root service. Both authorize opening a local group separately from resolving
+a peer address. A pending bootstrap roster grants no right to open an active
+group.
 
 Protocol, storage, state-machine, Raft and the operator command line share
 the private `meta-common` library. Each caller chooses the bytes and enforces its own
@@ -488,6 +498,22 @@ partition count (1 through 256). Registration checks the length and SHA-256
 of both immutable references against the original task and write binding.
 These limits apply to the task selector. They do not change historical
 receipt decoding.
+
+The original task registration RPC checks the canonical three frames, the
+selector and the immutable references before proposing a registration.
+Only this RPC can submit a registration. The generic task mutation accepts
+plan freeze, issue, finish and election. The Raft replica derives registration
+from the selected plan and uses the same authorization, receipt and archive
+checks as ordinary source mutations. If a cold lookup is necessary, the
+second selection must produce the original intent digest. A new lookup
+cannot extend the original request deadline.
+
+For source acceptance, preparation, staging, task operations and INSERT
+revocation, the authorization ends at the earliest expiry of the evidence
+required by that action. This can include the Coordinator lease,
+execution anchor, Worker lease and subject credentials. The service checks
+this bound again after encoding the registration reply. An expired reply
+returns `Unavailable` and leaves the original outcome to be resolved.
 
 The Java issuer, catalog, publication and file registry clients share the
 generated `SourceAuthorityService.MutateSourceAuthority` method. Each client enforces

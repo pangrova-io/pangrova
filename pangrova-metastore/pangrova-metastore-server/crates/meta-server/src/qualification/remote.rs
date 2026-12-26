@@ -6,7 +6,7 @@
 //! negative denied paths.
 use crate::{
     config::OperatorConfig,
-    authority::current::CurrentRootAuthority,
+    authority::LocalRootAuthority,
     runtime::{self, RootStart, TargetStart},
 };
 use meta_protocol::{
@@ -323,7 +323,7 @@ impl ProviderStub {
                 operation: Some(operation),
             })
             .await?;
-        crate::backup_test::require_observation(response.into_inner())
+        crate::backup_observation::require_observation(response.into_inner())
     }
 }
 
@@ -756,7 +756,7 @@ async fn actual_remote_host_scenario_inner(voter_count: usize) {
         verified,
         command,
         b"root-proc",
-        Arc::new(CurrentRootAuthority::new(clock.clone())),
+        Arc::new(LocalRootAuthority::new(clock.clone())),
         clock.clone(),
         crypto.clone(),
     )

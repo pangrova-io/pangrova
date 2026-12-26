@@ -298,6 +298,18 @@ impl<'a, 'b> Selected<'a, 'b> {
             CoordinatorPurpose::ExistingExecutionRead,
         )
     }
+    pub(super) fn ddl_authorization(
+        &mut self,
+        expected: &published::DdlExecutionOwner,
+        target: &MetaScopeRoute,
+        clock: meta_protocol::command::InstantValue,
+    ) -> io::Result<Option<SourceAuthorization>> {
+        Ok(self
+            .ddl_owner(expected, target, clock)?
+            .map(|owner| SourceAuthorization {
+                expires_at: Some(owner.member_expires_at.min(owner.anchor.anchor.expires_at)),
+            }))
+    }
     pub(super) fn ddl_owner_purpose(
         &mut self,
         expected: &published::DdlExecutionOwner,

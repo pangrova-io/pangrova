@@ -13,10 +13,11 @@ fn err(s: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
 }
 
-/// Retains only a private same-owner startup progress capability across Raft::build.
+/// Reads local replica facts for startup, admission and receipt retention.
+/// These facts do not authorize a client read or replace a quorum barrier.
 #[derive(Clone)]
-pub(crate) struct StartupStateReader(ApplyCore);
-impl StartupStateReader {
+pub(crate) struct LocalReplicaReader(ApplyCore);
+impl LocalReplicaReader {
     pub(crate) async fn receipt_provider_authority(
         &self,
         expected: GroupDb,
@@ -465,7 +466,7 @@ impl StartupStateReader {
 }
 
 impl RaftReplica {
-    pub(crate) fn startup_reader(&self) -> StartupStateReader {
-        StartupStateReader(self.current_read_core())
+    pub(crate) fn local_reader(&self) -> LocalReplicaReader {
+        LocalReplicaReader(self.current_read_core())
     }
 }

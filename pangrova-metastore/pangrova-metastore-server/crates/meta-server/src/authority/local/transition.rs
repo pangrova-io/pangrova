@@ -1,7 +1,7 @@
 //! One-way initial signed root peer authorization to the actual local
 //! committed directory. No fresh root quorum is required for its own election.
 //! No fallback to the initial signature after the exact durable marker consumes.
-use super::CurrentRootAuthority;
+use super::LocalRootAuthority;
 use meta_protocol::{root::bootstrap::VerifiedRootBootstrap, state::GroupPlacementIdentity};
 use meta_raft::{
     node::{RootBootstrapStatus, RunningGroup},
@@ -29,7 +29,7 @@ pub(crate) struct RootPeerTransition {
     verified: Arc<VerifiedRootBootstrap>,
     local: GroupPlacementIdentity,
     local_leaf: [u8; 32],
-    current: Arc<CurrentRootAuthority>,
+    current: Arc<LocalRootAuthority>,
     bound: OnceLock<()>,
     clock: Arc<dyn TrustedReadClock>,
 }
@@ -39,7 +39,7 @@ impl RootPeerTransition {
         local: GroupPlacementIdentity,
         local_leaf: [u8; 32],
         actual_process_incarnation: &[u8],
-        current: Arc<CurrentRootAuthority>,
+        current: Arc<LocalRootAuthority>,
         clock: Arc<dyn TrustedReadClock>,
     ) -> io::Result<Self> {
         verified
@@ -70,7 +70,7 @@ impl RootPeerTransition {
         self.current.bind_local_root(group)?;
         self.bound.set(()).map_err(|_| denied())
     }
-    async fn committed(&self) -> io::Result<Option<&CurrentRootAuthority>> {
+    async fn committed(&self) -> io::Result<Option<&LocalRootAuthority>> {
         self.bound.get().ok_or_else(denied)?;
         let current = &self.current;
         let group = current.root().map_err(|_| denied())?;

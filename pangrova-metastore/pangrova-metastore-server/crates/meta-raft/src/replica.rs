@@ -67,7 +67,7 @@ pub(crate) mod task {
 pub(crate) mod worker {
     pub(crate) mod mutation;
     pub(crate) mod peer;
-    pub(super) mod projection;
+    pub(super) mod view;
     pub(crate) mod registry;
     pub(crate) mod telemetry;
     #[cfg(test)]
@@ -81,7 +81,7 @@ pub use archive::authority::{
     RootRecoveryAuthority, SnapshotInstallAuthority,
 };
 pub use meta_state_machine::ApplyLimits;
-pub(crate) use read::StartupStateReader;
+pub(crate) use read::LocalReplicaReader;
 #[cfg(test)]
 pub(crate) use snapshot::qualification_grant_batch_bytes;
 pub(crate) use snapshot::{physical_identity, SnapshotReceive, SnapshotReceiver};
@@ -159,7 +159,7 @@ pub use worker::mutation::WorkerOperationStatus;
 pub use worker::peer::{
     WorkerPeerIdentityObservation, WorkerPrivatePeerRequest, WorkerTelemetryRequest,
 };
-pub use worker::projection::{
+pub use worker::view::{
     WorkerListLimits, WorkerObservation, WorkerPage, WorkerPoint, WorkerReadRevision,
     WorkerWatchPage,
 };

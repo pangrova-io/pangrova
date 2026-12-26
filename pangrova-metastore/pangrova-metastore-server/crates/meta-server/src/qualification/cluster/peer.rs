@@ -2,7 +2,7 @@
 //! No new entry, candidate term, commit index or selected snapshot is proposed.
 mod snapshot;
 
-use super::{mtls_channel, runtime, CurrentRootAuthority, PersistedLogId, RunningHost};
+use super::{mtls_channel, runtime, LocalRootAuthority, PersistedLogId, RunningHost};
 use crate::config::ValidatedHost;
 use meta_protocol::{rpc as wire, storage::PersistedStoredMembership};
 use meta_raft::{
@@ -69,10 +69,10 @@ fn requests(group: &RunningGroup, name: &str) -> u64 {
 // physical log guard and pinned HTTPS endpoint as the reopened voter.
 async fn connect(
     settings: ValidatedHost,
-    authority: Arc<CurrentRootAuthority>,
+    authority: Arc<LocalRootAuthority>,
     target: u64,
     address: &str,
-) -> PeerConnection<Arc<CurrentRootAuthority>> {
+) -> PeerConnection<Arc<LocalRootAuthority>> {
     let group = &settings.groups[0];
     let tls = runtime::trust(settings.tls).unwrap();
     let crypto = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -112,7 +112,7 @@ async fn connect(
 }
 
 async fn exercise(
-    mut peer: PeerConnection<Arc<CurrentRootAuthority>>,
+    mut peer: PeerConnection<Arc<LocalRootAuthority>>,
     target: &RunningGroup,
     cut: &Cut,
 ) {
@@ -199,7 +199,7 @@ pub(super) async fn verify(
     dir: &Path,
     hosts: &[RunningHost],
     leader: &RunningGroup,
-    authority: Arc<CurrentRootAuthority>,
+    authority: Arc<LocalRootAuthority>,
     settings: ValidatedHost,
     genesis: PersistedLogId,
 ) {

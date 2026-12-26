@@ -5,7 +5,7 @@ use crate::ActualRaft;
 use std::{io,sync::Arc};use sha2::{Digest,Sha256};
 use meta_protocol::{command::{InstantValue,MetaScopeRoute},root::directory::{self,RootActorEnrollment,RootActorProcess,RootActorRole,RouteState,ROOT_DIRECTORY_SCOPE},worker::{WorkerIdentity,WorkerAdmissionAuthority,WorkerReceipt,WorkerOutcome,WORKER_REGISTRY_SCOPE},state::{self,OperationReceipt,ReceiptBudget},receipt::archive::{ArchiveRoot,ArchiveLimits,retention::{ArchiveRetentionPolicy,ArchiveAdmissionEvidence}}};
 use meta_storage::{Family,ReadView};
-use crate::replica::{apply::{Inner,Selected},authority::selection::{decode_scope,decode_group,exact_membership,require_ready_root},read::{with_verified_view,exact_scope,ReadFailure,TrustedReadClock},read::deadline::ReadDeadline,worker::projection::WorkerReadRevision};
+use crate::replica::{apply::{Inner,Selected},authority::selection::{decode_scope,decode_group,exact_membership,require_ready_root},read::{with_verified_view,exact_scope,ReadFailure,TrustedReadClock},read::deadline::ReadDeadline,worker::view::WorkerReadRevision};
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
 struct WorkerMutationCut{root_route:MetaScopeRoute,qualified_worker_pool_id:Option<String>,identity:WorkerIdentity,authority:WorkerAdmissionAuthority,revision:WorkerReadRevision,archive_root:ArchiveRoot,archive_limits:ArchiveLimits}
 fn selected_worker_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:meta_protocol::storage::PersistedLogId,observed:InstantValue,route:&MetaScopeRoute,certificate:[u8;32],deadline:ReadDeadline)->io::Result<Result<WorkerMutationCut,ReadFailure>>{
