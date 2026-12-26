@@ -1,7 +1,9 @@
 //! The actual canonical internal ExecutionAnchor RPC. It has no generic KV
 //! or caller actor, and uses the same selected live Raft owners.
 mod owner;
+mod task_window;
 mod worker;
+pub use task_window::TaskWindowService;
 use crate::codec::{invalid, required, route, time, wire_log, wire_route, wire_time};
 use meta_protocol::rpc as wire;
 use meta_raft::{

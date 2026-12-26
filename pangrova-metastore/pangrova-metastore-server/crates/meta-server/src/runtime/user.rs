@@ -15,7 +15,7 @@ use meta_protocol::rpc::{
 use meta_raft::state_machine::read_deadline::ReadDeadline;
 use meta_service::root_backup_supervisor::RootBackupRunResult;
 use meta_service::{
-    transport::listener::bounded_incoming, worker_registry_transport::WorkerRegistryTransport,
+    transport::listener::bounded_incoming, registry::WorkerRegistryTransport,
 };
 use rustls::crypto::CryptoProvider;
 use std::{future::Future, io, sync::Arc, time::Duration};
@@ -258,7 +258,7 @@ impl RunningHost {
             .ok_or_else(|| fail("exact local root owner missing"))?;
         let tls = trust(cfg.tls)?;
         let ordinary = Arc::new(Semaphore::new(cfg.requests));
-        let seal = Arc::new(meta_service::read_cursor_seal::ReadCursorSeal::new(crypto)?);
+        let seal = Arc::new(meta_service::transport::cursor::ReadCursorSeal::new(crypto)?);
         let service = meta_service::execution::ExecutionOwnerService::new(
             root.clone(),
             self.groups.values().cloned().collect(),
@@ -271,7 +271,7 @@ impl RunningHost {
             clock.clone(),
             ordinary.clone(),
         );
-        let workers = meta_service::worker_registry_service::WorkerRegistryService::new(
+        let workers = meta_service::registry::WorkerRegistryService::new(
             root.clone(),
             self.groups.values().cloned().collect(),
             cfg.max_groups,
@@ -282,7 +282,7 @@ impl RunningHost {
             seal.clone(),
         )?;
         let coordinators =
-            meta_service::coordinator_membership_service::CoordinatorMembershipService::new(
+            meta_service::registry::CoordinatorMembershipService::new(
                 root.clone(),
                 clock.clone(),
                 ordinary,
@@ -299,11 +299,8 @@ impl RunningHost {
             seal,
             Arc::new(Semaphore::new(cfg.admission.query_journal_requests)),
         );
-        let task_windows = meta_service::task_window_service::TaskWindowService::new(
-            root.clone(),
-            self.groups.values().cloned().collect(),
-            cfg.max_groups,
-            clock.clone(),
+        let task_windows = meta_service::execution::TaskWindowService::new(
+            &service,
             cfg.admission.task_window_requests,
         )?;
         let admin = meta_service::root_recovery_service::RootRecoveryService::new(

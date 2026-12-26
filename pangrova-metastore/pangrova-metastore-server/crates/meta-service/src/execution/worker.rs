@@ -73,7 +73,7 @@ impl ExecutionOwnerService {
                 observed_at: Some(wire_time(v.observed)),
                 expires_at: Some(wire_time(v.expires_at)),
                 task_revision: Some(v.selected.task_revision),
-                selected_worker: Some(crate::worker_registry_codec::wire_fence(v.selected.worker_fence)),
+                selected_worker: Some(crate::registry::wire_worker_fence(v.selected.worker_fence)),
                 worker_enrollment_revision: Some(v.selected.worker_enrollment_revision),
                 worker_registration_revision: Some(v.selected.worker_registration_revision),
                 attempt_sha256: exact.attempt_sha256.to_vec(),

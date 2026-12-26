@@ -348,7 +348,10 @@ async fn worker_publication_boundaries(
     coordinator: [u8; 32],
     start: InstantValue,
 ) {
-    use meta_raft::state_machine::{ReadFailure, WorkerPointAuthorization, WorkerPointRequest};
+    use meta_raft::state_machine::{
+        ReadFailure, WorkerListLimits, WorkerListRequest, WorkerPointAuthorization,
+        WorkerPointRequest, ReadPublication, WorkerReadRevision, WorkerWatchRequest,
+    };
     use std::sync::atomic::AtomicU32;
 
     struct TraceClock {
@@ -372,6 +375,25 @@ async fn worker_publication_boundaries(
             Ok(meta_protocol::state_model::plus_millis(self.start, i64::from(n)).unwrap())
         }
     }
+    // The service can spend time encoding a response after Raft has returned.
+    // Sample each boundary independently without moving the running host's clock.
+    fn delivery(
+        publication: ReadPublication,
+        revision: &WorkerReadRevision,
+        clock: &TraceClock,
+    ) -> InstantValue {
+        let now = clock.now().unwrap();
+        assert_eq!(publication.check(&AdvancingClock::new(now)), Ok(()));
+        assert_eq!(
+            publication.check(&AdvancingClock::new(revision.observed_at)),
+            Err(ReadFailure::Unavailable),
+        );
+        assert_eq!(
+            publication.check(&AdvancingClock::new(revision.expires_at)),
+            Err(ReadFailure::DeadlineExceeded),
+        );
+        now
+    }
     let trace = || Arc::new(TraceClock { start, count: AtomicU32::new(0), last: None });
     let deadline = || ReadDeadline::start(start, shift(start, 20)).unwrap();
     let id = &fence.identity.worker_id;
@@ -388,6 +410,76 @@ async fn worker_publication_boundaries(
         point(point_clock.change_last(selected.revision.observed_at)).await.unwrap_err(),
         ReadFailure::Unavailable,
     );
+    delivery(selected.publication, &selected.revision, &point_clock);
+
+    let clock = trace();
+    let selected = group.read_worker_point(
+        group, group,
+        WorkerPointRequest {
+            route: route.clone(), worker_id: id.clone(), expected: Some(fence.clone()), minimum: None,
+        },
+        coordinator, deadline(), clock.clone(),
+    ).await.unwrap();
+    let WorkerPointAuthorization::Coordinator(actor) = selected.authorization else {
+        panic!("Coordinator point was not authorized as Coordinator");
+    };
+    delivery(selected.publication, &selected.revision, &clock);
+
+    // Drain the actual pinned List one member at a time. A later page
+    // cannot reuse the first page's authorization or widen the List cut.
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let mut session = group.open_worker_list(
+        group, group,
+        WorkerListRequest {
+            route: route.clone(),
+            minimum: Some(selected.revision.applied),
+            limits: WorkerListLimits {
+                max_members: 1, max_response_bytes: 1024 * 1024 - 16 * 1024, scan_bytes: 8 * 1024 * 1024,
+            },
+        },
+        coordinator, deadline(), clock.clone(), slots.clone().try_acquire_owned().unwrap(),
+    ).await.unwrap();
+    assert_eq!(session.identity(), actor);
+    let mut previous = None;
+    let (cursor, activation_version) = loop {
+        let page = group.next_worker_list(
+            group, group, coordinator, &mut session, clock.clone(),
+        ).await.unwrap();
+        let revision = &page.page.revision;
+        assert_eq!(revision.expires_at, session.absolute_deadline());
+        assert_eq!(page.page.members.len(), 1);
+        let published = delivery(page.publication, revision, &clock);
+        if let Some(prior) = previous {
+            assert_eq!(
+                page.publication.check(&AdvancingClock::new(prior)),
+                Err(ReadFailure::Unavailable),
+            );
+        }
+        if let Some(cursor) = page.completed_watch {
+            assert!(previous.is_some());
+            assert!(!page.page.has_more);
+            break (cursor, revision.activation_version);
+        }
+        assert!(page.page.has_more);
+        assert_eq!(slots.available_permits(), 0);
+        previous = Some(published);
+    };
+    let end = session.cursor_deadline().monotonic_end();
+    drop(session);
+    drop(tokio::time::timeout_at(end, slots.acquire()).await.unwrap().unwrap());
+
+    let watch = group.read_worker_watch(
+        group, group,
+        WorkerWatchRequest {
+            route: route.clone(), cursor, activation_version, max_events: 128,
+            max_bytes: 1024 * 1024 - 16 * 1024,
+        },
+        coordinator, deadline(), clock.clone(), |current| current == &actor,
+    ).await.unwrap();
+    assert_eq!(watch.actor, actor);
+    assert_eq!(watch.deadline.absolute_deadline(), watch.revision.expires_at);
+    delivery(watch.publication, &watch.revision, &clock);
+
     let report = |clock: Arc<TraceClock>| group.report_worker_soft_telemetry(
         group, route.clone(), id.clone(), fence.clone(), worker, deadline(), clock,
     );

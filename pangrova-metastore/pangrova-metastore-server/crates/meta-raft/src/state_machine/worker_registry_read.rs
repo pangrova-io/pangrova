@@ -3,6 +3,7 @@
 //! no detached cursor can reopen a newer view. Each page reauthorizes the
 //! current Coordinator and exact scope under the one original deadline.
 use crate::ActualRaft;
+use super::ReadPublication;
 use std::sync::{Arc,mpsc};
 use meta_protocol::{command_model::{MetaScopeRoute,InstantValue},root_directory_model::GroupDescriptor,storage_model::{PersistedLogId,PersistedStoredMembership,MembershipLimits},state_model::APPLIED_MEMBERSHIP_KEY,worker_model::{WorkerFence,WORKER_REGISTRY_SCOPE},watch_model::WatchCursor};
 use meta_storage::{Family,GroupDb};
@@ -21,7 +22,13 @@ impl WorkerReadActorIdentity{
 #[derive(Clone,Debug)]pub struct WorkerPointRequest{pub route:MetaScopeRoute,pub worker_id:String,pub expected:Option<WorkerFence>,pub minimum:Option<PersistedLogId>}
 #[derive(Clone,Debug)]
 pub enum WorkerPointAuthorization{Coordinator(WorkerReadActorIdentity),WorkerSelf(VerifiedWorkerSelfContext)}
-#[derive(Clone,Debug)]pub struct WorkerAuthorizedPoint{pub revision:WorkerReadRevision,pub point:WorkerPoint,pub authorization:WorkerPointAuthorization}
+#[derive(Clone, Debug)]
+pub struct WorkerAuthorizedPoint {
+    pub revision: WorkerReadRevision,
+    pub point: WorkerPoint,
+    pub authorization: WorkerPointAuthorization,
+    pub publication: ReadPublication,
+}
 pub(crate) async fn read_worker_point(root:&ActualRaft,coordinator:&ActualRaft,worker:&ActualRaft,request:WorkerPointRequest,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<WorkerAuthorizedPoint,ReadFailure>{
  if request.route.scope_id!=WORKER_REGISTRY_SCOPE||request.worker_id.is_empty(){return Err(ReadFailure::StaleRoute)}
  let role=root_actor_role(root,certificate,deadline,clock.clone()).await?;
@@ -71,11 +78,26 @@ pub(crate) async fn read_worker_point(root:&ActualRaft,coordinator:&ActualRaft,w
  // A rollback between the second authorization and publication must
  // invalidate the result even when the original observation is older.
  deadline_check(deadline,clock.as_ref(),Some(reauthorized_at))?;
- Ok(WorkerAuthorizedPoint{revision:selected.value.0,point:selected.value.1,authorization})
+ Ok(WorkerAuthorizedPoint {
+     revision: selected.value.0,
+     point: selected.value.1,
+     authorization,
+     publication: ReadPublication::new(deadline, reauthorized_at, deadline.absolute_deadline()),
+ })
 }
 #[derive(Clone,Debug)]pub struct WorkerListRequest{pub route:MetaScopeRoute,pub minimum:Option<PersistedLogId>,pub limits:WorkerListLimits}
-#[derive(Debug)]pub struct WorkerRegistryPage{pub page:WorkerPage,pub completed_watch:Option<WatchCursor>}
-struct WorkerListJob{reply:oneshot::Sender<Result<WorkerRegistryPage,ReadFailure>>}
+#[derive(Debug)]
+pub struct WorkerRegistryPage {
+    pub page: WorkerPage,
+    pub completed_watch: Option<WatchCursor>,
+    pub publication: ReadPublication,
+}
+// The pinned reader returns data only. It cannot authorize publication.
+struct PinnedPage {
+    page: WorkerPage,
+    completed_watch: Option<WatchCursor>,
+}
+struct WorkerListJob { reply: oneshot::Sender<Result<PinnedPage, ReadFailure>> }
 /// Opaque bounded handle to actual pinned original read cursor. Drop closes
 /// the only producer, so abandoned sessions release the physical read pin.
 pub struct WorkerListSession{sender:mpsc::SyncSender<WorkerListJob>,before:VerifiedActorContext,deadline:ReadDeadline,revision:WorkerReadRevision,finished:bool}
@@ -93,7 +115,7 @@ fn run_list(seed:ListSeed,limits:WorkerListLimits,deadline:ReadDeadline,clock:Ar
    let page=match cursor.next_page(&mut trusted){Ok(p)=>p,Err(e)=>{let _=job.reply.send(Err(map_read(&seed.db,e)));break}};
    let has_more=page.has_more;let completed_watch=if has_more{None}else{match cursor.completed_watch_cursor(&mut trusted){Ok(v)=>Some(v),Err(e)=>{let _=job.reply.send(Err(map_read(&seed.db,e)));break}}};
    if seed.db.check_healthy().is_err(){let _=job.reply.send(Err(ReadFailure::Unavailable));break}
-   if job.reply.send(Ok(WorkerRegistryPage{page,completed_watch})).is_err()||!has_more{break}
+   if job.reply.send(Ok(PinnedPage{page,completed_watch})).is_err()||!has_more{break}
   }Ok(())};
  // Failure before open drops the sender, making the actual caller fail
  // closed. Failure after open drops the cursor/read pin with no extra page.
@@ -129,10 +151,15 @@ pub(crate) async fn next_worker_list(root:&ActualRaft,coordinator:&ActualRaft,wo
  if let Err(e)=verify_list_owner(worker,session,clock.clone()).await{session.finished=true;return Err(e)}
  let(tx,rx)=oneshot::channel();if session.sender.try_send(WorkerListJob{reply:tx}).is_err(){session.finished=true;return Err(ReadFailure::StaleRoute)}
  let result=match tokio::time::timeout_at(deadline.end,rx).await{Ok(Ok(Ok(page)))=>page,Ok(Ok(Err(e)))=>{session.finished=true;return Err(e)},Ok(Err(_))=>{session.finished=true;return Err(ReadFailure::Unavailable)},Err(_)=>{session.finished=true;return Err(ReadFailure::DeadlineExceeded)}};
- let after=authorize(root,coordinator,session.before.cut.target.clone(),certificate,deadline,clock.clone()).await;let after=match after{Ok(a)=>a,Err(e)=>{session.finished=true;return Err(e)}};if !session.before.unchanged_at(&after,result.page.revision.observed_at){session.finished=true;return Err(ReadFailure::StaleRoute)}if let Err(e)=verify_list_owner(worker,session,clock.clone()).await{session.finished=true;return Err(e)}deadline_check(deadline,clock.as_ref(),Some(after.observed))?;session.finished=!result.page.has_more;Ok(result)
+ let after=authorize(root,coordinator,session.before.cut.target.clone(),certificate,deadline,clock.clone()).await;let after=match after{Ok(a)=>a,Err(e)=>{session.finished=true;return Err(e)}};if !session.before.unchanged_at(&after,result.page.revision.observed_at){session.finished=true;return Err(ReadFailure::StaleRoute)}if let Err(e)=verify_list_owner(worker,session,clock.clone()).await{session.finished=true;return Err(e)}deadline_check(deadline,clock.as_ref(),Some(after.observed))?;session.finished=!result.page.has_more;
+ Ok(WorkerRegistryPage {
+    page: result.page,
+    completed_watch: result.completed_watch,
+    publication: ReadPublication::new(deadline, after.observed, deadline.absolute_deadline()),
+ })
 }
 #[derive(Clone,Debug)]pub struct WorkerWatchRequest{pub route:MetaScopeRoute,pub cursor:WatchCursor,pub activation_version:u64,pub max_events:usize,pub max_bytes:usize}
-#[derive(Debug)]pub struct WorkerAuthorizedWatch{pub revision:WorkerReadRevision,pub page:WorkerWatchPage,pub actor:WorkerReadActorIdentity,pub deadline:ReadDeadline}
+#[derive(Debug)]pub struct WorkerAuthorizedWatch{pub revision:WorkerReadRevision,pub page:WorkerWatchPage,pub actor:WorkerReadActorIdentity,pub deadline:ReadDeadline,pub publication:ReadPublication}
 pub(crate) async fn read_worker_watch(root:&ActualRaft,coordinator:&ActualRaft,worker:&ActualRaft,request:WorkerWatchRequest,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>,verify_cursor:impl FnOnce(&WorkerReadActorIdentity)->bool)->Result<WorkerAuthorizedWatch,ReadFailure>{
  if request.route.scope_id!=WORKER_REGISTRY_SCOPE||request.route!=request.cursor.route{return Err(ReadFailure::StaleRoute)}let before=authorize(root,coordinator,request.route.clone(),certificate,deadline,clock.clone()).await?;if !verify_cursor(&WorkerReadActorIdentity::from_context(&before)){return Err(ReadFailure::StaleRoute)}let deadline=short_deadline_until(deadline,before.authority_expires_at(),clock.as_ref())?;let lookup=before.clone();let route=request.route.clone();let c=clock.clone();
  let selected=with_verified_view(worker,deadline,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{
@@ -141,5 +168,6 @@ pub(crate) async fn read_worker_watch(root:&ActualRaft,coordinator:&ActualRaft,w
   let mut trusted=||now(c.as_ref());let session=match WorkerReadSession::open_after_shared_read_index(view,&route,request.activation_version,applied,observed,deadline,&mut trusted){Ok(s)=>s,Err(e)=>return Ok(Err(map_read(&inner.db,e)))};
   let page=match session.watch_page(&request.cursor,request.max_events,request.max_bytes,&mut trusted){Ok(v)=>v,Err(e)=>return Ok(Err(map_read(&inner.db,e)))};Ok(Ok((session.revision().clone(),page)))
  }).await?;
- let after=authorize(root,coordinator,before.cut.target.clone(),certificate,deadline,clock.clone()).await?;if !before.unchanged_at(&after,selected.observed){return Err(ReadFailure::Unavailable)}deadline_check(deadline,clock.as_ref(),Some(after.observed))?;Ok(WorkerAuthorizedWatch{revision:selected.value.0,page:selected.value.1,actor:WorkerReadActorIdentity::from_context(&after),deadline})
+ let after=authorize(root,coordinator,before.cut.target.clone(),certificate,deadline,clock.clone()).await?;if !before.unchanged_at(&after,selected.observed){return Err(ReadFailure::Unavailable)}deadline_check(deadline,clock.as_ref(),Some(after.observed))?;Ok(WorkerAuthorizedWatch{revision:selected.value.0,page:selected.value.1,actor:WorkerReadActorIdentity::from_context(&after),deadline,
+    publication:ReadPublication::new(deadline,after.observed,deadline.absolute_deadline())})
 }

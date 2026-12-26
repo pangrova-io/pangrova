@@ -2,7 +2,7 @@
 //! or new fence can be supplied by a request; the persisted intent is exact.
 use crate::{
     codec::{invalid, require_sha256_bytes, required, route, time, wire_time},
-    coordinator_membership_service::{fence, wf},
+    registry::{fence, wire_coordinator_fence},
 };
 use meta_protocol::{
     command_model::{AnchorReceipt, MetaScopeRoute},
@@ -127,7 +127,7 @@ pub(super) fn receipt(
         intent_sha256: v.intent_sha256.to_vec(),
         original_deadline: Some(wire_time(v.absolute_deadline)),
         applied_revision: Some(v.applied_revision),
-        owner: Some(wf(v.owner)),
+        owner: Some(wire_coordinator_fence(v.owner)),
         outcome: Some(outcome),
     };
     let bound = if bulk {

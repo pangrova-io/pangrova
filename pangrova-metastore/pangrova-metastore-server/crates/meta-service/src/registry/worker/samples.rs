@@ -3,12 +3,12 @@
 //! empty and stays fail-closed until the next exact Ready report.
 use meta_protocol::command_model::InstantValue;
 use meta_protocol::worker_telemetry_model::{
-    WorkerSoftTelemetryStamp, WorkerSoftTelemetryRecord, WorkerSoftTelemetrySample,
+    WorkerSoftTelemetryRecord, WorkerSoftTelemetrySample, WorkerSoftTelemetryStamp,
 };
 use std::collections::BTreeMap;
 
-pub(crate) const MAX_WORKER_SOFT_TELEMETRY_ENTRIES: usize = 8192;
-pub(crate) const MAX_WORKER_SOFT_TELEMETRY_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_WORKER_SOFT_TELEMETRY_ENTRIES: usize = 8192;
+pub(super) const MAX_WORKER_SOFT_TELEMETRY_BYTES: usize = 8 * 1024 * 1024;
 
 struct Entry {
     record: WorkerSoftTelemetryRecord,
@@ -29,7 +29,8 @@ impl Entry {
         }
         let replacement = old.fence != next.fence;
         if replacement
-            && (next.fence.generation <= old.fence.generation || next.fence.token <= old.fence.token)
+            && (next.fence.generation <= old.fence.generation
+                || next.fence.token <= old.fence.token)
         {
             return false;
         }
@@ -45,14 +46,17 @@ impl Entry {
     }
 }
 
-pub(crate) struct WorkerSoftTelemetryStore {
+pub(super) struct WorkerSoftTelemetryStore {
     entries: BTreeMap<String, Entry>,
     retained_bytes: usize,
 }
 
 impl WorkerSoftTelemetryStore {
-    pub(crate) fn new() -> Self {
-        Self { entries: BTreeMap::new(), retained_bytes: 0 }
+    pub(super) fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            retained_bytes: 0,
+        }
     }
 
     fn expired(&self, entry: &Entry, observed: InstantValue) -> bool {
@@ -65,18 +69,27 @@ impl WorkerSoftTelemetryStore {
         }
     }
 
-    pub(crate) fn remove(&mut self, worker_id: &str) {
+    pub(super) fn remove(&mut self, worker_id: &str) {
         self.remove_entry(worker_id);
     }
 
     /// Replace the single current entry only for an exact authorized Ready
     /// binding and strictly newer sequence on the same fence.
-    pub(crate) fn accept(&mut self, binding: &WorkerSoftTelemetryStamp, sample: &WorkerSoftTelemetrySample) -> bool {
-        let record = WorkerSoftTelemetryRecord { binding: binding.clone(), sample: sample.clone() };
+    pub(super) fn accept(
+        &mut self,
+        binding: &WorkerSoftTelemetryStamp,
+        sample: &WorkerSoftTelemetrySample,
+    ) -> bool {
+        let record = WorkerSoftTelemetryRecord {
+            binding: binding.clone(),
+            sample: sample.clone(),
+        };
         if record.validate().is_err() {
             return false;
         }
-        let Ok(weight) = sample.retained_weight() else { return false };
+        let Ok(weight) = sample.retained_weight() else {
+            return false;
+        };
         if let Some(existing) = self.entries.get(&binding.worker_id) {
             if !existing.accepts_binding(binding) {
                 return false;
@@ -89,9 +102,15 @@ impl WorkerSoftTelemetryStore {
                 return false;
             }
         }
-        let previous_weight = self.entries.get(&binding.worker_id).map_or(0, |entry| entry.weight);
+        let previous_weight = self
+            .entries
+            .get(&binding.worker_id)
+            .map_or(0, |entry| entry.weight);
         if (previous_weight == 0 && self.entries.len() >= MAX_WORKER_SOFT_TELEMETRY_ENTRIES)
-            || self.retained_bytes.saturating_sub(previous_weight).saturating_add(weight)
+            || self
+                .retained_bytes
+                .saturating_sub(previous_weight)
+                .saturating_add(weight)
                 > MAX_WORKER_SOFT_TELEMETRY_BYTES
         {
             // Bounded opportunistic expiry; the lock never performs unbounded work.
@@ -105,18 +124,23 @@ impl WorkerSoftTelemetryStore {
             for worker_id in expired {
                 self.remove_entry(&worker_id);
             }
-            let previous_weight = self.entries.get(&binding.worker_id).map_or(0, |entry| entry.weight);
+            let previous_weight = self
+                .entries
+                .get(&binding.worker_id)
+                .map_or(0, |entry| entry.weight);
             if (previous_weight == 0 && self.entries.len() >= MAX_WORKER_SOFT_TELEMETRY_ENTRIES)
-                || self.retained_bytes.saturating_sub(previous_weight).saturating_add(weight)
+                || self
+                    .retained_bytes
+                    .saturating_sub(previous_weight)
+                    .saturating_add(weight)
                     > MAX_WORKER_SOFT_TELEMETRY_BYTES
             {
                 return false;
             }
         }
-        let previous = self.entries.insert(
-            binding.worker_id.clone(),
-            Entry { record, weight },
-        );
+        let previous = self
+            .entries
+            .insert(binding.worker_id.clone(), Entry { record, weight });
         if let Some(previous) = previous {
             self.retained_bytes = self.retained_bytes.saturating_sub(previous.weight);
         }
@@ -126,7 +150,10 @@ impl WorkerSoftTelemetryStore {
 
     /// A renewal can retain an earlier sample but cannot extend its original
     /// lease. Return the sample and its publication limit under the same lock.
-    pub(crate) fn current(&mut self, binding: &WorkerSoftTelemetryStamp) -> Option<(WorkerSoftTelemetrySample, InstantValue)> {
+    pub(super) fn current(
+        &mut self,
+        binding: &WorkerSoftTelemetryStamp,
+    ) -> Option<(WorkerSoftTelemetrySample, InstantValue)> {
         let existing = self.entries.get(&binding.worker_id)?;
         let old = &existing.record.binding;
         let valid = old.route == binding.route
@@ -148,7 +175,9 @@ impl WorkerSoftTelemetryStore {
     }
 
     #[cfg(test)]
-    pub(crate) fn len(&self) -> usize { self.entries.len() }
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 #[cfg(test)]
@@ -157,15 +186,27 @@ mod tests {
     use meta_protocol::{
         command_model::{InstantValue, MetaScopeRoute},
         storage_model::PersistedLogId,
-        worker_model::{WorkerFence, WorkerIdentity, WORKER_REGISTRY_SCOPE},
-        worker_telemetry_model::{WorkerMemoryPressure, WorkerSoftTelemetryStamp, WorkerSoftTelemetrySample, WorkerTenantUsage},
+        worker_model::{WORKER_REGISTRY_SCOPE, WorkerFence, WorkerIdentity},
+        worker_telemetry_model::{
+            WorkerMemoryPressure, WorkerSoftTelemetrySample, WorkerSoftTelemetryStamp,
+            WorkerTenantUsage,
+        },
     };
 
-    fn instant(second: i64) -> InstantValue { InstantValue { epoch_second: second, nano: 0 } }
+    fn instant(second: i64) -> InstantValue {
+        InstantValue {
+            epoch_second: second,
+            nano: 0,
+        }
+    }
     fn route() -> MetaScopeRoute {
         MetaScopeRoute {
-            cluster_incarnation: b"cluster".to_vec(), group_id: b"group".to_vec(),
-            scope_id: WORKER_REGISTRY_SCOPE.to_vec(), owner_epoch: 1, directory_revision: 1, authority_epoch: 1,
+            cluster_incarnation: b"cluster".to_vec(),
+            group_id: b"group".to_vec(),
+            scope_id: WORKER_REGISTRY_SCOPE.to_vec(),
+            owner_epoch: 1,
+            directory_revision: 1,
+            authority_epoch: 1,
         }
     }
     fn fence(worker_id: &str, generation: u64, token: i64) -> WorkerFence {
@@ -174,24 +215,49 @@ mod tests {
                 worker_id: worker_id.into(),
                 admission_domain_id: "00000000-0000-0000-0000-000000000001".into(),
                 incarnation_id: format!("00000000-0000-0000-0000-{token:012}"),
-            }, generation, token,
+            },
+            generation,
+            token,
         }
     }
-    fn binding(worker_id: &str, f: WorkerFence, static_revision: u64, lease_revision: u64, observed: i64) -> WorkerSoftTelemetryStamp {
+    fn binding(
+        worker_id: &str,
+        f: WorkerFence,
+        static_revision: u64,
+        lease_revision: u64,
+        observed: i64,
+    ) -> WorkerSoftTelemetryStamp {
         WorkerSoftTelemetryStamp {
-            route: route(), generation: 1, activation_version: 1,
-            applied: PersistedLogId { term: 1, node_id: 0, index: lease_revision.max(10) },
-            observed_at: instant(observed), expires_at: instant(observed + 5),
-            worker_id: worker_id.into(), fence: f, static_revision, static_record_sha256: [4; 32],
-            lease_revision, lease_expires_at: instant(observed + 30),
+            route: route(),
+            generation: 1,
+            activation_version: 1,
+            applied: PersistedLogId {
+                term: 1,
+                node_id: 0,
+                index: lease_revision.max(10),
+            },
+            observed_at: instant(observed),
+            expires_at: instant(observed + 5),
+            worker_id: worker_id.into(),
+            fence: f,
+            static_revision,
+            static_record_sha256: [4; 32],
+            lease_revision,
+            lease_expires_at: instant(observed + 30),
         }
     }
     fn sample(sequence: u64) -> WorkerSoftTelemetrySample {
         WorkerSoftTelemetrySample {
-            memory_pressure: WorkerMemoryPressure::Low, cpu_utilization: 0.25,
-            in_flight_task_count: 1, available_memory_bytes: 1024,
+            memory_pressure: WorkerMemoryPressure::Low,
+            cpu_utilization: 0.25,
+            in_flight_task_count: 1,
+            available_memory_bytes: 1024,
             cached_file_paths: vec!["/cache/a".into()],
-            tenant_usage: vec![WorkerTenantUsage { tenant_id: "tenant-a".into(), memory_bytes: 128, active_queries: 1 }],
+            tenant_usage: vec![WorkerTenantUsage {
+                tenant_id: "tenant-a".into(),
+                memory_bytes: 128,
+                active_queries: 1,
+            }],
             sample_sequence: sequence,
         }
     }
@@ -245,7 +311,10 @@ mod tests {
             assert!(!store.accept(&stale, &sample(92)));
         }
         assert_eq!(store.retained_bytes, bytes);
-        assert_eq!(store.current(&current), Some((sample(1), current.lease_expires_at)));
+        assert_eq!(
+            store.current(&current),
+            Some((sample(1), current.lease_expires_at))
+        );
         assert!(store.accept(&current, &sample(2)));
     }
 
@@ -266,7 +335,10 @@ mod tests {
         let mut earlier = renewed.clone();
         earlier.observed_at = old.observed_at;
         assert!(!store.accept(&earlier, &sample(2)));
-        assert_eq!(store.current(&renewed), Some((sample(1), renewed.lease_expires_at)));
+        assert_eq!(
+            store.current(&renewed),
+            Some((sample(1), renewed.lease_expires_at))
+        );
         assert!(store.accept(&renewed, &sample(2)));
     }
 
@@ -288,7 +360,10 @@ mod tests {
         assert!(!store.accept(&incomplete, &sample(2)));
         assert!(store.accept(&moved, &sample(2)));
         assert!(!store.accept(&old, &sample(3)));
-        assert_eq!(store.current(&moved), Some((sample(2), moved.lease_expires_at)));
+        assert_eq!(
+            store.current(&moved),
+            Some((sample(2), moved.lease_expires_at))
+        );
     }
 
     #[test]
@@ -303,9 +378,16 @@ mod tests {
         renewed.observed_at = instant(15);
         renewed.expires_at = instant(40);
         renewed.lease_revision = 11;
-        renewed.applied = PersistedLogId { term: 1, node_id: 0, index: 15 };
+        renewed.applied = PersistedLogId {
+            term: 1,
+            node_id: 0,
+            index: 15,
+        };
         renewed.lease_expires_at = instant(45);
-        assert_eq!(store.current(&renewed), Some((sample(5), b.lease_expires_at)));
+        assert_eq!(
+            store.current(&renewed),
+            Some((sample(5), b.lease_expires_at))
+        );
         // Real lease expiry removes it.
         let mut lease_expired = renewed.clone();
         lease_expired.observed_at = instant(40);
@@ -321,7 +403,11 @@ mod tests {
         assert!(store.accept(&b, &sample(5)));
         // Applied regression on the same cut is stale.
         let mut regressed = b.clone();
-        regressed.applied = PersistedLogId { term: 0, node_id: 0, index: 5 };
+        regressed.applied = PersistedLogId {
+            term: 0,
+            node_id: 0,
+            index: 5,
+        };
         assert_eq!(store.current(&regressed), None);
         assert_eq!(store.len(), 0);
         // Explicit retirement removal (used when Coordinator current lease is absent/retired).

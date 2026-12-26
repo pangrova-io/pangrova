@@ -31,6 +31,8 @@ pub(in crate::state_machine) fn checked_at(
         Err(DeadlineFailure::ClockRegressed) => Err(ReadFailure::Unavailable),
     }
 }
+/// Check the same wall and monotonic budget immediately before publishing a
+/// result. An available observation also fences clock rollback across encoding.
 pub(in crate::state_machine) fn deadline_check(
     deadline: ReadDeadline,
     clock: &dyn TrustedReadClock,
@@ -38,6 +40,34 @@ pub(in crate::state_machine) fn deadline_check(
 ) -> Result<(), ReadFailure> {
     checked_at(deadline, clock, observed).map(|_| ())
 }
+/// Timing from the successful authorization of one result. Only the
+/// state owner can construct it. Transport checks it again after encoding
+/// without extending a lease or acquiring a new authorization.
+#[derive(Clone, Copy, Debug)]
+pub struct ReadPublication {
+    deadline: ReadDeadline,
+    reauthorized_at: InstantValue,
+    expires_at: InstantValue,
+}
+
+impl ReadPublication {
+    pub(crate) fn new(
+        deadline: ReadDeadline,
+        reauthorized_at: InstantValue,
+        expires_at: InstantValue,
+    ) -> Self {
+        Self {
+            deadline,
+            reauthorized_at,
+            expires_at,
+        }
+    }
+
+    pub fn check(self, clock: &dyn TrustedReadClock) -> Result<(), ReadFailure> {
+        check_publication(self.deadline, clock, self.reauthorized_at, self.expires_at)
+    }
+}
+
 /// A read can finish after the last ReadIndex observation. Check both
 /// bounds at one trusted instant before releasing an authorized result,
 /// including after the service waits for a local store lock.

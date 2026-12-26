@@ -9,17 +9,10 @@ pub mod backup_archive_authority;
 pub mod witness_spool;
 pub mod root_backup_supervisor;
 
-pub mod worker_registry_service;
-mod worker_soft_telemetry;
-mod worker_registry_codec;
-pub mod read_cursor_seal;
-pub mod coordinator_membership_service;
-mod catalog_baseline_service;
+pub mod registry;
 pub mod group;
 pub mod source_bootstrap_service;
 pub mod source_authority_service;
 pub mod query_journal_service;
-pub mod task_window_service;
-pub mod worker_registry_transport;
 
 pub mod directory_route_service;

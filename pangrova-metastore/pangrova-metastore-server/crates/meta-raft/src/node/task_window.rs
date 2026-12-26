@@ -10,19 +10,26 @@ use meta_protocol::{
     },
 };
 use crate::state_machine::{
-    ReadFailure, TrustedReadClock, read_deadline::ReadDeadline,
+    ReadFailure, ReadPublication, TrustedReadClock, read_deadline::ReadDeadline,
     execution_owner_read, task_window_read::{self, TaskWindowOperationStatus},
 };
 use super::RunningGroup;
+
+// The clock may be the original archive admission clock, which rejects
+// regression even against samples taken during the actual proposal.
+type TaskWindowResult<T> = Result<(T, ReadPublication, Arc<dyn TrustedReadClock>), ReadFailure>;
+
 impl RunningGroup {
     pub async fn mutate_task_window(
         &self, route: MetaScopeRoute, intent: TaskWindowIntent, digest: [u8; 32],
         certificate: [u8; 32], deadline: ReadDeadline, clock: Arc<dyn TrustedReadClock>,
-    ) -> Result<TypedResponse, ReadFailure> {
+    ) -> TaskWindowResult<TypedResponse> {
         if intent.digest().map_err(|_| ReadFailure::PermissionDenied)? != digest {
             return Err(ReadFailure::PermissionDenied);
         }
-        let (enrollment_revision, mut observed, activation, evidence) =
+        let execution_owner_read::PreparedExecution {
+            enrollment_revision, mut observed, activation, evidence, mut publication,
+        } =
             execution_owner_read::prepare(&self.raft, &route, &intent.owner, certificate, deadline, clock.clone()).await?;
         let (mut deadline, mut clock) = (deadline, clock);
         let evidence = if evidence.is_none() {
@@ -34,9 +41,10 @@ impl RunningGroup {
             };
             let result = self.cold_receipt_admission(request, deadline, clock.clone()).await?;
             let (bounded, accumulated, latest) = result.finish_timing(deadline)?;
+            publication = ReadPublication::new(bounded, latest, result.selected.expires_at);
             deadline = bounded; clock = accumulated;
             if let AdmissionDecision::ExactReplay(OperationReceipt::TaskWindow(receipt)) = result.decision {
-                return Ok(TypedResponse::TaskWindow(receipt));
+                return Ok((TypedResponse::TaskWindow(receipt), publication, clock));
             }
             if !matches!(result.decision, AdmissionDecision::ProvenNewOperation) {
                 return Err(ReadFailure::PermissionDenied);
@@ -54,33 +62,80 @@ impl RunningGroup {
         let command = TaskWindowCommand::from_intent(
             &intent, route, certificate, enrollment_revision, observed, activation, evidence,
         ).map_err(|_| ReadFailure::PermissionDenied)?;
-        self.submit_root_control_command(TypedCommand::TaskWindow(command), deadline, clock).await
+        let reply = self.submit_root_control_command(TypedCommand::TaskWindow(command), deadline, clock.clone()).await?;
+        Ok((reply, publication, clock))
     }
     pub async fn resolve_task_window(
         &self, route: MetaScopeRoute, intent: TaskWindowIntent, digest: [u8; 32],
         certificate: [u8; 32], deadline: ReadDeadline, clock: Arc<dyn TrustedReadClock>,
-    ) -> Result<TaskWindowOperationStatus, ReadFailure> {
+    ) -> TaskWindowResult<TaskWindowOperationStatus> {
         use meta_protocol::{receipt::admission::ReceiptAdmissionIntent, receipt::archive::retention::AdmissionDecision, state_model::OperationReceipt};
-        let result = task_window_read::resolve(&self.raft, route.clone(), intent.clone(), digest, certificate, deadline, clock.clone()).await?;
-        if !matches!(result, TaskWindowOperationStatus::Unavailable) { return Ok(result); }
+        let (result, publication) = task_window_read::resolve(&self.raft, route.clone(), intent.clone(), digest, certificate, deadline, clock.clone()).await?;
+        if !matches!(result, TaskWindowOperationStatus::Unavailable) {
+            return Ok((result, publication, clock));
+        }
         let request = crate::state_machine::ReceiptAdmissionRequest {
             route,
             user_certificate: certificate,
             intent: Arc::new(ReceiptAdmissionIntent::TaskWindow { intent, resolve: true }),
         };
         let result = self.cold_receipt_admission(request, deadline, clock).await?;
-        result.finish_timing(deadline)?;
-        match result.decision {
-            AdmissionDecision::ExactReplay(OperationReceipt::TaskWindow(receipt)) => Ok(TaskWindowOperationStatus::Receipt(receipt)),
-            AdmissionDecision::ProvenNewOperation => Ok(TaskWindowOperationStatus::KnownMissing { applied: result.selected.archive.applied, observed: result.selected.observed }),
-            AdmissionDecision::Conflict => Err(ReadFailure::PermissionDenied),
-            _ => Ok(TaskWindowOperationStatus::Unavailable),
-        }
+        let (bounded, accumulated, latest) = result.finish_timing(deadline)?;
+        let publication = ReadPublication::new(bounded, latest, result.selected.expires_at);
+        let status = match result.decision {
+            AdmissionDecision::ExactReplay(OperationReceipt::TaskWindow(receipt)) => TaskWindowOperationStatus::Receipt(receipt),
+            AdmissionDecision::ProvenNewOperation => TaskWindowOperationStatus::KnownMissing {
+                applied: result.selected.archive.applied,
+                observed: result.selected.observed,
+            },
+            AdmissionDecision::Conflict => return Err(ReadFailure::PermissionDenied),
+            _ => TaskWindowOperationStatus::Unavailable,
+        };
+        Ok((status, publication, accumulated))
     }
     pub async fn read_task_window(
         &self, route: MetaScopeRoute, identity: meta_protocol::task_window_model::TaskWindowIdentity,
         certificate: [u8; 32], deadline: ReadDeadline, clock: Arc<dyn TrustedReadClock>,
-    ) -> Result<Option<(TaskWindowSnapshot, PersistedLogId, InstantValue)>, ReadFailure> {
+    ) -> Result<(Option<(TaskWindowSnapshot, PersistedLogId, InstantValue)>, ReadPublication), ReadFailure> {
         task_window_read::read(&self.raft, route, identity, certificate, deadline, clock).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state_machine::ReceiptAdmissionObservationClock;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    fn at(epoch_second: i64) -> InstantValue {
+        InstantValue { epoch_second, nano: 0 }
+    }
+
+    struct Clock(AtomicI64);
+    impl TrustedReadClock for Clock {
+        fn now(&self) -> std::io::Result<InstantValue> {
+            Ok(at(self.0.load(Ordering::SeqCst)))
+        }
+    }
+
+    #[test]
+    fn cold_task_window_publication_keeps_accumulated_samples_and_the_shorter_deadline() {
+        let source = Arc::new(Clock(AtomicI64::new(10)));
+        let deadline = ReadDeadline::start(at(10), at(15)).unwrap();
+        let clock = ReceiptAdmissionObservationClock::new(source.clone(), deadline, at(10)).unwrap();
+        source.0.store(11, Ordering::SeqCst);
+        let latest = clock.now().unwrap();
+        let expiry = at(13);
+        let bounded = deadline.shorten_to(latest, expiry).unwrap();
+        let publication = ReadPublication::new(bounded, latest, expiry);
+        source.0.store(12, Ordering::SeqCst);
+        assert_eq!(publication.check(clock.as_ref()), Ok(()));
+        source.0.store(13, Ordering::SeqCst);
+        assert_eq!(publication.check(clock.as_ref()), Err(ReadFailure::DeadlineExceeded));
+
+        // Replacing the accumulated source would silently accept this regression.
+        source.0.store(12, Ordering::SeqCst);
+        assert_eq!(publication.check(source.as_ref()), Ok(()));
+        assert_eq!(publication.check(clock.as_ref()), Err(ReadFailure::Unavailable));
     }
 }

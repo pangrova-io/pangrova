@@ -1,6 +1,7 @@
 //! Actual original Coordinator fixed catalog roster and contiguous watch
 //! qualification. One selected root/registry/catalog group and exact enrolled
 //! mTLS process; Registered may only read this bounded cache baseline.
+use super::{ReadPublication, read::PinnedResult};
 use crate::ActualRaft;
 use std::{io,sync::Arc};
 use meta_protocol::{command_model::{InstantValue,MetaScopeRoute},coordinator_model::{CoordinatorFence,CoordinatorCredentialIndex,CoordinatorMembershipCell,CoordinatorLifecycle,COORDINATOR_REGISTRY_SCOPE},coordinator_cache_baseline::{CoordinatorCacheBaseline,CoordinatorInvalidationProgress},root_directory_model::SECURITY_SOURCE_PUBLICATION_SCOPE,source_domain_budget::{self,SourceDomainBudget},state_model,storage_model::PersistedLogId,watch_model::{self,WatchEvent,WatchWatermark}};
@@ -51,14 +52,24 @@ pub(crate) async fn capture_baseline(root:&ActualRaft,registry:MetaScopeRoute,ex
   Ok(Ok(CatalogBaselineCapture{actor:current.actor,baseline,observed,deadline,records}))
  }).await?;deadline_check(cut.value.deadline,clock.as_ref(),Some(cut.value.observed))?;Ok(cut.value)
 }
-pub(crate) async fn recheck_baseline(root:&ActualRaft,registry:MetaScopeRoute,expected:CoordinatorFence,certificate:[u8;32],baseline:CoordinatorCacheBaseline,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<Option<CatalogCacheActor>,ReadFailure>{
+/// Keep the same Coordinator lease and the latest authorization sample while
+/// the service encodes this page. The capture's own deadline can be earlier.
+fn checked_actor(
+    cut: PinnedResult<Option<(CatalogCacheActor, InstantValue)>>,
+    deadline: ReadDeadline,
+    clock: &dyn TrustedReadClock,
+) -> Result<Option<(CatalogCacheActor, ReadPublication)>, ReadFailure> {
+    let Some((actor, expiry)) = cut.value else { return Ok(None) };
+    let publication = ReadPublication::new(deadline, cut.observed, expiry);
+    publication.check(clock)?;
+    Ok(Some((actor, publication)))
+}
+pub(crate) async fn recheck_baseline(root:&ActualRaft,registry:MetaScopeRoute,expected:CoordinatorFence,certificate:[u8;32],baseline:CoordinatorCacheBaseline,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<Option<(CatalogCacheActor, ReadPublication)>, ReadFailure>{
  let slice=read_slice(deadline,clock.as_ref())?;let cut=with_verified_view(root,slice,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{let current=match select(inner,view,selected,cluster,group,applied,observed,&registry,certificate,&expected)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   if applied.term!=baseline.applied.term||applied.node_id!=baseline.applied.node_id||baseline.require_current(&current.cell.member,&expected,&registry,&current.catalog_route,selected.generation,current.activation,applied,&current.watermark).is_err(){return Ok(Ok(None))}
   Ok(Ok(Some((current.actor,current.cell.member.expires_at))))
  }).await?;
- let Some((actor,expiry))=cut.value else{return Ok(None)};
- super::read::check_publication(deadline,clock.as_ref(),cut.observed,expiry)?;
- Ok(Some(actor))
+ checked_actor(cut, deadline, clock.as_ref())
 }
 #[derive(Debug)]pub struct CatalogInvalidationCapture{pub actor:CatalogCacheActor,pub progress:CoordinatorInvalidationProgress,pub observed:InstantValue,pub deadline:ReadDeadline,pub events:Vec<(WatchEvent,Vec<u8>)>,pub affected_catalogs:Vec<CatalogBaselineRecord>}
 pub(crate) async fn capture_invalidation(root:&ActualRaft,registry:MetaScopeRoute,expected:CoordinatorFence,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>,max_response_bytes:usize,memory:Arc<tokio::sync::OwnedSemaphorePermit>)->Result<CatalogInvalidationCapture,ReadFailure>{
@@ -90,23 +101,22 @@ pub(crate) async fn capture_invalidation(root:&ActualRaft,registry:MetaScopeRout
   Ok(Ok(CatalogInvalidationCapture{actor:current.actor,progress,observed,deadline,events,affected_catalogs}))
  }).await?;deadline_check(cut.value.deadline,clock.as_ref(),Some(cut.value.observed))?;Ok(cut.value)
 }
-pub(crate) async fn recheck_invalidation(root:&ActualRaft,registry:MetaScopeRoute,expected:CoordinatorFence,certificate:[u8;32],progress:CoordinatorInvalidationProgress,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<Option<CatalogCacheActor>,ReadFailure>{
+pub(crate) async fn recheck_invalidation(root:&ActualRaft,registry:MetaScopeRoute,expected:CoordinatorFence,certificate:[u8;32],progress:CoordinatorInvalidationProgress,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<Option<(CatalogCacheActor, ReadPublication)>, ReadFailure>{
  let slice=read_slice(deadline,clock.as_ref())?;let cut=with_verified_view(root,slice,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{let current=match select(inner,view,selected,cluster,group,applied,observed,&registry,certificate,&expected)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
  if applied.term!=progress.applied.term||applied.node_id!=progress.applied.node_id||progress.require_current(&current.cell.member,&expected,&registry,&current.catalog_route,selected.generation,current.activation,applied,&current.watermark).is_err(){return Ok(Ok(None))}Ok(Ok(Some((current.actor,current.cell.member.expires_at))))}).await?;
- let Some((actor,expiry))=cut.value else{return Ok(None)};
- super::read::check_publication(deadline,clock.as_ref(),cut.observed,expiry)?;
- Ok(Some(actor))
+ checked_actor(cut, deadline, clock.as_ref())
 }
 
-pub(crate) async fn read_config_policy(root:&ActualRaft,registry:MetaScopeRoute,expected:CoordinatorFence,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CatalogConfigPolicyObservation,ReadFailure>{
+pub(crate) async fn read_config_policy(root:&ActualRaft,registry:MetaScopeRoute,expected:CoordinatorFence,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<(CatalogConfigPolicyObservation, ReadPublication), ReadFailure>{
  let cut=with_verified_view(root,deadline,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{
   let current=match select(inner,view,selected,cluster,group,applied,observed,&registry,certificate,&expected)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   Ok(Ok(current.config))
  }).await?;
- super::read::check_publication(deadline,clock.as_ref(),cut.observed,cut.value.expires)?;
+ let publication = ReadPublication::new(deadline, cut.observed, cut.value.expires);
+ publication.check(clock.as_ref())?;
  // The caller may already be bound by an earlier baseline cut. A policy
  // read must never extend that workflow, even after a Coordinator renewal.
  let mut config=cut.value;
  config.expires=config.expires.min(deadline.absolute_deadline());
- Ok(config)
+ Ok((config, publication))
 }

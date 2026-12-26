@@ -40,6 +40,19 @@ names of immutable files remain with their existing owners. The gRPC
 decoder checks that a supplied SHA-256 value has exactly 32 bytes and
 preserves it verbatim.
 
+The registry service groups Worker membership, telemetry and paged reads
+with the Coordinator membership and catalog baseline handlers. Both
+use the same read position encoding. The host supplies one cursor seal
+for the listener. Each consumer still verifies its own operation, actor and
+deadline. Worker point reads, list pages and Watch batches carry the latest
+authorization time and the shortened read deadline through response assembly.
+The service rechecks both before publishing a result or retaining the
+next list token. The catalog baseline, invalidation and configuration
+policy handlers also retain the final Coordinator authorization through
+response assembly. Both registries clear retained continuations when a
+trusted clock sample is unavailable or invalid. A clock fault prevents
+publication.
+
 The Source stage protocol owns the bounded object inventory, transfer slots,
 worker qualifications, independent observations and persisted state. Its
 transition checks and the task frame codec use the `capability-ingress`
@@ -188,6 +201,17 @@ typed TaskWindow RPC service exposes Open, Reserve, Dispatch, Complete, Cancel a
 Replace transitions over mTLS with per-method pre-decode bounds, ReadDeadline,
 try-acquire admission, idempotent receipt replay/resolve and no generic KV
 surface.
+
+Task windows use the execution owner's validated root and trusted clock.
+They have an independent admission limit. Before publishing an observation,
+receipt or missing result, the service rechecks the original wall and
+monotonic time budget for that RPC along with the latest Coordinator
+authorization. A cold receipt lookup keeps the earlier archive deadline
+and the clock samples collected while fetching evidence. If authorization
+expires while preparing a committed reply, an unavailable response leaves
+the submission outcome unknown. Resolution can look up an earlier
+operation after its deadline under a new status deadline. A timeout
+cannot establish that an operation is missing.
 
 For an external write that was reserved and never dispatched, the Java
 Coordinator can use `ExecutionOwnerClient.taskWindows()` on its existing

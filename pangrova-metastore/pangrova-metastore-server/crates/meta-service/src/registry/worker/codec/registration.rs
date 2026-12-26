@@ -1,18 +1,20 @@
 //! Wire conversion for the immutable part of a Worker registration.
 //! Generated field presence is retained until the canonical Worker model is checked.
+use super::{ident, identity, invalid, require_sha256_bytes, required};
 use meta_protocol::{
     rpc as wire,
     worker_model::{StageMode, StagePreparation, WorkerRegistration, WorkerShuffle},
 };
 use tonic::Status;
-use super::{identity, ident, invalid, required, require_sha256_bytes};
 
 fn port(v: Option<u32>) -> Result<u16, Status> {
     u16::try_from(required(v, "port or version presence")?)
         .map_err(|_| invalid("port or version bounds"))
 }
 
-pub(super) fn decode_registration(w: wire::WorkerRegistration) -> Result<WorkerRegistration, Status> {
+pub(super) fn decode_registration(
+    w: wire::WorkerRegistration,
+) -> Result<WorkerRegistration, Status> {
     use wire::worker_shuffle_deployment::Mode as S;
     use wire::worker_stage_preparation::Mode as M;
 
@@ -65,7 +67,10 @@ pub(super) fn encode_registration(v: WorkerRegistration) -> wire::WorkerRegistra
             WorkerShuffle::Local => (S::Local, None),
             WorkerShuffle::Remote(p) => (S::Remote, Some(p)),
         };
-        wire::WorkerShuffleDeployment { mode: mode as i32, provider }
+        wire::WorkerShuffleDeployment {
+            mode: mode as i32,
+            provider,
+        }
     });
     let stage = v.stage.map(|s| wire::WorkerStagePreparation {
         mode: match s.mode {

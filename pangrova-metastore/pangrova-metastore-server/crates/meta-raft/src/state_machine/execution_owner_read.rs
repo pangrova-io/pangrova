@@ -1,6 +1,6 @@
 //! Original co-located execution authority. No expired/missing equivalence,
 //! caller-supplied role, or archive-absence inference.
-use crate::ActualRaft;
+use crate::{ActualRaft, state_machine::ReadPublication};
 use std::{io,sync::Arc};
 use meta_protocol::{coordinator_model::CoordinatorFence,command_model::{MetaScopeRoute,InstantValue},execution_owner_model::{ExecutionOwnerIntent,ExecutionOwnerReceipt},root_directory_model::EXECUTION_OWNER_SCOPE,state_model::{self,AnchorState,OwnerIndex,ReceiptBudget,OperationReceipt},storage_model::PersistedLogId,receipt::archive::{ArchiveRoot,ArchiveLimits,retention::{ArchiveRetentionPolicy,ArchiveAdmissionEvidence}}};
 use meta_storage::{Family,ReadView};
@@ -18,7 +18,7 @@ pub(super) async fn finish(
     root: &ActualRaft, route: &MetaScopeRoute, certificate: [u8; 32],
     before: &VerifiedActorContext, observed: InstantValue, deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
-) -> Result<(), ReadFailure> {
+) -> Result<ReadPublication, ReadFailure> {
     let after = authorization(root, route, certificate, deadline, clock.clone()).await?;
     verify_publication(before, &after, observed, deadline, clock.as_ref())
 }
@@ -26,13 +26,13 @@ pub(super) async fn finish(
 fn verify_publication(
     before: &VerifiedActorContext, after: &VerifiedActorContext, observed: InstantValue,
     deadline: ReadDeadline, clock: &dyn TrustedReadClock,
-) -> Result<(), ReadFailure> {
+) -> Result<ReadPublication, ReadFailure> {
     if !before.unchanged_at(after, observed) {
         return Err(ReadFailure::Unavailable);
     }
-    super::read::check_publication(
-        deadline, clock, after.observed, after.authority_expires_at(),
-    )
+    let publication = ReadPublication::new(deadline, after.observed, after.authority_expires_at());
+    publication.check(clock)?;
+    Ok(publication)
 }
 pub(super) fn check_selected(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,route:&MetaScopeRoute,ctx:&VerifiedActorContext)->io::Result<Result<(),ReadFailure>>{
  if observed<ctx.observed||!ctx.registry_applied.at_or_before(applied)||observed>=ctx.member_expires_at{return Ok(Err(ReadFailure::Unavailable))}
@@ -68,10 +68,18 @@ pub(super) fn selected_archive(
     }
     Ok((activation, archive, limits))
 }
+pub(crate) struct PreparedExecution {
+    pub enrollment_revision: u64,
+    pub observed: InstantValue,
+    pub activation: u64,
+    pub evidence: Option<ArchiveAdmissionEvidence>,
+    pub publication: ReadPublication,
+}
+
 pub(crate) async fn prepare(
     root: &ActualRaft, route: &MetaScopeRoute, owner: &CoordinatorFence, certificate: [u8; 32],
     deadline: ReadDeadline, clock: Arc<dyn TrustedReadClock>,
-) -> Result<(u64, InstantValue, u64, Option<ArchiveAdmissionEvidence>), ReadFailure> {
+) -> Result<PreparedExecution, ReadFailure> {
     require_route(route)?;
     let before = authority_read::authorize_live(root, root, route.clone(), certificate, deadline, clock.clone()).await?;
     if &before.fence != owner { return Err(ReadFailure::PermissionDenied); }
@@ -90,8 +98,14 @@ pub(crate) async fn prepare(
         Ok(Ok((activation, evidence)))
     }).await?;
     let after = authority_read::authorize_live(root, root, route.clone(), certificate, deadline, clock.clone()).await?;
-    verify_publication(&before, &after, cut.observed, deadline, clock.as_ref())?;
-    Ok((after.cut.enrollment_revision, after.observed, cut.value.0, cut.value.1))
+    let publication = verify_publication(&before, &after, cut.observed, deadline, clock.as_ref())?;
+    Ok(PreparedExecution {
+        enrollment_revision: after.cut.enrollment_revision,
+        observed: after.observed,
+        activation: cut.value.0,
+        evidence: cut.value.1,
+        publication,
+    })
 }
 #[derive(Clone,Debug,Eq,PartialEq)]pub enum ExecutionOperationStatus{Receipt(ExecutionOwnerReceipt),KnownMissing{applied:PersistedLogId,observed:InstantValue},Unavailable}
 pub(crate) async fn resolve(root:&ActualRaft,route:MetaScopeRoute,intent:ExecutionOwnerIntent,digest:[u8;32],certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<ExecutionOperationStatus,ReadFailure>{

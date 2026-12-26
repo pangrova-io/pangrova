@@ -24,7 +24,7 @@ mod read_index_qualification;
 pub mod read_deadline;
 mod read;
 mod current_anchor_read;
-pub use read::{check_publication,install_read_diagnostics,ReadDiagnostic,ReadFailure,TrustedReadClock};
+pub use read::{ReadPublication,check_publication,install_read_diagnostics,ReadDiagnostic,ReadFailure,TrustedReadClock};
 pub use current_anchor_read::{AnchorRequest,AnchorOutcome};
 
 #[cfg(test)]

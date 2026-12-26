@@ -112,7 +112,7 @@ impl OperatorConfig{
             user.tls.certificate_pem==self.tls.certificate_pem||user.tls.private_key_pem==self.tls.private_key_pem{
             return Err(invalid("distinct bounded user/peer listener required"))
         }
-        if meta_service::coordinator_membership_service::required_catalog_memory(user.admission.catalog_sessions,user.admission.catalog_capture_records,user.admission.catalog_capture_bytes)?>user.admission.catalog_total_bytes{return Err(invalid("actual catalog capture memory exceeds host quota"))}
+        if meta_service::registry::required_catalog_memory(user.admission.catalog_sessions,user.admission.catalog_capture_records,user.admission.catalog_capture_bytes)?>user.admission.catalog_total_bytes{return Err(invalid("actual catalog capture memory exceeds host quota"))}
         let user_bytes=user.admission.charged_bytes(user.requests,user.admin_requests,user.provider_control_requests,user.per_connection)?;
         buffered=buffered.checked_add(user_bytes).ok_or_else(||invalid("host combined buffered payload quota overflow"))?;
         let user_tls=PeerTlsMaterial{ca:read_local(&user.tls.ca_pem,TLS_FILE_MAX,false)?,

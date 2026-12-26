@@ -1,7 +1,7 @@
 //! Read paths for TaskWindow mutation preparation, idempotent resolution and
 //! bounded status. Uses the same authenticated Coordinator execution route,
 //! current selected archive/root and ReadIndex as every execution domain.
-use crate::ActualRaft;
+use crate::{ActualRaft, state_machine::ReadPublication};
 use std::{io, sync::Arc};
 use meta_protocol::{
     command_model::{InstantValue, MetaScopeRoute},
@@ -25,7 +25,7 @@ pub enum TaskWindowOperationStatus {
 pub(crate) async fn resolve(
     root: &ActualRaft, route: MetaScopeRoute, intent: TaskWindowIntent, digest: [u8; 32],
     certificate: [u8; 32], deadline: ReadDeadline, clock: Arc<dyn TrustedReadClock>,
-) -> Result<TaskWindowOperationStatus, ReadFailure> {
+) -> Result<(TaskWindowOperationStatus, ReadPublication), ReadFailure> {
     let before = execution_owner_read::authorization(root, &route, certificate, deadline, clock.clone()).await?;
     if before.fence != intent.owner || intent.digest().map_err(|_| ReadFailure::PermissionDenied)? != digest {
         return Err(ReadFailure::PermissionDenied);
@@ -55,13 +55,15 @@ pub(crate) async fn resolve(
         }
         Ok(Ok(TaskWindowOperationStatus::Receipt(receipt)))
     }).await?;
-    execution_owner_read::finish(root, &route, certificate, &before, cut.observed, deadline, clock).await?;
-    Ok(cut.value)
+    let publication = execution_owner_read::finish(
+        root, &route, certificate, &before, cut.observed, deadline, clock,
+    ).await?;
+    Ok((cut.value, publication))
 }
 pub(crate) async fn read(
     root: &ActualRaft, route: MetaScopeRoute, identity: TaskWindowIdentity, certificate: [u8; 32],
     deadline: ReadDeadline, clock: Arc<dyn TrustedReadClock>,
-) -> Result<Option<(TaskWindowSnapshot, PersistedLogId, InstantValue)>, ReadFailure> {
+) -> Result<(Option<(TaskWindowSnapshot, PersistedLogId, InstantValue)>, ReadPublication), ReadFailure> {
     execution_owner_read::require_route(&route)?;
     identity.validate().map_err(|_| ReadFailure::PermissionDenied)?;
     let before = execution_owner_read::authorization(root, &route, certificate, deadline, clock.clone()).await?;
@@ -81,6 +83,8 @@ pub(crate) async fn read(
         })?;
         Ok(Ok(snapshot.map(|window| (window, applied, observed))))
     }).await?;
-    execution_owner_read::finish(root, &route, certificate, &before, cut.observed, deadline, clock).await?;
-    Ok(cut.value)
+    let publication = execution_owner_read::finish(
+        root, &route, certificate, &before, cut.observed, deadline, clock,
+    ).await?;
+    Ok((cut.value, publication))
 }

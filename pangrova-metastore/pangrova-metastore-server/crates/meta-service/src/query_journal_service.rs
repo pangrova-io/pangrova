@@ -11,7 +11,7 @@ use meta_raft::{node::RunningGroup,state_machine::{ReadFailure,TrustedReadClock,
 use prost::Message;
 use tonic::{Request,Response,Status};
 use tokio::sync::Semaphore;
-use super::{codec::{wire_log,invalid,required,route,time,wire_time,wire_route},transport::tls::certificate,read_cursor_seal::ReadCursorSeal};
+use super::{codec::{wire_log,invalid,required,route,time,wire_time,wire_route},transport::tls::certificate,transport::cursor::ReadCursorSeal};
 const DOMAIN:&[u8]=b"PANGROVA-META-QUERY-JOURNAL-ACCEPTED-FRAME-READ-V17\0";
 fn failure(f:ReadFailure)->wire::SourceAuthorityUnavailable{wire::SourceAuthorityUnavailable{reason:match f{ReadFailure::NoQuorum=>7,ReadFailure::StaleRoute=>1,ReadFailure::PermissionDenied=>2,ReadFailure::DeadlineExceeded=>8,ReadFailure::Unavailable=>10}}}
 fn hash(v:Vec<u8>)->Result<[u8;32],Status>{let h:[u8;32]=v.try_into().map_err(|_|invalid("exact journal SHA"))?;if h==[0;32]{return Err(invalid("zero journal SHA"))}Ok(h)}

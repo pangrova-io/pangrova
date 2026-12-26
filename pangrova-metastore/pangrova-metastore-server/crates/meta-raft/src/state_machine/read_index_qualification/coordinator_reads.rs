@@ -35,7 +35,9 @@ async fn require_final_lease(
     read: impl std::ops::AsyncFn(ReadDeadline, Arc<dyn TrustedReadClock>) -> Result<(), ReadFailure>,
 ) {
     let start = shift(expiry, -2);
-    let deadline = || ReadDeadline::start(start, shift(expiry, 3)).unwrap();
+    // A rollback to the request start is inside the original budget
+    // but predates the final authorization and must still be rejected.
+    let deadline = || ReadDeadline::start(shift(start, -1), shift(expiry, 3)).unwrap();
     let clock = |expire_on| Arc::new(PublicationClock { start, expiry, samples: AtomicUsize::new(0), expire_on });
     // Count the actual successful path so the test has no hard-coded number
     // of clock samples per ReadIndex. Only the final sample changes.
@@ -142,7 +144,7 @@ async fn coordinator_read_case() {
             Arc::new(FixtureClock),
         )
     };
-    let selected = policy(caller_limit).await.unwrap();
+    let (selected, policy_publication) = policy(caller_limit).await.unwrap();
     assert_eq!(selected.route.scope_id, SECURITY_SOURCE_PUBLICATION_SCOPE);
     let member_key =
         coordinator_model::member_key(selected.generation, &f.coordinator.identity.coordinator_id).unwrap();
@@ -151,6 +153,8 @@ async fn coordinator_read_case() {
     let expiry = member.member.expires_at;
     assert!(expiry > caller_limit);
     assert_eq!(selected.expires, caller_limit);
+    let at = |start| PublicationClock { start, expiry, samples: AtomicUsize::new(0), expire_on: usize::MAX };
+    assert_eq!(policy_publication.check(&at(caller_limit)), Err(ReadFailure::DeadlineExceeded));
     require_final_lease(expiry, async |deadline, clock| {
         let result = directory_route_read::resolve_scope(
             &node, f.root.route.clone(), f.route.scope_id.clone(), f.certificate, deadline, clock,
@@ -207,8 +211,16 @@ async fn coordinator_read_case() {
     )
     .await
     .unwrap();
+    // Encoding and waiting for a continuation slot happen after the last
+    // ReadIndex. Test that separate boundary without altering the trace.
+    let check_delivery = |publication: super::super::ReadPublication, expiry| {
+        assert_eq!(publication.check(&at(shift(expiry, -2))), Ok(()));
+        assert_eq!(publication.check(&at(shift(expiry, -1))), Ok(()));
+        assert_eq!(publication.check(&at(expiry)), Err(ReadFailure::PermissionDenied));
+        assert_eq!(publication.check(&at(shift(expiry, -3))), Err(ReadFailure::Unavailable));
+    };
     require_final_lease(expiry, async |deadline, clock| {
-        let value = coordinator_catalog_read::read_config_policy(
+        let (value, publication) = coordinator_catalog_read::read_config_policy(
             &node,
             registry.clone(),
             f.coordinator.clone(),
@@ -219,6 +231,7 @@ async fn coordinator_read_case() {
         .await?;
         assert_eq!(value.route, selected.route);
         assert_eq!(value.expires, expiry);
+        check_delivery(publication, expiry);
         Ok(())
     })
     .await;
@@ -233,7 +246,9 @@ async fn coordinator_read_case() {
             clock,
         )
         .await?;
-        assert_eq!(actor.as_ref(), Some(&baseline.actor));
+        let (actor, publication) = actor.expect("current catalog baseline");
+        assert_eq!(actor, baseline.actor);
+        check_delivery(publication, expiry);
         Ok(())
     })
     .await;
@@ -248,7 +263,9 @@ async fn coordinator_read_case() {
             clock,
         )
         .await?;
-        assert_eq!(actor.as_ref(), Some(&invalidation.actor));
+        let (actor, publication) = actor.expect("current catalog invalidation");
+        assert_eq!(actor, invalidation.actor);
+        check_delivery(publication, expiry);
         Ok(())
     })
     .await;
@@ -270,13 +287,14 @@ async fn coordinator_read_case() {
     other_peer.certificate[0] ^= 1;
     assert!(!live.unchanged_at(&other_peer, live.observed));
     require_final_lease(live.authority_expires_at(), async |deadline, clock| {
-        let (enrollment, _, activation, evidence) = execution_owner_read::prepare(
+        let prepared = execution_owner_read::prepare(
             &node, &f.route, &f.coordinator, f.certificate, deadline, clock,
         )
         .await?;
-        assert_eq!(enrollment, f.enrollment_revision);
-        assert_eq!(activation, 1);
-        assert!(evidence.is_some());
+        assert_eq!(prepared.enrollment_revision, f.enrollment_revision);
+        assert_eq!(prepared.activation, 1);
+        assert!(prepared.evidence.is_some());
+        check_delivery(prepared.publication, live.authority_expires_at());
         Ok(())
     })
     .await;
@@ -315,14 +333,15 @@ async fn coordinator_read_case() {
         },
     };
     require_final_lease(expiry, async |deadline, clock| {
-        let snapshot =
+        let (snapshot, publication) =
             task_window_read::read(&node, f.route.clone(), identity.clone(), f.certificate, deadline, clock).await?;
         assert!(snapshot.is_none());
+        check_delivery(publication, expiry);
         Ok(())
     })
     .await;
     require_final_lease(expiry, async |deadline, clock| {
-        let result = task_window_read::resolve(
+        let (result, publication) = task_window_read::resolve(
             &node,
             f.route.clone(),
             intent.clone(),
@@ -333,6 +352,7 @@ async fn coordinator_read_case() {
         )
         .await?;
         assert!(matches!(result, TaskWindowOperationStatus::KnownMissing { .. }));
+        check_delivery(publication, expiry);
         Ok(())
     })
     .await;
