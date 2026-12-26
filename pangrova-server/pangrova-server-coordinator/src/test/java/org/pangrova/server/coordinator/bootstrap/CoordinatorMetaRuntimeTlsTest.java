@@ -1,23 +1,38 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
+import jakarta.ws.rs.container.ContainerRequestContext;
+import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.coordinator.file.importing.StageImportCurrentAuthority;
+import org.pangrova.coordinator.file.importing.StageImportJobService;
+import org.pangrova.coordinator.file.importing.enums.StageSubjectGuard;
 import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
 import org.pangrova.coordinator.query.task.write.WriteAllocationIntent;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.file.api.importing.StageImportAccess;
+import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.filesystem.api.object.ExactObjectReadStream;
 import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.persistence.file.api.importing.StageImportJobStore;
+import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
@@ -35,6 +50,7 @@ import org.pangrova.protocol.meta.v1.SourceMetadataPrivilege;
 import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.protocol.meta.v1.SourceTaskProgressOutcome;
+import org.pangrova.protocol.rest.file.StageImportSourceHttp;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
@@ -48,10 +64,24 @@ import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.v2.WriteTaskOptions;
+import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.api.enums.AuthorizedReadMode;
 import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.security.authentication.AuthenticationManager;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
+import org.pangrova.server.coordinator.bootstrap.catalog.CatalogConfigProviderPolicy;
+import org.pangrova.server.coordinator.bootstrap.catalog.CatalogInstallationFixtures;
+import org.pangrova.server.coordinator.bootstrap.catalog.CoordinatorCatalogSynchronizer;
+import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogBaselineInstaller;
+import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
+import org.pangrova.server.coordinator.http.endpoint.AuthenticationFilter;
+import org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource;
+import org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource;
+import org.pangrova.table.api.enums.OwnershipMode;
+import org.pangrova.table.api.enums.TableControlProvenance;
+import org.pangrova.table.api.enums.TableControlState;
+import org.pangrova.table.api.ownership.TableControlRecord;
 import java.io.ByteArrayInputStream;
 import java.lang.reflect.Proxy;
 import java.util.Map;
@@ -78,6 +108,8 @@ import org.pangrova.coordination.api.membership.WorkerShuffleDeployment;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.metastore.client.CoordinatorCatalogBaselineClient;
+import org.pangrova.metastore.client.CoordinatorMembershipSession.CatalogPublication;
+import org.pangrova.metastore.client.VerifiedCoordinatorCatalogInvalidation;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.execution.context.TaskRequestFactory;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
@@ -99,6 +131,11 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogBaseline;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogBaselineComplete;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogBaselinePage;
+import org.pangrova.protocol.meta.v1.CoordinatorCatalogConfigPolicy;
+import org.pangrova.protocol.meta.v1.CoordinatorCatalogInvalidationPage;
+import org.pangrova.protocol.meta.v1.CoordinatorCatalogInvalidationProgress;
+import org.pangrova.protocol.meta.v1.CoordinatorCatalogInvalidationRecord;
+import org.pangrova.protocol.meta.v1.CoordinatorCatalogRecord;
 import org.pangrova.protocol.meta.v1.CoordinatorMemberLifecycle;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipMutationRequest;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipMutationResponse;
@@ -113,6 +150,10 @@ import org.pangrova.protocol.meta.v1.ListWorkersResponse;
 import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.ReadCoordinatorCatalogBaselineRequest;
 import org.pangrova.protocol.meta.v1.ReadCoordinatorCatalogBaselineResponse;
+import org.pangrova.protocol.meta.v1.ReadCoordinatorCatalogConfigPolicyRequest;
+import org.pangrova.protocol.meta.v1.ReadCoordinatorCatalogConfigPolicyResponse;
+import org.pangrova.protocol.meta.v1.ReadCoordinatorCatalogInvalidationRequest;
+import org.pangrova.protocol.meta.v1.ReadCoordinatorCatalogInvalidationResponse;
 import org.pangrova.protocol.meta.v1.ReadCoordinatorEnrollmentRequest;
 import org.pangrova.protocol.meta.v1.ReadCoordinatorEnrollmentResponse;
 import org.pangrova.protocol.meta.v1.ReadRoute;
@@ -140,6 +181,7 @@ import org.pangrova.protocol.meta.v1.WorkerTenantUsage;
 import org.pangrova.protocol.meta.v1.WorkerRegistryServiceGrpc;
 import org.pangrova.protocol.meta.v1.WorkerUnavailable;
 import org.pangrova.protocol.meta.v1.WorkerWatchCursor;
+import org.pangrova.protocol.meta.v1.WorkerWatchPosition;
 import org.pangrova.testing.testkit.function.ActualNativeCatalogue;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
@@ -190,7 +232,11 @@ final class CoordinatorMetaRuntimeTlsTest {
             fixture.runtime.attachWorkerManager(manager);
             fixture.runtime.start(18080);
 
-            assertThat(fixture.runtime.readyLeaseLive()).isTrue();
+            // The hard transition must already be committed when start returns.
+            // Its local grant is suspended during each in-flight renewal.
+            assertThat(fixture.coordinator.current.getLifecycle())
+                    .isEqualTo(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY);
+            await().atMost(Duration.ofSeconds(2)).until(fixture.runtime::readyLeaseLive);
             assertThat(fixture.runtime.workerRegistry().activeWorkerInfos()).hasSize(1);
             assertThat(manager.getActiveWorkers()).hasSize(1);
             WorkerInfo worker = manager.getActiveWorkers().get(0);
@@ -229,12 +275,16 @@ final class CoordinatorMetaRuntimeTlsTest {
             assertThat(fixture.coordinator.events).containsExactly("register", "markReady");
             assertThat(fixture.coordinator.baselines).hasValue(1);
 
-            await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->
-                    assertThat(fixture.coordinator.renews.get()).isPositive());
+            var suspended = new java.util.concurrent.CompletableFuture<Boolean>();
+            fixture.coordinator.beforeRenewalReply.set(() -> suspended.complete(
+                    !fixture.runtime.readyLeaseLive() && !fixture.runtime.registeredLeaseLive()));
+            assertThat(suspended.get(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            assertThat(fixture.coordinator.renews.get()).isPositive();
+            await().atMost(Duration.ofSeconds(2)).until(fixture.runtime::readyLeaseLive);
 
             fixture.runtime.beginDrain();
             assertThat(fixture.runtime.readyLeaseLive()).isFalse();
-            assertThat(fixture.runtime.registeredLeaseLive()).isTrue();
+            await().atMost(Duration.ofSeconds(2)).until(fixture.runtime::registeredLeaseLive);
             assertThat(fixture.coordinator.current.getLifecycle())
                     .isEqualTo(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING);
 
@@ -248,33 +298,181 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     @Test
+    void startupRenewsWhileInstallingCatalogsAndWaitingForTheFirstWorkerView() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.configureCatalogBaselineInstaller((BaselineObserver) (baseline, policy, maximum) -> {
+                int before = fixture.coordinator.renews.get();
+                await().atMost(Duration.ofSeconds(2)).until(() -> fixture.coordinator.renews.get() > before);
+                assertThat(fixture.runtime.readyLeaseLive()).isFalse();
+                baseline.requireLive();
+                return CatalogPublication.UNCHANGED;
+            });
+            fixture.workers.blockList = new java.util.concurrent.CountDownLatch(1);
+            var starter = java.util.concurrent.Executors.newSingleThreadExecutor();
+            try {
+                var startup = starter.submit(() -> fixture.runtime.start(18080));
+                assertThat(fixture.workers.listEntered.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                int before = fixture.coordinator.renews.get();
+                await().atMost(Duration.ofSeconds(2)).until(() -> fixture.coordinator.renews.get() > before);
+                assertThat(fixture.coordinator.events).containsExactly("register", "markReady");
+                assertThat(fixture.runtime.readyLeaseLive()).isFalse();
+                fixture.workers.blockList.countDown();
+                startup.get(3, java.util.concurrent.TimeUnit.SECONDS);
+                await().atMost(Duration.ofSeconds(2)).until(fixture.runtime::readyLeaseLive);
+            } finally {
+                fixture.workers.blockList.countDown();
+                starter.shutdownNow();
+                assertThat(starter.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
+    @Test
+    void unresolvedStartupRenewalNeverPublishesReadyAndRollbackResolvesWithoutReplay() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.workers.blockList = new java.util.concurrent.CountDownLatch(1);
+            var starter = java.util.concurrent.Executors.newSingleThreadExecutor();
+            try {
+                var startup = starter.submit(() -> fixture.runtime.start(18080));
+                assertThat(fixture.workers.listEntered.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                fixture.coordinator.withholdRenewal = true;
+                await().atMost(Duration.ofSeconds(2)).until(() -> fixture.coordinator.renewalLookups.get() > 0);
+                int renewals = fixture.coordinator.renews.get();
+                fixture.workers.blockList.countDown();
+                assertThatThrownBy(() -> startup.get(3, java.util.concurrent.TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(IllegalStateException.class)
+                        .hasRootCauseMessage("Coordinator startup lacks a confirmed live Ready lease");
+                assertThat(fixture.runtime.readyLeaseLive()).isFalse();
+                int lookups = fixture.coordinator.renewalLookups.get();
+                fixture.coordinator.withholdRenewal = false;
+                fixture.runtime.shutdown();
+                assertThat(fixture.coordinator.renews).hasValue(renewals);
+                assertThat(fixture.coordinator.renewalLookups).hasValue(lookups + 1);
+                assertThat(fixture.coordinator.events)
+                        .containsExactly("register", "markReady", "beginDrain", "retire");
+            } finally {
+                fixture.coordinator.withholdRenewal = false;
+                fixture.workers.blockList.countDown();
+                starter.shutdownNow();
+                assertThat(starter.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
+    @Test
+    void leaseOwnerResolvesLostDrainAckBeforeShutdownRetiresTheSameMember() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            fixture.coordinator.loseDrainReply = true;
+            assertThatThrownBy(fixture.runtime::beginDrain).isInstanceOf(io.grpc.StatusRuntimeException.class);
+            assertThat(fixture.runtime.readyLeaseLive()).isFalse();
+            await().atMost(Duration.ofSeconds(3)).until(() -> fixture.coordinator.drainLookups.get() == 1
+                    && fixture.runtime.registeredLeaseLive());
+            assertThat(fixture.coordinator.current.getLifecycle())
+                    .isEqualTo(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING);
+            fixture.runtime.shutdown();
+            assertThat(fixture.coordinator.drainLookups).hasValue(1);
+            assertThat(fixture.coordinator.events)
+                    .containsExactly("register", "markReady", "beginDrain", "retire");
+            assertThat(fixture.coordinator.current.getLifecycle())
+                    .isEqualTo(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED);
+        }
+    }
+
+    @Test
+    void shutdownSettlesEachLostReplyOnceInsideItsOriginalDeadline() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            fixture.coordinator.loseDrainReply = true;
+            fixture.coordinator.requireOriginalShutdownBudget = true;
+            fixture.coordinator.loseRetirementReply = true;
+            fixture.runtime.shutdown();
+            assertThat(fixture.coordinator.drainLookups).hasValue(1);
+            assertThat(fixture.coordinator.retirementLookups).hasValue(1);
+            assertThat(fixture.coordinator.events)
+                    .containsExactly("register", "markReady", "beginDrain", "retire");
+            assertThat(fixture.coordinator.current.getLifecycle())
+                    .isEqualTo(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED);
+            assertThat(fixture.runtime.registeredLeaseLive()).isFalse();
+        }
+    }
+
+    @Test
+    void shutdownCannotClaimRetirementWhenTheOnlyLookupIsUnavailable() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            fixture.coordinator.requireOriginalShutdownBudget = true;
+            fixture.coordinator.loseRetirementReply = true;
+            fixture.coordinator.withholdRetirement = true;
+            assertThatThrownBy(fixture.runtime::shutdown)
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("acknowledgement unavailable");
+            fixture.runtime.shutdown();
+            assertThat(fixture.coordinator.retirementLookups).hasValue(1);
+            assertThat(fixture.coordinator.events)
+                    .containsExactly("register", "markReady", "beginDrain", "retire");
+            assertThat(fixture.runtime.registeredLeaseLive()).isFalse();
+        }
+    }
+
+    @Test
+    void shutdownDoesNotLookUpAnExplicitRetirementDenial() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            fixture.coordinator.denyRetirement = true;
+            assertThatThrownBy(fixture.runtime::shutdown)
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("acknowledgement unavailable");
+            assertThat(fixture.coordinator.retirementLookups).hasValue(0);
+            assertThat(fixture.coordinator.events)
+                    .containsExactly("register", "markReady", "beginDrain", "retire");
+            assertThat(fixture.coordinator.current.getLifecycle())
+                    .isEqualTo(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING);
+        }
+    }
+
+    @Test
     void unavailableWorkerViewFailsClosedAndRecoversOnlyFromFreshMetaView() throws Exception {
         try (var fixture = new Fixture()) {
             WorkerManager manager = new WorkerManager(20_000, 60_000, fixture.runtime.workerRegistry(), NATIVE);
             fixture.runtime.attachWorkerManager(manager);
             fixture.runtime.start(18080);
-            await().atMost(Duration.ofSeconds(2)).untilAsserted(() ->
-                    assertThat(manager.getActiveWorkers()).hasSize(1));
+            await().atMost(Duration.ofSeconds(2)).until(() -> manager.getActiveWorkers().size() == 1);
 
             fixture.workers.unavailable = true;
-            await().atMost(Duration.ofSeconds(2)).untilAsserted(() ->
-                    assertThat(manager.getActiveWorkers()).isEmpty());
+            await().atMost(Duration.ofSeconds(2)).until(() -> fixture.workers.deniedLists.get() > 0
+                    && manager.getActiveWorkers().isEmpty());
             await().atMost(Duration.ofSeconds(1)).untilAsserted(() ->
                     assertThat(fixture.runtime.readyLeaseLive()).isTrue());
 
-            fixture.workers.unavailable = false;
             fixture.workers.includeWorker = false;
-            await().atMost(Duration.ofSeconds(2)).untilAsserted(() ->
-                    assertThat(manager.getActiveWorkers()).isEmpty());
+            fixture.workers.unavailable = false;
+            await().atMost(Duration.ofSeconds(2)).until(() -> fixture.workers.emptyLists.get() > 0
+                    && manager.getActiveWorkers().isEmpty());
             fixture.workers.includeWorker = true;
-            await().atMost(Duration.ofSeconds(2)).untilAsserted(() ->
-                    assertThat(manager.getActiveWorkers()).hasSize(1));
+            await().atMost(Duration.ofSeconds(2)).until(() -> manager.getActiveWorkers().size() == 1);
+
+            // The current List and its telemetry must physically exit before channel shutdown.
+            fixture.workers.blockList = new java.util.concurrent.CountDownLatch(1);
+            var closer = java.util.concurrent.Executors.newSingleThreadExecutor();
+            try {
+                assertThat(fixture.workers.listEntered.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                var shutdown = closer.submit(fixture.runtime::shutdown);
+                assertThatThrownBy(() -> shutdown.get(100, java.util.concurrent.TimeUnit.MILLISECONDS))
+                        .isInstanceOf(java.util.concurrent.TimeoutException.class);
+                fixture.workers.blockList.countDown();
+                shutdown.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                assertThat(fixture.coordinator.current.getLifecycle())
+                        .isEqualTo(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED);
+            } finally {
+                fixture.workers.blockList.countDown();
+                closer.shutdownNow();
+                assertThat(closer.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            }
         }
     }
 
     @Test
     void metaTaskSelectionEmitterDerivesExactSealAndFailsClosedWithoutRegistrar() throws Exception {
-        try (var fixture = new Fixture()) {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
             fixture.runtime.start(18080);
             var fence = fixture.runtime.currentProcessFence();
             var worker = workerInfo("00000000-0000-0000-0000-000000000001",
@@ -313,7 +511,7 @@ final class CoordinatorMetaRuntimeTlsTest {
 
     @Test
     void productionRegistrarRegistersOriginalSourceTaskAndDuplicateIsIdempotent() throws Exception {
-        try (var fixture = new Fixture()) {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
             fixture.runtime.start(18080);
             var harness = OriginalTaskHarness.create(fixture.runtime);
             var emitter = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
@@ -355,7 +553,7 @@ final class CoordinatorMetaRuntimeTlsTest {
 
     @Test
     void productionRegistrarFailsClosedOnMismatchUnavailableDeniedAndMissingRoute() throws Exception {
-        try (var fixture = new Fixture()) {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
             fixture.runtime.start(18080);
             var harness = OriginalTaskHarness.create(fixture.runtime);
             var emitter = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
@@ -674,6 +872,9 @@ final class CoordinatorMetaRuntimeTlsTest {
     private static final class SourceAuthorityTaskService
             extends SourceAuthorityServiceGrpc.SourceAuthorityServiceImplBase {
         final AtomicInteger registrations = new AtomicInteger();
+        final AtomicInteger fileCalls = new AtomicInteger();
+        final AtomicReference<Runnable> beforeFileReply = new AtomicReference<>();
+        volatile boolean loseFileReceipt;
         volatile RegisterOriginalSourceTaskRequest last;
         volatile boolean denied;
         volatile boolean unavailable;
@@ -722,10 +923,15 @@ final class CoordinatorMetaRuntimeTlsTest {
                 SourceAuthorityUnavailable.Reason.PERMISSION_DENIED;
         volatile long catalogAclRevision = 1;
         volatile ReadSourceCatalogAclRequest lastCatalogAcl;
+        final AtomicInteger aclReads = new AtomicInteger();
+        volatile Duration aclLifetime = Duration.ofSeconds(4);
+        volatile Instant aclExpiresAt;
+        volatile boolean externalStage;
 
         @Override
         public void readSourceCatalogAcl(ReadSourceCatalogAclRequest request,
                 StreamObserver<ReadSourceCatalogAclResponse> out) {
+            aclReads.incrementAndGet();
             lastCatalogAcl = request;
             if (catalogAclUnavailable) {
                 out.onNext(ReadSourceCatalogAclResponse.newBuilder().setUnavailable(
@@ -748,9 +954,10 @@ final class CoordinatorMetaRuntimeTlsTest {
             boolean checked = request.getPrivilege()
                     != SourceMetadataPrivilege.SOURCE_METADATA_PRIVILEGE_UNSPECIFIED
                     || request.hasFileCheck();
+            aclExpiresAt = now.plus(aclLifetime);
             var observation = SourceCatalogAclObservation.newBuilder()
                     .setRoute(request.getRoute()).setApplied(log(100))
-                    .setObservedAt(at(now)).setObservationExpiresAt(at(now.plusSeconds(4)))
+                    .setObservedAt(at(now)).setObservationExpiresAt(at(aclExpiresAt))
                     .setAuthorizationRevision(catalogAclRevision)
                     .setTenant(requestTenant).setPrincipal(request.getPrincipal())
                     .setTenantActive(true).addAllowedCatalogs("lake")
@@ -811,6 +1018,13 @@ final class CoordinatorMetaRuntimeTlsTest {
                 receipt.setStorageProfile(org.pangrova.protocol.meta.v1.SourceStorageProfileOutcome.newBuilder()
                         .setAction(1).setChanged(true).setProfile(profileObservation()));
             }
+            if (request.hasFileSpace() || request.hasStorageProfile()) {
+                enterFileReply();
+                if (loseFileReceipt) {
+                    out.onError(io.grpc.Status.UNAVAILABLE.asRuntimeException());
+                    return;
+                }
+            }
             out.onNext(org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse.newBuilder()
                     .setReceipt(receipt).build());
             out.onCompleted();
@@ -838,19 +1052,28 @@ final class CoordinatorMetaRuntimeTlsTest {
             } else {
                 response.setMissing(org.pangrova.protocol.meta.v1.FileRegistryMissing.newBuilder().setCut(cut));
             }
+            enterFileReply();
             out.onNext(response.build());
             out.onCompleted();
         }
 
-        private static org.pangrova.protocol.meta.v1.FileRegistryFileSpace fileSpaceObservation() {
+        private void enterFileReply() {
+            fileCalls.incrementAndGet();
+            Runnable pending = beforeFileReply.getAndSet(null);
+            if (pending != null) pending.run();
+        }
+
+        private org.pangrova.protocol.meta.v1.FileRegistryFileSpace fileSpaceObservation() {
             Instant created = Instant.ofEpochSecond(1_700_000_000L);
             return org.pangrova.protocol.meta.v1.FileRegistryFileSpace.newBuilder()
                     .setFileSpaceId(ByteString.copyFrom(java.nio.ByteBuffer.allocate(16)
                             .putLong(SOURCE_FILE_SPACE_ID.getMostSignificantBits())
                             .putLong(SOURCE_FILE_SPACE_ID.getLeastSignificantBits()).array()))
                     .setSpaceType(2).setCatalog("lake").setSchema("raw").setName("events")
-                    .setExternal(false).setStorageProfile("").setLocation("")
-                    .setManagedRoot("managed/stages/" + SOURCE_FILE_SPACE_ID).setDirectoryEnabled(true)
+                    .setExternal(externalStage).setStorageProfile(externalStage ? "media" : "")
+                    .setLocation(externalStage ? "s3://bucket/prefix/events" : "")
+                    .setManagedRoot(externalStage ? "" : "managed/stages/" + SOURCE_FILE_SPACE_ID)
+                    .setDirectoryEnabled(true)
                     .setComment("first").setOwner("writer").setCreatedAt(at(created))
                     .setUpdatedAt(at(created)).build();
         }
@@ -904,6 +1127,12 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     private static final class LeafInterceptor implements ServerInterceptor {
+        private final Map<String, String> roles;
+
+        LeafInterceptor(Map<String, String> roles) {
+            this.roles = roles;
+        }
+
         @Override
         public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
                 Metadata headers, ServerCallHandler<ReqT, RespT> next) {
@@ -911,13 +1140,10 @@ final class CoordinatorMetaRuntimeTlsTest {
             SSLSession session = call.getAttributes().get(Grpc.TRANSPORT_ATTR_SSL_SESSION);
             try {
                 Certificate peer = session == null ? null : session.getPeerCertificates()[0];
-                if (peer instanceof java.security.cert.X509Certificate x509) {
-                    label = x509.getSubjectX500Principal().getName().contains("authentication-issuer")
-                            ? "authentication-issuer"
-                            : x509.getSubjectX500Principal().getName().contains("query-journal-provider")
-                                ? "query-journal-provider" : "other";
+                if (peer != null) {
+                    label = roles.getOrDefault(Sha256Digests.sha256Hex(peer.getEncoded()), "invalid");
                 }
-            } catch (Exception ignored) {
+            } catch (java.security.cert.CertificateEncodingException | javax.net.ssl.SSLPeerUnverifiedException ignored) {
                 label = "invalid";
             }
             return Contexts.interceptCall(Context.current().withValue(CLIENT_LEAF, label), call, headers, next);
@@ -964,18 +1190,8 @@ final class CoordinatorMetaRuntimeTlsTest {
     @Test
     void metaCatalogAclAuthorityDrivesShowMetadataAndFailsClosedWithoutLocalFallback() throws Exception {
         try (var fixture = new Fixture()) {
-            var projection = new MetaCatalogDeploymentProjection();
-            var descriptor = new org.pangrova.metadata.api.catalog.CatalogDescriptor(
-                    "lake", org.pangrova.metadata.api.enums.CatalogType.CONNECTOR, "lance",
-                    org.pangrova.metadata.api.enums.CatalogState.ACTIVE,
-                    Map.of("warehouse", "s3://bucket/lake"), "", java.util.Set.of("tenant-a"),
-                    "catalog-inc", 7, org.pangrova.metadata.api.enums.CatalogDeploymentUse.SERVING);
-            projection.install(List.of(descriptor), 8);
             try (var cache = new org.pangrova.metadata.cache.TieredMetadataCache()) {
-                var registry = new org.pangrova.metadata.catalog.registry.CatalogRegistry(
-                        org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores(),
-                        projection, d -> new org.pangrova.metadata.connector.ConnectorCatalogHandle(
-                                d, new MetadataInventoryConnector()), null, null);
+                var registry = inventoryRegistry();
                 registry.initialize();
                 try {
                     fixture.runtime.start(18080);
@@ -1068,6 +1284,20 @@ final class CoordinatorMetaRuntimeTlsTest {
                 java.util.OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
     }
 
+    private static org.pangrova.metadata.catalog.registry.CatalogRegistry inventoryRegistry() {
+        var projection = new MetaCatalogDeploymentProjection();
+        var descriptor = new org.pangrova.metadata.api.catalog.CatalogDescriptor(
+                "lake", org.pangrova.metadata.api.enums.CatalogType.CONNECTOR, "lance",
+                org.pangrova.metadata.api.enums.CatalogState.ACTIVE,
+                Map.of("warehouse", "s3://bucket/lake"), "", java.util.Set.of("tenant-a"),
+                "catalog-inc", 7, org.pangrova.metadata.api.enums.CatalogDeploymentUse.SERVING);
+        assertThat(CatalogInstallationFixtures.prepare(projection, List.of(descriptor), 8).publish()).isTrue();
+        return new org.pangrova.metadata.catalog.registry.CatalogRegistry(
+                org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores(),
+                projection, d -> new org.pangrova.metadata.connector.ConnectorCatalogHandle(
+                        d, new MetadataInventoryConnector()), null, null);
+    }
+
     private static final class MetadataInventoryConnector implements org.pangrova.connector.api.plugin.Connector {
         @Override public org.pangrova.connector.api.metadata.ConnectorMetadata getMetadata(
                 org.pangrova.connector.api.session.ConnectorSession session) {
@@ -1107,15 +1337,18 @@ final class CoordinatorMetaRuntimeTlsTest {
                 default -> List.of();
             };
         }
-        @Override public org.pangrova.connector.api.metadata.table.ConnectorTableHandle getTableHandle(
-                org.pangrova.connector.api.session.ConnectorSession session,
-                org.pangrova.connector.api.metadata.table.SchemaTableName name) {
-            return null;
+        private record ManagedTarget(SchemaTableName name) implements ConnectorTableHandle {}
+
+        @Override public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName name) {
+            return name.equals(new SchemaTableName("raw", "images")) ? new ManagedTarget(name) : null;
         }
-        @Override public org.pangrova.connector.api.metadata.table.ConnectorTableMetadata getTableMetadata(
-                org.pangrova.connector.api.session.ConnectorSession session,
-                org.pangrova.connector.api.metadata.table.ConnectorTableHandle handle) {
-            return null;
+        @Override public ConnectorTableMetadata getTableMetadata(ConnectorSession session,
+                ConnectorTableHandle handle) {
+            var column = new ConnectorTableMetadata.Column("photo", org.pangrova.types.enums.PangrovaType.STRUCT,
+                    java.util.OptionalInt.empty(),
+                    org.pangrova.types.mapping.PangrovaTypeConverter.fromSqlTypeName("FILE"));
+            return new ConnectorTableMetadata(((ManagedTarget) handle).name(), List.of("photo"), List.of(column),
+                    Map.of("pangrova.file.column.photo", "true", "pangrova.file.storage.photo", "MANAGED"));
         }
         @Override public Map<String, org.pangrova.connector.api.metadata.table.ColumnHandle> getColumnHandles(
                 org.pangrova.connector.api.session.ConnectorSession session,
@@ -1150,23 +1383,36 @@ final class CoordinatorMetaRuntimeTlsTest {
         }
     }
 
+    @FunctionalInterface
+    private interface BaselineObserver extends CoordinatorCatalogSynchronizer.Installer {
+        @Override
+        default CatalogPublication installChanges(VerifiedCoordinatorCatalogInvalidation interval,
+                CatalogConfigProviderPolicy policy, int maximumCatalogs) {
+            throw new AssertionError("Unexpected journal changes");
+        }
+    }
+
     @Test
     void configuredCatalogBaselineInstallerClosesBeforeReadyAndFailureFailClosed() throws Exception {
         try (var fixture = new Fixture()) {
             var installed = new AtomicInteger();
-            fixture.runtime.configureCatalogBaselineInstaller((baseline, maximum) -> {
+            fixture.runtime.configureCatalogBaselineInstaller((BaselineObserver) (baseline, policy, maximum) -> {
                 assertThat(baseline.records()).isEmpty();
+                assertThat(policy.keyPrefix()).isEqualTo("private/config");
+                assertThat(fixture.coordinator.policyReads).hasValue(1);
                 assertThat(maximum).isEqualTo(1024);
                 assertThat(fixture.coordinator.events).containsExactly("register");
                 baseline.requireLive();
                 installed.incrementAndGet();
+                return CatalogPublication.UNCHANGED;
             });
             fixture.runtime.start(18080);
             assertThat(installed).hasValue(1);
+            assertThat(fixture.coordinator.policyReadsAtReady).isEqualTo(2);
             assertThat(fixture.coordinator.events).containsExactly("register", "markReady");
         }
         try (var fixture = new Fixture()) {
-            fixture.runtime.configureCatalogBaselineInstaller((baseline, maximum) -> {
+            fixture.runtime.configureCatalogBaselineInstaller((BaselineObserver) (baseline, policy, maximum) -> {
                 throw new IllegalStateException("baseline installation refused");
             });
             assertThatThrownBy(() -> fixture.runtime.start(18080))
@@ -1174,6 +1420,97 @@ final class CoordinatorMetaRuntimeTlsTest {
                     .hasMessageContaining("baseline installation refused");
             assertThat(fixture.runtime.readyLeaseLive()).isFalse();
             assertThat(fixture.coordinator.events).containsExactly("register");
+        }
+    }
+
+    @Test
+    void invalidOrChangedProviderPolicyFencesEvenAnEmptyBaselineBeforeReady() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.coordinator.wrongPolicyCommitment = true;
+            assertThatThrownBy(() -> fixture.runtime.start(18080))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("policy commitment");
+            assertThat(fixture.coordinator.policyReads).hasValue(1);
+            assertThat(fixture.coordinator.events).containsExactly("register");
+            assertThat(fixture.runtime.readyLeaseLive()).isFalse();
+        }
+        try (var fixture = new Fixture()) {
+            var projection = new MetaCatalogDeploymentProjection();
+            var prior = CatalogInstallationFixtures.descriptor();
+            assertThat(CatalogInstallationFixtures.prepare(projection, List.of(prior), 1).publish()).isTrue();
+            fixture.runtime.configureCatalogBaselineInstaller((BaselineObserver) (baseline, policy, maximum) -> {
+                assertThat(baseline.records()).isEmpty();
+                var removal = CatalogInstallationFixtures.prepare(projection, List.of(), maximum);
+                fixture.coordinator.changeQualification = true;
+                return removal;
+            });
+            assertThatThrownBy(() -> fixture.runtime.start(18080))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("qualification changed");
+            assertThat(fixture.coordinator.policyReads).hasValue(2);
+            assertThat(projection.getCatalogDescriptor(prior.name())).contains(prior);
+            assertThat(projection.findCatalogDescriptorRevision(prior.name(), prior.incarnationId(), prior.revision()))
+                    .contains(prior);
+            assertThat(fixture.coordinator.events).containsExactly("register");
+            assertThat(fixture.runtime.readyLeaseLive()).isFalse();
+        }
+    }
+
+    @Test
+    void unavailableJournalFencesUntilVerifiedAndExplicitResyncInstallsANewBaseline() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.coordinator.failJournal = true;
+            fixture.runtime.start(18080);
+            await().atMost(Duration.ofSeconds(5)).until(() -> fixture.coordinator.journalReads.get() >= 2);
+            assertThat(fixture.runtime.readyLeaseLive()).isFalse();
+            assertThat(fixture.coordinator.baselines).hasValue(1);
+            assertThat(fixture.coordinator.intervalCommits).hasValue(0);
+            fixture.coordinator.failJournal = false;
+            await().atMost(Duration.ofSeconds(5)).until(() -> fixture.coordinator.intervalCommits.get() == 1
+                    && fixture.runtime.readyLeaseLive());
+            fixture.coordinator.resyncJournal = true;
+            await().atMost(Duration.ofSeconds(5)).until(() -> fixture.coordinator.baselines.get() == 2
+                    && fixture.runtime.readyLeaseLive());
+            assertThat(fixture.coordinator.intervalCommits).hasValue(1);
+            fixture.runtime.beginDrain();
+            assertThat(fixture.runtime.readyLeaseLive()).isFalse();
+            assertThat(fixture.coordinator.current.getLifecycle())
+                    .isEqualTo(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING);
+        }
+    }
+
+    @Test
+    void realJournalInstallationMaterializesOneExactAffectedRevisionAndCommitsOnce() throws Exception {
+        var projection = new MetaCatalogDeploymentProjection();
+        var descriptor = CatalogInstallationFixtures.descriptor();
+        var config = CatalogInstallationFixtures.encode(descriptor);
+        var location = ObjectLocation.forRoot("catalog-config", StorageType.S3, "s3://bucket/private/config",
+                "https://fixture.invalid", "region", Map.of(), Map.of());
+        var reads = new AtomicInteger();
+        try (var cache = new org.pangrova.metadata.cache.TieredMetadataCache()) {
+            var registry = new org.pangrova.metadata.catalog.registry.CatalogRegistry(
+                    org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores(),
+                    projection, d -> new org.pangrova.metadata.connector.ConnectorCatalogHandle(
+                            d, new MetadataInventoryConnector()), null, null);
+            registry.initialize();
+            try (var fixture = new Fixture()) {
+                fixture.coordinator.policyScope = location.revisionScopeSha256();
+                fixture.runtime.configureCatalogBaselineInstaller(new MetaCatalogBaselineInstaller(
+                        projection, registry, cache, location, CatalogInstallationFixtures.provider(
+                                CatalogInstallationFixtures.exactAccessor(config, reads))));
+                fixture.runtime.start(18080);
+                assertThat(registry.listCatalogNames()).isEmpty();
+                fixture.coordinator.change = CatalogInstallationFixtures.record(config, location);
+                await().atMost(Duration.ofSeconds(5)).until(() -> fixture.coordinator.intervalCommits.get() == 1
+                        && fixture.runtime.readyLeaseLive());
+                assertThat(projection.getCatalogDescriptor(descriptor.name())).contains(descriptor);
+                assertThat(registry.listCatalogNames()).containsExactly(descriptor.name());
+                int observed = fixture.coordinator.journalReads.get();
+                await().atMost(Duration.ofSeconds(5)).until(() -> fixture.coordinator.journalReads.get() > observed);
+                assertThat(fixture.coordinator.intervalCommits).hasValue(1);
+                assertThat(fixture.coordinator.baselines).hasValue(1);
+                assertThat(reads).hasValue(2);
+            } finally {
+                registry.shutdown();
+            }
         }
     }
 
@@ -1206,7 +1543,7 @@ final class CoordinatorMetaRuntimeTlsTest {
 
     @Test
     void fileRegistryAdaptersUseAuthenticatedCoordinatorEnrollmentAndExactSourceRoute() throws Exception {
-        try (var fixture = new Fixture()) {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
             fixture.runtime.start(18080);
             var spaces = new MetaFileSpaceRegistry(fixture.runtime);
             var profiles = new MetaStorageProfileRegistry(fixture.runtime);
@@ -1236,8 +1573,59 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     @Test
+    void fileRegistryRequiresLocalReadinessButKeepsAnEnteredMutationReceipt() throws Exception {
+        var defaults = CoordinatorMetaRuntime.Tuning.defaults();
+        var tuning = new CoordinatorMetaRuntime.Tuning(defaults.lease(), defaults.renewal(), TUNING.workerRefresh(),
+                defaults.callBudget(), defaults.baselineBudget(), defaults.workerListDeadline(),
+                defaults.baselineLimits());
+        try (var fixture = new Fixture(tuning)) {
+            fixture.runtime.start(18080);
+            var spaces = new MetaFileSpaceRegistry(fixture.runtime);
+            var profiles = new MetaStorageProfileRegistry(fixture.runtime);
+            var definition = new org.pangrova.file.api.space.FileSpaceDefinition(
+                    org.pangrova.file.api.enums.FileSpaceType.STAGE, "lake", "raw", "events",
+                    false, "", "", true, "first", "writer");
+            Runnable fence = () -> {
+                int polls = fixture.coordinator.journalReads.get();
+                fixture.coordinator.failJournal = true;
+                await().atMost(Duration.ofSeconds(3)).until(() ->
+                        fixture.coordinator.journalReads.get() > polls && !fixture.runtime.readyLeaseLive());
+            };
+            fixture.sourceAuthority.beforeFileReply.set(fence);
+            assertThatThrownBy(() -> profiles.get("media"))
+                    .isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class)
+                    .hasMessageContaining("hard lease is not Ready");
+            assertThat(fixture.runtime.registeredLeaseLive()).isTrue();
+            assertThatThrownBy(() -> spaces.create(definition, false))
+                    .isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class)
+                    .hasMessageContaining("hard lease is not Ready");
+            assertThat(fixture.sourceAuthority.fileCalls).hasValue(1);
+
+            fixture.coordinator.failJournal = false;
+            await().atMost(Duration.ofSeconds(3)).until(fixture.runtime::readyLeaseLive);
+            fixture.sourceAuthority.beforeFileReply.set(fence);
+            var known = spaces.create(definition, false);
+            assertThat(known.id()).isEqualTo(SOURCE_FILE_SPACE_ID);
+            assertThat(fixture.runtime.readyLeaseLive()).isFalse();
+            assertThat(fixture.sourceAuthority.fileCalls).hasValue(2);
+            fixture.coordinator.failJournal = false;
+            await().atMost(Duration.ofSeconds(3)).until(fixture.runtime::readyLeaseLive);
+            assertThat(spaces.find(known.id())).contains(known);
+            assertThat(fixture.sourceAuthority.fileCalls).hasValue(3);
+
+            // A lost response does not become a refusal or authorize another submission.
+            fixture.sourceAuthority.loseFileReceipt = true;
+            assertThatThrownBy(() -> profiles.unregister("media"))
+                    .isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class)
+                    .satisfies(error -> assertThat(io.grpc.Status.fromThrowable(error).getCode())
+                            .isEqualTo(io.grpc.Status.Code.UNAVAILABLE));
+            assertThat(fixture.sourceAuthority.fileCalls).hasValue(4);
+        }
+    }
+
+    @Test
     void metaFileAuthorityDrivesFileAclTenantAndReadWriteGrantLifecycle() throws Exception {
-        try (var fixture = new Fixture()) {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
             fixture.runtime.start(18080);
             Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
             fixture.sourceAuthority.catalogAclCatalog = fixture.sourceAuthority.catalogAclCatalog.toBuilder()
@@ -1285,6 +1673,31 @@ final class CoordinatorMetaRuntimeTlsTest {
             assertThat(descriptor.path("path").textValue()).isEqualTo("dir/file.txt");
             assertThat(events).hasSize(1);
             assertThat(events.get(0).properties()).containsEntry("tenant_id", "tenant-a");
+            assertThat(fixture.sourceAuthority.aclReads).hasValue(1);
+            assertThatThrownBy(() -> authority.requireCurrentSubject(claimless, stage))
+                    .isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class)
+                    .hasMessageContaining("original Meta ACL observation");
+
+            // Delay only Worker selection, after ACL checks and before the
+            // actual ticket signature. No success audit or new ACL may appear.
+            fixture.sourceAuthority.aclLifetime = Duration.ofSeconds(1);
+            var delayedContext = new org.pangrova.file.access.FileSpaceAccessService.FileSpaceAccessContext(
+                    "media", Duration.ofMinutes(5), () -> 1_000_000L,
+                    () -> {
+                        Instant expiry = fixture.sourceAuthority.aclExpiresAt;
+                        await().atMost(Duration.ofSeconds(3)).until(() -> !Instant.now().isBefore(expiry));
+                        return List.of("http://worker:8080");
+                    }, new org.pangrova.file.access.FileGrantAudit(events::add),
+                    "file-access-secret", authority);
+            var delayed = new org.pangrova.file.access.FileSpaceAccessService(
+                    spaces, profiles, accessControl, delayedContext);
+            assertThatThrownBy(() -> delayed.grant(claimless, "stages", "lake", "raw", "events",
+                    "dir/file.txt", "read"))
+                    .isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class)
+                    .hasMessageContaining("no longer live");
+            assertThat(fixture.sourceAuthority.aclReads).hasValue(2);
+            assertThat(events).hasSize(1);
+            fixture.sourceAuthority.aclLifetime = Duration.ofSeconds(4);
             assertThat(authority.resolve(claimless, stage).attributes()).containsEntry("tenant_id", "tenant-a");
 
             assertThatThrownBy(() -> service.grant(
@@ -1341,6 +1754,336 @@ final class CoordinatorMetaRuntimeTlsTest {
         }
     }
 
+    @Test
+    void inFlightRenewalFencesFilePublicationUntilTheOriginalReceiptArrives() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            var authority = fileReader(fixture);
+            var user = new UserIdentity("alice", java.util.Set.of(), Map.of(), Instant.EPOCH);
+            var read = org.pangrova.metastore.client.SourceCatalogAclView.FileCheck.stage(
+                    "READ_STAGE", "lake", "raw", "events");
+            var entered = new java.util.concurrent.CountDownLatch(1);
+            var release = new java.util.concurrent.CountDownLatch(1);
+            try {
+                assertThatThrownBy(() -> authority.read(() -> {
+                    authority.require(user, read);
+                    // Keep the original 200 ms cadence, and hold exactly one
+                    // authenticated renewal before its receipt is delivered.
+                    fixture.coordinator.beforeRenewalReply.set(() -> {
+                        entered.countDown();
+                        await().atMost(Duration.ofSeconds(3)).until(() -> release.getCount() == 0);
+                    });
+                    await().atMost(Duration.ofSeconds(2)).until(() -> entered.getCount() == 0);
+                    assertThat(fixture.runtime.readyLeaseLive()).isFalse();
+                    assertThatThrownBy(() -> authority.require(user, read))
+                            .isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class);
+                    assertThatThrownBy(() -> new MetaStorageProfileRegistry(fixture.runtime).list())
+                            .isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class)
+                            .hasMessageContaining("hard lease is not Ready");
+                    assertThat(fixture.sourceAuthority.fileCalls).hasValue(0);
+                    return "grant before renewal";
+                })).isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class)
+                        .hasMessageContaining("no longer live");
+                assertThat(entered.getCount()).isZero();
+                assertThat(fixture.sourceAuthority.aclReads).hasValue(1);
+            } finally {
+                release.countDown();
+            }
+            await().pollInterval(Duration.ofMillis(10)).atMost(Duration.ofSeconds(2))
+                    .until(fixture.runtime::readyLeaseLive);
+            authority.read(() -> {
+                authority.require(user, read);
+                return null;
+            });
+            assertThat(fixture.sourceAuthority.aclReads).hasValue(2);
+        }
+    }
+
+    @Test
+    void fileIssuancePinsTheOriginalSubjectAndAclUntilTheNextIndependentOperation() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var authority = fileReader(fixture);
+            var claimless = new UserIdentity("alice", java.util.Set.of(), Map.of(), Instant.EPOCH);
+            var resolved = new UserIdentity("alice", java.util.Set.of(),
+                    Map.of("tenant_id", "tenant-a"), Instant.EPOCH);
+            var read = org.pangrova.metastore.client.SourceCatalogAclView.FileCheck.stage(
+                    "READ_STAGE", "lake", "raw", "events");
+            var usage = org.pangrova.metastore.client.SourceCatalogAclView.FileCheck.stage(
+                    "USAGE_STAGE", "lake", "raw", "events");
+            authority.read(() -> {
+                authority.require(claimless, usage);
+                fixture.sourceAuthority.catalogAclRevision = 2;
+                fixture.sourceAuthority.catalogAclGrants = List.of();
+                authority.read(() -> {
+                    authority.require(resolved, read);
+                    return null;
+                });
+                for (var foreign : List.of(
+                        new UserIdentity("bob", java.util.Set.of(), Map.of(), Instant.EPOCH),
+                        new UserIdentity("alice", java.util.Set.of(),
+                                Map.of("tenant_id", "tenant-b"), Instant.EPOCH))) {
+                    assertThatThrownBy(() -> authority.require(foreign, read))
+                            .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
+                }
+                return null;
+            });
+            assertThat(fixture.sourceAuthority.aclReads).hasValue(1);
+            assertThatThrownBy(() -> authority.read(() -> {
+                authority.require(resolved, read);
+                return null;
+            })).isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+            assertThat(fixture.sourceAuthority.aclReads).hasValue(2);
+            fixture.sourceAuthority.catalogAclRevision = 3;
+            fixture.sourceAuthority.catalogAclGrants = List.of(
+                    catalogGrant(1, "READ_STAGE", "STAGE", "lake", "raw", "events",
+                            Instant.now().truncatedTo(ChronoUnit.MICROS)));
+            authority.read(() -> {
+                authority.require(resolved, read);
+                // An explicit tenant lookup did not prove unique membership.
+                assertThatThrownBy(() -> authority.require(claimless, read))
+                        .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
+                return null;
+            });
+            assertThat(fixture.sourceAuthority.aclReads).hasValue(3);
+        }
+    }
+
+    @Test
+    void expiredFileObservationCannotRefreshInsideIssuanceOrPublishAfterTheFinalCheck() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var authority = fileReader(fixture);
+            var user = new UserIdentity("alice", java.util.Set.of(), Map.of(), Instant.EPOCH);
+            var check = org.pangrova.metastore.client.SourceCatalogAclView.FileCheck.stage(
+                    "READ_STAGE", "lake", "raw", "events");
+            fixture.sourceAuthority.aclLifetime = Duration.ofSeconds(1);
+            for (boolean recheck : List.of(true, false)) {
+                assertThatThrownBy(() -> authority.read(() -> {
+                    authority.require(user, check);
+                    Instant expiry = fixture.sourceAuthority.aclExpiresAt;
+                    await().atMost(Duration.ofSeconds(3)).until(() -> !Instant.now().isBefore(expiry));
+                    if (recheck) {
+                        authority.require(user, check);
+                    }
+                    return "expired grant";
+                })).isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class)
+                        .hasMessageContaining("no longer live");
+            }
+            assertThat(fixture.sourceAuthority.aclReads).hasValue(2);
+            fixture.sourceAuthority.aclLifetime = Duration.ofSeconds(4);
+            assertThatThrownBy(() -> authority.read(() -> {
+                authority.require(user, check);
+                fixture.runtime.beginDrain();
+                return "draining grant";
+            })).isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class)
+                    .hasMessageContaining("no longer live");
+            assertThat(fixture.sourceAuthority.aclReads).hasValue(3);
+            assertThat(fixture.runtime.registeredLeaseLive()).isTrue();
+            assertThat(fixture.runtime.readyLeaseLive()).isFalse();
+        }
+    }
+
+    @Test
+    void stageSubmitDiscoveryPublicationAndRedemptionEachPinOneMetaAcl() throws Exception {
+        var registry = inventoryRegistry();
+        registry.initialize();
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var subjects = fileReader(fixture);
+            var source = fixture.sourceAuthority;
+            source.externalStage = true;
+            var stageOnly = source.catalogAclGrants;
+            var grants = new ArrayList<>(stageOnly);
+            Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+            grants.add(catalogGrant(3, "READ_STORAGE_PROFILE", "STORAGE_PROFILE", "media", null, null, now));
+            source.catalogAclGrants = List.copyOf(grants);
+            var alice = new UserIdentity("alice", java.util.Set.of(), Map.of("tenant_id", "tenant-a"), Instant.EPOCH);
+            var target = TableControlRecord.builder().tableId(UUID.randomUUID()).name("lake", "raw", "images")
+                    .format("lance").formatTableUuid(UUID.randomUUID().toString()).formatLocation("s3://bucket/images")
+                    .ownershipMode(OwnershipMode.MANAGED).state(TableControlState.ACTIVE)
+                    .provenance(TableControlProvenance.CREATED).catalogIncarnationId("catalog-inc").catalogRevision(7L)
+                    .createdAt(now).updatedAt(now).build();
+            var tableReads = new AtomicInteger();
+            var access = new CoordinatorMetaFileAccessControl(subjects, (AccessControl) Proxy.newProxyInstance(
+                    getClass().getClassLoader(), new Class<?>[]{AccessControl.class}, (proxy, method, args) -> {
+                        assertThat(method.getName()).isEqualTo("checkCanInsertIntoTable");
+                        assertThat(args).containsExactly(alice, "lake", "raw", "images");
+                        return null;
+                    }));
+            var spaces = new MetaFileSpaceRegistry(fixture.runtime);
+            var profiles = new MetaStorageProfileRegistry(fixture.runtime);
+            var dependencies = new StageImportCurrentAuthority.Dependencies(spaces, profiles, subjects,
+                    access, access, id -> {
+                        tableReads.incrementAndGet();
+                        return Optional.of(target).filter(table -> table.tableId().equals(id));
+                    }, access, StageSubjectGuard.FILE_AUTHORITY);
+            var base = new AtomicInteger(7);
+            var stage = new StageImportCurrentAuthority(dependencies, (table, tenant) -> {
+                assertThat(table).isSameAs(target);
+                assertThat(tenant).isEqualTo("tenant-a");
+                return base.get();
+            }, registry, "aa".repeat(32), StagePublicationMode.GOVERNED_CONTENT);
+            var request = new StageImportRequest(UUID.randomUUID(), SOURCE_FILE_SPACE_ID, target.tableId(),
+                    StageSourceSelection.expectedExact(List.of(new StageSourceSelection.Source("a.png", "v1", 7L))));
+            var submission = stage.resolve("tenant-a", alice, request);
+            assertThat(submission.destination().baseVersion()).isEqualTo(7);
+            assertThat(source.aclReads).hasValue(1);
+            var manifest = submission.manifest(now, List.of(new StageImportManifest.Source("a.png", "v1", "e1", 7)));
+            assertThat(stage.currentDiscovery(submission)).isEqualTo(alice);
+            assertThat(source.aclReads).hasValue(2);
+            assertThat(stage.resolveCurrent(manifest, alice).table()).isSameAs(target);
+            assertThat(source.aclReads).hasValue(3);
+            assertThat(stage.resolveStage(manifest, alice).identity()).isEqualTo(alice);
+            assertThat(source.aclReads).hasValue(4);
+            base.set(8);
+            assertThat(stage.currentBaseVersion(submission)).isEqualTo(8);
+            assertThat(source.aclReads).hasValue(5);
+            assertThat(tableReads).hasValue(4);
+            var other = new UserIdentity("alice", java.util.Set.of(), Map.of("tenant_id", "tenant-b"), Instant.EPOCH);
+            assertThatThrownBy(() -> stage.resolveStage(manifest, other))
+                    .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
+            assertThat(source.aclReads).hasValue(5);
+
+            source.catalogAclRevision++;
+            source.catalogAclGrants = stageOnly;
+            assertThatThrownBy(() -> stage.currentDiscovery(submission))
+                    .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+            assertThatThrownBy(() -> stage.resolveCurrent(manifest, alice))
+                    .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+            assertThatThrownBy(() -> stage.resolveStage(manifest, alice))
+                    .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+            assertThat(source.aclReads).hasValue(8);
+            assertThat(tableReads).hasValue(4);
+            source.catalogAclRevision++;
+            source.catalogAclGrants = List.copyOf(grants);
+            verifyStageRequests(source, subjects, stage, request, manifest, alice);
+        } finally {
+            registry.shutdown();
+        }
+    }
+
+    private static void verifyStageRequests(SourceAuthorityTaskService source, CoordinatorMetaFileAuthority subjects,
+            StageImportCurrentAuthority stage, StageImportRequest request, StageImportManifest manifest,
+            UserIdentity alice) {
+        var stored = new AtomicReference<StageImportJobStore.Job>();
+        var jobs = stagePort(StageImportJobStore.class, (method, args) -> {
+            if ("find".equals(method)) {
+                assertThat(args).containsExactly(request.importId(), "tenant-a", "alice");
+                return Optional.ofNullable(stored.get());
+            }
+            assertThat(method).isEqualTo("submit");
+            assertThat(args[1]).isEqualTo(alice);
+            var job = new StageImportJobStore.Job((StageImportJobStore.Submission) args[0],
+                    List.of(), Optional.empty(), false, false, Optional.empty());
+            assertThat(stored.compareAndSet(null, job)).isTrue();
+            return job;
+        });
+        var imports = stagePort(StageImportStore.class, (method, args) -> {
+            // Each durable check normally made by the store must share the
+            // same ACL as the profile returned to the admitted Worker.
+            var actor = (UserIdentity) args[args.length - 2];
+            assertThat(stage.resolveCurrent(manifest, actor).identity()).isEqualTo(alice);
+            return switch (method) {
+                case "redeem" -> new StageImportAccess.Redemption(manifest, manifest.sources().get(0));
+                case "current" -> new StageImportStore.State(manifest, List.of(), List.of(), java.util.Set.of(),
+                        Optional.empty(), Optional.empty(), false);
+                case "pendingMultipart" -> List.of();
+                default -> throw new AssertionError(method);
+            };
+        });
+        var dependencies = new StageImportJobService.Dependencies(jobs, imports,
+                stagePort(StageImportJobService.Ownership.class, null), stage,
+                stagePort(StageImportJobService.Discovery.class, null),
+                stagePort(StageImportJobService.Preparation.class, null),
+                stagePort(StageImportJobService.ChildWriter.class, null));
+        try (var service = new StageImportJobService(dependencies, 1, StagePublicationMode.GOVERNED_CONTENT, null)) {
+            var client = new StageImportsResource(service, subjects::activeTenant,
+                    Optional.of(subjects), Optional.empty());
+            var claimless = new UserIdentity("alice", java.util.Set.of(), Map.of(), Instant.EPOCH);
+            var user = stagePort(ContainerRequestContext.class, (method, args) -> {
+                assertThat(method).isEqualTo("getProperty");
+                assertThat(args[0]).isEqualTo(AuthenticationFilter.USER_IDENTITY_PROPERTY);
+                return claimless;
+            });
+            int checks = source.aclReads.get();
+            var body = org.pangrova.common.json.JsonMapperFactory.create().valueToTree(request);
+            try (var accepted = client.submit(body, user)) {
+                assertThat(accepted.getStatus()).isEqualTo(202);
+                assertThat(stored.get().submission().tenantId()).isEqualTo("tenant-a");
+            }
+            assertThat(source.lastCatalogAcl.getResolveTenantFromPrincipal()).isTrue();
+            assertThat(source.aclReads).hasValue(checks + 1);
+            source.catalogAclTenant = "tenant-b";
+            var explicit = stagePort(ContainerRequestContext.class, (method, args) -> alice);
+            assertThatThrownBy(() -> client.describe(request.importId().toString(), explicit))
+                    .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
+            source.catalogAclTenant = "tenant-a";
+            verifyWorkerRedemption(source, subjects, stage, manifest, imports, client, user);
+        }
+    }
+
+    private static void verifyWorkerRedemption(SourceAuthorityTaskService source, CoordinatorMetaFileAuthority subjects,
+            StageImportCurrentAuthority stage, StageImportManifest manifest, StageImportStore imports,
+            StageImportsResource client, ContainerRequestContext user) {
+        var now = Instant.now();
+        var anchor = new ExecutionAnchor(manifest.executionId(), "owner", "inc", 3, now, now.plusSeconds(30));
+        var worker = new StageImportSourceResource(imports, stage, id -> {
+            assertThat(id).isEqualTo(anchor.executionId());
+            return anchor;
+        }, Optional.of(subjects));
+        worker.requireClientBinding(client);
+        var scope = new StageImportSourceHttp.Scope(manifest.tenantId(), manifest.principal(), manifest.importId(),
+                manifest.sha256(), manifest.sources().get(0).sha256(), manifest.executionId(), "task", "worker",
+                "domain", "worker-inc", anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
+                1, anchor.expiresAt().toEpochMilli(), manifest.publicationMode());
+        var request = new StageImportSourceHttp.Request("n".repeat(43), scope, "cc".repeat(32));
+        var properties = new java.util.HashMap<String, Object>();
+        var uri = stagePort(jakarta.ws.rs.core.UriInfo.class, (method, args) -> "v1/internal/stage-import-source/redeem");
+        var context = stagePort(ContainerRequestContext.class, (method, args) -> switch (method) {
+            case "getProperty" -> properties.get(args[0]);
+            case "setProperty" -> properties.put((String) args[0], args[1]);
+            case "getUriInfo" -> uri;
+            case "getHeaderString" -> "Bearer stage-fixture";
+            default -> throw new AssertionError(method);
+        });
+        assertThatThrownBy(() -> worker.redeem(request, context)).isInstanceOf(jakarta.ws.rs.ForbiddenException.class);
+        try (var authentication = new AuthenticationManager(List.of())) {
+            new AuthenticationFilter(authentication, "stage-fixture").filter(context);
+        }
+        int checks = source.aclReads.get();
+        assertThat(worker.redeem(request, context).profile().name()).isEqualTo("media");
+        assertThat(source.aclReads).hasValue(checks + 1);
+        assertThat(worker.current(request, context).source().relativePath()).isEqualTo("a.png");
+        assertThat(source.aclReads).hasValue(checks + 2);
+        source.catalogAclRevision++;
+        source.catalogAclGrants = List.of();
+        assertThatThrownBy(() -> worker.current(request, context))
+                .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+        assertThatThrownBy(() -> client.describe(manifest.importId().toString(), user))
+                .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+        assertThat(source.aclReads).hasValue(checks + 4);
+    }
+
+    private static <T> T stagePort(Class<T> contract, java.util.function.BiFunction<String, Object[], Object> call) {
+        return contract.cast(Proxy.newProxyInstance(contract.getClassLoader(), new Class<?>[]{contract},
+                (proxy, method, args) -> {
+                    if (call == null) throw new AssertionError(method);
+                    return call.apply(method.getName(), args);
+                }));
+    }
+
+    private static CoordinatorMetaFileAuthority fileReader(Fixture fixture) {
+        var source = fixture.sourceAuthority;
+        source.catalogAclCatalog = source.catalogAclCatalog.toBuilder()
+                .setDescriptorSha256(ByteString.copyFrom(HexFormat.of().parseHex("aa".repeat(32)))).build();
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        source.catalogAclGrants = List.of(
+                catalogGrant(1, "USAGE_STAGE", "STAGE", "lake", "raw", "events", now),
+                catalogGrant(2, "READ_STAGE", "STAGE", "lake", "raw", "events", now));
+        return new CoordinatorMetaFileAuthority(fixture.runtime);
+    }
+
     private static final java.util.UUID SOURCE_FILE_SPACE_ID =
             java.util.UUID.fromString("01010101-0202-0303-0404-050505050505");
 
@@ -1352,9 +2095,12 @@ final class CoordinatorMetaRuntimeTlsTest {
                     fixture.settings.rootCa(), fixture.settings.certificateChain(),
                     fixture.settings.privateKey(), fixture.settings.peerCertificateSha256());
             assertThatThrownBy(() -> new CoordinatorMetaRuntime(invalid, COORDINATOR_ID, INCARNATION,
-                    "coordinator.example", NATIVE, TUNING))
+                    "coordinator.example", NATIVE, TUNING, fixture.sqlSessionSettings))
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining("exact selected initial root route");
+            assertThatThrownBy(() -> new CoordinatorMetaRuntime(fixture.settings, COORDINATOR_ID, INCARNATION,
+                    "coordinator.example", NATIVE, null))
+                    .isInstanceOf(NullPointerException.class).hasMessageContaining("sqlSessionSettings");
         }
     }
 
@@ -1366,7 +2112,7 @@ final class CoordinatorMetaRuntimeTlsTest {
         final TestTlsAuthority.Identity providerIdentity;
         final ByteString clientLeaf;
         final MetaSqlSessionSettings sqlSessionSettings;
-        final RootService root = new RootService();
+        final RootService root;
         final CoordinatorService coordinator;
         final WorkerService workers = new WorkerService();
         final SourceAuthorityTaskService sourceAuthority = new SourceAuthorityTaskService();
@@ -1376,6 +2122,10 @@ final class CoordinatorMetaRuntimeTlsTest {
         final CoordinatorMetaRuntime runtime;
 
         Fixture() throws Exception {
+            this(TUNING);
+        }
+
+        Fixture(CoordinatorMetaRuntime.Tuning tuning) throws Exception {
             authority = new TestTlsAuthority(temporary);
             serverIdentity = authority.issue("meta", "localhost", false);
             clientIdentity = authority.issue("coordinator", "localhost", false);
@@ -1387,11 +2137,15 @@ final class CoordinatorMetaRuntimeTlsTest {
             clientLeaf = ByteString.copyFrom(HexFormat.of().parseHex(
                     fingerprint(clientIdentity.certificateChain())));
             coordinator = new CoordinatorService(clientLeaf);
+            root = new RootService(coordinator);
             var ssl = GrpcSslContexts.forServer(serverIdentity.certificateChain().toFile(),
                     serverIdentity.privateKey().toFile()).trustManager(authority.root().toFile())
                     .clientAuth(ClientAuth.REQUIRE).build();
             server = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
-                    .sslContext(ssl).intercept(new LeafInterceptor())
+                    .sslContext(ssl).intercept(new LeafInterceptor(Map.of(
+                            fingerprint(clientIdentity.certificateChain()), "coordinator",
+                            fingerprint(issuerIdentity.certificateChain()), "authentication-issuer",
+                            fingerprint(providerIdentity.certificateChain()), "query-journal-provider")))
                     .addService(root).addService(coordinator).addService(workers)
                     .addService(sourceAuthority)
                     .addService(new JournalService(fingerprint(providerIdentity.certificateChain())))
@@ -1402,7 +2156,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                     authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(),
                     fingerprint(serverIdentity.certificateChain()));
             runtime = new CoordinatorMetaRuntime(settings, COORDINATOR_ID, INCARNATION,
-                    "coordinator.example", NATIVE, TUNING, sqlSessionSettings);
+                    "coordinator.example", NATIVE, tuning, sqlSessionSettings);
         }
 
         @Override
@@ -1414,13 +2168,26 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     private static final class RootService extends RootDirectoryReadServiceGrpc.RootDirectoryReadServiceImplBase {
+        private final CoordinatorService coordinator;
+
+        RootService(CoordinatorService coordinator) {
+            this.coordinator = coordinator;
+        }
+
         @Override
         public void resolveScopeRoute(ResolveScopeRouteRequest request,
                 StreamObserver<ResolveScopeRouteResponse> out) {
             String scope = request.getScopeId().toStringUtf8();
-            if (!scope.equals("system/coordinator-registry/v1") && !scope.equals("system/worker-registry/v1")
-                    && !scope.equals("system/security-source-publication/v1")
-                    && !scope.equals("system/execution-owner/v1")) {
+            var member = coordinator.current;
+            boolean authorized = switch (scope) {
+                case "system/coordinator-registry/v1" -> "coordinator".equals(CLIENT_LEAF.get());
+                case "system/worker-registry/v1" -> "coordinator".equals(CLIENT_LEAF.get()) && member != null
+                        && member.getLifecycle() == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY;
+                case "system/security-source-publication/v1" -> "authentication-issuer".equals(CLIENT_LEAF.get());
+                case "system/execution-owner/v1" -> "query-journal-provider".equals(CLIENT_LEAF.get());
+                default -> false;
+            };
+            if (!authorized) {
                 out.onNext(ResolveScopeRouteResponse.newBuilder().setUnavailable(
                         WorkerUnavailable.newBuilder().setReason(WorkerUnavailable.Reason.PERMISSION_DENIED)).build());
                 out.onCompleted();
@@ -1440,7 +2207,28 @@ final class CoordinatorMetaRuntimeTlsTest {
         final ByteString leaf;
         final List<String> events = new ArrayList<>();
         final AtomicInteger baselines = new AtomicInteger();
+        final AtomicInteger policyReads = new AtomicInteger();
+        final AtomicInteger journalReads = new AtomicInteger();
+        final AtomicInteger intervalCommits = new AtomicInteger();
+        volatile int policyReadsAtReady;
+        volatile boolean failJournal;
+        volatile boolean resyncJournal;
+        volatile CoordinatorCatalogRecord change;
+        volatile String policyScope = "18".repeat(32);
+        volatile boolean wrongPolicyCommitment;
+        volatile boolean changeQualification;
         final AtomicInteger renews = new AtomicInteger();
+        final AtomicInteger renewalLookups = new AtomicInteger();
+        volatile boolean withholdRenewal;
+        final AtomicInteger drainLookups = new AtomicInteger();
+        volatile boolean loseDrainReply;
+        final AtomicInteger retirementLookups = new AtomicInteger();
+        volatile boolean requireOriginalShutdownBudget;
+        volatile boolean loseRetirementReply;
+        volatile boolean withholdRetirement;
+        volatile boolean denyRetirement;
+        private CoordinatorMembershipMutationRequest lostRequest;
+        final AtomicReference<Runnable> beforeRenewalReply = new AtomicReference<>();
         volatile boolean failRegister;
         volatile boolean failBaseline;
         volatile CoordinatorMembershipReceipt current;
@@ -1481,6 +2269,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                     response.setReceipt(current);
                 }
                 case MARK_READY -> {
+                    policyReadsAtReady = policyReads.get();
                     events.add("markReady");
                     var expected = request.getMarkReady().getExpected();
                     var baseline = request.getMarkReady().getBaseline();
@@ -1496,6 +2285,17 @@ final class CoordinatorMetaRuntimeTlsTest {
                             current.getRegistrationRevision(), 0L);
                     response.setReceipt(current);
                 }
+                case COMMIT_INVALIDATION -> {
+                    var expected = request.getCommitInvalidation().getExpected();
+                    if (!expected.equals(current.getFence())) {
+                        throw io.grpc.Status.PERMISSION_DENIED.asRuntimeException();
+                    }
+                    current = receipt(request, CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY,
+                            expected.getIdentity(), current.getRegistrationSha256(),
+                            current.getRegistrationRevision(), 0L);
+                    intervalCommits.incrementAndGet();
+                    response.setReceipt(current);
+                }
                 case RENEW -> {
                     renews.incrementAndGet();
                     var expected = request.getRenew().getExpected();
@@ -1508,6 +2308,12 @@ final class CoordinatorMetaRuntimeTlsTest {
                     current = receipt(request, current.getLifecycle(), expected.getIdentity(),
                             current.getRegistrationSha256(), current.getRegistrationRevision(),
                             request.getRenew().getLeaseMillis());
+                    Runnable pending = beforeRenewalReply.getAndSet(null);
+                    if (pending != null) pending.run();
+                    if (withholdRenewal) {
+                        out.onError(io.grpc.Status.UNAVAILABLE.asRuntimeException());
+                        return;
+                    }
                     response.setReceipt(current);
                 }
                 case BEGIN_DRAIN -> {
@@ -1515,14 +2321,31 @@ final class CoordinatorMetaRuntimeTlsTest {
                     current = receipt(request, CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING,
                             request.getBeginDrain().getExpected().getIdentity(), current.getRegistrationSha256(),
                             current.getRegistrationRevision(), 0L);
+                    if (loseDrainReply) {
+                        lostRequest = request;
+                        loseDrainReply = false;
+                        out.onError(io.grpc.Status.UNAVAILABLE.asRuntimeException());
+                        return;
+                    }
                     response.setReceipt(current);
                 }
                 case RETIRE -> {
                     events.add("retire");
+                    if (denyRetirement) {
+                        response.setUnavailable(WorkerUnavailable.newBuilder()
+                                .setReason(WorkerUnavailable.Reason.PERMISSION_DENIED));
+                        break;
+                    }
                     current = receipt(request, CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED,
                             request.getRetire().getExpected().getIdentity(), current.getRegistrationSha256(),
                             current.getRegistrationRevision(), 0L);
-                    response.setReceipt(current);
+                    if (loseRetirementReply) {
+                        lostRequest = request;
+                        response.setUnavailable(WorkerUnavailable.newBuilder()
+                                .setReason(WorkerUnavailable.Reason.NO_QUORUM));
+                    } else {
+                        response.setReceipt(current);
+                    }
                 }
                 default -> throw io.grpc.Status.INVALID_ARGUMENT.asRuntimeException();
             }
@@ -1533,7 +2356,23 @@ final class CoordinatorMetaRuntimeTlsTest {
         @Override
         public synchronized void resolveCoordinatorMembership(ResolveCoordinatorMembershipRequest request,
                 StreamObserver<ResolveCoordinatorMembershipResponse> out) {
-            if (current == null || !current.getOperationId().equals(request.getOriginal().getOperationId())) {
+            if (request.getOriginal().hasRenew()) renewalLookups.incrementAndGet();
+            if (request.getOriginal().hasBeginDrain()) drainLookups.incrementAndGet();
+            if (request.getOriginal().hasRetire()) retirementLookups.incrementAndGet();
+            if ((request.getOriginal().hasBeginDrain() || request.getOriginal().hasRetire())
+                    && requireOriginalShutdownBudget) {
+                var status = request.getStatusDeadline();
+                var original = lostRequest.getAbsoluteDeadline();
+                Instant cutoff = Instant.ofEpochSecond(status.getEpochSecond(), status.getNano());
+                if (!lostRequest.equals(request.getOriginal())
+                        || cutoff.isAfter(Instant.ofEpochSecond(original.getEpochSecond(), original.getNano()))) {
+                    out.onError(io.grpc.Status.INVALID_ARGUMENT.asRuntimeException());
+                    return;
+                }
+            }
+            if (current == null || !current.getOperationId().equals(request.getOriginal().getOperationId())
+                    || request.getOriginal().hasRenew() && withholdRenewal
+                    || request.getOriginal().hasRetire() && withholdRetirement) {
                 out.onNext(ResolveCoordinatorMembershipResponse.newBuilder().setUnavailable(
                         WorkerUnavailable.newBuilder().setReason(WorkerUnavailable.Reason.NO_QUORUM)).build());
             } else {
@@ -1570,6 +2409,101 @@ final class CoordinatorMetaRuntimeTlsTest {
             out.onCompleted();
         }
 
+        @Override
+        public synchronized void readCoordinatorCatalogConfigPolicy(ReadCoordinatorCatalogConfigPolicyRequest request,
+                StreamObserver<ReadCoordinatorCatalogConfigPolicyResponse> out) {
+            policyReads.incrementAndGet();
+            if (current == null || !current.getFence().equals(request.getExpected())) {
+                out.onError(io.grpc.Status.PERMISSION_DENIED.asRuntimeException());
+                return;
+            }
+            var route = request.getRegistryRoute().toBuilder()
+                    .setScopeId(ByteString.copyFromUtf8("system/security-source-publication/v1"));
+            var cut = WorkerReadCut.newBuilder().setRoute(route).setGeneration(1).setActivationVersion(1)
+                    .setApplied(log(20)).setObservedAt(at(Instant.now().minusMillis(10)))
+                    .setExpiresAt(request.getAbsoluteDeadline());
+            var policy = new CatalogConfigProviderPolicy(
+                    StorageType.S3, policyScope, "private/config");
+            var digest = ByteString.copyFrom(HexFormat.of().parseHex(policy.scopeSha256()));
+            var commitment = ByteString.copyFrom(HexFormat.of().parseHex(policy.commitment()));
+            out.onNext(ReadCoordinatorCatalogConfigPolicyResponse.newBuilder().setPolicy(
+                    CoordinatorCatalogConfigPolicy.newBuilder().setProvider(CoordinatorCatalogConfigPolicy.Provider.S3)
+                            .setScopeSha256(digest).setKeyPrefix(policy.keyPrefix())
+                            .setProviderPolicySha256(wrongPolicyCommitment ? digest : commitment)
+                            .setSourceScopePolicySha256(digest).setAcceptanceSha256(digest)
+                            .setQualificationSha256(changeQualification ? commitment : digest).setCut(cut)).build());
+            out.onCompleted();
+        }
+
+        @Override
+        public synchronized void readCoordinatorCatalogInvalidation(ReadCoordinatorCatalogInvalidationRequest request,
+                StreamObserver<ReadCoordinatorCatalogInvalidationResponse> out) {
+            journalReads.incrementAndGet();
+            var response = ReadCoordinatorCatalogInvalidationResponse.newBuilder();
+            if (failJournal) {
+                response.setUnavailable(WorkerUnavailable.newBuilder().setReason(WorkerUnavailable.Reason.NO_QUORUM));
+            } else if (resyncJournal) {
+                resyncJournal = false;
+                response.setResyncRequired(org.pangrova.protocol.meta.v1.WorkerResyncRequired.getDefaultInstance());
+            } else {
+                response.setPage(journalPage(request));
+            }
+            out.onNext(response.build());
+            out.onCompleted();
+        }
+
+        private CoordinatorCatalogInvalidationPage journalPage(ReadCoordinatorCatalogInvalidationRequest request) {
+            var route = request.getRegistryRoute().toBuilder()
+                    .setScopeId(ByteString.copyFromUtf8("system/security-source-publication/v1")).build();
+            var affected = change;
+            var cut = WorkerReadCut.newBuilder().setRoute(route).setGeneration(1).setActivationVersion(1)
+                    .setApplied(log(affected == null ? 3 : 20)).setObservedAt(at(Instant.now().minusMillis(10)))
+                    .setExpiresAt(request.getAbsoluteDeadline()).build();
+            String domain = "PANGROVA-META-CATALOG-INVALIDATION-INTERVAL-V1\0";
+            var progress = CoordinatorCatalogInvalidationProgress.newBuilder().setCatalogRoute(route)
+                    .setApplied(cut.getApplied()).setGeneration(1).setActivationVersion(1)
+                    .setRegistrationRevision(current.getRegistrationRevision())
+                    .setRegistrationSha256(current.getRegistrationSha256()).setEventCount(0)
+                    .setEventsSha256(emptyDigest(domain, 2));
+            var page = CoordinatorCatalogInvalidationPage.newBuilder().setCut(cut)
+                    .setCompletedSeal(ByteString.copyFrom(new byte[65]));
+            if (affected != null) {
+                var position = WorkerWatchPosition.newBuilder().setSequence(1).setProducingLog(log(19)).build();
+                progress.setTo(position);
+                if (intervalCommits.get() != 0) {
+                    progress.setFrom(position);
+                } else {
+                    var event = catalogEvent(affected, position);
+                    var raw = event.getCanonicalEvent();
+                    var digest = Sha256Digests.sha256();
+                    digest.update(domain.getBytes(StandardCharsets.US_ASCII));
+                    digest.update(java.nio.ByteBuffer.allocate(Integer.BYTES).putInt(raw.size()).array());
+                    digest.update(raw.toByteArray());
+                    digest.update(new byte[]{0, 1});
+                    progress.setEventCount(1).setEventsSha256(ByteString.copyFrom(digest.digest()));
+                    page.addEvents(event).addAffectedCatalogs(affected);
+                }
+            }
+            return page.setProgress(progress).build();
+        }
+
+        private static CoordinatorCatalogInvalidationRecord catalogEvent(CoordinatorCatalogRecord affected,
+                WorkerWatchPosition position) {
+            // Independent Rust MATCHED_EVENT envelope, with the materialized descriptor's commitment.
+            var prefix = HexFormat.of().parseHex("001d000000000000000001200000000000000013000000600000000000000001"
+                    + "0000000000000001000000000000000100000000000000130200086c616b652de59cb0000b"
+                    + "636174616c6f672d696e630000000000000007");
+            var body = ByteString.copyFrom(prefix).concat(affected.getDescriptorSha256());
+            var checksum = Sha256Digests.sha256();
+            checksum.update("PANGROVA-META-STORAGE-V1\0".getBytes(StandardCharsets.US_ASCII));
+            checksum.update(body.toByteArray());
+            return CoordinatorCatalogInvalidationRecord.newBuilder().setPosition(position)
+                    .setCatalogName(affected.getCatalogName()).setCatalogIncarnation(affected.getCatalogIncarnation())
+                    .setDescriptorRevision(affected.getDescriptorRevision())
+                    .setDescriptorSha256(affected.getDescriptorSha256())
+                    .setCanonicalEvent(body.concat(ByteString.copyFrom(checksum.digest()))).build();
+        }
+
         private CoordinatorMembershipReceipt receipt(CoordinatorMembershipMutationRequest request,
                 CoordinatorMemberLifecycle lifecycle, CoordinatorProcessIdentity identity,
                 ByteString registrationSha, long registrationRevision, long leaseMillis) {
@@ -1592,6 +2526,10 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     private static final class WorkerService extends WorkerRegistryServiceGrpc.WorkerRegistryServiceImplBase {
+        final AtomicInteger deniedLists = new AtomicInteger();
+        final AtomicInteger emptyLists = new AtomicInteger();
+        final java.util.concurrent.CountDownLatch listEntered = new java.util.concurrent.CountDownLatch(1);
+        volatile java.util.concurrent.CountDownLatch blockList;
         volatile boolean unavailable;
         volatile boolean includeWorker = true;
         volatile WorkerSoftTelemetry softSample;
@@ -1619,7 +2557,19 @@ final class CoordinatorMetaRuntimeTlsTest {
 
         @Override
         public void listWorkers(ListWorkersRequest request, StreamObserver<ListWorkersResponse> out) {
+            if (blockList != null) {
+                listEntered.countDown();
+                try {
+                    if (!blockList.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                        throw io.grpc.Status.DEADLINE_EXCEEDED.asRuntimeException();
+                    }
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw io.grpc.Status.CANCELLED.asRuntimeException();
+                }
+            }
             if (unavailable) {
+                deniedLists.incrementAndGet();
                 out.onNext(ListWorkersResponse.newBuilder().setUnavailable(
                         WorkerUnavailable.newBuilder().setReason(WorkerUnavailable.Reason.NO_QUORUM)).build());
                 out.onCompleted();
@@ -1632,6 +2582,8 @@ final class CoordinatorMetaRuntimeTlsTest {
             var page = WorkerListPage.newBuilder().setCut(cut);
             if (includeWorker) {
                 page.addMembers(member(now));
+            } else {
+                emptyLists.incrementAndGet();
             }
             page.setCompleteWatchCursor(WorkerWatchCursor.newBuilder().setRoute(request.getRoute())
                     .setGeneration(1).setActivationVersion(1).setApplied(log(5))

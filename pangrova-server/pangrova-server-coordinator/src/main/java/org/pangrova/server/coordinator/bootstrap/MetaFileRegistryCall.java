@@ -8,7 +8,6 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.time.temporal.ChronoUnit;
 import java.util.Objects;
 
 /**
@@ -31,11 +30,24 @@ final class MetaFileRegistryCall {
     static <T> T invoke(CoordinatorMetaRuntime runtime, String operation, Work<T> work) {
         Objects.requireNonNull(runtime, "runtime");
         Objects.requireNonNull(work, "work");
-        Instant deadline = Instant.now().plus(CALL_BUDGET).truncatedTo(ChronoUnit.MICROS);
+        Instant deadline = MetaCallDeadline.absoluteAfter(CALL_BUDGET);
         try {
             MetaCallDeadline workflow = MetaCallDeadline.start(deadline, CALL_BUDGET);
+            runtime.requireLive();
             var actor = actor(runtime, deadline);
-            return work.run(runtime.fileRegistryAuthority(), actor, deadline, workflow);
+            var client = runtime.fileRegistryAuthority();
+            // Current enrollment has its own RPC. Recheck local catalog and hard
+            // admission after it returns, before sending a new registry operation.
+            runtime.requireLive();
+            var result = work.run(client, actor, deadline, workflow);
+            // Never discard a known mutation receipt or replace an explicit refusal.
+            // Both presence and absence require live read authority at delivery.
+            if (result instanceof FileRegistryAuthorityClient.Found<?>
+                    || result instanceof FileRegistryAuthorityClient.Missing<?>) {
+                workflow.requireLive();
+                runtime.requireLive();
+            }
+            return result;
         } catch (StatusRuntimeException failure) {
             throw new FileStorageException("Meta " + operation + " is unavailable", failure);
         } catch (IllegalStateException failure) {

@@ -4,6 +4,7 @@ import io.grpc.Status;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Objects;
 import java.util.function.Supplier;
 import java.util.function.LongSupplier;
@@ -50,6 +51,12 @@ public final class MetaCallDeadline {
                 || cap.isNegative() || cap.isZero()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
         budget = (remaining.compareTo(cap) > 0 ? cap : remaining).toNanos();
         requireLive();
+    }
+
+    /** Sample a new caller budget once at wire precision. Never use this to extend a running operation. */
+    public static Instant absoluteAfter(Duration budget) {
+        if (budget.isNegative() || budget.isZero()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+        return Instant.now().plus(budget).truncatedTo(ChronoUnit.MICROS);
     }
 
     /** One actual absolute deadline and monotonic cap. */

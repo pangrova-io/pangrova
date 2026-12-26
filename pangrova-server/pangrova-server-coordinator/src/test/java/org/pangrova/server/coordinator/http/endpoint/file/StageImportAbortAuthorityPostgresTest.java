@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.http.endpoint.file;
 
 import javax.sql.DataSource;
 import org.pangrova.coordinator.file.importing.StageImportCurrentAuthority;
+import org.pangrova.coordinator.file.importing.enums.StageSubjectGuard;
 import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportBaseReader;
 import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportAuthority;
 import org.pangrova.common.enums.StagePublicationMode;
@@ -110,7 +111,8 @@ class StageImportAbortAuthorityPostgresTest {
                             new QueryFailure("DML-0002", "USER_ERROR", "destination advanced"), null)), child);
         }
         var current = new StageImportCurrentAuthority(new StageImportCurrentAuthority.Dependencies(
-                null, null, null, null, null, null, null), new JdbcStageImportBaseReader(db),
+                null, null, null, null, null, null, null, StageSubjectGuard.PUBLICATION_TRANSACTION),
+                new JdbcStageImportBaseReader(db),
                 new CatalogRegistry(memoryTableStores(), null),
                 manifest.backendSha256(), StagePublicationMode.GOVERNED_CONTENT);
         var authority = new JdbcStageImportAuthority(current);

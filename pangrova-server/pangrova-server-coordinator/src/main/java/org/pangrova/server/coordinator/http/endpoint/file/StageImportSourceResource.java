@@ -8,9 +8,9 @@ import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.file.importing.StageImportCurrentAuthority;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.file.api.authority.FileSpaceAuthority;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.profile.StorageProfileRevision;
@@ -27,8 +27,10 @@ import org.pangrova.server.coordinator.http.endpoint.copy.CopySourceWireLoggingP
 import java.time.Instant;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /** Worker-only nonce-bound Stage preparation; media never transits this resource. */
 @Path("/v1/internal/stage-import-source")
@@ -38,14 +40,16 @@ public final class StageImportSourceResource {
     private final StageImportStore store;
     private final StageImportCurrentAuthority authority;
     private final Function<String, ExecutionAnchor> currentAnchor;
+    private final Optional<FileSpaceAuthority> metaAuthority;
 
     /** Binds the private control surface to the shared durable Stage authority. */
     public StageImportSourceResource(StageImportStore store, StageImportCurrentAuthority authority,
-            HighAvailabilityCoordinationService coordination) {
+            Function<String, ExecutionAnchor> currentAnchor, Optional<FileSpaceAuthority> metaAuthority) {
         CopySourceWireLoggingPolicy.requireSafeJettyLogging();
         this.store = Objects.requireNonNull(store);
         this.authority = Objects.requireNonNull(authority);
-        this.currentAnchor = Objects.requireNonNull(coordination)::requireExecutionAnchor;
+        this.currentAnchor = Objects.requireNonNull(currentAnchor);
+        this.metaAuthority = Objects.requireNonNull(metaAuthority);
     }
 
     /** Validate both routes together before registration. A private exact host can omit client access. */
@@ -54,7 +58,7 @@ public final class StageImportSourceResource {
             if (authority.publicationMode() != org.pangrova.common.enums.StagePublicationMode.EXACT_VERSIONED) {
                 throw new IllegalArgumentException("Governed Stage imports require the client lifecycle");
             }
-        } else if (!client.service().usesSource(store, authority)) {
+        } else if (!client.service().usesSource(store, authority) || !metaAuthority.equals(client.metaAuthority())) {
             throw new IllegalArgumentException("Stage client and Worker routes require the same publication authority");
         }
     }
@@ -75,8 +79,10 @@ public final class StageImportSourceResource {
         var request = request(source);
         var identity = identity(source);
         var anchor = currentAnchor.apply(request.attempt().executionId());
-        store.redeem(request, identity, anchor);
-        return redemption(store.current(request, identity, anchor), source.scope().sourceSha256(), identity, anchor);
+        return authorized(() -> {
+            store.redeem(request, identity, anchor);
+            return redemption(store.current(request, identity, anchor), source.scope().sourceSha256(), identity, anchor);
+        });
     }
 
     /** Rechecks the same redeemed Worker authority. */
@@ -88,7 +94,12 @@ public final class StageImportSourceResource {
         var request = request(source);
         var identity = identity(source);
         var anchor = currentAnchor.apply(request.attempt().executionId());
-        return redemption(store.current(request, identity, anchor), source.scope().sourceSha256(), identity, anchor);
+        return authorized(() -> redemption(store.current(request, identity, anchor), source.scope().sourceSha256(),
+                identity, anchor));
+    }
+
+    private StageImportSourceHttp.Redemption authorized(Supplier<StageImportSourceHttp.Redemption> request) {
+        return metaAuthority.isPresent() ? metaAuthority.orElseThrow().read(request) : request.get();
     }
 
     /** Retains the exact content identity before publication. */

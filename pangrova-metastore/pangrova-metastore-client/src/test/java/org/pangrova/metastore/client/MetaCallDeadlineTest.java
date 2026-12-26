@@ -16,6 +16,16 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 final class MetaCallDeadlineTest {
     @Test
+    void newCallerDeadlineUsesWholeMicrosecondsAndRejectsAnEmptyBudget() {
+        var end = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(3).plusNanos(123));
+        assertEquals(0, end.getNano() % 1_000);
+        for (Duration invalid : new Duration[]{Duration.ZERO, Duration.ofNanos(-1)}) {
+            var error = assertThrows(StatusRuntimeException.class, () -> MetaCallDeadline.absoluteAfter(invalid));
+            assertEquals(Status.Code.DEADLINE_EXCEEDED, error.getStatus().getCode());
+        }
+    }
+
+    @Test
     void actualForwardWallJumpShortensSdkTimeoutAndNeverReanchors() throws Exception {
         var wall = new AtomicReference<>(Instant.EPOCH);
         var monotonic = new AtomicLong();

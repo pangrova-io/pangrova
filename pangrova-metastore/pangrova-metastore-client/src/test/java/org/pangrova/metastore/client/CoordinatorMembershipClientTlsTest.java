@@ -60,6 +60,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -181,6 +182,27 @@ final class CoordinatorMembershipClientTlsTest {
     }
 
     @Test
+    void actualTlsRenewalCannotClaimDrainWithoutItsOriginalMutation() throws Exception {
+        try (var fixture = new Fixture()) {
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            session.register(Optional.empty(), deadline());
+            var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
+            session.markReady(session.readCatalogBaseline(limits, deadline()), deadline());
+            fixture.service.falseDrainOnRenew = true;
+            assertThrows(IllegalStateException.class, () -> session.renew(deadline()));
+            assertTrue(session.hasUnresolvedOperation());
+            assertFalse(session.readyLeaseLive());
+            assertFalse(session.registeredLeaseLive());
+            assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY,
+                    session.maintainLease().orElseThrow().getLifecycle());
+            assertTrue(session.readyLeaseLive());
+            assertEquals(3, fixture.service.mutations);
+            assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING,
+                    session.beginDrain(deadline()).getLifecycle());
+        }
+    }
+
+    @Test
     void actualTlsForeignEnrollmentFutureObservationAndForeignReceiptRefusePublication() throws Exception {
         try (var fixture = new Fixture()) {
             var client = fixture.client.coordinatorMembershipClient(ROUTE, ID);
@@ -220,13 +242,18 @@ final class CoordinatorMembershipClientTlsTest {
             var first = session.readCatalogBaseline(limits, deadline());
             assertTrue(first.records().isEmpty());
             fixture.service.superseded = true;
-            assertThrows(IllegalStateException.class, () -> session.markReady(first, deadline()));
+            var visible = new AtomicReference<>("previous");
+            var refused = CoordinatorMembershipSession.CatalogPublication.replace(visible, "previous", "refused");
+            assertThrows(IllegalStateException.class, () -> session.markReady(first, deadline(), refused));
+            assertEquals("previous", visible.get());
             assertFalse(session.hasUnresolvedOperation());
             assertFalse(session.readyLeaseLive());
             var second = session.readCatalogBaseline(limits, deadline());
             assertThrows(IllegalStateException.class, () -> session.markReady(first, deadline()));
-            session.markReady(second, deadline());
+            session.markReady(second, deadline(),
+                    CoordinatorMembershipSession.CatalogPublication.replace(visible, "previous", "second"));
             assertTrue(session.readyLeaseLive());
+            assertEquals("second", visible.get());
             var interval = session.readCatalogInvalidation(65536, deadline());
             assertTrue(interval.records().isEmpty());
             assertTrue(interval.affectedCatalogs().isEmpty());
@@ -324,13 +351,23 @@ final class CoordinatorMembershipClientTlsTest {
             assertFalse(session.readyLeaseLive());
             session.renew(deadline());
             assertFalse(session.readyLeaseLive());
+            var visible = new AtomicReference<>("original");
+            var publication = CoordinatorMembershipSession.CatalogPublication.replace(visible, "original", "new");
             fixture.service.lostAck = true;
             assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
-                    () -> session.commitInvalidation(changed, deadline())).getStatus().getCode());
+                    () -> session.commitInvalidation(changed, deadline(), publication)).getStatus().getCode());
             assertFalse(session.readyLeaseLive());
             assertTrue(session.hasUnresolvedOperation());
+            assertEquals("original", visible.get());
+            fixture.service.status = 2;
+            assertTrue(session.maintainLease().isEmpty());
+            assertEquals("original", visible.get());
+            assertFalse(session.readyLeaseLive());
+            fixture.service.status = 0;
             assertTrue(session.maintainLease().isPresent());
             assertTrue(session.readyLeaseLive());
+            assertEquals("new", visible.get());
+            assertEquals(2, fixture.service.statusCalls);
             assertEquals(4, fixture.service.mutations);
         }
     }
@@ -342,17 +379,51 @@ final class CoordinatorMembershipClientTlsTest {
             session.register(Optional.empty(), deadline());
             var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
             var baseline = session.readCatalogBaseline(limits, deadline());
+            var visible = new AtomicReference<>("previous");
+            var stale = CoordinatorMembershipSession.CatalogPublication.replace(visible, "previous", "stale");
             fixture.service.lostAck = true;
             assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
-                    () -> session.markReady(baseline, deadline())).getStatus().getCode());
+                    () -> session.markReady(baseline, deadline(), stale)).getStatus().getCode());
             assertFalse(session.readyLeaseLive());
+            assertEquals("previous", visible.get());
             session.invalidateCatalogReadiness();
             assertTrue(session.resolvePending(deadline()).isPresent());
             assertFalse(session.readyLeaseLive());
+            assertEquals("previous", visible.get());
             var fresh = session.readCatalogBaseline(limits, deadline());
             session.markReady(fresh, deadline());
             assertTrue(session.readyLeaseLive());
             assertEquals(3, fixture.service.mutations);
+        }
+    }
+
+    @Test
+    void actualTlsKnownMarkReadyWithSupersededProjectionCannotReopenOnRenewal() throws Exception {
+        try (var fixture = new Fixture()) {
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            session.register(Optional.empty(), deadline());
+            var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
+            var baseline = session.readCatalogBaseline(limits, deadline());
+            var visible = new AtomicReference<>("previous");
+            var stale = CoordinatorMembershipSession.CatalogPublication.replace(visible, "previous", "stale");
+            fixture.service.lostAck = true;
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
+                    () -> session.markReady(baseline, deadline(), stale)).getStatus().getCode());
+            visible.set("superseding");
+            assertTrue(session.maintainLease().isPresent());
+            assertFalse(session.hasUnresolvedOperation());
+            assertTrue(session.registeredLeaseLive());
+            assertFalse(session.readyLeaseLive());
+            assertEquals("superseding", visible.get());
+            session.renew(deadline());
+            assertFalse(session.readyLeaseLive());
+            assertThrows(IllegalStateException.class, () -> session.pollCatalogInvalidation(65536, deadline()));
+            var fresh = session.readCatalogBaseline(limits, deadline());
+            session.markReady(fresh, deadline(),
+                    CoordinatorMembershipSession.CatalogPublication.replace(visible, "superseding", "fresh"));
+            assertTrue(session.readyLeaseLive());
+            assertEquals("fresh", visible.get());
+            assertEquals(4, fixture.service.mutations);
         }
     }
 
@@ -574,6 +645,7 @@ final class CoordinatorMembershipClientTlsTest {
         int badEnrollment;
         boolean lostAck;
         boolean badReceipt;
+        boolean falseDrainOnRenew;
         boolean superseded;
         boolean badInterval;
         boolean nonemptyInterval;
@@ -683,6 +755,10 @@ final class CoordinatorMembershipClientTlsTest {
             }
             var response = badReceipt ? current.toBuilder().setFence(fence.toBuilder()
                     .setIdentity(ID.toBuilder().setIncarnation("foreign"))).build() : current;
+            if (falseDrainOnRenew && request.hasRenew()) {
+                response = response.toBuilder()
+                        .setLifecycle(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING).build();
+            }
             out.onNext(CoordinatorMembershipMutationResponse.newBuilder().setReceipt(response).build());
             out.onCompleted();
         }

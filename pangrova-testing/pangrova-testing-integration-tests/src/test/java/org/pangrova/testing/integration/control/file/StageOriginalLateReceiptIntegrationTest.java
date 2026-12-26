@@ -74,6 +74,7 @@ import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.query.api.journal.TaskIssuance;
 import org.pangrova.query.api.journal.JournalEventContext;
 import org.pangrova.coordinator.file.importing.StageImportCurrentAuthority;
+import org.pangrova.coordinator.file.importing.enums.StageSubjectGuard;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -621,7 +622,8 @@ class StageOriginalLateReceiptIntegrationTest {
         var jobs = new JdbcStageImportJobStore(db, fence);
         // Actual production issuance check; the unrelated subject/catalog fixture is never exercised.
         var current = new StageImportCurrentAuthority(new StageImportCurrentAuthority.Dependencies(
-                null, null, null, null, null, null, null), new JdbcStageImportBaseReader(db),
+                null, null, null, null, null, null, null, StageSubjectGuard.PUBLICATION_TRANSACTION),
+                new JdbcStageImportBaseReader(db),
                 unusedCatalogs(), destination.revisionScopeSha256(), StagePublicationMode.EXACT_VERSIONED);
         var real = new JdbcStageImportAuthority(current);
         var store = new JdbcStageImportStore(db, fence, new FixtureAuthority(real), destination);
@@ -847,7 +849,8 @@ class StageOriginalLateReceiptIntegrationTest {
     static JdbcStageImportStore exactOrchestrationStore(DataSource db, ObjectLocation destination,
             ManagedFileCapabilityKeyring keys) {
         var current = new StageImportCurrentAuthority(new StageImportCurrentAuthority.Dependencies(
-                null, null, null, null, null, null, null), new JdbcStageImportBaseReader(db),
+                null, null, null, null, null, null, null, StageSubjectGuard.PUBLICATION_TRANSACTION),
+                new JdbcStageImportBaseReader(db),
                 unusedCatalogs(), destination.revisionScopeSha256(),
                 StagePublicationMode.EXACT_VERSIONED);
         var real = new JdbcStageImportAuthority(current);

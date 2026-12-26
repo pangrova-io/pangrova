@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.server.coordinator.bootstrap.catalog.CoordinatorCatalogSynchronizer;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.config.MetaDeploymentSettings;
@@ -9,6 +10,7 @@ import org.pangrova.coordination.api.membership.WorkerShuffleDeployment;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.CoordinatorCatalogBaselineClient;
 import org.pangrova.metastore.client.CoordinatorMembershipSession;
 import org.pangrova.metastore.client.ExecutionOwnerClient;
@@ -18,7 +20,6 @@ import org.pangrova.metastore.client.QueryJournalAuthorityClient;
 import org.pangrova.metastore.client.RegistryDiscovery;
 import org.pangrova.metastore.client.SourceIssuerAuthorityClient;
 import org.pangrova.metastore.client.SourcePublicationAuthorityClient;
-import org.pangrova.metastore.client.VerifiedCoordinatorCatalogBaseline;
 import org.pangrova.protocol.meta.v1.CoordinatorMemberLifecycle;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipReceipt;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
@@ -31,7 +32,6 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -41,7 +41,8 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * The selected Coordinator's sole Meta runtime: hard membership, bounded lease
- * renewal, and authoritative Worker topology discovery on one mTLS channel.
+ * renewal and authoritative Worker topology discovery. Each enrollment role
+ * resolves its own initial route on its dedicated mTLS channel.
  * No legacy PostgreSQL registration or Worker registry write is used here.
  */
 public final class CoordinatorMetaRuntime implements AutoCloseable {
@@ -82,24 +83,23 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     private final MetaRoute executionRoute;
     private volatile RegistryDiscovery discovery;
     private final MetaWorkerRegistry workerRegistry;
+    private final Object workerRefreshMonitor = new Object();
+    private final Object renewalMonitor = new Object();
     private final ScheduledExecutorService scheduler;
     private CoordinatorMembershipSession session;
     private volatile WorkerManager workerManager;
     private ScheduledFuture<?> renewalTask;
     private ScheduledFuture<?> workerTask;
-    private CatalogBaselineInstaller catalogBaselineInstaller;
+    private ScheduledFuture<?> catalogTask;
+    private CoordinatorCatalogSynchronizer catalogs;
+    private volatile boolean stopping;
+    private CoordinatorCatalogSynchronizer.Installer catalogBaselineInstaller;
     private boolean startAttempted;
-    private boolean started;
+    private volatile boolean started;
     private boolean registered;
     private volatile boolean drainCommitted;
     private volatile boolean retired;
     private volatile boolean closed;
-
-    /** Opens the sole configured channel and resolves both exact current selected routes. */
-    public CoordinatorMetaRuntime(MetaDeploymentSettings settings, String coordinatorId, String incarnation,
-            String host, WorkerShuffleDeployment shuffleDeployment) {
-        this(settings, coordinatorId, incarnation, host, shuffleDeployment, Tuning.defaults(), null);
-    }
 
     /** Production Meta runtime with dedicated AuthenticationIssuer and QueryJournalProvider channels. */
     public CoordinatorMetaRuntime(MetaDeploymentSettings settings, String coordinatorId, String incarnation,
@@ -108,14 +108,10 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     }
 
     CoordinatorMetaRuntime(MetaDeploymentSettings settings, String coordinatorId, String incarnation,
-            String host, WorkerShuffleDeployment shuffleDeployment, Tuning tuning) {
-        this(settings, coordinatorId, incarnation, host, shuffleDeployment, tuning, null);
-    }
-
-    CoordinatorMetaRuntime(MetaDeploymentSettings settings, String coordinatorId, String incarnation,
             String host, WorkerShuffleDeployment shuffleDeployment, Tuning tuning,
             MetaSqlSessionSettings sqlSessionSettings) {
         Objects.requireNonNull(settings, "settings");
+        Objects.requireNonNull(sqlSessionSettings, "sqlSessionSettings");
         this.coordinatorId = requiredText(coordinatorId, "coordinatorId");
         this.incarnation = requiredText(incarnation, "incarnation");
         this.host = requiredText(host, "host");
@@ -129,28 +125,21 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         try {
             MetaRoute selectedRoot = opened.route();
             this.rootRoute = selectedRoot;
-            if (sqlSessionSettings != null) {
-                openedIssuer = dedicated(settings, sqlSessionSettings.authenticationIssuerCertificateChain(),
-                        sqlSessionSettings.authenticationIssuerPrivateKey());
-                openedProvider = dedicated(settings,
-                        sqlSessionSettings.queryJournalProviderCertificateChain(),
-                        sqlSessionSettings.queryJournalProviderPrivateKey());
-            }
+            openedIssuer = dedicated(settings, sqlSessionSettings.authenticationIssuerCertificateChain(),
+                    sqlSessionSettings.authenticationIssuerPrivateKey());
+            openedProvider = dedicated(settings, sqlSessionSettings.queryJournalProviderCertificateChain(),
+                    sqlSessionSettings.queryJournalProviderPrivateKey());
             this.issuerClient = openedIssuer;
             this.providerClient = openedProvider;
             this.coordinatorRegistryRoute = opened.client().resolveScopeRoute(selectedRoot,
-                    COORDINATOR_REGISTRY_SCOPE, deadline(tuning.callBudget()));
-            this.sourceRoute = openedIssuer == null
-                    ? opened.client().resolveScopeRoute(selectedRoot, SOURCE_SCOPE, deadline(tuning.callBudget()))
-                    : openedIssuer.resolveScopeRoute(selectedRoot, SOURCE_SCOPE, deadline(tuning.callBudget()));
-            this.executionRoute = openedProvider == null
-                    ? opened.client().resolveScopeRoute(selectedRoot, EXECUTION_SCOPE, deadline(tuning.callBudget()))
-                    : openedProvider.resolveScopeRoute(selectedRoot, EXECUTION_SCOPE,
-                            deadline(tuning.callBudget()));
+                    COORDINATOR_REGISTRY_SCOPE, MetaCallDeadline.absoluteAfter(tuning.callBudget()));
+            this.sourceRoute = openedIssuer.resolveScopeRoute(selectedRoot, SOURCE_SCOPE, MetaCallDeadline.absoluteAfter(tuning.callBudget()));
+            this.executionRoute = openedProvider.resolveScopeRoute(selectedRoot, EXECUTION_SCOPE,
+                    MetaCallDeadline.absoluteAfter(tuning.callBudget()));
             this.deployment = opened;
             this.client = opened.client();
             this.workerRegistry = new MetaWorkerRegistry(shuffleDeployment);
-            createdScheduler = ManagedExecutorFactory.newScheduledThreadPool("coordinator-meta", 2);
+            createdScheduler = ManagedExecutorFactory.newScheduledThreadPool("coordinator-meta", 3);
             this.scheduler = createdScheduler;
         } catch (RuntimeException | Error failure) {
             if (createdScheduler != null) {
@@ -176,7 +165,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
 
     /** Registers the exact process, reads the complete fixed catalog baseline proof, then marks Ready. */
     public synchronized void start(int httpPort) {
-        if (closed) {
+        if (closed || stopping) {
             throw new IllegalStateException("Coordinator Meta runtime is closed");
         }
         if (startAttempted) {
@@ -192,44 +181,56 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                 .setHost(host).setHttpPort(httpPort).build();
         session = client.coordinatorMembership(coordinatorRegistryRoute, registration, tuning.lease());
         CoordinatorMembershipReceipt registeredReceipt = session.register(Optional.empty(),
-                deadline(tuning.callBudget()));
+                MetaCallDeadline.absoluteAfter(tuning.callBudget()));
         if (registeredReceipt.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED) {
             throw new IllegalStateException("Coordinator Meta registration not committed");
         }
         registered = true;
-        VerifiedCoordinatorCatalogBaseline baseline = session.readCatalogBaseline(tuning.baselineLimits(),
-                deadline(tuning.baselineBudget()));
-        if (catalogBaselineInstaller != null) {
-            catalogBaselineInstaller.install(baseline, tuning.baselineLimits().maximumRecords());
-        } else if (!baseline.records().isEmpty()) {
-            throw new IllegalStateException(
-                    "Verified catalog baseline contains catalogs but no local projection is configured");
+        // Only Renew extends the registered lease. Start its independent owner
+        // before catalog materialization and the initial Worker list can block.
+        try {
+            startRenewal(session);
+            installInitialViews();
+            int workers = workerRegistry.activeWorkerInfos().size();
+            synchronized (renewalMonitor) {
+                // Join a concurrent renewal. A missing original receipt must
+                // never admit this process, even after a confirmed MarkReady.
+                if (session.hasUnresolvedOperation() || !session.readyLeaseLive()) {
+                    throw new IllegalStateException("Coordinator startup lacks a confirmed live Ready lease");
+                }
+                workerTask = scheduler.scheduleWithFixedDelay(this::refreshWorkers,
+                        tuning.workerRefresh().toMillis(), tuning.workerRefresh().toMillis(), TimeUnit.MILLISECONDS);
+                catalogTask = scheduler.scheduleWithFixedDelay(catalogs,
+                        tuning.workerRefresh().toMillis(), tuning.workerRefresh().toMillis(), TimeUnit.MILLISECONDS);
+                started = true;
+            }
+            LOG.info("event=coordinator_meta_membership_ready coordinatorId={} incarnation={} workers={}",
+                    coordinatorId, incarnation, workers);
+        } finally {
+            if (!started) {
+                if (workerTask != null) workerTask.cancel(false);
+                // Shutdown owns rollback and resolution of any original in doubt.
+                stopRenewal();
+            }
         }
-        baseline.requireLive();
-        CoordinatorMembershipReceipt readyReceipt = session.markReady(baseline, deadline(tuning.callBudget()));
-        if (readyReceipt.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY
-                || !session.readyLeaseLive()) {
-            throw new IllegalStateException("Coordinator Meta readiness not committed");
-        }
+    }
+
+    private void installInitialViews() {
+        catalogs = new CoordinatorCatalogSynchronizer(session, catalogBaselineInstaller,
+                tuning.baselineLimits(), tuning.baselineBudget(), tuning.callBudget());
+        catalogs.installBaseline();
         MetaRoute selectedWorkerRoute = client.resolveScopeRoute(rootRoute, WORKER_REGISTRY_SCOPE,
-                deadline(tuning.callBudget()));
+                MetaCallDeadline.absoluteAfter(tuning.callBudget()));
         RegistryDiscovery installedDiscovery = client.registryDiscovery(selectedWorkerRoute, WORKER_PAGE_MEMBERS,
                 WORKER_PAGE_BYTES, WORKER_MAX_ROSTER, WORKER_MAX_STATIC_BYTES, WORKER_MAX_VIEW_LIFETIME);
         discovery = installedDiscovery;
         workerRegistry.install(installedDiscovery);
-        workerRegistry.refresh(deadline(tuning.workerListDeadline()));
+        workerRegistry.refresh(MetaCallDeadline.absoluteAfter(tuning.workerListDeadline()));
         synchronizeWorkers();
-        started = true;
-        renewalTask = scheduler.scheduleWithFixedDelay(this::maintainLease,
-                tuning.renewal().toMillis(), tuning.renewal().toMillis(), TimeUnit.MILLISECONDS);
-        workerTask = scheduler.scheduleWithFixedDelay(this::refreshWorkers,
-                tuning.workerRefresh().toMillis(), tuning.workerRefresh().toMillis(), TimeUnit.MILLISECONDS);
-        LOG.info("event=coordinator_meta_membership_ready coordinatorId={} incarnation={} workers={}",
-                coordinatorId, incarnation, workerRegistry.activeWorkerInfos().size());
     }
 
     /** Installs the sole local projection used before MarkReady; must be configured before start. */
-    synchronized void configureCatalogBaselineInstaller(CatalogBaselineInstaller installer) {
+    synchronized void configureCatalogBaselineInstaller(CoordinatorCatalogSynchronizer.Installer installer) {
         if (startAttempted || catalogBaselineInstaller != null) {
             throw new IllegalStateException("Coordinator Meta catalog baseline installer is already configured");
         }
@@ -320,10 +321,6 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         if (closed || retired) {
             throw new IllegalStateException("Coordinator Meta runtime is closed");
         }
-        if (issuerClient == null) {
-            throw new IllegalStateException(
-                    "Dedicated Meta AuthenticationIssuer channel is not configured");
-        }
         return issuerClient.sourceIssuerAuthority(sourceRoute);
     }
 
@@ -332,10 +329,6 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         if (closed || retired) {
             throw new IllegalStateException("Coordinator Meta runtime is closed");
         }
-        if (issuerClient == null) {
-            throw new IllegalStateException(
-                    "Dedicated Meta AuthenticationIssuer channel is not configured");
-        }
         return issuerClient.queryJournalAuthority(executionRoute);
     }
 
@@ -343,10 +336,6 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     synchronized QueryJournalAuthorityClient queryJournalProviderAuthority() {
         if (closed || retired) {
             throw new IllegalStateException("Coordinator Meta runtime is closed");
-        }
-        if (providerClient == null) {
-            throw new IllegalStateException(
-                    "Dedicated Meta QueryJournalProvider channel is not configured");
         }
         return providerClient.queryJournalAuthority(executionRoute);
     }
@@ -397,12 +386,6 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         return deploymentSettings;
     }
 
-    /** Receives one complete verified baseline before MarkReady is committed. */
-    @FunctionalInterface
-    interface CatalogBaselineInstaller {
-        void install(VerifiedCoordinatorCatalogBaseline baseline, int maximumCatalogs);
-    }
-
     synchronized void attachWorkerManager(WorkerManager manager) {
         Objects.requireNonNull(manager, "manager");
         if (workerManager != null) {
@@ -416,8 +399,9 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
 
     /** True only while the committed Ready hard lease remains locally live. */
     public boolean readyLeaseLive() {
+        if (!started) return false;
         CoordinatorMembershipSession selected = session;
-        return selected != null && !closed && !retired && selected.readyLeaseLive();
+        return selected != null && !stopping && !closed && !retired && selected.readyLeaseLive();
     }
 
     /** True while the exact current registered hard lease remains locally live, including Draining. */
@@ -434,7 +418,24 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     }
 
     /** Stops new Meta query readiness while retaining the hard lease through physical drain. */
-    public synchronized void beginDrain() {
+    public void beginDrain() {
+        stopCatalogRefresh();
+        drainMembership();
+    }
+
+    private void stopCatalogRefresh() {
+        CoordinatorCatalogSynchronizer active;
+        synchronized (this) {
+            stopping = true;
+            if (catalogTask != null) catalogTask.cancel(false);
+            active = catalogs;
+        }
+        // Installation can call the catalog graph. Wait outside the runtime monitor
+        // so the independent lease owner can keep renewing through physical drain.
+        if (active != null) active.close();
+    }
+
+    private synchronized void drainMembership() {
         if (closed || retired || drainCommitted) {
             return;
         }
@@ -442,40 +443,54 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         if (selected == null || !registered && !selected.hasUnresolvedOperation()) {
             return;
         }
-        try {
-            resolveKnown(selected);
-            if (!drainCommitted && !retired) {
-                CoordinatorMembershipReceipt drained = selected.beginDrain(deadline(tuning.callBudget()));
-                if (drained.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING) {
-                    throw new IllegalStateException("Coordinator Meta drain not committed");
+        synchronized (renewalMonitor) {
+            try {
+                resolveKnown(selected);
+                if (!drainCommitted && !retired) {
+                    CoordinatorMembershipReceipt drained = selected.beginDrain(MetaCallDeadline.absoluteAfter(tuning.callBudget()));
+                    if (drained.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING) {
+                        throw new IllegalStateException("Coordinator Meta drain not committed");
+                    }
+                    drainCommitted = true;
                 }
-                drainCommitted = true;
+            } catch (RuntimeException failure) {
+                LOG.error("event=coordinator_meta_drain_failed coordinatorId={} error={}",
+                        coordinatorId, failure.getMessage(), failure);
+                throw failure;
             }
-        } catch (RuntimeException failure) {
-            LOG.error("event=coordinator_meta_drain_failed coordinatorId={} error={}",
-                    coordinatorId, failure.getMessage(), failure);
-            throw failure;
         }
     }
 
     /** Drains and retires the exact membership, then closes discovery, scheduler and the sole channel. */
-    public synchronized void shutdown() {
+    public void shutdown() {
+        stopCatalogRefresh();
+        // A cancelled periodic task may still own an active List or telemetry RPC.
+        // Join its bounded refresh before closing discovery and its transport.
+        synchronized (workerRefreshMonitor) {
+            shutdownMembership();
+        }
+    }
+
+    private synchronized void shutdownMembership() {
         if (closed) {
             return;
         }
+        stopRenewal();
         Throwable failure = null;
         try {
             if (session != null && !retired && (registered || session.hasUnresolvedOperation())) {
                 resolveKnown(session);
                 if (!retired) {
                     if (!drainCommitted) {
-                        CoordinatorMembershipReceipt drained = session.beginDrain(deadline(tuning.callBudget()));
+                        CoordinatorMembershipReceipt drained = session.beginDrainForShutdown(
+                                MetaCallDeadline.absoluteAfter(tuning.callBudget()));
                         if (drained.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING) {
                             throw new IllegalStateException("Coordinator Meta drain not committed");
                         }
                         drainCommitted = true;
                     }
-                    CoordinatorMembershipReceipt retiredReceipt = session.retire(deadline(tuning.callBudget()));
+                    CoordinatorMembershipReceipt retiredReceipt = session.retireForShutdown(
+                            MetaCallDeadline.absoluteAfter(tuning.callBudget()));
                     if (retiredReceipt.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED) {
                         throw new IllegalStateException("Coordinator Meta retirement not committed");
                     }
@@ -512,53 +527,69 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
             return;
         }
         Optional<CoordinatorMembershipReceipt> resolved = selected.resolvePending(
-                deadline(tuning.callBudget()));
+                MetaCallDeadline.absoluteAfter(tuning.callBudget()));
         if (resolved.isEmpty()) {
             throw new IllegalStateException("Coordinator Meta operation outcome remains unknown");
         }
-        CoordinatorMemberLifecycle lifecycle = resolved.orElseThrow().getLifecycle();
-        if (lifecycle == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED) {
+        recordDrainProgress(resolved.orElseThrow());
+        if (!retired) registered = true;
+    }
+
+    // Either the lease owner or shutdown can resolve a lost BeginDrain ACK.
+    // Once confirmed, shutdown must continue directly to the original retirement.
+    private void recordDrainProgress(CoordinatorMembershipReceipt receipt) {
+        if (receipt.getLifecycle() == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING) {
+            drainCommitted = true;
+        } else if (receipt.getLifecycle() == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED) {
             retired = true;
-        } else {
-            registered = true;
-            if (lifecycle == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING) {
-                drainCommitted = true;
+        }
+    }
+
+    private void startRenewal(CoordinatorMembershipSession selected) {
+        synchronized (renewalMonitor) {
+            renewalTask = scheduler.scheduleWithFixedDelay(() -> maintainLease(selected),
+                    tuning.renewal().toMillis(), tuning.renewal().toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private void stopRenewal() {
+        synchronized (renewalMonitor) {
+            if (renewalTask != null) {
+                renewalTask.cancel(false);
+                renewalTask = null;
             }
         }
     }
 
-    private void maintainLease() {
-        CoordinatorMembershipSession selected;
-        synchronized (this) {
-            if (closed || retired || !started) {
-                return;
+    private void maintainLease(CoordinatorMembershipSession selected) {
+        // Never wait for the runtime monitor held across one-shot startup.
+        synchronized (renewalMonitor) {
+            if (renewalTask == null || closed || retired) return;
+            try {
+                selected.maintainLease().ifPresent(this::recordDrainProgress);
+            } catch (RuntimeException failure) {
+                LOG.warn("event=coordinator_meta_lease_maintenance_failed coordinatorId={} error={}",
+                        coordinatorId, failure.getMessage(), failure);
             }
-            selected = session;
-        }
-        try {
-            selected.maintainLease();
-        } catch (RuntimeException failure) {
-            LOG.warn("event=coordinator_meta_lease_maintenance_failed coordinatorId={} error={}",
-                    coordinatorId, failure.getMessage(), failure);
-        }
-        if (!drainCommitted && !selected.readyLeaseLive()) {
-            LOG.warn("event=coordinator_meta_ready_lease_unavailable coordinatorId={}", coordinatorId);
+            if (started && !drainCommitted && !selected.readyLeaseLive()) {
+                LOG.warn("event=coordinator_meta_ready_lease_unavailable coordinatorId={}", coordinatorId);
+            }
         }
     }
 
     private void refreshWorkers() {
-        synchronized (this) {
+        synchronized (workerRefreshMonitor) {
             if (closed || retired) {
                 return;
             }
+            try {
+                workerRegistry.refresh(MetaCallDeadline.absoluteAfter(tuning.workerListDeadline()));
+            } catch (RuntimeException failure) {
+                LOG.warn("event=coordinator_meta_worker_refresh_failed coordinatorId={} error={}",
+                        coordinatorId, failure.getMessage(), failure);
+            }
+            synchronizeWorkers();
         }
-        try {
-            workerRegistry.refresh(deadline(tuning.workerListDeadline()));
-        } catch (RuntimeException failure) {
-            LOG.warn("event=coordinator_meta_worker_refresh_failed coordinatorId={} error={}",
-                    coordinatorId, failure.getMessage(), failure);
-        }
-        synchronizeWorkers();
     }
 
     private void synchronizeWorkers() {
@@ -579,10 +610,6 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
 
     private void closeOwnedResources() {
         closed = true;
-        ScheduledFuture<?> renewal = renewalTask;
-        if (renewal != null) {
-            renewal.cancel(false);
-        }
         ScheduledFuture<?> refresh = workerTask;
         if (refresh != null) {
             refresh.cancel(false);
@@ -595,16 +622,8 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                         selectedDiscovery.close();
                     }
                 },
-                () -> {
-                    if (providerClient != null) {
-                        providerClient.close();
-                    }
-                },
-                () -> {
-                    if (issuerClient != null) {
-                        issuerClient.close();
-                    }
-                },
+                providerClient::close,
+                issuerClient::close,
                 deployment::close);
     }
 
@@ -613,10 +632,6 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
             throw new IllegalArgumentException(name + " must not be blank");
         }
         return value;
-    }
-
-    private static Instant deadline(Duration budget) {
-        return Instant.now().plus(budget).truncatedTo(ChronoUnit.MICROS);
     }
 
     /** Explicit bounded cadence and view limits; production defaults are immutable and bounded. */

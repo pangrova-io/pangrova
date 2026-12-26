@@ -137,7 +137,7 @@ final class QueryBootstrap {
     private SqlSessionStore metaSqlSessionStore;
     private org.pangrova.persistence.file.api.space.FileSpaceRegistry metaFileSpaceRegistry;
     private org.pangrova.persistence.file.api.profile.StorageProfileRegistry metaStorageProfileRegistry;
-    private org.pangrova.file.api.authority.FileSpaceAuthority metaFileAuthority;
+    private CoordinatorMetaFileAuthority metaFileAuthority;
     private CoordinatorMetaQueryJournalAcceptedAssignments metaQueryJournal;
     private WorkerRegistry metaWorkerRegistry;
     private java.util.function.LongSupplier metaControlEpoch;
@@ -168,7 +168,7 @@ final class QueryBootstrap {
     }
 
     /** Binds the authoritative Meta FILE/Stage subject/ACL authority before query startup. */
-    void configureMetaFileAuthority(org.pangrova.file.api.authority.FileSpaceAuthority authority) {
+    void configureMetaFileAuthority(CoordinatorMetaFileAuthority authority) {
         if (metaFileAuthority != null || queryManager != null) {
             throw new IllegalStateException("Meta FILE authority must be bound before query startup");
         }

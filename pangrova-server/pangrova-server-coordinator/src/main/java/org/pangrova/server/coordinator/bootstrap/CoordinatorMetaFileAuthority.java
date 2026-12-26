@@ -7,6 +7,7 @@ import org.pangrova.file.api.space.FileSpace;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.SourceCatalogAclView;
 import org.pangrova.metastore.client.SourceCatalogAuthorityClient;
+import org.pangrova.metastore.client.SourceCatalogAuthorityClient.VerifiedCatalogAcl;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
@@ -14,7 +15,6 @@ import org.pangrova.security.api.identity.UserIdentity;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.time.temporal.ChronoUnit;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -29,8 +29,9 @@ import java.util.function.Supplier;
  * fallback in Meta mode.
  *
  * <p>One {@link #read(Supplier)} boundary pins the same verified ACL
- * observation for every check in the issuance operation. Outside that
- * boundary each call reads a fresh current observation.</p>
+ * observation for every check through publication, including nested calls.
+ * Expiration fails the entire issuance. An independent call always reads a
+ * fresh current observation.</p>
  */
 final class CoordinatorMetaFileAuthority implements FileSpaceAuthority {
     private static final Duration CALL_TIMEOUT = Duration.ofSeconds(5);
@@ -47,31 +48,42 @@ final class CoordinatorMetaFileAuthority implements FileSpaceAuthority {
     public <T> T read(Supplier<T> operation) {
         Objects.requireNonNull(operation, "operation");
         Scope previous = activeScope.get();
+        if (previous != null) {
+            return issue(previous, operation);
+        }
         Scope current = new Scope();
         activeScope.set(current);
         try {
-            return operation.get();
+            return issue(current, operation);
         } finally {
-            if (previous == null) {
-                activeScope.remove();
-            } else {
-                activeScope.set(previous);
+            activeScope.remove();
+        }
+    }
+
+    private <T> T issue(Scope scope, Supplier<T> operation) {
+        requireLive(scope.selected);
+        T result = operation.get();
+        // Storage-profile selection and signing may outlive the ACL or the
+        // local Ready lease. Never publish a grant across either boundary.
+        requireLive(scope.selected);
+        return result;
+    }
+
+    private void requireLive(VerifiedCatalogAcl selected) {
+        try {
+            runtime.requireLive();
+            if (selected != null) {
+                selected.requireLive();
             }
+        } catch (IllegalStateException | StatusRuntimeException unavailable) {
+            throw new FileStorageException("Meta file authority is no longer live", unavailable);
         }
     }
 
     @Override
     public UserIdentity resolve(UserIdentity authenticated, FileSpace space) {
         Objects.requireNonNull(space, "space");
-        if (authenticated == null || authenticated.principal() == null
-                || authenticated.principal().isBlank()) {
-            throw new AccessDeniedException("Authenticated principal is required for file access");
-        }
-        String claimed = authenticated.attributes().get("tenant_id");
-        SourceCatalogAclView.Observation observation = observation(claimed, authenticated.principal());
-        if (claimed != null && !claimed.equals(observation.tenant())) {
-            throw new AccessDeniedException("File tenant claim no longer matches current membership");
-        }
+        var observation = subject(authenticated);
         if ((!observation.allowedCatalogs().isEmpty()
                     && !observation.allowedCatalogs().contains(space.catalog()))
                 || (!observation.allowedSchemas().isEmpty()
@@ -84,50 +96,68 @@ final class CoordinatorMetaFileAuthority implements FileSpaceAuthority {
                 Map.copyOf(attributes), authenticated.authenticatedAt());
     }
 
-    /** Requires one exact FILE/Stage/storage-profile privilege for the authenticated subject. */
-    void require(UserIdentity user, SourceCatalogAclView.FileCheck check) {
-        Objects.requireNonNull(check, "check");
+    /** Resolve the current Meta tenant before a Stage job lookup, including requests without a Stage ID. */
+    String activeTenant(UserIdentity user) {
+        return subject(user).tenant();
+    }
+
+    private SourceCatalogAclView.Observation subject(UserIdentity user) {
         if (user == null || user.principal() == null || user.principal().isBlank()) {
             throw new AccessDeniedException("Authenticated principal is required for file access");
         }
         String claimed = user.attributes().get("tenant_id");
-        SourceCatalogAclView.Observation observation = observation(claimed, user.principal());
+        var observation = observation(claimed, user.principal());
         if (claimed != null && !claimed.equals(observation.tenant())) {
             throw new AccessDeniedException("File tenant claim no longer matches current membership");
         }
-        if (!observation.authorizedFile(check)) {
+        return observation;
+    }
+
+    @Override
+    public void requireCurrentSubject(UserIdentity selected, FileSpace space) {
+        Scope scope = activeScope.get();
+        if (scope == null || scope.selected == null) {
+            throw new FileStorageException("File signing requires the original Meta ACL observation");
+        }
+        FileSpaceAuthority.super.requireCurrentSubject(selected, space);
+    }
+
+    /** Requires one exact FILE/Stage/storage-profile privilege for the authenticated subject. */
+    void require(UserIdentity user, SourceCatalogAclView.FileCheck check) {
+        Objects.requireNonNull(check, "check");
+        if (!subject(user).authorizedFile(check)) {
             throw new AuthorizationDeniedException(message(user, check));
         }
     }
 
     private SourceCatalogAclView.Observation observation(String claimedTenant, String principal) {
-        String claimed = claimedTenant == null ? "" : claimedTenant;
-        String key = claimed + "\0" + principal;
         Scope scope = activeScope.get();
-        if (scope != null) {
-            Cached cached = scope.observations.get(key);
-            if (cached != null && Instant.now().isBefore(cached.expiresAt())) {
-                return cached.observation();
+        if (scope != null && scope.selected != null) {
+            requireLive(scope.selected);
+            var observation = scope.selected.observation();
+            // An initially absent claim is resolved uniquely by Meta. An
+            // explicit claim alone did not establish unique membership.
+            if (!principal.equals(observation.principal())
+                    || (claimedTenant == null ? !scope.resolvedWithoutClaim
+                            : !claimedTenant.equals(observation.tenant()))) {
+                throw new AccessDeniedException("File subject changed during authorization");
             }
+            return observation;
         }
+        requireLive(null);
         SourceCatalogAuthorityClient client = client();
-        Instant deadline = Instant.now().plus(CALL_TIMEOUT).truncatedTo(ChronoUnit.MICROS);
+        Instant deadline = MetaCallDeadline.absoluteAfter(CALL_TIMEOUT);
         MetaCallDeadline workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
         try {
             var result = client.readFileAcl(Optional.ofNullable(claimedTenant), principal,
                     Optional.empty(), OptionalLong.empty(), deadline, workflow);
-            if (result instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl verified) {
-                verified.requireLive();
-                var observation = verified.observation();
+            if (result instanceof VerifiedCatalogAcl verified) {
+                requireLive(verified);
                 if (scope != null) {
-                    Instant expiresAt = observation.expiresAt();
-                    scope.observations.put(key, new Cached(observation, expiresAt));
-                    if (claimedTenant == null) {
-                        scope.observations.put(observation.tenant() + "\0" + principal,
-                                new Cached(observation, expiresAt));
-                    }
+                    scope.selected = verified;
+                    scope.resolvedWithoutClaim = claimedTenant == null;
                 }
-                return observation;
+                return verified.observation();
             }
             var unavailable = (SourceCatalogAuthorityClient.Unavailable) result;
             if (unavailable.reason() == SourceAuthorityUnavailable.Reason.PERMISSION_DENIED) {
@@ -166,8 +196,7 @@ final class CoordinatorMetaFileAuthority implements FileSpaceAuthority {
     }
 
     private static final class Scope {
-        private final Map<String, Cached> observations = new HashMap<>();
+        private VerifiedCatalogAcl selected;
+        private boolean resolvedWithoutClaim;
     }
-
-    private record Cached(SourceCatalogAclView.Observation observation, Instant expiresAt) {}
 }

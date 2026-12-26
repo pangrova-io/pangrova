@@ -1,4 +1,4 @@
-package org.pangrova.server.coordinator.bootstrap;
+package org.pangrova.server.coordinator.bootstrap.catalog;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -11,7 +11,6 @@ import org.pangrova.metastore.client.MetaCallDeadline;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.concurrent.ScheduledExecutorService;
@@ -46,16 +45,15 @@ final class CatalogConfigTransferObjects {
     }
 
     static Prepared prepare(CatalogDescriptor descriptor, ObjectStoreAccessor accessor, ObjectLocation location,
-            CoordinatorMetaCatalogConfigQualification.CatalogConfigProviderPolicy policy) throws IOException {
-        if (!policy.equals(CoordinatorMetaCatalogConfigQualification.CatalogConfigProviderPolicy
+            CatalogConfigProviderPolicy policy) throws IOException {
+        if (!policy.equals(CatalogConfigProviderPolicy
                 .fromConfiguredLocation(location))) {
             throw new IllegalArgumentException("Catalog reservation differs from actual signed provider route");
         }
         byte[] bytes = CatalogDescriptorMaterializer.encode(descriptor);
         String sha = Sha256Digests.sha256Hex(bytes);
-        String relativePath = Sha256Digests.sha256Hex(descriptor.name().getBytes(StandardCharsets.UTF_8))
-                + "/" + Sha256Digests.sha256Hex(descriptor.incarnationId().getBytes(StandardCharsets.UTF_8))
-                + "/" + descriptor.revision() + "/" + sha + ".json";
+        String relativePath = CatalogConfigProviderPolicy.relativePath(
+                descriptor.name(), descriptor.incarnationId(), descriptor.revision(), sha);
         var intent = ReservedObjectTransfer.preflight(accessor, location, relativePath, bytes.length, sha);
         return new Prepared(descriptor, bytes, relativePath, intent);
     }

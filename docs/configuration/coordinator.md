@@ -63,16 +63,28 @@ backends until their separate Meta cutover. Missing, partial or malformed
 without `meta.client.host` also fails startup. With `meta.client.host` absent,
 legacy behavior is unchanged.
 
-On startup the Coordinator validates the exact configured initial root route,
-resolves the current `system/coordinator-registry/v1`,
-`system/worker-registry/v1`, `system/security-source-publication/v1` and
-`system/execution-owner/v1` routes through the selected root, and performs the
-Meta operation chain: `Register`, read a complete fixed catalog baseline,
-materialize and install every verified catalog descriptor into the local catalog
-graph and read-only deployment projection, then `MarkReady`. It renews the hard
-lease on a bounded scheduler (30 second lease, 10 second renewal interval, 10
-second operation budget), reports not-ready while no Ready hard lease is live,
-and drains then retires the exact member during shutdown. Registration, baseline,
+On startup the Coordinator validates the configured initial root route, resolves
+its own `system/coordinator-registry/v1` scope and uses the dedicated
+AuthenticationIssuer and QueryJournalProvider identities to resolve
+`system/security-source-publication/v1` and `system/execution-owner/v1`.
+Once `Register` is acknowledged, the Coordinator starts lease renewal
+before fetching the initial catalog and Worker views. The lease lasts 30
+seconds, renewals are scheduled every 10 seconds, and each operation has
+a 10-second budget. The Coordinator reads a complete fixed catalog baseline,
+verifies its configuration policy, prepares local handles and rechecks the
+policy before sending `MarkReady`. Only the original acknowledgement can
+publish the read-only deployment projection. Local admission also requires
+a live confirmed Ready lease and successful initial discovery under
+`system/worker-registry/v1`. An unresolved renewal suspends admission.
+
+On shutdown, the Coordinator drains and retires its exact member. If the
+lease task has already confirmed the original drain, shutdown proceeds to
+retirement. Once renewal has stopped, a lost final drain or retirement
+acknowledgement can trigger one lookup of the exact operation within its
+remaining budget. This never replays the mutation. An unresolved outcome
+fails shutdown.
+
+Registration, baseline,
 readiness or route failures fail startup and never fall back to PostgreSQL
 registration. A fresh process registers directly; replacing an already
 registered Meta Coordinator process requires the exact previous process fence,
@@ -82,6 +94,15 @@ A PostgreSQL catalog seed directory is refused in Meta mode. When the verified
 baseline contains catalogs, the operator must configure the exact versioned
 catalog config provider route under `meta.catalog-config-provider.storage.*`;
 a missing or unsupported provider fails startup before `MarkReady`.
+
+The Coordinator polls the catalog invalidation journal independently of
+lease renewal, with a one-second delay between polls. An empty interval
+leaves the cursor unchanged. A nonempty interval must be contiguous and the
+updated projection must fit the configured record bound. An unverifiable
+read suspends admission. A subsequent valid observation is required to
+resume. A resynchronization request or a superseded installation requires
+a fresh baseline. If a membership mutation has an unknown outcome, the
+Coordinator resolves its original receipt before attempting another change.
 
 In explicit Meta mode, SQL metadata visibility (`SHOW CATALOGS`, `SHOW SCHEMAS`,
 `SHOW TABLES` and `DESCRIBE CATALOG`) reads the typed
@@ -151,10 +172,11 @@ the endpoint is never silently disabled or backed by PostgreSQL.
 For an explicitly admitted SQL session query, query acceptance first commits an
 `OriginalQueryAdmission` through the dedicated AuthenticationIssuer channel and
 then drives the original `QueryJournalService` reserve/START/ACK/VERIFY/commit
-chronology: `reserve`, `commit` and retained acceptance reads use the
-Coordinator channel, `START`/`ACK`/`VERIFY` use the dedicated
-QueryJournalProvider channel, and immutable event upload/readback uses the
-configured versioned object route in the Coordinator process. `SET` through
+sequence. The Coordinator channel handles reserve and commit. The
+AuthenticationIssuer channel reads retained acceptance. The dedicated
+QueryJournalProvider channel handles START, ACK and VERIFY. The Coordinator
+process uploads and reads immutable events through the
+configured versioned object route. `SET` through
 `MetaSqlSessionStore` requires the same original query execution anchor,
 Coordinator enrollment/Ready lease, `FreezeQuery` admission, accepted query
 journal record bound to its idempotency index and the qualified journal provider

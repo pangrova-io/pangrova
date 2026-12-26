@@ -57,6 +57,7 @@ import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.audit.AuditEventEmitter;
 import org.pangrova.security.tenant.TenantResolver;
 import org.pangrova.coordinator.file.importing.StageImportCurrentAuthority;
+import org.pangrova.coordinator.file.importing.enums.StageSubjectGuard;
 import org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource;
 import org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource;
 
@@ -98,7 +99,7 @@ final class StageImportRuntime implements AutoCloseable {
                         TenantResolver tenants, HighAvailabilityCoordinationService coordination,
                         org.pangrova.file.api.space.FileSpaceLookup metaSpaces,
                         org.pangrova.persistence.file.api.profile.StorageProfileRegistry metaProfiles,
-                        org.pangrova.file.api.authority.FileSpaceAuthority metaAuthority) {
+                        CoordinatorMetaFileAuthority metaAuthority) {
         Dependencies(DataSource source, CatalogRegistry catalogs, AccessControl accessControl,
                 CoordinatorBootstrapConfig config, WorkerManager workers, AuditEventEmitter audit,
                 TenantResolver tenants, HighAvailabilityCoordinationService coordination) {
@@ -106,13 +107,11 @@ final class StageImportRuntime implements AutoCloseable {
                     null, null, null);
         }
 
-        Dependencies(DataSource source, CatalogRegistry catalogs, AccessControl accessControl,
-                CoordinatorBootstrapConfig config, WorkerManager workers, AuditEventEmitter audit,
-                TenantResolver tenants, HighAvailabilityCoordinationService coordination,
-                org.pangrova.file.api.space.FileSpaceLookup metaSpaces,
-                org.pangrova.persistence.file.api.profile.StorageProfileRegistry metaProfiles) {
-            this(source, catalogs, accessControl, config, workers, audit, tenants, coordination,
-                    metaSpaces, metaProfiles, null);
+        Dependencies {
+            if ((metaSpaces == null) != (metaAuthority == null)
+                    || (metaProfiles == null) != (metaAuthority == null)) {
+                throw new IllegalArgumentException("Stage import requires one complete FILE authority");
+            }
         }
     }
 
@@ -197,7 +196,9 @@ final class StageImportRuntime implements AutoCloseable {
         var source = Objects.requireNonNull(deps.source(), "Stage import requires PostgreSQL authority");
         var access = Objects.requireNonNull(deps.accessControl(), "Stage import requires authorization");
         var catalogs = Objects.requireNonNull(deps.catalogs(), "Stage import requires a catalog registry");
-        Objects.requireNonNull(deps.tenants(), "Stage import requires active tenant resolution");
+        if (deps.metaAuthority() == null) {
+            Objects.requireNonNull(deps.tenants(), "Stage import requires active tenant resolution");
+        }
         Objects.requireNonNull(deps.coordination(), "Stage import requires durable execution ownership");
         String secret = deps.config().internalAuthSecret();
         if (secret == null || secret.isBlank()) throw new IllegalArgumentException("Stage import requires file grants");
@@ -210,7 +211,9 @@ final class StageImportRuntime implements AutoCloseable {
                 ? deps.metaAuthority() : new JdbcFileSpaceAuthority(source, new JdbcTenantStore(source));
         var tables = catalogs.tableControl();
         var current = new StageImportCurrentAuthority.Dependencies(
-                spaces, profiles, subjects, access, access, tables::findById, access);
+                spaces, profiles, subjects, access, access, tables::findById, access,
+                deps.metaAuthority() == null ? StageSubjectGuard.PUBLICATION_TRANSACTION
+                        : StageSubjectGuard.FILE_AUTHORITY);
         var bases = new JdbcStageImportBaseReader(source);
         authority = exactDestination == null
                 ? new StageImportCurrentAuthority(current, bases, catalogs, backend, publicationMode)
@@ -538,14 +541,18 @@ final class StageImportRuntime implements AutoCloseable {
 
     synchronized StageImportsResource publicResource() {
         if (publicationMode == StagePublicationMode.EXACT_VERSIONED && !exactClientEnabled) return null;
-        if (exactClientEnabled && frozenNativeChild.orElseThrow().preparation().displacedRetirement().isPresent()) {
-            return new StageImportsResource(requireLiveService(), deps.tenants(), this::retireClientSource);
-        }
-        return new StageImportsResource(requireLiveService(), deps.tenants());
+        Optional<StageImportsResource.Retirement> retirement = exactClientEnabled
+                && frozenNativeChild.orElseThrow().preparation().displacedRetirement().isPresent()
+                ? Optional.of(this::retireClientSource) : Optional.empty();
+        return deps.metaAuthority() == null
+                ? new StageImportsResource(requireLiveService(), deps.tenants(), retirement)
+                : new StageImportsResource(requireLiveService(), deps.metaAuthority()::activeTenant,
+                        Optional.of(deps.metaAuthority()), retirement);
     }
 
     StageImportSourceResource privateResource() {
-        return new StageImportSourceResource(imports, authority, deps.coordination());
+        return new StageImportSourceResource(imports, authority, deps.coordination()::requireExecutionAnchor,
+                Optional.ofNullable(deps.metaAuthority()));
     }
 
     StageExactPublicationResource privateExactResource() {

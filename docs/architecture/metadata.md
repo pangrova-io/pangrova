@@ -449,10 +449,17 @@ their existing authorization provider until their own Meta cutover; durable
 copy-source admission, Stage import jobs and directory pages remain in their
 existing stores.
 
-Directory index/refresh, Stage import jobs, multipart `FILE` ingress, original
-physical grants/receipts, exact retention/cleanup, the public Stage-import
-tenant resolver and a live Java-to-Rust production Server end-to-end
-qualification remain open S29 work; no phase-1 namespace behavior is weakened.
+In Meta mode the public Stage import API resolves the active tenant through
+the same FILE authority. Submission, discovery, publication and Worker source
+redemption each pin a verified subject for the duration of their authorization
+checks. A nested lookup cannot replace that subject with a different tenant
+or a newer ACL. Descriptor issuance verifies the subject again before token
+signing and checks the lease and ACL expiry before returning. A subsequent
+request obtains a fresh observation.
+
+Directory index and refresh, durable Stage import jobs, multipart `FILE`
+ingress, physical grants and receipts, retention and cleanup still need
+their separate S29 integration and end-to-end qualification.
 
 The protocol groups receipt admission and archive state under `receipt`.
 The archive index owns the read budget and traversal witness. A cold receipt
@@ -548,6 +555,28 @@ observations expire at the earliest of the caller deadline, five seconds from
 the start of the read or the selected member lease expiry. Task window and
 execution-owner reads also check the member lease and original deadline at
 publication, including when reporting that a record is absent.
+
+The Coordinator's catalog synchronization package owns the configuration
+policy, descriptor materialization and read-only deployment projection.
+The membership client holds the prepared projection with the original
+operation until its acknowledgement is confirmed. Publishing requires the
+same installation generation and the same previous projection. A cancelled
+installation, expired lease or concurrent replacement keeps local admission
+closed. Only previously confirmed identities enter the revision history.
+
+A FILE registry operation checks local readiness before reading enrollment
+and again before dispatch. Both found and missing results require a live
+workflow and local grant at delivery. Loss of that grant cannot discard a
+known mutation receipt or trigger another write.
+
+The Coordinator reads the catalog configuration policy on the selected cut.
+It compares the committed provider, scope digest and canonical key prefix
+with the configured versioned object location. Each descriptor must have
+the expected catalog name, incarnation, revision, object key and content
+digest. The Coordinator rechecks the policy under the original workflow
+deadline before acknowledging the installation. This policy authorizes the
+configuration namespace only. User access still requires a current
+SourceAuthority ACL decision.
 
 The server verifies the current route, active tenant authority, exact tenant membership,
 non-empty direct roles, complete role-grant rows and the present monotonic

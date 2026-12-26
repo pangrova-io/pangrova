@@ -12,6 +12,7 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.protocol.catalog.LanceBlobExtentProfile;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
+import org.pangrova.server.coordinator.bootstrap.catalog.CatalogConfigProviderPolicy;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -84,7 +85,7 @@ class CoordinatorMetaSourceQualificationTest {
 
     @Test
     void independentlyVerifiedCatalogProviderIsNotAFrameRole(@TempDir Path root) throws Exception {
-        var golden = new CoordinatorMetaCatalogConfigQualification.CatalogConfigProviderPolicy(
+        var golden = new CatalogConfigProviderPolicy(
                 StorageType.S3, "44".repeat(32), "private/catalog-config");
         assertThat(golden.commitment()).isEqualTo(
                 "9f0967a7dde3d615adef75d8ec2263d669a0a06b1571592f48da0330a3e8583e");
@@ -93,7 +94,7 @@ class CoordinatorMetaSourceQualificationTest {
             Path dir = Files.createDirectory(root.resolve(provider.name()));
             String scheme = provider == StorageType.S3 ? "s3" : "oss";
             var location = location(provider, scheme, "private/catalog-config");
-            var policy = CoordinatorMetaCatalogConfigQualification.CatalogConfigProviderPolicy
+            var policy = CatalogConfigProviderPolicy
                     .fromConfiguredLocation(location);
             var release = new TrustedReleaseEvidence.Release("e".repeat(40), "fixture", "linux-x86_64", "49", "1");
             var fixture = new Fixture(dir, release);

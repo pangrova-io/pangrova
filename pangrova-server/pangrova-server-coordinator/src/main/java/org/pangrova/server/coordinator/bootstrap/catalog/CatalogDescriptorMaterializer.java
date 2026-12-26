@@ -1,4 +1,4 @@
-package org.pangrova.server.coordinator.bootstrap;
+package org.pangrova.server.coordinator.bootstrap.catalog;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;

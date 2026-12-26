@@ -4349,6 +4349,7 @@ artifacts:
       - org.pangrova.server.coordinator.assembly.materialization
       - org.pangrova.server.coordinator.assembly.security.audit
       - org.pangrova.server.coordinator.bootstrap
+      - org.pangrova.server.coordinator.bootstrap.catalog
       - org.pangrova.server.coordinator.bootstrap.enums
       - org.pangrova.server.coordinator.bootstrap.lifecycle
       - org.pangrova.server.coordinator.bootstrap.query.audit

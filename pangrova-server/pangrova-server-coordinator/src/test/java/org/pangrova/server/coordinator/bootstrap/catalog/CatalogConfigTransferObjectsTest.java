@@ -1,4 +1,4 @@
-package org.pangrova.server.coordinator.bootstrap;
+package org.pangrova.server.coordinator.bootstrap.catalog;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
@@ -37,7 +37,7 @@ class CatalogConfigTransferObjectsTest {
                 Map.of("warehouse", "s3://bucket/lake"), "original", Set.of());
         var location = ObjectLocation.forRoot("configs", StorageType.S3, "s3://bucket/private/catalog-config",
                 "https://fixture.invalid", "region", Map.of(), Map.of());
-        var policy = CoordinatorMetaCatalogConfigQualification.CatalogConfigProviderPolicy
+        var policy = CatalogConfigProviderPolicy
                 .fromConfiguredLocation(location);
         var calls = new ArrayList<String>();
         var live = new AtomicBoolean(true);

@@ -4,6 +4,8 @@ import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
 
 import org.pangrova.protocol.task.admission.GeneratedInputWitnessTaskRole;
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm;
+import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogBaselineInstaller;
+import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
 import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
 
 import org.pangrova.connector.api.enums.ConnectorFormat;

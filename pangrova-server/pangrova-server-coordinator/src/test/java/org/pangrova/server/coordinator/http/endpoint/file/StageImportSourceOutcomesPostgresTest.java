@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.http.endpoint.file;
 
 import org.pangrova.coordinator.file.importing.StageImportCurrentAuthority;
+import org.pangrova.coordinator.file.importing.enums.StageSubjectGuard;
 import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportBaseReader;
 import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportAuthority;
 import org.pangrova.persistence.file.api.importing.enums.StoredStageSourcePhase;
@@ -554,7 +555,8 @@ class StageImportSourceOutcomesPostgresTest {
             authority = new StageImportCurrentAuthority(new StageImportCurrentAuthority.Dependencies(
                     spaces, profiles, new JdbcFileSpaceAuthority(db, tenants), access, profileAccess,
                     id -> target.tableId().equals(id) ? Optional.of(target) : Optional.empty(),
-                    fixturePort(TableAccessControl.class, "checkCanInsertIntoTable", null)),
+                    fixturePort(TableAccessControl.class, "checkCanInsertIntoTable", null),
+                    StageSubjectGuard.PUBLICATION_TRANSACTION),
                     new JdbcStageImportBaseReader(db), catalogs(), BACKEND, StagePublicationMode.GOVERNED_CONTENT);
         }
 
