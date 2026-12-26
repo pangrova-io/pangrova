@@ -1,0 +1,115 @@
+//! Apply each exact method's request and reply bounds before entering the service.
+use meta_protocol::{rpc as wire, source::publication::MAX_SOURCE_COMMAND_BYTES};
+use std::sync::Arc;
+pub const MAX_CATALOG_ACL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_REGISTER_ORIGINAL_TASK_BYTES: usize =
+    meta_protocol::rpc::canonical_codec::MAX_WIRE_BYTES;
+// The exact original typed source intents may require the existing source body
+// limit. TLS self identity is a small ordinary request, and is bounded by the
+// generated decoder before message allocation/handler entry instead.
+use std::{
+    convert::Infallible,
+    task::{Context, Poll},
+};
+use tonic::{
+    body::Body as TonicBody,
+    codegen::{http, Body, BoxFuture, Service, StdError},
+    server::NamedService,
+};
+use wire::source_authority_service_server::{
+    SourceAuthorityService as SourceRpc, SourceAuthorityServiceServer,
+};
+const SELF_ACTOR_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadCurrentSourceActor";
+const FILE_REGISTRY_READ_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadFileRegistry";
+const SQL_SESSION_READ_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadSourceSqlSession";
+const CATALOG_ACL_READ_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadSourceCatalogAcl";
+const MANAGED_ICEBERG_READ_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadManagedIcebergCatalog";
+pub(super) const MAX_MANAGED_ICEBERG_RESPONSE_BYTES: usize =
+    meta_protocol::managed::iceberg::MAX_MANAGED_ICEBERG_RESPONSE_BYTES;
+const REGISTER_TASK_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/RegisterOriginalSourceTask";
+const ORDINARY_BYTES: usize = 16 * 1024;
+const FILE_REGISTRY_REPLY_BYTES: usize = 4 * 1024 * 1024 + 64 * 1024;
+pub struct SourceAuthorityTransport<T: SourceRpc> {
+    ordinary: SourceAuthorityServiceServer<T>,
+    file_registry: SourceAuthorityServiceServer<T>,
+    source: SourceAuthorityServiceServer<T>,
+    catalog_acl: SourceAuthorityServiceServer<T>,
+    managed_iceberg: SourceAuthorityServiceServer<T>,
+    register: SourceAuthorityServiceServer<T>,
+}
+impl<T: SourceRpc> Clone for SourceAuthorityTransport<T> {
+    fn clone(&self) -> Self {
+        Self {
+            ordinary: self.ordinary.clone(),
+            file_registry: self.file_registry.clone(),
+            source: self.source.clone(),
+            catalog_acl: self.catalog_acl.clone(),
+            managed_iceberg: self.managed_iceberg.clone(),
+            register: self.register.clone(),
+        }
+    }
+}
+impl<T: SourceRpc> SourceAuthorityTransport<T> {
+    pub fn new(service: T) -> Self {
+        let inner = Arc::new(service);
+        Self {
+            ordinary: SourceAuthorityServiceServer::from_arc(inner.clone())
+                .max_decoding_message_size(ORDINARY_BYTES)
+                .max_encoding_message_size(ORDINARY_BYTES),
+            file_registry: SourceAuthorityServiceServer::from_arc(inner.clone())
+                .max_decoding_message_size(ORDINARY_BYTES)
+                .max_encoding_message_size(FILE_REGISTRY_REPLY_BYTES),
+            source: SourceAuthorityServiceServer::from_arc(inner.clone())
+                .max_decoding_message_size(MAX_SOURCE_COMMAND_BYTES + 4096)
+                .max_encoding_message_size(ORDINARY_BYTES),
+            catalog_acl: SourceAuthorityServiceServer::from_arc(inner.clone())
+                .max_decoding_message_size(ORDINARY_BYTES)
+                .max_encoding_message_size(MAX_CATALOG_ACL_RESPONSE_BYTES),
+            managed_iceberg: SourceAuthorityServiceServer::from_arc(inner.clone())
+                .max_decoding_message_size(ORDINARY_BYTES)
+                .max_encoding_message_size(MAX_MANAGED_ICEBERG_RESPONSE_BYTES),
+            register: SourceAuthorityServiceServer::from_arc(inner)
+                .max_decoding_message_size(MAX_REGISTER_ORIGINAL_TASK_BYTES)
+                .max_encoding_message_size(ORDINARY_BYTES),
+        }
+    }
+}
+impl<T: SourceRpc> NamedService for SourceAuthorityTransport<T> {
+    const NAME: &'static str = <SourceAuthorityServiceServer<T> as NamedService>::NAME;
+}
+impl<T: SourceRpc, B> Service<http::Request<B>> for SourceAuthorityTransport<T>
+where
+    B: Body + Send + 'static,
+    B::Error: Into<StdError> + Send + 'static,
+{
+    type Response = http::Response<TonicBody>;
+    type Error = Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+    fn call(&mut self, req: http::Request<B>) -> Self::Future {
+        if req.uri().path() == FILE_REGISTRY_READ_PATH {
+            self.file_registry.call(req)
+        } else if matches!(req.uri().path(), SELF_ACTOR_PATH | SQL_SESSION_READ_PATH) {
+            self.ordinary.call(req)
+        } else if req.uri().path() == CATALOG_ACL_READ_PATH {
+            self.catalog_acl.call(req)
+        } else if req.uri().path() == MANAGED_ICEBERG_READ_PATH {
+            self.managed_iceberg.call(req)
+        } else if req.uri().path() == REGISTER_TASK_PATH {
+            self.register.call(req)
+        } else {
+            self.source.call(req)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

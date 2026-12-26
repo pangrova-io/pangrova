@@ -3,6 +3,7 @@ package org.pangrova.worker.bootstrap;
 import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
 
 import org.pangrova.protocol.stage.ExactStagePreparationQualification;
+import org.pangrova.protocol.task.admission.GeneratedInputWitnessReadRole;
 import org.pangrova.worker.catalog.WorkerCatalogRuntime;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;
@@ -44,6 +45,8 @@ public final class WorkerBootstrap {
     private final CountDownLatch shutdownCompleted = new CountDownLatch(1);
     private final WorkerTelemetryInitializer observability = new WorkerTelemetryInitializer();
     private final WorkerComponentRefs refs = new WorkerComponentRefs();
+    private java.util.function.Function<org.pangrova.common.lifecycle.ProcessIncarnationStore,
+            org.pangrova.worker.bootstrap.membership.WorkerMembership> metaMembershipFactory;
 
     public WorkerBootstrap(WorkerBootstrapConfig config, AuditEventWriter fileAudit) {
         this.fileAudit = checkNotNull(fileAudit, "fileAudit");
@@ -53,6 +56,25 @@ public final class WorkerBootstrap {
     /** Installs the production Worker-local connector plugin runtime. */
     public void installProductionCatalogRuntime() {
         installProductionCatalogRuntime(java.util.Optional.empty(), java.util.Optional.empty());
+    }
+
+    /** Hard Meta membership installed after the real local process identity exists. */
+    @org.pangrova.common.api.annotation.Internal
+    public void configureMetaMembership(
+            java.util.function.Function<org.pangrova.common.lifecycle.ProcessIncarnationStore,
+                    org.pangrova.worker.bootstrap.membership.WorkerMembership> factory) {
+        lifecycle.beginConfiguration();
+        try {
+            if (metaMembershipFactory != null || refs.metaMembership() != null) {
+                throw new IllegalStateException("Worker Meta membership already configured");
+            }
+            if (refs.taskAdmissionAuthority() != null) {
+                throw new IllegalStateException("Worker task admission authority already configured");
+            }
+            metaMembershipFactory = checkNotNull(factory, "meta membership factory");
+        } finally {
+            lifecycle.configured();
+        }
     }
 
     /** Explicit independent Paimon role for the same registered private task channel. */
@@ -370,7 +392,7 @@ public final class WorkerBootstrap {
     /** Install only the independent signed local generated read role and the registered mTLS transport. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedGeneratedInputWitness(
-            org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole role) {
+            GeneratedInputWitnessReadRole role) {
         lifecycle.beginConfiguration();
         try {
             if (config.coordinatorUrl() == null || config.coordinatorUrl().isBlank()
@@ -582,7 +604,12 @@ public final class WorkerBootstrap {
     }
 
     private void startPhases() {
-        ensureAdmissionIncarnation();
+        var incarnation = ensureAdmissionIncarnation();
+        if (metaMembershipFactory != null) {
+            var membership = metaMembershipFactory.apply(incarnation);
+            refs.setMetaMembership(membership);
+            refs.setTaskAdmissionAuthority(membership);
+        }
         observability.initialize(config);
         NativeCacheConfig nativeCacheConfig = buildNativeCacheConfig(config.cacheConfig());
         // Create the node pool before installing the Native callback, so every

@@ -54,16 +54,16 @@ final class PostgresReadPolicySnapshot extends JdbcPolicyStoreBase {
                    p.policy_id, p.policy_name, p.filter_expression, p.priority,
                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
             FROM row_policy p CROSS JOIN policy_scope t
-            WHERE p.enabled AND (p.table_id=t.table_id OR (p.table_id IS NULL
+            WHERE p.enabled AND (p.table_id=t.table_id OR ((p.table_id IS NULL OR t.table_id IS NULL)
                 AND p.catalog_name=t.catalog_name AND p.schema_name=t.schema_name AND p.table_name=t.table_name))
             UNION ALL
             SELECT t.target_ordinal, 2, m.table_id, NULL, NULL, NULL, NULL, NULL, NULL,
                    m.catalog_name, m.schema_name, m.table_name, m.apply_to_roles, m.enabled,
                    NULL, NULL, NULL, NULL, m.mask_id, m.mask_name, m.column_name, m.mask_expression, m.exempt_roles,
                    NULL, NULL, NULL, NULL, NULL, NULL, NULL
-            FROM column_mask m CROSS JOIN read_target t
-            WHERE m.enabled AND m.catalog_name=t.catalog_name AND m.schema_name=t.schema_name
-                AND m.table_name=t.table_name
+            FROM column_mask m CROSS JOIN policy_scope t
+            WHERE m.enabled AND (m.table_id=t.table_id OR ((m.table_id IS NULL OR t.table_id IS NULL)
+                AND m.catalog_name=t.catalog_name AND m.schema_name=t.schema_name AND m.table_name=t.table_name))
             UNION ALL
             SELECT r.target_ordinal, 3, b.table_id, NULL, NULL, NULL, NULL, NULL, NULL,
                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,

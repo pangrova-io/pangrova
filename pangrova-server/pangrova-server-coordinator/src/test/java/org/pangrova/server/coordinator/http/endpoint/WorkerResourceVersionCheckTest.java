@@ -16,6 +16,7 @@ import org.pangrova.protocol.rest.worker.WorkerControlResponse;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
+import org.pangrova.persistence.coordination.api.membership.WorkerRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -232,6 +233,59 @@ class WorkerResourceVersionCheckTest {
         assertThat(requestOverHttp("DELETE", "/v1/workers/" + worker.workerId(),
                 worker.workerExecutionIdentity(), INTERNAL_SECRET).statusCode()).isEqualTo(200);
         assertThat(registry.getWorker(worker.workerId())).isEmpty();
+    }
+
+    @Test
+    void metaModeRejectsHttpRegistrationAndHeartbeatWithoutWritingRegistry() throws Exception {
+        var writes = new java.util.concurrent.atomic.AtomicInteger();
+        var delegate = new InMemoryWorkerRegistry();
+        WorkerRegistry registry = new WorkerManager.ExternalWorkerRegistry() {
+            @Override public void register(org.pangrova.coordination.api.membership.WorkerSnapshot worker) {
+                writes.incrementAndGet();
+                throw new AssertionError("HTTP registration must not write Meta registry");
+            }
+            @Override public boolean refreshRegistration(
+                    org.pangrova.coordination.api.membership.WorkerSnapshot worker) {
+                writes.incrementAndGet();
+                throw new AssertionError("HTTP refresh must not write Meta registry");
+            }
+            @Override public java.util.Optional<org.pangrova.coordination.api.membership.WorkerSnapshot> heartbeat(
+                    org.pangrova.coordination.api.membership.WorkerRegistrationIdentity expected,
+                    org.pangrova.coordination.api.heartbeat.HeartbeatSnapshot snapshot) {
+                writes.incrementAndGet();
+                throw new AssertionError("HTTP heartbeat must not write Meta registry");
+            }
+            @Override public boolean unregister(
+                    org.pangrova.coordination.api.membership.WorkerRegistrationIdentity expected) {
+                writes.incrementAndGet();
+                throw new AssertionError("HTTP withdrawal must not write Meta registry");
+            }
+            @Override public java.util.List<org.pangrova.coordination.api.membership.WorkerSnapshot> getActiveWorkers(
+                    Duration staleThreshold) {
+                return delegate.getActiveWorkers(staleThreshold);
+            }
+            @Override public java.util.Optional<org.pangrova.coordination.api.membership.WorkerSnapshot> getWorker(
+                    String workerId) {
+                return delegate.getWorker(workerId);
+            }
+            @Override public int expireStale(Duration threshold) {
+                return delegate.expireStale(threshold);
+            }
+        };
+        workerManager = new WorkerManager(20_000, 60_000, registry);
+        resource = new WorkerResource(workerManager);
+        var request = new WorkerRegistrationRequest(
+                "worker-meta", "host-2", 8080, 9090, 0,
+                2, null, List.of(), null, canonicalInventory(),
+                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity("worker-meta"));
+        assertThat(registerOverHttp(request, INTERNAL_SECRET).statusCode()).isEqualTo(409);
+        var heartbeat = new org.pangrova.protocol.rest.worker.HeartbeatRequest(
+                "worker-meta", "LOW", 0.1, 0, 1024L, request.workerExecutionIdentity());
+        assertThat(requestOverHttp("POST", "/v1/worker/heartbeat", heartbeat, INTERNAL_SECRET).statusCode())
+                .isEqualTo(409);
+        assertThat(requestOverHttp("DELETE", "/v1/workers/worker-meta", request.workerExecutionIdentity(),
+                INTERNAL_SECRET).statusCode()).isEqualTo(409);
+        assertThat(writes).hasValue(0);
     }
 
     @Test

@@ -169,6 +169,19 @@ public final class WorkerHttpServer {
                             org.pangrova.worker.copy.CopyStageLeases copyStageLeases,
                             org.pangrova.worker.file.FileSpaceFileResource fileSpaceResource,
                             org.pangrova.worker.http.endpoint.ReclusterStageResource recluster) {
+        this(config, taskManager, exchangeTransport, healthCheckEndpoint, datasetControl, resultTickets,
+                copyStageLeases, fileSpaceResource, recluster, null);
+    }
+
+    /** Binds the exact Meta task-selection authority for HTTP task submission. */
+    public WorkerHttpServer(WorkerHttpConfig config, TaskManager taskManager,
+                            ExchangeTransport exchangeTransport, HealthCheckEndpoint healthCheckEndpoint,
+                            org.pangrova.worker.dataset.NativeDatasetControlService datasetControl,
+                            org.pangrova.worker.result.ResultReadTickets resultTickets,
+                            org.pangrova.worker.copy.CopyStageLeases copyStageLeases,
+                            org.pangrova.worker.file.FileSpaceFileResource fileSpaceResource,
+                            org.pangrova.worker.http.endpoint.ReclusterStageResource recluster,
+                            org.pangrova.worker.task.admission.TaskAdmissionAuthority taskAdmissionAuthority) {
         checkNotNull(config, "config must not be null");
         checkNotNull(taskManager, "taskManager must not be null");
         checkNotNull(exchangeTransport, "exchangeTransport must not be null");
@@ -184,7 +197,8 @@ public final class WorkerHttpServer {
         this.taskResource = new TaskResource(
                 taskManager, exchangeTransport,
                 config.workerHost(), config.transportPort(), null,
-                new TaskResource.ResultTicketTransport(config.resultProtocol(), resultTickets));
+                new TaskResource.ResultTicketTransport(config.resultProtocol(), resultTickets),
+                taskAdmissionAuthority);
         ResourceConfig resourceConfig = buildResourceConfig(
                 healthCheckEndpoint, taskResource, config.internalAuthSecret(), datasetControl,
                 copyStageLeases == null ? null

@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.statement;
 
+import org.pangrova.common.client.query.PublicQuerySettingSchema;
 import org.pangrova.protocol.catalog.ConnectorServiceContracts;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -127,6 +128,12 @@ class WorkerCompactionPlanningLeaseRetirementTest {
 
     /** Bundled test connector; only its recorded planning service participates in this probe. */
     public static final class Factory implements ConnectorFactory {
+        @Override
+        public java.util.Map<String, PublicQuerySettingSchema.Rule> publicQuerySettings(
+                PublicQuerySettingSchema.CatalogResourceBounds bounds) {
+            return java.util.Map.of();
+        }
+
         @Override public int apiVersion() { return ConnectorFactoryContract.CURRENT_API_VERSION; }
         @Override public String getName() { return PROVIDER; }
         @Override public Set<ConnectorRole> roles() { return Set.of(ConnectorRole.COORDINATOR); }

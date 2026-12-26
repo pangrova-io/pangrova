@@ -34,6 +34,28 @@ public final class WorkerHeartbeatBootstrap {
      * Starts periodic heartbeat sending to the Coordinator.
      */
     public static void startHeartbeat(WorkerBootstrapConfig config, WorkerComponentRefs refs) {
+        var meta = refs.metaMembership();
+        if (meta != null) {
+            meta.startRenewal(() -> {
+                if (refs.taskManager() != null) {
+                    refs.taskManager().fenceAdmission();
+                }
+            });
+            ScheduledExecutorService telemetryExecutor =
+                    ManagedExecutorFactory.newSingleThreadScheduledExecutor("worker-soft-telemetry");
+            try {
+                var sender = new WorkerSoftTelemetrySender(config, refs, meta, telemetryExecutor);
+                sender.start();
+                refs.setSoftTelemetryExecutor(telemetryExecutor);
+                refs.setSoftTelemetrySender(sender);
+            } catch (RuntimeException failure) {
+                telemetryExecutor.shutdownNow();
+                throw failure;
+            }
+            LOG.info("event=phase_started phase=heartbeat authority=MetaServer softTelemetry=true workerId={}",
+                    config.workerId());
+            return;
+        }
         String coordinatorUrl = config.coordinatorUrl();
         if (coordinatorUrl == null || coordinatorUrl.isBlank()) {
             LOG.info("event=phase_skipped phase=heartbeat reason=no_coordinator_url");
@@ -78,6 +100,13 @@ public final class WorkerHeartbeatBootstrap {
      * Registers this Worker with the Coordinator via HTTP.
      */
     public static void register(WorkerBootstrapConfig config, WorkerComponentRefs refs) {
+        var meta = refs.metaMembership();
+        if (meta != null) {
+            // The selected Meta deployment resolves the exact retired local predecessor when needed.
+            meta.register(registrationRequest(config, refs), java.util.Optional.empty());
+            LOG.info("event=registration_sent authority=MetaServer workerId={}", config.workerId());
+            return;
+        }
         String coordinatorUrl = config.coordinatorUrl();
         if (coordinatorUrl == null || coordinatorUrl.isBlank()) {
             LOG.info("event=phase_skipped phase=registration reason=no_coordinator_url");
@@ -127,10 +156,28 @@ public final class WorkerHeartbeatBootstrap {
                 refs.httpServer() == null ? null : refs.httpServer().stagePreparationCapability().orElse(null));
     }
 
+    /** Stops new Meta work before the physical task drain while keeping the hard lease alive. */
+    public static void beginDrain(WorkerComponentRefs refs) {
+        var meta = refs.metaMembership();
+        if (meta != null) {
+            if (refs.taskManager() != null) {
+                refs.taskManager().fenceAdmission();
+            }
+            meta.beginDrain();
+            LOG.info("event=meta_membership_drain_begun");
+        }
+    }
+
     /**
      * Deregisters this Worker from the Coordinator (delegated to WorkerShutdownSequence).
      */
     public static void deregister(WorkerComponentRefs refs, String workerId) {
+        var meta = refs.metaMembership();
+        if (meta != null) {
+            meta.unregisterAfterDrain();
+            LOG.info("event=meta_membership_unregistered workerId={}", workerId);
+            return;
+        }
         WorkerShutdownSequence.deregister(refs.registrationClient(), workerId);
     }
 
@@ -139,6 +186,9 @@ public final class WorkerHeartbeatBootstrap {
      */
     public static void stopHeartbeat(WorkerComponentRefs refs) {
         WorkerShutdownSequence.stopHeartbeat(refs.heartbeatSender(), refs.heartbeatExecutor());
+        WorkerShutdownSequence.stopSoftTelemetry(refs.softTelemetrySender(), refs.softTelemetryExecutor());
+        refs.setSoftTelemetrySender(null);
+        refs.setSoftTelemetryExecutor(null);
     }
 
     static HeartbeatRequest collectHeartbeatRequest(WorkerBootstrapConfig config,

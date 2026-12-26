@@ -7,6 +7,7 @@ import org.pangrova.protocol.catalog.LanceSourceDefinitions;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
+import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -58,6 +59,43 @@ class ConnectorHostContextTest {
                 return null;
             });
         }
+    }
+
+    @Test
+    void managedTableCatalogAuthorityIsBorrowedAndStableAcrossCalls() throws Exception {
+        var host = Thread.currentThread().getContextClassLoader();
+        var calls = new AtomicInteger();
+        var expected = new ManagedTableCatalogAuthority.Observation(true, List.of(), List.of());
+        var port = (ManagedTableCatalogAuthority) Proxy.newProxyInstance(host,
+                new Class<?>[] {ManagedTableCatalogAuthority.class}, (proxy, method, arguments) -> {
+                    assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(host);
+                    assertThat(method.getName()).isEqualTo("namespace");
+                    assertThat(arguments[0]).isEqualTo(new ManagedTableCatalogAuthority.Actor("tenant", "alice"));
+                    assertThat(arguments[1]).isEqualTo("raw");
+                    calls.incrementAndGet();
+                    return expected;
+                });
+        var context = new ConnectorContext() {
+            @Override public Optional<NativeDatasetControlPlane> nativeDatasetControlPlane() {
+                return Optional.empty();
+            }
+            @Override public Optional<ManagedTableCatalogAuthority> managedTableCatalogAuthority() {
+                assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(host);
+                return Optional.of(port);
+            }
+        };
+        try (var plugin = new URLClassLoader(new URL[0], host)) {
+            var scoped = ConnectorHostContext.capture(context, plugin);
+            ConnectorServiceLease.withContext(plugin, () -> {
+                var authority = scoped.managedTableCatalogAuthority().orElseThrow();
+                assertThat(scoped.managedTableCatalogAuthority()).containsSame(authority);
+                assertThat(authority.namespace(new ManagedTableCatalogAuthority.Actor("tenant", "alice"), "raw"))
+                        .isSameAs(expected);
+                assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(plugin);
+                return null;
+            });
+        }
+        assertThat(calls).hasValue(1);
     }
 
     @Test

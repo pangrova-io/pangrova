@@ -1,0 +1,22 @@
+[package]
+name = "meta-raft"
+description = "OpenRaft group lifecycle, log durability, replicated application and read barriers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+recovery-test-ledger = []
+
+[dependencies]
+meta-common = { path = "../meta-common" }
+openraft.workspace = true
+openraft-rt-tokio.workspace = true
+futures-util.workspace = true
+tokio.workspace = true
+meta-protocol = { path = "../meta-protocol", features = ["bootstrap-signature", "capability-ingress"] }
+meta-storage = { path = "../meta-storage" }
+meta-state-machine = { path = "../meta-state-machine" }
+sha2.workspace = true
+rustls.workspace = true

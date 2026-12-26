@@ -187,6 +187,31 @@ public final class ProcessIncarnationStore {
         }
     }
 
+    /**
+     * Fixed original physical Stage positive-ACK custody directory under this same process-exclusive lock.
+     * No general storage capability, additional process identity or distributed authorization.
+     */
+    public Path claimOriginalStagePositiveAckDirectory() throws IOException {
+        claimAuthority("original-stage-positive-ack-custody");
+        Path custody = directory.resolve("original-stage-positive-ack");
+        try {
+            Files.createDirectory(custody, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                    java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")));
+            syncDirectory(directory);
+        } catch (java.nio.file.FileAlreadyExistsException existing) {
+            if (!Files.isDirectory(custody, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Invalid original Stage custody directory", existing);
+            }
+        }
+        if (!Files.isDirectory(custody, LinkOption.NOFOLLOW_LINKS)
+                || !directory.equals(custody.toRealPath().getParent())
+                || !Files.getPosixFilePermissions(custody, LinkOption.NOFOLLOW_LINKS).equals(
+                        java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))) {
+            throw new IOException("Original Stage custody directory changed ownership");
+        }
+        return custody;
+    }
+
     /** Unknown domains/incarnations never establish physical exit. */
     public boolean isRetired(Identity target) {
         requireOwned();

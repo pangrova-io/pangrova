@@ -56,8 +56,9 @@ class JdbcRowPolicyStoreTest extends ContainerTestBase {
     }
 
     @Test
-    void currentTableReadIncludesRenamedBindingAndUnboundNameOnly() throws Exception {
-        var store = new JdbcRowPolicyStore(MigratedPostgres.create());
+    void currentTableReadSeparatesKnownIdentityFromUnresolvedName() throws Exception {
+        var source = MigratedPostgres.create();
+        var store = new JdbcRowPolicyStore(source);
         UUID current = UUID.randomUUID();
         store.savePolicy(policy(current, "old_name", "id > 0", true));
         store.savePolicy(policy(UUID.randomUUID(), "orders", "id > 10", true));
@@ -67,7 +68,11 @@ class JdbcRowPolicyStoreTest extends ContainerTestBase {
         assertThat(store.getPoliciesForCurrentTable("cat", "db", "orders", current))
                 .extracting(RowPolicy::filterExpression).containsExactly("id > 0", "id > 20");
         assertThat(store.getPoliciesForCurrentTable("cat", "db", "orders", null))
-                .extracting(RowPolicy::filterExpression).containsExactly("id > 20");
+                .extracting(RowPolicy::filterExpression).containsExactly("id > 10", "id > 20");
+        try (var connection = source.getConnection()) {
+            assertThat(JdbcRowPolicyStore.listForCurrentTable(connection, "cat", "db", "orders", null))
+                    .extracting(RowPolicy::filterExpression).containsExactly("id > 10", "id > 20");
+        }
     }
 
     private static RowPolicy policy(UUID tableId, String table, String expression, boolean enabled) {

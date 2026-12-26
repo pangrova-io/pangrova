@@ -159,6 +159,7 @@ SDKs, protobuf, or the Native engine build:
 ```bash
 c++ -std=c++20 -O2 -Wall -Wextra -Werror -I../../src \
   lease_call_start.cc ../../src/engine/resource/TaskObjectReadBudget.cpp \
+  ../../src/engine/resource/storage/lease/StorageReadLease.cpp \
   -pthread -o /tmp/lease-call-start-probe
 /tmp/lease-call-start-probe
 ```

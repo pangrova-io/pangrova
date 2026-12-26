@@ -3,6 +3,7 @@ package org.pangrova.connector.api.plugin;
 import org.pangrova.connector.api.enums.ConnectorRole;
 
 import org.pangrova.common.api.annotation.Stable;
+import org.pangrova.common.client.query.PublicQuerySettingSchema;
 
 import java.util.Map;
 import java.util.Set;
@@ -39,6 +40,14 @@ public interface ConnectorFactory {
      * The revision changes when the connector's routing semantics change.
      */
     ConnectorStorageContract storageContract();
+
+    /**
+     * Immutable public nonsecret query setting rules supplied by this actual connector role.
+     * No arbitrary key/value forwarding: explicitly return an empty declaration if no real setting is supported.
+     * Bounds come from the selected qualified operator policy and this method grants no catalog access.
+     */
+    Map<String, PublicQuerySettingSchema.Rule> publicQuerySettings(
+            PublicQuerySettingSchema.CatalogResourceBounds bounds);
 
     /** Validates catalog configuration before any connector resource is created. */
     void validateConfiguration(Map<String, String> config);

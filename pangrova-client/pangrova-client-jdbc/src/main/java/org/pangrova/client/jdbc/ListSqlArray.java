@@ -88,7 +88,14 @@ final class ListSqlArray implements Array {
         for (int i = 0; i < count; i++) {
             rows.add(new Object[] {index + i, copyValue(values[start + i])});
         }
-        return new StaticResultSet(List.of("INDEX", "VALUE"), List.of(Types.BIGINT, element.sqlType()), rows);
+        return new StaticResultSet(List.of("INDEX", "VALUE"), List.of(Types.BIGINT, element.sqlType()), rows,
+                List.of(Long.class.getName(), detachedElementClassName()));
+    }
+
+    private String detachedElementClassName() {
+        if (element.vectorArrayClass().isPresent()) return element.vectorArrayClass().orElseThrow().getName();
+        if (element.arrayElement().isPresent()) return Object[].class.getName();
+        return JdbcColumnSemantics.className(element.sqlType(), element.sqlTypeName());
     }
 
     @Override

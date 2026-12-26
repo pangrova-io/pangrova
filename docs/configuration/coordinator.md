@@ -48,6 +48,208 @@ The service uses the existing durable query acceptance and retirement journal.
 If these prerequisites are not met, no SQL session lifecycle endpoint is
 installed; legacy request-scoped settings remain available.
 
+
+### Meta mode
+
+When `meta.client.host` is present, the Coordinator installs one
+`CoordinatorMetaRuntime` over the selected mTLS MetaServer connection. It does
+not install legacy PostgreSQL Coordinator registry self-registration and does
+not use the PostgreSQL/JDBC Worker registry for membership discovery. In Meta
+mode the Coordinator also selects Meta execution-owner anchors and a read-only
+verified catalog deployment projection instead of their PostgreSQL stores;
+table projections and unrelated metadata stores remain on their configured
+backends until their separate Meta cutover. Missing, partial or malformed
+`meta.client.*` values fail startup; setting any other `meta.client.*` key
+without `meta.client.host` also fails startup. With `meta.client.host` absent,
+legacy behavior is unchanged.
+
+On startup the Coordinator validates the configured initial root route, resolves
+its own `system/coordinator-registry/v1` scope and uses the dedicated
+AuthenticationIssuer and QueryJournalProvider identities to resolve
+`system/security-source-publication/v1` and `system/execution-owner/v1`.
+Once `Register` is acknowledged, the Coordinator starts lease renewal
+before fetching the initial catalog and Worker views. The lease lasts 30
+seconds, renewals are scheduled every 10 seconds, and each operation has
+a 10-second budget. The Coordinator reads a complete fixed catalog baseline,
+verifies its configuration policy, prepares local handles and rechecks the
+policy before sending `MarkReady`. Only the original acknowledgement can
+publish the read-only deployment projection. Local admission also requires
+a live confirmed Ready lease and successful initial discovery under
+`system/worker-registry/v1`. An unresolved renewal suspends admission.
+
+On shutdown, the Coordinator drains and retires its exact member. If the
+lease task has already confirmed the original drain, shutdown proceeds to
+retirement. Once renewal has stopped, a lost final drain or retirement
+acknowledgement can trigger one lookup of the exact operation within its
+remaining budget. This never replays the mutation. An unresolved outcome
+fails shutdown.
+
+Registration, baseline,
+readiness or route failures fail startup and never fall back to PostgreSQL
+registration. A fresh process registers directly; replacing an already
+registered Meta Coordinator process requires the exact previous process fence,
+which this client does not yet acquire automatically.
+
+A PostgreSQL catalog seed directory is refused in Meta mode. When the verified
+baseline contains catalogs, the operator must configure the exact versioned
+catalog config provider route under `meta.catalog-config-provider.storage.*`;
+a missing or unsupported provider fails startup before `MarkReady`.
+
+The Coordinator polls the catalog invalidation journal independently of
+lease renewal, with a one-second delay between polls. An empty interval
+leaves the cursor unchanged. A nonempty interval must be contiguous and the
+updated projection must fit the configured record bound. An unverifiable
+read suspends admission. A subsequent valid observation is required to
+resume. A resynchronization request or a superseded installation requires
+a fresh baseline. If a membership mutation has an unknown outcome, the
+Coordinator resolves its original receipt before attempting another change.
+
+In explicit Meta mode, SQL metadata visibility (`SHOW CATALOGS`, `SHOW SCHEMAS`,
+`SHOW TABLES` and `DESCRIBE CATALOG`) reads the typed
+`SourceAuthorityService.ReadSourceCatalogAcl` observation on the same selected
+mTLS channel using the authenticated SQL session tenant and principal. The
+server returns the exact committed active tenant membership, direct roles,
+complete role grants, authorization revision and tenant-filtered serving catalog
+roster for the enrolled Coordinator actor; missing or inactive tenant/membership,
+absent role grants, a stale expected authorization revision, a foreign tenant
+scope, an inactive actor or an unavailable authority is denied rather than
+defaulted to empty or allowed. The Coordinator applies the original privilege
+hierarchy and wildcard coverage rules from that snapshot and verifies every
+visible catalog still matches the installed read-only catalog baseline
+projection. These metadata reads never consult PostgreSQL grants and never fall
+back to local catalog names when the Meta authority is unavailable.
+`DESCRIBE TABLE` and table-control listings also enforce the Meta
+visibility decision; their existing configured policy authority still evaluates
+row/column policy and other SQL objects. DML, row filters, column masks and REST
+catalog DDL retain their existing configured authority until their separate Meta
+cutover.
+
+For a serving Iceberg catalog whose verified Meta baseline descriptor records
+internal Meta native ownership and whose configuration selects `type=meta`, the
+Coordinator binds the managed table-catalog authority on the same selected mTLS
+channel for namespace/table bindings and current metadata-location
+compare-and-set operations. The typed mutating command carries the expected
+namespace revision or table UUID/head revision/current metadata location and
+returns an exact operation receipt; unknown acknowledgements are reconciled by
+the original operation id, without a cache, retry that reissues the mutation, or
+PostgreSQL `iceberg_tables` lookup. External Iceberg JDBC/REST/Hadoop catalogs
+keep their existing catalog authority. Baseline materialization rejects a
+management-owner/config-type mismatch.
+
+Worker discovery in Meta mode reads the authoritative Meta WorkerRegistry fixed
+List projection on a bounded interval and replaces the Coordinator `WorkerManager`
+topology without any registry write. Only Workers with a live Ready lease,
+matching installed shuffle deployment and an un-fenced transport become active.
+An unavailable or expired Meta view yields an empty active roster. For each
+active Ready Worker the Coordinator also reads the current bounded soft
+telemetry sample from Meta through the same selected channel and validates the
+exact identity, fence, static record digest, current lease, live read cut,
+sample bounds and freshness before populating the Worker's pressure, CPU,
+in-flight, available-memory and cache summary. Absence, expiry, a stale or
+foreign observation, or an unavailable telemetry read keeps the fail-closed
+empty sample; the Coordinator retains no local soft sample cache or per-sample
+history and never falls back to HTTP. HTTP
+`/v1/workers/register`, `/v1/workers/refresh`, `/v1/worker/heartbeat` and worker
+withdrawal return `409` with action `meta-managed`; Workers in Meta mode must not
+send HTTP registration or heartbeat traffic.
+
+Meta mode requires a durable `coordinator.admission.state-directory` and the
+operator-provisioned enrolled Coordinator identity and catalog baseline on the
+selected MetaServer. The legacy JDBC SQL session store is not used in Meta mode:
+the Coordinator installs `MetaSqlSessionStore` as the sole SQL session authority
+for `/v1/sql-sessions` and requires authenticated tenancy, an active tenant
+resolver and quota owner, durable statement ownership and a durable query journal
+owner. Explicit Meta mode also always requires the dedicated AuthenticationIssuer
+TLS channel (`meta.client.authentication-issuer.certificate-chain` and
+`meta.client.authentication-issuer.private-key`), the dedicated
+QueryJournalProvider TLS channel
+(`meta.client.query-journal-provider.certificate-chain` and
+`meta.client.query-journal-provider.private-key`), and the exact versioned
+immutable object route under `meta.query-journal-provider.storage.*`. Missing,
+partial or malformed values for these required Meta mode settings fail startup;
+the endpoint is never silently disabled or backed by PostgreSQL.
+
+For an explicitly admitted SQL session query, query acceptance first commits an
+`OriginalQueryAdmission` through the dedicated AuthenticationIssuer channel and
+then drives the original `QueryJournalService` reserve/START/ACK/VERIFY/commit
+sequence. The Coordinator channel handles reserve and commit. The
+AuthenticationIssuer channel reads retained acceptance. The dedicated
+QueryJournalProvider channel handles START, ACK and VERIFY. The Coordinator
+process uploads and reads immutable events through the
+configured versioned object route.
+
+The upload has only the time remaining on the original START grant. Once
+the provider returns an exact version, the Coordinator records that version
+with ACK before attempting a readback. If local admission closes during
+the upload, ACK can preserve the known version but grants no permission
+to perform more I/O. Verification requires a fresh live-owner observation
+of the acknowledged revision, original START, version and provider policy.
+A readback failure leaves the acknowledged version available for recovery.
+Replaying the receipt does not authorize a second upload.
+
+`SET` through
+`MetaSqlSessionStore` requires the same original query execution anchor,
+Coordinator enrollment/Ready lease, `FreezeQuery` admission, accepted query
+journal record bound to its idempotency index and the qualified journal provider
+policy; any missing or unavailable prerequisite fails closed. An explicit
+idempotency-key retry replays the retained Meta acceptance identity even after
+the session head advanced or the local projection was lost across restart;
+changed SQL or session scope is rejected as a conflict without executing again,
+while a different idempotency key is a new request. A replayed receipt carries
+a route ticket bound to the retained original query id. Tenant-limited and
+quality-read execution-anchor admission remains unavailable in Meta mode and
+fails closed because the Meta execution-owner protocol does not model
+PostgreSQL tenant slots or parent links.
+
+Meta Worker task dispatch uses the production original SourceAuthority task
+selection registrar on the same selected mTLS channel. Before any HTTP task
+submission, the Coordinator validates the canonical task-admission seal, exact
+Worker execution identity, current process owner fence, execution-route control
+epoch, exact retained issued task request, and deadline. For an original eager
+INSERT write task it resolves the admitted unissued write binding, exact eager
+INSERT authorization receipt and complete issued partition roster from the
+Coordinator write/task trackers, and requires the exact versioned source frame
+provider route under `meta.source-frame-provider.storage.*` (provider, scope,
+and key prefix must match the signed source qualification frame provider
+policy, and the route must support reserved writes plus exact versioned reads).
+It uploads the unissued write binding (`logical`) and canonical task request
+(`request`) as immutable frames to deterministic keys on that route and submits
+them, with the exact canonical request/seal bytes, through
+`SourceAuthorityService.RegisterOriginalSourceTask` on the selected channel.
+MetaServer independently verifies the canonical bytes, current source head,
+catalog, ACL, admission, subject, execution anchor, Worker qualification and
+frame provider policy, then persists the original task plan, logical/request
+frames, issued partition and task records through the original SourceAuthority
+task command. An exact duplicate returns the original receipt without mutation
+only after rechecking the current owner, Worker and intent. This applies to both
+hot and archived receipts. Conflicting records, stale or mismatched owner/Worker/control epoch,
+unavailable/denied responses, missing provider route, read/other write shapes
+and failed frame readback all fail closed before dispatch. No legacy path,
+synthetic record or fallback provider is used.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `meta.client.host` | string | — | Selected Meta TLS hostname; enables Meta mode |
+| `meta.client.port` | int | — | Selected Meta TLS port |
+| `meta.client.cluster-incarnation` | hex | — | Exact opaque cluster incarnation |
+| `meta.client.group-id` | hex | — | Exact selected physical group |
+| `meta.client.scope-id` | hex | — | Exact current root scope, `system/root-directory/v1` encoded as bytes |
+| `meta.client.owner-epoch` | decimal | — | Exact nonzero route owner epoch |
+| `meta.client.directory-revision` | decimal | — | Exact nonzero route directory revision |
+| `meta.client.authority-epoch` | decimal | — | Exact nonzero scope authority epoch |
+| `meta.client.root-ca` | path | — | Operator PEM CA |
+| `meta.client.certificate-chain` | path | — | Enrolled Coordinator service PEM leaf and chain |
+| `meta.client.private-key` | path | — | Enrolled Coordinator service PEM private key |
+| `meta.client.peer-certificate-sha256` | hex | — | Pinned Meta server leaf SHA-256 |
+| `meta.client.authentication-issuer.certificate-chain` | path | — | Enrolled AuthenticationIssuer service PEM leaf and chain on the selected Meta endpoint; required in Meta mode for SQL session admission |
+| `meta.client.authentication-issuer.private-key` | path | — | Enrolled AuthenticationIssuer PEM private key; required in Meta mode for SQL session admission |
+| `meta.client.query-journal-provider.certificate-chain` | path | — | Enrolled QueryJournalProvider service PEM leaf and chain on the selected Meta endpoint; required in Meta mode for accepted query assignments |
+| `meta.client.query-journal-provider.private-key` | path | — | Enrolled QueryJournalProvider PEM private key; required in Meta mode for accepted query assignments |
+| `meta.query-journal-provider.storage.*` | — | Exact versioned S3/OSS route (provider, credentials, HTTPS endpoint, region, root URI, scope name, path style, SSE, S3 expected owner) used with the dedicated QueryJournalProvider channel and configured accessor to store and verify immutable accepted query journal events; required in Meta mode |
+| `meta.catalog-config-provider.storage.*` | — | Exact versioned S3/OSS route (provider, credentials, HTTPS endpoint, region, root URI, scope name, path style, SSE, S3 expected owner) used to materialize verified catalog descriptors |
+| `meta.source-frame-provider.storage.*` | — | Exact versioned S3/OSS route (provider, credentials, HTTPS endpoint, region, root URI, scope name, path style, SSE, S3 expected owner) used to upload immutable original SourceAuthority logical/request task frames; required before original task dispatch |
+
+
 ## Exact Stage imports
 
 The Coordinator keeps exact managed FILE preparation private by default.

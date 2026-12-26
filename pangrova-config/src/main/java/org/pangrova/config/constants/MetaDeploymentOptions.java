@@ -1,0 +1,48 @@
+package org.pangrova.config.constants;
+
+import org.pangrova.config.ConfigOption;
+import org.pangrova.config.ConfigOptions;
+
+/** One explicit operator-selected Java Meta connection/route shared by service roles. */
+public final class MetaDeploymentOptions {
+    private MetaDeploymentOptions() {}
+
+    public static final ConfigOption<String> HOST = required("meta.client.host", "Selected Meta TLS hostname");
+    public static final ConfigOption<Integer> PORT = ConfigOptions.key("meta.client.port").intType()
+            .withDescription("Selected Meta TLS port").build();
+    public static final ConfigOption<String> CLUSTER = required("meta.client.cluster-incarnation",
+            "Exact opaque cluster incarnation in lowercase even-length hexadecimal");
+    public static final ConfigOption<String> GROUP = required("meta.client.group-id",
+            "Exact selected physical group in lowercase even-length hexadecimal");
+    public static final ConfigOption<String> SCOPE = required("meta.client.scope-id",
+            "Exact selected stable scope in lowercase even-length hexadecimal");
+    public static final ConfigOption<String> OWNER_EPOCH = required("meta.client.owner-epoch",
+            "Exact nonzero unsigned owner epoch in canonical decimal");
+    public static final ConfigOption<String> DIRECTORY_REVISION = required("meta.client.directory-revision",
+            "Exact nonzero unsigned directory revision in canonical decimal");
+    public static final ConfigOption<String> AUTHORITY_EPOCH = required("meta.client.authority-epoch",
+            "Exact nonzero unsigned scope authority epoch in canonical decimal");
+    public static final ConfigOption<String> ROOT_CA = required("meta.client.root-ca", "Original operator PEM CA");
+    public static final ConfigOption<String> CERTIFICATE_CHAIN = required("meta.client.certificate-chain",
+            "Original enrolled service PEM leaf and certificate chain");
+    public static final ConfigOption<String> PRIVATE_KEY = required("meta.client.private-key",
+            "Original enrolled service PEM private key file");
+    public static final ConfigOption<String> PEER_CERTIFICATE_SHA256 = required("meta.client.peer-certificate-sha256",
+            "Exact operator-selected Meta endpoint leaf SHA-256 in lowercase hexadecimal");
+    public static final ConfigOption<String> AUTHENTICATION_ISSUER_CERTIFICATE_CHAIN = required(
+            "meta.client.authentication-issuer.certificate-chain",
+            "Enrolled AuthenticationIssuer PEM leaf and certificate chain for SourceAuthority SQL session admission");
+    public static final ConfigOption<String> AUTHENTICATION_ISSUER_PRIVATE_KEY = required(
+            "meta.client.authentication-issuer.private-key",
+            "Enrolled AuthenticationIssuer PEM private key for SourceAuthority SQL session admission");
+    public static final ConfigOption<String> QUERY_JOURNAL_PROVIDER_CERTIFICATE_CHAIN = required(
+            "meta.client.query-journal-provider.certificate-chain",
+            "Enrolled QueryJournalProvider PEM leaf and certificate chain for accepted query assignments");
+    public static final ConfigOption<String> QUERY_JOURNAL_PROVIDER_PRIVATE_KEY = required(
+            "meta.client.query-journal-provider.private-key",
+            "Enrolled QueryJournalProvider PEM private key for accepted query assignments");
+
+    private static ConfigOption<String> required(String key, String description) {
+        return ConfigOptions.key(key).stringType().withDescription(description).build();
+    }
+}

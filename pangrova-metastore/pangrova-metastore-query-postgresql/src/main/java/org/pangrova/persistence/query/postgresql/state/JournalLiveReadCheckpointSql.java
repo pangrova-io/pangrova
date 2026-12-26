@@ -3,11 +3,11 @@ package org.pangrova.persistence.query.postgresql.state;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.enums.RecoveredTaskDrainOutcome;
-import org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent;
+import org.pangrova.protocol.shuffle.OriginalAdaptiveShuffleIntent;
 import org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal;
 import org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal.Checkpoint;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
-import org.pangrova.protocol.catalog.OriginalAdaptiveLayoutHeader;
+import org.pangrova.protocol.shuffle.OriginalAdaptiveLayoutHeader;
 import org.pangrova.protocol.catalog.OriginalResultReadIntent;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.query.api.session.JournalSessionPayload;
@@ -416,7 +416,7 @@ final class JournalLiveReadCheckpointSql {
             }
             try {
                 var layout = OriginalAdaptiveLayoutHeader.inspect(saved);
-                var intent = org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent.decode(bytes);
+                var intent = org.pangrova.protocol.shuffle.OriginalAdaptiveShuffleIntent.decode(bytes);
                 return JournalOriginalAdaptiveLayoutEvidence.matches(
                         observed, claim.executionId(), retry.requestFingerprint(), layout)
                         && JournalOriginalAdaptiveLayoutEvidence.matchesGrantIntent(claim, layout, registration, intent)

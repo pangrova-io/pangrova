@@ -4,6 +4,8 @@ import org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification;
 import org.pangrova.protocol.stage.ExactStagePreparationQualification;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.common.concurrency.NotThreadSafe;
+import org.pangrova.protocol.task.admission.GeneratedInputWitnessReadRole;
+import org.pangrova.protocol.task.admission.GeneratedInputWitnessVersionedRole;
 import org.pangrova.worker.resource.ResourceManager;
 import org.pangrova.worker.dataset.OrdinaryPublicationControl;
 import org.pangrova.worker.resource.memory.RootMemoryPool;
@@ -112,6 +114,8 @@ public final class WorkerComponentRefs {
     private WorkerHttpServer httpServer;
     private HeartbeatSender heartbeatSender;
     private ScheduledExecutorService heartbeatExecutor;
+    private AutoCloseable softTelemetrySender;
+    private ScheduledExecutorService softTelemetryExecutor;
     private ScheduledExecutorService metricsExecutor;
     private PangrovaWorker worker;
     private WorkerRegistrationClient registrationClient;
@@ -473,15 +477,15 @@ public final class WorkerComponentRefs {
         }
     }
 
-    private java.util.Optional<org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole> generatedInputWitness =
+    private java.util.Optional<GeneratedInputWitnessReadRole> generatedInputWitness =
             java.util.Optional.empty();
 
-    public java.util.Optional<org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole> generatedInputWitness() {
+    public java.util.Optional<GeneratedInputWitnessReadRole> generatedInputWitness() {
         return generatedInputWitness;
     }
 
     public record GeneratedInputWitnessVersionedEnrollment(
-            org.pangrova.protocol.catalog.GeneratedInputWitnessVersionedRole role,
+            GeneratedInputWitnessVersionedRole role,
             java.util.function.Supplier<org.pangrova.protocol.v2.ObjectStoreExecutionBinding> storage) {
         public GeneratedInputWitnessVersionedEnrollment {
             java.util.Objects.requireNonNull(role);
@@ -505,7 +509,7 @@ public final class WorkerComponentRefs {
     }
 
     /** Trusted startup only; ordinary source/index roles never install this proof. */
-    public void installGeneratedInputWitness(org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole role) {
+    public void installGeneratedInputWitness(GeneratedInputWitnessReadRole role) {
         if (generatedInputWitness.isPresent() || generatedInputWitnessVersioned.isPresent()) {
             throw new IllegalStateException("Generated witness already configured");
         }
@@ -700,6 +704,22 @@ public final class WorkerComponentRefs {
         this.heartbeatExecutor = v;
     }
 
+    public AutoCloseable softTelemetrySender() {
+        return softTelemetrySender;
+    }
+
+    public void setSoftTelemetrySender(AutoCloseable v) {
+        this.softTelemetrySender = v;
+    }
+
+    public ScheduledExecutorService softTelemetryExecutor() {
+        return softTelemetryExecutor;
+    }
+
+    public void setSoftTelemetryExecutor(ScheduledExecutorService v) {
+        this.softTelemetryExecutor = v;
+    }
+
     public ScheduledExecutorService metricsExecutor() {
         return metricsExecutor;
     }
@@ -730,6 +750,27 @@ public final class WorkerComponentRefs {
 
     public void setRegistrationClient(WorkerRegistrationClient v) {
         this.registrationClient = v;
+    }
+
+    private org.pangrova.worker.bootstrap.membership.WorkerMembership metaMembership;
+    private org.pangrova.worker.task.admission.TaskAdmissionAuthority taskAdmissionAuthority;
+
+    public org.pangrova.worker.bootstrap.membership.WorkerMembership metaMembership() {
+        return metaMembership;
+    }
+
+    public void setMetaMembership(org.pangrova.worker.bootstrap.membership.WorkerMembership v) {
+        this.metaMembership = v;
+    }
+
+    /** Exact Meta task-selection authority sharing the installed hard membership channel. */
+    public org.pangrova.worker.task.admission.TaskAdmissionAuthority taskAdmissionAuthority() {
+        return taskAdmissionAuthority;
+    }
+
+    public void setTaskAdmissionAuthority(
+            org.pangrova.worker.task.admission.TaskAdmissionAuthority v) {
+        this.taskAdmissionAuthority = v;
     }
 
     public NativeMetricsPublisher nativeMetricsPublisher() {

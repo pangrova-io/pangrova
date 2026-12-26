@@ -30,6 +30,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import org.pangrova.security.api.authentication.ForegroundAuthenticationProof;
 import java.util.Set;
 import org.pangrova.query.lifecycle.QueryRegistry;
 import java.util.concurrent.CompletionException;
@@ -197,7 +198,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     public QuerySubmissionResult submitScheduledQualityQuery(String queryId, String sql, QuerySession session,
             QueryJournalLifecyclePort.ScheduledQualityTerm term) {
         return awaitSubmission(startSubmission(queryId, sql, session, null, null, null, false,
-                java.util.Objects.requireNonNull(term, "term"), null));
+                java.util.Objects.requireNonNull(term, "term"), null, Optional.empty()));
     }
 
     /** Only the server's quality runner can submit its generated read under a suspended parent. */
@@ -205,7 +206,8 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     public QuerySubmissionResult submitQualityRead(String queryId, String sql, QuerySession session,
             ExecutionAnchor parentGrant) {
         java.util.Objects.requireNonNull(parentGrant, "parentGrant");
-        return awaitSubmission(startSubmission(queryId, sql, session, null, null, null, false, null, parentGrant));
+        return awaitSubmission(startSubmission(queryId, sql, session, null, null, null, false,
+                null, parentGrant, Optional.empty()));
     }
 
     private static QuerySubmissionResult awaitSubmission(QueryAsyncSubmission.Pending pending) {
@@ -261,13 +263,15 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     /** Internal, explicitly assembled client SQL session submission. Stateless public requests use the old entry. */
     @org.pangrova.common.api.annotation.Internal
     public CompletionStage<QuerySubmissionResult> submitSessionQueryAsync(String queryId, String sql,
-            QuerySession session, QueryAcceptanceRequest acceptance, SqlSessionState.Selection selection) {
+            QuerySession session, QueryAcceptanceRequest acceptance, SqlSessionState.Selection selection,
+            Optional<ForegroundAuthenticationProof> foregroundProof) {
         if (!sqlSessionAdmission.enabled() || tenantAdmission == null) {
             throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         }
         checkNotNull(acceptance, "SQL session requires durable query acceptance");
         checkNotNull(selection, "SQL session requires an explicit revision");
-        return startSubmission(queryId, sql, session, acceptance, null, selection, false)
+        return startSubmission(queryId, sql, session, acceptance, null, selection, false, null, null,
+                foregroundProof)
                 .receipt().minimalCompletionStage();
     }
 
@@ -293,7 +297,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             throw new IllegalArgumentException("Original readback requires a distinct child execution");
         }
         return startSubmission(queryId, diagnosticLabel, session, null, new OriginalWitnessChildRead(read),
-                null, false, null, parentGrant).receipt().minimalCompletionStage();
+                null, false, null, parentGrant, Optional.empty()).receipt().minimalCompletionStage();
     }
 
     private record OriginalWitnessChildRead(QueryExecutionPort.AdmittedRead read)
@@ -339,14 +343,14 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedOperation admittedOperation,
             SqlSessionState.Selection sqlSession, boolean authenticatedOrdinary) {
         return startSubmission(queryId, sql, session, acceptance, admittedOperation, sqlSession,
-                authenticatedOrdinary, null, null);
+                authenticatedOrdinary, null, null, Optional.empty());
     }
 
     private QueryAsyncSubmission.Pending startSubmission(String queryId, String sql, QuerySession session,
             QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedOperation admittedOperation,
             SqlSessionState.Selection sqlSession, boolean authenticatedOrdinary,
             QueryJournalLifecyclePort.ScheduledQualityTerm scheduledQuality,
-            ExecutionAnchor qualityParent) {
+            ExecutionAnchor qualityParent, Optional<ForegroundAuthenticationProof> foregroundProof) {
         checkNotNull(queryId, "queryId must not be null");
         checkNotNull(sql, "sql must not be null");
         checkNotNull(session, "session must not be null");
@@ -377,7 +381,8 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                     auditBridge.prepareSubmittedLineage(queryId, stateMachine.getSql(), submittedSession, stateMachine);
                 }
                 started = executeQuery(queryId, sql, submittedSession, stateMachine, acceptance,
-                        admittedOperation, sqlSession, authenticatedOrdinary, scheduledQuality, qualityParent);
+                        admittedOperation, sqlSession, authenticatedOrdinary, scheduledQuality, qualityParent,
+                        foregroundProof);
             } finally {
                 LogContext.restore(previousLogContext);
             }
@@ -483,7 +488,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             QueryStateMachine sm, QueryAcceptanceRequest acceptanceRequest,
             QueryExecutionPort.AdmittedOperation admittedOperation, SqlSessionState.Selection sqlSession,
             boolean authenticatedOrdinary, QueryJournalLifecyclePort.ScheduledQualityTerm scheduledQuality,
-            ExecutionAnchor qualityParent) {
+            ExecutionAnchor qualityParent, Optional<ForegroundAuthenticationProof> foregroundProof) {
         QuerySession enriched;
         boolean registered = false;
         QueryAcceptanceAdmission acceptanceAdmission = null;
@@ -504,7 +509,8 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             enriched = session.withTenantId(tenantId);
             if (sqlSession != null) {
                 if (tenant == null) throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
-                var admitted = sqlSessionAdmission.admit(enriched, acceptanceRequest, sqlSession);
+                var admitted = sqlSessionAdmission.admit(enriched, acceptanceRequest, sqlSession, foregroundProof,
+                        sql);
                 if (admitted.replay().isPresent()) {
                     return replayAcceptance(queryId, sm, admitted.replay().orElseThrow());
                 }

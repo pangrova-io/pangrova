@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.common.client.query.PublicQuerySettingSchema;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
@@ -44,6 +45,12 @@ public class PaimonConnectorFactory implements ConnectorFactory {
     /** Allows a trusted host to supply the same filesystem SPI implementation explicitly. */
     public PaimonConnectorFactory(Function<StorageProfile, ObjectStoreAccessorProvider> compactionProviders) {
         this.compactionProviders = Objects.requireNonNull(compactionProviders);
+    }
+
+    @Override
+    public Map<String, PublicQuerySettingSchema.Rule> publicQuerySettings(
+            PublicQuerySettingSchema.CatalogResourceBounds bounds) {
+        return bounds.eagerFirstStripeDeclaration();
     }
 
     @Override

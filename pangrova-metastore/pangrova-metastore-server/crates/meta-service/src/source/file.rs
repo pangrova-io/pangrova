@@ -1,0 +1,153 @@
+//! Coordinator-level FILE metadata. A registry entry is not a user grant.
+use super::codec::{failure, wire_file_space, wire_storage_profile};
+use super::SourceAuthorityService;
+use crate::codec::{invalid, required, route, time, wire_route, wire_time};
+use meta_protocol::command::InstantValue;
+use meta_protocol::rpc as wire;
+use meta_protocol::source::file::{FileRegistryObservation, FileRegistryQuery, FileSpaceType};
+use meta_raft::replica::ReadDeadline;
+use tonic::{Response, Status};
+
+fn wire_cut(
+    applied: meta_protocol::storage::PersistedLogId,
+    observed: InstantValue,
+) -> wire::FileRegistryCut {
+    wire::FileRegistryCut {
+        applied: Some(crate::codec::wire_log(applied)),
+        observed_at: Some(wire_time(observed)),
+    }
+}
+fn decode_file_query(
+    query: wire::read_file_registry_request::Query,
+) -> Result<FileRegistryQuery, Status> {
+    use wire::read_file_registry_request::Query as Q;
+    let space_type = |value: u32| match value {
+        1 => Ok(FileSpaceType::Volume),
+        2 => Ok(FileSpaceType::Stage),
+        _ => Err(invalid("exact file space type")),
+    };
+    Ok(match query {
+        Q::FileSpaceById(v) => {
+            let id: [u8; 16] = v
+                .file_space_id
+                .try_into()
+                .map_err(|_| invalid("exact file space identity"))?;
+            if id == [0; 16] {
+                return Err(invalid("zero file space identity"));
+            }
+            FileRegistryQuery::FileSpaceById { file_space_id: id }
+        }
+        Q::FileSpaceByName(v) => {
+            let t = space_type(v.space_type)?;
+            meta_protocol::source::file::file_space_name_key(1, t, &v.catalog, &v.schema, &v.name)
+                .map_err(|_| invalid("exact file space name"))?;
+            FileRegistryQuery::FileSpaceByName {
+                space_type: t,
+                catalog: v.catalog,
+                schema: v.schema,
+                name: v.name,
+            }
+        }
+        Q::ListFileSpaces(v) => {
+            let t = space_type(v.space_type)?;
+            for value in [&v.catalog, &v.schema].into_iter().flatten() {
+                if value.is_empty()
+                    || value.chars().count()
+                        > meta_protocol::source::file::MAX_FILE_SPACE_NAME_CHARS
+                    || value.chars().any(|c| c == '\0' || c.is_control())
+                {
+                    return Err(invalid("exact file space list filter"));
+                }
+            }
+            FileRegistryQuery::ListFileSpaces {
+                space_type: t,
+                catalog: v.catalog,
+                schema: v.schema,
+            }
+        }
+        Q::StorageProfileCurrent(v) => {
+            meta_protocol::source::file::storage_profile_current_key(1, &v.name)
+                .map_err(|_| invalid("exact storage profile name"))?;
+            FileRegistryQuery::StorageProfileCurrent { name: v.name }
+        }
+        Q::StorageProfileRevision(v) => {
+            let id: [u8; 16] = v
+                .incarnation_id
+                .try_into()
+                .map_err(|_| invalid("exact storage profile incarnation"))?;
+            if id == [0; 16] || v.revision == 0 {
+                return Err(invalid("exact storage profile revision"));
+            }
+            meta_protocol::source::file::storage_profile_key(1, &v.name, &id, v.revision)
+                .map_err(|_| invalid("exact storage profile revision key"))?;
+            FileRegistryQuery::StorageProfileRevision {
+                name: v.name,
+                incarnation_id: id,
+                revision: v.revision,
+            }
+        }
+        Q::ListStorageProfiles(_) => FileRegistryQuery::ListStorageProfiles,
+    })
+}
+
+pub(super) async fn read(
+    service: &SourceAuthorityService,
+    certificate: [u8; 32],
+    request: wire::ReadFileRegistryRequest,
+) -> Result<Response<wire::ReadFileRegistryResponse>, Status> {
+    use wire::read_file_registry_response::Result as R;
+
+    let w = request;
+    let target = route(required(w.route, "exact file registry route")?)?;
+    let absolute = time(required(w.absolute_deadline, "file registry deadline")?)?;
+    let query = decode_file_query(required(w.query, "exact file registry query")?)?;
+    let route_for_response = wire_route(target.clone());
+    let result = async {
+        let d = ReadDeadline::for_request(service.clock.as_ref(), absolute)?;
+        let v = service
+            .root
+            .read_file_registry(target, query, certificate, d, service.clock.clone())
+            .await?;
+        let cut = wire_cut(v.applied, v.observed);
+        let result = match v.value {
+            FileRegistryObservation::FileSpace(Some(space)) => {
+                R::FileSpace(wire::FileRegistryFileSpaceObservation {
+                    space: Some(wire_file_space(&space)),
+                    cut: Some(cut),
+                })
+            }
+            FileRegistryObservation::FileSpace(None) => {
+                R::Missing(wire::FileRegistryMissing { cut: Some(cut) })
+            }
+            FileRegistryObservation::FileSpaces(spaces) => {
+                R::FileSpaces(wire::FileRegistryFileSpaceListObservation {
+                    spaces: spaces.iter().map(wire_file_space).collect(),
+                    cut: Some(cut),
+                })
+            }
+            FileRegistryObservation::StorageProfile(Some(profile)) => {
+                R::StorageProfile(wire::FileRegistryStorageProfileObservation {
+                    profile: Some(wire_storage_profile(&profile)),
+                    cut: Some(cut),
+                })
+            }
+            FileRegistryObservation::StorageProfile(None) => {
+                R::Missing(wire::FileRegistryMissing { cut: Some(cut) })
+            }
+            FileRegistryObservation::StorageProfiles(profiles) => {
+                R::StorageProfiles(wire::FileRegistryStorageProfileListObservation {
+                    profiles: profiles.iter().map(wire_storage_profile).collect(),
+                    cut: Some(cut),
+                })
+            }
+        };
+        v.publication.check(service.clock.as_ref())?;
+        Ok(result)
+    }
+    .await
+    .unwrap_or_else(|e| R::Unavailable(failure(e)));
+    Ok(Response::new(wire::ReadFileRegistryResponse {
+        result: Some(result),
+        route: Some(route_for_response),
+    }))
+}

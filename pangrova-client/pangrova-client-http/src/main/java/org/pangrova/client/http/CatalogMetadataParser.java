@@ -17,7 +17,10 @@ final class CatalogMetadataParser {
     private CatalogMetadataParser() {}
 
     static List<String> parseCatalogs(JsonNode root) {
-        return namespaces(root).stream().map(parts -> parts.get(0)).distinct().sorted().toList();
+        return namespaces(root).stream().map(parts -> {
+            require(parts.size() == 1, "Catalog namespace must contain exactly one component");
+            return parts.get(0);
+        }).distinct().sorted().toList();
     }
 
     static List<String> parseSchemas(JsonNode root, String catalog) {

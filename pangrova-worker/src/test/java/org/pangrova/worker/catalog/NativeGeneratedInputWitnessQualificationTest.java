@@ -6,7 +6,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.filesystem.api.object.ObjectLocation;
-import org.pangrova.protocol.catalog.GeneratedInputWitnessVersionedRole;
+import org.pangrova.protocol.task.admission.GeneratedInputWitnessVersionedRole;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
@@ -15,7 +15,7 @@ import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.catalog.CanonicalTaskRequests;
-import org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract;
+import org.pangrova.protocol.substrait.GeneratedInputWitnessReadContract;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.generation.PublishedGenerationBindingChecksum;
@@ -68,7 +68,7 @@ class NativeGeneratedInputWitnessQualificationTest {
         var foreign = new NativeGeneratedInputWitnessQualification(fixture.fences().currentOwner(),
                 (task, read) -> GeneratedInputWitnessProofWire.facts(read), "foreign", fixture.root());
         assertThatThrownBy(() -> foreign.prepare(fixture.task())).isInstanceOf(IllegalArgumentException.class);
-        var detail = GeneratedInputWitnessReadContract.directLeaf(fixture.task()).orElseThrow();
+        var detail = GeneratedInputWitnessReadContract.directLeaf(fixture.task().getSubstraitPlan()).orElseThrow();
         var proof = GeneratedInputWitnessProofWire.request(fixture.task(), detail);
         var good = GeneratedInputWitnessProofWire.reply(proof, GeneratedInputWitnessProofWire.facts(detail));
         assertThat(GeneratedInputWitnessProofWire.requireReply(proof, good)).isEqualTo(good.getGeneratedInputWitness());
@@ -79,11 +79,20 @@ class NativeGeneratedInputWitnessQualificationTest {
     }
 
     @Test
+    void rejectsSymbolicLinkToAnOtherwiseValidArtifactRoot(@TempDir Path temp) throws Exception {
+        var fixture = fixture(temp);
+        var alias = Files.createSymbolicLink(temp.toRealPath().resolve("alias"), fixture.root());
+        assertThatThrownBy(() -> new NativeGeneratedInputWitnessQualification(fixture.fences().currentOwner(),
+                (task, detail) -> GeneratedInputWitnessProofWire.facts(detail), "tenant", alias))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("canonical original local directory");
+    }
+
+    @Test
     void wrongPathBudgetOrReadOwnerNeverGainsMarker(@TempDir Path temp) throws Exception {
         var fixture = fixture(temp);
         var qualification = new NativeGeneratedInputWitnessQualification(fixture.fences().currentOwner(),
                 (task, detail) -> GeneratedInputWitnessProofWire.facts(detail), "tenant", fixture.root());
-        var detail = GeneratedInputWitnessReadContract.directLeaf(fixture.task()).orElseThrow();
+        var detail = GeneratedInputWitnessReadContract.directLeaf(fixture.task().getSubstraitPlan()).orElseThrow();
         var artifact = detail.getArtifact();
         var wrong = PublishedGenerationBindingChecksum.sign(artifact.toBuilder().setSplitObjects(0,
                 artifact.getSplitObjects(0).toBuilder().setOpaqueUri(temp.resolve("outside.bin").toString())).build());
@@ -137,7 +146,8 @@ class NativeGeneratedInputWitnessQualificationTest {
     private void remoteExactPairRequiresPrivateRoleAndHeldProofBeforeReadingCredentials(Path temp, boolean oss)
             throws Exception {
         var fixture = fixture(temp);
-        var old = GeneratedInputWitnessReadContract.directLeaf(fixture.task()).orElseThrow().getArtifact();
+        var old = GeneratedInputWitnessReadContract.directLeaf(fixture.task().getSubstraitPlan())
+                .orElseThrow().getArtifact();
         String prefix = oss ? "oss://fixture-bucket/" : "s3://fixture-bucket/";
         String warehouse = prefix + "generated";
         String root = warehouse + "/v2/tenants/" + Sha256Digests.sha256Hex("tenant").substring(0, 32)
@@ -211,7 +221,7 @@ class NativeGeneratedInputWitnessQualificationTest {
     private record Fixture(WorkerAdmissionFences fences, Path root, Path generation, TaskRequest task) {}
 
     private static Fixture fixture(Path temp) throws Exception {
-        var root = Files.createDirectory(temp.resolve("generated"));
+        var root = Files.createDirectory(temp.resolve("generated")).toRealPath();
         var process = ProcessIncarnationStore.open(Files.createDirectory(temp.resolve("owner")));
         var fences = new WorkerAdmissionFences(process);
         fences.observeEpoch(1L);

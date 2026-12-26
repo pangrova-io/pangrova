@@ -29,6 +29,22 @@ public interface IcebergOriginalSdkWriteFormat {
         throw new UnsupportedOperationException("Original Iceberg CREATE role is not installed");
     }
 
+    /** Original SDK planning at the exact source-issued physical root; no external I/O. */
+    default IcebergInitialSeed initialSeed(SourceCatalogDeclaration declaration,
+            org.pangrova.connector.api.metadata.table.ConnectorTableMetadata definition,
+            IcebergInitialSeed.RootAllocation selected) {
+        throw new UnsupportedOperationException("Original selected Iceberg CREATE role is not installed");
+    }
+
+    /** Reopen the exact selected immutable private draft, never plan replacement bytes or issue provider I/O. */
+    default IcebergInitialSeed reopenInitialSeed(SourceCatalogDeclaration declaration,
+            IcebergInitialSeed.RootAllocation selected,
+            org.pangrova.connector.api.metadata.table.ConnectorTableMetadata authorizedDefinition,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity,
+            String metadataUri, String sha256, byte[] exactDraft) {
+        throw new UnsupportedOperationException("Original selected Iceberg CREATE recovery is not installed");
+    }
+
     /** Recheck the exact SDK seed against the current non-secret declaration before any physical submission. */
     default void requireInitialSeed(SourceCatalogDeclaration declaration, IcebergInitialSeed seed) {
         throw new UnsupportedOperationException("Original Iceberg CREATE role is not installed");

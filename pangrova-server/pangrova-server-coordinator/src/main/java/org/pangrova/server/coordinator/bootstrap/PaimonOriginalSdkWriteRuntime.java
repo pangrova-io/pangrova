@@ -13,7 +13,6 @@ import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt;
 import org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt;
@@ -23,21 +22,23 @@ import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.query.dispatch.StatementExecutionContext;
 
 import java.util.Objects;
+import java.util.Optional;
+import java.util.function.Function;
 import java.util.UUID;
 
 /** Format-specific host integration; never imports the private format SDK or owns new catalog state. */
 final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
     private final PaimonOriginalSdkWriteDeployment deployment;
     private final PaimonAuthoritativeCatalogFactory catalogs;
-    private final JdbcExecutionAnchorStore owners;
+    private final Function<String, Optional<ExecutionAnchor>> currentOwner;
     private final org.pangrova.protocol.catalog.PaimonTaskReadAccess reads;
 
     PaimonOriginalSdkWriteRuntime(PaimonOriginalSdkWriteDeployment deployment,
-            PaimonAuthoritativeCatalogFactory catalogs, JdbcExecutionAnchorStore owners,
+            PaimonAuthoritativeCatalogFactory catalogs, Function<String, Optional<ExecutionAnchor>> currentOwner,
             org.pangrova.protocol.catalog.PaimonTaskReadAccess reads) {
         this.deployment = Objects.requireNonNull(deployment);
         this.catalogs = Objects.requireNonNull(catalogs);
-        this.owners = Objects.requireNonNull(owners);
+        this.currentOwner = Objects.requireNonNull(currentOwner);
         this.reads = Objects.requireNonNull(reads);
     }
 
@@ -150,8 +151,9 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
 
     @Override public WriteRecoveryOutcome recover(CatalogDescriptor descriptor, ConnectorOutputTableHandle handle,
             WriteCommitEntry intent, long claimedToken) {
-        var owner = owners.current(intent.queryId()).orElse(null);
-        if (owner == null || claimedToken != owner.fencingToken()
+        var owner = currentOwner.apply(intent.queryId()).orElse(null);
+        if (owner == null || !owner.executionId().equals(intent.queryId())
+                || claimedToken != owner.fencingToken()
                 || owner.fencingToken() < intent.executionFencingToken()) {
             return WriteRecoveryOutcome.DEFERRED;
         }

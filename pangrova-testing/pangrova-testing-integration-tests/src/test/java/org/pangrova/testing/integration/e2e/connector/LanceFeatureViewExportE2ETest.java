@@ -221,9 +221,8 @@ class LanceFeatureViewExportE2ETest extends PangrovaE2ETestBase {
         String runId = "feature-export-" + suffix;
         // The persisted release decision uses PostgreSQL timestamp precision.
         Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
-        var evaluations = org.pangrova.persistence.ai.postgresql.controlplane.AiInfrastructureStores
-                .jdbc(stateStoreDataSource(),
-                        ModelAuthorityFixtures.artifacts().builds(stateStoreDataSource())).evaluations();
+        var evaluations = new org.pangrova.persistence.ai.postgresql.evaluation.JdbcEvaluationStore(
+                stateStoreDataSource());
         evaluations.createDatasetVersion(new EvaluationDatasetVersion(
                 new EvaluationDatasetId(tenant, datasetId), 1, "feature-e2e",
                 manifest.sourceSnapshot(), manifest.manifestUri(),
@@ -296,8 +295,10 @@ class LanceFeatureViewExportE2ETest extends PangrovaE2ETestBase {
     private void corruptAuditPlan(String view) throws Exception {
         try (var connection = stateStoreDataSource().getConnection(); var statement = connection.prepareStatement(
                 "UPDATE feature_view_versions SET source_plan=? WHERE tenant_id=? AND catalog_name=? AND feature_view_name=?")) {
-            statement.setBytes(1, new byte[] {1, 2, 3}); statement.setString(2, tenant);
-            statement.setString(3, CATALOG); statement.setString(4, view);
+            statement.setBytes(1, new byte[] {1, 2, 3});
+            statement.setString(2, tenant);
+            statement.setString(3, CATALOG);
+            statement.setString(4, view);
             assertThat(statement.executeUpdate()).isEqualTo(1);
         }
     }
@@ -306,8 +307,11 @@ class LanceFeatureViewExportE2ETest extends PangrovaE2ETestBase {
         try (var connection = stateStoreDataSource().getConnection(); var statement = connection.prepareStatement(
                 "UPDATE managed_source_publications SET manifest_sha256=? WHERE catalog_name=? AND tenant_id=? "
                         + "AND table_id=? AND published_version=? AND state='ACCEPTED'")) {
-            statement.setBytes(1, new byte[32]); statement.setString(2, CATALOG); statement.setString(3, tenant);
-            statement.setString(4, table().tableId()); statement.setLong(5, snapshot);
+            statement.setBytes(1, new byte[32]);
+            statement.setString(2, CATALOG);
+            statement.setString(3, tenant);
+            statement.setString(4, table().tableId());
+            statement.setLong(5, snapshot);
             assertThat(statement.executeUpdate()).isEqualTo(1);
         }
     }

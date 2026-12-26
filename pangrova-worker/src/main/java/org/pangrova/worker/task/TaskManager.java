@@ -1,10 +1,19 @@
 package org.pangrova.worker.task;
 
 import org.pangrova.worker.task.admission.LanceMaintenanceTaskPort;
+import org.pangrova.worker.task.admission.TaskAdmissionAuthority;
+import org.pangrova.worker.task.admission.TaskAdmissionProof;
 import org.pangrova.worker.task.admission.WorkerAdmissionFences;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.enums.ReportedTaskState;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.worker.enums.ControlEpochFenceReason;
+import org.pangrova.worker.enums.TaskAdmissionAuthorityReason;
 import org.pangrova.worker.enums.TaskAdmissionOwnerKind;
 import org.pangrova.worker.enums.TaskAdmissionReason;
+import org.pangrova.worker.exception.ControlEpochFenceException;
+import org.pangrova.worker.exception.TaskAdmissionAuthorityException;
 import org.pangrova.worker.exception.TaskAdmissionException;
 
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
@@ -130,6 +139,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
     private final TaskAdmissionControl admissionControl = new TaskAdmissionControl(this);
     private volatile SourcePreparationControl sourcePreparationControl;
     private final WorkerAdmissionFences admissionFences;
+    private volatile TaskAdmissionAuthority metaTaskAdmissionAuthority;
 
     /**
      * Full wiring constructor — accepts all dependencies via parameter object.
@@ -277,6 +287,9 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
 
     /** Direct canonical submission for in-process Worker execution. */
     public String submitTask(SubmitTaskRequest request) {
+        if (metaTaskAdmissionAuthority != null) {
+            verifyTaskAdmission(request.taskRequest());
+        }
         return submissionHandler.submitTask(request);
     }
 
@@ -330,8 +343,21 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         }
     }
 
+    /** Submits a validated network task after requiring the configured Meta selection proof. */
     public TaskAdmission submitValidatedTask(
             ValidatedTaskSubmission request, TaskBodyAdmission body) {
+        if (metaTaskAdmissionAuthority != null) {
+            verifyTaskAdmission(request.submission().taskRequest());
+        }
+        return submissionHandler.submitValidatedTask(request, body);
+    }
+
+    /** Internal: the HTTP admission path already verified this exact task through Meta. */
+    @org.pangrova.common.api.annotation.Internal
+    public TaskAdmission submitValidatedTask(
+            ValidatedTaskSubmission request, TaskBodyAdmission body, TaskAdmissionProof proof) {
+        bindVerifiedTaskAdmission(
+                request.submission().taskRequest().getAttempt().getControlEpoch(), proof);
         return submissionHandler.submitValidatedTask(request, body);
     }
 
@@ -389,6 +415,74 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         admissionFences.verifyEpoch(epoch);
     }
 
+    /**
+     * Enables Meta task-selection proof and keeps the local control-epoch fence armed. Only the
+     * exact original control epoch returned by the verified selection can satisfy the fence.
+     */
+    public synchronized void configureMetaTaskAdmission(TaskAdmissionAuthority authority) {
+        checkNotNull(authority, "authority");
+        if (metaTaskAdmissionAuthority != null) {
+            throw new IllegalStateException("Meta task admission authority already configured");
+        }
+        metaTaskAdmissionAuthority = authority;
+        admissionFences.requireHandshake();
+    }
+
+    /** Reports whether this Worker admits tasks through the Meta selection proof. */
+    public boolean metaTaskAdmissionConfigured() {
+        return metaTaskAdmissionAuthority != null;
+    }
+
+    /** Verifies the exact original network task through Meta and binds its committed control epoch. */
+    public TaskAdmissionProof verifyTaskAdmission(TaskRequest request) {
+        var authority = metaTaskAdmissionAuthority;
+        if (authority == null) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.UNAVAILABLE,
+                    "Meta task admission authority is not configured");
+        }
+        var seal = CanonicalTaskAdmissionSeals.create(request);
+        return verifyMetaSeal(authority, seal);
+    }
+
+    /** Binds an exact Meta selection proof before any admission side effect or owner change. */
+    public void bindVerifiedTaskAdmission(long expectedControlEpoch, TaskAdmissionProof proof) {
+        if (metaTaskAdmissionAuthority == null) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.UNAVAILABLE,
+                    "Meta task admission authority is not configured");
+        }
+        if (proof == null) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.UNAVAILABLE,
+                    "Meta task selection proof is absent");
+        }
+        if (proof.originalControlEpoch() != expectedControlEpoch) {
+            throw new ControlEpochFenceException(ControlEpochFenceReason.EPOCH_MISMATCH,
+                    "Meta task selection returned a foreign original control epoch "
+                            + proof.originalControlEpoch() + " for task epoch "
+                            + expectedControlEpoch);
+        }
+        proof.requireFresh();
+        admissionFences.observeEpoch(expectedControlEpoch);
+        admissionFences.verifyEpoch(expectedControlEpoch);
+    }
+
+    /** Verifies an exact original seal through Meta or the legacy control-epoch fence. */
+    public void verifySealAdmission(TaskAdmissionSealRequest seal) {
+        var authority = metaTaskAdmissionAuthority;
+        if (authority == null) {
+            verifyControlEpochForAdmission(seal.getAttempt().getControlEpoch());
+            return;
+        }
+        verifyMetaSeal(authority, seal);
+    }
+
+    private TaskAdmissionProof verifyMetaSeal(
+            TaskAdmissionAuthority authority, TaskAdmissionSealRequest seal) {
+        CanonicalTaskAdmissionSeals.validate(seal, seal.getAttempt().getTaskId());
+        var proof = authority.verify(seal);
+        bindVerifiedTaskAdmission(seal.getAttempt().getControlEpoch(), proof);
+        return proof;
+    }
+
     void verifyExistingCleanupControlEpoch(long epoch) {
         admissionFences.verifyExistingCleanup(epoch);
     }
@@ -439,6 +533,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         if (drainExecutor.isDraining()) throw new IllegalStateException("Worker admission is draining");
         verifyWorkerExecutionIdentity(attempt);
         verifyControlEpochForAdmission(attempt.getControlEpoch());
+        // In Meta mode the active entry can only exist after its original Meta selection proof.
         verifyAdmissionDeadline(seal.getDeadlineEpochMs());
         verifyExecutionOwnerForControl(attempt.getQueryOrJobId(), attempt.getExecutionOwner());
         taskAdmissions.requireActiveRetainedFileCopy(seal);
@@ -452,7 +547,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         var attempt = seal.getAttempt();
         if (drainExecutor.isDraining()) throw new IllegalStateException("Worker admission is draining");
         verifyWorkerExecutionIdentity(attempt);
-        verifyControlEpochForAdmission(attempt.getControlEpoch());
+        verifySealAdmission(seal);
         verifyAdmissionDeadline(seal.getDeadlineEpochMs());
         verifyExecutionOwnerForControl(attempt.getQueryOrJobId(), attempt.getExecutionOwner());
         var reservation = taskAdmissions.reserveRetainedStageFileRead(seal);
@@ -489,7 +584,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
                 authority, authority.getAttempt().getTaskId());
         var attempt = authority.getAttempt();
         verifyWorkerExecutionIdentity(attempt);
-        verifyControlEpochForAdmission(attempt.getControlEpoch());
+        verifySealAdmission(authority);
         verifyAdmissionDeadline(authority.getDeadlineEpochMs());
         verifyExecutionOwnerForControl(attempt.getQueryOrJobId(), attempt.getExecutionOwner());
         var reservation = taskAdmissions.reserveLanceMaintenance(authority, kind);

@@ -1,0 +1,669 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.server.coordinator.bootstrap.catalog.CoordinatorCatalogSynchronizer;
+import org.pangrova.common.concurrency.ManagedExecutorFactory;
+import org.pangrova.common.lifecycle.ResourceCloser;
+import org.pangrova.config.MetaDeploymentSettings;
+import org.pangrova.config.MetaSqlSessionSettings;
+import org.pangrova.coordination.api.membership.WorkerShuffleDeployment;
+import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.coordinator.worker.WorkerManager;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.metastore.client.CoordinatorCatalogBaselineClient;
+import org.pangrova.metastore.client.CoordinatorMembershipSession;
+import org.pangrova.metastore.client.ExecutionOwnerClient;
+import org.pangrova.metastore.client.MetaClient;
+import org.pangrova.metastore.client.MetaClientConfig;
+import org.pangrova.metastore.client.QueryJournalAuthorityClient;
+import org.pangrova.metastore.client.RegistryDiscovery;
+import org.pangrova.metastore.client.SourceIssuerAuthorityClient;
+import org.pangrova.metastore.client.SourcePublicationAuthorityClient;
+import org.pangrova.protocol.meta.v1.CoordinatorMemberLifecycle;
+import org.pangrova.protocol.meta.v1.CoordinatorMembershipReceipt;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
+import org.pangrova.protocol.meta.v1.CoordinatorRegistration;
+import org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment;
+import org.pangrova.server.bootstrap.MetaClientDeployment;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * The selected Coordinator's sole Meta runtime: hard membership, bounded lease
+ * renewal and authoritative Worker topology discovery. Each enrollment role
+ * resolves its own initial route on its dedicated mTLS channel.
+ * No legacy PostgreSQL registration or Worker registry write is used here.
+ */
+public final class CoordinatorMetaRuntime implements AutoCloseable {
+
+    private static final Logger LOG = LoggerFactory.getLogger(CoordinatorMetaRuntime.class);
+    private static final ByteString COORDINATOR_REGISTRY_SCOPE =
+            ByteString.copyFromUtf8("system/coordinator-registry/v1");
+    private static final ByteString WORKER_REGISTRY_SCOPE =
+            ByteString.copyFromUtf8("system/worker-registry/v1");
+    private static final ByteString SOURCE_SCOPE =
+            ByteString.copyFromUtf8("system/security-source-publication/v1");
+    private static final ByteString EXECUTION_SCOPE =
+            ByteString.copyFromUtf8("system/execution-owner/v1");
+    private static final int MAX_PORT = 65_535;
+    private static final int WORKER_PAGE_MEMBERS = 128;
+    private static final int WORKER_PAGE_BYTES = 1_048_576;
+    private static final int WORKER_MAX_ROSTER = 1024;
+    private static final long WORKER_MAX_STATIC_BYTES = 16L * 1024 * 1024;
+    private static final Duration WORKER_MAX_VIEW_LIFETIME = Duration.ofSeconds(30);
+    private static final CoordinatorCatalogBaselineClient.Limits BASELINE_LIMITS =
+            new CoordinatorCatalogBaselineClient.Limits(128, 1_048_576, 1024, 16L * 1024 * 1024);
+    private static final long DEFAULT_LEASE_SECONDS = 30;
+    private static final long DEFAULT_BASELINE_BUDGET_SECONDS = 20;
+
+    private final String coordinatorId;
+    private final String incarnation;
+    private final String host;
+    private final WorkerShuffleDeployment shuffleDeployment;
+    private final Tuning tuning;
+    private final MetaDeploymentSettings deploymentSettings;
+    private final MetaClientDeployment deployment;
+    private final MetaClient client;
+    private final MetaClient issuerClient;
+    private final MetaClient providerClient;
+    private final MetaRoute rootRoute;
+    private final MetaRoute coordinatorRegistryRoute;
+    private final MetaRoute sourceRoute;
+    private final MetaRoute executionRoute;
+    private volatile RegistryDiscovery discovery;
+    private final MetaWorkerRegistry workerRegistry;
+    private final Object workerRefreshMonitor = new Object();
+    private final Object renewalMonitor = new Object();
+    private final ScheduledExecutorService scheduler;
+    private CoordinatorMembershipSession session;
+    private volatile WorkerManager workerManager;
+    private ScheduledFuture<?> renewalTask;
+    private ScheduledFuture<?> workerTask;
+    private ScheduledFuture<?> catalogTask;
+    private CoordinatorCatalogSynchronizer catalogs;
+    private volatile boolean stopping;
+    private CoordinatorCatalogSynchronizer.Installer catalogBaselineInstaller;
+    private boolean startAttempted;
+    private volatile boolean started;
+    private boolean registered;
+    private volatile boolean drainCommitted;
+    private volatile boolean retired;
+    private volatile boolean closed;
+
+    /** Production Meta runtime with dedicated AuthenticationIssuer and QueryJournalProvider channels. */
+    public CoordinatorMetaRuntime(MetaDeploymentSettings settings, String coordinatorId, String incarnation,
+            String host, WorkerShuffleDeployment shuffleDeployment, MetaSqlSessionSettings sqlSessionSettings) {
+        this(settings, coordinatorId, incarnation, host, shuffleDeployment, Tuning.defaults(), sqlSessionSettings);
+    }
+
+    CoordinatorMetaRuntime(MetaDeploymentSettings settings, String coordinatorId, String incarnation,
+            String host, WorkerShuffleDeployment shuffleDeployment, Tuning tuning,
+            MetaSqlSessionSettings sqlSessionSettings) {
+        Objects.requireNonNull(settings, "settings");
+        Objects.requireNonNull(sqlSessionSettings, "sqlSessionSettings");
+        this.coordinatorId = requiredText(coordinatorId, "coordinatorId");
+        this.incarnation = requiredText(incarnation, "incarnation");
+        this.host = requiredText(host, "host");
+        this.shuffleDeployment = Objects.requireNonNull(shuffleDeployment, "shuffleDeployment");
+        this.tuning = Objects.requireNonNull(tuning, "tuning");
+        this.deploymentSettings = settings;
+        MetaClientDeployment opened = new MetaClientDeployment(settings);
+        MetaClient openedIssuer = null;
+        MetaClient openedProvider = null;
+        ScheduledExecutorService createdScheduler = null;
+        try {
+            MetaRoute selectedRoot = opened.route();
+            this.rootRoute = selectedRoot;
+            openedIssuer = dedicated(settings, sqlSessionSettings.authenticationIssuerCertificateChain(),
+                    sqlSessionSettings.authenticationIssuerPrivateKey());
+            openedProvider = dedicated(settings, sqlSessionSettings.queryJournalProviderCertificateChain(),
+                    sqlSessionSettings.queryJournalProviderPrivateKey());
+            this.issuerClient = openedIssuer;
+            this.providerClient = openedProvider;
+            this.coordinatorRegistryRoute = opened.client().resolveScopeRoute(selectedRoot,
+                    COORDINATOR_REGISTRY_SCOPE, MetaCallDeadline.absoluteAfter(tuning.callBudget()));
+            this.sourceRoute = openedIssuer.resolveScopeRoute(
+                    selectedRoot, SOURCE_SCOPE, MetaCallDeadline.absoluteAfter(tuning.callBudget()));
+            this.executionRoute = openedProvider.resolveScopeRoute(selectedRoot, EXECUTION_SCOPE,
+                    MetaCallDeadline.absoluteAfter(tuning.callBudget()));
+            this.deployment = opened;
+            this.client = opened.client();
+            this.workerRegistry = new MetaWorkerRegistry(shuffleDeployment);
+            createdScheduler = ManagedExecutorFactory.newScheduledThreadPool("coordinator-meta", 3);
+            this.scheduler = createdScheduler;
+        } catch (RuntimeException | Error failure) {
+            if (createdScheduler != null) {
+                createdScheduler.shutdownNow();
+            }
+            if (openedProvider != null) {
+                openedProvider.close();
+            }
+            if (openedIssuer != null) {
+                openedIssuer.close();
+            }
+            opened.close();
+            throw failure;
+        }
+    }
+
+    private static MetaClient dedicated(MetaDeploymentSettings settings, java.nio.file.Path certificateChain,
+            java.nio.file.Path privateKey) {
+        return new MetaClient(new MetaClientConfig(settings.host(), settings.port(),
+                settings.clusterIncarnation(), settings.groupId(), settings.rootCa(),
+                certificateChain, privateKey, settings.peerCertificateSha256()));
+    }
+
+    /** Registers the exact process, reads the complete fixed catalog baseline proof, then marks Ready. */
+    public synchronized void start(int httpPort) {
+        if (closed || stopping) {
+            throw new IllegalStateException("Coordinator Meta runtime is closed");
+        }
+        if (startAttempted) {
+            throw new IllegalStateException("Coordinator Meta runtime startup is one-shot");
+        }
+        if (httpPort <= 0 || httpPort > MAX_PORT) {
+            throw new IllegalArgumentException("Coordinator Meta membership requires an actual HTTP port");
+        }
+        startAttempted = true;
+        CoordinatorRegistration registration = CoordinatorRegistration.newBuilder()
+                .setIdentity(CoordinatorProcessIdentity.newBuilder()
+                        .setCoordinatorId(coordinatorId).setIncarnation(incarnation))
+                .setHost(host).setHttpPort(httpPort).build();
+        session = client.coordinatorMembership(coordinatorRegistryRoute, registration, tuning.lease());
+        CoordinatorMembershipReceipt registeredReceipt = session.register(Optional.empty(),
+                MetaCallDeadline.absoluteAfter(tuning.callBudget()));
+        if (registeredReceipt.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED) {
+            throw new IllegalStateException("Coordinator Meta registration not committed");
+        }
+        registered = true;
+        // Only Renew extends the registered lease. Start its independent owner
+        // before catalog materialization and the initial Worker list can block.
+        try {
+            startRenewal(session);
+            installInitialViews();
+            int workers = workerRegistry.activeWorkerInfos().size();
+            synchronized (renewalMonitor) {
+                // Join a concurrent renewal. A missing original receipt must
+                // never admit this process, even after a confirmed MarkReady.
+                if (session.hasUnresolvedOperation() || !session.readyLeaseLive()) {
+                    throw new IllegalStateException("Coordinator startup lacks a confirmed live Ready lease");
+                }
+                workerTask = scheduler.scheduleWithFixedDelay(this::refreshWorkers,
+                        tuning.workerRefresh().toMillis(), tuning.workerRefresh().toMillis(), TimeUnit.MILLISECONDS);
+                catalogTask = scheduler.scheduleWithFixedDelay(catalogs,
+                        tuning.workerRefresh().toMillis(), tuning.workerRefresh().toMillis(), TimeUnit.MILLISECONDS);
+                started = true;
+            }
+            LOG.info("event=coordinator_meta_membership_ready coordinatorId={} incarnation={} workers={}",
+                    coordinatorId, incarnation, workers);
+        } finally {
+            if (!started) {
+                if (workerTask != null) workerTask.cancel(false);
+                // Shutdown owns rollback and resolution of any original in doubt.
+                stopRenewal();
+            }
+        }
+    }
+
+    private void installInitialViews() {
+        catalogs = new CoordinatorCatalogSynchronizer(session, catalogBaselineInstaller,
+                tuning.baselineLimits(), tuning.baselineBudget(), tuning.callBudget());
+        catalogs.installBaseline();
+        MetaRoute selectedWorkerRoute = client.resolveScopeRoute(rootRoute, WORKER_REGISTRY_SCOPE,
+                MetaCallDeadline.absoluteAfter(tuning.callBudget()));
+        RegistryDiscovery installedDiscovery = client.registryDiscovery(selectedWorkerRoute, WORKER_PAGE_MEMBERS,
+                WORKER_PAGE_BYTES, WORKER_MAX_ROSTER, WORKER_MAX_STATIC_BYTES, WORKER_MAX_VIEW_LIFETIME);
+        discovery = installedDiscovery;
+        workerRegistry.install(installedDiscovery);
+        workerRegistry.refresh(MetaCallDeadline.absoluteAfter(tuning.workerListDeadline()));
+        synchronizeWorkers();
+    }
+
+    /** Installs the sole local projection used before MarkReady; must be configured before start. */
+    synchronized void configureCatalogBaselineInstaller(CoordinatorCatalogSynchronizer.Installer installer) {
+        if (startAttempted || catalogBaselineInstaller != null) {
+            throw new IllegalStateException("Coordinator Meta catalog baseline installer is already configured");
+        }
+        catalogBaselineInstaller = Objects.requireNonNull(installer, "installer");
+    }
+
+    /** The selected read-only Worker discovery projection. */
+    MetaWorkerRegistry workerRegistry() {
+        return workerRegistry;
+    }
+
+    /** Exact resolved source-authority route on the selected channel. */
+    MetaRoute sourceRoute() {
+        return sourceRoute;
+    }
+
+    /** Exact resolved execution-owner route on the selected channel. */
+    MetaRoute executionRoute() {
+        return executionRoute;
+    }
+
+    /** Exact Meta execution-route authority epoch stamped into issued task attempts. */
+    long executionAuthorityEpoch() {
+        return executionRoute.authorityEpoch();
+    }
+
+    /** Exact selected root route used by the sole Meta channel. */
+    MetaRoute rootRoute() {
+        return rootRoute;
+    }
+
+    /** Current acknowledged own Coordinator process fence; not authorization by itself. */
+    synchronized CoordinatorProcessFence currentProcessFence() {
+        if (session == null || closed || retired) {
+            throw new IllegalStateException("Coordinator Meta membership is not initialized");
+        }
+        return session.expectedPrivatePeerFence();
+    }
+
+    /** Fresh current Coordinator enrollment on the selected channel, never a cached identity. */
+    CurrentCoordinatorEnrollment readCoordinatorEnrollment(Instant deadline) {
+        var selectedClient = this.client;
+        if (selectedClient == null || closed || retired) {
+            throw new IllegalStateException("Coordinator Meta membership is closed or not initialized");
+        }
+        var identity = CoordinatorProcessIdentity.newBuilder()
+                .setCoordinatorId(coordinatorId).setIncarnation(incarnation).build();
+        var response = selectedClient.coordinatorMembershipClient(coordinatorRegistryRoute, identity)
+                .readEnrollment(Objects.requireNonNull(deadline, "deadline"));
+        if (!response.hasEnrollment()) {
+            throw new IllegalStateException("Current Coordinator Meta enrollment is unavailable");
+        }
+        return response.getEnrollment();
+    }
+
+    /** Original selected execution-owner client bound to the current own process fence. */
+    synchronized ExecutionOwnerClient executionOwner(int maxAnchors) {
+        if (session == null || closed || retired) {
+            throw new IllegalStateException("Coordinator Meta execution owner requires a live registered membership");
+        }
+        if (!registeredLeaseLive()) {
+            throw new IllegalStateException("Coordinator Meta execution owner requires a live registered hard lease");
+        }
+        return client.executionOwner(executionRoute, session.expectedPrivatePeerFence(), maxAnchors);
+    }
+
+    /** Exact execution-owner authority for the single Meta anchor store. */
+    synchronized MetaExecutionAnchorStore.Authority executionAnchorAuthority(int maxAnchors) {
+        ExecutionOwnerClient owner = executionOwner(maxAnchors);
+        return new MetaExecutionAnchorStore.Authority(owner, session.expectedPrivatePeerFence(), this::requireLive);
+    }
+
+    /** Original selected query-journal client on the same authenticated channel. */
+    synchronized QueryJournalAuthorityClient queryJournalAuthority() {
+        if (closed || retired) {
+            throw new IllegalStateException("Coordinator Meta runtime is closed");
+        }
+        return client.queryJournalAuthority(executionRoute);
+    }
+
+    /** Coordinator-role query-journal client on the selected channel. */
+    synchronized QueryJournalAuthorityClient coordinatorQueryJournalAuthority() {
+        return queryJournalAuthority();
+    }
+
+    /** Dedicated AuthenticationIssuer source channel for exact SQL session authorship. */
+    synchronized SourceIssuerAuthorityClient sourceIssuerAuthority() {
+        if (closed || retired) {
+            throw new IllegalStateException("Coordinator Meta runtime is closed");
+        }
+        return issuerClient.sourceIssuerAuthority(sourceRoute);
+    }
+
+    /** Dedicated AuthenticationIssuer channel used to reopen retained query-journal acceptance. */
+    synchronized QueryJournalAuthorityClient issuerQueryJournalAuthority() {
+        if (closed || retired) {
+            throw new IllegalStateException("Coordinator Meta runtime is closed");
+        }
+        return issuerClient.queryJournalAuthority(executionRoute);
+    }
+
+    /** Dedicated QueryJournalProvider channel for original event START/ACK/VERIFY. */
+    synchronized QueryJournalAuthorityClient queryJournalProviderAuthority() {
+        if (closed || retired) {
+            throw new IllegalStateException("Coordinator Meta runtime is closed");
+        }
+        return providerClient.queryJournalAuthority(executionRoute);
+    }
+
+    /** Authoritative FILE/Stage namespace and immutable storage-profile registry on the source channel. */
+    synchronized org.pangrova.metastore.client.FileRegistryAuthorityClient fileRegistryAuthority() {
+        if (closed || retired) {
+            throw new IllegalStateException("Coordinator Meta runtime is closed");
+        }
+        return client.fileRegistryAuthority(sourceRoute);
+    }
+
+    /** Original selected source publication/task client on the same authenticated channel. */
+    synchronized SourcePublicationAuthorityClient sourcePublicationAuthority() {
+        if (closed || retired) {
+            throw new IllegalStateException("Coordinator Meta runtime is closed");
+        }
+        return client.sourcePublicationAuthority(sourceRoute);
+    }
+
+    /** Managed Iceberg current-pointer CAS authority on the same authenticated channel. */
+    synchronized org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient
+            managedIcebergCatalogAuthority() {
+        if (closed || retired) {
+            throw new IllegalStateException("Coordinator Meta runtime is closed");
+        }
+        return client.managedIcebergCatalogAuthority(sourceRoute);
+    }
+
+    /** Selected source catalog/ACL read client on the same authenticated channel. */
+    synchronized org.pangrova.metastore.client.SourceCatalogAuthorityClient sourceCatalogAuthority() {
+        if (closed || retired) {
+            throw new IllegalStateException("Coordinator Meta runtime is closed");
+        }
+        return client.sourceCatalogAuthority(sourceRoute);
+    }
+
+    /** Exact Meta client for role-specific external credentials on this selected route. */
+    synchronized MetaClient selectedClient() {
+        if (closed || retired) {
+            throw new IllegalStateException("Coordinator Meta runtime is closed");
+        }
+        return client;
+    }
+
+    /** Selected Meta transport settings used only to derive role-specific selected credentials. */
+    synchronized MetaDeploymentSettings settings() {
+        return deploymentSettings;
+    }
+
+    synchronized void attachWorkerManager(WorkerManager manager) {
+        Objects.requireNonNull(manager, "manager");
+        if (workerManager != null) {
+            throw new IllegalStateException("Coordinator Meta Worker manager already attached");
+        }
+        workerManager = manager;
+        if (started && !closed && !retired) {
+            synchronizeWorkers();
+        }
+    }
+
+    /** True only while the committed Ready hard lease remains locally live. */
+    public boolean readyLeaseLive() {
+        if (!started) return false;
+        CoordinatorMembershipSession selected = session;
+        return selected != null && !stopping && !closed && !retired && selected.readyLeaseLive();
+    }
+
+    /** True while the exact current registered hard lease remains locally live, including Draining. */
+    public boolean registeredLeaseLive() {
+        CoordinatorMembershipSession selected = session;
+        return selected != null && !closed && !retired && selected.registeredLeaseLive();
+    }
+
+    /** Fails closed when a live Ready Meta hard lease is required. */
+    public void requireLive() {
+        if (!readyLeaseLive()) {
+            throw new IllegalStateException("Coordinator Meta hard lease is not Ready");
+        }
+    }
+
+    /** Stops new Meta query readiness while retaining the hard lease through physical drain. */
+    public void beginDrain() {
+        stopCatalogRefresh();
+        drainMembership();
+    }
+
+    private void stopCatalogRefresh() {
+        CoordinatorCatalogSynchronizer active;
+        synchronized (this) {
+            stopping = true;
+            if (catalogTask != null) catalogTask.cancel(false);
+            active = catalogs;
+        }
+        // Installation can call the catalog graph. Wait outside the runtime monitor
+        // so the independent lease owner can keep renewing through physical drain.
+        if (active != null) active.close();
+    }
+
+    private synchronized void drainMembership() {
+        if (closed || retired || drainCommitted) {
+            return;
+        }
+        CoordinatorMembershipSession selected = session;
+        if (selected == null || !registered && !selected.hasUnresolvedOperation()) {
+            return;
+        }
+        synchronized (renewalMonitor) {
+            try {
+                resolveKnown(selected);
+                if (!drainCommitted && !retired) {
+                    CoordinatorMembershipReceipt drained = selected.beginDrain(
+                            MetaCallDeadline.absoluteAfter(tuning.callBudget()));
+                    if (drained.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING) {
+                        throw new IllegalStateException("Coordinator Meta drain not committed");
+                    }
+                    drainCommitted = true;
+                }
+            } catch (RuntimeException failure) {
+                LOG.error("event=coordinator_meta_drain_failed coordinatorId={} error={}",
+                        coordinatorId, failure.getMessage(), failure);
+                throw failure;
+            }
+        }
+    }
+
+    /** Drains and retires the exact membership, then closes discovery, scheduler and the sole channel. */
+    public void shutdown() {
+        stopCatalogRefresh();
+        // A cancelled periodic task may still own an active List or telemetry RPC.
+        // Join its bounded refresh before closing discovery and its transport.
+        synchronized (workerRefreshMonitor) {
+            shutdownMembership();
+        }
+    }
+
+    private synchronized void shutdownMembership() {
+        if (closed) {
+            return;
+        }
+        stopRenewal();
+        Throwable failure = null;
+        try {
+            if (session != null && !retired && (registered || session.hasUnresolvedOperation())) {
+                resolveKnown(session);
+                if (!retired) {
+                    if (!drainCommitted) {
+                        CoordinatorMembershipReceipt drained = session.beginDrainForShutdown(
+                                MetaCallDeadline.absoluteAfter(tuning.callBudget()));
+                        if (drained.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING) {
+                            throw new IllegalStateException("Coordinator Meta drain not committed");
+                        }
+                        drainCommitted = true;
+                    }
+                    CoordinatorMembershipReceipt retiredReceipt = session.retireForShutdown(
+                            MetaCallDeadline.absoluteAfter(tuning.callBudget()));
+                    if (retiredReceipt.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED) {
+                        throw new IllegalStateException("Coordinator Meta retirement not committed");
+                    }
+                    retired = true;
+                }
+            }
+        } catch (RuntimeException | Error membershipFailure) {
+            failure = membershipFailure;
+        }
+        try {
+            closeOwnedResources();
+        } catch (RuntimeException | Error closeFailure) {
+            if (failure == null) {
+                failure = closeFailure;
+            } else if (failure != closeFailure) {
+                failure.addSuppressed(closeFailure);
+            }
+        }
+        if (failure instanceof RuntimeException runtime) {
+            throw runtime;
+        }
+        if (failure instanceof Error error) {
+            throw error;
+        }
+    }
+
+    @Override
+    public void close() {
+        shutdown();
+    }
+
+    private void resolveKnown(CoordinatorMembershipSession selected) {
+        if (!selected.hasUnresolvedOperation()) {
+            return;
+        }
+        Optional<CoordinatorMembershipReceipt> resolved = selected.resolvePending(
+                MetaCallDeadline.absoluteAfter(tuning.callBudget()));
+        if (resolved.isEmpty()) {
+            throw new IllegalStateException("Coordinator Meta operation outcome remains unknown");
+        }
+        recordDrainProgress(resolved.orElseThrow());
+        if (!retired) registered = true;
+    }
+
+    // Either the lease owner or shutdown can resolve a lost BeginDrain ACK.
+    // Once confirmed, shutdown must continue directly to the original retirement.
+    private void recordDrainProgress(CoordinatorMembershipReceipt receipt) {
+        if (receipt.getLifecycle() == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING) {
+            drainCommitted = true;
+        } else if (receipt.getLifecycle() == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED) {
+            retired = true;
+        }
+    }
+
+    private void startRenewal(CoordinatorMembershipSession selected) {
+        synchronized (renewalMonitor) {
+            renewalTask = scheduler.scheduleWithFixedDelay(() -> maintainLease(selected),
+                    tuning.renewal().toMillis(), tuning.renewal().toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private void stopRenewal() {
+        synchronized (renewalMonitor) {
+            if (renewalTask != null) {
+                renewalTask.cancel(false);
+                renewalTask = null;
+            }
+        }
+    }
+
+    private void maintainLease(CoordinatorMembershipSession selected) {
+        // Never wait for the runtime monitor held across one-shot startup.
+        synchronized (renewalMonitor) {
+            if (renewalTask == null || closed || retired) return;
+            try {
+                selected.maintainLease().ifPresent(this::recordDrainProgress);
+            } catch (RuntimeException failure) {
+                LOG.warn("event=coordinator_meta_lease_maintenance_failed coordinatorId={} error={}",
+                        coordinatorId, failure.getMessage(), failure);
+            }
+            if (started && !drainCommitted && !selected.readyLeaseLive()) {
+                LOG.warn("event=coordinator_meta_ready_lease_unavailable coordinatorId={}", coordinatorId);
+            }
+        }
+    }
+
+    private void refreshWorkers() {
+        synchronized (workerRefreshMonitor) {
+            if (closed || retired) {
+                return;
+            }
+            try {
+                workerRegistry.refresh(MetaCallDeadline.absoluteAfter(tuning.workerListDeadline()));
+            } catch (RuntimeException failure) {
+                LOG.warn("event=coordinator_meta_worker_refresh_failed coordinatorId={} error={}",
+                        coordinatorId, failure.getMessage(), failure);
+            }
+            synchronizeWorkers();
+        }
+    }
+
+    private void synchronizeWorkers() {
+        WorkerManager manager = workerManager;
+        if (manager == null || closed) {
+            return;
+        }
+        List<WorkerInfo> active;
+        try {
+            active = workerRegistry.activeWorkerInfos();
+        } catch (RuntimeException invalid) {
+            LOG.error("event=coordinator_meta_worker_view_invalid coordinatorId={} error={}",
+                    coordinatorId, invalid.getMessage(), invalid);
+            active = List.of();
+        }
+        manager.synchronizeAuthoritativeTopology(active);
+    }
+
+    private void closeOwnedResources() {
+        closed = true;
+        ScheduledFuture<?> refresh = workerTask;
+        if (refresh != null) {
+            refresh.cancel(false);
+        }
+        RegistryDiscovery selectedDiscovery = discovery;
+        ResourceCloser.closeAll(null,
+                scheduler::shutdownNow,
+                () -> {
+                    if (selectedDiscovery != null) {
+                        selectedDiscovery.close();
+                    }
+                },
+                providerClient::close,
+                issuerClient::close,
+                deployment::close);
+    }
+
+    private static String requiredText(String value, String name) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(name + " must not be blank");
+        }
+        return value;
+    }
+
+    /** Explicit bounded cadence and view limits; production defaults are immutable and bounded. */
+    record Tuning(Duration lease, Duration renewal, Duration workerRefresh, Duration callBudget,
+                  Duration baselineBudget, Duration workerListDeadline,
+                  CoordinatorCatalogBaselineClient.Limits baselineLimits) {
+        Tuning {
+            Objects.requireNonNull(lease, "lease");
+            Objects.requireNonNull(renewal, "renewal");
+            Objects.requireNonNull(workerRefresh, "workerRefresh");
+            Objects.requireNonNull(callBudget, "callBudget");
+            Objects.requireNonNull(baselineBudget, "baselineBudget");
+            Objects.requireNonNull(workerListDeadline, "workerListDeadline");
+            Objects.requireNonNull(baselineLimits, "baselineLimits");
+            if (lease.isZero() || lease.isNegative() || renewal.isZero() || renewal.isNegative()
+                    || workerRefresh.isZero() || workerRefresh.isNegative()
+                    || callBudget.isZero() || callBudget.isNegative()
+                    || baselineBudget.isZero() || baselineBudget.isNegative()
+                    || workerListDeadline.isZero() || workerListDeadline.isNegative()
+                    || renewal.toMillis() == 0 || workerRefresh.toMillis() == 0
+                    || renewal.plus(callBudget).compareTo(lease) >= 0) {
+                throw new IllegalArgumentException("Invalid Coordinator Meta runtime bounds");
+            }
+        }
+
+        static Tuning defaults() {
+            return new Tuning(Duration.ofSeconds(DEFAULT_LEASE_SECONDS), Duration.ofSeconds(10),
+                    Duration.ofSeconds(1), CoordinatorMembershipSession.hardOperationBudget(),
+                    Duration.ofSeconds(DEFAULT_BASELINE_BUDGET_SECONDS), Duration.ofSeconds(5),
+                    BASELINE_LIMITS);
+        }
+    }
+}

@@ -97,7 +97,8 @@ public final class WorkerHttpBootstrap {
                                     refs.shuffleHmacCurrentKey()),
                             stageLeases,
                             fileSpace,
-                            reclusterResource(refs));
+                            reclusterResource(refs),
+                            refs.taskAdmissionAuthority());
             } catch (RuntimeException | Error failure) {
                 closeAfterFailure(failure, fileSpace, stageLeases, control);
                 throw failure;

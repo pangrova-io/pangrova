@@ -205,7 +205,7 @@ final class RetainedMaterializationSchedulerFixture {
                 ? holdStore.find(reserved.attempt().id()).map(
                 org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadHoldStore.Recorded::reservation)
                 : Optional.<org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds>empty();
-        var request = new ExecutionRequest(reserved.attempt(), input.definition(), reserved.capability(), Map.of(),
+        var request = new ExecutionRequest(reserved.attempt(), reserved.generation(), input.definition(), reserved.capability(), Map.of(),
                 Optional.of(plan), held, retainedRead);
         MaterializationPlanAdmissionStore admissions = base.isEmpty() && retainedRead.isPresent()
                 ? concurrentOriginalAdmission(input) : input.store();
@@ -284,7 +284,7 @@ final class RetainedMaterializationSchedulerFixture {
         // The production CTAS route now resolves the same exact affected-key admission.
         var selected = MaterializationRetainedAdmission.selectForCtas(request, fixture.actor().queryId(),
                 fixture.actor(), fixture.registry(), authority).orElseThrow();
-        var missingPhysical = new ExecutionRequest(request.attempt(), request.definition(), request.capability(), Map.of(),
+        var missingPhysical = new ExecutionRequest(request.attempt(), request.generation(), request.definition(), request.capability(), Map.of(),
                 request.plan(), List.of(input.target(), base.orElseThrow().before()), Optional.empty());
         assertThatThrownBy(() -> MaterializationRetainedAdmission.qualifyKeyed(
                 missingPhysical, fixture.actor(), fixture.registry(), authority, base.orElseThrow()))

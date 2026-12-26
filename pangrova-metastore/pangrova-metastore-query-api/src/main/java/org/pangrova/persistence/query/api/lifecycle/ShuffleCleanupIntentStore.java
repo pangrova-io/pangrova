@@ -20,4 +20,11 @@ public interface ShuffleCleanupIntentStore {
      * A stale grant leaves the cleanup state for its successor.
      */
     boolean completeWithoutScope(ExecutionAnchor grant);
+
+    /**
+     * Under the original proven successor grant, adopts cleanup responsibility for the predecessor.
+     * True requires the remote cleanup protocol; false records positive convergence with no scope.
+     * Rejects a stale grant or missing predecessor exit proof.
+     */
+    boolean prepareProvenRecovery(ExecutionAnchor grant);
 }

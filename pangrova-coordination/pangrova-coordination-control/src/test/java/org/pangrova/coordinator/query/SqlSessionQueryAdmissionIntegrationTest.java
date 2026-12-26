@@ -122,7 +122,8 @@ class SqlSessionQueryAdmissionIntegrationTest extends ContainerTestBase {
             assertThat(busy.await(5, TimeUnit.SECONDS)).isTrue();
             var request = acceptance("a");
             var receipt = manager.submitSessionQueryAsync("session-read", READ_SQL,
-                    session("session-read"), request, opened.selection()).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                    session("session-read"), request, opened.selection(), java.util.Optional.empty())
+                    .toCompletableFuture().get(5, TimeUnit.SECONDS);
             var journaled = journal.latestQueryEvent("session-read").orElseThrow().sessionJson();
             assertThat(journaled).contains("\"sqlSession\"", "\"revision\":0", "\"schema\":\"sales\"",
                     "\"timezone\":\"UTC\"");
@@ -141,15 +142,15 @@ class SqlSessionQueryAdmissionIntegrationTest extends ContainerTestBase {
 
             // A matching retained query can replay even though its original SQL session revision is stale.
             var repeat = manager.submitSessionQueryAsync("session-retry", READ_SQL,
-                    session("session-retry"), request, opened.selection())
+                    session("session-retry"), request, opened.selection(), java.util.Optional.empty())
                     .toCompletableFuture().get(5, TimeUnit.SECONDS);
             assertThat(repeat).isEqualTo(receipt);
             assertThat(executed).hasValue(1);
             assertThatThrownBy(() -> manager.submitSessionQueryAsync("changed-retry", READ_SQL,
-                    session("changed-retry"), request, advanced.selection()))
+                    session("changed-retry"), request, advanced.selection(), java.util.Optional.empty()))
                     .isInstanceOf(IdempotencyConflictException.class);
             assertThatThrownBy(() -> manager.submitSessionQueryAsync("stale-new", READ_SQL,
-                    session("stale-new"), acceptance("b"), opened.selection()))
+                    session("stale-new"), acceptance("b"), opened.selection(), java.util.Optional.empty()))
                     .isInstanceOfSatisfying(SqlSessionException.class, failure ->
                             assertThat(failure.reason()).isEqualTo(SqlSessionFailureReason.REVISION_CONFLICT));
 
@@ -160,7 +161,7 @@ class SqlSessionQueryAdmissionIntegrationTest extends ContainerTestBase {
             assertThat(org.pangrova.query.statement.StatementClassifier.requiresLeaderRouting(
                     new AntlrSqlParser().parse(SET_SQL))).isFalse();
             var setReceipt = manager.submitSessionQueryAsync("session-set", SET_SQL,
-                    session("session-set"), acceptance("c"), advanced.selection())
+                    session("session-set"), acceptance("c"), advanced.selection(), java.util.Optional.empty())
                     .toCompletableFuture().get(5, TimeUnit.SECONDS);
             assertThat(setReceipt.queryId()).isEqualTo("session-set");
             await().atMost(Duration.ofSeconds(5)).until(() -> setResult.get() != null);

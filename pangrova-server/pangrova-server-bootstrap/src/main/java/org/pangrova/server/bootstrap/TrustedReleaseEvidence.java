@@ -96,6 +96,7 @@ public final class TrustedReleaseEvidence {
                         OSS_RETAINED_BLOB_READ, DATASET_PUBLIC_LANCE_S3_BLOB_READ, DATASET_PUBLIC_LANCE_S3_BLOB_FLIGHT,
                         DATASET_PUBLIC_LANCE_OSS_BLOB_READ, DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT,
                         LANCE_GENERATED_SOURCE, ICEBERG_OSS_GENERATED_SOURCE, LANCE_BLOB_EXTENT_PACK,
+                        META_SOURCE_FRAME_PROVIDER, META_CATALOG_CONFIG_PROVIDER,
                         LANCE_EXTERNAL_REGISTRATION,
                         LANCE_OSS_EXTERNAL_REGISTRATION, FILE_EXACT_STAGE_PREPARATION, FILE_FROZEN_STAGE_READ,
                         FILE_RETAINED_STAGE_QUERY_READ, FILE_STAGE_DISPLACED_RETIREMENT,
@@ -174,6 +175,15 @@ public final class TrustedReleaseEvidence {
             if (role == TrustedReleaseRole.LANCE_BLOB_EXTENT_PACK && cohorts.stream().anyMatch(
                     cohort -> !cohort.matches("LANCE:(S3|OSS):BLOB_EXTENT_ABI49_V1:[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException("Original Blob extent requires its exact ABI49 source cohort");
+            }
+            if (role == TrustedReleaseRole.META_SOURCE_FRAME_PROVIDER && cohorts.stream().anyMatch(
+                    cohort -> !cohort.matches("META_SOURCE_FRAME_V17:[0-9a-f]{64}:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException("Meta source frame role requires its exact source/provider policy");
+            }
+            if (role == TrustedReleaseRole.META_CATALOG_CONFIG_PROVIDER && cohorts.stream().anyMatch(
+                    cohort -> !cohort.matches("META_CATALOG_CONFIG_V17:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException(
+                        "Meta catalog config role requires its exact private provider policy");
             }
             if (role == TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("LANCE:OSS:SELECTED_PARTITION_V1:[0-9a-f]{64}"))) {
@@ -344,6 +354,8 @@ public final class TrustedReleaseEvidence {
     public static final class VerifiedRole {
         private final Acceptance acceptance;
         private final byte[] externalReadReport;
+        private final byte[] sourceRoleSignature;
+        private final byte[] sourceRoleSignerPublicKey;
 
         /** Only this independent signed role may provide an external Lance reader inventory. */
         public byte[] externalLanceReadReport() {
@@ -386,7 +398,17 @@ public final class TrustedReleaseEvidence {
         private VerifiedRole(Acceptance acceptance, Artifacts observed,
                 Optional<ExternalMetadataArtifact> externalMetadataArtifact,
                 Optional<OfficialIndexJointRelease.Trace> officialIndexJointTrace, byte[] report) {
+            this(acceptance, observed, externalMetadataArtifact, officialIndexJointTrace, report,
+                    new byte[0], new byte[0]);
+        }
+
+        private VerifiedRole(Acceptance acceptance, Artifacts observed,
+                Optional<ExternalMetadataArtifact> externalMetadataArtifact,
+                Optional<OfficialIndexJointRelease.Trace> officialIndexJointTrace, byte[] report,
+                byte[] sourceRoleSignature, byte[] sourceRoleSignerPublicKey) {
             this.externalReadReport = report.clone();
+            this.sourceRoleSignature = sourceRoleSignature.clone();
+            this.sourceRoleSignerPublicKey = sourceRoleSignerPublicKey.clone();
             this.acceptance = acceptance;
             this.observed = observed;
             this.externalMetadataArtifact = externalMetadataArtifact;
@@ -396,6 +418,32 @@ public final class TrustedReleaseEvidence {
         Optional<OfficialIndexJointRelease.Trace> officialIndexJointTrace() { return officialIndexJointTrace; }
 
         public Acceptance acceptance() { return acceptance; }
+
+        /** Exact verified original signed source-role body for independent Meta replay verification. */
+        public byte[] sourceRoleCanonicalPayload() {
+            requireSourceRoleProof();
+            return acceptance.canonicalPayload();
+        }
+
+        /** Detached signature retained only after the original verified role acceptance. */
+        public byte[] sourceRoleSignature() {
+            requireSourceRoleProof();
+            return sourceRoleSignature.clone();
+        }
+
+        public byte[] sourceRoleSignerPublicKey() {
+            requireSourceRoleProof();
+            return sourceRoleSignerPublicKey.clone();
+        }
+
+        private void requireSourceRoleProof() {
+            if ((acceptance.role() != TrustedReleaseRole.LANCE_BLOB_EXTENT_PACK
+                    && acceptance.role() != TrustedReleaseRole.META_SOURCE_FRAME_PROVIDER
+                    && acceptance.role() != TrustedReleaseRole.META_CATALOG_CONFIG_PROVIDER)
+                    || sourceRoleSignature.length != 64 || sourceRoleSignerPublicKey.length != 32) {
+                throw new IllegalStateException("No exact independently verified Meta source-role signature");
+            }
+        }
 
         /** One signed exact destination scope. It neither selects storage nor grants access to any source. */
         public String exactStageBackendSha256() {
@@ -573,6 +621,12 @@ public final class TrustedReleaseEvidence {
             if (!equalDigest(digest(observation.acceptanceReport()), acceptance.acceptanceSha256())) {
                 throw new GeneralSecurityException("Independent role acceptance does not match observed evidence");
             }
+            if (acceptance.role() == TrustedReleaseRole.LANCE_BLOB_EXTENT_PACK
+                    || acceptance.role() == TrustedReleaseRole.META_SOURCE_FRAME_PROVIDER
+                    || acceptance.role() == TrustedReleaseRole.META_CATALOG_CONFIG_PROVIDER) {
+                return new VerifiedRole(acceptance, observed, Optional.empty(), Optional.empty(),
+                        new byte[0], detachedSignature, rawEd25519PublicKey(trustedAcceptanceKey));
+            }
             return new VerifiedRole(acceptance, observed, Optional.empty());
         }
         var report = ExternalMetadataArtifactReport.verify(
@@ -580,6 +634,17 @@ public final class TrustedReleaseEvidence {
         return new VerifiedRole(acceptance, observed, Optional.of(new ExternalMetadataArtifact(
                 report.cohort(), report.serviceArtifactSha256(), report.loaderClosureSha256(),
                 report.qualificationEvidenceSha256(), report.immutableInventorySha256())));
+    }
+
+    private static byte[] rawEd25519PublicKey(PublicKey key) throws GeneralSecurityException {
+        byte[] encoded = key.getEncoded();
+        // RFC 8410: exact Ed25519 SubjectPublicKeyInfo without parameters.
+        byte[] prefix = java.util.HexFormat.of().parseHex("302a300506032b6570032100");
+        if (encoded == null || encoded.length != prefix.length + 32
+                || !java.util.Arrays.equals(prefix, java.util.Arrays.copyOf(encoded, prefix.length))) {
+            throw new GeneralSecurityException("Expected exact Ed25519 source signer public key");
+        }
+        return java.util.Arrays.copyOfRange(encoded, prefix.length, encoded.length);
     }
 
     private static VerifiedRole verifyOfficialIndexJointReport(Acceptance acceptance, Artifacts observed,

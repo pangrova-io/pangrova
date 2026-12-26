@@ -1,0 +1,1753 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import com.google.protobuf.ByteString;
+import io.grpc.Context;
+import io.grpc.Contexts;
+import io.grpc.Grpc;
+import io.grpc.Metadata;
+import io.grpc.Server;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
+import io.grpc.ServerInterceptor;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
+import io.grpc.stub.StreamObserver;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.client.query.SqlSessionProperties;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.filesystem.api.object.ExactObjectReadStream;
+import org.pangrova.filesystem.api.object.FileStat;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.MetaClient;
+import org.pangrova.metastore.client.MetaClientConfig;
+import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.metastore.client.QueryJournalAuthorityClient;
+import org.pangrova.metastore.client.QueryJournalIntentCodec;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec;
+import org.pangrova.protocol.meta.v1.AnchorInstant;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
+import org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment;
+import org.pangrova.protocol.meta.v1.CurrentSourceActorObservation;
+import org.pangrova.protocol.meta.v1.QueryJournalAcceptedEvent;
+import org.pangrova.protocol.meta.v1.QueryJournalAcceptedFrameClaim;
+import org.pangrova.protocol.meta.v1.QueryJournalAcceptanceObservation;
+import org.pangrova.protocol.meta.v1.QueryJournalAction;
+import org.pangrova.protocol.meta.v1.QueryJournalEntered;
+import org.pangrova.protocol.meta.v1.QueryJournalMutationReceipt;
+import org.pangrova.protocol.meta.v1.QueryJournalMutationRequest;
+import org.pangrova.protocol.meta.v1.QueryJournalMutationResponse;
+import org.pangrova.protocol.meta.v1.QueryJournalProgressOutcome;
+import org.pangrova.protocol.meta.v1.QueryJournalProviderPolicyObservation;
+import org.pangrova.protocol.meta.v1.QueryJournalRetainedCondition;
+import org.pangrova.protocol.meta.v1.QueryJournalServiceGrpc;
+import org.pangrova.protocol.meta.v1.QueryJournalTransferObservation;
+import org.pangrova.protocol.meta.v1.QueryJournalTransferPhase;
+import org.pangrova.protocol.meta.v1.QueryJournalTransferPurpose;
+import org.pangrova.protocol.meta.v1.RaftLogId;
+import org.pangrova.protocol.meta.v1.ReadCurrentJournalProviderActorRequest;
+import org.pangrova.protocol.meta.v1.ReadCurrentSourceActorRequest;
+import org.pangrova.protocol.meta.v1.ReadCurrentSourceActorResponse;
+import org.pangrova.protocol.meta.v1.ReadQueryJournalAcceptanceRequest;
+import org.pangrova.protocol.meta.v1.ReadQueryJournalAcceptanceResponse;
+import org.pangrova.protocol.meta.v1.ReadQueryJournalTransferRequest;
+import org.pangrova.protocol.meta.v1.ReadQueryJournalTransferResponse;
+import org.pangrova.protocol.meta.v1.ReadSourceSqlSessionRequest;
+import org.pangrova.protocol.meta.v1.ReadSourceSqlSessionResponse;
+import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.ResolveQueryJournalRequest;
+import org.pangrova.protocol.meta.v1.ResolveQueryJournalResponse;
+import org.pangrova.protocol.meta.v1.RootEnrollmentRole;
+import org.pangrova.protocol.meta.v1.RootScopeArchivePolicy;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
+import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
+import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
+import org.pangrova.protocol.meta.v1.SourceQueryFrozenOutcome;
+import org.pangrova.protocol.meta.v1.SourceSqlProperty;
+import org.pangrova.protocol.meta.v1.SourceSqlSessionActiveHead;
+import org.pangrova.protocol.meta.v1.SourceSqlSessionAssignmentReceipt;
+import org.pangrova.protocol.meta.v1.SourceSqlSessionObservation;
+import org.pangrova.protocol.meta.v1.SourceSqlSessionOpenReceipt;
+import org.pangrova.protocol.meta.v1.SourceSqlSessionOutcome;
+import org.pangrova.protocol.meta.v1.SourceSqlSessionRejected;
+import org.pangrova.protocol.meta.v1.SourceSqlSessionRejection;
+import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.query.api.enums.SqlSessionFailureReason;
+import org.pangrova.query.api.exception.IdempotencyConflictException;
+import org.pangrova.query.api.exception.SqlSessionException;
+import org.pangrova.query.api.journal.QueryAcceptance;
+import org.pangrova.query.api.journal.QueryAcceptanceAdmission;
+import org.pangrova.query.api.journal.QueryAcceptanceRequest;
+import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.api.session.SqlSessionAdmission;
+import org.pangrova.query.api.session.SqlSessionState;
+import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
+
+import javax.net.ssl.SSLSession;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.lang.reflect.Proxy;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Real pinned-mTLS Java clients driving the production Coordinator SQL session
+ * authority against an in-process typed Meta protocol peer. The peer enforces
+ * the same prerequisite chain as MetaServer: issuer/coordinator/provider
+ * roles, live execution anchor, FreezeQuery admission, accepted QueryJournal
+ * record + idempotency index + qualified provider policy, and immutable
+ * provider object readback. It is not Rust server evidence.
+ */
+final class MetaSqlSessionEndToEndTlsTest {
+    private static final byte[] CLUSTER = new byte[]{1, 2, 3};
+    private static final byte[] GROUP = new byte[]{4, 5, 6};
+    private static final byte[] SOURCE_SCOPE = "system/security-source-publication/v1".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] EXECUTION_SCOPE = "system/execution-owner/v1".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] ROOT_SCOPE = "system/root-directory/v1".getBytes(StandardCharsets.UTF_8);
+    private static final String TENANT = "tenant-a";
+    private static final String PRINCIPAL = "alice";
+    private static final String COORDINATOR_ID = "coordinator-a";
+    private static final String INCARNATION = "incarnation-a";
+    private static final Context.Key<String> CLIENT_LEAF = Context.key("test-client-leaf");
+
+    @TempDir Path temporary;
+
+    @Test
+    void metaSqlSessionSetRequiresEnrollmentAnchorFreezeAndAcceptedJournalAndReplays() throws Exception {
+        try (var fixture = new Fixture()) {
+            var opened = fixture.store.openOrReplay(owner(),
+                    new SqlSessionState.Open(Sha256Digests.sha256Hex("open-key-1"),
+                            Map.of("catalog", "lake", "schema", "sales"), 300_000L));
+            assertThat(opened.selection().revision()).isZero();
+            var queryId = UUID.randomUUID().toString();
+            var anchor = fixture.registerAnchor(queryId);
+            var session = fixture.session(queryId, opened, Map.of("catalog", "lake", "schema", "sales"),
+                    "SET 'schema' = 'analytics'");
+            var request = fixture.acceptanceRequest(session, "session-key-1");
+            QueryAcceptanceAdmission accepted = fixture.provider.accept(queryId,
+                    "SET 'schema' = 'analytics'", session, request, 600_000L, anchor);
+            assertThat(accepted.newExecution()).isTrue();
+            assertThat(accepted.acceptance().receipt().queryId()).isEqualTo(queryId);
+            assertThat(fixture.objects.puts.get()).isEqualTo(1);
+            assertThat(fixture.objects.putBudget).isPositive().isLessThan(Duration.ofSeconds(3));
+            assertThat(fixture.objects.statBudget).isPositive().isLessThan(Duration.ofSeconds(3));
+            assertThat(fixture.objects.readBudget).isPositive().isLessThanOrEqualTo(fixture.objects.statBudget);
+            assertThat(fixture.state.journal(queryId).acknowledgedReads).isEqualTo(1);
+            assertThat(fixture.state.journal(queryId).accepted).isTrue();
+
+            var committed = fixture.store.set(session,
+                    new SqlSessionState.Mutation(queryId, opened.selection(), "schema", "analytics"));
+            assertThat(committed.selection().revision()).isEqualTo(1);
+            assertThat(committed.properties()).containsEntry("schema", "analytics");
+            assertThat(fixture.store.activeHead(owner(), opened.selection().sessionId())).isEqualTo(committed);
+            assertThat(fixture.store.mutationReceipt(owner(),
+                    new SqlSessionState.ReceiptKey(opened.selection().sessionId(), queryId)))
+                    .contains(committed);
+
+            // Exact SET replay returns the original revision without mutating twice.
+            var replayedSet = fixture.store.set(session,
+                    new SqlSessionState.Mutation(queryId, opened.selection(), "schema", "analytics"));
+            assertThat(replayedSet).isEqualTo(committed);
+            assertSqlSessionFailure(() -> fixture.store.set(session,
+                    new SqlSessionState.Mutation(queryId, opened.selection(), "schema", "other")),
+                    SqlSessionFailureReason.MUTATION_CONFLICT);
+            assertSqlSessionFailure(() -> fixture.store.current(owner(), opened.selection()),
+                    SqlSessionFailureReason.REVISION_CONFLICT);
+
+            // Meta retained acceptance replays the original query identity without executing again.
+            var replay = fixture.provider.accept(queryId,
+                    "SET 'schema' = 'analytics'", session, request, 600_000L, anchor);
+            assertThat(replay.newExecution()).isFalse();
+            assertThat(replay.acceptance().receipt().queryId()).isEqualTo(queryId);
+            assertThat(replay.acceptance().requestFingerprint()).isEqualTo(request.requestFingerprint());
+            assertThatThrownBy(() -> fixture.provider.accept(queryId,
+                    "SET 'schema' = 'other'", session, request, 600_000L, anchor))
+                    .isInstanceOf(IdempotencyConflictException.class);
+
+            // A restart loses the local projection while the session head has advanced;
+            // the retained Meta acceptance still replays the original query identity.
+            var retained = fixture.provider.replayRetained(session, request, "SET 'schema' = 'analytics'");
+            assertThat(retained).isPresent();
+            assertThat(retained.orElseThrow().receipt().queryId()).isEqualTo(queryId);
+            assertThat(retained.orElseThrow().requestFingerprint()).isEqualTo(request.requestFingerprint());
+            assertThatThrownBy(() -> fixture.provider.replayRetained(session, request, "SET 'schema' = 'other'"))
+                    .isInstanceOf(IdempotencyConflictException.class);
+            assertThat(fixture.provider.replayRetained(session,
+                    new QueryAcceptanceRequest(PRINCIPAL, Sha256Digests.sha256Hex("absent-key"),
+                            request.requestFingerprint(), null, true),
+                    "SET 'schema' = 'analytics'")).isEmpty();
+        }
+    }
+
+    @Test
+    void failedReadbackRetainsExactAcknowledgmentAndReplayCannotUploadAgain() throws Exception {
+        try (var fixture = new Fixture()) {
+            var opened = fixture.openSession();
+            var queryId = UUID.randomUUID().toString();
+            var anchor = fixture.registerAnchor(queryId);
+            String sql = "SET 'schema' = 'analytics'";
+            var session = fixture.session(queryId, opened, opened.properties(), sql);
+            var request = fixture.acceptanceRequest(session, "readback-key");
+            fixture.objects.failOpen = true;
+            assertThatThrownBy(() -> fixture.provider.accept(queryId, sql, session, request, 600_000L, anchor))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasRootCauseMessage("fixture readback failed");
+            var journal = fixture.state.journal(queryId);
+            assertThat(journal.phase).isEqualTo("ACKNOWLEDGED");
+            assertThat(journal.acknowledged.version()).isEqualTo("journal-v1");
+            assertThat(journal.accepted).isFalse();
+            assertThat(journal.acknowledgedReads).isEqualTo(1);
+            assertThat(fixture.objects.readBudget).isPositive();
+            fixture.objects.failOpen = false;
+            assertSqlSessionFailure(() -> fixture.provider.accept(queryId, sql, session, request, 600_000L, anchor),
+                    SqlSessionFailureReason.UNAVAILABLE);
+            assertThat(fixture.objects.puts.get()).isEqualTo(1);
+            assertThat(journal.phase).isEqualTo("ACKNOWLEDGED");
+        }
+    }
+
+    @Test
+    void losingForegroundDuringPutStillAcknowledgesWithoutReadback() throws Exception {
+        try (var fixture = new Fixture()) {
+            var opened = fixture.openSession();
+            var queryId = UUID.randomUUID().toString();
+            var anchor = fixture.registerAnchor(queryId);
+            String sql = "SET 'schema' = 'analytics'";
+            var session = fixture.session(queryId, opened, opened.properties(), sql);
+            fixture.objects.loseForegroundOnPut = true;
+            assertAcceptedDenied(fixture, queryId, session, anchor, sql);
+            var journal = fixture.state.journal(queryId);
+            assertThat(journal.phase).isEqualTo("ACKNOWLEDGED");
+            assertThat(journal.acknowledged.version()).isEqualTo("journal-v1");
+            assertThat(journal.accepted).isFalse();
+            assertThat(journal.acknowledgedReads).isZero();
+            assertThat(fixture.objects.statBudget).isNull();
+            assertThat(fixture.objects.puts.get()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void acknowledgedSelectionMustMatchOriginalVersionAndRevisionBeforeIo() throws Exception {
+        try (var fixture = new Fixture()) {
+            for (boolean changeVersion : List.of(true, false)) {
+                fixture.state.changedVersion = changeVersion;
+                fixture.state.changedRevision = !changeVersion;
+                var opened = fixture.openSession();
+                var queryId = UUID.randomUUID().toString();
+                var anchor = fixture.registerAnchor(queryId);
+                String sql = "SET 'schema' = 'analytics'";
+                var session = fixture.session(queryId, opened, opened.properties(), sql);
+                var request = fixture.acceptanceRequest(session, "different-" + queryId);
+                assertThatThrownBy(() -> fixture.provider.accept(queryId, sql, session, request, 600_000L, anchor))
+                        .isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("ACK does not match");
+                var journal = fixture.state.journal(queryId);
+                assertThat(journal.phase).isEqualTo("ACKNOWLEDGED");
+                assertThat(journal.acknowledgedReads).isEqualTo(1);
+                assertThat(fixture.objects.statBudget).isNull();
+                assertThat(fixture.objects.readBudget).isNull();
+            }
+            assertThat(fixture.objects.puts.get()).isEqualTo(2);
+        }
+    }
+
+    @Test
+    void metaSqlSessionSetFailsClosedForEachMissingPrerequisite() throws Exception {
+        // Missing coordinator enrollment.
+        try (var fixture = new Fixture()) {
+            var opened = fixture.openSession();
+            var queryId = UUID.randomUUID().toString();
+            var anchor = fixture.registerAnchor(queryId);
+            fixture.state.coordinatorEnrolled = false;
+            var session = fixture.session(queryId, opened, opened.properties(), "SET 'schema' = 'analytics'");
+            assertAcceptedDenied(fixture, queryId, session, anchor, "SET 'schema' = 'analytics'");
+            assertThat(fixture.state.journal(queryId)).isNull();
+        }
+        // Missing Coordinator membership Ready lease.
+        try (var fixture = new Fixture()) {
+            var opened = fixture.openSession();
+            var queryId = UUID.randomUUID().toString();
+            var anchor = fixture.registerAnchor(queryId);
+            fixture.state.membershipReady = false;
+            var session = fixture.session(queryId, opened, opened.properties(), "SET 'schema' = 'analytics'");
+            assertAcceptedDenied(fixture, queryId, session, anchor, "SET 'schema' = 'analytics'");
+            assertThat(fixture.state.journal(queryId)).isNull();
+        }
+        // Missing dedicated AuthenticationIssuer enrollment/channel authority.
+        try (var fixture = new Fixture()) {
+            var opened = fixture.openSession();
+            var queryId = UUID.randomUUID().toString();
+            var anchor = fixture.registerAnchor(queryId);
+            fixture.state.issuerEnrolled = false;
+            var session = fixture.session(queryId, opened, opened.properties(), "SET 'schema' = 'analytics'");
+            assertAcceptedDenied(fixture, queryId, session, anchor, "SET 'schema' = 'analytics'");
+        }
+        // Missing execution anchor.
+        try (var fixture = new Fixture()) {
+            var opened = fixture.openSession();
+            var queryId = UUID.randomUUID().toString();
+            var anchor = new ExecutionAnchor(queryId, COORDINATOR_ID, INCARNATION, 7L,
+                    Instant.now().minusSeconds(1), Instant.now().plusSeconds(60));
+            fixture.state.anchors.remove(queryId);
+            var session = fixture.session(queryId, opened, opened.properties(), "SET 'schema' = 'analytics'");
+            assertAcceptedDenied(fixture, queryId, session, anchor, "SET 'schema' = 'analytics'");
+            assertSqlSessionFailure(() -> fixture.store.set(session,
+                    new SqlSessionState.Mutation(queryId, opened.selection(), "schema", "analytics")),
+                    SqlSessionFailureReason.UNAVAILABLE);
+        }
+        // Missing SourceAuthority FreezeQuery admission.
+        try (var fixture = new Fixture()) {
+            var opened = fixture.openSession();
+            var queryId = UUID.randomUUID().toString();
+            var anchor = fixture.registerAnchor(queryId);
+            fixture.state.denyFreeze = true;
+            var session = fixture.session(queryId, opened, opened.properties(), "SET 'schema' = 'analytics'");
+            assertAcceptedDenied(fixture, queryId, session, anchor, "SET 'schema' = 'analytics'");
+            assertThat(fixture.state.journal(queryId)).isNull();
+        }
+        // Missing QueryJournal accepted record: Freeze succeeds, SET still denies.
+        try (var fixture = new Fixture()) {
+            var opened = fixture.openSession();
+            var queryId = UUID.randomUUID().toString();
+            fixture.registerAnchor(queryId);
+            var session = fixture.session(queryId, opened, opened.properties(), "SET 'schema' = 'analytics'");
+            assertSqlSessionFailure(() -> fixture.store.set(session,
+                    new SqlSessionState.Mutation(queryId, opened.selection(), "schema", "analytics")),
+                    SqlSessionFailureReason.UNAVAILABLE);
+            assertThat(fixture.state.admissions).containsKey(queryId);
+            assertThat(fixture.state.journal(queryId)).isNull();
+        }
+        // Missing dedicated QueryJournalProvider enrollment.
+        try (var fixture = new Fixture()) {
+            var opened = fixture.openSession();
+            var queryId = UUID.randomUUID().toString();
+            var anchor = fixture.registerAnchor(queryId);
+            fixture.state.providerEnrolled = false;
+            var session = fixture.session(queryId, opened, opened.properties(), "SET 'schema' = 'analytics'");
+            assertAcceptedDenied(fixture, queryId, session, anchor, "SET 'schema' = 'analytics'");
+        }
+        // Missing provisioned execution-owner budget/journal provider policy qualification.
+        try (var fixture = new Fixture()) {
+            var opened = fixture.openSession();
+            var queryId = UUID.randomUUID().toString();
+            var anchor = fixture.registerAnchor(queryId);
+            fixture.state.budgetProvisioned = false;
+            var session = fixture.session(queryId, opened, opened.properties(), "SET 'schema' = 'analytics'");
+            assertAcceptedDenied(fixture, queryId, session, anchor, "SET 'schema' = 'analytics'");
+        }
+        // Qualified policy differs from configured storage route.
+        try (var fixture = new Fixture()) {
+            var opened = fixture.openSession();
+            var queryId = UUID.randomUUID().toString();
+            var anchor = fixture.registerAnchor(queryId);
+            fixture.state.policyScopeOverride = "99".repeat(32);
+            var session = fixture.session(queryId, opened, opened.properties(), "SET 'schema' = 'analytics'");
+            assertThatThrownBy(() -> fixture.provider.accept(queryId, "SET 'schema' = 'analytics'",
+                    session, fixture.acceptanceRequest(session, "policy-key"), 600_000L, anchor))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("provider policy differs");
+            assertThat(fixture.objects.puts.get()).isZero();
+            assertThat(fixture.state.journal(queryId).accepted).isFalse();
+        }
+        // Missing active tenant membership.
+        try (var fixture = new Fixture()) {
+            var opened = fixture.openSession();
+            var queryId = UUID.randomUUID().toString();
+            var anchor = fixture.registerAnchor(queryId);
+            fixture.state.tenantActive = false;
+            var session = fixture.session(queryId, opened, opened.properties(), "SET 'schema' = 'analytics'");
+            assertAcceptedDenied(fixture, queryId, session, anchor, "SET 'schema' = 'analytics'");
+        }
+        // Missing durable object write path fails closed before ACK/commit.
+        try (var fixture = new Fixture()) {
+            var opened = fixture.openSession();
+            var queryId = UUID.randomUUID().toString();
+            var anchor = fixture.registerAnchor(queryId);
+            fixture.objects.failPut = true;
+            var session = fixture.session(queryId, opened, opened.properties(), "SET 'schema' = 'analytics'");
+            assertThatThrownBy(() -> fixture.provider.accept(queryId, "SET 'schema' = 'analytics'",
+                    session, fixture.acceptanceRequest(session, "io-key"), 600_000L, anchor))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("provider I/O");
+            assertThat(fixture.state.journal(queryId).accepted).isFalse();
+            assertSqlSessionFailure(() -> fixture.store.set(session,
+                    new SqlSessionState.Mutation(queryId, opened.selection(), "schema", "analytics")),
+                    SqlSessionFailureReason.UNAVAILABLE);
+        }
+    }
+
+    private static void assertAcceptedDenied(Fixture fixture, String queryId, QuerySession session,
+            ExecutionAnchor anchor, String sql) {
+        assertThatThrownBy(() -> fixture.provider.accept(queryId, sql, session,
+                fixture.acceptanceRequest(session, "key-" + queryId), 600_000L, anchor))
+                .isInstanceOf(SqlSessionException.class)
+                .extracting(failure -> ((SqlSessionException) failure).reason())
+                .isEqualTo(SqlSessionFailureReason.UNAVAILABLE);
+    }
+
+    private static SqlSessionState.Owner owner() {
+        return new SqlSessionState.Owner(TENANT, PRINCIPAL);
+    }
+
+    private static void assertSqlSessionFailure(org.assertj.core.api.ThrowableAssert.ThrowingCallable call,
+            SqlSessionFailureReason reason) {
+        assertThatThrownBy(call).isInstanceOf(SqlSessionException.class)
+                .extracting(failure -> ((SqlSessionException) failure).reason()).isEqualTo(reason);
+    }
+
+    private static AnchorInstant at(Instant instant) {
+        return AnchorInstant.newBuilder().setEpochSecond(instant.getEpochSecond())
+                .setNano(instant.getNano()).build();
+    }
+
+    private static RaftLogId log(long index) {
+        return RaftLogId.newBuilder().setTerm(1).setNodeId(0).setIndex(index).build();
+    }
+
+    private static ByteString bytes(byte[] value) { return ByteString.copyFrom(value); }
+    private static ByteString hexBytes(String hex) { return ByteString.copyFrom(HexFormat.of().parseHex(hex)); }
+    private static String hex(byte[] value) { return HexFormat.of().formatHex(value); }
+    private static byte[] uuidBytes(UUID id) {
+        return ByteBuffer.allocate(16).putLong(id.getMostSignificantBits())
+                .putLong(id.getLeastSignificantBits()).array();
+    }
+    private static UUID uuid(byte[] value) {
+        var buffer = ByteBuffer.wrap(value);
+        return new UUID(buffer.getLong(), buffer.getLong());
+    }
+    private static byte[] fixed(int tag) { byte[] v = new byte[32]; Arrays.fill(v, (byte) tag); return v; }
+    private static String leafHex(Path pem) throws Exception {
+        try (var in = Files.newInputStream(pem)) {
+            return Sha256Digests.sha256Hex(CertificateFactory.getInstance("X.509")
+                    .generateCertificate(in).getEncoded());
+        }
+    }
+
+    private final class Fixture implements AutoCloseable {
+        final TestTlsAuthority authority;
+        final TestTlsAuthority.Identity serverId;
+        final TestTlsAuthority.Identity coordinatorId;
+        final TestTlsAuthority.Identity issuerId;
+        final TestTlsAuthority.Identity providerId;
+        final State state;
+        final Server server;
+        final MetaClient coordinatorClient;
+        final MetaClient issuerClient;
+        final MetaClient providerClient;
+        final ObjectLocation location;
+        final MemoryObjects objects = new MemoryObjects();
+        final MetaRoute sourceRoute;
+        final MetaRoute executionRoute;
+        final CoordinatorMetaSqlSessionAdmission admission;
+        final MetaSqlSessionStore store;
+        final CoordinatorMetaQueryJournalAcceptedAssignments provider;
+
+        Fixture() throws Exception {
+            authority = new TestTlsAuthority(temporary);
+            var serverIdentity = authority.issue("meta", "localhost", false);
+            var coordinator = authority.issue("coordinator", "localhost", false);
+            var issuerIdentity = authority.issue("authentication-issuer", "localhost", false);
+            var providerIdentity = authority.issue("query-journal-provider", "localhost", false);
+            serverId = serverIdentity;
+            coordinatorId = coordinator;
+            issuerId = issuerIdentity;
+            providerId = providerIdentity;
+            sourceRoute = new MetaRoute(CLUSTER, GROUP, SOURCE_SCOPE, 1, 1, 1);
+            executionRoute = new MetaRoute(CLUSTER, GROUP, EXECUTION_SCOPE, 1, 1, 1);
+            location = ObjectLocation.forRoot("query-journal", StorageType.S3,
+                    "s3://bucket/private/query-journal", "https://storage.invalid", "region",
+                    Map.of(), Map.of());
+            state = new State(leafHex(coordinator.certificateChain()),
+                    leafHex(issuerIdentity.certificateChain()), leafHex(providerIdentity.certificateChain()),
+                    location, sourceRoute, executionRoute);
+            var ssl = GrpcSslContexts.forServer(serverIdentity.certificateChain().toFile(),
+                    serverIdentity.privateKey().toFile()).trustManager(authority.root().toFile())
+                    .clientAuth(ClientAuth.REQUIRE).build();
+            server = NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
+                    .sslContext(ssl)
+                    .intercept(new LeafInterceptor())
+                    .addService(new SourceService(state))
+                    .addService(new JournalService(state))
+                    .build().start();
+            String serverPin = leafHex(serverIdentity.certificateChain());
+            coordinatorClient = new MetaClient(new MetaClientConfig("localhost", server.getPort(), CLUSTER,
+                    GROUP, authority.root(), coordinator.certificateChain(), coordinator.privateKey(), serverPin));
+            issuerClient = new MetaClient(new MetaClientConfig("localhost", server.getPort(), CLUSTER,
+                    GROUP, authority.root(), issuerIdentity.certificateChain(), issuerIdentity.privateKey(),
+                    serverPin));
+            providerClient = new MetaClient(new MetaClientConfig("localhost", server.getPort(), CLUSTER,
+                    GROUP, authority.root(), providerIdentity.certificateChain(), providerIdentity.privateKey(),
+                    serverPin));
+            var process = new CoordinatorMetaSqlSessionAdmission.ProcessAuthority() {
+                @Override public CoordinatorProcessFence currentProcessFence() {
+                    return CoordinatorProcessFence.newBuilder().setIdentity(CoordinatorProcessIdentity.newBuilder()
+                            .setCoordinatorId(COORDINATOR_ID).setIncarnation(INCARNATION))
+                            .setGeneration(1).setToken(1).build();
+                }
+                @Override public CurrentCoordinatorEnrollment readEnrollment(Instant deadline) {
+                    if (!state.coordinatorEnrolled) {
+                        return CurrentCoordinatorEnrollment.getDefaultInstance();
+                    }
+                    return CurrentCoordinatorEnrollment.newBuilder()
+                            .setRoute(state.wire(sourceRoute))
+                            .setIdentity(CoordinatorProcessIdentity.newBuilder()
+                                    .setCoordinatorId(COORDINATOR_ID).setIncarnation(INCARNATION))
+                            .setCertificateSha256(hexBytes(state.coordinatorLeaf))
+                            .setEnrollmentRevision(state.coordinatorEnrollmentRevision)
+                            .setRootApplied(log(100))
+                            .setObservedAt(at(Instant.now().minusMillis(10))).build();
+                }
+            };
+            var issuer = issuerClient.sourceIssuerAuthority(sourceRoute);
+            admission = new CoordinatorMetaSqlSessionAdmission(process,
+                    id -> Optional.ofNullable(state.anchors.get(id)),
+                    CoordinatorMetaSqlSessionAdmission.issuerClient(issuer));
+            store = new MetaSqlSessionStore(issuer, ignored -> Optional.empty(), admission);
+            provider = new CoordinatorMetaQueryJournalAcceptedAssignments(
+                    new CoordinatorMetaQueryJournalAcceptedAssignments.Authorities(process, objects::requireLive,
+                            sourceRoute, issuer, coordinatorClient.queryJournalAuthority(executionRoute),
+                            issuerClient.queryJournalAuthority(executionRoute),
+                            providerClient.queryJournalAuthority(executionRoute)),
+                    location, objects, Duration.ofSeconds(5));
+        }
+
+        SqlSessionState openSession() {
+            return store.openOrReplay(owner(), new SqlSessionState.Open(
+                    Sha256Digests.sha256Hex("open-" + UUID.randomUUID()),
+                    Map.of("catalog", "lake", "schema", "sales"), 300_000L));
+        }
+
+        ExecutionAnchor registerAnchor(String queryId) {
+            var anchor = new ExecutionAnchor(queryId, COORDINATOR_ID, INCARNATION, 7L,
+                    Instant.now().minusSeconds(1), Instant.now().plusSeconds(120));
+            state.anchors.put(queryId, anchor);
+            return anchor;
+        }
+
+        QuerySession session(String queryId, SqlSessionState stateValue, Map<String, String> effective,
+                String sql) {
+            String raw = Sha256Digests.sha256Hex("raw-" + queryId + "-" + sql);
+            String scoped = Sha256Digests.sha256Hex("pangrova-sql-session-v1\0" + TENANT + "\0"
+                    + stateValue.selection().sessionId() + "\0" + stateValue.selection().revision() + "\0" + raw);
+            var admitted = new SqlSessionAdmission(queryId, stateValue, effective, Optional.empty(), raw, scoped);
+            return new QuerySession(queryId, effective,
+                    new UserIdentity(PRINCIPAL, Set.of(), Map.of(), Instant.now()), TENANT, Optional.empty(),
+                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(Map.of(), Map.of(), Map.of()), Map.of(), false,
+                    OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.of(admitted));
+        }
+
+        QueryAcceptanceRequest acceptanceRequest(QuerySession session, String key) {
+            var admitted = session.sqlSessionAdmission().orElseThrow();
+            return new QueryAcceptanceRequest(PRINCIPAL, Sha256Digests.sha256Hex(key),
+                    admitted.scopedRequestFingerprint(), null, true);
+        }
+
+        @Override public void close() throws Exception {
+            coordinatorClient.close();
+            issuerClient.close();
+            providerClient.close();
+            server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            authority.close();
+        }
+    }
+
+    private static final class LeafInterceptor implements ServerInterceptor {
+        @Override public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
+                Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+            String leaf = "";
+            SSLSession session = call.getAttributes().get(Grpc.TRANSPORT_ATTR_SSL_SESSION);
+            try {
+                Certificate peer = session == null ? null : session.getPeerCertificates()[0];
+                if (peer != null) leaf = Sha256Digests.sha256Hex(peer.getEncoded());
+            } catch (Exception ignored) {
+                leaf = "invalid";
+            }
+            return Contexts.interceptCall(Context.current().withValue(CLIENT_LEAF, leaf), call, headers, next);
+        }
+    }
+
+    private static final class State {
+        final String coordinatorLeaf;
+        final String issuerLeaf;
+        final String providerLeaf;
+        final ObjectLocation location;
+        final MetaRoute sourceRoute;
+        final MetaRoute executionRoute;
+        final AtomicLong applied = new AtomicLong(100);
+        final AtomicLong revision = new AtomicLong(100);
+        volatile boolean coordinatorEnrolled = true;
+        volatile long coordinatorEnrollmentRevision = 4L;
+        volatile boolean issuerEnrolled = true;
+        volatile long issuerEnrollmentRevision = 7L;
+        volatile boolean providerEnrolled = true;
+        volatile long providerEnrollmentRevision = 9L;
+        volatile boolean membershipReady = true;
+        volatile boolean budgetProvisioned = true;
+        volatile boolean journalPolicyQualified = true;
+        volatile boolean tenantActive = true;
+        volatile boolean denyFreeze;
+        volatile String policyScopeOverride;
+        volatile boolean changedVersion;
+        volatile boolean changedRevision;
+        final Map<String, ExecutionAnchor> anchors = new ConcurrentHashMap<>();
+        final Map<UUID, SessionRecord> sessions = new ConcurrentHashMap<>();
+        final Map<String, SessionRecord> openReceipts = new ConcurrentHashMap<>();
+        final Map<String, SessionRecord> assignmentReceipts = new ConcurrentHashMap<>();
+        final Map<String, FreezeRecord> admissions = new ConcurrentHashMap<>();
+        final Map<String, JournalState> journals = new ConcurrentHashMap<>();
+        final Map<String, String> idempotency = new ConcurrentHashMap<>();
+
+        State(String coordinatorLeaf, String issuerLeaf, String providerLeaf, ObjectLocation location,
+                MetaRoute sourceRoute, MetaRoute executionRoute) {
+            this.coordinatorLeaf = coordinatorLeaf;
+            this.issuerLeaf = issuerLeaf;
+            this.providerLeaf = providerLeaf;
+            this.location = location;
+            this.sourceRoute = sourceRoute;
+            this.executionRoute = executionRoute;
+        }
+
+        JournalState journal(String queryId) { return journals.get(queryId); }
+        ReadRoute wire(MetaRoute route) {
+            return ReadRoute.newBuilder().setClusterIncarnation(bytes(route.clusterIncarnation()))
+                    .setGroupId(bytes(route.groupId())).setScopeId(bytes(route.scopeId()))
+                    .setOwnerEpoch(route.ownerEpoch()).setDirectoryRevision(route.directoryRevision())
+                    .setAuthorityEpoch(route.authorityEpoch()).build();
+        }
+        ReadRoute rootRoute(ReadRoute route) { return route.toBuilder().setScopeId(bytes(ROOT_SCOPE)).build(); }
+        CurrentSourceActorObservation issuerActor(ReadRoute route) {
+            Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+            return CurrentSourceActorObservation.newBuilder().setRoute(route).setRootRoute(rootRoute(route))
+                    .setRegistryRoute(route).setApplied(log(100))
+                    .setObservedAt(at(now.minusMillis(10))).setExpiresAt(at(now.plusSeconds(2)))
+                    .setRole(RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER)
+                    .setCertificateSha256(hexBytes(issuerLeaf))
+                    .setEnrollmentRevision(issuerEnrollmentRevision)
+                    .setEnrollmentSha256(bytes(fixed(0x11)))
+                    .setPermanentProcessSha256(bytes(fixed(0x22))).build();
+        }
+        CurrentSourceActorObservation providerActor(ReadRoute route) {
+            Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+            return CurrentSourceActorObservation.newBuilder().setRoute(route).setRootRoute(rootRoute(route))
+                    .setRegistryRoute(route).setApplied(log(100))
+                    .setObservedAt(at(now.minusMillis(10))).setExpiresAt(at(now.plusSeconds(2)))
+                    .setRole(RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_QUERY_JOURNAL_PROVIDER)
+                    .setCertificateSha256(hexBytes(providerLeaf))
+                    .setEnrollmentRevision(providerEnrollmentRevision)
+                    .setEnrollmentSha256(bytes(fixed(0x33)))
+                    .setPermanentProcessSha256(bytes(fixed(0x44))).build();
+        }
+        long nextApplied() { return applied.incrementAndGet(); }
+        long nextRevision() { return revision.incrementAndGet(); }
+        QueryJournalProviderPolicyObservation policy() {
+            String scope = policyScopeOverride == null ? location.revisionScopeSha256() : policyScopeOverride;
+            return QueryJournalProviderPolicyObservation.newBuilder()
+                    .setProvider(RootScopeArchivePolicy.Provider.S3)
+                    .setProviderScopeSha256(hexBytes(scope))
+                    .setExactKeyPrefix(location.baseKey())
+                    .setSignerSha256(bytes(fixed(0x55)))
+                    .setMaximumEventBytes(65_536)
+                    .setProviderPolicySha256(bytes(fixed(0x66)))
+                    .setProviderAcceptanceSha256(bytes(fixed(0x77))).build();
+        }
+    }
+
+    private record SessionRecord(UUID id, long revision, Instant expiresAt, long lifetimeMillis,
+            List<SourceSqlProperty> properties, boolean closed, String openKeyHex, String tenant,
+            String principal) {
+        SessionRecord with(long nextRevision, List<SourceSqlProperty> nextProperties, boolean nextClosed) {
+            return new SessionRecord(id, nextRevision, expiresAt, lifetimeMillis, nextProperties,
+                    nextClosed, openKeyHex, tenant, principal);
+        }
+    }
+
+    private record FreezeRecord(String query, String tenant, String principal, UUID session, long revision,
+            String rawFingerprint, String scopedFingerprint, String admissionSha, Instant admittedAt,
+            Instant expiresAt, List<SourceIssuerIntentCodec.Property> properties) {}
+
+    private record ObjectRefData(int provider, String scopeHex, String objectKey, String version,
+            long size, String contentSha) {}
+
+    private record DraftRecord(String executionId, String ownerId, String ownerIncarnation, long fence,
+            String coordinatorCert, long coordinatorRevision, String tenant, String principal,
+            String idempotencySha, String requestFingerprint, String admissionSha,
+            Optional<String> assignmentStatementSha, boolean explicitKey, long retentionMillis,
+            UUID eventId, long timestampMillis, String acceptanceSha, int provider, String scopeHex,
+            String objectKey, long size, String contentSha, String draftSha, byte[] reserveBody,
+            byte[] targetBytes) {
+        List<SourceSqlProperty> sourceProperties() { return List.of(); }
+    }
+
+    private static final class JournalState {
+        final DraftRecord draft;
+        String phase = "RESERVED";
+        String startSha;
+        AnchorInstant startDeadline;
+        long acknowledgedRevision;
+        int acknowledgedReads;
+        ObjectRefData acknowledged;
+        boolean accepted;
+        JournalState(DraftRecord draft) { this.draft = draft; }
+        DraftRecord draft() { return draft; }
+    }
+
+    private static final class ByteReader {
+        private final byte[] data;
+        private int offset;
+        ByteReader(byte[] data) { this.data = data; }
+        int u8() { return data[offset++] & 0xff; }
+        long i64() {
+            long value = ByteBuffer.wrap(data, offset, 8).getLong();
+            offset += 8;
+            return value;
+        }
+        byte[] bytes(int count) {
+            if (count < 0 || offset + count > data.length) throw new IllegalArgumentException("truncated");
+            byte[] value = Arrays.copyOfRange(data, offset, offset + count);
+            offset += count;
+            return value;
+        }
+        String text() { return new String(bytes(shortValue()), StandardCharsets.UTF_8); }
+        int shortValue() {
+            int value = ((data[offset] & 0xff) << 8) | (data[offset + 1] & 0xff);
+            offset += 2;
+            return value;
+        }
+        int remaining() { return data.length - offset; }
+        byte[] rest() { return bytes(remaining()); }
+    }
+
+    private static final class SourceService extends SourceAuthorityServiceGrpc.SourceAuthorityServiceImplBase {
+        private final State state;
+        SourceService(State state) { this.state = state; }
+
+        private boolean issuerCall() { return state.issuerLeaf.equals(CLIENT_LEAF.get()) && state.issuerEnrolled; }
+
+        @Override public void readCurrentSourceActor(ReadCurrentSourceActorRequest request,
+                StreamObserver<ReadCurrentSourceActorResponse> out) {
+            if (!issuerCall() || request.getExpectedRole()
+                    != RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER) {
+                out.onNext(ReadCurrentSourceActorResponse.getDefaultInstance());
+                out.onCompleted();
+                return;
+            }
+            out.onNext(ReadCurrentSourceActorResponse.newBuilder()
+                    .setObservation(state.issuerActor(request.getRoute())).build());
+            out.onCompleted();
+        }
+
+        @Override public void mutateSourceAuthority(SourceAuthorityMutationRequest request,
+                StreamObserver<SourceAuthorityMutationResponse> out) {
+            try {
+                if (!issuerCall()) { unavailable(out, SourceAuthorityUnavailable.Reason.PERMISSION_DENIED); return; }
+                var result = switch (request.getActionCase()) {
+                    case SESSION -> sessionMutation(request);
+                    case FREEZE_QUERY -> freezeMutation(request);
+                    default -> SourceAuthorityMutationResponse.newBuilder().setUnavailable(
+                            SourceAuthorityUnavailable.newBuilder()
+                                    .setReason(SourceAuthorityUnavailable.Reason.UNSUPPORTED)).build();
+                };
+                out.onNext(result);
+            } catch (RuntimeException failure) {
+                out.onNext(SourceAuthorityMutationResponse.newBuilder().setUnavailable(
+                        SourceAuthorityUnavailable.newBuilder()
+                                .setReason(SourceAuthorityUnavailable.Reason.UNAVAILABLE)).build());
+            }
+            out.onCompleted();
+        }
+
+        private SourceAuthorityMutationResponse sessionMutation(SourceAuthorityMutationRequest request) {
+            byte[] body = request.getSession().getCanonicalOriginalBody().toByteArray();
+            if (body.length == 0) return unavailableReason(SourceAuthorityUnavailable.Reason.UNAVAILABLE);
+            ByteReader reader = new ByteReader(body);
+            String tenant = reader.text();
+            String principal = reader.text();
+            byte[] cert = reader.bytes(32);
+            long certRevision = reader.i64();
+            int action = reader.u8();
+            if (!state.tenantActive || !Arrays.equals(cert, hexBytes(state.issuerLeaf).toByteArray())
+                    || certRevision != state.issuerEnrollmentRevision) {
+                return unavailableReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+            }
+            long revision = state.nextRevision();
+            Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+            if (action == 1) {
+                UUID sessionId = uuid(reader.bytes(16));
+                byte[] key = reader.bytes(32);
+                String keyHex = hex(key);
+                List<SourceSqlProperty> properties = readProperties(reader);
+                long lifetime = reader.i64();
+                var existing = state.openReceipts.get(keyHex);
+                if (existing != null) {
+                    if (!existing.properties().equals(properties)) {
+                        return unavailableReason(SourceAuthorityUnavailable.Reason.CONFLICT);
+                    }
+                    return sessionReceipt(request, revision, existing);
+                }
+                var record = new SessionRecord(sessionId, 0L, now.plusMillis(lifetime), lifetime,
+                        properties, false, keyHex, tenant, principal);
+                state.sessions.put(sessionId, record);
+                state.openReceipts.put(keyHex, record);
+                return sessionReceipt(request, revision, record);
+            }
+            if (action == 2) {
+                UUID sessionId = uuid(reader.bytes(16));
+                long expectedRevision = reader.i64();
+                byte[] operation = reader.bytes(reader.shortValue());
+                String executionId = reader.text();
+                String ownerId = reader.text();
+                String ownerIncarnation = reader.text();
+                long fence = reader.i64();
+                byte[] coordinatorCert = reader.bytes(32);
+                long coordinatorRevision = reader.i64();
+                int propertyTag = reader.u8();
+                String value = reader.text();
+                var current = state.sessions.get(sessionId);
+                if (current == null || current.closed() || current.revision() != expectedRevision) {
+                    return unavailableReason(SourceAuthorityUnavailable.Reason.CONFLICT);
+                }
+                if (!state.coordinatorEnrolled || !state.membershipReady || !state.budgetProvisioned
+                        || !state.journalPolicyQualified
+                        || !Arrays.equals(coordinatorCert, hexBytes(state.coordinatorLeaf).toByteArray())
+                        || coordinatorRevision != state.coordinatorEnrollmentRevision) {
+                    return unavailableReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+                }
+                var anchor = state.anchors.get(executionId);
+                if (anchor == null || !anchor.ownerId().equals(ownerId)
+                        || !anchor.ownerIncarnation().equals(ownerIncarnation)
+                        || anchor.fencingToken() != fence || !anchor.expiresAt().isAfter(now)) {
+                    return unavailableReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+                }
+                var freeze = state.admissions.get(executionId);
+                if (freeze == null || !freeze.tenant().equals(tenant) || !freeze.principal().equals(principal)
+                        || !freeze.session().equals(sessionId)
+                        || freeze.revision() != expectedRevision
+                        || now.isBefore(freeze.admittedAt()) || !now.isBefore(freeze.expiresAt())) {
+                    return unavailableReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+                }
+                var journal = state.journal(executionId);
+                if (journal == null || !journal.accepted) {
+                    return unavailableReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+                }
+                String operationText = new String(operation, StandardCharsets.UTF_8);
+                if (!journal.draft().executionId().equals(executionId)
+                        || !journal.draft().tenant().equals(tenant)
+                        || !journal.draft().principal().equals(principal)
+                        || !journal.draft().admissionSha().equals(freeze.admissionSha())
+                        || !journal.draft().requestFingerprint().equals(freeze.scopedFingerprint())
+                        || !state.idempotency.containsKey(principal + ":" + journal.draft().idempotencySha())) {
+                    return unavailableReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+                }
+                SourceIssuerIntentCodec.Property property = metaProperty(propertyTag, value);
+                String statement = SourceIssuerIntentCodec.assignmentStatementCommitment(
+                        freeze.admissionSha(), property);
+                if (!journal.draft().assignmentStatementSha().equals(Optional.of(statement))) {
+                    return unavailableReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+                }
+                var updated = current.with(expectedRevision + 1,
+                        mergeProperty(current.properties(), propertyTag, value), false);
+                state.sessions.put(sessionId, updated);
+                state.assignmentReceipts.put(sessionId + ":" + hex(operation), updated);
+                return sessionReceipt(request, revision, updated);
+            }
+            if (action == 3) {
+                UUID sessionId = uuid(reader.bytes(16));
+                var current = state.sessions.get(sessionId);
+                if (current == null) return unavailableReason(SourceAuthorityUnavailable.Reason.UNAVAILABLE);
+                var closed = current.with(current.revision(), current.properties(), true);
+                state.sessions.put(sessionId, closed);
+                return sessionReceipt(request, revision, closed);
+            }
+            return unavailableReason(SourceAuthorityUnavailable.Reason.UNSUPPORTED);
+        }
+
+        private SourceAuthorityMutationResponse freezeMutation(SourceAuthorityMutationRequest request) {
+            if (state.denyFreeze) return unavailableReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+            byte[] body = request.getFreezeQuery().getCanonicalOriginalBody().toByteArray();
+            ByteReader reader = new ByteReader(body);
+            String tenant = reader.text();
+            String principal = reader.text();
+            byte[] cert = reader.bytes(32);
+            long certRevision = reader.i64();
+            String query = reader.text();
+            UUID sessionId = uuid(reader.bytes(16));
+            long revision = reader.i64();
+            String rawFingerprint = hex(reader.bytes(32));
+            List<SourceSqlProperty> wireProperties = readProperties(reader);
+            if (reader.remaining() != 0) throw new IllegalArgumentException("trailing freeze body");
+            if (!state.tenantActive || !Arrays.equals(cert, hexBytes(state.issuerLeaf).toByteArray())
+                    || certRevision != state.issuerEnrollmentRevision) {
+                return unavailableReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+            }
+            var current = state.sessions.get(sessionId);
+            Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+            if (current == null || !current.tenant().equals(tenant) || !current.principal().equals(principal)) {
+                return unavailableReason(SourceAuthorityUnavailable.Reason.CONFLICT);
+            }
+            List<SourceIssuerIntentCodec.Property> properties = javaProperties(wireProperties);
+            var existing = state.admissions.get(query);
+            FreezeRecord admission;
+            if (existing != null) {
+                if (!existing.tenant().equals(tenant) || !existing.principal().equals(principal)
+                        || !existing.session().equals(sessionId) || existing.revision() != revision
+                        || !existing.rawFingerprint().equals(rawFingerprint)
+                        || !existing.properties().equals(properties)) {
+                    return unavailableReason(SourceAuthorityUnavailable.Reason.CONFLICT);
+                }
+                admission = existing;
+            } else {
+                if (current.closed() || current.revision() != revision
+                        || !sameProperties(current.properties(), wireProperties)) {
+                    return unavailableReason(SourceAuthorityUnavailable.Reason.CONFLICT);
+                }
+                Instant admittedAt = now.minusMillis(1).truncatedTo(ChronoUnit.MICROS);
+                Instant expiresAt = admittedAt.plusSeconds(60);
+                String scoped = Sha256Digests.sha256Hex("pangrova-sql-session-v1\0" + tenant + "\0"
+                        + sessionId + "\0" + revision + "\0" + rawFingerprint);
+                String sha = SourceIssuerIntentCodec.admissionCommitment(
+                        new SourceIssuerIntentCodec.Owner(tenant, principal), query, sessionId, revision,
+                        rawFingerprint, properties, admittedAt, expiresAt);
+                admission = new FreezeRecord(query, tenant, principal, sessionId, revision, rawFingerprint,
+                        scoped, sha, admittedAt, expiresAt, properties);
+                state.admissions.put(query, admission);
+            }
+            long receiptRevision = state.nextRevision();
+            var receipt = SourceAuthorityMutationReceipt.newBuilder()
+                    .setOperationId(request.getOperationId()).setIntentSha256(request.getIntentSha256())
+                    .setOriginalDeadline(request.getAbsoluteDeadline()).setAppliedRevision(receiptRevision)
+                    .setQueryFrozen(SourceQueryFrozenOutcome.newBuilder()
+                            .setAdmissionSha256(hexBytes(admission.admissionSha()))
+                            .setAdmittedAt(at(admission.admittedAt()))
+                            .setExpiresAt(at(admission.expiresAt()))).build();
+            return SourceAuthorityMutationResponse.newBuilder().setReceipt(receipt).build();
+        }
+
+        private static SourceAuthorityMutationResponse sessionReceipt(SourceAuthorityMutationRequest request,
+                long revision, SessionRecord record) {
+            var outcome = SourceSqlSessionOutcome.newBuilder().setSessionId(bytes(uuidBytes(record.id())))
+                    .setRevision(record.revision()).setExpiresAt(at(record.expiresAt()))
+                    .addAllProperties(record.properties()).setClosed(record.closed()).build();
+            var receipt = SourceAuthorityMutationReceipt.newBuilder()
+                    .setOperationId(request.getOperationId()).setIntentSha256(request.getIntentSha256())
+                    .setOriginalDeadline(request.getAbsoluteDeadline()).setAppliedRevision(revision)
+                    .setSqlSession(outcome).build();
+            return SourceAuthorityMutationResponse.newBuilder().setReceipt(receipt).build();
+        }
+
+        private static SourceAuthorityMutationResponse unavailableReason(SourceAuthorityUnavailable.Reason reason) {
+            return SourceAuthorityMutationResponse.newBuilder().setUnavailable(
+                    SourceAuthorityUnavailable.newBuilder().setReason(reason)).build();
+        }
+
+        private static void unavailable(StreamObserver<SourceAuthorityMutationResponse> out,
+                SourceAuthorityUnavailable.Reason reason) {
+            out.onNext(unavailableReason(reason));
+            out.onCompleted();
+        }
+
+        @Override public void readSourceSqlSession(ReadSourceSqlSessionRequest request,
+                StreamObserver<ReadSourceSqlSessionResponse> out) {
+            if (!issuerCall() || !state.tenantActive) {
+                out.onNext(ReadSourceSqlSessionResponse.newBuilder().setUnavailable(
+                        SourceAuthorityUnavailable.newBuilder()
+                                .setReason(SourceAuthorityUnavailable.Reason.UNAVAILABLE)).build());
+                out.onCompleted();
+                return;
+            }
+            Instant deadline = Instant.ofEpochSecond(request.getAbsoluteDeadline().getEpochSecond(),
+                    request.getAbsoluteDeadline().getNano());
+            Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+            Instant observed = now.minusMillis(10);
+            Instant cutExpires = deadline.isBefore(now.plusSeconds(2)) ? deadline : now.plusSeconds(2);
+            long applied = 100L;
+            long rowRevision = 50L;
+            switch (request.getPurposeCase()) {
+                case ACTIVE_HEAD -> {
+                    var record = state.sessions.get(uuid(request.getSessionId().toByteArray()));
+                    if (record == null || record.closed() || !record.tenant().equals(request.getTenant())
+                            || !record.principal().equals(request.getPrincipal())) {
+                        sessionUnavailable(out);
+                        return;
+                    }
+                    out.onNext(ReadSourceSqlSessionResponse.newBuilder().setObservation(
+                            observation(request, applied, rowRevision, observed, cutExpires, record)
+                                    .setActiveHead(SourceSqlSessionActiveHead.getDefaultInstance())).build());
+                }
+                case ASSIGNMENT_RECEIPT -> {
+                    var record = state.assignmentReceipts.get(uuid(request.getSessionId().toByteArray())
+                            + ":" + hex(request.getAssignmentReceipt().getOriginalOperationId().toByteArray()));
+                    if (record == null) { sessionUnavailable(out); return; }
+                    out.onNext(ReadSourceSqlSessionResponse.newBuilder().setObservation(
+                            observation(request, applied, rowRevision, observed, cutExpires, record)
+                                    .setAssignmentReceipt(request.getAssignmentReceipt())).build());
+                }
+                case OPEN_RECEIPT -> {
+                    String keyHex = hex(request.getOpenReceipt().getOriginalKeySha256().toByteArray());
+                    var record = state.openReceipts.get(keyHex);
+                    if (record == null) { sessionUnavailable(out); return; }
+                    if (record.lifetimeMillis() != request.getOpenReceipt().getOriginalLifetimeMs()
+                            || !record.properties().equals(request.getOpenReceipt().getOriginalPropertiesList())) {
+                        out.onNext(ReadSourceSqlSessionResponse.newBuilder().setRejected(
+                                SourceSqlSessionRejected.newBuilder().setReason(
+                                        SourceSqlSessionRejection
+                                                .SOURCE_SQL_SESSION_REJECTION_OPEN_CONFLICT)).build());
+                        out.onCompleted();
+                        return;
+                    }
+                    out.onNext(ReadSourceSqlSessionResponse.newBuilder().setObservation(
+                            observation(request, applied, rowRevision, observed, cutExpires, record)
+                                    .setOpenReceipt(request.getOpenReceipt())).build());
+                }
+                default -> sessionUnavailable(out);
+            }
+            out.onCompleted();
+        }
+
+        private static void sessionUnavailable(StreamObserver<ReadSourceSqlSessionResponse> out) {
+            out.onNext(ReadSourceSqlSessionResponse.newBuilder().setUnavailable(
+                    SourceAuthorityUnavailable.newBuilder()
+                            .setReason(SourceAuthorityUnavailable.Reason.UNAVAILABLE)).build());
+        }
+
+        private static SourceSqlSessionObservation.Builder observation(ReadSourceSqlSessionRequest request,
+                long applied, long rowRevision, Instant observed, Instant cutExpires, SessionRecord record) {
+            return SourceSqlSessionObservation.newBuilder()
+                    .setRoute(request.getRoute()).setApplied(log(applied))
+                    .setObservedAt(at(observed)).setObservationExpiresAt(at(cutExpires))
+                    .setTenant(request.getTenant()).setPrincipal(request.getPrincipal())
+                    .setSessionId(bytes(uuidBytes(record.id()))).setRevision(record.revision())
+                    .addAllProperties(record.properties()).setExpiresAt(at(record.expiresAt()))
+                    .setRowRevision(rowRevision);
+        }
+
+        private static List<SourceSqlProperty> readProperties(ByteReader reader) {
+            int count = reader.u8();
+            var values = new ArrayList<SourceSqlProperty>(count);
+            for (int i = 0; i < count; i++) values.add(readProperty(reader));
+            return List.copyOf(values);
+        }
+
+        private static SourceSqlProperty readProperty(ByteReader reader) {
+            int tag = reader.u8();
+            String value = reader.text();
+            return switch (tag) {
+                case 1 -> SourceSqlProperty.newBuilder().setCatalog(value).build();
+                case 2 -> SourceSqlProperty.newBuilder().setSchema(value).build();
+                case 3 -> SourceSqlProperty.newBuilder().setTimezone(value).build();
+                case 4 -> SourceSqlProperty.newBuilder().setLocale(value).build();
+                default -> throw new IllegalArgumentException("property tag " + tag);
+            };
+        }
+
+        private static SourceIssuerIntentCodec.Property metaProperty(int tag, String value) {
+            return new SourceIssuerIntentCodec.Property(switch (tag) {
+                case 1 -> SourceIssuerIntentCodec.PropertyName.CATALOG;
+                case 2 -> SourceIssuerIntentCodec.PropertyName.SCHEMA;
+                case 3 -> SourceIssuerIntentCodec.PropertyName.TIMEZONE;
+                case 4 -> SourceIssuerIntentCodec.PropertyName.LOCALE;
+                default -> throw new IllegalArgumentException("property tag " + tag);
+            }, value);
+        }
+
+        private static List<SourceIssuerIntentCodec.Property> javaProperties(List<SourceSqlProperty> values) {
+            var result = new ArrayList<SourceIssuerIntentCodec.Property>(values.size());
+            for (var value : values) {
+                switch (value.getValueCase()) {
+                    case CATALOG -> result.add(metaProperty(1, value.getCatalog()));
+                    case SCHEMA -> result.add(metaProperty(2, value.getSchema()));
+                    case TIMEZONE -> result.add(metaProperty(3, value.getTimezone()));
+                    case LOCALE -> result.add(metaProperty(4, value.getLocale()));
+                    default -> throw new IllegalArgumentException("missing property");
+                }
+            }
+            return List.copyOf(result);
+        }
+
+        private static boolean sameProperties(List<SourceSqlProperty> left, List<SourceSqlProperty> right) {
+            return left.equals(right);
+        }
+
+        private static List<SourceSqlProperty> mergeProperty(List<SourceSqlProperty> existing, int tag, String value) {
+            var map = new TreeMap<Integer, SourceSqlProperty>();
+            for (var property : existing) map.put(property.getValueCase().getNumber(), property);
+            SourceSqlProperty updated = switch (tag) {
+                case 1 -> SourceSqlProperty.newBuilder().setCatalog(value).build();
+                case 2 -> SourceSqlProperty.newBuilder().setSchema(value).build();
+                case 3 -> SourceSqlProperty.newBuilder().setTimezone(value).build();
+                case 4 -> SourceSqlProperty.newBuilder().setLocale(value).build();
+                default -> throw new IllegalArgumentException("property tag " + tag);
+            };
+            map.put(tag, updated);
+            return List.copyOf(map.values());
+        }
+    }
+
+    private static final class JournalService extends QueryJournalServiceGrpc.QueryJournalServiceImplBase {
+        private final State state;
+        JournalService(State state) { this.state = state; }
+
+        private boolean coordinatorCall() {
+            return state.coordinatorLeaf.equals(CLIENT_LEAF.get()) && state.coordinatorEnrolled;
+        }
+        private boolean providerCall() {
+            return state.providerLeaf.equals(CLIENT_LEAF.get()) && state.providerEnrolled;
+        }
+        private boolean issuerCall() {
+            return state.issuerLeaf.equals(CLIENT_LEAF.get()) && state.issuerEnrolled;
+        }
+
+        @Override public void readCurrentJournalProviderActor(ReadCurrentJournalProviderActorRequest request,
+                StreamObserver<ReadCurrentSourceActorResponse> out) {
+            if (!providerCall()) { out.onNext(ReadCurrentSourceActorResponse.getDefaultInstance()); out.onCompleted(); return; }
+            out.onNext(ReadCurrentSourceActorResponse.newBuilder()
+                    .setObservation(state.providerActor(request.getExecutionRoute())).build());
+            out.onCompleted();
+        }
+
+        @Override public void mutateQueryJournal(QueryJournalMutationRequest request,
+                StreamObserver<QueryJournalMutationResponse> out) {
+            try {
+                int action = actionTag(request);
+                boolean allowed = (action == 2 || action == 6) ? coordinatorCall() : providerCall();
+                if (!allowed || !state.budgetProvisioned || !state.journalPolicyQualified) {
+                    out.onNext(unavailable(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED));
+                    out.onCompleted();
+                    return;
+                }
+                var body = switch (request.getActionCase()) {
+                    case RESERVE -> request.getReserve().getCanonicalOriginalBody().toByteArray();
+                    case START -> request.getStart().getCanonicalOriginalBody().toByteArray();
+                    case ACK -> request.getAck().getCanonicalOriginalBody().toByteArray();
+                    case VERIFY -> request.getVerify().getCanonicalOriginalBody().toByteArray();
+                    case COMMIT -> request.getCommit().getCanonicalOriginalBody().toByteArray();
+                    default -> throw new IllegalArgumentException("unsupported journal action");
+                };
+                out.onNext(switch (action) {
+                    case 2 -> reserve(request, body);
+                    case 3 -> start(request, body);
+                    case 4 -> acknowledge(request, body);
+                    case 5 -> verify(request, body);
+                    case 6 -> commit(request, body);
+                    default -> throw new IllegalArgumentException("unsupported journal action");
+                });
+            } catch (RuntimeException failure) {
+                out.onNext(unavailable(SourceAuthorityUnavailable.Reason.UNAVAILABLE));
+            }
+            out.onCompleted();
+        }
+
+        private QueryJournalMutationResponse reserve(QueryJournalMutationRequest request, byte[] body) {
+            if (body.length == 0 || body[0] != 2) throw new IllegalArgumentException("reserve body");
+            var draft = decodeDraft(body);
+            if (!state.coordinatorEnrolled || !state.membershipReady || !state.budgetProvisioned
+                    || !state.journalPolicyQualified || !state.tenantActive) {
+                return unavailable(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+            }
+            if (!draft.coordinatorCert().equals(state.coordinatorLeaf)
+                    || draft.coordinatorRevision() != state.coordinatorEnrollmentRevision) {
+                return unavailable(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+            }
+            var anchor = state.anchors.get(draft.executionId());
+            var admission = state.admissions.get(draft.executionId());
+            Instant now = Instant.now();
+            if (anchor == null || !anchor.ownerId().equals(draft.ownerId())
+                    || !anchor.ownerIncarnation().equals(draft.ownerIncarnation())
+                    || anchor.fencingToken() != draft.fence() || !anchor.expiresAt().isAfter(now)
+                    || admission == null || !admission.tenant().equals(draft.tenant())
+                    || !admission.principal().equals(draft.principal())
+                    || !admission.admissionSha().equals(draft.admissionSha())
+                    || !admission.scopedFingerprint().equals(draft.requestFingerprint())
+                    || now.isBefore(admission.admittedAt()) || !now.isBefore(admission.expiresAt())) {
+                return unavailable(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+            }
+            String indexKey = draft.principal() + ":" + draft.idempotencySha();
+            var existing = state.journals.get(draft.executionId());
+            if (existing != null) {
+                if (existing.draft().draftSha().equals(draft.draftSha())) {
+                    return reply(request, existing.draft().executionId(), existing.draft().eventId(), 2, false);
+                }
+                return unavailable(SourceAuthorityUnavailable.Reason.CONFLICT);
+            }
+            if (state.idempotency.containsKey(indexKey)) {
+                return unavailable(SourceAuthorityUnavailable.Reason.CONFLICT);
+            }
+            state.journals.put(draft.executionId(), new JournalState(draft));
+            state.idempotency.put(indexKey, draft.executionId());
+            return reply(request, draft.executionId(), draft.eventId(), 2, false);
+        }
+
+        private org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget target(DraftRecord draft) {
+            StorageType provider = draft.provider() == 1 ? StorageType.S3 : StorageType.OSS;
+            return new org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget(
+                    new ExactObjectRevision.Target(provider, draft.scopeHex(), draft.objectKey(),
+                            draft.size()), draft.contentSha());
+        }
+
+        private QueryJournalMutationResponse start(QueryJournalMutationRequest request, byte[] body) {
+            var reader = new ByteReader(body);
+            if (reader.u8() != 3) throw new IllegalArgumentException("start action");
+            String queryId = reader.text();
+            UUID eventId = uuid(reader.bytes(16));
+            String draftSha = hex(reader.bytes(32));
+            String actorCert = hex(reader.bytes(32));
+            long actorRevision = reader.i64();
+            var journal = state.journals.get(queryId);
+            if (journal == null || !journal.draft().draftSha().equals(draftSha)
+                    || !journal.draft().eventId().equals(eventId)
+                    || !actorCert.equals(state.providerLeaf)
+                    || actorRevision != state.providerEnrollmentRevision) {
+                return unavailable(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+            }
+            if (!journal.phase.equals("RESERVED")) {
+                if (journal.phase.equals("STARTED") && journal.startSha != null) {
+                    return reply(request, queryId, eventId, 3, false);
+                }
+                return unavailable(SourceAuthorityUnavailable.Reason.CONFLICT);
+            }
+            Instant now = Instant.now();
+            var admission = state.admissions.get(queryId);
+            var anchor = state.anchors.get(queryId);
+            Instant deadline = Instant.ofEpochSecond(request.getAbsoluteDeadline().getEpochSecond(),
+                    request.getAbsoluteDeadline().getNano());
+            Instant liveThrough = min(admission == null ? now : admission.expiresAt(),
+                    anchor == null ? now : anchor.expiresAt());
+            if (admission == null || anchor == null || !deadline.isAfter(now)
+                    || deadline.isAfter(liveThrough)) {
+                return unavailable(SourceAuthorityUnavailable.Reason.DEADLINE);
+            }
+            var selector = new QueryJournalIntentCodec.Selector(queryId, eventId, draftSha);
+            var actor = new QueryJournalIntentCodec.ProviderActor(actorCert, actorRevision);
+            journal.startSha = QueryJournalIntentCodec.startCommitment(selector, actor, target(journal.draft()),
+                    false, deadline);
+            journal.startDeadline = request.getAbsoluteDeadline();
+            journal.phase = "STARTED";
+            return reply(request, queryId, eventId, 3, true);
+        }
+
+        private QueryJournalMutationResponse acknowledge(QueryJournalMutationRequest request, byte[] body) {
+            var reader = new ByteReader(body);
+            if (reader.u8() != 4) throw new IllegalArgumentException("ack action");
+            String queryId = reader.text();
+            UUID eventId = uuid(reader.bytes(16));
+            String draftSha = hex(reader.bytes(32));
+            String actorCert = hex(reader.bytes(32));
+            long actorRevision = reader.i64();
+            String startSha = hex(reader.bytes(32));
+            var ref = readRef(reader);
+            var journal = state.journals.get(queryId);
+            if (journal == null || !journal.draft().draftSha().equals(draftSha)
+                    || !journal.draft().eventId().equals(eventId)
+                    || !actorCert.equals(state.providerLeaf)
+                    || actorRevision != state.providerEnrollmentRevision
+                    || !journal.phase.equals("STARTED")) {
+                return unavailable(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+            }
+            if (journal.startSha == null || !journal.startSha.equals(startSha)) {
+                return unavailable(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+            }
+            journal.acknowledged = ref;
+            journal.phase = "ACKNOWLEDGED";
+            var response = reply(request, queryId, eventId, 4, false);
+            journal.acknowledgedRevision = response.getReceipt().getAppliedRevision();
+            return response;
+        }
+
+        private QueryJournalMutationResponse verify(QueryJournalMutationRequest request, byte[] body) {
+            var reader = new ByteReader(body);
+            if (reader.u8() != 5) throw new IllegalArgumentException("verify action");
+            String queryId = reader.text();
+            UUID eventId = uuid(reader.bytes(16));
+            String draftSha = hex(reader.bytes(32));
+            String actorCert = hex(reader.bytes(32));
+            long actorRevision = reader.i64();
+            String startSha = hex(reader.bytes(32));
+            var ref = readRef(reader);
+            String observedDraftSha = hex(reader.bytes(32));
+            var journal = state.journals.get(queryId);
+            if (journal == null || !journal.draft().draftSha().equals(draftSha)
+                    || !journal.draft().eventId().equals(eventId)
+                    || !actorCert.equals(state.providerLeaf)
+                    || actorRevision != state.providerEnrollmentRevision
+                    || !journal.phase.equals("ACKNOWLEDGED")
+                    || !journal.startSha.equals(startSha)
+                    || !journal.acknowledged.equals(ref)
+                    || !observedDraftSha.equals(draftSha)) {
+                return unavailable(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+            }
+            journal.phase = "VERIFIED";
+            return reply(request, queryId, eventId, 5, false);
+        }
+
+        private QueryJournalMutationResponse commit(QueryJournalMutationRequest request, byte[] body) {
+            var reader = new ByteReader(body);
+            if (reader.u8() != 6) throw new IllegalArgumentException("commit action");
+            String queryId = reader.text();
+            UUID eventId = uuid(reader.bytes(16));
+            String draftSha = hex(reader.bytes(32));
+            String executionId = reader.text();
+            String ownerId = reader.text();
+            String ownerIncarnation = reader.text();
+            long fence = reader.i64();
+            String cert = hex(reader.bytes(32));
+            long certRevision = reader.i64();
+            var journal = state.journals.get(queryId);
+            if (journal == null || !journal.phase.equals("VERIFIED")
+                    || !journal.draft().draftSha().equals(draftSha)
+                    || !journal.draft().eventId().equals(eventId)
+                    || !journal.draft().executionId().equals(executionId)
+                    || !journal.draft().ownerId().equals(ownerId)
+                    || !journal.draft().ownerIncarnation().equals(ownerIncarnation)
+                    || journal.draft().fence() != fence
+                    || !journal.draft().coordinatorCert().equals(cert)
+                    || journal.draft().coordinatorRevision() != certRevision) {
+                return unavailable(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+            }
+            journal.accepted = true;
+            journal.phase = "ACCEPTED";
+            return reply(request, queryId, eventId, 6, false);
+        }
+
+        private static ObjectRefData readRef(ByteReader reader) {
+            int provider = reader.u8();
+            String scope = hex(reader.bytes(32));
+            String key = reader.text();
+            String version = reader.text();
+            long size = reader.i64();
+            String content = hex(reader.bytes(32));
+            return new ObjectRefData(provider, scope, key, version, size, content);
+        }
+
+        private static QueryJournalMutationResponse unavailable(SourceAuthorityUnavailable.Reason reason) {
+            return QueryJournalMutationResponse.newBuilder().setUnavailable(
+                    SourceAuthorityUnavailable.newBuilder().setReason(reason)).build();
+        }
+
+        private QueryJournalMutationResponse reply(QueryJournalMutationRequest request, String queryId,
+                UUID eventId, int action, boolean entered) {
+            var receipt = QueryJournalMutationReceipt.newBuilder()
+                    .setOperationId(request.getOperationId()).setIntentSha256(request.getIntentSha256())
+                    .setOriginalDeadline(request.getAbsoluteDeadline()).setAppliedRevision(state.nextApplied())
+                    .setProgress(QueryJournalProgressOutcome.newBuilder()
+                            .setAction(QueryJournalAction.forNumber(action)).setQueryId(queryId)
+                            .setEventId(bytes(uuidBytes(eventId))).setPrimarySha256(bytes(fixed(0x88))))
+                    .build();
+            return entered
+                    ? QueryJournalMutationResponse.newBuilder()
+                        .setEntered(QueryJournalEntered.newBuilder().setReceipt(receipt)).build()
+                    : QueryJournalMutationResponse.newBuilder().setReceipt(receipt).build();
+        }
+
+        private static int actionTag(QueryJournalMutationRequest request) {
+            return request.getActionCase().getNumber() >= 11
+                    ? request.getActionCase().getNumber() - 9 : 0;
+        }
+
+        @Override public void readQueryJournalTransfer(ReadQueryJournalTransferRequest request,
+                StreamObserver<ReadQueryJournalTransferResponse> out) {
+            try {
+                if (!providerCall()) {
+                    out.onNext(ReadQueryJournalTransferResponse.newBuilder().setUnavailable(
+                            SourceAuthorityUnavailable.newBuilder()
+                                    .setReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED)).build());
+                    out.onCompleted();
+                    return;
+                }
+                String queryId = request.getQueryId();
+                var journal = state.journals.get(queryId);
+                if (journal == null || !journal.draft().eventId().equals(uuid(request.getEventId().toByteArray()))
+                        || !journal.draft().draftSha().equals(hex(request.getOriginalDraftSha256().toByteArray()))) {
+                    throw new IllegalStateException("unknown transfer");
+                }
+                Instant deadline = Instant.ofEpochSecond(request.getAbsoluteDeadline().getEpochSecond(),
+                        request.getAbsoluteDeadline().getNano());
+                Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+                Instant observed = now.minusMillis(10);
+                Instant expires = deadline.isBefore(now.plusSeconds(3)) ? deadline : now.plusSeconds(3);
+                Instant admissionExpiry = state.admissions.get(queryId) == null ? expires
+                        : state.admissions.get(queryId).expiresAt();
+                Instant anchorExpiry = state.anchors.get(queryId) == null ? expires
+                        : state.anchors.get(queryId).expiresAt();
+                Instant liveThrough = min(min(admissionExpiry, anchorExpiry), now.plusSeconds(15));
+                var policy = state.policy();
+                var observation = QueryJournalTransferObservation.newBuilder()
+                        .setExecutionRoute(request.getExecutionRoute()).setApplied(log(state.nextApplied()))
+                        .setObservedAt(at(observed)).setObservationExpiresAt(at(expires))
+                        .setPrimaryRevision(90).setPurpose(request.getPurpose())
+                        .setPhase(switch (journal.phase) {
+                            case "RESERVED" -> QueryJournalTransferPhase.QUERY_JOURNAL_TRANSFER_RESERVED;
+                            case "STARTED" -> QueryJournalTransferPhase.QUERY_JOURNAL_TRANSFER_STARTED;
+                            case "ACKNOWLEDGED" -> QueryJournalTransferPhase.QUERY_JOURNAL_TRANSFER_ACKNOWLEDGED;
+                            default -> QueryJournalTransferPhase.QUERY_JOURNAL_TRANSFER_VERIFIED;
+                        })
+                        .setQueryId(queryId).setEventId(bytes(uuidBytes(journal.draft().eventId())))
+                        .setOriginalDraftSha256(hexBytes(journal.draft().draftSha()))
+                        .setTerminal(request.getTerminal())
+                        .setCanonicalOriginalReserveBody(bytes(journal.draft().reserveBody()))
+                        .setCanonicalImmutableTarget(bytes(journal.draft().targetBytes()))
+                        .setOriginalEventAcceptanceSha256(hexBytes(journal.draft().acceptanceSha()))
+                        .setProviderPolicy(policy)
+                        .setOriginalLiveValidThrough(at(liveThrough));
+                if (journal.startSha != null) {
+                    observation.setOriginalStartSha256(hexBytes(journal.startSha))
+                            .setOriginalStartCertificateSha256(hexBytes(state.providerLeaf))
+                            .setOriginalStartEnrollmentRevision(state.providerEnrollmentRevision)
+                            .setOriginalStartDeadline(journal.startDeadline);
+                }
+                if (journal.acknowledged != null) {
+                    journal.acknowledgedReads++;
+                    var ref = journal.acknowledged;
+                    if (state.changedVersion) {
+                        ref = new ObjectRefData(ref.provider(), ref.scopeHex(), ref.objectKey(),
+                                "other-version", ref.size(), ref.contentSha());
+                    }
+                    observation.setPrimaryRevision(journal.acknowledgedRevision - (state.changedRevision ? 1 : 0))
+                            .setCanonicalAcknowledgedRef(bytes(encodeRef(ref)));
+                }
+                out.onNext(ReadQueryJournalTransferResponse.newBuilder().setObservation(observation).build());
+            } catch (RuntimeException failure) {
+                out.onNext(ReadQueryJournalTransferResponse.newBuilder().setUnavailable(
+                        SourceAuthorityUnavailable.newBuilder()
+                                .setReason(SourceAuthorityUnavailable.Reason.UNAVAILABLE)).build());
+            }
+            out.onCompleted();
+        }
+
+        @Override public void readQueryJournalAcceptance(ReadQueryJournalAcceptanceRequest request,
+                StreamObserver<ReadQueryJournalAcceptanceResponse> out) {
+            try {
+                if (!issuerCall()) {
+                    out.onNext(ReadQueryJournalAcceptanceResponse.newBuilder().setUnavailable(
+                            SourceAuthorityUnavailable.newBuilder()
+                                    .setReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED)).build());
+                    out.onCompleted();
+                    return;
+                }
+                String queryId = state.idempotency.get(request.getPrincipal() + ":"
+                        + hex(request.getOriginalIdempotencyKeySha256().toByteArray()));
+                var journal = queryId == null ? null : state.journals.get(queryId);
+                if (journal == null) {
+                    out.onNext(ReadQueryJournalAcceptanceResponse.newBuilder().setCondition(
+                            QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_ABSENT).build());
+                    out.onCompleted();
+                    return;
+                }
+                if (!journal.draft().requestFingerprint()
+                        .equals(hex(request.getOriginalScopedRequestSha256().toByteArray()))) {
+                    out.onNext(ReadQueryJournalAcceptanceResponse.newBuilder().setCondition(
+                            QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_CONFLICT).build());
+                    out.onCompleted();
+                    return;
+                }
+                if (!journal.accepted) {
+                    out.onNext(ReadQueryJournalAcceptanceResponse.newBuilder().setCondition(
+                            QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_PENDING_HELD).build());
+                    out.onCompleted();
+                    return;
+                }
+                Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+                Instant observed = now.minusMillis(10);
+                Instant deadline = Instant.ofEpochSecond(request.getAbsoluteDeadline().getEpochSecond(),
+                        request.getAbsoluteDeadline().getNano());
+                Instant expires = deadline.isBefore(now.plusSeconds(2)) ? deadline : now.plusSeconds(2);
+                var draft = journal.draft();
+                byte[] ref = encodeAcceptedRef(draft, journal.acknowledged);
+                byte[] acceptedBody = encodeAcceptedBody(draft, journal.acknowledged);
+                var acceptedEvent = QueryJournalAcceptedEvent.newBuilder()
+                        .setEventId(bytes(uuidBytes(draft.eventId()))).setTimestampMs(draft.timestampMillis())
+                        .setCanonicalImmutableRef(bytes(ref))
+                        .setOriginalEventAcceptanceSha256(hexBytes(draft.acceptanceSha())).build();
+                long appliedRevision = state.nextApplied();
+                var claim = QueryJournalAcceptedFrameClaim.newBuilder()
+                        .setSourceRoute(request.getSourceRoute())
+                        .setExecutionRoute(request.getExecutionRoute())
+                        .setApplied(log(appliedRevision)).setObservedAt(at(observed))
+                        .setExpiresAt(at(expires)).setTenant(draft.tenant()).setPrincipal(draft.principal())
+                        .setQueryId(draft.executionId())
+                        .setOriginalIdempotencyKeySha256(hexBytes(draft.idempotencySha()))
+                        .setOriginalScopedRequestSha256(hexBytes(draft.requestFingerprint()))
+                        .setPrimaryRevision(90)
+                        .setOriginalIssuer(state.issuerActor(request.getSourceRoute()))
+                        .setIntendedProvider(state.providerActor(request.getExecutionRoute()))
+                        .setCanonicalAcceptedBodySha256(ByteString.copyFrom(
+                                Sha256Digests.sha256().digest(acceptedBody)))
+                        .setAcceptedRefSha256(ByteString.copyFrom(
+                                Sha256Digests.sha256().digest(ref)))
+                        .setSealedToken(ByteString.copyFromUtf8("fixture-sealed-claim")).build();
+                var observation = QueryJournalAcceptanceObservation.newBuilder()
+                        .setSourceRoute(request.getSourceRoute())
+                        .setExecutionRoute(request.getExecutionRoute())
+                        .setApplied(log(appliedRevision)).setObservedAt(at(observed))
+                        .setObservationExpiresAt(at(expires)).setPrimaryRevision(90)
+                        .setTenant(draft.tenant()).setPrincipal(draft.principal())
+                        .setQueryId(draft.executionId())
+                        .setOriginalIdempotencyKeySha256(hexBytes(draft.idempotencySha()))
+                        .setOriginalScopedRequestSha256(hexBytes(draft.requestFingerprint()))
+                        .setMaximumEventBytes(65_536).setOriginalRetentionMs(draft.retentionMillis())
+                        .setExplicitKey(draft.explicitKey())
+                        .setCanonicalOriginalAcceptedBody(bytes(acceptedBody))
+                        .setAccepted(acceptedEvent).setFrameClaim(claim).build();
+                out.onNext(ReadQueryJournalAcceptanceResponse.newBuilder().setObservation(observation).build());
+            } catch (RuntimeException failure) {
+                out.onNext(ReadQueryJournalAcceptanceResponse.newBuilder().setUnavailable(
+                        SourceAuthorityUnavailable.newBuilder()
+                                .setReason(SourceAuthorityUnavailable.Reason.UNAVAILABLE)).build());
+            }
+            out.onCompleted();
+        }
+
+        @Override public void resolveQueryJournal(ResolveQueryJournalRequest request,
+                StreamObserver<ResolveQueryJournalResponse> out) {
+            out.onNext(ResolveQueryJournalResponse.newBuilder().setUnavailable(
+                    SourceAuthorityUnavailable.newBuilder()
+                            .setReason(SourceAuthorityUnavailable.Reason.UNAVAILABLE)).build());
+            out.onCompleted();
+        }
+
+        private static DraftRecord decodeDraft(byte[] body) {
+            var reader = new ByteReader(body);
+            if (reader.u8() != 2) throw new IllegalArgumentException("not reserve");
+            String executionId = reader.text();
+            String ownerId = reader.text();
+            String ownerIncarnation = reader.text();
+            long fence = reader.i64();
+            String certificate = hex(reader.bytes(32));
+            long certificateRevision = reader.i64();
+            String tenant = reader.text();
+            String principal = reader.text();
+            String key = hex(reader.bytes(32));
+            String request = hex(reader.bytes(32));
+            String admission = hex(reader.bytes(32));
+            Optional<String> statement = reader.u8() == 1 ? Optional.of(hex(reader.bytes(32))) : Optional.empty();
+            boolean explicit = reader.u8() == 1;
+            long retention = reader.i64();
+            UUID eventId = uuid(reader.bytes(16));
+            long timestamp = reader.i64();
+            String acceptance = hex(reader.bytes(32));
+            byte[] target = reader.rest();
+            var targetReader = new ByteReader(target);
+            int provider = targetReader.u8();
+            String scope = hex(targetReader.bytes(32));
+            String objectKey = targetReader.text();
+            long size = targetReader.i64();
+            String content = hex(targetReader.bytes(32));
+            String draftSha = Sha256Digests.sha256Hex(concat(
+                    "PANGROVA-QUERY-JOURNAL-DRAFT-V17\0".getBytes(StandardCharsets.US_ASCII),
+                    Arrays.copyOfRange(body, 1, body.length)));
+            return new DraftRecord(executionId, ownerId, ownerIncarnation, fence, certificate,
+                    certificateRevision, tenant, principal, key, request, admission, statement, explicit,
+                    retention, eventId, timestamp, acceptance, provider, scope, objectKey, size, content,
+                    draftSha, body, target);
+        }
+
+        private static byte[] concat(byte[] left, byte[] right) {
+            byte[] value = Arrays.copyOf(left, left.length + right.length);
+            System.arraycopy(right, 0, value, left.length, right.length);
+            return value;
+        }
+
+        private static byte[] encodeAcceptedBody(DraftRecord draft, ObjectRefData original) {
+            if (original == null) throw new IllegalStateException("accepted without acknowledgement");
+            try (var buffer = new ByteArrayOutputStream(); var out = new DataOutputStream(buffer)) {
+                text(out, draft.executionId());
+                text(out, draft.ownerId());
+                text(out, draft.ownerIncarnation());
+                out.writeLong(draft.fence());
+                out.write(HexFormat.of().parseHex(draft.coordinatorCert()));
+                out.writeLong(draft.coordinatorRevision());
+                text(out, draft.tenant());
+                text(out, draft.principal());
+                out.write(HexFormat.of().parseHex(draft.idempotencySha()));
+                out.write(HexFormat.of().parseHex(draft.requestFingerprint()));
+                out.write(HexFormat.of().parseHex(draft.admissionSha()));
+                if (draft.assignmentStatementSha().isPresent()) {
+                    out.writeByte(1);
+                    out.write(HexFormat.of().parseHex(draft.assignmentStatementSha().orElseThrow()));
+                } else {
+                    out.writeByte(0);
+                }
+                out.writeByte(draft.explicitKey() ? 1 : 0);
+                out.writeLong(draft.retentionMillis());
+                out.write(uuidBytes(draft.eventId()));
+                out.writeLong(draft.timestampMillis());
+                out.write(encodeAcceptedRef(draft, original));
+                out.write(HexFormat.of().parseHex(draft.acceptanceSha()));
+                out.writeByte(0);
+                return buffer.toByteArray();
+            } catch (IOException failure) {
+                throw new AssertionError(failure);
+            }
+        }
+
+        private static byte[] encodeAcceptedRef(DraftRecord draft, ObjectRefData original) {
+            String version = original == null ? "qualification-v1" : original.version();
+            try (var buffer = new ByteArrayOutputStream(); var out = new DataOutputStream(buffer)) {
+                out.writeByte(draft.provider());
+                out.write(HexFormat.of().parseHex(draft.scopeHex()));
+                text(out, draft.objectKey());
+                text(out, version);
+                out.writeLong(draft.size());
+                out.write(HexFormat.of().parseHex(draft.contentSha()));
+                return buffer.toByteArray();
+            } catch (IOException failure) {
+                throw new AssertionError(failure);
+            }
+        }
+
+        private static byte[] encodeRef(ObjectRefData ref) {
+            try (var buffer = new ByteArrayOutputStream(); var out = new DataOutputStream(buffer)) {
+                out.writeByte(ref.provider());
+                out.write(HexFormat.of().parseHex(ref.scopeHex()));
+                text(out, ref.objectKey());
+                text(out, ref.version());
+                out.writeLong(ref.size());
+                out.write(HexFormat.of().parseHex(ref.contentSha()));
+                return buffer.toByteArray();
+            } catch (IOException failure) {
+                throw new AssertionError(failure);
+            }
+        }
+
+        private static void text(DataOutputStream out, String value) throws IOException {
+            byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+            out.writeShort(bytes.length);
+            out.write(bytes);
+        }
+
+        private static Instant min(Instant left, Instant right) {
+            return left.isBefore(right) ? left : right;
+        }
+    }
+
+    private static final class MemoryObjects implements ObjectStoreAccessorProvider {
+        final java.util.concurrent.ConcurrentHashMap<String, ExactObjectRevision> revisions =
+                new java.util.concurrent.ConcurrentHashMap<>();
+        final java.util.concurrent.ConcurrentHashMap<String, byte[]> contents =
+                new java.util.concurrent.ConcurrentHashMap<>();
+        final AtomicLong puts = new AtomicLong();
+        final AtomicLong sequence = new AtomicLong();
+        volatile boolean failPut;
+        volatile boolean failOpen;
+        volatile boolean loseForegroundOnPut;
+        Duration putBudget;
+        Duration statBudget;
+        Duration readBudget;
+        private final ObjectStoreAccessor accessor;
+
+        void requireLive() {
+            if (loseForegroundOnPut && puts.get() > 0) {
+                throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+            }
+        }
+
+        MemoryObjects() {
+            accessor = (ObjectStoreAccessor) Proxy.newProxyInstance(
+                    ObjectStoreAccessor.class.getClassLoader(), new Class<?>[]{ObjectStoreAccessor.class},
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "storageType" -> StorageType.S3;
+                        case "supportsReservedPut", "supportsExactVersionReads",
+                                "supportsExactConditionalCreate" -> true;
+                        case "requireReservedPutTarget" -> ((ObjectLocation) args[0])
+                                .exactTarget((String) args[1], (Long) args[2]);
+                        case "headExactVersion" -> {
+                            String path = (String) args[1];
+                            var existing = revisions.get(path);
+                            if (existing == null) {
+                                throw new PangrovaException(PangrovaErrorCode.FILE_OBJECT_NOT_FOUND,
+                                        "absent exact journal object");
+                            }
+                            yield existing;
+                        }
+                        case "putReservedRevision" -> {
+                            putBudget = (Duration) args[5];
+                            if (failPut) throw new IOException("fixture provider write failure");
+                            ObjectLocation route = (ObjectLocation) args[0];
+                            String path = (String) args[1];
+                            byte[] bytes = ((java.io.InputStream) args[2]).readAllBytes();
+                            String version = "journal-v" + sequence.incrementAndGet();
+                            var revision = route.exactTarget(path, bytes.length).acknowledged(version);
+                            revisions.put(path, revision);
+                            contents.put(path, bytes);
+                            puts.incrementAndGet();
+                            yield revision;
+                        }
+                        case "statReservedRevision" -> {
+                            statBudget = args.length == 3 ? (Duration) args[2] : Duration.ZERO;
+                            ObjectLocation route = (ObjectLocation) args[0];
+                            ExactObjectRevision revision = (ExactObjectRevision) args[1];
+                            String path = route.requireRevisionPath(StorageType.S3, revision);
+                            byte[] bytes = contents.get(path);
+                            if (bytes == null) {
+                                throw new PangrovaException(PangrovaErrorCode.FILE_OBJECT_NOT_FOUND,
+                                        "absent revision");
+                            }
+                            yield new FileStat(path, bytes.length, Instant.now(), null, null,
+                                    revision.versionId(), null, revision.versionId());
+                        }
+                        case "openRevisionRange" -> {
+                            readBudget = args.length == 5 ? (Duration) args[4] : Duration.ZERO;
+                            if (failOpen) throw new IOException("fixture readback failed");
+                            ObjectLocation route = (ObjectLocation) args[0];
+                            ExactObjectRevision revision = (ExactObjectRevision) args[1];
+                            long offset = (Long) args[2];
+                            long length = (Long) args[3];
+                            String path = route.requireRevisionPath(StorageType.S3, revision);
+                            byte[] bytes = contents.get(path);
+                            byte[] slice = Arrays.copyOfRange(bytes, Math.toIntExact(offset),
+                                    Math.toIntExact(offset + length));
+                            yield new ExactObjectReadStream(new ByteArrayInputStream(slice), () -> { },
+                                    slice.length);
+                        }
+                        default -> throw new AssertionError("Unexpected provider operation: " + method.getName());
+                    });
+        }
+
+        @Override public StorageType storageType() { return StorageType.S3; }
+        @Override public ObjectStoreAccessor accessor(
+                org.pangrova.filesystem.api.profile.StorageProfile profile) { return accessor; }
+        @Override public void close() { }
+    }
+}

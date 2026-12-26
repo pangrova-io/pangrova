@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.SeekableByteChannel;
+import java.time.Duration;
 import java.util.HexFormat;
 import java.util.Objects;
 import java.util.function.LongConsumer;
@@ -97,6 +98,24 @@ public final class ReservedObjectTransfer {
         }
         var window = new ExactUploadStream(input, target.sizeBytes());
         var original = accessor.putReservedRevision(location, relativePath, window, target.sizeBytes(), contentType);
+        window.requireConsumed();
+        requireOriginal(target, original);
+        return original;
+    }
+
+    /** Same one-shot original target/window/receipt, with one actual provider deadline. */
+    public static ExactObjectRevision putOriginal(ObjectStoreAccessor accessor, ObjectLocation location,
+            String relativePath, ExactObjectRevision.Target target, InputStream input, String contentType,
+            Duration maxIo) throws IOException {
+        Objects.requireNonNull(target, "target");
+        Objects.requireNonNull(maxIo, "original provider deadline");
+        if (maxIo.isZero() || maxIo.isNegative()
+                || !target.equals(requireWritableTarget(accessor, location, relativePath, target.sizeBytes()))) {
+            throw new IllegalArgumentException("Durable reservation differs from its intended object or deadline");
+        }
+        var window = new ExactUploadStream(input, target.sizeBytes());
+        var original = accessor.putReservedRevision(location, relativePath, window, target.sizeBytes(),
+                contentType, maxIo);
         window.requireConsumed();
         requireOriginal(target, original);
         return original;

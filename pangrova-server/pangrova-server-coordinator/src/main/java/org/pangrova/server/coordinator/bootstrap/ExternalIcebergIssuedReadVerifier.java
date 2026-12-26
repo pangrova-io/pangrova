@@ -5,8 +5,8 @@ import org.pangrova.coordinator.enums.ScheduledTaskState;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
-import org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore;
-import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.query.api.state.CommittedTaskIssuanceReader;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.catalog.IcebergMixedReadQualification;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
@@ -18,13 +18,15 @@ import java.io.IOException;
 import java.security.MessageDigest;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /** Verifies prior exact issuance; performs no HTTP authentication, placement or Worker admission. */
 final class ExternalIcebergIssuedReadVerifier {
-    private final JdbcQueryStateJournal journal;
-    private final ExecutionAnchorStore anchors;
+    private final CommittedTaskIssuanceReader journal;
+    private final Function<String, Optional<ExecutionAnchor>> currentAnchor;
     private final CoordinatorTaskTracker tracker;
     private final Supplier<List<WorkerInfo>> registeredWorkers;
     private final LongSupplier controlEpoch;
@@ -32,12 +34,13 @@ final class ExternalIcebergIssuedReadVerifier {
     private final CatalogRegistry catalogs;
     private final ExternalTableMetadataControl metadata;
 
-    ExternalIcebergIssuedReadVerifier(JdbcQueryStateJournal journal, ExecutionAnchorStore anchors,
+    ExternalIcebergIssuedReadVerifier(CommittedTaskIssuanceReader journal,
+            Function<String, Optional<ExecutionAnchor>> currentAnchor,
             CoordinatorTaskTracker tracker, Supplier<List<WorkerInfo>> registeredWorkers,
             LongSupplier controlEpoch, IcebergMixedReadQualification qualification,
             CatalogRegistry catalogs, ExternalTableMetadataControl metadata) {
         this.journal = Objects.requireNonNull(journal);
-        this.anchors = Objects.requireNonNull(anchors);
+        this.currentAnchor = Objects.requireNonNull(currentAnchor);
         this.tracker = Objects.requireNonNull(tracker);
         this.registeredWorkers = Objects.requireNonNull(registeredWorkers);
         this.controlEpoch = Objects.requireNonNull(controlEpoch);
@@ -62,7 +65,8 @@ final class ExternalIcebergIssuedReadVerifier {
         var worker = requireRegistered(authenticated);
         var entered = requireEntered(locator, worker);
         var context = tracker.scheduledJournalEvent(attempt.getTaskId());
-        var owner = anchors.current(attempt.getQueryOrJobId()).orElseThrow(ExternalIcebergIssuedReadVerifier::denied);
+        var owner = currentAnchor.apply(attempt.getQueryOrJobId())
+                .orElseThrow(ExternalIcebergIssuedReadVerifier::denied);
         var authority = attempt.getExecutionOwner();
         if (authority.getFencingToken() != owner.fencingToken() || !authority.getOwnerId().equals(owner.ownerId())
                 || !authority.getOwnerIncarnation().equals(owner.ownerIncarnation())) {
@@ -77,7 +81,7 @@ final class ExternalIcebergIssuedReadVerifier {
         // Recheck the Worker and exact entered attempt after both durable lookups.
         var currentWorker = requireRegistered(authenticated);
         var current = requireEntered(locator, currentWorker);
-        var latestOwner = anchors.current(attempt.getQueryOrJobId())
+        var latestOwner = currentAnchor.apply(attempt.getQueryOrJobId())
                 .orElseThrow(ExternalIcebergIssuedReadVerifier::denied);
         if (!current.request().equals(entered.request()) || latestOwner.fencingToken() != owner.fencingToken()
                 || !latestOwner.ownerId().equals(owner.ownerId())

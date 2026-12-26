@@ -106,7 +106,9 @@ final class IcebergCommitExecutor {
             Runnable action, String tableId) {
         long startMs = System.nanoTime() / NANOS_PER_MILLISECOND;
         long preCommitSnapshotId = currentSnapshotId(table);
-        FutureTask<Void> task = new FutureTask<>(action, null);
+        var actor = IcebergCatalogSessionScope.currentOrNull();
+        FutureTask<Void> task = new FutureTask<>(
+                () -> IcebergCatalogSessionScope.runCaptured(actor, action), null);
         try {
             executor.execute(task);
         } catch (RejectedExecutionException e) {
@@ -171,19 +173,21 @@ final class IcebergCommitExecutor {
     }
 
     void retry(Runnable action) {
-        retry.execute(action);
+        var actor = IcebergCatalogSessionScope.currentOrNull();
+        retry.execute(() -> IcebergCatalogSessionScope.runCaptured(actor, action));
     }
 
     void executeIdempotently(
             Table table, DistributedWriteCommitContext context, Runnable action) {
-        retry.execute(() -> {
+        var actor = IcebergCatalogSessionScope.currentOrNull();
+        retry.execute(() -> IcebergCatalogSessionScope.runCaptured(actor, () -> {
             table.refresh();
             if (IcebergDistributedCommitMarker.isPublished(table, context)) {
                 return;
             }
             IcebergDistributedCommitMarker.requireCompleteHistorySinceBase(table, context);
             action.run();
-        });
+        }));
     }
 
     private static long currentSnapshotId(Table table) {

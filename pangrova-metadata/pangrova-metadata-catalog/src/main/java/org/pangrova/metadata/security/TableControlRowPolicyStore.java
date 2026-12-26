@@ -33,8 +33,8 @@ public final class TableControlRowPolicyStore implements RowPolicyStore {
             }
         }
         UUID tableId = record.map(TableControlRecord::tableId).orElse(null);
-        return project(tableId, catalog, schema, table, storage.getPoliciesForCurrentTable(catalog, schema, table,
-                tableId));
+        var rows = storage.getPoliciesForCurrentTable(catalog, schema, table, tableId);
+        return project(tableId, catalog, schema, table, rows);
     }
 
     @Override
@@ -58,7 +58,12 @@ public final class TableControlRowPolicyStore implements RowPolicyStore {
         if (policies.stream().anyMatch(policy -> policy.tableId() == null)) {
             throw new AccessDeniedException("Row policy has no proven stable table binding; explicitly rebind it");
         }
-        if (tableId == null) return List.of();
+        if (tableId == null) {
+            if (!policies.isEmpty()) {
+                throw new AccessDeniedException("Stored row policies require a current stable table identity");
+            }
+            return List.of();
+        }
         return policies.stream().distinct()
                 .filter(policy -> tableId.equals(policy.tableId()))
                 .map(policy -> at(policy, tableId, catalog, schema, table)).toList();

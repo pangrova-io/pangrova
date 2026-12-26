@@ -1,7 +1,8 @@
 package org.pangrova.protocol.rest.task;
 
 import com.google.protobuf.ByteString;
-import org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract;
+import org.pangrova.protocol.generation.GeneratedInputWitnessArtifacts;
+import org.pangrova.protocol.substrait.GeneratedInputWitnessReadContract;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.http.GeneratedInputWitnessProof;
 import org.pangrova.protocol.http.TaskFileCustodyReply;
@@ -15,7 +16,8 @@ public final class GeneratedInputWitnessProofWire {
 
     /** Derive only the original task and digest facts; no credential, URI or payload is returned. */
     public static TaskFileCustodyRequest request(TaskRequest original, GeneratedInputWitnessReadDetail detail) {
-        if (!GeneratedInputWitnessReadContract.directLeaf(original).filter(detail::equals).isPresent()) {
+        if (!GeneratedInputWitnessReadContract.directLeaf(original.getSubstraitPlan())
+                .filter(detail::equals).isPresent()) {
             throw new IllegalArgumentException("Missing original generated witness read task");
         }
         return require(TaskFileCustodyRequest.newBuilder()
@@ -75,9 +77,9 @@ public final class GeneratedInputWitnessProofWire {
         return proof.getUnknownFields().asMap().isEmpty()
                 && digest(proof.getDetailSha256()) && digest(proof.getArtifactBindingSha256())
                 && digest(proof.getGenerationManifestSha256()) && proof.getRowCount() > 0
-                && proof.getRowCount() <= GeneratedInputWitnessReadContract.MAX_ROWS
+                && proof.getRowCount() <= GeneratedInputWitnessArtifacts.MAX_ROWS
                 && proof.getObjectReadBytes() > 0
-                && proof.getObjectReadBytes() <= GeneratedInputWitnessReadContract.MAX_READ_BYTES;
+                && proof.getObjectReadBytes() <= GeneratedInputWitnessArtifacts.MAX_READ_BYTES;
     }
 
     private static boolean digest(ByteString digest) {

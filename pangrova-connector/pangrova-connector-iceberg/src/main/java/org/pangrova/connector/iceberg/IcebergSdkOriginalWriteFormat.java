@@ -46,6 +46,23 @@ public final class IcebergSdkOriginalWriteFormat implements IcebergOriginalSdkWr
         return IcebergInitialMetadata.plan(declaration, definition);
     }
 
+    @Override public org.pangrova.protocol.catalog.IcebergInitialSeed initialSeed(
+            SourceCatalogDeclaration declaration,
+            org.pangrova.connector.api.metadata.table.ConnectorTableMetadata definition,
+            org.pangrova.protocol.catalog.IcebergInitialSeed.RootAllocation selected) {
+        return IcebergInitialMetadata.plan(declaration, definition, selected);
+    }
+
+    @Override public org.pangrova.protocol.catalog.IcebergInitialSeed reopenInitialSeed(
+            SourceCatalogDeclaration declaration,
+            org.pangrova.protocol.catalog.IcebergInitialSeed.RootAllocation selected,
+            org.pangrova.connector.api.metadata.table.ConnectorTableMetadata authorizedDefinition,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity, String metadataUri, String sha256,
+            byte[] exactDraft) {
+        return IcebergInitialMetadata.reopen(declaration, selected, authorizedDefinition, identity,
+                metadataUri, sha256, exactDraft);
+    }
+
     @Override public void requireInitialSeed(SourceCatalogDeclaration declaration,
             org.pangrova.protocol.catalog.IcebergInitialSeed seed) {
         IcebergInitialMetadata.require(declaration, seed);

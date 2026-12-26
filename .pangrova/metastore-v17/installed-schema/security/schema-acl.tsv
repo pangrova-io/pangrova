@@ -1,0 +1,4 @@
+schema	owner	explicit_acl
+materialization	<fixture_owner>	""
+public	pg_database_owner	{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}
+shuffle	<fixture_owner>	""

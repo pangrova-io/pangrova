@@ -23,6 +23,7 @@ import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 import org.pangrova.query.api.journal.QueryStateEvent;
 import org.pangrova.persistence.query.api.exception.JournalWriteException;
 import org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal;
+import org.pangrova.persistence.query.api.state.CommittedTaskIssuanceReader;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal;
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
@@ -33,7 +34,8 @@ import org.pangrova.query.api.session.JournalSessionPayload;
 /** PostgreSQL journal with one query-fair, per-query ordered commit owner and retryable actual SQL drain. */
 @ThreadSafe
 public final class JdbcQueryStateJournal
-        implements QueryStateJournal, RecoveredTaskDrainJournal, LiveReadCheckpointJournal {
+        implements QueryStateJournal, RecoveredTaskDrainJournal, LiveReadCheckpointJournal,
+        CommittedTaskIssuanceReader {
     private static final long DRAIN_MS = 5000;
     private static final int MAX_ORIGINAL_TASK_SEAL_BYTES = 65_536;
     private static final int MAX_EXPIRED_ACCEPTANCES_PER_SWEEP = 1000;
@@ -402,6 +404,7 @@ public final class JdbcQueryStateJournal
      * Looks up one exact pre-dispatch journal fact without granting new admission.
      * The trusted caller must independently prove the peer identity, liveness and task qualification.
      */
+    @Override
     public Optional<TaskStateEvent> findCommittedTaskIssuance(ExecutionAnchor anchor, UUID eventId,
             String taskId, String workerId, byte[] admissionSeal) {
         Objects.requireNonNull(anchor, "current execution anchor");

@@ -63,6 +63,7 @@ import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement;
 import org.pangrova.parser.api.ast.statement.PublishTrainingDatasetStatement;
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
+import org.pangrova.protocol.substrait.GeneratedInputWitnessReadContract;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.security.api.authorization.AccessControl;
 
@@ -1256,7 +1257,7 @@ public final class TrainingDatasetStatementService {
     static DatasetNativeInputRoster.BoundRoster verifyNativeWitnessRows(DatasetExternalMediaManifest root,
             DatasetMediaSliceDigests stage, org.pangrova.protocol.v2.GeneratedInputWitnessReadDetail detail,
             List<NativeWitnessRow> rows) {
-        var original = org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract.requireDetail(detail);
+        var original = GeneratedInputWitnessReadContract.requireDetail(detail);
         if (rows == null || rows.size() != original.rows()) {
             throw invalid("Native witness result differs from its admitted original extent");
         }

@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg.write;
 
+import org.pangrova.connector.iceberg.IcebergCatalogSessionScope;
 import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
@@ -33,7 +34,8 @@ public class IcebergPageSinkProvider implements ConnectorPageSinkProvider {
             ConnectorTransactionHandle transaction,
             ConnectorSession session,
             ConnectorOutputTableHandle outputTableHandle) {
-        return new IcebergPageSink(appendContext((IcebergOutputTableHandle) outputTableHandle));
+        return IcebergCatalogSessionScope.withCatalog(catalog, session,
+                () -> new IcebergPageSink(appendContext((IcebergOutputTableHandle) outputTableHandle)));
     }
 
     @Override
@@ -45,7 +47,8 @@ public class IcebergPageSinkProvider implements ConnectorPageSinkProvider {
         if (!IcebergOutputTableHandle.MODE_INSERT.equals(handle.writeMode())) {
             throw new IllegalArgumentException("Iceberg CDC append requires an INSERT allocation");
         }
-        return IcebergPageSink.forCdcAppend(appendContext(handle));
+        return IcebergCatalogSessionScope.withCatalog(catalog, session,
+                () -> IcebergPageSink.forCdcAppend(appendContext(handle)));
     }
 
     private IcebergWriteContext appendContext(IcebergOutputTableHandle handle) {
@@ -60,11 +63,13 @@ public class IcebergPageSinkProvider implements ConnectorPageSinkProvider {
             ConnectorSession session,
             ConnectorOutputTableHandle outputTableHandle) {
         IcebergOutputTableHandle handle = (IcebergOutputTableHandle) outputTableHandle;
-        Table table = resolveTable(handle);
-        Schema writeSchema = IcebergTableHandleFactory.parseSchema(handle);
-        return new IcebergOverwritePageSink(
-                new IcebergWriteContext(table, writeSchema, handle.schemaName(), handle.tableName()),
-                handle.baseSnapshotId());
+        return IcebergCatalogSessionScope.withCatalog(catalog, session, () -> {
+            Table table = resolveTable(handle);
+            Schema writeSchema = IcebergTableHandleFactory.parseSchema(handle);
+            return new IcebergOverwritePageSink(
+                    new IcebergWriteContext(table, writeSchema, handle.schemaName(), handle.tableName()),
+                    handle.baseSnapshotId());
+        });
     }
 
     @Override
@@ -76,7 +81,8 @@ public class IcebergPageSinkProvider implements ConnectorPageSinkProvider {
         if (!handle.requiresSingleCdcRange()) {
             throw new UnsupportedOperationException("Iceberg append CDC uses the append sink");
         }
-        return new IcebergCdcPageSink(resolveTable(handle), handle);
+        return IcebergCatalogSessionScope.withCatalog(catalog, session,
+                () -> new IcebergCdcPageSink(resolveTable(handle), handle));
     }
 
     @Override

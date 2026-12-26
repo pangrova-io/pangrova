@@ -12,8 +12,9 @@
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 
 #include "engine/resource/ExactObjectRoute.h"
+#include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/FileContentIdentity.h"
-#include "engine/resource/StorageReadLease.h"
+#include "engine/resource/storage/lease/StorageReadLease.h"
 #include "engine/resource/WorkerStorageAuthority.h"
 #include "lance/LanceRetainedS3Reader.h"
 #include "lance/LanceOriginalReadOwners.h"

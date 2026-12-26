@@ -3,8 +3,8 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.query.statement.MaintenanceLeaseGuard;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.protocol.catalog.enums.PaimonCompactionPreparationPhase;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionRecoveryRetirement;
+import org.pangrova.persistence.workflow.api.maintenance.enums.PaimonCompactionPreparationPhase;
+import org.pangrova.persistence.workflow.api.maintenance.PaimonCompactionRecoveryRetirement;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.enums.OwnershipMode;
@@ -26,7 +26,7 @@ final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
     private final DistributedLease leases;
     private final TableControlMaintenanceService history;
     private final TableControlService tables;
-    private final JdbcPaimonCompactionRecoveryRetirement retirement;
+    private final PaimonCompactionRecoveryRetirement retirement;
     private final Optional<PaimonAuthoritativeCatalogFactory> factory;
     private final Optional<CoordinatorCompactionDeployment.PreparedRecoveryPolicy> publication;
     private final Duration leaseTtl;
@@ -35,7 +35,7 @@ final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
 
     PaimonCompactionRecoveryRuntime(HighAvailabilityCoordinationService coordination, DistributedLease leases,
             TableControlMaintenanceService history, TableControlService tables,
-            JdbcPaimonCompactionRecoveryRetirement retirement, Optional<PaimonAuthoritativeCatalogFactory> factory,
+            PaimonCompactionRecoveryRetirement retirement, Optional<PaimonAuthoritativeCatalogFactory> factory,
             CoordinatorCompactionDeployment deployment) {
         this.coordination = coordination;
         this.leases = leases;

@@ -795,12 +795,26 @@ artifacts:
     moduleName: org.pangrova.server.bootstrap
     packageRoots: [org.pangrova.server.bootstrap]
     exports: [org.pangrova.server.bootstrap]
-    allowedImports: [pangrova-config, pangrova-common, pangrova-filesystem-api, pangrova-protocol, pangrova-security-api]
+    allowedImports: [pangrova-config, pangrova-common, pangrova-filesystem-api, pangrova-protocol, pangrova-security-api, pangrova-metastore-api, pangrova-metastore-client]
     friendExports:
-      pangrova-common: [org.pangrova.common.json, org.pangrova.common.enums, org.pangrova.common.crypto]
+      pangrova-common: [org.pangrova.common.json, org.pangrova.common.enums, org.pangrova.common.crypto, org.pangrova.common.lifecycle]
       pangrova-filesystem-api: [org.pangrova.filesystem.api.object]
       pangrova-security-api: [org.pangrova.security.api.secret]
     forbiddenImports: [pangrova-worker, pangrova-server-worker, pangrova-server-coordinator, pangrova-planner, pangrova-coordination-control]
+    providers: {}
+
+  pangrova-server-meta-backup-provider:
+    path: pangrova-server/pangrova-server-meta-backup-provider
+    moduleName: org.pangrova.server.meta.backup
+    packageRoots: [org.pangrova.server.meta.backup]
+    exports: []
+    allowedImports: [pangrova-common, pangrova-config, pangrova-filesystem-api, pangrova-metastore-client, pangrova-protocol, pangrova-server-bootstrap]
+    friendExports:
+      pangrova-common: [org.pangrova.common.crypto, org.pangrova.common.enums, org.pangrova.common.file, org.pangrova.common.lifecycle]
+      pangrova-filesystem-api: [org.pangrova.filesystem.api.object]
+      pangrova-protocol: [org.pangrova.protocol.meta.v1]
+      pangrova-metastore-client: [org.pangrova.metastore.client]
+    forbiddenImports: [pangrova-worker, pangrova-server-worker, pangrova-server-coordinator, pangrova-coordination-control, pangrova-metastore-jdbc-api, pangrova-metastore-jdbc-support, pangrova-metastore-coordination-postgresql, pangrova-filesystem-s3, pangrova-filesystem-oss]
     providers: {}
 
   pangrova-server-worker:
@@ -819,7 +833,7 @@ artifacts:
     moduleName: org.pangrova.server.coordinator
     packageRoots: [org.pangrova.server.coordinator]
     exports: [org.pangrova.server.coordinator]
-    allowedImports: [pangrova-ai-api, pangrova-ai-control, pangrova-batch, pangrova-cache-api, pangrova-common, pangrova-config, pangrova-connector-api, pangrova-connector-runtime, pangrova-coordination-api, pangrova-coordination-control, pangrova-coordination-zookeeper, pangrova-execution-api, pangrova-file, pangrova-filesystem-api, pangrova-generation-api, pangrova-generation-workflow, pangrova-governance-api, pangrova-governance-runtime, pangrova-indexing-api, pangrova-indexing-codec, pangrova-indexing-lifecycle, pangrova-indexing-strategies-builtin, pangrova-materialization-api, pangrova-materialization-lifecycle, pangrova-materialization-strategies-builtin, pangrova-metadata-api, pangrova-metadata-catalog, pangrova-observability-api, pangrova-observability-instrumentation, pangrova-observability-sdk, pangrova-parser, pangrova-metastore-ai-postgresql, pangrova-metastore-catalog-postgresql, pangrova-metastore-coordination-api, pangrova-metastore-coordination-memory, pangrova-metastore-coordination-postgresql, pangrova-metastore-file-api, pangrova-metastore-file-postgresql, pangrova-metastore-generation-api, pangrova-metastore-generation-postgresql, pangrova-metastore-governance-postgresql, pangrova-metastore-indexing-api, pangrova-metastore-indexing-postgresql, pangrova-metastore-jdbc-api, pangrova-metastore-jdbc-support, pangrova-metastore-materialization-postgresql, pangrova-metastore-query-api, pangrova-metastore-query-memory, pangrova-metastore-query-postgresql, pangrova-metastore-security-api, pangrova-metastore-security-memory, pangrova-metastore-security-postgresql, pangrova-metastore-semantic-postgresql, pangrova-metastore-streaming-memory, pangrova-metastore-streaming-postgresql, pangrova-metastore-table-api, pangrova-metastore-table-memory, pangrova-metastore-table-postgresql, pangrova-metastore-workflow-api, pangrova-metastore-workflow-postgresql, pangrova-planner, pangrova-protocol, pangrova-query, pangrova-scheduler-api, pangrova-scheduler-policy, pangrova-security-access, pangrova-security-api, pangrova-security-auth-builtin, pangrova-security-auth-ldap, pangrova-security-auth-oauth2, pangrova-security-policy-builtin, pangrova-security-secret-env, pangrova-security-secret-file, pangrova-security-secrets, pangrova-semantic, pangrova-server-bootstrap, pangrova-shuffle-api, pangrova-shuffle-exchange, pangrova-streaming-api, pangrova-streaming-pipeline, pangrova-table, pangrova-transport-client, pangrova-transport-flight, pangrova-transport-http, pangrova-types, pangrova-execution-context]
+    allowedImports: [pangrova-ai-api, pangrova-ai-control, pangrova-batch, pangrova-cache-api, pangrova-common, pangrova-config, pangrova-connector-api, pangrova-connector-runtime, pangrova-coordination-api, pangrova-coordination-control, pangrova-coordination-zookeeper, pangrova-execution-api, pangrova-file, pangrova-filesystem-api, pangrova-generation-api, pangrova-generation-workflow, pangrova-governance-api, pangrova-governance-runtime, pangrova-indexing-api, pangrova-indexing-codec, pangrova-indexing-lifecycle, pangrova-indexing-strategies-builtin, pangrova-materialization-api, pangrova-materialization-lifecycle, pangrova-materialization-strategies-builtin, pangrova-metadata-api, pangrova-metadata-catalog, pangrova-observability-api, pangrova-observability-instrumentation, pangrova-observability-sdk, pangrova-parser, pangrova-metastore-ai-postgresql, pangrova-metastore-catalog-postgresql, pangrova-metastore-client, pangrova-metastore-coordination-api, pangrova-metastore-coordination-memory, pangrova-metastore-coordination-postgresql, pangrova-metastore-file-api, pangrova-metastore-file-postgresql, pangrova-metastore-generation-api, pangrova-metastore-generation-postgresql, pangrova-metastore-governance-postgresql, pangrova-metastore-indexing-api, pangrova-metastore-indexing-postgresql, pangrova-metastore-jdbc-api, pangrova-metastore-jdbc-support, pangrova-metastore-materialization-postgresql, pangrova-metastore-query-api, pangrova-metastore-query-memory, pangrova-metastore-query-postgresql, pangrova-metastore-security-api, pangrova-metastore-security-memory, pangrova-metastore-security-postgresql, pangrova-metastore-semantic-postgresql, pangrova-metastore-streaming-memory, pangrova-metastore-streaming-postgresql, pangrova-metastore-table-api, pangrova-metastore-table-memory, pangrova-metastore-table-postgresql, pangrova-metastore-workflow-api, pangrova-metastore-workflow-postgresql, pangrova-planner, pangrova-protocol, pangrova-query, pangrova-scheduler-api, pangrova-scheduler-policy, pangrova-security-access, pangrova-security-api, pangrova-security-auth-builtin, pangrova-security-auth-ldap, pangrova-security-auth-oauth2, pangrova-security-policy-builtin, pangrova-security-secret-env, pangrova-security-secret-file, pangrova-security-secrets, pangrova-semantic, pangrova-server-bootstrap, pangrova-shuffle-api, pangrova-shuffle-exchange, pangrova-streaming-api, pangrova-streaming-pipeline, pangrova-table, pangrova-transport-client, pangrova-transport-flight, pangrova-transport-http, pangrova-types, pangrova-execution-context]
     forbiddenImports: [pangrova-streaming-source-kafka, pangrova-streaming-formats-builtin, pangrova-worker, pangrova-connector-iceberg, pangrova-connector-paimon, pangrova-connector-lance]
     providers:
       org.pangrova.server.coordinator.bootstrap.CoordinatorCompactionDeploymentFactory:
@@ -881,6 +895,24 @@ artifacts:
     exports: [org.pangrova.connector.api]
     allowedImports: [pangrova-batch, pangrova-common, pangrova-types]
     forbiddenImports: [pangrova-server-coordinator, pangrova-worker, pangrova-planner, pangrova-metastore-generation-postgresql]
+    providers: {}
+
+  pangrova-metastore-api:
+    path: pangrova-metastore/pangrova-metastore-api
+    moduleName: org.pangrova.metastore.api
+    packageRoots: [org.pangrova.metastore.api]
+    exports: [org.pangrova.metastore.api]
+    allowedImports: [pangrova-common]
+    forbiddenImports: [pangrova-metastore-client, pangrova-protocol, pangrova-metastore-jdbc-api, pangrova-metastore-jdbc-support, pangrova-metastore-query-postgresql, pangrova-coordination-control, pangrova-worker]
+    providers: {}
+
+  pangrova-metastore-client:
+    path: pangrova-metastore/pangrova-metastore-client
+    moduleName: org.pangrova.metastore.client
+    packageRoots: [org.pangrova.metastore.client]
+    exports: [org.pangrova.metastore.client]
+    allowedImports: [pangrova-common, pangrova-coordination-api, pangrova-metastore-api, pangrova-execution-api, pangrova-protocol]
+    forbiddenImports: [pangrova-metastore-jdbc-api, pangrova-metastore-jdbc-support, pangrova-metastore-query-postgresql, pangrova-metastore-coordination-postgresql, pangrova-coordination-control, pangrova-worker]
     providers: {}
 
   pangrova-metastore-query-api:
@@ -1281,7 +1313,7 @@ artifacts:
     moduleName: org.pangrova.persistence.workflow.api
     packageRoots: [org.pangrova.persistence.workflow.api]
     exports: [org.pangrova.persistence.workflow.api]
-    allowedImports: [pangrova-metadata-api, pangrova-common, pangrova-security-api, pangrova-table, pangrova-file, pangrova-metastore-file-api, pangrova-query]
+    allowedImports: [pangrova-metadata-api, pangrova-common, pangrova-security-api, pangrova-table, pangrova-file, pangrova-metastore-file-api, pangrova-query, pangrova-execution-api]
     forbiddenImports: [pangrova-metadata-catalog, pangrova-coordination-control, pangrova-worker, pangrova-server-coordinator, pangrova-planner]
     providers: {}
 

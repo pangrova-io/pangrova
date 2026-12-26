@@ -8,9 +8,9 @@ from contextlib import closing, contextmanager
 import pyarrow as pa
 
 from pangrova.dataset import DatasetReadError
-from pangrova.integrations._input import InputSelection, InputShard, PhysicalInputShard, WorkerClientFactory
-from pangrova.integrations._reader import (discover_physical_shards, open_complete_physical_shard_batches,
-                                            open_shard_batches)
+from pangrova.integrations import (InputSelection, InputShard, PhysicalInputShard, WorkerClientFactory,
+                                   discover_physical_shards, open_complete_physical_shard_batches,
+                                   open_shard_batches)
 
 ORDINAL = "__pangrova_ordinal"
 _MAX_SHARDS = 4096

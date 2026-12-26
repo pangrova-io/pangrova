@@ -1,5 +1,6 @@
 package org.pangrova.worker.execution;
 
+import org.pangrova.protocol.substrait.GeneratedInputWitnessReadContract;
 import org.pangrova.worker.exception.NativeTaskCreationFailure;
 import org.pangrova.protocol.execution.AiTaskLifecycle;
 import org.pangrova.worker.function.WorkerCallbackProviders;
@@ -413,7 +414,7 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
                     new IllegalStateException("No qualified original Paimon OSS logical READ task owner"))
                     .prepare(request, catalogRuntime);
         }
-        if (org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract.directLeaf(request).isPresent()) {
+        if (GeneratedInputWitnessReadContract.directLeaf(request.getSubstraitPlan()).isPresent()) {
             return java.util.Optional.ofNullable(generatedInputWitness).orElseThrow(() ->
                     new IllegalStateException("No independently qualified original generated input witness READ owner"))
                     .prepare(request);

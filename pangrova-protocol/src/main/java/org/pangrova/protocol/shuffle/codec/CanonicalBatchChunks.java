@@ -41,6 +41,7 @@ public final class CanonicalBatchChunks {
                 || chunkCount != chunkCount(batch)) {
             throw new IllegalArgumentException("Canonical batch chunk identity is invalid");
         }
+        requireBatchChecksum(batchChecksum);
         int offset = Math.multiplyExact(chunkIndex, MAX_CHUNK_BYTES);
         int length = Math.min(MAX_CHUNK_BYTES, batch.length - offset);
         ByteString data = ByteString.copyFrom(batch, offset, length);
@@ -67,6 +68,7 @@ public final class CanonicalBatchChunks {
                 || chunkCount != chunkCount(batch)) {
             throw new IllegalArgumentException("Canonical batch chunk identity is invalid");
         }
+        requireBatchChecksum(batchChecksum);
         ByteBuffer view = batch.asReadOnlyBuffer();
         int batchSize = view.remaining();
         int offset = Math.multiplyExact(chunkIndex, MAX_CHUNK_BYTES);
@@ -117,6 +119,14 @@ public final class CanonicalBatchChunks {
                 .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
                 .setDigest(ByteString.copyFrom(digest))
                 .build();
+    }
+
+    /** Shape only; the producer computes the complete digest once for all chunks. */
+    private static void requireBatchChecksum(Checksum checksum) {
+        if (checksum == null || checksum.getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
+                || checksum.getDigest().size() != 32) {
+            throw new IllegalArgumentException("Canonical batch checksum must contain a 32-byte SHA-256 digest");
+        }
     }
 
     private static int chunkCount(int batchBytes) {

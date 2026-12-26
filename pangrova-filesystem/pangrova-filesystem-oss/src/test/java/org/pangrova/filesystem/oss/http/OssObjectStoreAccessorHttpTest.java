@@ -17,11 +17,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.ExactObjectAbsenceReason;
 import org.pangrova.common.enums.ExactObjectReclaimObservation;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.UploadedPart;
 import org.pangrova.filesystem.api.profile.StorageProfile;
@@ -67,6 +69,128 @@ class OssObjectStoreAccessorHttpTest {
             assertThat(baseRoute.toString()).isEqualTo(origin);
         } finally {
             client.shutdown();
+        }
+    }
+
+    @Test
+    void boundedReservedPutStatAndOpenUseOriginalOneAttemptAndNoLatestHead() throws Exception {
+        var profile = profile("files");
+        var location = new ObjectLocation(profile, "files");
+        var budget = java.time.Duration.ofSeconds(5);
+        var shortBudget = java.time.Duration.ofMillis(600);
+        try (var provider = provider()) {
+            var accessor = provider.accessor(profile);
+            http.putVersion = "original-v1";
+            var original = accessor.putReservedRevision(location, "original", new ByteArrayInputStream(new byte[]{3}),
+                    1, null, budget);
+            assertThat(original).isEqualTo(location.exactRevision("original", "original-v1", 1));
+            assertThat(accessor.statReservedRevision(location, original, budget).size()).isOne();
+            try (var bytes = accessor.openRevisionRange(location, original, 0, 1, budget)) {
+                assertThat(bytes.readAllBytes()).containsExactly((byte) 3);
+            }
+            assertThat(http.puts).hasValue(1);
+            assertThat(http.lastHeadVersion).isEqualTo("original-v1");
+
+            try (var blocked = new OssHttpFixture.BodyBlock()) {
+                http.controlBlock = blocked;
+                assertThatThrownBy(() -> accessor.putReservedRevision(location, "new-attempt",
+                        new ByteArrayInputStream(new byte[]{4}), 1, null, shortBudget))
+                        .isInstanceOf(RuntimeException.class);
+                assertThat(blocked.entered.getCount()).isZero();
+                assertThat(http.puts).hasValue(1);
+            } finally {
+                http.controlBlock = null;
+            }
+            try (var blocked = new OssHttpFixture.BodyBlock()) {
+                http.putAckBlock = blocked;
+                assertThatThrownBy(() -> accessor.putReservedRevision(location, "unacknowledged",
+                        new ByteArrayInputStream(new byte[]{4}), 1, null, shortBudget))
+                        .isInstanceOf(RuntimeException.class);
+                assertThat(blocked.entered.getCount()).isZero();
+                assertThat(http.puts).hasValue(2);
+            } finally {
+                http.putAckBlock = null;
+            }
+            try (var blocked = new OssHttpFixture.BodyBlock()) {
+                http.retentionHeadBlock = blocked;
+                assertThatThrownBy(() -> accessor.statReservedRevision(location, original, shortBudget))
+                        .isInstanceOf(RuntimeException.class);
+                assertThat(blocked.entered.getCount()).isZero();
+            } finally {
+                http.retentionHeadBlock = null;
+            }
+            try (var blocked = new OssHttpFixture.BodyBlock()) {
+                http.headerBlock = blocked;
+                http.headerBlockPath = "/test-bucket/files/original";
+                assertThatThrownBy(() -> accessor.openRevisionRange(location, original, 0, 1, shortBudget))
+                        .isInstanceOf(RuntimeException.class);
+                assertThat(blocked.entered.getCount()).isZero();
+            } finally {
+                http.headerBlock = null;
+            }
+            assertThat(accessor.statReservedRevision(location, original, budget).size()).isOne();
+            assertThat(http.puts).hasValue(2);
+        }
+    }
+
+    @Test
+    void boundedAcknowledgedMetadataReadCancelsActualStalledRangeAndNeverReplaysPut() throws Exception {
+        var profile = profile("files");
+        var location = new ObjectLocation(profile, "files");
+        var budget = java.time.Duration.ofSeconds(5);
+        var scheduled = new java.util.concurrent.atomic.AtomicInteger();
+        var cancellation = new java.util.concurrent.ScheduledThreadPoolExecutor(1) {
+            @Override
+            public java.util.concurrent.ScheduledFuture<?> schedule(Runnable action, long delay,
+                    java.util.concurrent.TimeUnit unit) {
+                scheduled.incrementAndGet();
+                return super.schedule(action, delay, unit);
+            }
+        };
+        try (var provider = provider()) {
+            var accessor = provider.accessor(profile);
+            byte[] data = new byte[]{3, 4};
+            http.putVersion = "config-original";
+            var target = location.exactTarget("catalog-config", data.length);
+            assertThatThrownBy(() -> org.pangrova.filesystem.api.object.ReservedObjectTransfer.putOriginal(
+                    accessor, location, "catalog-config", target, new ByteArrayInputStream(data), null,
+                    java.time.Duration.ZERO)).isInstanceOf(IllegalArgumentException.class);
+            assertThat(http.puts).hasValue(0);
+            var original = org.pangrova.filesystem.api.object.ReservedObjectTransfer.putOriginal(
+                    accessor, location, "catalog-config", target, new ByteArrayInputStream(data), null, budget);
+            String sha = Sha256Digests.sha256Hex(data);
+            var charged = new java.util.concurrent.atomic.AtomicLong();
+            assertThat(ExactObjectRangeTransfer.readVerifiedReserved(accessor, location, original, sha,
+                    data.length, charged::addAndGet, () -> budget, cancellation, () -> {})).isEqualTo(data);
+            assertThat(charged.get()).isEqualTo(data.length);
+            assertThat(http.lastHeadVersion).isEqualTo("config-original");
+            assertThat(http.puts).hasValue(1);
+            scheduled.set(0);
+            try (var blocked = new OssHttpFixture.BodyBlock()) {
+                http.rangeBodyBlock = blocked;
+                long until = System.nanoTime() + java.time.Duration.ofSeconds(2).toNanos();
+                java.util.function.Supplier<java.time.Duration> remaining =
+                        () -> java.time.Duration.ofNanos(until - System.nanoTime());
+                Runnable checkpoint = () -> {
+                    var time = remaining.get();
+                    if (time.isNegative() || time.isZero()) throw new IllegalStateException("test deadline expired");
+                };
+                long opened = System.nanoTime();
+                assertThatThrownBy(() -> ExactObjectRangeTransfer.readVerifiedReserved(accessor, location, original,
+                        sha, data.length, charged::addAndGet, remaining, cancellation, checkpoint))
+                        .isInstanceOfAny(java.io.IOException.class, RuntimeException.class);
+                assertThat(blocked.entered.getCount()).isZero();
+                assertThat(scheduled.get()).isOne(); // provider range actually opened, timer owns body close
+                assertThat(java.time.Duration.ofNanos(System.nanoTime() - opened)).isLessThan(budget);
+            } finally {
+                http.rangeBodyBlock = null;
+            }
+            assertThat(ExactObjectRangeTransfer.readVerifiedReserved(accessor, location, original, sha,
+                    data.length, charged::addAndGet, () -> budget, cancellation, () -> {})).isEqualTo(data);
+            assertThat(http.puts).hasValue(1);
+            assertThat(http.lastHeadVersion).isEqualTo("config-original");
+        } finally {
+            cancellation.shutdownNow();
         }
     }
 

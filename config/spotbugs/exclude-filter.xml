@@ -80,6 +80,47 @@
         <Bug pattern="MS_EXPOSE_REP"/>
     </Match>
 
+    <!-- protoc's immutable Meta messages serialize through GeneratedMessage.writeReplace,
+         encoding repeated strings in the protobuf payload, not LazyStringArrayList.
+         MetaGeneratedSerializationTest round-trips every exact repeated field below. -->
+    <Match>
+        <Class name="org.pangrova.protocol.meta.v1.WorkerRegistration"/>
+        <Field name="dataLocality_" type="com.google.protobuf.LazyStringArrayList"/>
+        <Bug pattern="SE_BAD_FIELD"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.protocol.meta.v1.WorkerStagePreparation"/>
+        <Field name="allowedMimeTypes_" type="com.google.protobuf.LazyStringArrayList"/>
+        <Bug pattern="SE_BAD_FIELD"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.protocol.meta.v1.SourceCatalogAclCatalog"/>
+        <Field name="allowedTenants_" type="com.google.protobuf.LazyStringArrayList"/>
+        <Bug pattern="SE_BAD_FIELD"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.protocol.meta.v1.SourceCatalogAclObservation"/>
+        <Or>
+            <Field name="allowedCatalogs_" type="com.google.protobuf.LazyStringArrayList"/>
+            <Field name="allowedSchemas_" type="com.google.protobuf.LazyStringArrayList"/>
+            <Field name="directRoles_" type="com.google.protobuf.LazyStringArrayList"/>
+        </Or>
+        <Bug pattern="SE_BAD_FIELD"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.protocol.meta.v1.WorkerSoftTelemetry"/>
+        <Field name="cachedFilePaths_" type="com.google.protobuf.LazyStringArrayList"/>
+        <Bug pattern="SE_BAD_FIELD"/>
+    </Match>
+
+    <!-- protoc exclusively owns the Meta v1 generated package. Its immutable
+         message and descriptor singleton getters are not handwritten state access. -->
+    <Match>
+        <Package name="org.pangrova.protocol.meta.v1"/>
+        <Method name="~get(DefaultInstance|Descriptor)" params=""/>
+        <Bug pattern="MS_EXPOSE_REP"/>
+    </Match>
+
     <!--
         ANTLR4-generated lexer/parser/visitor/listener classes.
     -->
@@ -252,6 +293,96 @@
         <Method name="declarationSha256" params="" returns="com.google.protobuf.ByteString"/>
         <Field name="declarationSha256" type="com.google.protobuf.ByteString"/>
         <Bug pattern="MS_EXPOSE_REP"/>
+    </Match>
+
+    <!-- Registry projection retains immutable protobuf values; ByteString may only export
+         copied arrays or read-only buffers, and generated WorkerRegistration has an independent
+         builder. The exact original view test verifies both. SpotBugs treats these immutable
+         classes as mutable; classify only the 14 observed method/field/type findings, not arrays,
+         other accessors, constructors or hash comparison diagnostics. Remove when recognized. -->
+    <Match>
+        <Class name="org.pangrova.metastore.client.WorkerRegistryWatchProjection$Route"/>
+        <Method name="cluster" params="" returns="com.google.protobuf.ByteString"/>
+        <Field name="cluster" type="com.google.protobuf.ByteString"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.metastore.client.WorkerRegistryWatchProjection$Route"/>
+        <Method name="&lt;init&gt;" params="com.google.protobuf.ByteString,com.google.protobuf.ByteString,com.google.protobuf.ByteString,long,long,long" returns="void"/>
+        <Field name="cluster" type="com.google.protobuf.ByteString"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.metastore.client.WorkerRegistryWatchProjection$Route"/>
+        <Method name="group" params="" returns="com.google.protobuf.ByteString"/>
+        <Field name="group" type="com.google.protobuf.ByteString"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.metastore.client.WorkerRegistryWatchProjection$Route"/>
+        <Method name="&lt;init&gt;" params="com.google.protobuf.ByteString,com.google.protobuf.ByteString,com.google.protobuf.ByteString,long,long,long" returns="void"/>
+        <Field name="group" type="com.google.protobuf.ByteString"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.metastore.client.WorkerRegistryWatchProjection$Route"/>
+        <Method name="scope" params="" returns="com.google.protobuf.ByteString"/>
+        <Field name="scope" type="com.google.protobuf.ByteString"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.metastore.client.WorkerRegistryWatchProjection$Route"/>
+        <Method name="&lt;init&gt;" params="com.google.protobuf.ByteString,com.google.protobuf.ByteString,com.google.protobuf.ByteString,long,long,long" returns="void"/>
+        <Field name="scope" type="com.google.protobuf.ByteString"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.metastore.client.WorkerRegistryWatchProjection$Cursor"/>
+        <Method name="sealedToken" params="" returns="com.google.protobuf.ByteString"/>
+        <Field name="sealedToken" type="com.google.protobuf.ByteString"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.metastore.client.WorkerRegistryWatchProjection$Cursor"/>
+        <Method name="&lt;init&gt;" params="org.pangrova.metastore.client.WorkerRegistryWatchProjection$Route,long,long,org.pangrova.metastore.client.WorkerRegistryWatchProjection$LogId,java.util.Optional,com.google.protobuf.ByteString" returns="void"/>
+        <Field name="sealedToken" type="com.google.protobuf.ByteString"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.metastore.client.WorkerRegistryWatchProjection$Lease"/>
+        <Method name="staticSha256" params="" returns="com.google.protobuf.ByteString"/>
+        <Field name="staticSha256" type="com.google.protobuf.ByteString"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.metastore.client.WorkerRegistryWatchProjection$Lease"/>
+        <Method name="&lt;init&gt;" params="org.pangrova.metastore.client.WorkerRegistryWatchProjection$Fence,long,long,com.google.protobuf.ByteString,org.pangrova.metastore.client.WorkerRegistryWatchProjection$Lifecycle,java.time.Instant" returns="void"/>
+        <Field name="staticSha256" type="com.google.protobuf.ByteString"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.metastore.client.WorkerRegistryWatchProjection$StaticIdentity"/>
+        <Method name="sha256" params="" returns="com.google.protobuf.ByteString"/>
+        <Field name="sha256" type="com.google.protobuf.ByteString"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.metastore.client.WorkerRegistryWatchProjection$StaticIdentity"/>
+        <Method name="&lt;init&gt;" params="org.pangrova.metastore.client.WorkerRegistryWatchProjection$Fence,long,com.google.protobuf.ByteString" returns="void"/>
+        <Field name="sha256" type="com.google.protobuf.ByteString"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.metastore.client.WorkerRegistryWatchProjection$StaticRecord"/>
+        <Method name="digest" params="" returns="com.google.protobuf.ByteString"/>
+        <Field name="digest" type="com.google.protobuf.ByteString"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.metastore.client.WorkerRegistryWatchProjection$StaticRecord"/>
+        <Method name="registration" params="" returns="org.pangrova.protocol.meta.v1.WorkerRegistration"/>
+        <Field name="registration" type="org.pangrova.protocol.meta.v1.WorkerRegistration"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
 
     <!-- Descriptor and protocol identities are immutable, built Protobuf values.

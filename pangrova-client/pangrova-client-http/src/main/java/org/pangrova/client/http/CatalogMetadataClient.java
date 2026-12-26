@@ -29,6 +29,9 @@ import java.util.stream.Collectors;
 public final class CatalogMetadataClient {
     public static final int MAX_SCHEMA_NAMES = 4096;
     public static final int MAX_SCHEMA_BYTES = 16 * 1024 * 1024;
+    // DESCRIBE emits the exact FILE row display name proven by FileColumnDeclaration's FILE_SIGNATURE.
+    private static final String FILE_ROW_DECLARATION = "ROW(uri VARCHAR,mime_type VARCHAR,size BIGINT,checksum VARCHAR,"
+            + "created_at TIMESTAMP)";
     private static final List<CatalogMetadataPlan.Field> CATALOG = List.of(textField("catalog_name"));
     private static final List<CatalogMetadataPlan.Field> SCHEMA = List.of(textField("schema_name"));
     private static final List<CatalogMetadataPlan.Field> TABLE = List.of(textField("table_name"));
@@ -66,6 +69,34 @@ public final class CatalogMetadataClient {
             textField("stale_reason"), textField("created_at"), textField("algorithm"), textField("metric"),
             textField("index_id"), new CatalogMetadataPlan.Field("generation", Types.INTEGER),
             textField("build_snapshot_id"), textField("last_indexed_snapshot_id"), textField("updated_at"));
+
+    private static final List<CatalogMetadataPlan.Field> INDEX_STATUS = java.util.stream.Stream.concat(
+            INDEX.stream(), java.util.stream.Stream.of(textField("current_snapshot_id"),
+                    new CatalogMetadataPlan.Field("publication_generation", Types.INTEGER),
+                    textField("publication_snapshot_id"), textField("published_at"), textField("freshness_status"),
+                    textField("coverage_status"), bigintField("published_source_objects"), bigintField("current_files"),
+                    bigintField("covered_files"), new CatalogMetadataPlan.Field("coverage_ratio", Types.DOUBLE)))
+            .toList();
+
+    private static final List<CatalogMetadataPlan.Field> MATERIALIZATION = List.of(
+            textField("name"), textField("tenant_id"), textField("kind"), textField("state"),
+            bigintField("object_revision"), bigintField("definition_revision"), textField("definer"),
+            textField("security_mode"), textField("requested_refresh_mode"),
+            textField("requested_incremental_strategy"),
+            textField("active_attempt_id"), textField("active_attempt_state"), textField("active_attempt_trigger"),
+            textField("effective_refresh_kind"), bigintField("active_attempt_definition_revision"),
+            bigintField("active_attempt_base_object_revision"),
+            new CatalogMetadataPlan.Field("active_attempt_matches_current_revision", Types.BOOLEAN),
+            textField("published_generation"), bigintField("published_definition_revision"),
+            textField("published_refresh_kind"), textField("published_table"), textField("published_at"),
+            new CatalogMetadataPlan.Field("published_readable", Types.BOOLEAN), textField("source_freshness"),
+            textField("source_observed_at"), textField("schedule_state"), bigintField("schedule_version"),
+            textField("target_lag"), textField("next_due_at"), textField("last_success_at"),
+            new CatalogMetadataPlan.Field("consecutive_failures", Types.INTEGER), textField("created_at"),
+            textField("updated_at"));
+
+    private static final List<CatalogMetadataPlan.Field> STORAGE_PROFILE = List.of(
+            textField("name"), textField("type"), textField("bucket"), textField("region"), textField("endpoint"));
 
     private static final List<CatalogMetadataPlan.Field> STAGE_DESCRIPTION = withTimestamps(STAGE);
     private static final List<CatalogMetadataPlan.Field> VOLUME_DESCRIPTION = withTimestamps(VOLUME);
@@ -273,9 +304,26 @@ public final class CatalogMetadataClient {
                 row -> name.equals(row.value(0)), timeout);
     }
 
+    /** Visible storage profile metadata from the existing SQL listing, including native SQL nulls. */
+    public CatalogMetadataCursor<CatalogMetadataRow> listStorageProfiles(Duration timeout) {
+        return fixedMetadata("SHOW STORAGE PROFILES", STORAGE_PROFILE, ignored -> true, timeout);
+    }
+
+    /** Tenant-visible, read-only materialization status, including unpublished objects and native SQL nulls. */
+    public CatalogMetadataCursor<CatalogMetadataRow> listMaterializations(Duration timeout) {
+        return fixedMetadata("SHOW MATERIALIZATIONS", MATERIALIZATION, ignored -> true, timeout);
+    }
+
     /** Native index descriptors; the generation remains an INTEGER, even for an empty result. */
     public CatalogMetadataCursor<CatalogMetadataRow> listIndexes(MetadataTableIdentifier table, Duration timeout) {
         return fixedMetadata("SHOW INDEXES FROM " + tableName(table), INDEX, ignored -> true, timeout);
+    }
+
+    /** Read-only index publication and coverage status; unknown or restricted measurements remain SQL null. */
+    public CatalogMetadataCursor<CatalogMetadataRow> listIndexesWithStatus(MetadataTableIdentifier table,
+            Duration timeout) {
+        return fixedMetadata("SHOW INDEXES FROM " + tableName(table) + " WITH STATUS", INDEX_STATUS,
+                ignored -> true, timeout);
     }
 
     public CatalogMetadataCursor<CatalogMetadataRow> listBranches(MetadataTableIdentifier table, Duration timeout) {
@@ -391,12 +439,17 @@ public final class CatalogMetadataClient {
         String writeDefault = row.value(3) == null ? null : string(row, 3);
         Object value = row.value(2);
         if (value == null) return new ExtendedColumnDescription(name, type, null, writeDefault);
-        if (!(value instanceof String storage) || !"STRUCT".equals(type)) throw CatalogMetadataPlan.invalid();
+        if (!(value instanceof String storage) || !fileRowDeclaration(type)) throw CatalogMetadataPlan.invalid();
         return switch (storage) {
             case "MANAGED" -> new ExtendedColumnDescription(name, type, CatalogFileStorage.MANAGED, writeDefault);
             case "EXTERNAL" -> new ExtendedColumnDescription(name, type, CatalogFileStorage.EXTERNAL, writeDefault);
             default -> throw CatalogMetadataPlan.invalid();
         };
+    }
+
+    private static boolean fileRowDeclaration(String type) {
+        // Preserve the existing family-only declaration; marked parameterized rows must match the FILE signature.
+        return "STRUCT".equals(type) || FILE_ROW_DECLARATION.equals(type);
     }
 
     private static String text(ResultCursor row, int index) {

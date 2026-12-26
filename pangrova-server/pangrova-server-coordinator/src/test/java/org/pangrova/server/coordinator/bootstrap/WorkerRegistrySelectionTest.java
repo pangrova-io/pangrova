@@ -43,6 +43,7 @@ class WorkerRegistrySelectionTest {
                 bootstrap.start();
                 WorkerManager wm = bootstrap.workerManager();
                 assertThat(wm).isNotNull();
+                assertSharedRegistry(bootstrap, config);
 
                 wm.registerWorker(testWorker("worker-jdbc-1", "host1", 8080));
 
@@ -62,7 +63,7 @@ class WorkerRegistrySelectionTest {
     }
 
     @Test
-    void startUsesInMemoryWorkerRegistryWhenDataSourceNull() {
+    void startUsesInMemoryWorkerRegistryWhenDataSourceNull() throws Exception {
         CoordinatorBootstrapConfig config = CoordinatorBootstrapConfig.withDefaults("wiring-mem-1", 0);
         QueryBootstrap bootstrap = new QueryBootstrap(
                 config, new NoOpTracingProvider(), null, null, null,
@@ -72,6 +73,7 @@ class WorkerRegistrySelectionTest {
         try {
             WorkerManager wm = bootstrap.workerManager();
             assertThat(wm).isNotNull();
+            assertSharedRegistry(bootstrap, config);
 
             wm.registerWorker(testWorker("worker-mem-1", "host2", 8081));
             assertThat(wm.getWorker("worker-mem-1")).isNotNull();
@@ -112,6 +114,18 @@ class WorkerRegistrySelectionTest {
                 bootstrap2.shutdown();
             }
         }
+    }
+
+    private static void assertSharedRegistry(QueryBootstrap query, CoordinatorBootstrapConfig config)
+            throws Exception {
+        var manager = query.workerManager();
+        var http = new HttpBootstrap(config, new NoOpTracingProvider(), null, query.taskStatusReceiver(),
+                query, manager, null, new CoordinatorBootstrap(config), null);
+        var managerRegistry = WorkerManager.class.getDeclaredField("registry");
+        managerRegistry.setAccessible(true);
+        var httpRegistry = HttpBootstrap.class.getDeclaredField("workerRegistry");
+        httpRegistry.setAccessible(true);
+        assertThat(httpRegistry.get(http)).isSameAs(managerRegistry.get(manager));
     }
 
     private static WorkerInfo testWorker(String id, String host, int httpPort) {

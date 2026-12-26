@@ -9,6 +9,7 @@ import io.substrait.proto.RelRoot;
 import io.substrait.proto.SetRel;
 import io.substrait.proto.Type;
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
+import org.pangrova.ai.control.feature.DatasetPhysicalPageCodec;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
 import org.pangrova.ai.control.feature.DatasetPhysicalSourceVector;
@@ -715,6 +716,62 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
 
     static void verifyPaimonPhysicalManifest(DataSource db) throws Exception {
         verifyPhysicalManifest(db, () -> {}, () -> {}, true);
+    }
+
+    @Test
+    void originalIcebergPhysicalPagesExportExactImmutableObjects() throws Exception {
+        verifyImmutablePhysicalPageExport(MigratedPostgres.create(), false);
+    }
+
+    @Test
+    void originalPaimonPhysicalPagesExportExactImmutableObjects() throws Exception {
+        verifyImmutablePhysicalPageExport(MigratedPostgres.create(), true);
+    }
+
+    /** Original sealed-and-retired lifecycle fixture; offline migration observes its actual stored pages. */
+    static void verifyImmutablePhysicalPageExport(DataSource db, boolean paimon) throws Exception {
+        verifyPhysicalManifest(db, () -> {}, () -> verifySealedPageExport(db), paimon);
+    }
+
+    private static void verifySealedPageExport(DataSource db) {
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT p.plan_sha256,p.ordinal,p.previous_member_id,p.last_member_id,p.member_count,
+                    p.page_sha256,p.members_json,h.member_count AS root_member_count
+                FROM dataset_physical_split_pages p
+                JOIN dataset_physical_split_manifests h
+                    USING (tenant_id,catalog_name,schema_name,dataset_name,version,plan_sha256)
+                WHERE h.publication_state='SEALED'
+                ORDER BY p.ordinal
+                """); var rows = query.executeQuery()) {
+            int pages = 0;
+            int members = 0;
+            String previous = "";
+            while (rows.next()) {
+                var page = new DatasetPhysicalManifest.Page(rows.getString("plan_sha256"), rows.getInt("ordinal"),
+                        rows.getString("previous_member_id"),
+                        DatasetPhysicalPageCodec.readMembers(rows.getString("members_json")),
+                        rows.getString("page_sha256"));
+                assertThat(page.ordinal()).isEqualTo(pages);
+                assertThat(page.previousMemberId()).isEqualTo(previous);
+                assertThat(page.lastMemberId()).isEqualTo(rows.getString("last_member_id"));
+                assertThat(page.members()).hasSize(rows.getInt("member_count"));
+                assertThat(rows.getInt("root_member_count")).isEqualTo(2);
+                byte[] bytes = DatasetPhysicalPageCodec.writeImmutablePage(page);
+                String content = Sha256Digests.sha256Hex(bytes);
+                assertThat(DatasetPhysicalPageCodec.readImmutablePage(bytes, bytes.length, content,
+                        page.pageSha256())).isEqualTo(page);
+                assertThat(content).isNotEqualTo(page.pageSha256());
+                assertThatThrownBy(() -> DatasetPhysicalPageCodec.readImmutablePage(bytes, bytes.length,
+                        content, "f".repeat(64))).isInstanceOf(IllegalArgumentException.class);
+                previous = page.lastMemberId();
+                pages++;
+                members += page.members().size();
+            }
+            assertThat(pages).isEqualTo(2);
+            assertThat(members).isEqualTo(2);
+        } catch (SQLException | java.io.IOException failure) {
+            throw new AssertionError("Original sealed physical page failed exact immutable migration", failure);
+        }
     }
 
     private static void verifyPhysicalManifest(DataSource db, Runnable upgrade, Runnable afterSeal,

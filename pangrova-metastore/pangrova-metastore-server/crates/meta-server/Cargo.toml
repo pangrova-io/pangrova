@@ -1,0 +1,28 @@
+[package]
+name = "meta-server"
+description = "MetaServer executable, listener assembly, configuration and process lifecycle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+recovery-test-ledger = ["meta-raft/recovery-test-ledger"]
+
+[dependencies]
+meta-common = { path = "../meta-common" }
+meta-protocol = { path = "../meta-protocol", features = ["rpc", "bootstrap-signature"] }
+meta-storage = { path = "../meta-storage" }
+meta-raft = { path = "../meta-raft" }
+meta-service = { path = "../meta-service" }
+openraft.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tonic = { workspace = true, features = ["tls-aws-lc"] }
+rustls.workspace = true
+
+[dev-dependencies]
+tokio-stream.workspace = true
+aws-lc-rs.workspace = true

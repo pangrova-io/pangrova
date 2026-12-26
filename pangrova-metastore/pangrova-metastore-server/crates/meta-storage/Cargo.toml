@@ -1,0 +1,15 @@
+[package]
+name = "meta-storage"
+description = "Physical group storage, atomic batches, pinned views and snapshot artifacts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+
+[dependencies]
+meta-common = { path = "../meta-common" }
+rocksdb.workspace = true
+librocksdb-sys.workspace = true
+
+sha2.workspace = true

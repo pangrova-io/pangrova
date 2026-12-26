@@ -60,9 +60,21 @@ public final class CoordinatorExecutionAuthority implements AutoCloseable {
 
     /** Issues a lease for a newly allocated execution identity through the backend CAS. */
     public Optional<ExecutionAnchor> acquireNew(String executionId) {
+        return acquireNew(executionId, leaseDuration);
+    }
+
+    /** Fresh backend CAS only, with the distinct duration of the original operation. */
+    public Optional<ExecutionAnchor> acquireNew(String executionId, Duration duration) {
+        Objects.requireNonNull(duration, "lease duration");
         var operation = operations.enter();
         try {
-            return backend.tryAcquire(executionId, coordinatorId, incarnation, leaseDuration);
+            return backend.tryAcquire(executionId, coordinatorId, incarnation, duration).map(anchor -> {
+                requireProcess(anchor);
+                if (!executionId.equals(anchor.executionId())) {
+                    throw new IllegalStateException("Fresh execution backend returned a different execution");
+                }
+                return anchor;
+            });
         } finally {
             operation.close();
         }

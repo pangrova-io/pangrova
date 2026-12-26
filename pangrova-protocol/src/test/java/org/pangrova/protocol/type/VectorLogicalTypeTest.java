@@ -59,6 +59,24 @@ class VectorLogicalTypeTest {
     }
 
     @Test
+    void rejectsWideWireDimensionsAsInvalidDeclarationsBeforeNarrowing() throws Exception {
+        var valid = VectorLogicalType.create(3);
+        for (long dimension : new long[]{Long.MIN_VALUE, Integer.MIN_VALUE - 1L, -1, 0,
+                65_536, Integer.MAX_VALUE + 1L, (1L << 32) + 3, Long.MAX_VALUE}) {
+            var malformed = valid.toBuilder().setConstraints(0, valid.getConstraints(0).toBuilder()
+                    .setIntegerValue(dimension)).build();
+            var received = LogicalType.parseFrom(malformed.toByteArray());
+            assertThatThrownBy(() -> VectorLogicalType.requireStorageDimension(received))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(Long.toString(dimension));
+        }
+        for (int dimension : new int[]{1, VectorLogicalType.MAX_DIMENSION}) {
+            var boundary = VectorLogicalType.create(dimension, VectorLogicalType.FLOAT64, false, true);
+            assertThat(VectorLogicalType.requireStorageDimension(boundary)).isEqualTo(dimension);
+        }
+    }
+
+    @Test
     void rejectsDimensionsOutsideStorageContract() {
         assertThatThrownBy(() -> VectorLogicalType.create(0))
                 .isInstanceOf(IllegalArgumentException.class);

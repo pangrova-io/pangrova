@@ -6,7 +6,9 @@ import org.pangrova.protocol.stage.ExactStagePreparationQualification;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
 import org.pangrova.security.audit.LoggingAuditEventWriter;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
+import org.pangrova.config.MetaDeploymentSettings;
 import org.pangrova.config.PangrovaConfiguration;
+import org.pangrova.config.constants.MetaDeploymentOptions;
 import org.pangrova.config.constants.WorkerOptions;
 import org.pangrova.server.bootstrap.ServerConfigurationLoader;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
@@ -69,6 +71,12 @@ public final class PangrovaWorkerMain {
             org.pangrova.server.bootstrap.GeneratedInputWitnessVersionedDeployment.requireExclusivePrivateMode(
                     generatedInputWitness.isPresent(), generatedInputWitnessVersioned.isPresent());
             WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
+            if (pangrovaConfig.getOptional(MetaDeploymentOptions.HOST).isPresent()) {
+                var metaDeployment = MetaDeploymentSettings.from(pangrovaConfig);
+                bootstrap.configureMetaMembership(
+                        process -> new WorkerMetaMembership(metaDeployment, process));
+                LOG.info("event=worker_membership_selected type=MetaServer workerId={}", config.workerId());
+            }
             try {
                 var datasets = WorkerDatasetReleaseDeployment.loadForStartup(args,
                         bootstrap::prepareLocalAdmissionIdentity);

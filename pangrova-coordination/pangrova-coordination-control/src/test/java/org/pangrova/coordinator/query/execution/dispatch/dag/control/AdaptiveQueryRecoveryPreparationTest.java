@@ -8,7 +8,7 @@ import org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal.Checkp
 import org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal.ShuffleAttempt;
 import org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal.ShuffleEvidence;
 import org.pangrova.planner.adaptivequery.AdaptiveQueryConfig;
-import org.pangrova.protocol.catalog.OriginalAdaptiveLayoutHeader;
+import org.pangrova.protocol.shuffle.OriginalAdaptiveLayoutHeader;
 import org.pangrova.protocol.shuffle.codec.ShuffleProducerSetChecksum;
 import org.pangrova.query.api.session.QuerySession.SnapshotReadFence;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot;
@@ -222,7 +222,7 @@ class AdaptiveQueryRecoveryPreparationTest {
                 new Class<?>[] {org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal.class},
                 (proxy, method, args) -> {
                     assertThat(method.getName()).isEqualTo("reserveOriginalAdaptiveShuffleIntent");
-                    var abstractIntent = org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent.decode(
+                    var abstractIntent = org.pangrova.protocol.shuffle.OriginalAdaptiveShuffleIntent.decode(
                             (byte[]) args[6]);
                     assertThat(abstractIntent.outputAllocation()).isEqualTo(egress.shuffleId());
                     return reservations.incrementAndGet() == 1;
@@ -258,8 +258,8 @@ class AdaptiveQueryRecoveryPreparationTest {
 
     private static void assertAdaptiveGrantIntent(org.pangrova.protocol.v2.TaskRequest ready,
             String output) throws Exception {
-        var intent = org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent.fromBoundRequests(List.of(ready));
-        var frozen = org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent.decode(intent.encode());
+        var intent = org.pangrova.protocol.shuffle.OriginalAdaptiveShuffleIntent.fromBoundRequests(List.of(ready));
+        var frozen = org.pangrova.protocol.shuffle.OriginalAdaptiveShuffleIntent.decode(intent.encode());
         var attempt = ready.getAttempt();
         var deadline = ready.getDeadlineEpochMs();
         String input = ready.getExchangeInputs(0).getExternal().getShuffleId();

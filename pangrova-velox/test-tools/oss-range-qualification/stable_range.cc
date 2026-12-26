@@ -3,7 +3,7 @@
 #include "engine/resource/oss/OssScopedVersionReader.h"
 #include "engine/resource/oss/OssProviderSession.h"
 #include "engine/resource/oss/OssVersionedPutBody.h"
-#include "engine/resource/ScopedVersionReadLease.h"
+#include "engine/resource/storage/lease/ScopedVersionReadLease.h"
 #include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/FileContentIdentity.h"

@@ -1,0 +1,101 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.ExecutionExpectedOwner;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
+
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+
+import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.require;
+
+/** Exact typed Rust execution_owner_model stable intent bytes, not protobuf serialization. */
+final class ExecutionOwnerIntentCodec {
+    private static final byte[] DOMAIN =
+            "PANGROVA-META-EXECUTION-OWNER-INTENT-V1\0".getBytes(StandardCharsets.US_ASCII);
+    private static final int NANOS_PER_MICRO = 1_000;
+
+    private ExecutionOwnerIntentCodec() {}
+
+    static ByteString digest(ExecutionOwnerMutationRequest request) {
+        WorkerRegistryIntentCodec.requireOpaque(request.getOperationId());
+        require(request.hasOwner() && request.hasAbsoluteDeadline(), "Missing exact execution owner intent");
+        var time = MetaWireCodec.decodeInstant(request.getAbsoluteDeadline());
+        requireMicros(time);
+        boolean bulk = request.hasRenewOwned() || request.hasYieldOwned() || request.hasClaimExpired();
+        if (bulk) require(request.getExecutionId().isEmpty(), "Bulk operation has no individual execution identity");
+        else AnchorIdentity.requireOrdinaryExecution(request.getExecutionId());
+        var buffer = new ByteArrayOutputStream();
+        try (var out = new DataOutputStream(buffer)) {
+            out.write(DOMAIN);
+            frame(out, request.getOperationId().toByteArray());
+            frame(out, request.getExecutionId().getBytes(StandardCharsets.UTF_8));
+            CoordinatorMembershipIntentCodec.fence(out, request.getOwner());
+            out.writeLong(time.getEpochSecond());
+            out.writeInt(time.getNano());
+            switch (request.getActionCase()) {
+                case ACQUIRE_FRESH -> {
+                    out.writeByte(1);
+                    require(request.getAcquireFresh().hasLeaseMillis()
+                            && request.getAcquireFresh().getLeaseMillis() > 0, "Invalid execution lease");
+                    out.writeLong(request.getAcquireFresh().getLeaseMillis());
+                }
+                case REPLACE_EXPIRED -> {
+                    out.writeByte(2);
+                    require(request.getReplaceExpired().hasExpected()
+                            && request.getReplaceExpired().hasLeaseMillis()
+                            && request.getReplaceExpired().getLeaseMillis() > 0, "Invalid replacement intent");
+                    expected(out, request.getReplaceExpired().getExpected());
+                    out.writeLong(request.getReplaceExpired().getLeaseMillis());
+                }
+                case YIELD_OWNER -> {
+                    out.writeByte(3);
+                    require(request.getYieldOwner().hasExpected(), "Missing exact owner to yield");
+                    expected(out, request.getYieldOwner().getExpected());
+                }
+                case RENEW_OWNED -> {
+                    out.writeByte(4);
+                    require(request.getRenewOwned().hasLeaseMillis()
+                            && request.getRenewOwned().getLeaseMillis() > 0, "Invalid bulk lease");
+                    out.writeLong(request.getRenewOwned().getLeaseMillis());
+                }
+                case YIELD_OWNED -> out.writeByte(5);
+                case CLAIM_EXPIRED -> {
+                    var claim = request.getClaimExpired();
+                    require(claim.hasLeaseMillis() && claim.getLeaseMillis() > 0
+                            && claim.hasMaxBatch() && claim.getMaxBatch() != 0, "Invalid bounded expired claim");
+                    out.writeByte(6);
+                    out.writeLong(claim.getLeaseMillis());
+                    out.writeInt(claim.getMaxBatch());
+                }
+                default -> throw new IllegalArgumentException("Missing execution owner action");
+            }
+            return WorkerRegistryIntentCodec.sha256(ByteString.copyFrom(buffer.toByteArray()));
+        } catch (IOException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+
+    static void requireMicros(Instant time) {
+        require(time.getNano() % NANOS_PER_MICRO == 0, "Noncanonical exact execution time");
+    }
+
+    private static void expected(DataOutputStream out, ExecutionExpectedOwner old) throws IOException {
+        require(old.hasFencingToken() && old.getFencingToken() > 0 && old.hasVersion() && old.getVersion() > 0,
+                "Missing exact predecessor token or version");
+        AnchorIdentity.requireProcess(old.getOwnerId(), old.getOwnerIncarnation());
+        frame(out, old.getOwnerId().getBytes(StandardCharsets.UTF_8));
+        frame(out, old.getOwnerIncarnation().getBytes(StandardCharsets.UTF_8));
+        out.writeLong(old.getFencingToken());
+        out.writeLong(old.getVersion());
+    }
+
+    private static void frame(DataOutputStream out, byte[] value) throws IOException {
+        out.writeShort(value.length);
+        out.write(value);
+    }
+}

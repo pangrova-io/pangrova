@@ -24,6 +24,7 @@ import org.pangrova.testing.testkit.PostgresCommitWireFault;
 import org.pangrova.persistence.query.api.enums.JournalAdmissionOutcome;
 import org.pangrova.persistence.query.api.exception.JournalWriteException;
 import org.pangrova.persistence.query.api.state.QueryStateJournal.MaintenanceAdmissionTerm;
+import org.pangrova.persistence.query.api.state.CommittedTaskIssuanceReader;
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcCoordinatorWorkRecovery;
@@ -227,6 +228,7 @@ class JdbcQueryStateJournalIntegrationTest {
     void reopensOnlyExactCommittedIssuanceUnderOriginalCurrentAnchor() {
         String id = "private-original-lookup";
         var store = new JdbcExecutionAnchorStore(dataSource);
+        CommittedTaskIssuanceReader committed = journal;
         var duration = Duration.ofMinutes(1);
         var owner = store.tryAcquire(id, "owner", "boot", duration).orElseThrow();
         journal.appendQueryEventSync(new QueryStateEvent(JournalEventContext.create(100, "owner"),
@@ -236,23 +238,60 @@ class JdbcQueryStateJournalIntegrationTest {
         var issuance = new TaskIssuance("worker-host", 8081, owner.ownerIncarnation(), owner.fencingToken(),
                 seal, null, null, new TaskIssuance.DrainIdentity("d".repeat(64), false));
         var event = new TaskStateEvent(context, id, "private-task", "worker-id", "SCHEDULED", 1, 0, issuance);
-        assertThat(journal.findCommittedTaskIssuance(owner, context.eventId(),
+        assertThat(committed.findCommittedTaskIssuance(owner, context.eventId(),
                 event.taskId(), event.workerId(), seal)).isEmpty();
         journal.appendTaskIssuancesSync(List.of(event));
-        assertThat(journal.findCommittedTaskIssuance(owner, context.eventId(),
+        assertThat(committed.findCommittedTaskIssuance(owner, context.eventId(),
                 event.taskId(), event.workerId(), seal)).contains(event);
-        assertThat(journal.findCommittedTaskIssuance(owner, context.eventId(),
+        assertThat(committed.findCommittedTaskIssuance(owner, context.eventId(),
                 event.taskId(), "different-worker", seal)).isEmpty();
-        assertThat(journal.findCommittedTaskIssuance(owner, context.eventId(),
+        assertThat(committed.findCommittedTaskIssuance(owner, context.eventId(),
                 "different-task", event.workerId(), seal)).isEmpty();
-        assertThat(journal.findCommittedTaskIssuance(owner, context.eventId(),
+        assertThat(committed.findCommittedTaskIssuance(owner, context.eventId(),
                 event.taskId(), event.workerId(), new byte[] {1, 2, 4})).isEmpty();
 
         assertTrue(store.yield(owner));
         var successor = store.tryAcquire(id, "successor", "new-boot", duration).orElseThrow();
-        assertThat(journal.findCommittedTaskIssuance(owner, context.eventId(),
+        assertThat(committed.findCommittedTaskIssuance(owner, context.eventId(),
                 event.taskId(), event.workerId(), seal)).isEmpty();
-        assertThat(journal.findCommittedTaskIssuance(successor, context.eventId(),
+        assertThat(committed.findCommittedTaskIssuance(successor, context.eventId(),
+                event.taskId(), event.workerId(), seal)).isEmpty();
+    }
+
+    @Test
+    void committedIssuanceReaderRejectsMalformedLocatorAndExpiredOriginalOwner() throws SQLException {
+        String id = "private-original-expired";
+        var store = new JdbcExecutionAnchorStore(dataSource);
+        var owner = store.tryAcquire(id, "owner", "boot", Duration.ofMinutes(1)).orElseThrow();
+        journal.appendQueryEventSync(new QueryStateEvent(JournalEventContext.create(100, "owner"),
+                id, "SELECT 1", "{}", "RUNNING"));
+        byte[] seal = {1, 2, 3};
+        var context = JournalEventContext.create(105, owner.ownerId());
+        var issuance = new TaskIssuance("worker-host", 8081, owner.ownerIncarnation(), owner.fencingToken(),
+                seal, null, null, new TaskIssuance.DrainIdentity("d".repeat(64), false));
+        var event = new TaskStateEvent(context, id, "private-task", "worker-id", "SCHEDULED", 1, 0, issuance);
+        journal.appendTaskIssuancesSync(List.of(event));
+        CommittedTaskIssuanceReader committed = journal;
+        assertThat(committed.findCommittedTaskIssuance(owner, context.eventId(),
+                event.taskId(), event.workerId(), seal)).contains(event);
+        assertThat(committed.findCommittedTaskIssuance(owner, java.util.UUID.randomUUID(),
+                event.taskId(), event.workerId(), seal)).isEmpty();
+        assertThat(committed.findCommittedTaskIssuance(owner, context.eventId(),
+                "", event.workerId(), seal)).isEmpty();
+        assertThat(committed.findCommittedTaskIssuance(owner, context.eventId(),
+                event.taskId(), "", seal)).isEmpty();
+        assertThat(committed.findCommittedTaskIssuance(owner, context.eventId(),
+                event.taskId(), event.workerId(), new byte[0])).isEmpty();
+        assertThat(committed.findCommittedTaskIssuance(owner, context.eventId(),
+                event.taskId(), event.workerId(), new byte[65_537])).isEmpty();
+        try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
+                UPDATE execution_anchor SET expires_at=clock_timestamp()-interval '1 second'
+                WHERE execution_id=?
+                """)) {
+            statement.setString(1, id);
+            assertThat(statement.executeUpdate()).isEqualTo(1);
+        }
+        assertThat(committed.findCommittedTaskIssuance(owner, context.eventId(),
                 event.taskId(), event.workerId(), seal)).isEmpty();
     }
 

@@ -10,7 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "engine/resource/ImmutableArtifactCache.h"
+#include "engine/resource/artifact/cache/MaterializedArtifact.h"
 #include "pangrova/protocol/v2/execution_binding.pb.h"
 #include "engine/split/SplitConfig.h"
 
@@ -18,7 +18,10 @@ namespace substrait {
 class Plan;
 }
 
-namespace pangrova::resource { class OwnerMemoryResource; }
+namespace pangrova::resource {
+class OwnerMemoryResource;
+class TaskObjectReadBudget;
+}
 
 namespace pangrova::artifact {
 

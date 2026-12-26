@@ -24,6 +24,10 @@ public interface StageImportTransactionAuthority {
             StageImportManifest manifest, StageImportAccess.Attempt attempt) throws SQLException {
         return Optional.empty();
     }
+    /** Returns the exact historical Worker issuance under the already authorized recovery transaction. */
+    StageImportAccess.PredecessorIssuance predecessorIssuance(Connection connection,
+            StageImportManifest manifest, StageImportAccess.Attempt predecessor) throws SQLException;
+
     /** Installations without an independently assembled read owner cannot observe its issuance. */
     default void requireFrozenReadIssuance(Connection connection, StageImportManifest manifest,
             StageImportStore.FrozenExactIntent frozen, StageImportAccess.FrozenReadIssue issue,

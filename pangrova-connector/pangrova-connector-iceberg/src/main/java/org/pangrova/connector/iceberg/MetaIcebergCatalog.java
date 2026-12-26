@@ -1,0 +1,338 @@
+package org.pangrova.connector.iceberg;
+
+import org.apache.iceberg.BaseMetastoreCatalog;
+import org.apache.iceberg.CatalogUtil;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.TableOperations;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.SupportsNamespaces;
+import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.AlreadyExistsException;
+import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.exceptions.NamespaceNotEmptyException;
+import org.apache.iceberg.exceptions.NoSuchNamespaceException;
+import org.apache.iceberg.exceptions.NoSuchTableException;
+import org.apache.iceberg.exceptions.NotAuthorizedException;
+import org.apache.iceberg.exceptions.ServiceUnavailableException;
+import org.apache.iceberg.io.FileIO;
+import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority;
+import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Actor;
+import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Observation;
+import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Receipt;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.function.Supplier;
+
+/**
+ * Official Iceberg SDK Catalog for a managed catalog whose current pointer
+ * and namespace bindings are owned by Meta authority. SDK metadata JSON,
+ * manifests, snapshots, statistics and data files remain native; no manifest
+ * or history is copied into Meta.
+ *
+ * <p>External JDBC/REST/Hadoop catalogs are created by their existing SDK
+ * owners and are never routed through this class.</p>
+ */
+final class MetaIcebergCatalog extends BaseMetastoreCatalog implements SupportsNamespaces, AutoCloseable {
+    private final String catalogName;
+    private final ManagedTableCatalogAuthority authority;
+    private final Supplier<Actor> actorSupplier;
+    private final FileIO fileIO;
+    private final Map<String, String> properties;
+    private final String warehouseLocation;
+
+    MetaIcebergCatalog(String catalogName, ManagedTableCatalogAuthority authority,
+                       Supplier<Actor> actorSupplier, FileIO fileIO,
+                       Map<String, String> properties, String warehouseLocation) {
+        this.catalogName = requireText(catalogName, "catalog name");
+        this.authority = Objects.requireNonNull(authority, "authority");
+        this.actorSupplier = Objects.requireNonNull(actorSupplier, "actorSupplier");
+        this.fileIO = Objects.requireNonNull(fileIO, "fileIO");
+        this.properties = Map.copyOf(properties == null ? Map.of() : properties);
+        this.warehouseLocation = requireText(warehouseLocation, "warehouse");
+    }
+
+    @Override
+    public String name() {
+        return catalogName;
+    }
+
+    @Override
+    public void initialize(String name, Map<String, String> newProperties) {
+        // Construction already binds the verified catalog identity; no implicit reconfiguration.
+        if (name != null && !name.equals(catalogName)) {
+            throw new IllegalArgumentException("Managed Iceberg catalog identity is immutable");
+        }
+    }
+
+    FileIO io() {
+        return fileIO;
+    }
+
+    ManagedTableCatalogAuthority authority() {
+        return authority;
+    }
+
+    Actor actor() {
+        Actor actor = actorSupplier.get();
+        if (actor == null) {
+            throw new NotAuthorizedException("Managed Iceberg catalog requires an authenticated session actor");
+        }
+        return actor;
+    }
+
+    Observation observe(Supplier<Observation> action) {
+        try {
+            return Objects.requireNonNull(action.get(), "managed catalog observation");
+        } catch (SecurityException denied) {
+            throw new NotAuthorizedException("Managed Iceberg catalog denied: %s", denied.getMessage());
+        } catch (IllegalStateException unavailable) {
+            throw new ServiceUnavailableException("Managed Iceberg catalog unavailable: %s",
+                    unavailable.getMessage());
+        }
+    }
+
+    @Override
+    protected TableOperations newTableOps(TableIdentifier tableIdentifier) {
+        return new MetaIcebergTableOperations(this, tableIdentifier);
+    }
+
+    @Override
+    protected String defaultWarehouseLocation(TableIdentifier table) {
+        Namespace namespace = table.namespace();
+        if (namespace.length() != 1) {
+            throw new IllegalArgumentException("Managed Iceberg catalog supports one-level namespaces");
+        }
+        String base = stripTrailingSlash(warehouseLocation);
+        return base + "/" + namespace.level(0) + "/" + table.name();
+    }
+
+    @Override
+    protected Map<String, String> properties() {
+        return properties;
+    }
+
+    @Override
+    public List<TableIdentifier> listTables(Namespace namespace) {
+        String selected = namespaceName(namespace);
+        Actor actor = actor();
+        Observation observation = observe(() -> authority.listTables(actor, selected));
+        if (!observation.present()) {
+            throw new NoSuchNamespaceException("Namespace does not exist: %s", namespace);
+        }
+        List<TableIdentifier> tables = new ArrayList<>(observation.tables().size());
+        for (var table : observation.tables()) {
+            tables.add(TableIdentifier.of(namespace, table.table()));
+        }
+        return tables;
+    }
+
+    @Override
+    public boolean tableExists(TableIdentifier identifier) {
+        String selected = namespaceName(identifier.namespace());
+        Actor actor = actor();
+        return observe(() -> authority.table(actor, selected, identifier.name())).present();
+    }
+
+    @Override
+    public void renameTable(TableIdentifier from, TableIdentifier to) {
+        String fromNamespace = namespaceName(from.namespace());
+        String toNamespace = namespaceName(to.namespace());
+        Actor actor = actor();
+        Observation observation = observe(() -> authority.table(actor, fromNamespace, from.name()));
+        if (!observation.present()) {
+            throw new NoSuchTableException("Table does not exist: %s", from);
+        }
+        var current = observation.tables().get(0);
+        Receipt receipt = authority.renameTable(actor, fromNamespace, from.name(), current.headRevision(),
+                current.metadataLocation(), toNamespace, to.name());
+        requireApplied(receipt, "rename " + from + " to " + to);
+    }
+
+    @Override
+    public boolean dropTable(TableIdentifier identifier, boolean purge) {
+        String namespace = namespaceName(identifier.namespace());
+        Actor actor = actor();
+        Observation observation = observe(() -> authority.table(actor, namespace, identifier.name()));
+        if (!observation.present()) {
+            return false;
+        }
+        var current = observation.tables().get(0);
+        Receipt receipt = authority.dropTable(actor, namespace, identifier.name(),
+                current.headRevision(), current.metadataLocation());
+        requireApplied(receipt, "drop table " + identifier);
+        if (purge) {
+            TableMetadata metadata = TableMetadataParser.read(fileIO, current.metadataLocation());
+            CatalogUtil.dropTableData(fileIO, metadata);
+        }
+        return true;
+    }
+
+    // ─── Namespaces ──────────────────────────────────────────────────────────
+
+    @Override
+    public void createNamespace(Namespace namespace, Map<String, String> metadata) {
+        String selected = namespaceName(namespace);
+        Actor actor = actor();
+        Receipt receipt = authority.createNamespace(actor, selected,
+                metadata == null ? Map.of() : metadata);
+        switch (receipt.outcome()) {
+            case APPLIED -> { }
+            case CONFLICT -> throw new AlreadyExistsException("Namespace already exists: %s", namespace);
+            case DENIED -> throw new NotAuthorizedException("Namespace creation denied: %s", namespace);
+            case UNAVAILABLE, UNKNOWN -> throw new ServiceUnavailableException(
+                    "Namespace creation unavailable: %s (%s)", namespace, receipt.detail());
+            default -> throw new IllegalStateException("Unknown namespace creation outcome");
+        }
+    }
+
+    @Override
+    public List<Namespace> listNamespaces() {
+        Actor actor = actor();
+        Observation observation = observe(() -> authority.listNamespaces(actor));
+        if (!observation.present()) {
+            throw new ServiceUnavailableException("Managed Iceberg catalog %s is absent", catalogName);
+        }
+        List<Namespace> namespaces = new ArrayList<>(observation.namespaces().size());
+        for (var namespace : observation.namespaces()) {
+            namespaces.add(Namespace.of(namespace.namespace()));
+        }
+        return namespaces;
+    }
+
+    @Override
+    public List<Namespace> listNamespaces(Namespace namespace) {
+        if (namespace == null || namespace.isEmpty()) {
+            return listNamespaces();
+        }
+        if (namespace.length() != 1) {
+            throw new NoSuchNamespaceException("Namespace does not exist: %s", namespace);
+        }
+        if (!namespaceExists(namespace)) {
+            throw new NoSuchNamespaceException("Namespace does not exist: %s", namespace);
+        }
+        return List.of();
+    }
+
+    @Override
+    public boolean namespaceExists(Namespace namespace) {
+        if (namespace == null || namespace.length() != 1) {
+            return false;
+        }
+        Actor actor = actor();
+        String selected = namespace.level(0);
+        return observe(() -> authority.namespace(actor, selected)).present();
+    }
+
+    @Override
+    public Map<String, String> loadNamespaceMetadata(Namespace namespace) {
+        String selected = namespaceName(namespace);
+        Actor actor = actor();
+        Observation observation = observe(() -> authority.namespace(actor, selected));
+        if (!observation.present()) {
+            throw new NoSuchNamespaceException("Namespace does not exist: %s", namespace);
+        }
+        return Map.copyOf(observation.namespaces().get(0).properties());
+    }
+
+    @Override
+    public boolean dropNamespace(Namespace namespace) throws NamespaceNotEmptyException {
+        String selected = namespaceName(namespace);
+        Actor actor = actor();
+        Observation observation = observe(() -> authority.namespace(actor, selected));
+        if (!observation.present()) {
+            return false;
+        }
+        Observation tables = observe(() -> authority.listTables(actor, selected));
+        if (!tables.tables().isEmpty()) {
+            throw new NamespaceNotEmptyException("Namespace is not empty: %s", namespace);
+        }
+        Receipt receipt = authority.dropNamespace(actor, selected, observation.namespaces().get(0).revision());
+        switch (receipt.outcome()) {
+            case APPLIED -> {
+                return true;
+            }
+            case CONFLICT -> throw new CommitFailedException("Namespace changed during drop: %s", namespace);
+            case DENIED -> throw new NotAuthorizedException("Namespace drop denied: %s", namespace);
+            case UNAVAILABLE, UNKNOWN -> throw new ServiceUnavailableException(
+                    "Namespace drop unavailable: %s (%s)", namespace, receipt.detail());
+            default -> throw new IllegalStateException("Unknown namespace drop outcome");
+        }
+    }
+
+    @Override
+    public boolean setProperties(Namespace namespace, Map<String, String> updates) {
+        return alterNamespace(namespace, updates == null ? Map.of() : updates, List.of());
+    }
+
+    @Override
+    public boolean removeProperties(Namespace namespace, Set<String> removals) {
+        return alterNamespace(namespace, Map.of(), removals == null ? List.of() : new ArrayList<>(removals));
+    }
+
+    private boolean alterNamespace(Namespace namespace, Map<String, String> updates, List<String> removals) {
+        String selected = namespaceName(namespace);
+        Actor actor = actor();
+        Observation observation = observe(() -> authority.namespace(actor, selected));
+        if (!observation.present()) {
+            throw new NoSuchNamespaceException("Namespace does not exist: %s", namespace);
+        }
+        Receipt receipt = authority.alterNamespace(actor, selected,
+                observation.namespaces().get(0).revision(), updates, removals);
+        switch (receipt.outcome()) {
+            case APPLIED -> {
+                return true;
+            }
+            case CONFLICT -> throw new CommitFailedException("Namespace changed during property update: %s", namespace);
+            case DENIED -> throw new NotAuthorizedException("Namespace update denied: %s", namespace);
+            case UNAVAILABLE -> throw new ServiceUnavailableException("Namespace update unavailable: %s", namespace);
+            default -> throw new IllegalStateException("Unknown namespace update outcome");
+        }
+    }
+
+    private static String namespaceName(Namespace namespace) {
+        if (namespace == null || namespace.length() != 1 || namespace.level(0).isBlank()) {
+            throw new IllegalArgumentException("Managed Iceberg catalog requires one-level namespace");
+        }
+        return namespace.level(0);
+    }
+
+    private static String stripTrailingSlash(String value) {
+        String result = value;
+        while (result.length() > 1 && result.endsWith("/")) {
+            result = result.substring(0, result.length() - 1);
+        }
+        return result;
+    }
+
+    private static String requireText(String value, String name) {
+        if (value == null || value.isBlank() || value.indexOf('\0') >= 0) {
+            throw new IllegalArgumentException("Managed Iceberg catalog " + name + " is required");
+        }
+        return value;
+    }
+
+    static void requireApplied(Receipt receipt, String action) {
+        switch (receipt.outcome()) {
+            case APPLIED -> {
+                return;
+            }
+            case CONFLICT -> throw new CommitFailedException(
+                    "Managed Meta catalog compare-and-set conflict during %s", action);
+            case DENIED -> throw new NotAuthorizedException(
+                    "Managed Meta catalog denied %s (%s)", action, receipt.detail());
+            case UNAVAILABLE, UNKNOWN -> throw new ServiceUnavailableException(
+                    "Managed Meta catalog authority unavailable during %s (%s)", action, receipt.detail());
+            default -> throw new IllegalStateException("Unknown managed Meta catalog mutation outcome");
+        }
+    }
+
+    @Override
+    public void close() {
+        // FileIO is owned and closed by the enclosing connector/factory.
+    }
+}

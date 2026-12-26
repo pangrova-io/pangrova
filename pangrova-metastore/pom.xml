@@ -12,6 +12,8 @@
     <name>Pangrova Metastore</name>
     <description>Metadata and control-plane store contracts, backend implementations, and canonical schema migrations</description>
     <modules>
+        <module>pangrova-metastore-api</module>
+        <module>pangrova-metastore-client</module>
         <module>pangrova-metastore-migrations</module>
         <module>pangrova-metastore-indexing-api</module>
         <module>pangrova-metastore-indexing-postgresql</module>

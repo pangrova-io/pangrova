@@ -1,6 +1,6 @@
 // Exercises the real shared lifetime owner without provider or format SDKs.
-#include "engine/resource/StorageReadLease.h"
-#include "engine/resource/ScopedTaskReadDeadline.h"
+#include "engine/resource/storage/lease/StorageReadLease.h"
+#include "engine/resource/storage/lease/ScopedTaskReadDeadline.h"
 
 #include <future>
 #include <iostream>

@@ -6,7 +6,7 @@ import org.pangrova.persistence.query.api.enums.RecoveredTaskDrainOutcome;
 import org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal.Checkpoint;
 import org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal.ShuffleAttempt;
 import org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal.ShuffleEvidence;
-import org.pangrova.protocol.catalog.OriginalAdaptiveLayoutHeader;
+import org.pangrova.protocol.shuffle.OriginalAdaptiveLayoutHeader;
 import org.pangrova.query.api.journal.JournalEventContext;
 import org.pangrova.query.api.journal.TaskStateEvent;
 

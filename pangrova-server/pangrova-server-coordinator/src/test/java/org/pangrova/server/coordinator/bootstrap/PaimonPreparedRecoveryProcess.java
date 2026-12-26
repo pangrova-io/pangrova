@@ -1,7 +1,8 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.protocol.catalog.ConnectorServiceContracts;
-import org.pangrova.protocol.catalog.enums.PaimonCompactionPreparationPhase;
+import org.pangrova.persistence.workflow.api.maintenance.PaimonCompactionRecoveryRetirement;
+import org.pangrova.persistence.workflow.api.maintenance.enums.PaimonCompactionPreparationPhase;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
@@ -103,7 +104,7 @@ public final class PaimonPreparedRecoveryProcess {
             var descriptor = catalog.getCatalogDescriptor(name).orElseThrow();
             return new CatalogDeploymentIdentity(descriptor.incarnationId(), descriptor.revision());
         });
-        var retirement = new JdbcPaimonCompactionRecoveryRetirement(db);
+        PaimonCompactionRecoveryRetirement retirement = new JdbcPaimonCompactionRecoveryRetirement(db);
         var stages = new AtomicInteger();
         var genericRetirements = new AtomicInteger();
         var qualifications = new AtomicInteger();

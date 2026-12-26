@@ -19,6 +19,7 @@ import org.pangrova.observability.logging.LogContext;
 import org.pangrova.observability.sdk.tracing.otel.CurrentSpanIds;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.http.TaskAdmitted;
 import org.pangrova.protocol.http.TaskRuntimeFilterDelivery;
 import org.pangrova.protocol.catalog.TaskRuntimeFilterWire;
@@ -29,10 +30,13 @@ import org.pangrova.protocol.http.TaskSubmitAck;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
 import org.pangrova.protocol.v2.ExchangeInputBinding;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.shuffle.exchange.ExchangeTransport;
 import org.pangrova.transport.http.SizeLimitedInputStream;
 import org.pangrova.worker.task.TaskManager;
+import org.pangrova.worker.task.admission.TaskAdmissionAuthority;
+import org.pangrova.worker.task.admission.TaskAdmissionProof;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -68,6 +72,7 @@ public final class TaskResource implements Closeable {
     private final String resultProtocol;
     private final org.pangrova.worker.result.ResultReadTickets resultTickets;
     private final org.pangrova.observability.api.tracing.TracingProvider tracingProvider;
+    private final TaskAdmissionAuthority taskAdmissionAuthority;
 
     public record ResultTicketTransport(
             String protocol, org.pangrova.worker.result.ResultReadTickets tickets) {}
@@ -110,6 +115,19 @@ public final class TaskResource implements Closeable {
             int transportPort,
             org.pangrova.observability.api.tracing.TracingProvider tracingProvider,
             ResultTicketTransport resultBinding) {
+        this(taskManager, exchangeTransport, workerHost, transportPort, tracingProvider,
+                resultBinding, null);
+    }
+
+    /** Binds the exact Meta task-selection authority used instead of the legacy handshake. */
+    public TaskResource(
+            TaskManager taskManager,
+            ExchangeTransport<TaskAttemptId, ExchangeInputBinding> exchangeTransport,
+            String workerHost,
+            int transportPort,
+            org.pangrova.observability.api.tracing.TracingProvider tracingProvider,
+            ResultTicketTransport resultBinding,
+            TaskAdmissionAuthority taskAdmissionAuthority) {
         this.taskManager = checkNotNull(taskManager, "taskManager must not be null");
         this.exchangeTransport =
                 checkNotNull(exchangeTransport, "exchangeTransport must not be null");
@@ -118,6 +136,7 @@ public final class TaskResource implements Closeable {
         this.resultProtocol = ResultProtocol.fromValue(resultBinding.protocol()).value();
         this.resultTickets = resultBinding.tickets();
         this.tracingProvider = tracingProvider;
+        this.taskAdmissionAuthority = taskAdmissionAuthority;
     }
 
     /**
@@ -212,12 +231,28 @@ public final class TaskResource implements Closeable {
     }
 
     private CompletionStage<Response> executeSubmit(SubmitTaskRequest request, TaskManager.TaskBodyAdmission body) {
-        // Classify a missing or stale control epoch through the fail-closed
-        // fencing path before full contract validation. This check is pure and
-        // must precede every admission side effect.
-        taskManager.verifyControlEpochForAdmission(
-                request.taskRequest().getAttempt().getControlEpoch());
-        taskManager.verifyAdmissionDeadline(request.taskRequest().getDeadlineEpochMs());
+        // In Meta mode verify the exact original canonical task through the selected
+        // authority before any admission side effect. Otherwise classify a missing or
+        // stale control epoch through the legacy fail-closed fencing path first.
+        TaskAdmissionProof proof = null;
+        if (taskAdmissionAuthority != null) {
+            TaskAdmissionSealRequest seal;
+            try {
+                seal = CanonicalTaskAdmissionSeals.create(request.taskRequest());
+                CanonicalTaskAdmissionSeals.validate(seal, seal.getAttempt().getTaskId());
+            } catch (IllegalArgumentException invalidRequest) {
+                return CompletableFuture.completedFuture(rejectSubmit(
+                        Response.Status.BAD_REQUEST.getStatusCode(), invalidRequest.getMessage()));
+            }
+            taskManager.verifyAdmissionDeadline(request.taskRequest().getDeadlineEpochMs());
+            proof = taskAdmissionAuthority.verify(seal);
+            taskManager.bindVerifiedTaskAdmission(
+                    request.taskRequest().getAttempt().getControlEpoch(), proof);
+        } else {
+            taskManager.verifyControlEpochForAdmission(
+                    request.taskRequest().getAttempt().getControlEpoch());
+            taskManager.verifyAdmissionDeadline(request.taskRequest().getDeadlineEpochMs());
+        }
         // Validate the one canonical contract before any admission side effect.
         ValidatedTaskSubmission validated;
         try {
@@ -228,7 +263,9 @@ public final class TaskResource implements Closeable {
         }
         taskManager.verifyExecutionOwnerForAdmission(request);
         ResultEndpoint endpoint = resultEndpoint(validated);
-        var ownership = taskManager.submitValidatedTask(validated, body);
+        var ownership = proof == null
+                ? taskManager.submitValidatedTask(validated, body)
+                : taskManager.submitValidatedTask(validated, body, proof);
         var attempt = request.taskRequest().getAttempt();
         String taskId = attempt.getTaskId();
         String query = attempt.getQueryOrJobId();
@@ -305,6 +342,18 @@ public final class TaskResource implements Closeable {
                     fenceError.reason(),
                     fenceError.getMessage());
             return rejectSubmit(status, fenceError.getMessage());
+        }
+        if (e instanceof org.pangrova.worker.exception.TaskAdmissionAuthorityException authorityError) {
+            int status = authorityError.reason()
+                            == org.pangrova.worker.enums.TaskAdmissionAuthorityReason.DENIED
+                    ? Response.Status.CONFLICT.getStatusCode()
+                    : Response.Status.SERVICE_UNAVAILABLE.getStatusCode();
+            LOG.warn(
+                    "event=task_submit_authority_rejected queryId={} reason={} error={}",
+                    queryId,
+                    authorityError.reason(),
+                    authorityError.getMessage());
+            return rejectSubmit(status, authorityError.getMessage());
         }
         if (e instanceof org.pangrova.worker.exception.ExecutionOwnerFenceException) {
             LOG.warn(

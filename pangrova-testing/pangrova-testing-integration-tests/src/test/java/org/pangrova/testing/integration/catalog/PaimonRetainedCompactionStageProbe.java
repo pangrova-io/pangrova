@@ -30,7 +30,8 @@ import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
 import org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority;
 import org.pangrova.persistence.table.postgresql.maintenance.JdbcTableControlMaintenanceStore;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
-import org.pangrova.protocol.catalog.enums.PaimonCompactionPreparationPhase;
+import org.pangrova.persistence.workflow.api.maintenance.PaimonCompactionRecoveryRetirement;
+import org.pangrova.persistence.workflow.api.maintenance.enums.PaimonCompactionPreparationPhase;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
@@ -408,7 +409,7 @@ final class PaimonRetainedCompactionStageProbe {
             PaimonCompactionAuthority.Recorded recorded, ExecutionAnchor original, LeaseEntry originalLease,
             boolean replace) {
         var run = recorded.admission().run();
-        var retention = new JdbcPaimonCompactionRecoveryRetirement(db);
+        PaimonCompactionRecoveryRetirement retention = new JdbcPaimonCompactionRecoveryRetirement(db);
         var anchors = new JdbcExecutionAnchorStore(db);
         var leases = new JdbcDistributedLease(db);
         var history = new JdbcTableControlMaintenanceStore(db);
@@ -444,7 +445,7 @@ final class PaimonRetainedCompactionStageProbe {
         assertThat(authority.published(recorded)).isEmpty();
     }
 
-    private static void confirmAbandoned(JdbcPaimonCompactionRecoveryRetirement retirement, JdbcDistributedLease leases,
+    private static void confirmAbandoned(PaimonCompactionRecoveryRetirement retirement, JdbcDistributedLease leases,
             ExecutionAnchor claim, String key, Duration ttl) {
         var lease = leases.tryAcquire(key, claim.ownerId() + ":proof", ttl).orElseThrow();
         try {

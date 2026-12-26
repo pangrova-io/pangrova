@@ -7,17 +7,14 @@ import org.pangrova.connector.api.index.CommitListener;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.table.api.ownership.TableReadAuthority;
-import org.pangrova.connector.api.metadata.ConnectorMetadataLease;
 import org.pangrova.connector.api.metadata.ConnectorMetadataScope;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.metadata.api.catalog.CatalogReadAccess;
-
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.metadata.api.event.MetadataEvent;
 import org.pangrova.metadata.event.MetadataEventDispatcher;
 import org.pangrova.metadata.api.exception.CatalogNotFoundException;
 import org.pangrova.metadata.api.exception.CatalogBackendException;
-import org.pangrova.metadata.api.exception.CatalogProviderNotFoundException;
 import org.pangrova.table.api.identity.CatalogDeploymentIdentity;
 import org.pangrova.persistence.table.api.provider.TableStores;
 import org.pangrova.table.maintenance.TableControlMaintenanceService;
@@ -32,7 +29,6 @@ import org.pangrova.metadata.api.exception.CatalogSuspendedException;
 import org.pangrova.persistence.catalog.api.catalog.CatalogDeploymentRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.HashMap;
@@ -52,7 +48,6 @@ import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metadata.api.catalog.ConnectorHandleFactory;
 import org.pangrova.metadata.api.catalog.FederationHandleFactory;
-import org.pangrova.metadata.catalog.handle.internal.InternalCatalogHandle;
 
 /**
  * Central registry for catalog lifecycle: register, unregister, lookup, health monitoring.
@@ -67,28 +62,14 @@ import org.pangrova.metadata.catalog.handle.internal.InternalCatalogHandle;
  * when the corresponding catalog type is not supported in the deployment.</p>
  */
 @ThreadSafe
-public class CatalogRegistry implements CatalogReadAccess {
+public class CatalogRegistry extends LocalCatalogHandles implements CatalogReadAccess {
 
     private static final Logger LOG = LoggerFactory.getLogger(CatalogRegistry.class);
 
-    // GuardedBy("this") for compound operations; ConcurrentHashMap for safe concurrent reads
-    private final Map<String, CatalogHandle> catalogs = new ConcurrentHashMap<>();
-    // Only locally verified revision identities; never a serving handle or another durable authority.
-    private final Map<String, org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity> privateMetadata =
-            new ConcurrentHashMap<>();
-    // Names currently being registered -- guards the window between check and loadCatalog
-    private final java.util.Set<String> registering = ConcurrentHashMap.newKeySet();
-    // A querying authority can retain metadata from this particular handle after a revision change.
-    private final Map<CatalogHandle, Integer> queryLeases = new IdentityHashMap<>();
     private CommitSubscription commitSubscription;
-    // Obsolete handles still borrowed by queries. Unleased handles transfer to the retirement queue.
-    private final Set<CatalogHandle> retired = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-    private final CatalogRetirementQueue retirements = new CatalogRetirementQueue();
     private final CatalogDeploymentRepository store;
     private final CatalogDeploymentResolver catalogIdentities;
     private final CatalogHealthMonitor healthMonitor;
-    private final ConnectorHandleFactory connectorHandleFactory;
-    private final FederationHandleFactory federationHandleFactory;
     private final MetadataEventDispatcher eventDispatcher;
     // Ownership and write admission share this authority with DDL and resolution.
     private final TableControlService tableControl;
@@ -112,11 +93,10 @@ public class CatalogRegistry implements CatalogReadAccess {
             ConnectorHandleFactory connectorHandleFactory,
             FederationHandleFactory federationHandleFactory,
             MetadataEventDispatcher eventDispatcher) {
+        super(connectorHandleFactory, federationHandleFactory);
         this.store = store;
         var identities = new CatalogDeploymentResolver(store, catalogs);
         this.catalogIdentities = identities;
-        this.connectorHandleFactory = connectorHandleFactory;
-        this.federationHandleFactory = federationHandleFactory;
         this.eventDispatcher = eventDispatcher;
         this.healthMonitor = new CatalogHealthMonitor(catalogs);
         var joinedOwners = stores.control() instanceof TableReadOwnerStore joined ? joined : null;
@@ -244,7 +224,7 @@ public class CatalogRegistry implements CatalogReadAccess {
             org.pangrova.connector.api.session.ConnectorSession session,
             org.pangrova.connector.api.metadata.table.ConnectorReadSelection selection,
             org.pangrova.connector.api.metadata.SplitPlanningBudget budget) {
-        var owner = org.pangrova.connector.api.metadata.ConnectorMetadataScope.require(
+        var owner = ConnectorMetadataScope.require(
                 session.getQueryAuthority().orElseThrow());
         org.pangrova.connector.api.metadata.ConnectorReadDiscovery.SelectCheck check = (caller, table) -> {
             if (!key.equals(table)) throw new SecurityException("External read table changed during planning");
@@ -278,7 +258,7 @@ public class CatalogRegistry implements CatalogReadAccess {
     public CatalogDescriptor requireRetainedSourceDescriptor(String name, String tenant) {
         var descriptor = requireTenantDescriptor(name, tenant);
         if (descriptor.deploymentUse() == CatalogDeploymentUse.PRIVATE_RETAINED_METADATA
-                && !descriptor.identity().equals(privateMetadata.get(name))) {
+                && !descriptor.equals(privateMetadata.get(name))) {
             throw new CatalogAccessDeniedException("Private metadata catalog deployment is not locally verified");
         }
         return descriptor;
@@ -461,6 +441,16 @@ public class CatalogRegistry implements CatalogReadAccess {
         return catalogs.get(name);
     }
 
+    @Override
+    void onHandleOpening(CatalogHandle handle) {
+        if (commitSubscription != null) commitSubscription.attach(handle);
+    }
+
+    @Override
+    void onHandleRetired(CatalogHandle handle) {
+        if (commitSubscription != null) commitSubscription.attached.remove(handle);
+    }
+
     /** Install the durable commit sink before any newly opened serving handle is made visible. */
     public synchronized CommitSubscription subscribeToCommits(CommitListener listener) {
         if (commitSubscription != null) {
@@ -522,32 +512,7 @@ public class CatalogRegistry implements CatalogReadAccess {
             var handle = getCatalog(name);
             return new QueryCatalog(handle, handle.getMetadata(session));
         }
-        var scope = ConnectorMetadataScope.require(session.getQueryAuthority().orElseThrow());
-        var retained = scope.acquireMetadata(name, () -> acquireMetadata(name, session));
-        if (!(retained instanceof CatalogLease lease) || lease.registry != this) {
-            throw new IllegalStateException("Query metadata has a different catalog owner: " + name);
-        }
-        return lease.catalog;
-    }
-
-    private CatalogLease acquireMetadata(String name, ConnectorSession session) {
-        var handle = retainForQuery(name);
-        try {
-            return new CatalogLease(this, new QueryCatalog(handle,
-                    java.util.Objects.requireNonNull(handle.getMetadata(session), "catalog metadata")));
-        } catch (RuntimeException | Error failure) {
-            try {
-                releaseFromQuery(handle);
-            } catch (RuntimeException | Error cleanup) {
-                if (cleanup != failure) failure.addSuppressed(cleanup);
-            }
-            throw failure;
-        }
-    }
-
-    private record CatalogLease(CatalogRegistry registry, QueryCatalog catalog) implements ConnectorMetadataLease {
-        @Override public ConnectorMetadata metadata() { return catalog.metadata(); }
-        @Override public void release() { registry.releaseFromQuery(catalog.handle()); }
+        return borrowForQuery(name, session, () -> retainForQuery(name));
     }
 
     /** Retains the exact handle until the metadata query has released its connector resources. */
@@ -557,31 +522,10 @@ public class CatalogRegistry implements CatalogReadAccess {
         return handle;
     }
 
-    /** Releases one query's reference; the last borrower transfers an obsolete handle to retirement. */
-    public void releaseFromQuery(CatalogHandle handle) {
-        synchronized (this) {
-            Integer count = queryLeases.get(handle);
-            if (count == null) throw new IllegalStateException("Catalog handle has no query lease");
-            if (count > 1) {
-                queryLeases.put(handle, count - 1);
-                return;
-            }
-            queryLeases.remove(handle);
-            if (!retired.remove(handle)) return;
-            retirements.enqueue(handle);
-        }
-        // The query no longer owns this handle, even if the provider close needs a retry.
-        retirements.tryClose(handle);
-    }
 
-    /** Transfers an evicted handle exactly once, preserving existing query leases. */
-    private synchronized void markRetired(CatalogHandle handle) {
-        if (commitSubscription != null) commitSubscription.attached.remove(handle);
-        if (queryLeases.containsKey(handle)) {
-            retired.add(handle);
-        } else {
-            retirements.enqueue(handle);
-        }
+    /** Releases a reference obtained from the original registry lookup. */
+    public void releaseFromQuery(CatalogHandle handle) {
+        releaseLocalQueryHandle(handle);
     }
 
     public List<String> listCatalogNames() {
@@ -806,80 +750,6 @@ public class CatalogRegistry implements CatalogReadAccess {
         return storeByName;
     }
 
-    /** Refreshes handles whose local incarnation or revision differs from current storage. */
-    private void loadChangedCatalogs(Map<String, CatalogDescriptor> descriptors,
-            List<String> loaded, List<String> loadFailed, List<CatalogHandle> replaced) {
-        for (CatalogDescriptor descriptor : descriptors.values()) {
-            String name = descriptor.name();
-            CatalogHandle current = catalogs.get(name);
-            if (registering.contains(name) || isCurrentLocallyVerified(descriptor, current)) {
-                continue;
-            }
-            // Evict an obsolete handle even if creating its replacement fails.
-            try {
-                privateMetadata.remove(name);
-                if (current != null) {
-                    catalogs.remove(name);
-                    markRetired(current);
-                    replaced.add(current);
-                }
-                loadCatalog(descriptor);
-                loaded.add(name);
-                LOG.info("event=catalog_reconcile_loaded catalog={}", name);
-            } catch (Exception e) {
-                loadFailed.add(name);
-                LOG.warn("event=catalog_reconcile_load_failed catalog={} error={}", name, e.getMessage(), e);
-            }
-        }
-    }
-
-    private boolean isCurrentLocallyVerified(CatalogDescriptor descriptor, CatalogHandle serving) {
-        if (descriptor.deploymentUse() == CatalogDeploymentUse.PRIVATE_RETAINED_METADATA) {
-            return serving == null && descriptor.identity().equals(privateMetadata.get(descriptor.name()));
-        }
-        return serving != null && serving.getDescriptor().identity().equals(descriptor.identity());
-    }
-
-    /** Removes catalogs present locally but missing from the store. */
-    private void removeObsoleteCatalogs(Set<String> storeNames, Set<String> localNames,
-                                        List<String> removed, List<CatalogHandle> replaced) {
-        for (String localName : localNames) {
-            if (!storeNames.contains(localName)) {
-                CatalogHandle handle = catalogs.remove(localName);
-                boolean privateRemoved = privateMetadata.remove(localName) != null;
-                if (handle != null) {
-                    markRetired(handle);
-                    replaced.add(handle);
-                }
-                if (privateRemoved || handle != null) {
-                    removed.add(localName);
-                    LOG.info("event=catalog_reconcile_removed catalog={}", localName);
-                }
-            }
-        }
-    }
-
-    /**
-     * Report of divergence found and repaired by {@link #reconcileFromStore()}.
-     *
-     * @param loaded     catalog names that were loaded from the store (peer-added)
-     * @param removed    catalog names that were removed from local registry (peer-dropped)
-     * @param loadFailed catalog names that failed to load (isolated, did not block others)
-     */
-    public record DivergenceReport(List<String> loaded, List<String> removed, List<String> loadFailed) {
-        /** Freezes the reconciliation result independently of the producer's working lists. */
-        public DivergenceReport {
-            loaded = List.copyOf(loaded);
-            removed = List.copyOf(removed);
-            loadFailed = List.copyOf(loadFailed);
-        }
-
-        /** Returns true if no divergence was found. */
-        public boolean isEmpty() {
-            return loaded.isEmpty() && removed.isEmpty() && loadFailed.isEmpty();
-        }
-    }
-
     /** Reads shared deployment authority without capturing a partially constructed registry. */
     private static final class CatalogDeploymentResolver implements Function<String, CatalogDeploymentIdentity> {
         private final CatalogDeploymentRepository store;
@@ -962,67 +832,6 @@ public class CatalogRegistry implements CatalogReadAccess {
             return connectorHandleFactory.sealForPublication(descriptor);
         }
         return descriptor;
-    }
-
-    private void loadCatalog(CatalogDescriptor descriptor) {
-        if (descriptor.deploymentUse() == CatalogDeploymentUse.PRIVATE_RETAINED_METADATA) {
-            if (connectorHandleFactory == null) {
-                throw new CatalogProviderNotFoundException(
-                        "No private metadata authority for '" + descriptor.name() + "'");
-            }
-            connectorHandleFactory.verifyPrivateMetadata(descriptor);
-            privateMetadata.put(descriptor.name(), descriptor.identity());
-            return;
-        }
-        // A subscription installed between opening and publishing must see this handle.
-        synchronized (this) {
-            CatalogHandle handle = createHandle(descriptor);
-            catalogs.put(descriptor.name(), handle);
-        }
-    }
-
-    private synchronized CatalogHandle createHandle(CatalogDescriptor descriptor) {
-        if (descriptor.deploymentUse() != CatalogDeploymentUse.SERVING) {
-            throw new IllegalArgumentException("A private metadata declaration has no serving handle");
-        }
-        var handle = switch (descriptor.type()) {
-            case INTERNAL -> new InternalCatalogHandle(descriptor);
-            case CONNECTOR -> createConnectorHandle(descriptor);
-            case FEDERATION -> createFederationHandle(descriptor);
-        };
-        try {
-            if (commitSubscription != null) commitSubscription.attach(handle);
-            return handle;
-        } catch (RuntimeException | Error failure) {
-            abandonHandle(handle, failure);
-            throw failure;
-        }
-    }
-
-    private void abandonHandle(CatalogHandle handle, Throwable failure) {
-        markRetired(handle);
-        try {
-            RuntimeException cleanup = retirements.tryClose(handle);
-            if (cleanup != null && cleanup != failure) failure.addSuppressed(cleanup);
-        } catch (Error cleanup) {
-            if (cleanup != failure) failure.addSuppressed(cleanup);
-        }
-    }
-
-    private CatalogHandle createConnectorHandle(CatalogDescriptor descriptor) {
-        if (connectorHandleFactory == null) {
-            throw new CatalogProviderNotFoundException(
-                    "No connector handle factory configured for '" + descriptor.name() + "'");
-        }
-        return connectorHandleFactory.create(descriptor);
-    }
-
-    private CatalogHandle createFederationHandle(CatalogDescriptor descriptor) {
-        if (federationHandleFactory == null) {
-            throw new CatalogProviderNotFoundException(
-                    "No federation handle factory configured for '" + descriptor.name() + "'");
-        }
-        return federationHandleFactory.create(descriptor);
     }
 
     private void dispatchEvent(MetadataEvent event) {

@@ -28,14 +28,15 @@ public final class JdbcRowPolicyStore extends JdbcPolicyStoreBase implements Ide
     private static final String SELECT_POLICIES = "SELECT policy_id, policy_name, catalog_name, schema_name, "
             + "table_name, filter_expression, apply_to_roles, enabled, priority, table_id FROM row_policy ";
     private static final String ORDER_POLICIES = " ORDER BY priority DESC, policy_id";
+    private static final String NAMED_POLICIES = SELECT_POLICIES
+            + "WHERE catalog_name=? AND schema_name=? AND table_name=? AND enabled" + ORDER_POLICIES;
     private static final String CURRENT_TABLE_POLICIES = SELECT_POLICIES
             + "WHERE enabled AND (table_id=CAST(? AS uuid) OR "
             + "(table_id IS NULL AND catalog_name=? AND schema_name=? AND table_name=?))" + ORDER_POLICIES;
 
     @Override
     public List<RowPolicy> getPolicies(String catalog, String schema, String table) {
-        return query(SELECT_POLICIES + "WHERE catalog_name=? AND schema_name=? AND table_name=? AND enabled"
-                + ORDER_POLICIES, catalog, schema, table);
+        return query(NAMED_POLICIES, catalog, schema, table);
     }
 
     @Override
@@ -47,7 +48,8 @@ public final class JdbcRowPolicyStore extends JdbcPolicyStoreBase implements Ide
     @Override
     public List<RowPolicy> getPoliciesForCurrentTable(String catalog, String schema, String table,
             java.util.UUID tableId) {
-        return query(CURRENT_TABLE_POLICIES, tableId, catalog, schema, table);
+        return tableId == null ? getPolicies(catalog, schema, table)
+                : query(CURRENT_TABLE_POLICIES, tableId, catalog, schema, table);
     }
 
     private List<RowPolicy> query(String sql, Object... parameters) {
@@ -70,7 +72,8 @@ public final class JdbcRowPolicyStore extends JdbcPolicyStoreBase implements Ide
     /** Reads current policy content without leaving the publication owner's transaction. */
     public static List<RowPolicy> listForCurrentTable(Connection connection, String catalog, String schema,
             String table, java.util.UUID tableId) throws SQLException {
-        return query(connection, CURRENT_TABLE_POLICIES, tableId, catalog, schema, table);
+        return tableId == null ? query(connection, NAMED_POLICIES, catalog, schema, table)
+                : query(connection, CURRENT_TABLE_POLICIES, tableId, catalog, schema, table);
     }
 
     private static List<RowPolicy> read(ResultSet row) throws SQLException {

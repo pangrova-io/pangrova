@@ -1,6 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.protocol.catalog.GeneratedInputWitnessVersionedRole;
+import org.pangrova.protocol.task.admission.GeneratedInputWitnessVersionedRole;
 import org.pangrova.server.bootstrap.GeneratedInputWitnessVersionedDeployment;
 import org.pangrova.server.bootstrap.GeneratedValuesReadConfiguration;
 import org.pangrova.server.bootstrap.VerifiedRoleDeployment;

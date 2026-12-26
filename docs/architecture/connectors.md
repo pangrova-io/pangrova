@@ -288,7 +288,15 @@ lifecycle. `PluginClassLoader` delegates public contract packages and selected
 signature types to the host. `SharedPackagePolicy` in
 `org.pangrova.connector.runtime.enums` lists these boundaries. The same
 `ConnectorFactoryRegistry` validates providers for the Coordinator and Worker.
-Factory API version 3 requires an immutable `ConnectorStorageContract` declaration
+Factory API version 4 requires the mandatory `publicQuerySettings` declaration of typed, nonsecret settings
+from the installed connector role. Old API 3 plugins must be rebuilt; there is no implicit arbitrary-property or
+empty declaration fallback. Iceberg and Paimon can explicitly declare the real native DWIO eager first-stripe
+threshold when the selected qualified operator bound covers its original 1 MiB default. Lance declares no such
+setting. Each current catalog records its own complete declaration commitment; session requests may select only
+exactly authorized, declared rules through their structured catalog setting key. The former unscoped
+`connector.eager_first_stripe_threshold_bytes` user key is rejected. A scoped value of `0` disables eager loading.
+
+Factory API version 4 also retains the immutable `ConnectorStorageContract` declaration
 before catalog creation. Its route matrix describes validation and binding requirements,
 not Native backend availability; the current dispatch and persistent catalog identity
 remain unchanged until the deployment-level contract integration is qualified.
@@ -514,6 +522,10 @@ The conversion from PangrovaReadExtension (Planner layer) → SplitInfo (executi
 ```java
 public class IcebergConnectorFactory implements ConnectorFactory {
     @Override public int apiVersion() { return ConnectorFactoryContract.CURRENT_API_VERSION; }
+    @Override public Map<String, PublicQuerySettingSchema.Rule> publicQuerySettings(
+            PublicQuerySettingSchema.CatalogResourceBounds selectedOperatorBounds) {
+        return selectedOperatorBounds.eagerFirstStripeDeclaration();
+    }
     @Override public Set<ConnectorRole> roles() { return Set.of(ConnectorRole.COORDINATOR, ConnectorRole.WORKER); }
     @Override public ConnectorStorageContract storageContract() {
         return new ConnectorStorageContract(getName(), 1, Map.of(

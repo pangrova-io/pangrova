@@ -1,0 +1,1294 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.RegistryDiscovery;
+import org.pangrova.metastore.client.RootRecoveryAuthorityClient.ActiveScope;
+import org.pangrova.metastore.client.RootRecoveryAuthorityClient.AnchorReceipt;
+import org.pangrova.metastore.client.RootRecoveryAuthorityClient.NoPending;
+import org.pangrova.metastore.client.RootRecoveryAuthorityClient.PendingScope;
+import org.pangrova.metastore.client.RootRecoveryAuthorityClient.ScopeAttempt;
+import org.pangrova.metastore.client.RootRecoveryAuthorityClient.ScopeReadResult;
+import org.pangrova.metastore.client.RootRecoveryAuthorityClient.ScopeReceipt;
+import org.pangrova.metastore.client.RootRecoveryAuthorityClient.SnapshotReceipt;
+import org.pangrova.metastore.client.RootRecoveryAuthorityClient.SnapshotSlot;
+import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Cursor;
+import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Member;
+import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Snapshot;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.Partition;
+import org.pangrova.protocol.meta.v1.CoordinatorMemberLifecycle;
+import org.pangrova.protocol.meta.v1.CoordinatorMembershipReceipt;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
+import org.pangrova.protocol.meta.v1.CoordinatorRegistration;
+import org.pangrova.protocol.meta.v1.GetWorkerRequest;
+import org.pangrova.protocol.meta.v1.GetWorkerResponse;
+import org.pangrova.protocol.meta.v1.ListWorkersRequest;
+import org.pangrova.protocol.meta.v1.ListWorkersResponse;
+import org.pangrova.protocol.meta.v1.MetaBackupObjectProvider;
+import org.pangrova.protocol.meta.v1.MetaBackupObjectRevision;
+import org.pangrova.protocol.meta.v1.MetaBackupObjectTarget;
+import org.pangrova.protocol.meta.v1.MetaCoverageExtensionAdmission;
+import org.pangrova.protocol.meta.v1.MetaCoverageExtensionAuthorityRequest;
+import org.pangrova.protocol.meta.v1.MetaCoverageExtensionReconcile;
+import org.pangrova.protocol.meta.v1.MetaCoverageExtensionStart;
+import org.pangrova.protocol.meta.v1.ProvisionRootScope;
+import org.pangrova.protocol.meta.v1.RaftLogId;
+import org.pangrova.protocol.meta.v1.RenewWorker;
+import org.pangrova.protocol.meta.v1.RootCatalogConfigProviderPolicy;
+import org.pangrova.protocol.meta.v1.RootCoordinatorScopePolicy;
+import org.pangrova.protocol.meta.v1.RootExecutionOwnerScopePolicy;
+import org.pangrova.protocol.meta.v1.RootEnrollmentRole;
+import org.pangrova.protocol.meta.v1.RootEnrollActor;
+import org.pangrova.protocol.meta.v1.RootRecoveryUnavailableReason;
+import org.pangrova.protocol.meta.v1.RootScopeArchivePolicy;
+import org.pangrova.protocol.meta.v1.RootScopeReceiptPolicy;
+import org.pangrova.protocol.meta.v1.RootSecuritySourceScopePolicy;
+import org.pangrova.protocol.meta.v1.RootSourceAuthorityCheckpoint;
+import org.pangrova.protocol.meta.v1.RootSourceFramePolicy;
+import org.pangrova.protocol.meta.v1.RootSnapshotSlotObservation;
+import org.pangrova.protocol.meta.v1.RootSnapshotTarget;
+import org.pangrova.protocol.meta.v1.RootWorkerScopePolicy;
+import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
+import org.pangrova.protocol.meta.v1.StartWorkerList;
+import org.pangrova.protocol.meta.v1.WatchWorkersRequest;
+import org.pangrova.protocol.meta.v1.WatchWorkersResponse;
+import org.pangrova.protocol.meta.v1.WorkerLifecycle;
+import org.pangrova.protocol.meta.v1.WorkerMemberObservation;
+import org.pangrova.protocol.meta.v1.WorkerMutationReceipt;
+import org.pangrova.protocol.meta.v1.WorkerMutationRejected;
+import org.pangrova.protocol.meta.v1.WorkerMutationRequest;
+import org.pangrova.protocol.meta.v1.WorkerMutationResponse;
+import org.pangrova.protocol.meta.v1.WorkerProcessFence;
+import org.pangrova.protocol.meta.v1.WorkerProcessIdentity;
+import org.pangrova.protocol.meta.v1.WorkerRegistration;
+import org.pangrova.protocol.meta.v1.WorkerUnavailable;
+import org.pangrova.protocol.meta.v1.WorkerWatchCursor;
+import org.pangrova.protocol.meta.v1.WorkerWatchPage;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.LanceWriteBinding;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.protocol.v2.WriteOutputBinding;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.PrivateKey;
+import java.security.Signature;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Real live Java typed MetaClient Worker Registry List/Watch qualification
+ * against the compiled production Rust meta-server over pinned mTLS. The
+ * server is provisioned only through production root recovery, source
+ * bootstrap and scope-recovery flows; no fake Registry or metadata server
+ * stands in for the Rust listener.
+ */
+final class RustMetaServerWorkerRegistryWatchInteropTest {
+    private static final byte[] CLUSTER = "java-rust-interop-v17".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] GROUP = "root".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] PROCESS = "proc-0".getBytes(StandardCharsets.UTF_8);
+    private static final ByteString ROOT_SCOPE = ByteString.copyFromUtf8("system/root-directory/v1");
+    private static final ByteString SOURCE_SCOPE = ByteString.copyFromUtf8("system/security-source-publication/v1");
+    private static final ByteString WORKER_SCOPE = ByteString.copyFromUtf8("system/worker-registry/v1");
+    private static final ByteString COORD_SCOPE = ByteString.copyFromUtf8("system/coordinator-registry/v1");
+    private static final String DOMAIN = "00000000-0000-0000-0000-000000000001";
+    private static final String FOREIGN_DOMAIN = "00000000-0000-0000-0000-000000000099";
+    private static final String PROVIDER_LOGICAL = "backup-provider";
+    private static final String PROVIDER_PROCESS = "00000000-0000-0000-0000-0000000000b0";
+    private static final long FEATURES = 4079L;
+    private static final int MAX_PAGE_BYTES = 512 * 1024;
+    private static final Duration WAIT = Duration.ofSeconds(60);
+
+    @TempDir Path temporary;
+
+    @Test
+    void javaTypedClientQualifiesLiveWorkerRegistryListWatchProvisioningAndReconciliation() throws Exception {
+        Path binary = locateMetaServerBinary();
+        if (binary == null || !Files.isExecutable(binary)) {
+            if ("1".equals(System.getenv("PANGROVA_REQUIRE_META_INTEROP"))) {
+                throw new IllegalStateException("Rust meta-server binary is required for Java interop tests "
+                        + "when PANGROVA_REQUIRE_META_INTEROP=1; build meta-server and set "
+                        + "-Dpangrova.meta.server.bin");
+            }
+            Assumptions.assumeTrue(false, "Rust meta-server binary not built; set -Dpangrova.meta.server.bin");
+        }
+
+        byte[] inventory;
+        try (var input = getClass().getResourceAsStream("/worker-capability-inventory.bin")) {
+            assertNotNull(input, "Canonical worker capability inventory test resource required");
+            inventory = input.readAllBytes();
+        }
+        Path work = temporary.toRealPath();
+        Files.setPosixFilePermissions(work, PosixFilePermissions.fromString("rwx------"));
+        Path storageRoot = Files.createDirectory(work.resolve("node-0"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        int peerPort;
+        int userPort;
+        int providerPort;
+        try (var p = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+             var u = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+             var prov = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            peerPort = p.getLocalPort();
+            userPort = u.getLocalPort();
+            providerPort = prov.getLocalPort();
+        }
+
+        List<LiveMetaServerProcess> processes = new ArrayList<>();
+        List<MetaClient> clients = new ArrayList<>();
+        List<AutoCloseable> resources = new ArrayList<>();
+        try (var authority = new TestTlsAuthority(work)) {
+            var loopback = InetAddress.getLoopbackAddress();
+            var peerId = authority.issueForMappedEndpoint("peer-0", "localhost", loopback);
+            var userId = authority.issueForMappedEndpoint("user-0", "localhost", loopback);
+            var adminId = authority.issueForMappedEndpoint("admin", "localhost", loopback);
+            var providerId = authority.issueForMappedEndpoint("provider", "localhost", loopback);
+            var coordAId = authority.issueForMappedEndpoint("coord-a", "localhost", loopback);
+            var coordBId = authority.issueForMappedEndpoint("coord-b", "localhost", loopback);
+            var alphaId = authority.issueForMappedEndpoint("worker-alpha", "localhost", loopback);
+            var betaId = authority.issueForMappedEndpoint("worker-beta", "localhost", loopback);
+            var gammaId = authority.issueForMappedEndpoint("worker-gamma", "localhost", loopback);
+            var deltaId = authority.issueForMappedEndpoint("worker-delta", "localhost", loopback);
+            var foreignId = authority.issueForMappedEndpoint("worker-foreign", "localhost", loopback);
+            var epsilonId = authority.issueForMappedEndpoint("worker-epsilon", "localhost", loopback);
+
+            String userLeafHex = leafSha256Hex(userId.certificateChain());
+            String adminLeafHex = leafSha256Hex(adminId.certificateChain());
+            String providerLeafHex = leafSha256Hex(providerId.certificateChain());
+            byte[] adminLeaf = HexFormat.of().parseHex(adminLeafHex);
+            byte[] providerLeaf = HexFormat.of().parseHex(providerLeafHex);
+            byte[] coordALeaf = HexFormat.of().parseHex(leafSha256Hex(coordAId.certificateChain()));
+            byte[] coordBLeaf = HexFormat.of().parseHex(leafSha256Hex(coordBId.certificateChain()));
+            byte[] alphaLeaf = HexFormat.of().parseHex(leafSha256Hex(alphaId.certificateChain()));
+            byte[] betaLeaf = HexFormat.of().parseHex(leafSha256Hex(betaId.certificateChain()));
+            byte[] gammaLeaf = HexFormat.of().parseHex(leafSha256Hex(gammaId.certificateChain()));
+            byte[] deltaLeaf = HexFormat.of().parseHex(leafSha256Hex(deltaId.certificateChain()));
+            byte[] foreignLeaf = HexFormat.of().parseHex(leafSha256Hex(foreignId.certificateChain()));
+            byte[] epsilonLeaf = HexFormat.of().parseHex(leafSha256Hex(epsilonId.certificateChain()));
+
+            KeyPair operatorKeys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            byte[] operatorPub = rawPublic(operatorKeys);
+            String operatorPubShaHex = Sha256Digests.sha256Hex(operatorPub);
+            Path operatorPubPath = writePrivate(work.resolve("operator.pub"), operatorPub);
+            KeyPair sourceKeys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            KeyPair catalogKeys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            byte[] sourcePub = rawPublic(sourceKeys);
+            byte[] catalogPub = rawPublic(catalogKeys);
+
+            long nowSec = Instant.now().getEpochSecond();
+            String genesisSpec = "{"
+                    + "\"cluster_incarnation_hex\":\"" + hex(CLUSTER) + "\","
+                    + "\"group_id_hex\":\"" + hex(GROUP) + "\","
+                    + "\"initializer_node_id\":0,"
+                    + "\"operator_signer_sha256_hex\":\"" + operatorPubShaHex + "\","
+                    + "\"minimum_distinct_voter_domains\":1,"
+                    + "\"capability_set\":" + FEATURES + ","
+                    + "\"replicas\":[{"
+                    + "\"node_id\":0,\"storage_generation\":1,\"failure_domain\":\"zone-0\","
+                    + "\"peer_endpoint\":\"https://127.0.0.1:" + peerPort + "\","
+                    + "\"peer_certificate_sha256_hex\":\"" + leafSha256Hex(peerId.certificateChain()) + "\","
+                    + "\"process_incarnation_hex\":\"" + hex(PROCESS) + "\""
+                    + "}],"
+                    + "\"admin\":{"
+                    + "\"certificate_sha256_hex\":\"" + adminLeafHex + "\","
+                    + "\"logical_id\":\"admin\",\"process_incarnation\":\"admin-inc\""
+                    + "},"
+                    + "\"max_actors\":32,\"max_directory_bytes\":8388608,\"max_scopes\":8,"
+                    + "\"max_receipt_count\":64,\"max_receipt_bytes\":262144,"
+                    + "\"max_group_records\":2048,\"max_group_bytes\":67108864,"
+                    + "\"unreleased_max_log_entries\":512,\"unreleased_max_log_bytes\":536870912,"
+                    + "\"clock_epoch_second\":" + nowSec + ","
+                    + "\"not_before_epoch_second\":" + (nowSec - 5) + ","
+                    + "\"expires_at_epoch_second\":" + (nowSec + 300) + ","
+                    + "\"archive_provider\":\"s3\","
+                    + "\"archive_scope_sha256_hex\":\"" + hex(fill(7)) + "\","
+                    + "\"archive_key_prefix\":\"interop/root\","
+                    + "\"min_hot_replay_millis\":1000,\"min_archive_protection_millis\":60000,"
+                    + "\"max_object_bytes\":8388608,\"max_leaf_bytes\":8192"
+                    + "}";
+            Path specPath = writePrivate(work.resolve("genesis-spec.json"), genesisSpec.getBytes(StandardCharsets.UTF_8));
+            Path genesisPath = work.resolve("genesis.bin");
+            Path manifestBodyPath = work.resolve("manifest.body");
+            Process prep = new ProcessBuilder(binary.toString(), "prepare-genesis",
+                    specPath.toString(), genesisPath.toString(), manifestBodyPath.toString())
+                    .redirectErrorStream(true).start();
+            String prepOut = new String(prep.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            assertTrue(prep.waitFor(15, TimeUnit.SECONDS) && prep.exitValue() == 0,
+                    "prepare-genesis failed: " + prepOut);
+            byte[] manifestBody = Files.readAllBytes(manifestBodyPath);
+            byte[] manifestSig = sign(operatorKeys.getPrivate(), manifestBody);
+            assertEquals(64, manifestSig.length);
+            byte[] signedManifest = new byte[manifestBody.length + manifestSig.length];
+            System.arraycopy(manifestBody, 0, signedManifest, 0, manifestBody.length);
+            System.arraycopy(manifestSig, 0, signedManifest, manifestBody.length, manifestSig.length);
+            Path signedManifestPath = writePrivate(work.resolve("manifest.signed"), signedManifest);
+            Path configPath = writePrivate(work.resolve("config-0.json"),
+                    nodeConfigJson(storageRoot, peerPort, userPort, providerPort, authority.root(), peerId, userId,
+                            adminId, providerLeafHex).getBytes(StandardCharsets.UTF_8));
+
+            // 1. Real fresh-root process; operator root recovery authority provisions the root backup provider.
+            LiveMetaServerProcess fresh = LiveMetaServerProcess.start(binary, List.of("fresh-root",
+                    configPath.toString(), hex(GROUP), hex(PROCESS), signedManifestPath.toString(),
+                    genesisPath.toString(), operatorPubPath.toString(), operatorPubShaHex));
+            processes.add(fresh);
+            long genesisRev = fresh.awaitListenerReady(Duration.ofSeconds(30));
+            assertTrue(genesisRev >= 1, "fresh-root listener_ready applied index");
+            MetaRoute rootRoute = new MetaRoute(CLUSTER, GROUP, ROOT_SCOPE.toByteArray(), 1, genesisRev, 1);
+            var providerPeer = new LiveMetaBackupProviderPeer(
+                    new LiveMetaBackupProviderPeer.PathContext(peerPort, userPort, providerPort, CLUSTER, GROUP,
+                            authority.root(), userLeafHex), rootRoute, providerId, PROVIDER_LOGICAL, PROVIDER_PROCESS,
+                    providerLeaf, adminLeaf);
+            resources.add(providerPeer);
+            MetaClient adminOne = client(clients, authority, adminId, userPort, userLeafHex);
+            var rootAdminOne = adminOne.rootRecoveryAuthority(rootRoute, genesisRev);
+            Instant rootDeadline = deadline(15);
+            var observedAdmin = rootAdminOne.readAdministrator(rootDeadline, call(rootDeadline));
+            var administrator = assertInstanceOf(RootRecoveryAuthorityClient.Administrator.class, observedAdmin);
+            assertEquals("admin", administrator.logicalId());
+            assertEquals("admin-inc", administrator.processIncarnation());
+            long adminRev = administrator.enrollmentRevision();
+            assertArrayEquals(adminLeaf, administrator.certificateSha256());
+            enroll(rootAdminOne, RootEnrollActor.newBuilder().setCertificateSha256(ByteString.copyFrom(providerLeaf))
+                    .setRole(RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_BACKUP_PROVIDER)
+                    .setLogicalId(PROVIDER_LOGICAL).setProcessIncarnation(PROVIDER_PROCESS)
+                    .addAllowedScopeIds(ROOT_SCOPE).setRegistryAuthorityEpoch(1).build(),
+                    "enroll-backup-provider", deadline(10));
+            Instant anchorDeadline = deadline(10);
+            byte[] anchorOperation = "acquire-root-recovery-anchor".getBytes(StandardCharsets.UTF_8);
+            var anchor = assertInstanceOf(AnchorReceipt.class, rootAdminOne.acquireAnchor(
+                    anchorOperation, 300_000, anchorDeadline, call(anchorDeadline)));
+            Instant status = deadline(10);
+            var savedAnchor = assertInstanceOf(AnchorReceipt.class, rootAdminOne.resolveAcquireAnchor(
+                    anchorOperation, 300_000, anchorDeadline, status, call(status)));
+            assertEquals(anchor.anchor(), savedAnchor.anchor());
+            assertEquals(anchor.appliedRevision(), savedAnchor.appliedRevision());
+            assertArrayEquals(anchor.intentSha256(), savedAnchor.intentSha256());
+            var conflict = assertInstanceOf(RootRecoveryAuthorityClient.Unavailable.class,
+                    rootAdminOne.resolveAcquireAnchor(anchorOperation, 299_999, anchorDeadline, status, call(status)));
+            assertEquals(RootRecoveryUnavailableReason.ROOT_RECOVERY_UNAVAILABLE_REASON_PERMISSION_DENIED,
+                    conflict.reason());
+            var anchorFence = anchor.anchor();
+            Instant recoveryExpiry = truncate(anchorFence.expiresAt().minusSeconds(2));
+            var rootTarget = RootSnapshotTarget.newBuilder().setClusterIncarnation(ByteString.copyFrom(CLUSTER))
+                    .setGroupId(ByteString.copyFrom(GROUP)).setNodeId(0).setStorageGeneration(1).build();
+            var maximumTarget = RaftLogId.newBuilder().setTerm(1_000_000).setNodeId(0).setIndex(1_000_000).build();
+            var empty = assertInstanceOf(SnapshotSlot.class, rootAdminOne.readRoleSlot(
+                    rootRoute, NoPending.EXPECTED, deadline(10), call(deadline(10)))).observation();
+            assertFalse(empty.hasCurrent() || empty.hasPending() || empty.hasOrdinaryScoped());
+            var rootRole = snapshot(rootAdminOne.issueRole(null, anchorFence, 3, recoveryExpiry, rootRoute,
+                    deadline(10), call(deadline(10))));
+            var roleCut = assertInstanceOf(SnapshotSlot.class, rootAdminOne.readRoleSlot(
+                    rootRoute, NoPending.EXPECTED, deadline(10), call(deadline(10)))).observation();
+            assertArrayEquals(rootRole.recordSha256(), roleCut.getCurrent().getRecordSha256().toByteArray());
+            assertEquals(3, roleCut.getCurrent().getRole().getCapabilities());
+            assertEquals(rootRole.recordRevision(), roleCut.getCurrent().getChanged().getIndex());
+            var rootGrant = snapshot(rootAdminOne.issueGrant(rootRoute, rootRole.recordSha256(), null, anchorFence,
+                    rootTarget, maximumTarget, recoveryExpiry, deadline(10), call(deadline(10))));
+            var wrongPlacement = rootTarget.toBuilder().setStorageGeneration(2).build();
+            var denied = assertInstanceOf(RootRecoveryAuthorityClient.Unavailable.class,
+                    rootAdminOne.readGrantSlot(rootRoute, wrongPlacement, NoPending.EXPECTED,
+                            deadline(10), call(deadline(10))));
+            assertEquals(RootRecoveryUnavailableReason.ROOT_RECOVERY_UNAVAILABLE_REASON_STALE_ROUTE, denied.reason());
+
+            // 2. Production root-recover mode persists the initial root backup/release; restart after each scope recovery.
+            adminOne.close();
+            fresh.stopGracefully();
+            LiveMetaServerProcess server = startRootRecover(binary, configPath, processes);
+            server.awaitRelease(WAIT);
+            providerPeer.assertInitialRecoveryConnections(adminLeaf,
+                    HexFormat.of().parseHex(leafSha256Hex(peerId.certificateChain())));
+            MetaClient adminTwo = client(clients, authority, adminId, userPort, userLeafHex);
+            var rootAdmin = adminTwo.rootRecoveryAuthority(rootRoute, adminRev);
+            assertInstanceOf(RootRecoveryAuthorityClient.Administrator.class,
+                    rootAdmin.readAdministrator(deadline(10), call(deadline(10))));
+
+            rejectBackupAsCoverage(providerPeer, providerLeaf,
+                    adminTwo.backupAuthority(rootRoute, PROVIDER_LOGICAL, PROVIDER_PROCESS), adminLeaf);
+
+            var grantAfterRestart = assertInstanceOf(SnapshotSlot.class, rootAdmin.readGrantSlot(
+                    rootRoute, rootTarget, NoPending.EXPECTED, deadline(10), call(deadline(10)))).observation();
+            assertArrayEquals(rootGrant.recordSha256(), grantAfterRestart.getCurrent().getRecordSha256().toByteArray());
+            assertEquals(rootGrant.recordRevision(), grantAfterRestart.getCurrent().getChanged().getIndex());
+            assertEquals(rootTarget, grantAfterRestart.getCurrent().getGrant().getTarget());
+            assertEquals(maximumTarget, grantAfterRestart.getCurrent().getGrant().getMaximumTarget());
+
+            // 3. Provision and activate the source scope with real signed bootstrap/catalog qualification flows.
+            var sourceRows = LiveManagedIcebergCatalog.rows();
+            var summary = SourceBootstrapCodec.rosterSummary(sourceRows);
+            var sourcePolicy = new SourceBootstrapCodec.SourcePolicy(64, 1_048_576, 128, 64, 262_144,
+                    new SourceBootstrapCodec.FramePolicy(1, fill(11), "private/source-frame", 15),
+                    new SourceBootstrapCodec.CatalogConfigPolicy(1, fill(12), "private/catalog-config"),
+                    Sha256Digests.sha256().digest(sourcePub), Sha256Digests.sha256().digest(sourcePub),
+                    Sha256Digests.sha256().digest(sourcePub), Sha256Digests.sha256().digest(catalogPub),
+                    new SourceBootstrapCodec.InitialAuthority(
+                            new SourceBootstrapCodec.ManifestRef(1, fill(17),
+                                    "private/import/fixture/source.pb", "fixture-v1", 1, summary.hash()),
+                            summary.hash(), fill(18), summary.records(), summary.bytes(), 1, summary.maxKeyBytes(),
+                            summary.maxValueBytes(), 16, 65_536, 1));
+            var sourceProvision = provisionScope(rootAdmin, rootRoute, "provision-source-registry",
+                    sourcePolicyProto(sourcePolicy), fill(21), "archive/source");
+            MetaRoute sourceRoute = sourceProvision.provisionedRoute();
+            assertEquals(SOURCE_SCOPE, ByteString.copyFrom(sourceRoute.scopeId()));
+            var sourcePending = pending(rootAdmin.readScopeStatus(SOURCE_SCOPE, deadline(10), call(deadline(10))));
+            assertEquals(sourceRoute, sourcePending.route());
+            var pendingState = new SourceBootstrapCodec.Pending(sourceRoute,
+                    logId(sourcePending.created()), logId(sourcePending.membership()),
+                    sourcePending.groupDescriptorSha256());
+            byte[] acceptanceBody = SourceBootstrapCodec.catalogConfigAcceptanceBody(sourcePolicy);
+            byte[] catalogSignature = sign(catalogKeys.getPrivate(), acceptanceBody);
+            Instant bootstrapDeadline = deadline(10);
+            var bootstrap = adminTwo.sourceBootstrapAuthority(rootRoute, adminRev);
+            byte[] qualificationId = "catalog-config-qualification".getBytes(StandardCharsets.UTF_8);
+            var qualification = assertInstanceOf(SourceBootstrapAuthorityClient.Receipt.class,
+                    bootstrap.installCatalogConfigQualification(sourceRoute, qualificationId, sourcePolicy, catalogPub,
+                            acceptanceBody, catalogSignature, bootstrapDeadline, call(bootstrapDeadline)));
+            var catalogOutcome = assertInstanceOf(SourceBootstrapAuthorityClient.CatalogConfig.class,
+                    qualification.outcome());
+            assertArrayEquals(sourcePolicy.commitment(), catalogOutcome.policySha256());
+            Instant qualificationStatus = deadline(10);
+            var savedQualification = assertInstanceOf(SourceBootstrapAuthorityClient.Receipt.class,
+                    bootstrap.resolveCatalogConfigQualification(sourceRoute, qualificationId, sourcePolicy, catalogPub,
+                            acceptanceBody, catalogSignature, bootstrapDeadline, qualificationStatus,
+                            call(qualificationStatus)));
+            assertEquals(qualification.appliedRevision(), savedQualification.appliedRevision());
+            assertArrayEquals(catalogOutcome.acceptanceSha256(), assertInstanceOf(
+                    SourceBootstrapAuthorityClient.CatalogConfig.class, savedQualification.outcome()).acceptanceSha256());
+            byte[] pageBody = SourceBootstrapCodec.pageSignedBody(pendingState, sourcePolicy,
+                    sourcePolicy.initialAuthority(), 0, sourceRows);
+            byte[] signedPage = SourceBootstrapCodec.encodePage(pendingState, sourcePolicy,
+                    sourcePolicy.initialAuthority(), 0, sourceRows, sourcePub, sign(sourceKeys.getPrivate(), pageBody));
+            Instant pageDeadline = deadline(10);
+            var importedPage = assertInstanceOf(SourceBootstrapAuthorityClient.Receipt.class,
+                    bootstrap.importPage(sourceRoute, pendingState, sourcePolicy, 0, signedPage,
+                            pageDeadline, call(pageDeadline)));
+            Instant pageStatus = deadline(10);
+            var savedPage = assertInstanceOf(SourceBootstrapAuthorityClient.Receipt.class,
+                    bootstrap.resolveImportPage(sourceRoute, pendingState, sourcePolicy, 0, signedPage,
+                            pageDeadline, pageStatus, call(pageStatus)));
+            assertEquals(importedPage.appliedRevision(), savedPage.appliedRevision());
+            assertArrayEquals(importedPage.intentSha256(), savedPage.intentSha256());
+            var observedCut = new SourceBootstrapCodec.LogId(sourcePending.created().getTerm(),
+                    sourcePending.created().getNodeId(), sourcePending.created().getIndex());
+            byte[] evidenceBody = SourceBootstrapCodec.evidenceSignedBody(pendingState, observedCut, sourcePolicy,
+                    sourcePolicy.initialAuthority());
+            byte[] signedEvidence = SourceBootstrapCodec.encodeEvidence(pendingState, observedCut, sourcePolicy,
+                    sourcePolicy.initialAuthority(), sourcePub, sign(sourceKeys.getPrivate(), evidenceBody));
+            Instant completeDeadline = deadline(10);
+            var complete = assertInstanceOf(SourceBootstrapAuthorityClient.Receipt.class,
+                    bootstrap.verifyComplete(sourceRoute, pendingState, sourcePolicy, signedEvidence,
+                            completeDeadline, call(completeDeadline)));
+            Instant completeStatus = deadline(10);
+            var savedComplete = assertInstanceOf(SourceBootstrapAuthorityClient.Receipt.class,
+                    bootstrap.resolveVerifyComplete(sourceRoute, pendingState, sourcePolicy, signedEvidence,
+                            completeDeadline, completeStatus, call(completeStatus)));
+            assertEquals(complete.appliedRevision(), savedComplete.appliedRevision());
+            assertArrayEquals(complete.intentSha256(), savedComplete.intentSha256());
+            // Stage the source recovery role/grant; production root-recover activates it through real backup.
+            stageRecovery(rootAdmin, SOURCE_SCOPE, sourceRoute, sourcePending.created(), anchorFence,
+                    recoveryExpiry, rootTarget, maximumTarget);
+            adminTwo.close();
+            server.stopGracefully();
+            server = startRootRecover(binary, configPath, processes);
+            server.awaitRelease(WAIT);
+            MetaClient adminThree = client(clients, authority, adminId, userPort, userLeafHex);
+            rootAdmin = adminThree.rootRecoveryAuthority(rootRoute, adminRev);
+            assertInstanceOf(ActiveScope.class, rootAdmin.readScopeStatus(SOURCE_SCOPE, deadline(10), call(deadline(10))));
+
+            var qualified = assertInstanceOf(SnapshotSlot.class, rootAdmin.readRoleSlot(
+                    sourceRoute, NoPending.EXPECTED, deadline(10), call(deadline(10)))).observation();
+            assertTrue(qualified.getCurrent().hasQualified());
+            assertEquals(sourcePending.created(), qualified.getCurrent().getQualified().getAttempt().getCreated());
+            assertFalse(qualified.hasPending());
+
+            // 4. Provision and activate the Worker Registry scope (source and pending worker both staged).
+            var workerProvision = provisionScope(rootAdmin, rootRoute, "provision-worker-registry",
+                    workerPolicyProto(300_000, 8, 8, 1_048_576, 256), fill(22), "archive/worker");
+            MetaRoute workerRoute = workerProvision.provisionedRoute();
+            assertEquals(WORKER_SCOPE, ByteString.copyFrom(workerRoute.scopeId()));
+            var workerPending = pending(rootAdmin.readScopeStatus(WORKER_SCOPE, deadline(10), call(deadline(10))));
+            assertEquals(workerRoute, workerPending.route());
+            stageRecovery(rootAdmin, WORKER_SCOPE, sourceRoute, workerPending.created(), anchorFence,
+                    recoveryExpiry, rootTarget, maximumTarget);
+            stageRecovery(rootAdmin, WORKER_SCOPE, workerRoute, workerPending.created(), anchorFence,
+                    recoveryExpiry, rootTarget, maximumTarget);
+            adminThree.close();
+            server.stopGracefully();
+            server = startRootRecover(binary, configPath, processes);
+            server.awaitRelease(WAIT);
+            MetaClient adminFour = client(clients, authority, adminId, userPort, userLeafHex);
+            rootAdmin = adminFour.rootRecoveryAuthority(rootRoute, adminRev);
+            assertInstanceOf(ActiveScope.class, rootAdmin.readScopeStatus(WORKER_SCOPE, deadline(10), call(deadline(10))));
+
+            // 5. Provision and activate the Coordinator Registry scope (all active routes staged with the pending route).
+            var coordProvision = provisionScope(rootAdmin, rootRoute, "provision-coordinator-registry",
+                    coordinatorPolicyProto(300_000, 8, 8, 16, 1_048_576), fill(23), "archive/coordinator");
+            MetaRoute coordRoute = coordProvision.provisionedRoute();
+            assertEquals(COORD_SCOPE, ByteString.copyFrom(coordRoute.scopeId()));
+            var coordPending = pending(rootAdmin.readScopeStatus(COORD_SCOPE, deadline(10), call(deadline(10))));
+            assertEquals(coordRoute, coordPending.route());
+            for (MetaRoute route : List.of(sourceRoute, workerRoute, coordRoute)) {
+                stageRecovery(rootAdmin, COORD_SCOPE, route, coordPending.created(), anchorFence, recoveryExpiry,
+                        rootTarget, maximumTarget);
+            }
+            adminFour.close();
+            server.stopGracefully();
+            server = startRootRecover(binary, configPath, processes);
+            server.awaitRelease(WAIT);
+            MetaClient adminFive = client(clients, authority, adminId, userPort, userLeafHex);
+            rootAdmin = adminFive.rootRecoveryAuthority(rootRoute, adminRev);
+            assertInstanceOf(ActiveScope.class, rootAdmin.readScopeStatus(COORD_SCOPE, deadline(10), call(deadline(10))));
+
+            var journalSigner = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            var executionSpec = scopeSpec(LiveTaskWindowRecovery.policy(
+                    Sha256Digests.sha256().digest(rawPublic(journalSigner))), fill(24), "archive/execution");
+            var execution = provisionScope(rootAdmin, "provision-execution", executionSpec).provisionedRoute();
+            var executionScope = LiveTaskWindowRecovery.SCOPE;
+            var executionPending = pending(rootAdmin.readScopeStatus(executionScope, deadline(10), call(deadline(10))));
+            assertEquals(execution, executionPending.route());
+            LiveJournalQualification.qualify(new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
+                    adminId.certificateChain(), adminId.privateKey(), userLeafHex),
+                    executionSpec, executionPending, journalSigner, adminLeaf, adminRev);
+            for (MetaRoute route : List.of(sourceRoute, workerRoute, coordRoute, execution)) {
+                stageRecovery(rootAdmin, executionScope, route, executionPending.created(), anchorFence, recoveryExpiry,
+                        rootTarget, maximumTarget);
+            }
+            adminFive.close();
+            server.stopGracefully();
+            server = startRootRecover(binary, configPath, processes);
+            server.awaitRelease(WAIT);
+            MetaClient adminFinal = client(clients, authority, adminId, userPort, userLeafHex);
+            rootAdmin = adminFinal.rootRecoveryAuthority(rootRoute, adminRev);
+            assertInstanceOf(ActiveScope.class, rootAdmin.readScopeStatus(executionScope, deadline(10), call(deadline(10))));
+
+            var workerRoles = qualifyScopedArchiveRole(rootAdmin, workerRoute, anchorFence, recoveryExpiry, adminLeaf);
+
+            // 6. Enroll the exact Coordinator and Worker root actor identities through root recovery authority.
+            List<ByteString> coordScopes = List.of(COORD_SCOPE, executionScope, SOURCE_SCOPE, WORKER_SCOPE);
+            enroll(rootAdmin, actor(coordALeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+                    "coordinator-a", "inc-one", null, coordScopes), "enroll-coord-a", deadline(10));
+            enroll(rootAdmin, actor(coordBLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+                    "coordinator-b", "inc-two", null, coordScopes), "enroll-coord-b", deadline(10));
+            String alphaInc = "00000000-0000-0000-0000-000000000011";
+            String betaInc = "00000000-0000-0000-0000-000000000012";
+            String gammaInc = "00000000-0000-0000-0000-000000000013";
+            String deltaInc = "00000000-0000-0000-0000-000000000014";
+            String foreignInc = "00000000-0000-0000-0000-000000000015";
+            String epsilonInc = "00000000-0000-0000-0000-000000000016";
+            enroll(rootAdmin, actor(alphaLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER,
+                    "worker-alpha", alphaInc, DOMAIN, List.of(WORKER_SCOPE)), "enroll-worker-alpha", deadline(10));
+            enroll(rootAdmin, actor(betaLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER,
+                    "worker-beta", betaInc, DOMAIN, List.of(WORKER_SCOPE)), "enroll-worker-beta", deadline(10));
+            enroll(rootAdmin, actor(gammaLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER,
+                    "worker-gamma", gammaInc, DOMAIN, List.of(WORKER_SCOPE)), "enroll-worker-gamma", deadline(10));
+            enroll(rootAdmin, actor(deltaLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER,
+                    "worker-delta", deltaInc, DOMAIN, List.of(WORKER_SCOPE)), "enroll-worker-delta", deadline(10));
+            enroll(rootAdmin, actor(foreignLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER,
+                    "worker-alpha", foreignInc, FOREIGN_DOMAIN, List.of(WORKER_SCOPE)), "enroll-worker-foreign",
+                    deadline(10));
+            enroll(rootAdmin, actor(epsilonLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER,
+                    "worker-epsilon", epsilonInc, DOMAIN, List.of(WORKER_SCOPE)), "enroll-worker-epsilon",
+                    deadline(10));
+
+            // 7. Ready Coordinators require real catalog baseline read + MarkReady; Workers Register -> MarkReady.
+            MetaClient coordAClient = client(clients, authority, coordAId, userPort, userLeafHex);
+            MetaClient coordBClient = client(clients, authority, coordBId, userPort, userLeafHex);
+            MetaClient alphaClient = client(clients, authority, alphaId, userPort, userLeafHex);
+            MetaClient betaClient = client(clients, authority, betaId, userPort, userLeafHex);
+            MetaClient gammaClient = client(clients, authority, gammaId, userPort, userLeafHex);
+            MetaClient deltaClient = client(clients, authority, deltaId, userPort, userLeafHex);
+            MetaClient foreignClient = client(clients, authority, foreignId, userPort, userLeafHex);
+
+            var coordSessionA = readyCoordinator(coordAClient, coordRoute, "coordinator-a", "inc-one");
+            var coordSessionB = readyCoordinator(coordBClient, coordRoute, "coordinator-b", "inc-two");
+            var coordinatorTls = new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
+                    coordAId.certificateChain(), coordAId.privateKey(), userLeafHex);
+            LiveTaskWindowRecovery.verify(execution, coordAClient, alphaClient, coordSessionA.expectedPrivatePeerFence(),
+                    coordinatorTls);
+            Duration hardLease = Duration.ofSeconds(180);
+            var alpha = workerSession(alphaClient, workerRoute, "worker-alpha", DOMAIN, alphaInc, hardLease,
+                    inventory, true);
+            var beta = workerSession(betaClient, workerRoute, "worker-beta", DOMAIN, betaInc, hardLease,
+                    inventory, true);
+            var gamma = workerSession(gammaClient, workerRoute, "worker-gamma", DOMAIN, gammaInc, hardLease,
+                    inventory, true);
+            assertEquals(workerRoute, coordAClient.resolveScopeRoute(rootRoute, WORKER_SCOPE, deadline(10)));
+            assertEquals(coordRoute, coordAClient.resolveScopeRoute(rootRoute, COORD_SCOPE, deadline(10)));
+            verifyOriginalTaskSelectorIngress(coordAClient, alphaClient, sourceRoute);
+            var publications = LiveManagedIcebergCatalog.verify(coordAClient, alphaClient, sourceRoute, coordinatorTls);
+
+            // 8. Fixed-cut paged List + Watch cursor/events, multiple clients, bounded ack, denials and restart.
+            ListWorkersRequest freshList = freshList(workerRoute, deadline(15), 1);
+            List<String> listed = new ArrayList<>();
+            List<Long> pageApplied = new ArrayList<>();
+            WorkerWatchCursor listCursor;
+            try (RegistryListSession session = coordAClient.listWorkers(workerRoute, freshList, 16)) {
+                int pages = 0;
+                String firstPageToken = null;
+                while (true) {
+                    ListWorkersResponse response = session.nextPage();
+                    if (firstPageToken == null && response.hasPage() && response.getPage().hasNextPageToken()) {
+                        firstPageToken = response.getPage().getNextPageToken().toStringUtf8();
+                    }
+                    assertTrue(response.hasPage(), "List page expected: " + response);
+                    var page = response.getPage();
+                    assertTrue(page.getMembersCount() <= 1);
+                    assertEquals(MetaWireCodec.encodeRoute(workerRoute), page.getCut().getRoute());
+                    pageApplied.add(page.getCut().getApplied().getIndex());
+                    for (WorkerMemberObservation member : page.getMembersList()) {
+                        listed.add(member.getRegistration().getIdentity().getWorkerId());
+                        assertTrue(member.hasLease() && member.getLease().getLifecycle() == WorkerLifecycle.WORKER_READY);
+                    }
+                    pages++;
+                    if (page.hasCompleteWatchCursor()) {
+                        listCursor = page.getCompleteWatchCursor();
+                        assertEquals(page.getCut().getApplied(), listCursor.getApplied());
+                        assertFalse(listCursor.getSealedToken().isEmpty());
+                        break;
+                    }
+                    assertTrue(page.hasNextPageToken() && !page.getNextPageToken().isEmpty());
+                }
+                assertEquals(3, pages, "fixed-cut List must page three committed Workers");
+                // Canonical registration keys frame the Worker ID with its big-endian length first.
+                assertEquals(List.of("worker-beta", "worker-alpha", "worker-gamma"), listed);
+                assertEquals(1, pageApplied.stream().distinct().count(), "all List pages share one fixed cut");
+                assertNotNull(firstPageToken);
+            }
+            // Consumed page token cannot be used as a fresh List; typed client validates exact route/start.
+            ListWorkersResponse staleRouteResponse = listOnce(coordAClient, staleRoute(workerRoute), deadline(10));
+            assertTrue(staleRouteResponse.hasResyncRequired(), "stale route List must resync: " + staleRouteResponse);
+            // Worker mTLS identity is not a Coordinator for List/Watch or another Worker point read.
+            ListWorkersResponse deniedList = listOnce(alphaClient, workerRoute, deadline(10));
+            assertTrue(deniedList.hasUnavailable());
+            assertEquals(WorkerUnavailable.Reason.PERMISSION_DENIED, deniedList.getUnavailable().getReason());
+            var deniedPoint = alphaClient.getWorker(workerRoute, GetWorkerRequest.newBuilder()
+                    .setRoute(MetaWireCodec.encodeRoute(workerRoute)).setWorkerId("worker-beta")
+                    .setAbsoluteDeadline(at(deadline(10))).build());
+            assertTrue(deniedPoint.hasUnavailable());
+            assertEquals(WorkerUnavailable.Reason.PERMISSION_DENIED, deniedPoint.getUnavailable().getReason());
+            // Foreign admission-domain Worker with the same logical id cannot read the member row.
+            var foreignSelf = foreignClient.getWorker(workerRoute, GetWorkerRequest.newBuilder()
+                    .setRoute(MetaWireCodec.encodeRoute(workerRoute)).setWorkerId("worker-alpha")
+                    .setAbsoluteDeadline(at(deadline(10))).build());
+            assertTrue(foreignSelf.hasUnavailable());
+            assertEquals(WorkerUnavailable.Reason.PERMISSION_DENIED, foreignSelf.getUnavailable().getReason());
+            // Exact Worker self-read succeeds for its own live member without granting List/Watch.
+            var exactSelf = alphaClient.getWorker(workerRoute, GetWorkerRequest.newBuilder()
+                    .setRoute(MetaWireCodec.encodeRoute(workerRoute)).setWorkerId("worker-alpha")
+                    .setAbsoluteDeadline(at(deadline(10))).build());
+            assertTrue(exactSelf.hasObservation() && exactSelf.getObservation().hasMember());
+            var selfMember = exactSelf.getObservation().getMember();
+            assertTrue(selfMember.getTransportFenced() == false);
+            assertEquals(WorkerLifecycle.WORKER_READY, selfMember.getLease().getLifecycle());
+
+            // Two selected clients at the same fixed revision publish one exact roster.
+            var discoveryA = coordAClient.registryDiscovery(workerRoute, 1, MAX_PAGE_BYTES, 16,
+                    4 * 1024 * 1024, Duration.ofSeconds(30));
+            var discoveryB = coordBClient.registryDiscovery(workerRoute, 1, MAX_PAGE_BYTES, 16,
+                    4 * 1024 * 1024, Duration.ofSeconds(30));
+            Snapshot snapA = discoveryA.resync(deadline(15));
+            Snapshot snapB = discoveryB.resync(deadline(15));
+            assertEquals(snapA.cut().applied(), snapB.cut().applied());
+            assertEquals(snapA.members(), snapB.members());
+            assertEquals(List.of("worker-alpha", "worker-beta", "worker-gamma"),
+                    snapA.members().keySet().stream().sorted().toList());
+            assertTrue(snapA.members().get("worker-alpha").lease().lifecycle()
+                    == WorkerRegistryWatchProjection.Lifecycle.READY);
+
+            // New committed static + lease events after the list cut: register delta, renew alpha twice.
+            var delta = workerSession(deltaClient, workerRoute, "worker-delta", DOMAIN, deltaInc, hardLease,
+                    inventory, true);
+            alpha.renew(deadline(10));
+            alpha.renew(deadline(10));
+            Snapshot watchedA = discoveryA.follow(deadline(15));
+            assertEquals(4, watchedA.members().size());
+            assertTrue(watchedA.members().containsKey("worker-delta"));
+            assertEquals(WorkerRegistryWatchProjection.Lifecycle.READY,
+                    watchedA.members().get("worker-delta").lease().lifecycle());
+            assertTrue(watchedA.cut().applied().index() > snapA.cut().applied().index());
+            // Second client still holds its old fixed revision until an explicit fresh List.
+            assertEquals(snapB.cut(), discoveryB.selected().orElseThrow().cut());
+            assertEquals(3, discoveryB.selected().orElseThrow().members().size());
+            Snapshot reconciledB = discoveryB.resync(deadline(15));
+            assertEquals(watchedA.cut().applied(), reconciledB.cut().applied());
+            assertEquals(watchedA.members(), reconciledB.members());
+
+            // Bounded slow-watch: one event per page, unacknowledged page cannot advance, ack then disconnect/resume.
+            beta.renew(deadline(10));
+            gamma.renew(deadline(10));
+            WorkerWatchCursor cursorBeforeSlow = toWireCursor(reconciledB.cursor());
+            WorkerWatchCursor afterFirstPage;
+            long firstSequence;
+            try (RegistryWatchSession slow = coordBClient.watchWorkers(workerRoute,
+                    watchRequest(workerRoute, deadline(15), cursorBeforeSlow, 1))) {
+                WatchWorkersResponse first = slow.nextPage();
+                assertTrue(first.hasPage(), "Watch page expected: " + first);
+                WorkerWatchPage page = first.getPage();
+                assertEquals(1, page.getEventsCount());
+                assertTrue(page.getHasMore());
+                firstSequence = page.getEvents(0).getPosition().getSequence();
+                assertThrows(IllegalStateException.class, slow::nextPage,
+                        "next page before exact acknowledgement must fail closed");
+                slow.acknowledge(page.getNext());
+                afterFirstPage = slow.lastApplied();
+                assertEquals(page.getNext(), afterFirstPage);
+            }
+            // Reconnect from the last acknowledged cursor after disconnect; consume remaining event without a gap.
+            try (RegistryWatchSession resumed = coordBClient.watchWorkers(workerRoute,
+                    watchRequest(workerRoute, deadline(15), afterFirstPage, 1))) {
+                WatchWorkersResponse next = resumed.nextPage();
+                assertTrue(next.hasPage(), "resumed Watch page expected: " + next);
+                WorkerWatchPage page = next.getPage();
+                assertEquals(1, page.getEventsCount());
+                assertEquals(firstSequence + 1, page.getEvents(0).getPosition().getSequence());
+                assertFalse(page.getHasMore());
+                resumed.acknowledge(page.getNext());
+                assertEquals(page.getNext(), resumed.lastApplied());
+            }
+            // Tampered sealed cursor fails closed with ResyncRequired, never parsed as authority.
+            WorkerWatchCursor tampered = tamper(afterFirstPage);
+            try (RegistryWatchSession bad = coordBClient.watchWorkers(workerRoute,
+                    watchRequest(workerRoute, deadline(10), tampered, 1))) {
+                WatchWorkersResponse response = bad.nextPage();
+                assertTrue(response.hasResyncRequired(), "tampered cursor must resync: " + response);
+            }
+            // Worker TLS Watch is denied, not a cursor or read grant.
+            try (RegistryWatchSession deniedWatch = alphaClient.watchWorkers(workerRoute,
+                    watchRequest(workerRoute, deadline(10), afterFirstPage, 1))) {
+                WatchWorkersResponse response = deniedWatch.nextPage();
+                assertTrue(response.hasUnavailable());
+                assertEquals(WorkerUnavailable.Reason.PERMISSION_DENIED, response.getUnavailable().getReason());
+            }
+            // Watch is advisory: strong point read still enforces exact current fence; stale fence mutation is rejected.
+            Snapshot caughtUp = discoveryA.resync(deadline(15));
+            String alphaFenceId = caughtUp.members().get("worker-alpha").lease().fence().identity().workerId();
+            assertEquals("worker-alpha", alphaFenceId);
+            var latestAlpha = caughtUp.members().get("worker-alpha").lease().fence();
+            WorkerProcessFence staleFence = latestAlpha.wireFence().toBuilder()
+                    .setFencingToken(latestAlpha.token() + 1).build();
+            GetWorkerResponse stalePoint = discoveryA.point("worker-alpha", staleFence, null, deadline(10));
+            assertTrue(stalePoint.hasObservation() && stalePoint.getObservation().hasFenced(),
+                    "stale expected fence must reselect Fenced: " + stalePoint);
+            WorkerMutationRequest staleDraft = WorkerMutationRequest.newBuilder()
+                    .setRoute(MetaWireCodec.encodeRoute(workerRoute))
+                    .setOperationId(ByteString.copyFromUtf8(UUID.randomUUID().toString()))
+                    .setAbsoluteDeadline(at(deadline(10)))
+                    .setRenew(RenewWorker.newBuilder().setExpected(staleFence).setLeaseMillis(180_000)).build();
+            var staleMutation = alphaClient.mutateWorker(workerRoute,
+                    alphaClient.prepareWorkerMutation(workerRoute, staleDraft));
+            assertTrue(staleMutation.hasReceipt(), "stale fence mutation expected typed receipt: " + staleMutation);
+            WorkerMutationReceipt staleReceipt = staleMutation.getReceipt();
+            assertTrue(staleReceipt.hasRejected());
+            assertEquals(WorkerMutationRejected.Reason.FENCED, staleReceipt.getRejected().getReason());
+            // Exact watchdog point read is still required and authoritative after Watch.
+            GetWorkerResponse freshPoint = discoveryA.currentPoint("worker-delta", deadline(10));
+            assertTrue(freshPoint.hasObservation() && freshPoint.getObservation().hasMember());
+            assertEquals("worker-delta", freshPoint.getObservation().getMember().getRegistration()
+                    .getIdentity().getWorkerId());
+
+            // 9. Restart the real process; old process-local sealed cursor/list state fails closed, durable state survives.
+            WorkerWatchCursor foreignCursor = toWireCursor(discoveryB.selected().orElseThrow().cursor());
+            try (RegistryWatchSession foreign = coordAClient.watchWorkers(workerRoute,
+                    watchRequest(workerRoute, deadline(10), foreignCursor, 1))) {
+                assertTrue(foreign.nextPage().hasResyncRequired(), "a different Ready member cannot reuse B's seal");
+            }
+            LiveManagedIcebergCatalog.verifyDrain(coordBClient, coordSessionB, sourceRoute);
+            LiveManagedIcebergCatalog.requirePersisted(coordAClient, sourceRoute, publications);
+            // The exact same A cursor must resume before restart and fail after it.
+            WorkerWatchCursor preRestartCursor = toWireCursor(discoveryA.resync(deadline(15)).cursor());
+            alpha.renew(deadline(10));
+            try (RegistryWatchSession sameMember = coordAClient.watchWorkers(workerRoute,
+                    watchRequest(workerRoute, deadline(10), preRestartCursor, 1))) {
+                var response = sameMember.nextPage();
+                assertTrue(response.hasPage(), response::toString);
+                assertEquals(1, response.getPage().getEventsCount());
+                sameMember.acknowledge(response.getPage().getNext());
+            }
+            coordAClient.close();
+            coordBClient.close();
+            adminFinal.close();
+            server.stopGracefully();
+            LiveMetaServerProcess restarted = LiveMetaServerProcess.start(binary, List.of("serve",
+                    configPath.toString(), hex(GROUP), hex(PROCESS)));
+            processes.add(restarted);
+            restarted.awaitListenerReady(Duration.ofSeconds(30));
+            MetaClient adminAfter = client(clients, authority, adminId, userPort, userLeafHex);
+            Instant roleDeadline = deadline(10);
+            var retained = readWorkerRoles(adminAfter.rootRecoveryAuthority(rootRoute, adminRev),
+                    workerRoute, roleDeadline, call(roleDeadline));
+            assertEquals(workerRoles.getCurrent(), retained.getCurrent());
+            assertEquals(workerRoles.getOrdinaryScoped(), retained.getOrdinaryScoped());
+            assertTrue(Long.compareUnsigned(retained.getApplied().getIndex(), workerRoles.getApplied().getIndex()) > 0);
+            MetaClient coordAfter = client(clients, authority, coordAId, userPort, userLeafHex);
+            LiveManagedIcebergCatalog.requirePersisted(coordAfter, sourceRoute, publications);
+            try (RegistryWatchSession staleSeal = coordAfter.watchWorkers(workerRoute,
+                    watchRequest(workerRoute, deadline(10), preRestartCursor, 1))) {
+                WatchWorkersResponse response = staleSeal.nextPage();
+                assertTrue(response.hasResyncRequired(), "restart must invalidate old sealed cursor: " + response);
+            }
+            var discoveryAfter = coordAfter.registryDiscovery(workerRoute, 1, MAX_PAGE_BYTES, 16,
+                    4 * 1024 * 1024, Duration.ofSeconds(30));
+            Snapshot afterRestart = discoveryAfter.resync(deadline(15));
+            assertEquals(4, afterRestart.members().size());
+            assertEquals(watchedA.members().keySet(), afterRestart.members().keySet());
+            alpha.renew(deadline(10));
+            Snapshot afterEvent = discoveryAfter.follow(deadline(15));
+            assertTrue(afterEvent.cut().applied().index() > afterRestart.cut().applied().index());
+
+            // Expired hard lease: the real elapsed deadline denies point/fence expectation and renewal.
+            MetaClient epsilonClient = client(clients, authority, epsilonId, userPort, userLeafHex);
+            var epsilon = workerSession(epsilonClient, workerRoute, "worker-epsilon", DOMAIN, epsilonInc,
+                    Duration.ofMillis(500), inventory, true);
+            var epsilonLease = epsilon.current().orElseThrow();
+            Instant epsilonExpiry = MetaWireCodec.decodeInstant(epsilonLease.getCommittedExpiresAt());
+            long remainingNanos = Duration.between(Instant.now(), epsilonExpiry).toNanos();
+            assertTrue(remainingNanos > 0, "short Worker lease must still be live after MarkReady");
+            var expiryTimer = new CountDownLatch(1);
+            assertFalse(expiryTimer.await(remainingNanos + Duration.ofMillis(20).toNanos(), TimeUnit.NANOSECONDS),
+                    "lease expiry timer must elapse without counting down");
+            GetWorkerResponse expiredPoint = discoveryAfter.point("worker-epsilon",
+                    epsilonLease.getFence(), null, deadline(10));
+            assertTrue(expiredPoint.hasObservation() && expiredPoint.getObservation().hasFenced(),
+                    "expired lease must reselect Fenced: " + expiredPoint);
+            WorkerMutationRequest expiredDraft = WorkerMutationRequest.newBuilder()
+                    .setRoute(MetaWireCodec.encodeRoute(workerRoute))
+                    .setOperationId(ByteString.copyFromUtf8(UUID.randomUUID().toString()))
+                    .setAbsoluteDeadline(at(deadline(10)))
+                    .setRenew(RenewWorker.newBuilder().setExpected(epsilonLease.getFence())
+                            .setLeaseMillis(180_000)).build();
+            var expiredMutation = epsilonClient.mutateWorker(workerRoute,
+                    epsilonClient.prepareWorkerMutation(workerRoute, expiredDraft));
+            assertTrue(expiredMutation.hasReceipt(), "expired lease mutation expected typed receipt: " + expiredMutation);
+            assertTrue(expiredMutation.getReceipt().hasRejected());
+            assertEquals(WorkerMutationRejected.Reason.FENCED,
+                    expiredMutation.getReceipt().getRejected().getReason());
+            restarted.stopGracefully();
+        } finally {
+            for (AutoCloseable resource : resources) {
+                try { resource.close(); } catch (Exception ignored) { }
+            }
+            for (MetaClient client : clients) {
+                try { client.close(); } catch (RuntimeException ignored) { }
+            }
+            for (LiveMetaServerProcess process : processes) {
+                try { process.stopGracefully(); } catch (Exception ignored) { }
+            }
+        }
+    }
+
+    // A real original backup and its committed admission are not a coverage
+    // cursor. Both purposes must reach the live RPC and fail closed.
+    private static void rejectBackupAsCoverage(LiveMetaBackupProviderPeer peer, byte[] providerLeaf,
+            MetaBackupAuthorityClient administrator, byte[] adminLeaf) {
+        var verified = peer.verifiedManifest;
+        assertNotNull(verified);
+        var original = verified.getRequest();
+        var claim = original.getStarted().getClaim();
+        var admission = original.getAdmission();
+        assertEquals(ByteString.copyFrom(providerLeaf), admission.getProviderCertificateSha256());
+        assertEquals(ByteString.copyFrom(adminLeaf), claim.getOwner().getCertificateSha256());
+        var end = deadline(5);
+        var start = MetaCoverageExtensionStart.newBuilder().setScopeRoute(claim.getRoute())
+                .setExpectedProgressSha256(admission.getClaimId()).setSlotValue(1)
+                .setOriginal(original.getOriginal()).setOriginalOwner(claim.getOwner())
+                .setStartedAt(admission.getStartedAt()).setAbsoluteDeadline(at(end))
+                .setPriorObservedAt(verified.getObservedAt()).setPriorRequiredThrough(original.getRequiredThrough())
+                .setPriorRetainedThrough(verified.getRetainedThrough())
+                .setRequiredThrough(at(MetaWireCodec.decodeInstant(verified.getRetainedThrough()).plusSeconds(1)))
+                .build();
+        var preview = MetaCoverageExtensionAuthorityRequest.newBuilder()
+                .setOriginalPeerCertificateSha256(claim.getOwner().getCertificateSha256())
+                .setPreviewStarted(start).build();
+        var reconcile = preview.toBuilder().setReconcileAdmitted(MetaCoverageExtensionReconcile.newBuilder()
+                .setOriginalStart(start).setCurrentOwner(claim.getOwner()).setAbsoluteDeadline(at(end))
+                .setOriginalAdmission(MetaCoverageExtensionAdmission.newBuilder().setProviderAdmission(admission)
+                        .setPriorProgressSha256(start.getExpectedProgressSha256()).setOriginalAbsoluteDeadline(at(end)))
+                .setExpectedCurrentProgressSha256(verified.getObservedContentSha256())).build();
+        for (var request : List.of(preview, reconcile)) {
+            assertEquals(Status.Code.PERMISSION_DENIED, assertThrows(StatusRuntimeException.class,
+                    () -> peer.authority.readCoverage(request, admission.getProviderCertificateSha256(), call(end)))
+                    .getStatus().getCode());
+        }
+        assertEquals(Status.Code.PERMISSION_DENIED, assertThrows(StatusRuntimeException.class,
+                () -> administrator.readCoverage(reconcile, ByteString.copyFrom(adminLeaf), call(end)))
+                .getStatus().getCode());
+    }
+
+    private static MetaClient client(List<MetaClient> clients, TestTlsAuthority authority,
+            TestTlsAuthority.Identity identity, int userPort, String userLeafHex) {
+        var client = new MetaClient(new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
+                identity.certificateChain(), identity.privateKey(), userLeafHex));
+        clients.add(client);
+        return client;
+    }
+
+    private static WorkerMembershipSession workerSession(MetaClient client, MetaRoute route, String id,
+            String domain, String incarnation, Duration lease, byte[] inventory, boolean ready) throws Exception {
+        var registration = WorkerRegistration.newBuilder()
+                .setIdentity(WorkerProcessIdentity.newBuilder().setWorkerId(id).setAdmissionDomainId(domain)
+                        .setIncarnationId(incarnation))
+                .setHost(id + ".worker.example").setHttpPort(8090).setTransportPort(8091)
+                .setResultPort(0).setCopyTlsPort(0).setProtocolVersion(2).setCdcIngestSupported(false)
+                .setCapabilityInventory(ByteString.copyFrom(inventory)).build();
+        var session = client.workerMembership(route, registration, lease);
+        session.register(Optional.empty(), deadline(10));
+        if (ready) {
+            var leaseReceipt = session.markReady(deadline(10));
+            assertEquals(WorkerLifecycle.WORKER_READY, leaseReceipt.getLifecycle());
+        }
+        return session;
+    }
+
+    private static CoordinatorMembershipSession readyCoordinator(MetaClient client, MetaRoute route,
+            String id, String incarnation) {
+        var registration = CoordinatorRegistration.newBuilder()
+                .setIdentity(CoordinatorProcessIdentity.newBuilder().setCoordinatorId(id)
+                        .setIncarnation(incarnation))
+                .setHost(id + ".coordinator.example").setHttpPort(8080).build();
+        var session = client.coordinatorMembership(route, registration, Duration.ofSeconds(180));
+        var registered = session.register(Optional.empty(), deadline(10));
+        assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED, registered.getLifecycle());
+        var baseline = session.readCatalogBaseline(
+                new CoordinatorCatalogBaselineClient.Limits(128, 65_536, 128, 262_144), deadline(10));
+        LiveManagedIcebergCatalog.requireBaseline(baseline);
+        var ready = session.markReady(baseline, deadline(10));
+        assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY, ready.getLifecycle());
+        assertTrue(session.readyLeaseLive());
+        return session;
+    }
+
+    private static ListWorkersResponse listOnce(MetaClient client, MetaRoute route, Instant deadline) {
+        var request = ListWorkersRequest.newBuilder().setRoute(MetaWireCodec.encodeRoute(route))
+                .setAbsoluteDeadline(at(deadline)).setMaxMembers(1).setMaxResponseBytes(MAX_PAGE_BYTES)
+                .setFresh(StartWorkerList.getDefaultInstance()).build();
+        try (RegistryListSession session = client.listWorkers(route, request, 16)) {
+            return session.nextPage();
+        }
+    }
+
+    private static ListWorkersRequest freshList(MetaRoute route, Instant deadline, int maxMembers) {
+        return ListWorkersRequest.newBuilder().setRoute(MetaWireCodec.encodeRoute(route))
+                .setAbsoluteDeadline(at(deadline)).setMaxMembers(maxMembers).setMaxResponseBytes(MAX_PAGE_BYTES)
+                .setFresh(StartWorkerList.getDefaultInstance()).build();
+    }
+
+    private static WatchWorkersRequest watchRequest(MetaRoute route, Instant deadline, WorkerWatchCursor cursor,
+            int maxEvents) {
+        return WatchWorkersRequest.newBuilder().setRoute(MetaWireCodec.encodeRoute(route))
+                .setAbsoluteDeadline(at(deadline)).setCursor(cursor).setMaxEvents(maxEvents)
+                .setMaxResponseBytes(MAX_PAGE_BYTES).build();
+    }
+
+    private static WorkerWatchCursor toWireCursor(Cursor cursor) {
+        var builder = WorkerWatchCursor.newBuilder()
+                .setRoute(MetaWireCodec.encodeRoute(new MetaRoute(cursor.route().cluster().toByteArray(),
+                        cursor.route().group().toByteArray(), cursor.route().scope().toByteArray(),
+                        cursor.route().ownerEpoch(), cursor.route().directoryRevision(),
+                        cursor.route().authorityEpoch())))
+                .setGeneration(cursor.generation()).setActivationVersion(cursor.activation())
+                .setApplied(wireLog(cursor.applied())).setSealedToken(cursor.sealedToken());
+        cursor.after().ifPresent(position -> builder.setAfter(org.pangrova.protocol.meta.v1.WorkerWatchPosition
+                .newBuilder().setSequence(position.sequence()).setProducingLog(wireLog(position.log()))));
+        return builder.build();
+    }
+
+    private static WorkerWatchCursor tamper(WorkerWatchCursor cursor) {
+        byte[] token = cursor.getSealedToken().toByteArray();
+        token[0] ^= 1;
+        return cursor.toBuilder().setSealedToken(ByteString.copyFrom(token)).build();
+    }
+
+    private static void verifyOriginalTaskSelectorIngress(
+            MetaClient coordinator, MetaClient worker, MetaRoute sourceRoute) {
+        String selector = Character.toString(0x1f680).repeat(32);
+        assertEquals(128, ByteString.copyFromUtf8(selector).size());
+        Instant end = deadline(10).truncatedTo(ChronoUnit.MILLIS);
+        var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(selector).setTaskId(selector).build();
+        byte[] task = TaskRequest.newBuilder().setAttempt(attempt).setDeadlineEpochMs(end.toEpochMilli())
+                .build().toByteArray();
+        byte[] seal = TaskAdmissionSealRequest.newBuilder().setAttempt(attempt).setDeadlineEpochMs(end.toEpochMilli())
+                .setCanonicalRequestChecksum(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(Sha256Digests.sha256().digest(task))))
+                .build().toByteArray();
+        byte[] write = WriteOutputBinding.newBuilder().setLance(LanceWriteBinding.newBuilder().setWriteId("logical"))
+                .build().toByteArray();
+        var original = new SourcePublicationAuthorityClient.OriginalTaskRegistration(
+                selector, selector, selector, task, seal, write, fill(31), registrationFrame(write),
+                registrationFrame(task), List.of(new Partition(0, 0)), end);
+
+        // Rust checks the exact wire frames before selecting the Coordinator certificate. Only the
+        // enrolled Coordinator can then reach the deliberately stale route check. Neither can submit.
+        MetaRoute stale = staleRoute(sourceRoute);
+        var workflow = call(end);
+        var denied = assertInstanceOf(SourcePublicationAuthorityClient.Unavailable.class,
+                worker.sourcePublicationAuthority(stale).registerOriginalTask(original, workflow));
+        assertEquals(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED, denied.reason());
+        var changed = assertInstanceOf(SourcePublicationAuthorityClient.Unavailable.class,
+                coordinator.sourcePublicationAuthority(stale).registerOriginalTask(original, workflow));
+        assertEquals(SourceAuthorityUnavailable.Reason.STALE_ROUTE, changed.reason());
+    }
+
+    private static ObjectRef registrationFrame(byte[] bytes) {
+        String digest = Sha256Digests.sha256Hex(bytes);
+        return new ObjectRef(new ExactObjectRevision(StorageType.S3, "11".repeat(32),
+                "private/source-frames/" + digest + ".pb", "original-version", bytes.length), digest);
+    }
+
+    private static MetaRoute staleRoute(MetaRoute route) {
+        return new MetaRoute(route.clusterIncarnation(), route.groupId(), route.scopeId(), route.ownerEpoch(),
+                route.directoryRevision() + 1, route.authorityEpoch());
+    }
+
+    private static RaftLogId wireLog(WorkerRegistryWatchProjection.LogId log) {
+        return RaftLogId.newBuilder().setTerm(log.term()).setNodeId(log.node()).setIndex(log.index()).build();
+    }
+
+    private static SourceBootstrapCodec.LogId logId(RaftLogId log) {
+        return new SourceBootstrapCodec.LogId(log.getTerm(), log.getNodeId(), log.getIndex());
+    }
+
+    private static RootEnrollActor actor(byte[] leaf, RootEnrollmentRole role, String logical, String process,
+            String domain, List<ByteString> scopes) {
+        var builder = RootEnrollActor.newBuilder().setCertificateSha256(ByteString.copyFrom(leaf)).setRole(role)
+                .setLogicalId(logical).setProcessIncarnation(process).setRegistryAuthorityEpoch(1);
+        if (domain != null) builder.setWorkerAdmissionDomainId(domain);
+        for (ByteString scope : scopes) builder.addAllowedScopeIds(scope);
+        return builder.build();
+    }
+
+    private static void enroll(RootRecoveryAuthorityClient admin, RootEnrollActor actor, String operation,
+            Instant deadline) {
+        var result = admin.enroll(operation.getBytes(StandardCharsets.UTF_8), actor, deadline, call(deadline));
+        var receipt = assertInstanceOf(RootRecoveryAuthorityClient.ActorReceipt.class, result, () -> "enroll " + operation + ": " + result);
+        assertTrue(receipt.active());
+        assertArrayEquals(actor.getCertificateSha256().toByteArray(), receipt.certificateSha256());
+        Instant status = deadline(10);
+        var saved = assertInstanceOf(RootRecoveryAuthorityClient.ActorReceipt.class,
+                admin.resolveEnroll(operation.getBytes(StandardCharsets.UTF_8), actor, deadline, status, call(status)));
+        assertEquals(receipt.appliedRevision(), saved.appliedRevision());
+        assertArrayEquals(receipt.intentSha256(), saved.intentSha256());
+    }
+
+    private static RootSnapshotSlotObservation qualifyScopedArchiveRole(RootRecoveryAuthorityClient admin,
+            MetaRoute target, RootRecoveryAuthorityClient.AnchorFence anchor, Instant expiry, byte[] administrator) {
+        Instant d = deadline(10);
+        var workflow = call(d);
+        var selection = assertInstanceOf(SnapshotSlot.class,
+                admin.readScopedArchiveRoleSlot(target, NoPending.EXPECTED, d, workflow));
+        var before = selection.observation();
+        assertTrue(before.hasScopedArchive() && before.hasPolicyRecordSha256());
+        assertTrue(before.hasCurrent());
+        assertFalse(before.hasOrdinaryScoped() || before.hasPending());
+        var issued = snapshot(admin.issueScopedArchiveRole(selection, anchor, 2, expiry,
+                target, NoPending.EXPECTED, d, workflow));
+        assertFalse(issued.replay());
+        // The identical intent would replay the first receipt. A different
+        // expiry keeps the old empty CAS preimage but changes the intent.
+        var stale = assertInstanceOf(RootRecoveryAuthorityClient.Unavailable.class,
+                admin.issueScopedArchiveRole(selection, anchor, 2, expiry.minus(1, ChronoUnit.MICROS),
+                        target, NoPending.EXPECTED, d, workflow));
+        assertEquals(RootRecoveryUnavailableReason.ROOT_RECOVERY_UNAVAILABLE_REASON_PERMISSION_DENIED, stale.reason());
+        var observed = readWorkerRoles(admin, target, d, workflow);
+        assertTrue(Long.compareUnsigned(observed.getApplied().getIndex(), issued.appliedRevision()) > 0);
+        assertEquals(before.getCurrent(), observed.getCurrent());
+        var role = observed.getOrdinaryScoped();
+        assertEquals(role.getIssued(), role.getChanged());
+        assertEquals(before.getScopedArchive(), role.getScopedOrdinary());
+        assertArrayEquals(administrator, role.getCertificateSha256().toByteArray());
+        assertArrayEquals(issued.recordSha256(), role.getRecordSha256().toByteArray());
+        assertEquals(issued.recordRevision(), role.getChanged().getIndex());
+        assertEquals(expiry, MetaWireCodec.decodeInstant(role.getExpiresAt()));
+        return observed;
+    }
+
+    private static RootSnapshotSlotObservation readWorkerRoles(RootRecoveryAuthorityClient admin, MetaRoute target,
+            Instant deadline, MetaCallDeadline workflow) {
+        var observed = assertInstanceOf(SnapshotSlot.class,
+                admin.readRoleSlot(target, NoPending.EXPECTED, deadline, workflow)).observation();
+        assertFalse(observed.hasScopedArchive() || observed.hasPolicyRecordSha256() || observed.hasPending());
+        var install = observed.getCurrent();
+        assertTrue(install.getActive() && install.hasQualified());
+        assertEquals(1, install.getRole().getCapabilities());
+        var retention = observed.getOrdinaryScoped();
+        assertTrue(retention.getActive() && retention.hasScopedOrdinary());
+        assertEquals(2, retention.getRole().getCapabilities());
+        return observed;
+    }
+
+    private static void stageRecovery(RootRecoveryAuthorityClient admin, ByteString pendingScopeId,
+            MetaRoute targetRoute, RaftLogId created, RootRecoveryAuthorityClient.AnchorFence anchor, Instant expiry,
+            RootSnapshotTarget target, RaftLogId maximumTarget) {
+        byte[] pendingId = pendingScopeId.toByteArray();
+        Instant d = deadline(10);
+        var role = snapshot(admin.issueRecoveryRole(pendingId, created, anchor, expiry, targetRoute, d, call(d)));
+        var grant = snapshot(admin.issueRecoveryGrant(pendingId, created, targetRoute, role.recordSha256(), null,
+                anchor, target, maximumTarget, expiry, d, call(d)));
+        var expected = new ScopeAttempt(pendingScopeId, created);
+        var roleCut = assertInstanceOf(SnapshotSlot.class,
+                admin.readRoleSlot(targetRoute, expected, d, call(d))).observation();
+        assertArrayEquals(role.recordSha256(), roleCut.getPending().getRecordSha256().toByteArray());
+        var grantCut = assertInstanceOf(SnapshotSlot.class,
+                admin.readGrantSlot(targetRoute, target, expected, d, call(d))).observation();
+        assertArrayEquals(grant.recordSha256(), grantCut.getPending().getRecordSha256().toByteArray());
+        assertEquals(roleCut.getPending().getRecordSha256(), grantCut.getPending().getGrant().getRoleSha256());
+        var stale = assertInstanceOf(RootRecoveryAuthorityClient.Unavailable.class,
+                admin.readRoleSlot(targetRoute, NoPending.EXPECTED, d, call(d)));
+        assertEquals(RootRecoveryUnavailableReason.ROOT_RECOVERY_UNAVAILABLE_REASON_STALE_ROUTE, stale.reason());
+    }
+
+    private static SnapshotReceipt snapshot(RootRecoveryAuthorityClient.MutationResult result) {
+        return assertInstanceOf(SnapshotReceipt.class, result, () -> "snapshot result: " + result);
+    }
+
+    private static ScopeReceipt provisionScope(RootRecoveryAuthorityClient admin, MetaRoute rootRoute,
+            String operation, com.google.protobuf.Message policy, byte[] archiveScope, String archivePrefix) {
+        return provisionScope(admin, operation, scopeSpec(policy, archiveScope, archivePrefix));
+    }
+
+    private static ProvisionRootScope scopeSpec(com.google.protobuf.Message policy, byte[] archiveScope,
+            String archivePrefix) {
+        var scope = ProvisionRootScope.newBuilder()
+                .setReceipt(RootScopeReceiptPolicy.newBuilder().setMaxRosterAnchors(8).setMaxReceiptPayload(32768)
+                        .setMaxCount(64).setMaxBytes(4 * 1024 * 1024))
+                .setArchive(RootScopeArchivePolicy.newBuilder().setProvider(RootScopeArchivePolicy.Provider.S3)
+                        .setProviderScopeSha256(ByteString.copyFrom(archiveScope))
+                        .setExactKeyPrefix(archivePrefix).setMinHotReplayMillis(1000)
+                        .setMinArchiveProtectionMillis(60_000).setMaxObjectBytes(8 * 1024 * 1024)
+                        .setMaxLeafBytes(8192));
+        if (policy instanceof RootSecuritySourceScopePolicy source) scope.setSecuritySourcePublication(source);
+        else if (policy instanceof RootWorkerScopePolicy worker) scope.setWorker(worker);
+        else if (policy instanceof RootCoordinatorScopePolicy coordinator) scope.setCoordinator(coordinator);
+        else if (policy instanceof RootExecutionOwnerScopePolicy execution) scope.setExecutionOwner(execution);
+        else throw new IllegalArgumentException("Unsupported provision scope policy");
+        return scope.build();
+    }
+
+    private static ScopeReceipt provisionScope(RootRecoveryAuthorityClient admin, String operation,
+            ProvisionRootScope original) {
+        Instant d = deadline(10);
+        byte[] id = operation.getBytes(StandardCharsets.UTF_8);
+        var result = admin.provisionScope(id, original, d, call(d));
+        var receipt = assertInstanceOf(ScopeReceipt.class, result, () -> "provision " + operation + ": " + result);
+        Instant status = deadline(10);
+        var saved = assertInstanceOf(ScopeReceipt.class, admin.resolveProvisionScope(id, original, d, status,
+                call(status)));
+        assertEquals(receipt.provisionedRoute(), saved.provisionedRoute());
+        assertEquals(receipt.appliedRevision(), saved.appliedRevision());
+        assertArrayEquals(receipt.intentSha256(), saved.intentSha256());
+        return receipt;
+    }
+
+    private static RootSecuritySourceScopePolicy sourcePolicyProto(SourceBootstrapCodec.SourcePolicy policy) {
+        var authority = policy.initialAuthority();
+        var manifest = authority.manifest();
+        return RootSecuritySourceScopePolicy.newBuilder()
+                .setMaxRecords(policy.maximumRecords()).setMaxBytes(policy.maximumBytes())
+                .setMaxWatchEvents(policy.watchEvents())
+                .setCatalogBaselineMaxRecords(policy.catalogBaselineMaxRecords())
+                .setCatalogBaselineMaxBytes(policy.catalogBaselineMaxBytes())
+                .setFrameProvider(RootSourceFramePolicy.newBuilder().setProvider(RootScopeArchivePolicy.Provider.S3)
+                        .setProviderScopeSha256(ByteString.copyFrom(policy.frame().scopeSha256()))
+                        .setExactKeyPrefix(policy.frame().keyPrefix()).setPurposeMask(policy.frame().purposeMask()))
+                .setCatalogConfigProvider(RootCatalogConfigProviderPolicy.newBuilder()
+                        .setProvider(RootScopeArchivePolicy.Provider.S3)
+                        .setProviderScopeSha256(ByteString.copyFrom(policy.catalogConfig().scopeSha256()))
+                        .setExactKeyPrefix(policy.catalogConfig().keyPrefix()))
+                .setNativeReleaseSignerSha256(ByteString.copyFrom(policy.nativeReleaseSignerSha256()))
+                .setFrameProviderSignerSha256(ByteString.copyFrom(policy.frameProviderSignerSha256()))
+                .setBootstrapAuthoritySignerSha256(ByteString.copyFrom(policy.bootstrapAuthoritySignerSha256()))
+                .setCatalogConfigSignerSha256(ByteString.copyFrom(policy.catalogConfigSignerSha256()))
+                .setInitialAuthority(RootSourceAuthorityCheckpoint.newBuilder()
+                        .setExactManifest(MetaBackupObjectRevision.newBuilder()
+                                .setTarget(MetaBackupObjectTarget.newBuilder()
+                                        .setProvider(MetaBackupObjectProvider.META_BACKUP_OBJECT_PROVIDER_S3)
+                                        .setProviderScopeSha256(ByteString.copyFrom(manifest.scopeSha256()))
+                                        .setObjectKey(manifest.objectKey()).setSizeBytes(manifest.sizeBytes())
+                                        .setContentSha256(ByteString.copyFrom(manifest.contentSha256())))
+                                .setVersionId(manifest.versionId()))
+                        .setSemanticRosterSha256(ByteString.copyFrom(authority.semanticRosterSha256()))
+                        .setOriginAuthoritySha256(ByteString.copyFrom(authority.originAuthoritySha256()))
+                        .setRecords(authority.records()).setBytes(authority.bytes())
+                        .setAuthorizationRevision(authority.authorizationRevision())
+                        .setMaxKeyBytes(authority.maxKeyBytes()).setMaxValueBytes(authority.maxValueBytes())
+                        .setReferenceRecords(authority.referenceRecords())
+                        .setReferenceBytes(authority.referenceBytes()).setPages(authority.pages()))
+                .build();
+    }
+
+    private static RootWorkerScopePolicy workerPolicyProto(long maxLeaseMillis, int maxMembers,
+            int maxRetired, long maxBytes, long maxWatchEvents) {
+        return RootWorkerScopePolicy.newBuilder().setMaxLeaseMillis(maxLeaseMillis).setMaxMembers(maxMembers)
+                .setMaxRetiredIdentities(maxRetired).setMaxBytes(maxBytes).setMaxWatchEvents(maxWatchEvents).build();
+    }
+
+    private static RootCoordinatorScopePolicy coordinatorPolicyProto(long maxLeaseMillis, int maxMembers,
+            int maxRetired, int maxCredentials, long maxBytes) {
+        return RootCoordinatorScopePolicy.newBuilder().setMaxLeaseMillis(maxLeaseMillis).setMaxMembers(maxMembers)
+                .setMaxRetired(maxRetired).setMaxCredentials(maxCredentials).setMaxBytes(maxBytes).build();
+    }
+
+    private static PendingScope pending(ScopeReadResult result) {
+        return assertInstanceOf(PendingScope.class, result, () -> "pending scope status: " + result);
+    }
+
+    private static LiveMetaServerProcess startRootRecover(Path binary, Path configPath,
+            List<LiveMetaServerProcess> processes) throws Exception {
+        var process = LiveMetaServerProcess.start(binary, List.of("root-recover", configPath.toString(),
+                hex(GROUP), hex(PROCESS)));
+        processes.add(process);
+        return process;
+    }
+
+    private static Path locateMetaServerBinary() {
+        String configured = System.getProperty("pangrova.meta.server.bin");
+        if (configured != null && !configured.isBlank()) return Path.of(configured).toAbsolutePath().normalize();
+        Path base = Path.of("").toAbsolutePath().normalize();
+        for (Path dir = base; dir != null; dir = dir.getParent()) {
+            for (String profile : new String[]{"release", "debug"}) {
+                Path candidate = dir.resolve("pangrova-metastore/pangrova-metastore-server/target/"
+                        + profile + "/meta-server");
+                if (Files.isExecutable(candidate)) return candidate;
+            }
+        }
+        return null;
+    }
+
+    private static String nodeConfigJson(Path storageRoot, int peerPort, int userPort, int providerPort,
+            Path caPem, TestTlsAuthority.Identity peer, TestTlsAuthority.Identity user,
+            TestTlsAuthority.Identity admin, String providerLeafHex) {
+        long valueCap = 5L * 1024 * 1024;
+        return "{"
+                + "\"cluster_incarnation_hex\":\"" + hex(CLUSTER) + "\","
+                + "\"storage_root\":\"" + storageRoot + "\","
+                + "\"peer_bind\":\"127.0.0.1:" + peerPort + "\","
+                + "\"tls\":{\"ca_pem\":\"" + caPem + "\",\"certificate_pem\":\"" + peer.certificateChain()
+                + "\",\"private_key_pem\":\"" + peer.privateKey() + "\"},"
+                + "\"authority\":{\"kind\":\"root\","
+                + "\"user_listener\":{\"bind\":\"127.0.0.1:" + userPort + "\","
+                + "\"tls\":{\"ca_pem\":\"" + caPem + "\",\"certificate_pem\":\"" + user.certificateChain()
+                + "\",\"private_key_pem\":\"" + user.privateKey() + "\"},"
+                + "\"requests\":32,\"per_connection\":16,\"admin_requests\":16,\"provider_control_requests\":2,"
+                + "\"admission\":{\"max_connections\":16,\"worker_list_sessions\":4,\"worker_scan_bytes\":8388608,"
+                + "\"catalog_sessions\":2,\"catalog_capture_records\":512,\"catalog_capture_bytes\":8388608,"
+                + "\"catalog_total_bytes\":100663296,\"catalog_workflow_millis\":60000,"
+                + "\"source_requests\":8,\"source_bootstrap_requests\":2,\"group_provision_requests\":2,"
+                + "\"query_journal_requests\":4,\"task_window_requests\":4}},"
+                + "\"backup_provider\":{\"https_uri\":\"https://127.0.0.1:" + providerPort + "\",\"dns_name\":\"127.0.0.1\","
+                + "\"certificate_sha256_hex\":\"" + providerLeafHex + "\",\"ca_pem\":\"" + caPem + "\","
+                + "\"admin_certificate_pem\":\"" + admin.certificateChain() + "\","
+                + "\"admin_private_key_pem\":\"" + admin.privateKey() + "\","
+                + "\"max_captured_witness_bytes\":269485865,\"captured_witness_spool_bytes\":1094851748,"
+                + "\"captured_witness_scope_bytes\":1094851748}},"
+                + "\"host\":{\"max_groups\":2,\"blocking_workers\":8,\"peer_requests\":16,\"max_per_connection\":8,"
+                + "\"max_raft_queue_slots\":256,\"max_buffered_payload_bytes\":8589934592,"
+                + "\"connect_ms\":1000,\"peer_rpc_ms\":2000,\"startup_ms\":60000,\"shutdown_ms\":30000,"
+                + "\"peer_recovery_requests\":2,\"peer_role_requests\":2,\"root_directory_requests\":4,"
+                + "\"provider_io_workers\":2,\"recovery_operation_ms\":60000,\"ack_persistence_ms\":5000},"
+                + "\"groups\":[{\"group_id_hex\":\"" + hex(GROUP) + "\",\"node_id\":0,\"storage_generation\":1,"
+                + "\"directory_component\":\"group-root\","
+                + "\"storage\":{\"batch_entries\":4096,\"batch_key_bytes\":32768,\"batch_value_bytes\":16777216,"
+                + "\"batch_total_bytes\":536870912,\"log_entries\":512,\"log_bytes\":134217728,"
+                + "\"log_page_entries\":4,\"log_page_bytes\":16777216,\"recovery_ms\":60000,"
+                + "\"max_live_index\":8192,\"max_live_term\":1024,\"max_entry_payload_bytes\":4750000,"
+                + "\"max_command_bytes\":4700000,\"supported_features\":" + FEATURES + ","
+                + "\"membership\":{\"max_configs\":4,\"max_voters_per_config\":16,\"max_nodes\":32,"
+                + "\"max_endpoint_bytes\":256,\"max_payload_bytes\":4096},"
+                + "\"apply\":{\"max_anchors\":16,\"max_receipt_bytes\":262144,\"scan_records\":512,\"scan_bytes\":8388608},"
+                + "\"snapshot\":{\"max_manifest_bytes\":131072,\"max_records\":2048,\"max_stream_bytes\":67108864,"
+                + "\"max_key_bytes\":16384,\"max_value_bytes\":" + valueCap + "},"
+                + "\"artifact\":{\"stage_records\":64,\"stage_bytes\":16777216,\"artifact_files\":64,"
+                + "\"artifact_bytes\":268435456,\"max_inactive_records\":2048,\"max_inactive_bytes\":134217728,"
+                + "\"gc_records\":64,\"gc_bytes\":16777216,\"uniqueness_records\":2048,\"uniqueness_bytes\":134217728}},"
+                + "\"raft\":{\"election_min_ms\":150,\"election_max_ms\":300,\"heartbeat_ms\":5,"
+                + "\"heartbeat_min_ms\":1,\"install_snapshot_timeout_ms\":10000,\"max_payload_entries\":1,"
+                + "\"max_append_entries\":1,\"replication_lag_threshold\":64,\"snapshot_logs_since_last\":64,"
+                + "\"snapshot_max_chunk_size\":65536,\"max_in_snapshot_log_to_keep\":16,\"purge_batch_size\":8,"
+                + "\"api_channel_size\":16,\"api_batch_capacity\":1,\"api_batch_linger_ms\":0,"
+                + "\"notification_channel_size\":16,\"state_machine_channel_size\":16}}]"
+                + "}";
+    }
+
+    private static byte[] sign(PrivateKey key, byte[] body) throws Exception {
+        Signature signer = Signature.getInstance("Ed25519");
+        signer.initSign(key);
+        signer.update(body);
+        return signer.sign();
+    }
+
+    private static byte[] rawPublic(KeyPair keys) {
+        byte[] spki = keys.getPublic().getEncoded();
+        return java.util.Arrays.copyOfRange(spki, spki.length - 32, spki.length);
+    }
+
+    private static String leafSha256Hex(Path pem) throws Exception {
+        try (var input = Files.newInputStream(pem)) {
+            var cert = java.security.cert.CertificateFactory.getInstance("X.509").generateCertificate(input);
+            return Sha256Digests.sha256Hex(cert.getEncoded());
+        }
+    }
+
+    private static Path writePrivate(Path path, byte[] bytes) throws Exception {
+        Files.createFile(path, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+        Files.write(path, bytes);
+        return path;
+    }
+
+    private static byte[] fill(int value) {
+        byte[] out = new byte[32];
+        java.util.Arrays.fill(out, (byte) value);
+        return out;
+    }
+
+    private static String hex(byte[] bytes) { return HexFormat.of().formatHex(bytes); }
+
+    private static Instant deadline(int seconds) {
+        return Instant.now().plusSeconds(seconds).truncatedTo(ChronoUnit.MICROS);
+    }
+
+    private static Instant truncate(Instant value) { return value.truncatedTo(ChronoUnit.MICROS); }
+
+    private static MetaCallDeadline call(Instant deadline) {
+        return MetaCallDeadline.start(deadline, Duration.ofSeconds(10));
+    }
+
+    private static org.pangrova.protocol.meta.v1.AnchorInstant at(Instant value) {
+        return org.pangrova.protocol.meta.v1.AnchorInstant.newBuilder()
+                .setEpochSecond(value.getEpochSecond()).setNano(value.getNano()).build();
+    }
+
+}

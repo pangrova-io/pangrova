@@ -121,7 +121,8 @@ public final class TaskPhysicalWriteInventory {
                 List.of(member));
     }
 
-    static PhysicalWriteIssuance projectNative(TaskRequest request) {
+    /** Same exact original Native physical write projection used by task issuance and selected source evidence. */
+    public static PhysicalWriteIssuance projectNative(TaskRequest request) {
         if (request.getTaskKind() == TaskKind.TASK_KIND_CDC_INGEST && request.getCdcIngest().hasRealtimeOutput()) {
             return org.pangrova.protocol.catalog.RealtimeEventTaskContract.inventory(request);
         }

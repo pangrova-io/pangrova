@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.security.MessageDigest;
 import java.nio.ByteBuffer;
+import java.util.List;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.v2.Checksum;
@@ -43,6 +44,32 @@ class CanonicalBatchChunksTest {
         assertThatThrownBy(() -> CanonicalBatchChunks.chunk(
                 batch, 0, 1, 1, CanonicalBatchChunks.sha256(batch)))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void rejectsBatchChecksumsOutsideCanonicalSha256Contract() {
+        byte[] batch = new byte[]{10, 20, 30};
+        var correct = CanonicalBatchChunks.sha256(batch);
+        var buffer = ByteBuffer.wrap(new byte[]{99, 10, 20, 30}).position(1);
+        for (var checksum : List.of(Checksum.getDefaultInstance(),
+                correct.toBuilder().clearAlgorithm().build(),
+                correct.toBuilder().setAlgorithmValue(127).build(),
+                correct.toBuilder().clearDigest().build(),
+                correct.toBuilder().setDigest(com.google.protobuf.ByteString.copyFrom(new byte[31])).build(),
+                correct.toBuilder().setDigest(com.google.protobuf.ByteString.copyFrom(new byte[33])).build())) {
+            assertThatThrownBy(() -> CanonicalBatchChunks.chunk(batch, 2, 0, 1, checksum))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("checksum");
+            assertThatThrownBy(() -> CanonicalBatchChunks.chunk(buffer, 2, 0, 1, checksum))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("checksum");
+            assertThat(buffer.position()).isEqualTo(1);
+        }
+        assertThatThrownBy(() -> CanonicalBatchChunks.chunk(batch, 2, 0, 1, null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> CanonicalBatchChunks.chunk(buffer, 2, 0, 1, null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(CanonicalBatchChunks.chunk(batch, 2, 0, 1, correct))
+                .isEqualTo(CanonicalBatchChunks.chunk(buffer, 2, 0, 1, correct));
+        assertThat(buffer.position()).isEqualTo(1);
     }
 
     @Test

@@ -16,6 +16,7 @@ import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
 import org.pangrova.table.api.maintenance.WorkerCompactionStatus;
 import org.pangrova.table.maintenance.TableControlMaintenanceService;
+import org.pangrova.persistence.workflow.api.maintenance.PaimonCompactionRecoveryRetirement;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
@@ -155,7 +156,8 @@ class WorkerCompactionRecoveryTest extends ContainerTestBase {
         var successor = new JdbcExecutionAnchorStore(db).claimExpired("successor", UUID.randomUUID().toString(),
                 LEASE, 256).stream().filter(claim -> claim.executionId().equals(previous.anchor().executionId()))
                 .findFirst().orElseThrow();
-        var retirement = new org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionRecoveryRetirement(db);
+        PaimonCompactionRecoveryRetirement retirement =
+                new org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionRecoveryRetirement(db);
         // The original lease is still live, but its execution grant was replaced.
         assertThatThrownBy(() -> new JdbcCompactionPageAuthority(db).issue(page))
                 .isInstanceOf(org.pangrova.table.api.exception.TableControlException.class);

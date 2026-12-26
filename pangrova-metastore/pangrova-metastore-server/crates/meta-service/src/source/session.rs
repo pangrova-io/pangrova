@@ -1,0 +1,242 @@
+//! Original actor, frozen admission and SQL session observations.
+use super::codec::{decode, digest, failure, wire_properties};
+use super::SourceAuthorityService;
+use crate::codec::{invalid, required, route, time, wire_route, wire_time};
+use meta_protocol::rpc as wire;
+use meta_protocol::source::session::SqlProperty;
+use meta_raft::replica::ReadDeadline;
+use meta_raft::replica::ReadFailure;
+use tonic::{Response, Status};
+
+pub(super) async fn read_admission(
+    service: &SourceAuthorityService,
+    certificate: [u8; 32],
+    request: wire::ReadSourceQueryAdmissionRequest,
+) -> Result<Response<wire::ReadSourceQueryAdmissionResponse>, Status> {
+    use wire::read_source_query_admission_response::Result as R;
+
+    let w = request;
+    let absolute = time(required(
+        w.status_deadline,
+        "independent query status deadline",
+    )?)?;
+    let original = decode(required(w.original, "exact original FreezeQuery")?)?;
+    let result = async {
+        let d = ReadDeadline::for_request(service.clock.as_ref(), absolute)?;
+        let (v, publication) = service
+            .root
+            .read_source_query_admission(original, certificate, d, service.clock.clone())
+            .await?;
+        let a = v.value;
+        let admission_sha256 = a
+            .commitment()
+            .map_err(|_| ReadFailure::Unavailable)?
+            .to_vec();
+        let result = R::Observation(wire::SourceQueryAdmissionObservation {
+            route: Some(wire_route(v.route)),
+            applied: Some(crate::codec::wire_log(v.applied)),
+            observed_at: Some(wire_time(v.observed)),
+            cell_revision: Some(v.revision),
+            tenant: a.owner.tenant,
+            principal: a.owner.principal,
+            query_operation_id: a.query_operation_id,
+            session_id: a.session_id.to_vec(),
+            session_revision: Some(a.session_revision),
+            admitted_at: Some(wire_time(a.admitted_at)),
+            expires_at: Some(wire_time(a.expires_at)),
+            raw_request_fingerprint: a.raw_request_fingerprint.to_vec(),
+            scoped_request_fingerprint: a.scoped_request_fingerprint.to_vec(),
+            effective_properties_sha256: a.effective_properties_sha256.to_vec(),
+            admission_sha256,
+        });
+        publication.check(service.clock.as_ref())?;
+        Ok(result)
+    }
+    .await
+    .unwrap_or_else(|e| R::Unavailable(failure(e)));
+    Ok(Response::new(wire::ReadSourceQueryAdmissionResponse {
+        result: Some(result),
+    }))
+}
+
+pub(super) async fn read_actor(
+    service: &SourceAuthorityService,
+    certificate: [u8; 32],
+    request: wire::ReadCurrentSourceActorRequest,
+) -> Result<Response<wire::ReadCurrentSourceActorResponse>, Status> {
+    use meta_protocol::root::directory::RootActorRole;
+    use wire::read_current_source_actor_response::Result as R;
+
+    let w = request;
+    let absolute = time(required(
+        w.absolute_deadline,
+        "current source actor deadline",
+    )?)?;
+    let target = route(required(w.route, "exact source route")?)?;
+    let role = match w.expected_role {
+        4 => RootActorRole::AuthenticationIssuer,
+        7 => RootActorRole::CatalogConfigProvider,
+        _ => return Err(invalid("exact source self role")),
+    };
+    let role_wire = w.expected_role;
+    let result = async {
+        let d = ReadDeadline::for_request(service.clock.as_ref(), absolute)?;
+        let v = service
+            .root
+            .read_current_source_actor(target, role, certificate, d, service.clock.clone())
+            .await?;
+        let result = R::Observation(wire::CurrentSourceActorObservation {
+            route: Some(wire_route(v.route)),
+            root_route: Some(wire_route(v.actor.root_route)),
+            registry_route: Some(wire_route(v.actor.registry_route)),
+            applied: Some(crate::codec::wire_log(v.applied)),
+            observed_at: Some(wire_time(v.observed)),
+            expires_at: Some(wire_time(v.expires_at)),
+            role: role_wire,
+            certificate_sha256: v.actor.certificate_sha256.to_vec(),
+            enrollment_revision: Some(v.actor.enrollment_revision),
+            enrollment_sha256: v.actor.enrollment_sha256.to_vec(),
+            permanent_process_sha256: v.actor.permanent_process_sha256.to_vec(),
+        });
+        meta_raft::replica::check_publication(d, service.clock.as_ref(), v.observed, v.expires_at)?;
+        Ok(result)
+    }
+    .await
+    .unwrap_or_else(|e| R::Unavailable(failure(e)));
+    Ok(Response::new(wire::ReadCurrentSourceActorResponse {
+        result: Some(result),
+    }))
+}
+
+pub(super) async fn read_sql_session(
+    service: &SourceAuthorityService,
+    certificate: [u8; 32],
+    request: wire::ReadSourceSqlSessionRequest,
+) -> Result<Response<wire::ReadSourceSqlSessionResponse>, Status> {
+    use meta_protocol::source::session::{
+        SqlOwner, SqlProperties, SqlSessionOpenReadIntent, SqlSessionReadIntent,
+        SqlSessionReadPurpose,
+    };
+    use meta_raft::replica::{OriginalSqlSessionRead, SelectedSqlSessionObservation};
+    use wire::{
+        read_source_sql_session_request::Purpose as P,
+        read_source_sql_session_response::Result as R,
+        source_sql_session_observation::Purpose as O,
+    };
+    let w = request;
+    let absolute = time(required(
+        w.absolute_deadline,
+        "source SQL session deadline",
+    )?)?;
+    let target = route(required(w.route, "exact source route")?)?;
+    let owner = SqlOwner {
+        tenant: w.tenant,
+        principal: w.principal,
+    };
+    let (intent, echo) = match required(w.purpose, "exact source SQL session read purpose")? {
+        P::ActiveHead(v) => {
+            let i = SqlSessionReadIntent {
+                owner,
+                session_id: w
+                    .session_id
+                    .try_into()
+                    .map_err(|_| invalid("exact original session UUID"))?,
+                purpose: SqlSessionReadPurpose::ActiveHead,
+            };
+            i.validate()
+                .map_err(|_| invalid("exact original SQL session read identity"))?;
+            (OriginalSqlSessionRead::Known(i), O::ActiveHead(v))
+        }
+        P::AssignmentReceipt(v) => {
+            let i = SqlSessionReadIntent {
+                owner,
+                session_id: w
+                    .session_id
+                    .try_into()
+                    .map_err(|_| invalid("exact original session UUID"))?,
+                purpose: SqlSessionReadPurpose::AssignmentReceipt {
+                    operation_id: v.original_operation_id.clone(),
+                },
+            };
+            i.validate()
+                .map_err(|_| invalid("exact original SQL assignment identity"))?;
+            (OriginalSqlSessionRead::Known(i), O::AssignmentReceipt(v))
+        }
+        P::OpenReceipt(v) => {
+            use wire::source_sql_property::Value;
+            if !w.session_id.is_empty() {
+                return Err(invalid("OPEN receipt has no caller-issued session UUID"));
+            }
+            let entries = v
+                .original_properties
+                .iter()
+                .map(|p| {
+                    Ok(
+                        match required(p.value.clone(), "exact original SQL property")? {
+                            Value::Catalog(x) => SqlProperty::Catalog(x),
+                            Value::Schema(x) => SqlProperty::Schema(x),
+                            Value::Timezone(x) => SqlProperty::Timezone(x),
+                            Value::Locale(x) => SqlProperty::Locale(x),
+                        },
+                    )
+                })
+                .collect::<Result<Vec<_>, Status>>()?;
+            let i = SqlSessionOpenReadIntent {
+                owner,
+                key_sha256: digest(v.original_key_sha256.clone())?,
+                lifetime_ms: required(v.original_lifetime_ms, "original lifetime")?,
+                properties: SqlProperties(entries),
+            };
+            i.validate()
+                .map_err(|_| invalid("exact original SQL OPEN receipt identity"))?;
+            (OriginalSqlSessionRead::Open(i), O::OpenReceipt(v))
+        }
+    };
+    let result = async {
+        let d = ReadDeadline::for_request(service.clock.as_ref(), absolute)?;
+        match service
+            .root
+            .read_source_sql_session(target, intent, None, certificate, d, service.clock.clone())
+            .await?
+        {
+            SelectedSqlSessionObservation::Rejected {
+                reason,
+                publication,
+            } => {
+                let result = R::Rejected(wire::SourceSqlSessionRejected {
+                    reason: reason as i32,
+                });
+                publication.check(service.clock.as_ref())?;
+                Ok(result)
+            }
+            SelectedSqlSessionObservation::Observed {
+                selected: v,
+                expires_at,
+                publication,
+            } => {
+                let a = v.value;
+                let result = R::Observation(wire::SourceSqlSessionObservation {
+                    route: Some(wire_route(v.route)),
+                    applied: Some(crate::codec::wire_log(v.applied)),
+                    observed_at: Some(wire_time(v.observed)),
+                    observation_expires_at: Some(wire_time(expires_at)),
+                    tenant: a.owner.tenant,
+                    principal: a.owner.principal,
+                    session_id: a.session_id.to_vec(),
+                    revision: Some(a.revision),
+                    properties: wire_properties(a.properties),
+                    expires_at: Some(wire_time(a.expires_at)),
+                    row_revision: Some(a.row_revision),
+                    purpose: Some(echo),
+                });
+                publication.check(service.clock.as_ref())?;
+                Ok(result)
+            }
+        }
+    }
+    .await
+    .unwrap_or_else(|e| R::Unavailable(failure(e)));
+    Ok(Response::new(wire::ReadSourceSqlSessionResponse {
+        result: Some(result),
+    }))
+}

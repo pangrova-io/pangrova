@@ -44,12 +44,15 @@ class PostgresReadPolicySnapshotTest {
         rows.savePolicy(policy(null, "other_table", "id > 30", true));
         rows.savePolicy(new RowPolicy(0, "disabled", "cat", "db", "orders", "id > 40",
                 List.of("reader"), false, 50, current));
-        masks.saveColumnMask(new ColumnMask(0, "hide_payload", "cat", "db", "orders", "payload",
+        masks.saveColumnMask(new ColumnMask(0, "hide_payload", "cat", "db", "before_rename", "payload",
                 "'masked'", List.of("reader"), List.of("admin"), true, current));
         masks.saveColumnMask(new ColumnMask(0, "disabled", "cat", "db", "orders", "id",
                 "0", List.of("reader"), List.of(), false, current));
         masks.saveColumnMask(new ColumnMask(0, "other_table", "cat", "db", "other_table", "payload",
                 "'hidden'", List.of("reader"), List.of(), true, null));
+
+        masks.saveColumnMask(new ColumnMask(0, "replacement", "cat", "db", "orders", "email",
+                "'other'", List.of(), List.of(), true, UUID.randomUUID()));
 
         var expected = new TablePolicyAssignment(UUID.randomUUID(), current, TablePolicyAssignmentType.COLUMN_TAG,
                 "email", Map.of("column", "email", "tagKey", "pii_type", "value", "PII_EMAIL"),
@@ -71,7 +74,8 @@ class PostgresReadPolicySnapshotTest {
         assertThat(managed.rows()).containsExactlyElementsOf(
                 rows.getPoliciesForCurrentTable("cat", "db", "orders", current));
         assertThat(managed.rows()).hasSize(2);
-        assertThat(managed.masks()).containsExactlyElementsOf(masks.getTableMasks("cat", "db", "orders"));
+        assertThat(managed.masks()).containsExactlyElementsOf(
+                masks.getMasksForCurrentTable(current, "cat", "db", "orders"));
         assertThat(managed.masks()).hasSize(1);
 
         execute(source, "DELETE FROM table_control_name_reservation WHERE table_id='" + current + "'");
@@ -84,8 +88,9 @@ class PostgresReadPolicySnapshotTest {
         var external = readPolicies.read(Set.of(orders)).get(orders);
         assertThat(external.identity()).isEmpty();
         assertThat(external.bindings()).isEmpty();
-        assertThat(external.rows()).extracting(RowPolicy::filterExpression).containsExactly("id > 20");
-        assertThat(external.masks()).isEqualTo(managed.masks());
+        assertThat(external.rows()).extracting(RowPolicy::filterExpression)
+                .containsExactlyInAnyOrder("id > 10", "id > 20");
+        assertThat(external.masks()).extracting(ColumnMask::maskName).containsExactly("replacement");
         assertThat(batch.get(absent).identity()).isEmpty();
         assertThat(batch.get(absent).rows()).isEmpty();
         assertThat(batch.get(absent).masks()).isEmpty();

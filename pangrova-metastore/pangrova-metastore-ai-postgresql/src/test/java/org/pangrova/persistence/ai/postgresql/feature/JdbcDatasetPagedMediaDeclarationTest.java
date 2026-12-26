@@ -4,6 +4,7 @@ import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetExternalMediaPageCodec;
 import org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.DatasetSimilarityReviewEvidence;
@@ -295,6 +296,7 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         assertThat(store.externalMediaDeclarationPage(key, 32)).contains(pages.pages().get(32));
         assertThatThrownBy(() -> store.externalMedia(key)).hasMessageContaining("bounded");
         assertThat(last.proofFormat()).isEqualTo(DatasetMediaPagedProof.FORMAT);
+        verifyV17MediaMigrationOracle(db, store, key, first);
         assertThatThrownBy(() -> store.requireExternalMediaCustody(key, manifest, last.rootSha256(),
                 Set.of("sample-000256"), now)).hasMessageContaining("Managed media lookup");
         var target = new DatasetExternalMediaAnnotation.Target(manifest, last.rootSha256(),
@@ -343,6 +345,100 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
                 c.rollback();
             }
         }
+    }
+
+    /** Read-only one-time source oracle. Existing root/quality/annotation identities
+     * remain untouched: the new tree is not an asserted equivalent old V2 hash. */
+    private static void verifyV17MediaMigrationOracle(DataSource db, JdbcTrainingDatasetLifecycleStore store,
+            Key key, DatasetExternalMediaManifest.Page first) throws Exception {
+        var header = new DatasetExternalMediaPageCodec.Header(key.id(), key.version(), first.definitionSha256(),
+                first.retainThrough(), first.memberCount());
+        var oldLeaves = new ArrayList<String>();
+        var newLeaves = new ArrayList<String>();
+        var verified = new ArrayList<DatasetExternalMediaPageCodec.VerifiedPage>();
+        String previous = null;
+        try (var c = db.getConnection(); var stmt = c.prepareStatement("""
+                SELECT ordinal,members::text,page_sha256,
+                    encode(sha256(convert_to(members::text,'UTF8')),'hex')
+                FROM training_dataset_external_media_pages
+                WHERE tenant_id=? AND catalog_name=? AND schema_name=? AND dataset_name=? AND version=?
+                ORDER BY ordinal
+                """)) {
+            c.setReadOnly(true);
+            stmt.setString(1, key.id().tenantId());
+            stmt.setString(2, key.id().catalogName());
+            stmt.setString(3, key.id().schemaName());
+            stmt.setString(4, key.id().datasetName());
+            stmt.setLong(5, key.version());
+            try (var rows = stmt.executeQuery()) {
+                while (rows.next()) {
+                    int ordinal = rows.getInt(1);
+                    assertThat(ordinal).isEqualTo(verified.size());
+                    var oldPage = store.externalMediaPage(key, ordinal).orElseThrow();
+                    assertThat(oldPage.rootSha256()).isEqualTo(first.rootSha256());
+                    var original = CanonicalJsonMapper.readValue(rows.getString(2),
+                            new com.fasterxml.jackson.core.type.TypeReference<
+                                    List<DatasetExternalMediaManifest.Member>>() {});
+                    assertThat(original).containsExactlyElementsOf(oldPage.members());
+                    for (var member : original) {
+                        if (previous != null) {
+                            assertThat(org.pangrova.common.text.Utf8Order.compareUnsigned(previous, member.memberId()))
+                                    .isNegative();
+                        }
+                        previous = member.memberId();
+                    }
+                    assertThat(rows.getString(3)).isEqualTo(rows.getString(4));
+                    oldLeaves.add(DatasetMediaPagedProof.leaf(ordinal, rows.getString(3)));
+                    var canonical = new DatasetExternalMediaPageCodec.Page(header, ordinal, original);
+                    byte[] bytes = DatasetExternalMediaPageCodec.encode(canonical);
+                    var page = DatasetExternalMediaPageCodec.decode(bytes, bytes.length, Sha256Digests.sha256Hex(bytes));
+                    assertThat(page.page()).isEqualTo(canonical);
+                    assertThat(page.contentSha256()).isNotEqualTo(rows.getString(3));
+                    newLeaves.add(page.semanticLeaf());
+                    verified.add(page);
+                }
+            }
+        }
+        assertThat(verified).hasSize(header.pageCount());
+        assertThat(verified.stream().mapToInt(page -> page.page().members().size()).sum()).isEqualTo(header.memberCount());
+        int width = 1;
+        while (width < header.pageCount()) width = Math.multiplyExact(width, 2);
+        while (oldLeaves.size() < width) {
+            oldLeaves.add(DatasetMediaPagedProof.empty(0));
+            newLeaves.add(DatasetExternalMediaPageCodec.empty(0));
+        }
+        var newLevels = new ArrayList<List<String>>();
+        newLevels.add(List.copyOf(newLeaves));
+        while (oldLeaves.size() > 1) {
+            var oldNext = new ArrayList<String>();
+            var newNext = new ArrayList<String>();
+            for (int i = 0; i < oldLeaves.size(); i += 2) {
+                oldNext.add(DatasetMediaPagedProof.combine(oldLeaves.get(i), oldLeaves.get(i + 1)));
+                newNext.add(DatasetExternalMediaPageCodec.combine(newLeaves.get(i), newLeaves.get(i + 1)));
+            }
+            oldLeaves = oldNext;
+            newLeaves = newNext;
+            newLevels.add(List.copyOf(newNext));
+        }
+        String oldRoot = DatasetMediaPagedProof.root(header.definitionSha256(), header.retainThrough(),
+                header.memberCount(), oldLeaves.get(0));
+        String newRoot = DatasetExternalMediaPageCodec.root(header, newLeaves.get(0));
+        assertThat(oldRoot).isEqualTo(first.rootSha256());
+        assertThat(newRoot).isNotEqualTo(oldRoot);
+        for (int ordinal = 0; ordinal < verified.size(); ordinal++) {
+            int index = ordinal;
+            var path = new ArrayList<String>();
+            for (int level = 0; level + 1 < newLevels.size(); level++) {
+                path.add(newLevels.get(level).get(index ^ 1));
+                index >>>= 1;
+            }
+            verified.get(ordinal).requireSemanticRoot(path, newRoot);
+            var selected = verified.get(ordinal);
+            assertThatThrownBy(() -> selected.requireSemanticRoot(path, oldRoot))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        // The old source and its dependent references were never changed by comparison.
+        assertThat(store.externalMediaPage(key, first.ordinal())).contains(first);
     }
 
     @Test

@@ -1,5 +1,6 @@
 package org.pangrova.connector.runtime.lifecycle;
 
+import org.pangrova.common.client.query.PublicQuerySettingSchema;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.exception.ConfigurationException;
@@ -260,6 +261,12 @@ class BundledConnectorServiceTest {
     }
 
     public static final class Factory implements ConnectorFactory {
+        @Override
+        public java.util.Map<String, PublicQuerySettingSchema.Rule> publicQuerySettings(
+                PublicQuerySettingSchema.CatalogResourceBounds bounds) {
+            return java.util.Map.of();
+        }
+
         @Override public int apiVersion() { return ConnectorFactoryContract.CURRENT_API_VERSION; }
         @Override public String getName() { return "bundled-test"; }
         @Override public Set<ConnectorRole> roles() { return Set.of(ConnectorRole.COORDINATOR); }

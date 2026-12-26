@@ -4,8 +4,8 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.persistence.query.postgresql.transaction.JdbcCdcPreparedExecutionStore;
-import org.pangrova.persistence.query.postgresql.transaction.JdbcCdcPreparedExecutionStore.RetainedTask;
+import org.pangrova.persistence.query.api.commit.CdcPreparedExecutionStore;
+import org.pangrova.persistence.query.api.commit.CdcPreparedExecutionStore.RetainedTask;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskReport;
@@ -18,10 +18,10 @@ import org.pangrova.server.coordinator.bootstrap.enums.CdcVisit;
 /** Dedicated positive recovery for already joined, committed CDC Worker executions. */
 final class CdcPreparedRecoveryRuntime {
     private final HighAvailabilityCoordinationService coordination;
-    private final JdbcCdcPreparedExecutionStore prepared;
+    private final CdcPreparedExecutionStore prepared;
 
     CdcPreparedRecoveryRuntime(HighAvailabilityCoordinationService coordination,
-            JdbcCdcPreparedExecutionStore prepared) {
+            CdcPreparedExecutionStore prepared) {
         this.coordination = Objects.requireNonNull(coordination);
         this.prepared = Objects.requireNonNull(prepared);
     }

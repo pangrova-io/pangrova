@@ -26,6 +26,7 @@ import org.pangrova.metadata.api.session.MetadataSessionContext;
 import org.pangrova.metadata.connector.DefaultConnectorSession;
 import org.pangrova.metadata.security.MetadataTableControlPolicyProjections;
 import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergOriginalWriteReads;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
@@ -110,14 +111,18 @@ public final class IcebergInitialCreateIntegrationTest {
                 (binding, tenant) -> qualifier.equals(binding) && "tenant".equals(tenant), drafts, 16L * 1024 * 1024);
         try {
             var loss = new IcebergAcknowledgementLoss();
-            var original = role.open(inventory, ignored -> "fixture", models, restart ? db : loss.wrap(db),
-                    catalogs::getCatalogDescriptor);
+            DataSource originalData = restart ? db : loss.wrap(db);
+            var originalAnchors = new JdbcExecutionAnchorStore(originalData);
+            var original = role.open(inventory, ignored -> "fixture", models, originalData,
+                    catalogs::getCatalogDescriptor, originalAnchors::current);
             String sql = "CREATE TABLE lake.db.docs (id BIGINT) WITH ('format-version'='2')";
             try (var query = new PaimonInitialRegistrationFixture(db, "tenant", sql, true)) {
                 var context = query.context();
                 assertThat(original.supportsCreate(descriptor, "tenant", context)).isTrue();
                 if (restart) {
-                    recoverInitial(db, descriptor, original, query, puts);
+                    recoverInitial(db, descriptor, original, query, puts,
+                            foreign -> role.open(inventory, ignored -> "fixture", models, originalData,
+                                    catalogs::getCatalogDescriptor, ignored -> originalAnchors.current(foreign)));
                 } else {
                     long before = puts.getAsLong();
                     original.create(descriptor, context);
@@ -170,7 +175,8 @@ public final class IcebergInitialCreateIntegrationTest {
             var appendRoles = new PluginConnectorHandleFactory(parent, ignored -> "fixture",
                     ignored -> Optional.empty(), ignored -> Optional.empty(), Optional.of(plugins));
             try {
-                var runtime = role.open(appendRoles, ignored -> "fixture", models, db, catalogs::getCatalogDescriptor);
+                var runtime = role.open(appendRoles, ignored -> "fixture", models, db, catalogs::getCatalogDescriptor,
+                        new JdbcExecutionAnchorStore(db)::current);
                 IcebergOriginalAppendCohortFixture.verify(db, descriptor, runtime, declaration,
                         parentSeed.controlTableId(), empty,
                         Map.of(seed.metadata().uri(), seed.metadata().toMembershipReceipt(scope)),
@@ -189,7 +195,9 @@ public final class IcebergInitialCreateIntegrationTest {
 
     private static void recoverInitial(DataSource db, CatalogDescriptor descriptor,
             org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime original,
-            PaimonInitialRegistrationFixture query, java.util.function.LongSupplier puts) throws Exception {
+            PaimonInitialRegistrationFixture query, java.util.function.LongSupplier puts,
+            java.util.function.Function<String, org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime>
+                    foreignReader) throws Exception {
         var context = query.context();
         var journal = new JdbcWriteCommitJournal(db);
         long before = puts.getAsLong();
@@ -224,6 +232,21 @@ public final class IcebergInitialCreateIntegrationTest {
                 java.time.Duration.ofMinutes(2), 1).get(0);
         assertThat(owner.executionId()).isEqualTo(context.queryId());
         assertThat(owner.fencingToken()).isGreaterThan(pending.executionFencingToken());
+        assertThat(original.recoverCreate(descriptor, pending, pending.executionFencingToken()))
+                .isEqualTo(org.pangrova.coordinator.enums.WriteRecoveryOutcome.DEFERRED);
+        assertThat(puts.getAsLong() - before).isOne();
+        assertThat(journal.getReceipt(context.queryId())).isEmpty();
+        var unrelated = anchors.tryAcquire(java.util.UUID.randomUUID().toString(), "unrelated",
+                java.util.UUID.randomUUID().toString(), java.time.Duration.ofMinutes(2)).orElseThrow();
+        try {
+            assertThat(foreignReader.apply(unrelated.executionId())
+                    .recoverCreate(descriptor, pending, unrelated.fencingToken()))
+                    .isEqualTo(org.pangrova.coordinator.enums.WriteRecoveryOutcome.DEFERRED);
+            assertThat(puts.getAsLong() - before).isOne();
+            assertThat(journal.getReceipt(context.queryId())).isEmpty();
+        } finally {
+            assertThat(anchors.release(unrelated)).isTrue();
+        }
         assertThat(original.recoverCreate(descriptor, pending, owner.fencingToken()))
                 .isEqualTo(org.pangrova.coordinator.enums.WriteRecoveryOutcome.COMMITTED);
         assertThat(puts.getAsLong() - before).isOne();

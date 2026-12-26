@@ -12,7 +12,6 @@ import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.filesystem.api.blob.ManagedFileRevision;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
-import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
@@ -31,7 +30,6 @@ import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.scheduler.api.enums.HealthState;
 
-import java.sql.SQLException;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
@@ -41,33 +39,30 @@ import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
-import javax.sql.DataSource;
 
 /** One durable source admission, one private Worker owner, one actual I/O joined receipt. */
 public final class StageImportPreparationDispatcher implements StageImportJobService.Preparation {
     private static final java.time.Duration PREPARATION_DEADLINE = java.time.Duration.ofMinutes(10);
     private final StageImportStore imports;
     private final Consumer<List<TaskStateEvent>> persistIssuances;
-    private final JdbcConnectionSource connections;
     private final Supplier<List<WorkerInfo>> activeWorkers;
     private final ManagedFilePreparationTransport dispatcher;
     private final LongSupplier epoch;
     private final Optional<ExactStagePreparationQualification> exactQualification;
 
     /** Binds normal task-journal issuance and existing private Worker transport. */
-    public StageImportPreparationDispatcher(StageImportStore imports, QueryStateJournal journal, DataSource dataSource,
+    public StageImportPreparationDispatcher(StageImportStore imports, QueryStateJournal journal,
             WorkerManager workers, ManagedFilePreparationTransport dispatcher, LongSupplier epoch) {
-        this(imports, journal, dataSource, workers, dispatcher, epoch, Optional.empty());
+        this(imports, journal, workers, dispatcher, epoch, Optional.empty());
     }
 
     /** Retains the original journal and transport while constraining placement to the accepted release. */
-    public StageImportPreparationDispatcher(StageImportStore imports, QueryStateJournal journal, DataSource dataSource,
+    public StageImportPreparationDispatcher(StageImportStore imports, QueryStateJournal journal,
             WorkerManager workers, ManagedFilePreparationTransport dispatcher, LongSupplier epoch,
             Optional<ExactStagePreparationQualification> exactQualification) {
         this.exactQualification = Objects.requireNonNull(exactQualification);
         this.imports = Objects.requireNonNull(imports);
         this.persistIssuances = Objects.requireNonNull(journal)::appendTaskIssuancesSync;
-        this.connections = Objects.requireNonNull(dataSource)::getConnection;
         this.activeWorkers = Objects.requireNonNull(workers)::getActiveWorkers;
         this.dispatcher = Objects.requireNonNull(dispatcher);
         this.epoch = Objects.requireNonNull(epoch);
@@ -87,7 +82,9 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
             boolean includeCleanup) {
         for (var attempt : imports.openAttempts(manifest.importId(), manifest.sha256(), actor, anchor)) {
             if (!includeCleanup && attempt.cleanupOnly()) continue;
-            var issued = issuance(attempt);
+            var original = imports.predecessorIssuance(manifest.importId(), manifest.sha256(), attempt, actor, anchor);
+            if (!attempt.equals(original.attempt())) throw new IllegalStateException("Stage predecessor changed");
+            var issued = issuance(original);
             var drain = dispatcher.recoverTaskDrain(issued).join();
             if (!drain.isSuccess()) throw new IllegalStateException("Stage preparation remains owned");
             imports.closePredecessor(manifest.importId(), manifest.sha256(), attempt,
@@ -224,31 +221,12 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
                 .build();
     }
 
-    private TaskStateEvent issuance(StageImportAccess.Attempt attempt) {
-        try (var connection = connections.open();
-             var query = connection.prepareStatement("""
-                     SELECT event_id,timestamp_ms,worker_host,worker_http_port,admission_seal
-                     FROM task_state_journal WHERE query_id=? AND task_id=? AND worker_id=?
-                         AND coordinator_id=? AND owner_incarnation=? AND owner_fencing_token=?
-                         AND state='SCHEDULED' AND admission_seal IS NOT NULL
-                     """)) {
-            query.setString(1, attempt.executionId());
-            query.setString(2, attempt.taskId());
-            query.setString(3, attempt.workerId());
-            query.setString(4, attempt.ownerId());
-            query.setString(5, attempt.ownerIncarnation());
-            query.setLong(6, attempt.fencingToken());
-            try (var rows = query.executeQuery()) {
-                if (!rows.next()) throw new IllegalStateException("Exact Stage issuance absent");
-                var event = new TaskStateEvent(new JournalEventContext(rows.getObject(1, UUID.class), rows.getLong(2),
-                        attempt.ownerId()), attempt.executionId(), attempt.taskId(), attempt.workerId(),
-                        "SCHEDULED", 0, 0, new TaskIssuance(rows.getString(3), rows.getInt(4),
-                            attempt.ownerIncarnation(), attempt.fencingToken(), rows.getBytes(5)));
-                if (rows.next()) throw new IllegalStateException("Ambiguous Stage issuance");
-                return event;
-            }
-        } catch (SQLException failure) {
-            throw new IllegalStateException("Cannot recover exact Stage issuance", failure);
-        }
+    private static TaskStateEvent issuance(StageImportAccess.PredecessorIssuance previous) {
+        var attempt = previous.attempt();
+        var original = previous.original();
+        return new TaskStateEvent(new JournalEventContext(original.eventId(), previous.timestampMs(),
+                attempt.ownerId()), attempt.executionId(), attempt.taskId(), attempt.workerId(),
+                "SCHEDULED", 0, 0, new TaskIssuance(previous.workerHost(), previous.workerHttpPort(),
+                        attempt.ownerIncarnation(), attempt.fencingToken(), original.admissionSeal()));
     }
 }

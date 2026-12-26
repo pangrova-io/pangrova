@@ -6,6 +6,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.file.api.access.StageObjectRetention;
+import org.pangrova.protocol.generation.GeneratedInputWitnessArtifacts;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -106,21 +107,22 @@ class DatasetMediaSliceDigestsTest {
         var one = source("source-a", 7, alpha);
         var two = source("source-b", 13, beta);
         var binding = nativeBinding(one, two);
-        var prepared = DatasetNativeInputRoster.prepare(binding);
+        var prepared = GeneratedInputWitnessArtifacts.prepare(binding);
         assertThat(prepared.rows()).isEqualTo(2);
         assertThat(prepared.bytes()).isEqualTo(400);
-        assertThatThrownBy(() -> DatasetNativeInputRoster.prepare(binding.toBuilder()
+        assertThatThrownBy(() -> GeneratedInputWitnessArtifacts.prepare(binding.toBuilder()
                 .clearBindingChecksum().build())).hasMessageContaining("binding checksum");
-        assertThatThrownBy(() -> DatasetNativeInputRoster.prepare(binding.toBuilder()
+        assertThatThrownBy(() -> GeneratedInputWitnessArtifacts.prepare(binding.toBuilder()
                 .setSplitObjects(0, one.values().toBuilder().setSizeBytes(101)).build()))
                 .hasMessageContaining("binding checksum mismatch");
         var borrowed = org.pangrova.protocol.generation.PublishedGenerationBindingChecksum.sign(binding.toBuilder()
                 .setOriginalIndexStorage(org.pangrova.protocol.v2.ArtifactStorageAuthority.getDefaultInstance()).build());
-        assertThatThrownBy(() -> DatasetNativeInputRoster.prepare(borrowed)).hasMessageContaining("borrow");
+        assertThatThrownBy(() -> GeneratedInputWitnessArtifacts.prepare(borrowed)).hasMessageContaining("borrow");
         var oversized = org.pangrova.protocol.generation.PublishedGenerationBindingChecksum.sign(binding.toBuilder()
-                .setSplitObjects(0, one.values().toBuilder().setSizeBytes(DatasetNativeInputRoster.MAX_READ_BYTES))
+                .setSplitObjects(0, one.values().toBuilder()
+                        .setSizeBytes(GeneratedInputWitnessArtifacts.MAX_READ_BYTES))
                 .build());
-        assertThatThrownBy(() -> DatasetNativeInputRoster.prepare(oversized)).hasMessageContaining("read budget");
+        assertThatThrownBy(() -> GeneratedInputWitnessArtifacts.prepare(oversized)).hasMessageContaining("read budget");
         var forward = DatasetNativeInputRoster.verify(root, stage, binding, List.of(one, two));
         var reverse = DatasetNativeInputRoster.verify(root, stage, binding, List.of(two, one));
         assertThat(forward).isEqualTo(reverse);

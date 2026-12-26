@@ -79,8 +79,7 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
     @Override
     public ExecutionResult execute(ExecutionRequest request) {
         Instant now = Instant.now();
-        request.capability().requireValidAt(now);
-        request.capability().requireCandidate(request.attempt().candidateTable());
+        requireOriginalCapability(request, now);
         // Revalidate durable attempts as well as newly planned definitions before any Native dispatch.
         request.attempt().sourceVector().snapshots().forEach((source, snapshot) -> {
             if (snapshot.isEmptySource()) {
@@ -89,6 +88,11 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
                 MaterializationSourceReadAdmission.requireSource(source, snapshot);
             }
         });
+        String queryId = request.attempt().fence().executionAnchor();
+        if (!queryId.equals(context.queryId())) {
+            throw MaterializationException.fenceRejected(
+                    "materialization attempt anchor " + queryId + " does not own this query");
+        }
         String catalog = request.attempt().candidateTable().catalog();
         var qualified = MaterializationRetainedAdmission.selectForCtas(
                 request, context.queryId(), context.session(), catalogs, admissionAuthority);
@@ -100,7 +104,6 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
             });
         }
         StatementExecutionContext scoped = scopedContext(request, qualified);
-        ensureInternalSchema(catalog);
         RefreshPlan plan = request.plan().orElseThrow(() -> MaterializationException.requestRejected(
                 "materialization execution requires a resolved refresh plan"));
         Statement parsed = compiler.get().parseToAst(plan.canonicalSql());
@@ -108,11 +111,10 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
             throw MaterializationException.invalidDefinition(
                     "materialization definition must be a query: " + request.attempt().object().canonicalName());
         }
-        String queryId = request.attempt().fence().executionAnchor();
-        if (!queryId.equals(context.queryId())) {
-            throw MaterializationException.fenceRejected(
-                    "materialization attempt anchor " + queryId + " does not own this query");
-        }
+        // Compilation/planning can outlast the initial authority. Re-check immediately
+        // before the first catalog effect; a rejected command must not create a schema.
+        requireOriginalCapability(request, Instant.now());
+        ensureInternalSchema(catalog);
         QueryStateMachine state = context.stateMachine();
         state.deferTerminalUntilControlPlaneResult();
         var statement = new CreateTableAsSelectStatement(candidateIdentifier(request), false, parsed);
@@ -129,6 +131,26 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
         }
         return new ExecutionResult(readEvidence(request, catalog),
                 java.util.OptionalLong.empty(), context.queryId());
+    }
+
+    /** The original issuer takes these fields from one fenced reservation, not from user options. */
+    static void requireOriginalCapability(ExecutionRequest request, Instant now) {
+        var permit = request.capability();
+        var attempt = request.attempt();
+        permit.requireValidAt(now);
+        permit.requireCandidate(attempt.candidateTable());
+        if (now.isBefore(permit.issuedAt()) || permit.issuedAt().isBefore(attempt.createdAt())
+                || permit.expiresAt().isAfter(attempt.fence().leaseExpiresAt())
+                || !permit.object().equals(attempt.object()) || !permit.incarnation().equals(attempt.incarnation())
+                || permit.definitionRevision() != attempt.definitionRevision()
+                || !permit.attempt().equals(attempt.id())
+                || !permit.definer().equals(attempt.definer())
+                || !permit.definer().equals(request.definition().definer())
+                || permit.controlEpoch() != attempt.fence().controlEpoch()
+                || !permit.sourceVectorHash().equals(attempt.sourceVector().canonicalHash())) {
+            throw MaterializationException.writeCapabilityInvalid(
+                    "Native CTAS capability differs from its original reservation");
+        }
     }
 
     /**

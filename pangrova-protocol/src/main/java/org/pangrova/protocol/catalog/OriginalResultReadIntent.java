@@ -3,6 +3,7 @@ package org.pangrova.protocol.catalog;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
+import org.pangrova.protocol.execution.identity.TaskAttemptIdentity;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskRequest;
 
@@ -108,7 +109,7 @@ public record OriginalResultReadIntent(String queryId, String coordinatorId, Str
     }
 
     private static String attemptSha256(TaskAttemptId attempt) {
-        CanonicalTaskRequests.validateAttempt(attempt);
+        TaskAttemptIdentity.requireValid(attempt);
         return Sha256Digests.sha256Hex(attempt.toByteArray());
     }
 

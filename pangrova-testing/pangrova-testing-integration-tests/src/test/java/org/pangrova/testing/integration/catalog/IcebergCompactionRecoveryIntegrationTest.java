@@ -6,6 +6,7 @@ import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.codec.CompactionPlanPageCodec;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergCompactionRecoveryRetirement;
+import org.pangrova.persistence.workflow.api.maintenance.IcebergCompactionRecoveryRetirement;
 import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority;
@@ -46,7 +47,7 @@ class IcebergCompactionRecoveryIntegrationTest {
         var before = history.findRun(run.runId()).orElseThrow();
         var anchors = new JdbcExecutionAnchorStore(db);
         var original = anchors.current(run.runId().toString()).orElseThrow();
-        var retirement = new JdbcIcebergCompactionRecoveryRetirement(db);
+        IcebergCompactionRecoveryRetirement retirement = new JdbcIcebergCompactionRecoveryRetirement(db);
         assertThat(retirement.ownsOriginal(original)).isTrue();
         assertThat(retirement.confirmUnstarted(original)).isFalse();
         var successor = replace(anchors, original);
@@ -97,7 +98,7 @@ class IcebergCompactionRecoveryIntegrationTest {
         var successor = replace(anchors, original);
         assertThat(new JdbcDistributedLease(db).release("table-maintenance:" + run.tableId(),
                 run.holder(), run.epoch())).isTrue();
-        var retirement = new JdbcIcebergCompactionRecoveryRetirement(db);
+        IcebergCompactionRecoveryRetirement retirement = new JdbcIcebergCompactionRecoveryRetirement(db);
         assertThat(retirement.ownsOriginal(successor)).isTrue();
         assertThat(retirement.confirmUnstarted(successor)).isFalse();
         assertThat(anchors.releaseDrainedQuery(successor, false)).isFalse();

@@ -23,6 +23,17 @@ goldens.mkdir(parents=True)
 for name in ("proto-descriptor-diff.sh", "ProtoDescriptorManifest.java"):
     shutil.copyfile(source / ".pangrova/scripts" / name, scripts / name)
 shutil.copyfile(source / "pom.xml", root / "pom.xml")
+# The real gate now requires both canonical protocol families. Preserve actual
+# Meta v1 sources and committed goldens while mutating the isolated synthetic v2.
+meta_path = Path("pangrova-protocol/src/main/proto/pangrova/protocol/meta/v1")
+meta_root = root / meta_path
+shutil.copytree(source / meta_path, meta_root)
+meta_raw = goldens / "canonical-meta-v1.descriptor"
+meta_semantic = goldens / "canonical-meta-v1.semantic.txt"
+for name in (meta_raw.name, meta_semantic.name):
+    shutil.copyfile(source / ".pangrova/scripts/proto-descriptors" / name, goldens / name)
+original_meta_raw = meta_raw.read_bytes()
+original_meta_semantic = meta_semantic.read_bytes()
 
 schema = """
 syntax = "proto3";
@@ -62,6 +73,7 @@ def require(result, expected):
 proto.write_text(schema)
 require(run("--update"), 0)
 original_raw, original_semantic = raw.read_bytes(), semantic.read_bytes()
+assert meta_raw.read_bytes() == original_meta_raw and meta_semantic.read_bytes() == original_meta_semantic
 require(run(), 0)
 require(run("--update"), 0)
 assert raw.read_bytes() == original_raw and semantic.read_bytes() == original_semantic, "Nondeterministic generation"
@@ -83,21 +95,22 @@ for name, before, after in mutations:
     proto.write_text(schema.replace(before, after))
     require(run("--update"), 0)
     changed_raw, changed_semantic = raw.read_bytes(), semantic.read_bytes()
+    assert meta_raw.read_bytes() == original_meta_raw and meta_semantic.read_bytes() == original_meta_semantic, name
     assert changed_raw != original_raw and changed_semantic != original_semantic, name
 
     # The two checks must each reject drift when the other representation is current.
     semantic.write_bytes(original_semantic)
     result = run()
     require(result, 1)
-    assert "proto descriptor matches golden" in result.stdout, (name, result.stdout)
-    assert "semantic descriptor drift" in result.stderr, (name, result.stderr)
+    assert "canonical-v2-side proto descriptor matches golden" in result.stdout, (name, result.stdout)
+    assert "canonical-v2-side semantic descriptor drift" in result.stderr, (name, result.stderr)
 
     raw.write_bytes(original_raw)
     semantic.write_bytes(changed_semantic)
     result = run()
     require(result, 1)
-    assert "semantic descriptor matches golden" in result.stdout, (name, result.stdout)
-    assert "proto descriptor drift" in result.stderr, (name, result.stderr)
+    assert "canonical-v2-side semantic descriptor matches golden" in result.stdout, (name, result.stdout)
+    assert "canonical-v2-side proto descriptor drift" in result.stderr, (name, result.stderr)
     print(f"OK: {name} independently rejected by both representations")
 
 # Missing semantic manifest must fail without suppressing the original binary check.
@@ -106,11 +119,44 @@ raw.write_bytes(original_raw)
 semantic.unlink()
 result = run()
 require(result, 1)
-assert "proto descriptor matches golden" in result.stdout
-assert "semantic manifest missing" in result.stderr
+assert "canonical-v2-side proto descriptor matches golden" in result.stdout
+assert "semantic manifest missing: .pangrova/scripts/proto-descriptors/canonical-v2.semantic.txt" in result.stderr
+
+# Independently reject drift in either Meta representation, without changing v2.
+semantic.write_bytes(original_semantic)
+meta_types = meta_root / "meta_types.proto"
+original_meta_source = meta_types.read_text()
+assert original_meta_source.count("optional uint32 nano = 2;") == 1
+meta_types.write_text(original_meta_source.replace("optional uint32 nano = 2;", "optional uint32 nano = 12;"))
+require(run("--update"), 0)
+changed_meta_raw, changed_meta_semantic = meta_raw.read_bytes(), meta_semantic.read_bytes()
+assert changed_meta_raw != original_meta_raw and changed_meta_semantic != original_meta_semantic
+assert raw.read_bytes() == original_raw and semantic.read_bytes() == original_semantic
+meta_semantic.write_bytes(original_meta_semantic)
+result = run()
+require(result, 1)
+assert "canonical-meta-v1-side proto descriptor matches golden" in result.stdout
+assert "canonical-meta-v1-side semantic descriptor drift" in result.stderr
+meta_raw.write_bytes(original_meta_raw)
+meta_semantic.write_bytes(changed_meta_semantic)
+result = run()
+require(result, 1)
+assert "canonical-meta-v1-side semantic descriptor matches golden" in result.stdout
+assert "canonical-meta-v1-side proto descriptor drift" in result.stderr
+meta_types.write_text(original_meta_source)
+meta_raw.write_bytes(original_meta_raw)
+meta_semantic.write_bytes(original_meta_semantic)
+require(run(), 0)
+missing = meta_root.with_name("missing-v1")
+meta_root.rename(missing)
+result = run()
+require(result, 1)
+assert "canonical Meta proto dir missing" in result.stderr
+assert "canonical-v2-side proto descriptor matches golden" in result.stdout
+missing.rename(meta_root)
+print("OK: Meta raw/semantic drift independently rejected, missing Meta source fails; v2 unchanged")
 
 # A second schema owner is still rejected by the actual gate.
-semantic.write_bytes(original_semantic)
 duplicate = root / "pangrova-velox/proto/pangrova/v2/fixture.proto"
 duplicate.parent.mkdir(parents=True)
 duplicate.write_text(schema)

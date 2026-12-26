@@ -189,8 +189,12 @@ final class QueryOwnershipRegistry {
         return localAnchor(executionId).filter(anchor -> anchor.fencingToken() == fencingToken).isPresent();
     }
 
+    Optional<ExecutionAnchor> currentDurableAnchor(String executionId) {
+        return store.current(executionId);
+    }
+
     boolean isDurablyCurrent(String executionId, long fencingToken) {
-        return store.current(executionId).filter(anchor -> anchor.fencingToken() == fencingToken).isPresent();
+        return currentDurableAnchor(executionId).filter(anchor -> anchor.fencingToken() == fencingToken).isPresent();
     }
 
     List<ExecutionAnchor> renewalSnapshot(String ownerId, String incarnation) {

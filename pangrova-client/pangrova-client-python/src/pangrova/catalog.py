@@ -26,6 +26,120 @@ class ExtendedColumnDescription(TypedDict):
     write_default: str | None
 
 
+class IndexStatus(TypedDict):
+    """Native index descriptor and publication/coverage status, retaining SQL nulls."""
+
+    index_name: str | None
+    index_type: str | None
+    columns: str | None
+    state: str | None
+    stale_reason: str | None
+    created_at: str | None
+    algorithm: str | None
+    metric: str | None
+    index_id: str | None
+    generation: int | None
+    build_snapshot_id: str | None
+    last_indexed_snapshot_id: str | None
+    updated_at: str | None
+    current_snapshot_id: str | None
+    publication_generation: int | None
+    publication_snapshot_id: str | None
+    published_at: str | None
+    freshness_status: str | None
+    coverage_status: str | None
+    published_source_objects: int | None
+    current_files: int | None
+    covered_files: int | None
+    coverage_ratio: float | None
+
+
+class MaterializationStatus(TypedDict):
+    """Tenant-visible materialization status, including unpublished objects."""
+
+    name: str | None
+    tenant_id: str | None
+    kind: str | None
+    state: str | None
+    object_revision: int | None
+    definition_revision: int | None
+    definer: str | None
+    security_mode: str | None
+    requested_refresh_mode: str | None
+    requested_incremental_strategy: str | None
+    active_attempt_id: str | None
+    active_attempt_state: str | None
+    active_attempt_trigger: str | None
+    effective_refresh_kind: str | None
+    active_attempt_definition_revision: int | None
+    active_attempt_base_object_revision: int | None
+    active_attempt_matches_current_revision: bool | None
+    published_generation: str | None
+    published_definition_revision: int | None
+    published_refresh_kind: str | None
+    published_table: str | None
+    published_at: str | None
+    published_readable: bool | None
+    source_freshness: str | None
+    source_observed_at: str | None
+    schedule_state: str | None
+    schedule_version: int | None
+    target_lag: str | None
+    next_due_at: str | None
+    last_success_at: str | None
+    consecutive_failures: int | None
+    created_at: str | None
+    updated_at: str | None
+
+
+class StorageProfileDescription(TypedDict):
+    """Visible storage profile metadata, retaining SQL nulls."""
+
+    name: str | None
+    type: str | None
+    bucket: str | None
+    region: str | None
+    endpoint: str | None
+
+
+# Exact ordered SQL metadata schemas, including the physical integer widths.
+# Keep Arrow optional until the cursor opens its result.
+INDEX_DESCRIPTOR_FIELDS = (
+    ("index_name", "string"), ("index_type", "string"), ("columns", "string"),
+    ("state", "string"), ("stale_reason", "string"), ("created_at", "string"),
+    ("algorithm", "string"), ("metric", "string"), ("index_id", "string"),
+    ("generation", "int32"), ("build_snapshot_id", "string"),
+    ("last_indexed_snapshot_id", "string"), ("updated_at", "string"),
+)
+INDEX_STATUS_FIELDS = INDEX_DESCRIPTOR_FIELDS + (
+    ("current_snapshot_id", "string"), ("publication_generation", "int32"),
+    ("publication_snapshot_id", "string"), ("published_at", "string"),
+    ("freshness_status", "string"), ("coverage_status", "string"),
+    ("published_source_objects", "int64"), ("current_files", "int64"),
+    ("covered_files", "int64"), ("coverage_ratio", "float64"),
+)
+MATERIALIZATION_STATUS_FIELDS = (
+    ("name", "string"), ("tenant_id", "string"), ("kind", "string"), ("state", "string"),
+    ("object_revision", "int64"), ("definition_revision", "int64"), ("definer", "string"),
+    ("security_mode", "string"), ("requested_refresh_mode", "string"),
+    ("requested_incremental_strategy", "string"), ("active_attempt_id", "string"),
+    ("active_attempt_state", "string"), ("active_attempt_trigger", "string"),
+    ("effective_refresh_kind", "string"), ("active_attempt_definition_revision", "int64"),
+    ("active_attempt_base_object_revision", "int64"), ("active_attempt_matches_current_revision", "bool"),
+    ("published_generation", "string"), ("published_definition_revision", "int64"),
+    ("published_refresh_kind", "string"), ("published_table", "string"), ("published_at", "string"),
+    ("published_readable", "bool"), ("source_freshness", "string"), ("source_observed_at", "string"),
+    ("schedule_state", "string"), ("schedule_version", "int64"), ("target_lag", "string"),
+    ("next_due_at", "string"), ("last_success_at", "string"), ("consecutive_failures", "int32"),
+    ("created_at", "string"), ("updated_at", "string"),
+)
+
+STORAGE_PROFILE_FIELDS = (
+    ("name", "string"), ("type", "string"), ("bucket", "string"),
+    ("region", "string"), ("endpoint", "string"),
+)
+
+
 @dataclass(frozen=True)
 class CatalogCollectionLimits:
     """Explicit row and estimated detached-Python-object byte limits for list helpers."""

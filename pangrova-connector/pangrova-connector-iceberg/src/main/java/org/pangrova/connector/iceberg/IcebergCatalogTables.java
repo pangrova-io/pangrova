@@ -46,13 +46,18 @@ final class IcebergCatalogTables {
         this.catalog = catalog;
     }
 
+    private Catalog externalCatalog() {
+        if (catalog == null) throw new SecurityException("Selected Iceberg owner has no external catalog fallback");
+        return catalog;
+    }
+
     /**
      * Resolves current catalog metadata. A direct JDBC catalog creates fresh
      * table operations on load, which already read the current metadata pointer.
      * Catalog wrappers and other implementations may return a cached table.
      */
     Table resolveTable(IcebergTableHandle handle) {
-        return resolveTable(catalog, handle);
+        return resolveTable(externalCatalog(), handle);
     }
 
     static Table resolveTable(Catalog catalog, IcebergTableHandle handle) {
@@ -73,7 +78,7 @@ final class IcebergCatalogTables {
         try {
             // A process-wide TTL cannot fence DROP/CREATE by another catalog owner.
             // Resolve existence and immutable handle metadata from the current catalog state.
-            Table table = catalog.loadTable(id);
+            Table table = externalCatalog().loadTable(id);
             return IcebergTableHandleFactory.fromTable(tableName.schema(), tableName.table(), table);
         } catch (org.apache.iceberg.exceptions.NoSuchTableException e) {
             LOG.debug("Table not found: {}", tableName);
@@ -84,7 +89,7 @@ final class IcebergCatalogTables {
     Optional<ConnectorTableMetadata> describeNamedTable(SchemaTableName name) {
         Table table;
         try {
-            table = resolveTable(catalog, TableIdentifier.of(name.schema(), name.table()));
+            table = resolveTable(externalCatalog(), TableIdentifier.of(name.schema(), name.table()));
         } catch (org.apache.iceberg.exceptions.NoSuchTableException absent) {
             return Optional.empty();
         }
@@ -153,7 +158,7 @@ final class IcebergCatalogTables {
 
     /** Lists first-level schema (namespace) names of the catalog. */
     List<String> listSchemaNames() {
-        if (!(catalog instanceof SupportsNamespaces nsCatalog)) {
+        if (!(externalCatalog() instanceof SupportsNamespaces nsCatalog)) {
             return List.of();
         }
         try {
@@ -178,7 +183,7 @@ final class IcebergCatalogTables {
     private List<SchemaTableName> listTablesInSchema(String schema) {
         Namespace ns = Namespace.of(schema);
         try {
-            return catalog.listTables(ns).stream()
+            return externalCatalog().listTables(ns).stream()
                     .map(id -> new SchemaTableName(schema, id.name()))
                     .toList();
         } catch (org.apache.iceberg.exceptions.NoSuchNamespaceException e) {

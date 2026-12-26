@@ -42,7 +42,7 @@ final class SourcePreparationControl implements AutoCloseable {
             owner.verifyExistingCleanupControlEpoch(command.getAttempt().getControlEpoch());
             return replay(request, previous.orElseThrow());
         }
-        owner.verifyControlEpochForAdmission(command.getAttempt().getControlEpoch());
+        owner.verifySealAdmission(authority);
         owner.verifyAdmissionDeadline(command.getDeadlineEpochMs());
         owner.verifyExecutionOwnerForControl(command.getAttempt().getQueryOrJobId(),
                 command.getAttempt().getExecutionOwner());

@@ -91,6 +91,18 @@ class TableControlRowPolicyStoreTest {
     }
 
     @Test
+    void anOrphanedNamedPolicyRequiresAnAuthoritativeCurrentIdentity() {
+        var stableId = control.find("cat", "db", "orders").orElseThrow().tableId();
+        var binding = new RowPolicy(0, "rows", "cat", "db", "unregistered", "id > 10",
+                List.of("reader"), true, 1, stableId);
+        persisted.savePolicy(binding);
+        assertThatThrownBy(() -> policies.getPolicies("cat", "db", "unregistered"))
+                .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class)
+                .hasMessageContaining("current stable table identity");
+        assertThat(policies.getPolicies("cat", "db", "unrelated")).isEmpty();
+    }
+
+    @Test
     void catalogReplacementCannotReuseAPolicyEvenIfThePhysicalIdentityIsUnchanged() {
         policies.savePolicy(policy("orders", "id > 0"));
         metadata.deleteCatalogDescriptor(metadata.getCatalogDescriptor("cat").orElseThrow().identity());

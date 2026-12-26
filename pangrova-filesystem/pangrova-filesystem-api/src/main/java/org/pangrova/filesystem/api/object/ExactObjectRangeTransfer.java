@@ -4,13 +4,18 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
+import java.time.Duration;
 import java.util.HexFormat;
 import java.util.Objects;
 import java.util.function.LongConsumer;
+import java.util.function.Supplier;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /** Shared synchronous exact range body transfer; callers own authorization, budget and provider lifetime. */
 @Internal
@@ -101,6 +106,118 @@ public final class ExactObjectRangeTransfer {
         }
         checkpoint.run();
         return bytes;
+    }
+
+    /**
+     * Loads one small, durably acknowledged reserved metadata object using
+     * the original exact provider version, encryption and complete content
+     * digest. The domain caller owns selected authority and the monotonic
+     * absolute deadline. Charge before entering either provider operation.
+     * No current-key resolution, retry, unbounded open or late success.
+     */
+    public static byte[] readVerifiedReserved(ObjectStoreAccessor accessor, ObjectLocation location,
+            ExactObjectRevision revision, String expectedSha256, long maximumBytes, LongConsumer reserveRead,
+            Supplier<Duration> remaining, ScheduledExecutorService cancellation, Runnable checkpoint)
+            throws IOException {
+        if (maximumBytes <= 0 || maximumBytes > MAX_RANGE_BYTES) {
+            throw new IllegalArgumentException("Reserved metadata exceeds single-window exact read contract");
+        }
+        return readVerifiedReservedWhole(accessor, location, revision, expectedSha256, maximumBytes,
+                reserveRead, remaining, cancellation, checkpoint);
+    }
+
+    /**
+     * Same original reserved exact read path, across bounded 8 MiB windows.
+     * Caller must reserve the complete independently qualified heap/decoder
+     * budget and original bytes before entering any provider I/O. This
+     * method does not enlarge the legacy single-window entrypoint's limit.
+     */
+    public static byte[] readVerifiedReservedWhole(ObjectStoreAccessor accessor, ObjectLocation location,
+            ExactObjectRevision revision, String expectedSha256, long maximumBytes, LongConsumer reserveRead,
+            Supplier<Duration> remaining, ScheduledExecutorService cancellation, Runnable checkpoint)
+            throws IOException {
+        Objects.requireNonNull(reserveRead);
+        Objects.requireNonNull(remaining);
+        Objects.requireNonNull(cancellation);
+        Objects.requireNonNull(checkpoint);
+        if (maximumBytes <= 0 || maximumBytes > Integer.MAX_VALUE || revision.sizeBytes() <= 0
+                || revision.sizeBytes() > maximumBytes || !Sha256Digests.isSha256Hex(expectedSha256)
+                || !accessor.supportsExactVersionReads()) {
+            throw new IllegalArgumentException("Reserved metadata exceeds admitted exact read contract");
+        }
+        String path = location.requireRevisionPath(accessor.storageType(), revision);
+        checkpoint.run();
+        reserveRead.accept(revision.sizeBytes());
+        checkpoint.run();
+        var stat = accessor.statReservedRevision(location, revision, positiveRemaining(remaining));
+        checkpoint.run();
+        if (!matchesObservation(stat, path, revision)) {
+            throw new IOException("Provider did not verify exact acknowledged metadata revision");
+        }
+        byte[] bytes = new byte[Math.toIntExact(revision.sizeBytes())];
+        int offset = 0;
+        while (offset < bytes.length) {
+            checkpoint.run();
+            int start = offset;
+            int count = Math.min(MAX_RANGE_BYTES, bytes.length - start);
+            // Slice the admitted destination: the original copyFrom returns
+            // the candidate relative position after exact EOF/close.
+            var destination = ByteBuffer.wrap(bytes, start, count).slice();
+            int copied = copyFrom(revision, start, count, destination, checkpoint,
+                    () -> openBounded(accessor, location, revision, start, count, remaining, cancellation));
+            if (copied != count) throw new IOException("Original exact metadata range proof differs");
+            offset = Math.addExact(offset, copied);
+        }
+        if (!Sha256Digests.equalSha256(expectedSha256, Sha256Digests.sha256Hex(bytes))) {
+            throw new IOException("Reserved metadata differs from its exact acknowledged content");
+        }
+        checkpoint.run();
+        return bytes;
+    }
+
+    private static Duration positiveRemaining(Supplier<Duration> remaining) {
+        var duration = Objects.requireNonNull(remaining.get());
+        if (duration.isZero() || duration.isNegative()) {
+            throw new IllegalStateException("Exact reserved metadata deadline expired");
+        }
+        return duration;
+    }
+
+    private static InputStream openBounded(ObjectStoreAccessor accessor, ObjectLocation location,
+            ExactObjectRevision revision, long offset, int length, Supplier<Duration> remaining,
+            ScheduledExecutorService cancellation) throws IOException {
+        var raw = accessor.openRevisionRange(location, revision, offset, length, positiveRemaining(remaining));
+        // Only the original exact provider stream promises concurrent close
+        // triggers and joins its sole terminal action. Do not invent this
+        // guarantee for arbitrary InputStream implementations.
+        if (!(raw instanceof ExactObjectReadStream body)) {
+            raw.close();
+            throw new IOException("Provider does not expose original cancellable exact read");
+        }
+        try {
+            var timeout = cancellation.schedule(() -> {
+                try {
+                    body.close();
+                } catch (IOException ignored) {
+                    // ExactObjectReadStream retains this terminal failure; the
+                    // synchronous close below joins and rethrows it, never success.
+                }
+            }, positiveRemaining(remaining).toNanos(), TimeUnit.NANOSECONDS);
+            return new FilterInputStream(body) {
+                @Override
+                public void close() throws IOException {
+                    timeout.cancel(false);
+                    body.close();
+                }
+            };
+        } catch (RuntimeException failure) {
+            try {
+                body.close();
+            } catch (IOException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
     }
 
     /**
@@ -257,6 +374,13 @@ public final class ExactObjectRangeTransfer {
     public static int copy(ObjectStoreAccessor accessor, ObjectLocation location, ExactObjectRevision revision,
             long offset, int length, ByteBuffer destination, Runnable checkpoint, ExactReadDrain drain)
             throws IOException {
+        return copyFrom(revision, offset, length, destination, checkpoint,
+                () -> drain == null ? accessor.openRevisionRange(location, revision, offset, length)
+                        : drain.body(() -> accessor.openRevisionRange(location, revision, offset, length)));
+    }
+
+    private static int copyFrom(ExactObjectRevision revision, long offset, int length, ByteBuffer destination,
+            Runnable checkpoint, ExactReadDrain.BodyOpen opener) throws IOException {
         requireRange(revision, offset, length, destination);
         Objects.requireNonNull(checkpoint);
         checkpoint.run();
@@ -264,8 +388,7 @@ public final class ExactObjectRangeTransfer {
         boolean heapBacked = target.hasArray();
         byte[] buffer = heapBacked ? target.array() : new byte[Math.min(BUFFER_BYTES, length)];
         int remaining = length;
-        try (var input = drain == null ? accessor.openRevisionRange(location, revision, offset, length)
-                : drain.body(() -> accessor.openRevisionRange(location, revision, offset, length))) {
+        try (var input = opener.open()) {
             while (remaining > 0) {
                 checkpoint.run();
                 int start = heapBacked ? target.arrayOffset() + target.position() : 0;

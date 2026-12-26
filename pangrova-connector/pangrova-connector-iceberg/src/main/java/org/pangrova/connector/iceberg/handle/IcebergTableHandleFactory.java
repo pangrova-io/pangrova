@@ -133,6 +133,12 @@ public final class IcebergTableHandleFactory {
             Table table,
             Schema writeSchema) {
         var metadata = ((org.apache.iceberg.HasTableOperations) table).operations().refresh();
+        return outputFromMetadata(schemaName, tableName, metadata, writeSchema);
+    }
+
+    /** Build without another refresh after the original physical owner selects its immutable metadata. */
+    public static IcebergOutputTableHandle outputFromMetadata(String schemaName, String tableName,
+            org.apache.iceberg.TableMetadata metadata, Schema writeSchema) {
         String schemaJson = SchemaParser.toJson(metadata.schema());
         if (!schemaJson.equals(SchemaParser.toJson(writeSchema))) {
             throw new IllegalStateException("Iceberg created write schema changed before allocation");

@@ -1,0 +1,247 @@
+//! Valid catalog inputs can exceed a persisted revision or merged property
+//! budget. Keep those conflicts distinct from an unreadable selected cell.
+use super::*;
+use crate::ApplyLimits;
+use meta_protocol::{
+    managed::iceberg::{ManagedIcebergCatalogAction::*, MAX_PROPERTIES, MAX_PROPERTY_TOTAL_BYTES},
+    source::publication::SourceIntent,
+    storage::{PersistedMembership, PersistedStoredMembership},
+};
+use meta_storage::{
+    AtomicBatch, BatchLimits, CommitOutcome, GroupDb, GroupDirectory, StorageIdentity,
+};
+
+const LAST: u64 = i64::MAX as u64;
+const LOCATION: &str = "/warehouse/events/metadata/a.json";
+
+fn with_db(name: &str, test: impl FnOnce(&GroupDb, BatchLimits)) {
+    let root = std::env::temp_dir().join(format!("meta-iceberg-{name}-{}", std::process::id()));
+    let mut directory = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    directory.create(&root).unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
+    let path = GroupDirectory::new(&root, std::ffi::OsStr::new("db")).unwrap();
+    let limits = BatchLimits::new(16, 4096, 128 * 1024, 4 * 1024 * 1024).unwrap();
+    let db = GroupDb::create_new(
+        &path,
+        &StorageIdentity::new(b"test-iceberg", b"test-format", 128).unwrap(),
+        limits,
+    )
+    .unwrap();
+    test(&db, limits);
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn namespace(revision: u64, properties: Vec<(String, String)>) -> SourceCell {
+    SourceCell::ManagedIcebergNamespace(Box::new(ManagedIcebergNamespace {
+        tenant: "tenant".into(),
+        catalog: "lake".into(),
+        namespace: "raw".into(),
+        revision,
+        properties,
+    }))
+}
+
+fn table(head_revision: u64) -> SourceCell {
+    SourceCell::ManagedIcebergTable(Box::new(ManagedIcebergTable {
+        tenant: "tenant".into(),
+        catalog: "lake".into(),
+        namespace: "raw".into(),
+        table: "events".into(),
+        table_uuid: [7; 16],
+        location: "/warehouse/events".into(),
+        metadata_location: LOCATION.into(),
+        previous_metadata_location: None,
+        format_version: 2,
+        head_revision,
+    }))
+}
+
+fn put(db: &GroupDb, limits: BatchLimits, cell: SourceCell) {
+    let mut batch = AtomicBatch::new(limits);
+    batch
+        .put(
+            Family::State,
+            &cell.key(1).unwrap(),
+            &cell.encode(9).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+}
+
+fn decide(db: &GroupDb, action: ManagedIcebergCatalogAction) -> io::Result<PlanDecision> {
+    let intent = SourceIntent::ManagedIcebergCatalog(ManagedIcebergCatalogIntent {
+        coordinator_certificate_sha256: [5; 32],
+        tenant: "tenant".into(),
+        principal: "writer".into(),
+        catalog: "lake".into(),
+        catalog_incarnation: "lake-1".into(),
+        catalog_revision: 2,
+        action,
+    });
+    let body = intent.encode_body().unwrap();
+    let SourceIntent::ManagedIcebergCatalog(intent) =
+        SourceIntent::decode_body(intent.discriminator(), &body).unwrap()
+    else {
+        unreachable!()
+    };
+    let view = db.read_view().unwrap();
+    let mut selected = Selected::at_prior(
+        &view,
+        1,
+        PersistedLogId {
+            term: 1,
+            node_id: 1,
+            index: 10,
+        },
+        PersistedStoredMembership {
+            log_id: None,
+            membership: PersistedMembership {
+                configs: vec![vec![1]],
+                nodes: vec![(1, "node:1".into())],
+            },
+        },
+        ApplyLimits {
+            max_anchors: 10,
+            max_receipt_bytes: 32768,
+            scan_records: 64,
+            scan_bytes: 1024 * 1024,
+        },
+    );
+    let decision = plan(&mut selected, &intent, 11)?;
+    assert!(!selected.exhausted);
+    if let PlanDecision::Applied { changes, outcome } = &decision {
+        assert!(intent.matches_outcome(outcome));
+        for change in changes {
+            if let Change::Put(key, raw) = change {
+                let (revision, record) = SourceCell::decode(raw).unwrap();
+                assert_eq!(revision, 11);
+                assert_eq!(&record.key(1).unwrap(), key);
+            }
+        }
+    }
+    Ok(decision)
+}
+
+fn alter(
+    expected_revision: u64,
+    updates: Vec<(String, String)>,
+    removals: Vec<String>,
+) -> ManagedIcebergCatalogAction {
+    AlterNamespace {
+        namespace: "raw".into(),
+        expected_revision,
+        updates,
+        removals,
+    }
+}
+
+#[test]
+fn last_revision_can_be_reached_and_dropped_but_never_advanced() {
+    with_db("revision", |db, limits| {
+        for base in [LAST - 1, LAST] {
+            put(db, limits, namespace(base, Vec::new()));
+            put(db, limits, table(base));
+            for action in [
+                alter(base, vec![("key".into(), "value".into())], vec![]),
+                CommitTable {
+                    namespace: "raw".into(),
+                    table: "events".into(),
+                    table_uuid: [7; 16],
+                    expected_head_revision: base,
+                    expected_metadata_location: LOCATION.into(),
+                    format_version: 2,
+                    next_metadata_location: "/warehouse/events/metadata/b.json".into(),
+                },
+                RenameTable {
+                    namespace: "raw".into(),
+                    table: "events".into(),
+                    expected_head_revision: base,
+                    expected_metadata_location: LOCATION.into(),
+                    new_namespace: "raw".into(),
+                    new_table: "renamed".into(),
+                },
+            ] {
+                match decide(db, action).unwrap() {
+                    PlanDecision::Conflict => assert_eq!(base, LAST),
+                    PlanDecision::Applied { outcome, .. } => {
+                        assert_eq!(base, LAST - 1);
+                        assert_eq!(
+                            if outcome.action == 2 {
+                                outcome.namespace_revision
+                            } else {
+                                outcome.head_revision
+                            },
+                            LAST
+                        );
+                    }
+                }
+            }
+        }
+        let drop = DropTable {
+            namespace: "raw".into(),
+            table: "events".into(),
+            expected_head_revision: LAST,
+            expected_metadata_location: LOCATION.into(),
+        };
+        assert!(matches!(
+            decide(db, drop).unwrap(),
+            PlanDecision::Applied { .. }
+        ));
+    })
+}
+
+#[test]
+fn alter_charges_only_the_final_property_count_and_utf8_bytes() {
+    with_db("properties", |db, limits| {
+        let by_count = (0..MAX_PROPERTIES)
+            .map(|i| (format!("k{i:03}"), "v".to_string()))
+            .collect();
+        // Four ASCII key bytes and 510 two-byte characters per entry.
+        let by_bytes = (0..MAX_PROPERTY_TOTAL_BYTES / 1024)
+            .map(|i| (format!("k{i:03}"), "é".repeat(510)))
+            .collect();
+        for properties in [by_count, by_bytes] {
+            let original = namespace(1, properties);
+            let key = original.key(1).unwrap();
+            let raw = original.encode(9).unwrap();
+            put(db, limits, original);
+            let extra = vec![("next".into(), "v".into())];
+            assert!(matches!(
+                decide(db, alter(1, extra.clone(), vec![])).unwrap(),
+                PlanDecision::Conflict
+            ));
+            assert_eq!(db.read(Family::State, &key).unwrap().unwrap(), raw);
+            assert!(matches!(
+                decide(db, alter(1, extra, vec!["k000".into()])).unwrap(),
+                PlanDecision::Applied { .. }
+            ));
+        }
+    })
+}
+
+#[test]
+fn exhausted_revision_cannot_mask_a_corrupt_or_future_selected_row() {
+    with_db("corruption", |db, limits| {
+        let cell = namespace(LAST, vec![]);
+        let mut corrupt = cell.encode(9).unwrap();
+        corrupt[0] ^= 1;
+        for raw in [
+            corrupt,
+            cell.encode(11).unwrap(),
+            table(LAST).encode(9).unwrap(),
+        ] {
+            let mut batch = AtomicBatch::new(limits);
+            batch
+                .put(Family::State, &cell.key(1).unwrap(), &raw)
+                .unwrap();
+            assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+            assert!(decide(db, alter(LAST, vec![("key".into(), "v".into())], vec![])).is_err());
+        }
+    })
+}

@@ -1,0 +1,65 @@
+name: V17 R0 Rust advisory qualification
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+    paths:
+      - '.pangrova/metastore-v17/qualification/rust/Cargo.lock'
+      - '.pangrova/metastore-v17/qualification/advisory/**'
+      - '.github/workflows/metastore-r0-rust-advisory.yml'
+  workflow_dispatch:
+    inputs:
+      expected-sha:
+        description: Exact branch commit to audit
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  advisory:
+    name: R0 exact lock RustSec advisory qualification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select exact changed lock/advisory source or explicit audit
+        id: scope
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || inputs.expected-sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          BEFORE_SHA: ${{ github.event.before }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .pangrova/metastore-v17/qualification/advisory/tests/test_advisory_scope.py
+          bash .pangrova/metastore-v17/qualification/advisory/select-advisory-scope.sh
+      - name: Audit exact lock using verified official scanner and fresh database
+        if: steps.scope.outputs.selected == 'true'
+        env:
+          TESTED_SHA: ${{ steps.scope.outputs.tested-sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+          lock=.pangrova/metastore-v17/qualification/rust/Cargo.lock
+          expected="$(git show "$TESTED_SHA:$lock" | sha256sum | cut -d' ' -f1)"
+          test "$(sha256sum "$lock" | cut -d' ' -f1)" = "$expected"
+          evidence="$RUNNER_TEMP/r0-advisory-evidence"
+          mkdir -p "$evidence"
+          printf 'source.commit=%s\nlock.sha256=%s\n' "$TESTED_SHA" "$expected" > "$evidence/source.txt"
+          bash .pangrova/metastore-v17/qualification/advisory/run-rustsec-probe.sh "$lock" "$evidence"
+      - name: Preserve exact advisory result, even if the gate rejects
+        if: always() && steps.scope.outputs.selected == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: v17-r0-rustsec-${{ steps.scope.outputs.tested-sha }}
+          path: ${{ runner.temp }}/r0-advisory-evidence/
+          if-no-files-found: error
+          retention-days: 14

@@ -1,0 +1,551 @@
+package org.pangrova.connector.iceberg;
+
+import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.data.IcebergGenerics;
+import org.apache.iceberg.data.Record;
+import org.apache.iceberg.data.parquet.GenericParquetWriter;
+import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
+import org.apache.iceberg.exceptions.NoSuchTableException;
+import org.apache.iceberg.exceptions.NotAuthorizedException;
+import org.apache.iceberg.parquet.Parquet;
+import org.apache.iceberg.types.Types;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.connector.api.metadata.Constraint;
+import org.pangrova.connector.api.metadata.DynamicFilter;
+import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority;
+import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.plugin.Connector;
+import org.pangrova.connector.api.plugin.ConnectorContext;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
+import org.pangrova.types.enums.PangrovaType;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Local SDK fixture qualification of the production Iceberg connector on the
+ * Meta-managed catalog path. The factory creates the official SDK catalog and
+ * TableOperations implementation; the authority fixture stores only bounded
+ * namespace/table bindings and the current/previous metadata-location pointer
+ * with exact CAS. Native metadata JSON, manifests, snapshots and Parquet data
+ * remain in the warehouse, not in the authority fixture.
+ *
+ * <p>This is not a live external REST/SDK catalog deployment. The server-side
+ * state machine qualification plus the Java client TLS protocol test cover the
+ * remaining wire boundary.</p>
+ */
+class IcebergMetaCatalogSdkIntegrationTest {
+    private static final String CATALOG = "lake";
+    private static final String NAMESPACE = "raw";
+    private static final TableIdentifier TABLE = TableIdentifier.of(NAMESPACE, "events");
+    private static final String ACTOR_PRINCIPAL = "alice";
+
+    private static final ConnectorSession SESSION = new ConnectorSession() {
+        @Override public Optional<ConnectorQueryAuthority> getQueryAuthority() { return Optional.empty(); }
+        @Override public String getUser() { return ACTOR_PRINCIPAL; }
+        @Override public Optional<String> getCatalog() { return Optional.of(CATALOG); }
+        @Override public Optional<String> getSchema() { return Optional.of(NAMESPACE); }
+        @Override public Map<String, String> getProperties() { return Map.of("tenant_id", "tenant-a"); }
+    };
+
+    private static final Schema INITIAL_SCHEMA = new Schema(
+            Types.NestedField.required(1, "id", Types.LongType.get()),
+            Types.NestedField.optional(2, "name", Types.StringType.get()));
+
+    @TempDir Path warehouse;
+
+    @Test
+    void metaTypeRequiresAuthorityAndExternalCatalogNeverUsesIt() {
+        var factory = new IcebergConnectorFactory();
+        var config = Map.of("type", "meta", "warehouse", warehouse.toUri().toString());
+        assertThatThrownBy(() -> factory.create(CATALOG, config, () -> Optional.empty()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("verified internal Meta managed catalog authority");
+        assertThatThrownBy(() -> factory.create(CATALOG, config, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("verified internal Meta managed catalog authority");
+    }
+
+    @Test
+    void lostTableAcknowledgementPreservesTheCommittedSnapshotAndManifests() throws Exception {
+        var authority = new FixtureAuthority();
+        var connector = createConnector(authority);
+        try {
+            var metadata = (IcebergMetadata) connector.getMetadata(SESSION);
+            metadata.createSchema(SESSION, NAMESPACE, Map.of());
+            var catalog = metadata.catalog();
+            IcebergCatalogSessionScope.run(SESSION, () -> {
+                authority.loseTableAck = true;
+                assertThatThrownBy(() -> catalog.createTable(TABLE, INITIAL_SCHEMA))
+                        .isInstanceOf(CommitStateUnknownException.class)
+                        .hasMessageContaining("create table");
+                var table = catalog.loadTable(TABLE);
+                var record = GenericRecord.create(table.schema()).copy(Map.of("id", 7L, "name", "seven"));
+                assertThatThrownBy(() -> append(table, record))
+                        .hasCauseInstanceOf(CommitStateUnknownException.class);
+
+                var reloaded = catalog.loadTable(TABLE);
+                var snapshot = reloaded.currentSnapshot();
+                assertThat(snapshot).isNotNull();
+                assertThat(reloaded.io().newInputFile(snapshot.manifestListLocation()).exists()).isTrue();
+                assertThat(snapshot.allManifests(reloaded.io())).isNotEmpty().allSatisfy(manifest ->
+                        assertThat(reloaded.io().newInputFile(manifest.path()).exists()).isTrue());
+                assertThat(readIds(reloaded, OptionalLong.empty())).containsExactly(7L);
+                assertThat(authority.table(NAMESPACE, TABLE.name()).orElseThrow().headRevision()).isEqualTo(2);
+
+                authority.loseTableAck = false;
+                authority.denyTableCommit = true;
+                assertThatThrownBy(() -> reloaded.updateProperties().set("denied", "yes").commit())
+                        .isInstanceOf(NotAuthorizedException.class)
+                        .hasMessageContaining("permission revoked");
+                assertThat(authority.table(NAMESPACE, TABLE.name()).orElseThrow().headRevision()).isEqualTo(2);
+            });
+        } finally {
+            connector.shutdown();
+        }
+    }
+
+    @Test
+    void officialSdkCreateWriteCommitEvolutionRetentionRenameAndConflict() throws Exception {
+        var authority = new FixtureAuthority();
+        var connector = createConnector(authority);
+        try {
+            var metadata = (IcebergMetadata) connector.getMetadata(SESSION);
+            assertThat(metadata.catalog()).isInstanceOf(MetaIcebergCatalog.class);
+            assertThat(metadata.listSchemaNames(SESSION)).isEmpty();
+
+            metadata.createSchema(SESSION, NAMESPACE, Map.of("owner", "data"));
+            assertThat(metadata.listSchemaNames(SESSION)).containsExactly(NAMESPACE);
+            assertThat(metadata.schemaProperties(SESSION, NAMESPACE)).contains(Map.of("owner", "data"));
+            var namespaceBefore = authority.namespace(NAMESPACE).orElseThrow();
+            assertThat(namespaceBefore.revision()).isEqualTo(1);
+
+            var declaration = new ConnectorTableMetadata(new SchemaTableName(NAMESPACE, TABLE.name()),
+                    List.of("id", "name"),
+                    List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT),
+                            new ConnectorTableMetadata.Column("name", PangrovaType.VARCHAR)),
+                    Map.of("format-version", "2"));
+            metadata.createTable(SESSION, declaration);
+
+            var created = authority.table(NAMESPACE, TABLE.name()).orElseThrow();
+            assertThat(created.headRevision()).isEqualTo(1);
+            assertThat(created.formatVersion()).isEqualTo(2);
+            assertThat(created.tableUuid()).isNotBlank();
+            assertThat(created.location()).isEqualTo(warehouse.toUri().toString().replaceAll("/$", "")
+                    + "/" + NAMESPACE + "/" + TABLE.name());
+            assertThat(created.previousMetadataLocation()).isNull();
+            assertThat(Path.of(java.net.URI.create(created.metadataLocation()))).exists();
+            assertThat(authority.storedFieldCount()).isEqualTo(8);
+            assertThat(metadata.listTables(SESSION, Optional.of(NAMESPACE)))
+                    .containsExactly(new SchemaTableName(NAMESPACE, TABLE.name()));
+
+            var catalog = metadata.catalog();
+            IcebergCatalogSessionScope.run(SESSION, () -> {
+                var table = catalog.loadTable(TABLE);
+                assertThat(table.schema().asStruct().fields()).extracting(Types.NestedField::name)
+                        .containsExactly("id", "name");
+                append(table, GenericRecord.create(table.schema()).copy(Map.of("id", 1L, "name", "one")));
+                table.refresh();
+                long firstSnapshot = table.currentSnapshot().snapshotId();
+                var afterAppend = authority.table(NAMESPACE, TABLE.name()).orElseThrow();
+                assertThat(afterAppend.headRevision()).isEqualTo(2);
+                assertThat(afterAppend.metadataLocation()).isEqualTo(metadataLocation(table));
+                assertThat(afterAppend.previousMetadataLocation()).isEqualTo(created.metadataLocation());
+                assertThat(Path.of(java.net.URI.create(afterAppend.metadataLocation()))).exists();
+                assertThat(table.history()).hasSize(1);
+                assertThat(readIds(table, OptionalLong.empty())).containsExactly(1L);
+
+                table.updateSchema().addColumn("note", Types.StringType.get()).commit();
+                table.refresh();
+                assertThat(table.schema().findField("note").type()).isEqualTo(Types.StringType.get());
+                assertThat(table.schemas()).hasSizeGreaterThan(1);
+                var afterEvolution = authority.table(NAMESPACE, TABLE.name()).orElseThrow();
+                assertThat(afterEvolution.headRevision()).isEqualTo(3);
+                assertThat(afterEvolution.previousMetadataLocation()).isEqualTo(afterAppend.metadataLocation());
+                assertThat(Path.of(java.net.URI.create(afterEvolution.metadataLocation()))).exists();
+                var evolved = GenericRecord.create(table.schema());
+                evolved.setField("id", 2L);
+                evolved.setField("name", "two");
+                evolved.setField("note", "kept");
+                append(table, evolved);
+                table.refresh();
+                assertThat(table.history()).hasSize(2);
+                assertThat(readIds(table, OptionalLong.empty())).containsExactlyInAnyOrder(1L, 2L);
+                assertThat(readIds(table, OptionalLong.of(firstSnapshot))).containsExactly(1L);
+
+                table.manageSnapshots().createTag("v1", firstSnapshot).commit();
+                table.refresh();
+                assertThat(table.refs()).containsKey("v1");
+                assertThat(table.history()).hasSize(2);
+                table.manageSnapshots().removeTag("v1").commit();
+                table.refresh();
+                assertThat(table.refs()).doesNotContainKey("v1");
+                table.expireSnapshots().expireOlderThan(Instant.now().plusSeconds(60).toEpochMilli()).commit();
+                table.refresh();
+                assertThat(table.history()).hasSize(1);
+                assertThat(table.currentSnapshot()).isNotNull();
+                long retained = table.currentSnapshot().snapshotId();
+                assertThat(readIds(table, OptionalLong.of(retained))).containsExactlyInAnyOrder(1L, 2L);
+                assertThat(authority.table(NAMESPACE, TABLE.name()).orElseThrow().headRevision()).isEqualTo(7);
+            });
+
+            var splitHandle = metadata.getTableHandle(SESSION, new SchemaTableName(NAMESPACE, TABLE.name()));
+            assertThat(splitHandle).isNotNull();
+            var splitSource = connector.getSplitManager().getSplits(ConnectorTransactionHandle.empty(),
+                    SESSION, splitHandle, DynamicFilter.ALL, Constraint.EMPTY);
+            try {
+                assertThat(splitSource.getNextBatch(100)).isNotEmpty();
+            } finally {
+                splitSource.close();
+            }
+
+            metadata.createSchema(SESSION, "archive", Map.of());
+            var handle = metadata.getTableHandle(SESSION, new SchemaTableName(NAMESPACE, TABLE.name()));
+            assertThat(handle).isNotNull();
+            var beforeRename = authority.table(NAMESPACE, TABLE.name()).orElseThrow();
+            metadata.renameTable(SESSION, handle, "archive", "events_v2");
+            assertThat(metadata.getTableHandle(SESSION, new SchemaTableName(NAMESPACE, TABLE.name()))).isNull();
+            assertThat(authority.table(NAMESPACE, TABLE.name())).isEmpty();
+            var renamed = authority.table("archive", "events_v2").orElseThrow();
+            assertThat(renamed.tableUuid()).isEqualTo(created.tableUuid());
+            assertThat(renamed.metadataLocation()).isEqualTo(beforeRename.metadataLocation());
+            assertThat(renamed.headRevision()).isGreaterThan(7);
+            IcebergCatalogSessionScope.run(SESSION, () -> {
+                var renamedTable = metadata.catalog().loadTable(TableIdentifier.of("archive", "events_v2"));
+                assertThat(renamedTable.uuid().toString()).isEqualTo(created.tableUuid());
+                renamedTable.updateProperties().set("renamed", "true").commit();
+                renamedTable.refresh();
+                assertThat(renamedTable.properties()).containsEntry("renamed", "true");
+                assertThat(readIds(renamedTable, OptionalLong.empty())).containsExactlyInAnyOrder(1L, 2L);
+            });
+
+            metadata.createTable(SESSION, new ConnectorTableMetadata(
+                    new SchemaTableName("archive", "conflict"),
+                    List.of("id"), List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT)),
+                    Map.of("format-version", "2", "commit.retry.num-retries", "0")));
+            var conflictId = TableIdentifier.of("archive", "conflict");
+            IcebergCatalogSessionScope.run(SESSION, () -> {
+                var table = metadata.catalog().loadTable(conflictId);
+                var beforeConflict = authority.table("archive", "conflict").orElseThrow();
+                authority.conflictNextTableCommits = 1;
+                assertThatThrownBy(() -> table.updateProperties().set("loser", "stale").commit())
+                        .isInstanceOf(CommitFailedException.class);
+                assertThat(authority.observedConflicts).isEqualTo(1);
+                assertThat(authority.table("archive", "conflict").orElseThrow().metadataLocation())
+                        .isEqualTo(beforeConflict.metadataLocation());
+                table.refresh();
+                assertThat(table.properties()).doesNotContainKey("loser");
+                table.updateProperties().set("loser", "retried").commit();
+                table.refresh();
+                assertThat(table.properties()).containsEntry("loser", "retried");
+            });
+
+            assertThatThrownBy(() -> metadata.dropSchema(SESSION, "archive"))
+                    .isInstanceOf(org.pangrova.connector.api.exception.SchemaNotEmptyException.class);
+            var conflictHandle = metadata.getTableHandle(SESSION,
+                    new SchemaTableName("archive", "conflict"));
+            metadata.dropTable(SESSION, conflictHandle);
+            assertThat(authority.table("archive", "conflict")).isEmpty();
+            var renamedHandle = metadata.getTableHandle(SESSION,
+                    new SchemaTableName("archive", "events_v2"));
+            metadata.dropTable(SESSION, renamedHandle);
+            assertThat(authority.table("archive", "events_v2")).isEmpty();
+            metadata.dropSchema(SESSION, "archive");
+            assertThat(authority.namespace("archive")).isEmpty();
+            IcebergCatalogSessionScope.run(SESSION, () ->
+                    assertThatThrownBy(() -> metadata.catalog().loadTable(conflictId))
+                            .isInstanceOf(NoSuchTableException.class));
+
+            authority.deny = true;
+            assertThatThrownBy(() -> metadata.listSchemaNames(SESSION))
+                    .isInstanceOf(NotAuthorizedException.class);
+            assertThatThrownBy(() -> metadata.createSchema(SESSION, "denied", Map.of()))
+                    .isInstanceOf(NotAuthorizedException.class);
+        } finally {
+            connector.shutdown();
+        }
+    }
+
+    private Connector createConnector(FixtureAuthority authority) {
+        ConnectorContext context = new ConnectorContext() {
+            @Override public Optional<NativeDatasetControlPlane> nativeDatasetControlPlane() {
+                return Optional.empty();
+            }
+            @Override public Optional<ManagedTableCatalogAuthority> managedTableCatalogAuthority() {
+                return Optional.of(authority);
+            }
+        };
+        return new IcebergConnectorFactory().create(CATALOG,
+                Map.of("type", "meta", "warehouse", warehouse.toUri().toString()), context);
+    }
+
+    private static List<Long> readIds(Table table, OptionalLong snapshot) {
+        var ids = new ArrayList<Long>();
+        var builder = IcebergGenerics.read(table);
+        if (snapshot.isPresent()) builder.useSnapshot(snapshot.getAsLong());
+        try (var rows = builder.build()) {
+            for (Record row : rows) ids.add((Long) row.getField("id"));
+        } catch (Exception failure) {
+            throw new RuntimeException("Cannot read local Iceberg fixture rows", failure);
+        }
+        return ids;
+    }
+
+    private static void append(Table table, Record record) {
+        try {
+            var writer = Parquet.writeData(table.io().newOutputFile(
+                            table.location() + "/data/" + UUID.randomUUID() + ".parquet"))
+                    .forTable(table).schema(table.schema()).withSpec(table.spec())
+                    .createWriterFunc(GenericParquetWriter::create).build();
+            try (writer) {
+                writer.write(record);
+            }
+            table.newAppend().appendFile(writer.toDataFile()).commit();
+            table.refresh();
+        } catch (Exception failure) {
+            throw new RuntimeException("Cannot append local Iceberg fixture data", failure);
+        }
+    }
+
+    private static String metadataLocation(Table table) {
+        return ((HasTableOperations) table).operations().current().metadataFileLocation();
+    }
+
+    /** Local test authority fixture; deliberately stores only names and current/previous pointers. */
+    private static final class FixtureAuthority implements ManagedTableCatalogAuthority {
+        private final Map<String, Long> namespaceRevisions = new LinkedHashMap<>();
+        private final Map<String, Long> headRevisions = new LinkedHashMap<>();
+        private final Map<String, String> tabledUuid = new LinkedHashMap<>();
+        volatile boolean deny;
+        volatile boolean loseTableAck;
+        volatile boolean denyTableCommit;
+        volatile int conflictNextTableCommits;
+        int observedConflicts;
+
+        private record NsRecord(String name, Map<String, String> properties) {}
+        private record TableRecord(String namespace, String table, String tableUuid,
+                                   String location, String metadataLocation,
+                                   String previousMetadataLocation, int formatVersion) {}
+
+        private final Map<String, NsRecord> ns = new LinkedHashMap<>();
+        private final Map<String, TableRecord> tbl = new LinkedHashMap<>();
+
+        synchronized Optional<ManagedTableCatalogAuthority.Namespace> namespace(String name) {
+            var record = ns.get(name);
+            return record == null ? Optional.empty() : Optional.of(new ManagedTableCatalogAuthority.Namespace(
+                    record.name(), record.properties(), namespaceRevisions.get(name)));
+        }
+
+        synchronized Optional<ManagedTableCatalogAuthority.Table> table(String namespace, String table) {
+            var record = tbl.get(key(namespace, table));
+            return record == null ? Optional.empty() : Optional.of(new ManagedTableCatalogAuthority.Table(
+                    record.namespace(), record.table(), record.tableUuid(), record.location(),
+                    record.metadataLocation(), record.previousMetadataLocation(),
+                    record.formatVersion(), headRevisions.get(key(namespace, table))));
+        }
+
+        synchronized int storedFieldCount() {
+            return ManagedTableCatalogAuthority.Table.class.getRecordComponents().length;
+        }
+
+        @Override public synchronized ManagedTableCatalogAuthority.Observation listNamespaces(Actor actor) {
+            check(actor);
+            return new ManagedTableCatalogAuthority.Observation(true, new ArrayList<>(mappedNamespaces()), List.of());
+        }
+
+        @Override public synchronized ManagedTableCatalogAuthority.Observation namespace(Actor actor, String namespace) {
+            check(actor);
+            var record = ns.get(namespace);
+            if (record == null) return new ManagedTableCatalogAuthority.Observation(false, List.of(), List.of());
+            return new ManagedTableCatalogAuthority.Observation(true,
+                    List.of(new ManagedTableCatalogAuthority.Namespace(record.name(), record.properties(),
+                            namespaceRevisions.get(namespace))), List.of());
+        }
+
+        @Override public synchronized ManagedTableCatalogAuthority.Observation listTables(Actor actor, String namespace) {
+            check(actor);
+            if (!ns.containsKey(namespace)) {
+                return new ManagedTableCatalogAuthority.Observation(false, List.of(), List.of());
+            }
+            var out = new ArrayList<ManagedTableCatalogAuthority.Table>();
+            for (var entry : new ArrayList<>(tbl.values())) {
+                if (entry.namespace().equals(namespace)) {
+                    out.add(new ManagedTableCatalogAuthority.Table(entry.namespace(), entry.table(),
+                            entry.tableUuid(), entry.location(), entry.metadataLocation(),
+                            entry.previousMetadataLocation(), entry.formatVersion(),
+                            headRevisions.get(key(namespace, entry.table()))));
+                }
+            }
+            return new ManagedTableCatalogAuthority.Observation(true, List.of(), out);
+        }
+
+        @Override public synchronized ManagedTableCatalogAuthority.Observation table(Actor actor, String namespace,
+                                                                             String table) {
+            check(actor);
+            return table(namespace, table)
+                    .map(value -> new ManagedTableCatalogAuthority.Observation(true, List.of(), List.of(value)))
+                    .orElseGet(() -> new ManagedTableCatalogAuthority.Observation(false, List.of(), List.of()));
+        }
+
+        @Override public synchronized ManagedTableCatalogAuthority.Receipt createNamespace(Actor actor, String namespace,
+                                                              Map<String, String> properties) {
+            check(actor);
+            if (ns.containsKey(namespace)) return ManagedTableCatalogAuthority.Receipt.conflict("namespace exists");
+            ns.put(namespace, new NsRecord(namespace, Map.copyOf(properties)));
+            namespaceRevisions.put(namespace, 1L);
+            return new ManagedTableCatalogAuthority.Receipt(ManagedTableCatalogAuthority.Outcome.APPLIED, 1, 0, null, "applied");
+        }
+
+        @Override public synchronized ManagedTableCatalogAuthority.Receipt alterNamespace(Actor actor, String namespace, long expectedRevision,
+                                                            Map<String, String> updates, List<String> removals) {
+            check(actor);
+            var record = ns.get(namespace);
+            if (record == null || namespaceRevisions.get(namespace) != expectedRevision) {
+                return ManagedTableCatalogAuthority.Receipt.conflict("namespace revision");
+            }
+            var merged = new LinkedHashMap<>(record.properties());
+            for (String removal : removals) merged.remove(removal);
+            merged.putAll(updates);
+            long next = expectedRevision + 1;
+            ns.put(namespace, new NsRecord(namespace, Map.copyOf(merged)));
+            namespaceRevisions.put(namespace, next);
+            return new ManagedTableCatalogAuthority.Receipt(ManagedTableCatalogAuthority.Outcome.APPLIED, next, 0, null, "applied");
+        }
+
+        @Override public synchronized ManagedTableCatalogAuthority.Receipt dropNamespace(Actor actor, String namespace, long expectedRevision) {
+            check(actor);
+            if (!ns.containsKey(namespace) || namespaceRevisions.get(namespace) != expectedRevision
+                    || tbl.values().stream().anyMatch(value -> value.namespace().equals(namespace))) {
+                return ManagedTableCatalogAuthority.Receipt.conflict("namespace revision or non-empty");
+            }
+            long revision = expectedRevision;
+            ns.remove(namespace);
+            namespaceRevisions.remove(namespace);
+            return new ManagedTableCatalogAuthority.Receipt(ManagedTableCatalogAuthority.Outcome.APPLIED, revision, 0, null, "applied");
+        }
+
+        @Override public synchronized ManagedTableCatalogAuthority.Receipt createTable(Actor actor, String namespace, String table,
+                                                          String tableUuid, String location, String metadataLocation,
+                                                          int formatVersion) {
+            check(actor);
+            if (!ns.containsKey(namespace) || tbl.containsKey(key(namespace, table))) {
+                return ManagedTableCatalogAuthority.Receipt.conflict("namespace or table");
+            }
+            String key = key(namespace, table);
+            tbl.put(key, new TableRecord(namespace, table, tableUuid, location, metadataLocation,
+                    null, formatVersion));
+            headRevisions.put(key, 1L);
+            if (loseTableAck) return Receipt.unknown("creation acknowledgement lost");
+            return new ManagedTableCatalogAuthority.Receipt(ManagedTableCatalogAuthority.Outcome.APPLIED, namespaceRevisions.get(namespace), 1,
+                    metadataLocation, "applied");
+        }
+
+        @Override public synchronized ManagedTableCatalogAuthority.Receipt commitTable(Actor actor, String namespace, String table,
+                                                          String tableUuid, long expectedHeadRevision,
+                                                          String expectedMetadataLocation, int formatVersion,
+                                                          String nextMetadataLocation) {
+            check(actor);
+            if (denyTableCommit) return Receipt.denied("permission revoked");
+            String key = key(namespace, table);
+            var record = tbl.get(key);
+            if (conflictNextTableCommits > 0) {
+                conflictNextTableCommits--;
+                observedConflicts++;
+                return ManagedTableCatalogAuthority.Receipt.conflict("injected concurrent pointer advance");
+            }
+            if (record == null || !record.tableUuid().equals(tableUuid)
+                    || headRevisions.get(key) != expectedHeadRevision
+                    || !record.metadataLocation().equals(expectedMetadataLocation)) {
+                return ManagedTableCatalogAuthority.Receipt.conflict("table pointer");
+            }
+            long next = expectedHeadRevision + 1;
+            tbl.put(key, new TableRecord(namespace, table, tableUuid, record.location(),
+                    nextMetadataLocation, record.metadataLocation(), formatVersion));
+            headRevisions.put(key, next);
+            if (loseTableAck) return Receipt.unknown("commit acknowledgement lost");
+            return new ManagedTableCatalogAuthority.Receipt(ManagedTableCatalogAuthority.Outcome.APPLIED, namespaceRevisions.get(namespace), next,
+                    nextMetadataLocation, "applied");
+        }
+
+        @Override public synchronized ManagedTableCatalogAuthority.Receipt renameTable(Actor actor, String namespace, String table,
+                                                          long expectedHeadRevision, String expectedMetadataLocation,
+                                                          String newNamespace, String newTable) {
+            check(actor);
+            String oldKey = key(namespace, table);
+            String newKey = key(newNamespace, newTable);
+            var record = tbl.get(oldKey);
+            if (record == null || !ns.containsKey(newNamespace) || tbl.containsKey(newKey)
+                    || headRevisions.get(oldKey) != expectedHeadRevision
+                    || !record.metadataLocation().equals(expectedMetadataLocation)) {
+                return ManagedTableCatalogAuthority.Receipt.conflict("rename");
+            }
+            long next = expectedHeadRevision + 1;
+            tbl.remove(oldKey);
+            headRevisions.remove(oldKey);
+            tbl.put(newKey, new TableRecord(newNamespace, newTable, record.tableUuid(), record.location(),
+                    record.metadataLocation(), record.previousMetadataLocation(), record.formatVersion()));
+            headRevisions.put(newKey, next);
+            return new ManagedTableCatalogAuthority.Receipt(ManagedTableCatalogAuthority.Outcome.APPLIED,
+                    Math.max(namespaceRevisions.get(namespace), namespaceRevisions.get(newNamespace)),
+                    next, record.metadataLocation(), "applied");
+        }
+
+        @Override public synchronized ManagedTableCatalogAuthority.Receipt dropTable(Actor actor, String namespace, String table,
+                                                        long expectedHeadRevision, String expectedMetadataLocation) {
+            check(actor);
+            String key = key(namespace, table);
+            var record = tbl.get(key);
+            if (record == null || headRevisions.get(key) != expectedHeadRevision
+                    || !record.metadataLocation().equals(expectedMetadataLocation)) {
+                return ManagedTableCatalogAuthority.Receipt.conflict("drop table");
+            }
+            tbl.remove(key);
+            headRevisions.remove(key);
+            return new ManagedTableCatalogAuthority.Receipt(ManagedTableCatalogAuthority.Outcome.APPLIED, namespaceRevisions.get(namespace),
+                    expectedHeadRevision, null, "applied");
+        }
+
+        private void check(Actor actor) {
+            if (deny) throw new SecurityException("denied");
+            if (actor == null || !"tenant-a".equals(actor.tenant())
+                    || !ACTOR_PRINCIPAL.equals(actor.principal())) {
+                throw new SecurityException("actor mismatch");
+            }
+        }
+
+        private List<ManagedTableCatalogAuthority.Namespace> mappedNamespaces() {
+            var out = new ArrayList<ManagedTableCatalogAuthority.Namespace>();
+            for (var entry : ns.entrySet()) {
+                out.add(new ManagedTableCatalogAuthority.Namespace(entry.getValue().name(),
+                        entry.getValue().properties(), namespaceRevisions.get(entry.getKey())));
+            }
+            return out;
+        }
+
+        private static String key(String namespace, String table) {
+            return namespace + '\0' + table;
+        }
+    }
+}

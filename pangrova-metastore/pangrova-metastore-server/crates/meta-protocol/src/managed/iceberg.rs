@@ -1,0 +1,358 @@
+//! Managed Iceberg catalog authority: bounded namespace bindings and one
+//! current/previous metadata-location pointer per table. Native Iceberg
+//! metadata JSON, manifests, snapshots, statistics and data files stay in the
+//! format/SDK owner. This model stores no manifest, snapshot or file body.
+
+mod action;
+mod catalog;
+mod namespace;
+mod table;
+#[cfg(test)]
+mod tests;
+
+pub use action::ManagedIcebergCatalogAction;
+pub use catalog::{
+    managed_iceberg_prefix, namespace_key, namespace_prefix, next_revision, table_key,
+    table_prefix, MAX_IDENTIFIER_BYTES,
+};
+pub use namespace::{
+    require_property_budget, ManagedIcebergNamespace, MAX_PROPERTIES, MAX_PROPERTY_BYTES,
+    MAX_PROPERTY_TOTAL_BYTES,
+};
+pub use table::{ManagedIcebergTable, MAX_LOCATION_BYTES};
+
+use crate::{
+    command::framed,
+    source::acl::TableIdentity,
+    storage::{CodecError, Cursor},
+};
+use catalog::{read_name, require_name, revision};
+use table::{read_location, require_location, uuid_bytes};
+
+pub const FEATURE_MANAGED_ICEBERG_CATALOG: u64 = 4096;
+pub const MAX_LIST_RECORDS: usize = 1024;
+pub const MAX_MANAGED_ICEBERG_COMMAND_BYTES: usize = 32 * 1024;
+pub const MAX_MANAGED_ICEBERG_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub const MANAGED_ICEBERG_INTENT_TAG: u16 = 40;
+pub const MANAGED_ICEBERG_OUTCOME_TAG: u8 = 19;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManagedIcebergCatalogIntent {
+    pub coordinator_certificate_sha256: [u8; 32],
+    pub tenant: String,
+    pub principal: String,
+    pub catalog: String,
+    pub catalog_incarnation: String,
+    pub catalog_revision: u64,
+    pub action: ManagedIcebergCatalogAction,
+}
+
+impl ManagedIcebergCatalogIntent {
+    fn validate_catalog(&self) -> Result<(), CodecError> {
+        revision(self.catalog_revision)?;
+        if self.coordinator_certificate_sha256 == [0; 32] {
+            return Err(CodecError::Bounds);
+        }
+        require_name(&self.tenant)?;
+        require_name(&self.principal)?;
+        require_name(&self.catalog)?;
+        require_name(&self.catalog_incarnation)?;
+        Ok(())
+    }
+
+    pub fn table_identity(&self, namespace: &str, table: &str) -> TableIdentity {
+        TableIdentity {
+            tenant: self.tenant.clone(),
+            catalog: self.catalog.clone(),
+            schema: namespace.into(),
+            table: table.into(),
+        }
+    }
+
+    pub(crate) fn append(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.validate_catalog()?;
+        let mut action = Vec::new();
+        self.action.append(&mut action)?;
+        out.extend(self.coordinator_certificate_sha256);
+        for value in [
+            &self.tenant,
+            &self.principal,
+            &self.catalog,
+            &self.catalog_incarnation,
+        ] {
+            framed(out, value.as_bytes())?;
+        }
+        out.extend(self.catalog_revision.to_be_bytes());
+        out.extend_from_slice(&action);
+        Ok(())
+    }
+
+    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        let certificate: [u8; 32] = r.take(32)?.try_into().map_err(|_| CodecError::Truncated)?;
+        let tenant = read_name(r)?;
+        let principal = read_name(r)?;
+        let catalog = read_name(r)?;
+        let incarnation = read_name(r)?;
+        let revision = r.u64()?;
+        let action = ManagedIcebergCatalogAction::read(r)?;
+        let value = Self {
+            coordinator_certificate_sha256: certificate,
+            tenant,
+            principal,
+            catalog,
+            catalog_incarnation: incarnation,
+            catalog_revision: revision,
+            action,
+        };
+        value.validate_catalog()?;
+        Ok(value)
+    }
+
+    /// Compare the original receipt with the immutable request. A subsequent
+    /// rename or commit may already have moved the current binding.
+    pub fn matches_outcome(&self, outcome: &ManagedIcebergCatalogOutcome) -> bool {
+        use ManagedIcebergCatalogAction::*;
+        if outcome.action != self.action.tag()
+            || outcome.catalog != self.catalog
+            || outcome.validate().is_err()
+        {
+            return false;
+        }
+        match &self.action {
+            CreateNamespace { namespace, .. } => {
+                outcome.namespace == *namespace && outcome.namespace_revision == 1
+            }
+            AlterNamespace {
+                namespace,
+                expected_revision,
+                ..
+            } => {
+                outcome.namespace == *namespace
+                    && next_revision(*expected_revision) == Ok(Some(outcome.namespace_revision))
+            }
+            DropNamespace {
+                namespace,
+                expected_revision,
+            } => {
+                outcome.namespace == *namespace && outcome.namespace_revision == *expected_revision
+            }
+            CreateTable {
+                namespace,
+                table,
+                table_uuid,
+                metadata_location,
+                ..
+            } => {
+                outcome.namespace == *namespace
+                    && outcome.table == *table
+                    && outcome.table_uuid == *table_uuid
+                    && outcome.head_revision == 1
+                    && outcome.metadata_location == *metadata_location
+            }
+            CommitTable {
+                namespace,
+                table,
+                table_uuid,
+                expected_head_revision,
+                next_metadata_location,
+                ..
+            } => {
+                outcome.namespace == *namespace
+                    && outcome.table == *table
+                    && outcome.table_uuid == *table_uuid
+                    && next_revision(*expected_head_revision) == Ok(Some(outcome.head_revision))
+                    && outcome.metadata_location == *next_metadata_location
+            }
+            RenameTable {
+                namespace,
+                table,
+                new_namespace,
+                new_table,
+                expected_head_revision,
+                expected_metadata_location,
+            } => {
+                // The receipt names the source. The original intent digest
+                // binds both destination components, including cross-namespace moves.
+                outcome.namespace == *namespace
+                    && outcome.table == *table
+                    && next_revision(*expected_head_revision) == Ok(Some(outcome.head_revision))
+                    && outcome.metadata_location == *expected_metadata_location
+                    && !new_namespace.is_empty()
+                    && !new_table.is_empty()
+            }
+            DropTable {
+                namespace,
+                table,
+                expected_head_revision,
+                expected_metadata_location,
+            } => {
+                outcome.namespace == *namespace
+                    && outcome.table == *table
+                    && outcome.head_revision == *expected_head_revision
+                    && !expected_metadata_location.is_empty()
+            }
+        }
+    }
+}
+
+/// One bounded read purpose over the selected managed catalog. The server
+/// validates the active Coordinator actor and current tenant/principal grant.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ManagedIcebergCatalogQuery {
+    ListNamespaces,
+    Namespace { namespace: String },
+    ListTables { namespace: String },
+    Table { namespace: String, table: String },
+}
+
+/// Complete bounded observation for one read purpose; no cross-cut cache.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManagedIcebergCatalogRead {
+    pub catalog: String,
+    pub catalog_incarnation: String,
+    pub catalog_revision: u64,
+    pub present: bool,
+    pub namespaces: Vec<ManagedIcebergNamespace>,
+    pub tables: Vec<ManagedIcebergTable>,
+}
+
+impl ManagedIcebergCatalogRead {
+    pub fn require_bounds(&self) -> Result<(), CodecError> {
+        require_name(&self.catalog)?;
+        require_name(&self.catalog_incarnation)?;
+        revision(self.catalog_revision)?;
+        if self.namespaces.len() > MAX_LIST_RECORDS || self.tables.len() > MAX_LIST_RECORDS {
+            return Err(CodecError::Bounds);
+        }
+        for namespace in &self.namespaces {
+            namespace.validate()?;
+            if namespace.catalog != self.catalog || namespace.tenant.is_empty() {
+                return Err(CodecError::Inconsistent);
+            }
+        }
+        for table in &self.tables {
+            table.validate()?;
+            if table.catalog != self.catalog || table.tenant.is_empty() {
+                return Err(CodecError::Inconsistent);
+            }
+        }
+        if self
+            .namespaces
+            .windows(2)
+            .any(|w| w[0].namespace.as_bytes() >= w[1].namespace.as_bytes())
+        {
+            return Err(CodecError::NonCanonical);
+        }
+        if self.tables.windows(2).any(|w| {
+            (w[0].namespace.as_bytes(), w[0].table.as_bytes())
+                >= (w[1].namespace.as_bytes(), w[1].table.as_bytes())
+        }) {
+            return Err(CodecError::NonCanonical);
+        }
+        Ok(())
+    }
+}
+
+/// Bounded outcome of one managed catalog action. Only the small binding and
+/// current/previous pointer are recorded; no native metadata bytes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManagedIcebergCatalogOutcome {
+    pub action: u8,
+    pub catalog: String,
+    pub namespace: String,
+    pub table: String,
+    pub table_uuid: [u8; 16],
+    pub namespace_revision: u64,
+    pub head_revision: u64,
+    pub metadata_location: String,
+}
+
+impl ManagedIcebergCatalogOutcome {
+    fn validate(&self) -> Result<(), CodecError> {
+        require_name(&self.catalog)?;
+        require_name(&self.namespace)?;
+        revision(self.namespace_revision)?;
+        match self.action {
+            1..=3 => {
+                if !self.table.is_empty()
+                    || self.table_uuid != [0; 16]
+                    || self.head_revision != 0
+                    || !self.metadata_location.is_empty()
+                {
+                    return Err(CodecError::Inconsistent);
+                }
+            }
+            4..=6 => {
+                require_name(&self.table)?;
+                uuid_bytes(self.table_uuid)?;
+                revision(self.head_revision)?;
+                require_location(&self.metadata_location)?;
+            }
+            7 => {
+                require_name(&self.table)?;
+                uuid_bytes(self.table_uuid)?;
+                revision(self.head_revision)?;
+                if !self.metadata_location.is_empty() {
+                    return Err(CodecError::Bounds);
+                }
+            }
+            _ => return Err(CodecError::Kind),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn append(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.validate()?;
+        out.push(self.action);
+        framed(out, self.catalog.as_bytes())?;
+        framed(out, self.namespace.as_bytes())?;
+        if self.table.is_empty() {
+            out.push(0);
+        } else {
+            out.push(1);
+            framed(out, self.table.as_bytes())?;
+        }
+        out.extend(self.table_uuid);
+        out.extend(self.namespace_revision.to_be_bytes());
+        out.extend(self.head_revision.to_be_bytes());
+        match self.metadata_location.is_empty() {
+            true => out.push(0),
+            false => {
+                out.push(1);
+                framed(out, self.metadata_location.as_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        let action = r.u8()?;
+        let catalog = read_name(r)?;
+        let namespace = read_name(r)?;
+        let table = match r.u8()? {
+            0 => String::new(),
+            1 => read_name(r)?,
+            _ => return Err(CodecError::NonCanonical),
+        };
+        let table_uuid: [u8; 16] = r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?;
+        let namespace_revision = r.u64()?;
+        let head_revision = r.u64()?;
+        let metadata_location = match r.u8()? {
+            0 => String::new(),
+            1 => read_location(r)?,
+            _ => return Err(CodecError::NonCanonical),
+        };
+        let value = Self {
+            action,
+            catalog,
+            namespace,
+            table,
+            table_uuid,
+            namespace_revision,
+            head_revision,
+            metadata_location,
+        };
+        value.validate()?;
+        Ok(value)
+    }
+}

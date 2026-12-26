@@ -261,6 +261,19 @@ result to the task-bound `WriteDescriptor` constructor. Unknown codes fail
 before the connector opens a sink. Java declaration order does not affect the
 mapping. Connector writes bind to the output handle allocated for the task.
 
+### Multipart receipt pages
+
+For each nonempty page returned by the Worker, the Native journal resolves
+the Java `PartReceipt` accessors for number, size and ETag once. The first
+receipt's class stays in the call's local JNI frame. Each later receipt must
+match that class before the journal invokes the accessors. Empty pages need
+no lookup. A missing receipt, a type mismatch or a Java exception fails the
+page without returning a partial manifest.
+
+Count these lookups separately from network traffic. Each page still calls
+the original Worker control once. The change preserves the durable START and
+ACK exchanges, any lost-reply checks, and independent object readback.
+
 ### 3.8 Canonical four-layer execution boundary
 
 The single-path kernel decision assigns one responsibility to each layer:

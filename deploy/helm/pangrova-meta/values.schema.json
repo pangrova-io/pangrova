@@ -1,0 +1,323 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "allowSingleVoter",
+    "candidateOnly",
+    "clients",
+    "dns",
+    "image",
+    "operatorSignerSha256Hex",
+    "probeReady",
+    "provider",
+    "providerCallback",
+    "resources",
+    "rootPeers",
+    "storage",
+    "terminationGracePeriodSeconds",
+    "voters"
+  ],
+  "properties": {
+    "candidateOnly": {
+      "type": "boolean"
+    },
+    "image": {
+      "type": "string"
+    },
+    "allowSingleVoter": {
+      "type": "boolean"
+    },
+    "operatorSignerSha256Hex": {
+      "type": "string"
+    },
+    "voters": {
+      "type": "array",
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "secretName",
+          "mode"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 12
+          },
+          "secretName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "profile": {
+            "enum": [
+              "root",
+              "remote"
+            ]
+          },
+          "mode": {
+            "enum": [
+              "serve",
+              "fresh-root",
+              "resume-root",
+              "root-recover",
+              "fresh-target",
+              "resume-target"
+            ]
+          },
+          "bootstrapManifestSecret": {
+            "type": "string",
+            "minLength": 1
+          },
+          "bootstrapGenesisSecret": {
+            "type": "string",
+            "minLength": 1
+          },
+          "bootstrapTargetSecret": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probeTlsServerName": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$"
+          },
+          "probeServerLeafSha256Hex": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
+    "provider": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cidrs",
+        "port"
+      ],
+      "properties": {
+        "cidrs": {
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "string"
+          }
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        }
+      }
+    },
+    "rootPeers": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cidrs",
+        "port"
+      ],
+      "properties": {
+        "cidrs": {
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "string"
+          }
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        }
+      }
+    },
+    "dns": {
+      "$ref": "#/definitions/selector"
+    },
+    "providerCallback": {
+      "$ref": "#/definitions/selector"
+    },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requests",
+        "limits"
+      ],
+      "properties": {
+        "requests": {
+          "$ref": "#/definitions/resources"
+        },
+        "limits": {
+          "$ref": "#/definitions/resources"
+        }
+      }
+    },
+    "storage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "size",
+        "storageClassName"
+      ],
+      "properties": {
+        "size": {
+          "type": "string",
+          "minLength": 1
+        },
+        "storageClassName": {
+          "type": "string"
+        }
+      }
+    },
+    "terminationGracePeriodSeconds": {
+      "type": "integer",
+      "minimum": 60,
+      "maximum": 3600
+    },
+    "probeReady": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "timeoutMs"
+      ],
+      "properties": {
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000
+        },
+        "root": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "clusterHex",
+            "groupHex",
+            "scopeIdHex",
+            "ownerEpoch",
+            "directoryRevision",
+            "authorityEpoch",
+            "caPem",
+            "clientCertificatePem",
+            "clientPrivateKeyPem"
+          ],
+          "properties": {
+            "clusterHex": {
+              "type": "string",
+              "pattern": "^([0-9a-f]{2})+$",
+              "minLength": 2,
+              "maxLength": 256
+            },
+            "groupHex": {
+              "type": "string",
+              "pattern": "^([0-9a-f]{2})+$",
+              "minLength": 2,
+              "maxLength": 256
+            },
+            "scopeIdHex": {
+              "type": "string",
+              "const": "73797374656d2f726f6f742d6469726563746f72792f7631"
+            },
+            "ownerEpoch": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "directoryRevision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "authorityEpoch": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "caPem": {
+              "type": "string",
+              "const": "/pangrova-meta-input/user-ca.pem"
+            },
+            "clientCertificatePem": {
+              "type": "string",
+              "const": "/pangrova-meta-input/probe-cert.pem"
+            },
+            "clientPrivateKeyPem": {
+              "type": "string",
+              "const": "/pangrova-meta-input/probe-key.pem"
+            }
+          }
+        }
+      }
+    },
+    "clients": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "namespace",
+          "podLabels"
+        ],
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 63,
+            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+          },
+          "podLabels": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "selector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "namespace",
+        "podLabels"
+      ],
+      "properties": {
+        "namespace": {
+          "type": "string"
+        },
+        "podLabels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cpu",
+        "memory"
+      ],
+      "properties": {
+        "cpu": {
+          "type": "string",
+          "minLength": 1
+        },
+        "memory": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

@@ -59,6 +59,17 @@ public class IcebergPageSourceProvider implements ConnectorPageSourceProvider {
             ConnectorTableHandle table,
             List<ColumnHandle> columns,
             DynamicFilter dynamicFilter) {
+        return IcebergCatalogSessionScope.withCatalog(catalog, session,
+                () -> createPageSourceScoped(transaction, session, split, table, columns, dynamicFilter));
+    }
+
+    private ConnectorPageSource createPageSourceScoped(
+            ConnectorTransactionHandle transaction,
+            ConnectorSession session,
+            ConnectorSplit split,
+            ConnectorTableHandle table,
+            List<ColumnHandle> columns,
+            DynamicFilter dynamicFilter) {
         IcebergSplit icebergSplit = (IcebergSplit) split;
         if ("AVRO".equalsIgnoreCase(icebergSplit.fileFormat())) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,

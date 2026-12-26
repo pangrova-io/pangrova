@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
@@ -12,6 +13,8 @@ import org.pangrova.protocol.v2.OriginalArrowInputTaskIssuance;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskRequest;
+
+import java.util.List;
 
 /**
  * Private original-input task plan using the same attempt binding as ordinary
@@ -26,6 +29,42 @@ public final class OriginalArrowInputTaskPlan {
     private static final long MAX_OBJECT_BYTES = 64 * MIB - 64 * 1024;
 
     private OriginalArrowInputTaskPlan() {}
+
+    /** Planner identity shared by the original input task, its registration and winner selection. */
+    @Internal
+    public record Partition(int stage, int partition) implements Comparable<Partition> {
+        public static final int MAX_COUNT = 256;
+
+        public Partition {
+            if (stage < 0 || partition < 0) {
+                throw new IllegalArgumentException("Original source task partition must be non-negative");
+            }
+        }
+
+        public static Partition from(TaskAttemptId attempt) {
+            return new Partition(attempt.getStageId(), attempt.getPartitionId());
+        }
+
+        @Override
+        public int compareTo(Partition other) {
+            int byStage = Integer.compare(stage, other.stage);
+            return byStage != 0 ? byStage : Integer.compare(partition, other.partition);
+        }
+
+        /** Validate the selected order without sorting or discarding duplicate identities. */
+        public static void requireRoster(List<Partition> roster) {
+            if (roster.isEmpty() || roster.size() > MAX_COUNT) {
+                throw new IllegalArgumentException("Original source task requires its exact partition roster");
+            }
+            Partition previous = null;
+            for (Partition current : roster) {
+                if (current == null || previous != null && previous.compareTo(current) >= 0) {
+                    throw new IllegalArgumentException("Original source task partitions must be sorted and unique");
+                }
+                previous = current;
+            }
+        }
+    }
 
     /** Bind fixed slots to the exact task after the original execution owner has issued it. */
     public static TaskRequest bind(TaskRequest request, OriginalArrowInputAllocation allocation,

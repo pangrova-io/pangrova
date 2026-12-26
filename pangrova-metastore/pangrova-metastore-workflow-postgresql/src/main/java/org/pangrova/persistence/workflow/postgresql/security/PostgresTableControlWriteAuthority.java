@@ -8,6 +8,7 @@ import java.util.Set;
 import java.util.UUID;
 
 import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore;
+import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
 import org.pangrova.persistence.table.postgresql.policy.PostgresTablePolicyRepository;
 import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader;
 import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentGrantReader;
@@ -64,7 +65,9 @@ public final class PostgresTableControlWriteAuthority implements TableControlWri
                 () -> projections.projectRows(tableId, table.catalog(), table.schema(), table.table(),
                         JdbcRowPolicyStore.listForCurrentTable(connection, table.catalog(), table.schema(),
                                 table.table(), tableId)),
-                masks -> projections.projectColumns(tableId, table.catalog(), table.schema(), table.table(), masks,
+                () -> projections.projectColumns(tableId, table.catalog(), table.schema(), table.table(),
+                        JdbcColumnMaskStore.listForCurrentTable(connection, tableId, table.catalog(),
+                                table.schema(), table.table(), permission.columns()),
                         tableId == null ? List.of() : PostgresTablePolicyRepository.list(connection, tableId)));
     }
 }

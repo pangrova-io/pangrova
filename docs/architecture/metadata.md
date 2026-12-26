@@ -16,6 +16,948 @@ Federation factory providers implement `org.pangrova.metadata.api.catalog.Federa
 
 > **Summary.** Unified metadata ownership, catalog federation, tiered metadata caching, and schema evolution.
 
+## MetaServer ownership and request processing
+
+The Rust workspace builds one `meta-server` executable. Its host selects the
+configured stores, binds the listeners and supplies the live group owners, TLS
+material, trusted clock and admission limits. The workspace separates these
+responsibilities.
+
+| Component | Responsibilities |
+| --- | --- |
+| `meta-common` | Fixed-width SHA-256 values, hashing the supplied bytes and lowercase hexadecimal encoding |
+| `meta-protocol` | Generated v1 messages, canonical encodings, typed intents and model invariants |
+| `meta-storage` | RocksDB durability, snapshots, bounded atomic batches and physical read views |
+| `meta-state-machine` | Deterministic application of committed operations and domain state validation |
+| `meta-raft` | Replication, leadership, ReadIndex barriers, pinned views and trusted read deadlines |
+| `meta-service` | Peer and user gRPC bindings, TLS identity, per-method resource limits and error mapping |
+| `meta-server` | Configuration, physical ownership, bootstrap, recovery orchestration and shutdown |
+
+The host hands recovered groups to `meta-service`. Each service builds its
+own transport through `into_server()` and applies its wire limits before
+decoding a request. The host owns listener capacity and shutdown order.
+Only the reverse backup authority stays available during maintenance drain.
+RPC handlers reach metadata through typed operations on
+`meta_raft::node::RunningGroup`.
+The service depends on `meta-protocol` and `meta-raft`. It has no direct
+dependency on RocksDB, `meta-storage` or `meta-state-machine`.
+
+Within `meta-raft`, `node` owns group lifecycle, peer ingress and the
+proposal queue. `log_store` implements the OpenRaft log reader and writer.
+It persists votes and commit markers, checks log ordering and bounds
+purging by the durable recovery floor. `replica::RaftReplica` implements
+`openraft::storage::RaftStateMachine`. It serializes application with
+snapshot installation, tracks the applied position and establishes linearizable reads.
+The log and replica share a physical group. Only `meta-storage` opens
+RocksDB and manages WAL files, atomic batches and snapshot artifacts.
+The replica's private local reader supplies startup, admission and retention
+facts. Client reads still require a quorum barrier.
+
+The host exposes local and remote root authorities through
+`meta_server::authority`. The local implementation reads the committed root
+on this host. The remote implementation obtains a directory witness from a
+root service. Both authorize opening a local group separately from resolving
+a peer address. A pending bootstrap roster grants no right to open an active
+group.
+
+Protocol, storage, state-machine, Raft and the operator command line share
+the private `meta-common` library. Each caller chooses the bytes and enforces its own
+limits. Version tags, domain prefixes, field ordering, streaming and the
+names of immutable files remain with their existing owners. The gRPC
+decoder checks that a supplied SHA-256 value has exactly 32 bytes and
+preserves it verbatim.
+
+The `meta-state-machine` crate groups committed transitions by capability.
+For example, `root/actor.rs` changes actor enrollment,
+`root/admin.rs` verifies the current administrator and
+`scope/recovery/roster.rs` selects recovery grants. The shared
+`preimage` module checks required records and revision bounds on the
+selected view. These checks do not confer an administrator role.
+
+Committed apply uses deterministic capacity derived from the committed root
+genesis or target bootstrap body and protocol bounds (`meta_state_machine::CommittedCapacity`).
+Local apply, snapshot and entry limits are validated once at group claim or
+startup and are not passed into the committed `stage` dispatchers, so every
+voter derives the same response and state from the same committed log; a
+replica whose local limits cannot cover the committed capacity fails before it
+serves. Deterministic command-validation failures produce typed rejection
+results; only corrupted selected state or internal invariant failures are
+classified as `ApplyError::Corrupt`/`Internal` and quarantine the group.
+Managed-format and native proof-policy intents that have no wired producer yet
+are rejected deterministically as `SourceAuthorityRejection::Unsupported`.
+
+Operator configuration separates peer, user and backup-admin TLS identities by
+the SHA-256 of each parsed certificate leaf and by private key material rather
+than by raw PEM bytes, so a re-encoded copy of the same certificate cannot pass
+as a distinct identity. `meta-server` parses all fourteen operational modes
+through one typed command parser with `--help`, keeping the existing stdout
+hex and JSON contracts. `MetaBackupProviderService` is the reverse
+backup-provider SPI: the Rust server is its client and the Java
+`pangrova-server-meta-backup-provider` module holds the production provider
+implementation; the Rust server never hosts that service itself.
+
+Raft dispatches ordinary commands through `meta_state_machine::stage`.
+The state machine also owns execution lease decisions. Its private
+`execution` module checks the selected owner index, read windows and
+physical work status before replacing an expired owner. It plans bulk
+renewal and yield against the complete selected roster. A capacity rejection
+does not update a subset of leases. The protocol owns canonical intent
+validation, receipts and the window proof shared with snapshot verification.
+
+Genesis and target bootstrap require the membership position held by
+the Raft replica. Worker authorization precedes receipt lookup. A
+replayed receipt must match the original identity, deadline and worker
+pool. Only a new operation proceeds to the live recovery horizon check
+and stages changes in the caller's atomic batch. Task window writes use
+the same dispatcher. A read can select a window without gaining a
+separate write path.
+
+Within `meta-protocol`, `source::acl` defines access records and
+`source::publication` defines the request and receipt. The host loads
+configuration through `config::input`. The service authenticates the
+caller and admits a bounded request before the Raft owner selects a
+read view or proposes a change. For example, the host registers
+`meta_service::query::QueryJournalService`. The service calls the group
+API. The replica selects committed journal records behind its read barrier. The storage group owns the pinned
+view and its WAL manifest. A snapshot artifact is opened and verified
+separately from the group's active data.
+
+Archive access is scoped to the operation. Peer listeners receive
+snapshot installation and recovery capabilities. Live groups receive
+recovery and cold receipt admission capabilities. These interfaces
+share one provider I/O budget. Every operation still has to establish
+current authority for its selected identity, log position and deadline.
+
+An outgoing Raft channel is bound to one resolved member and its pinned
+server certificate. Reuse requires the same committed endpoint. Each call
+checks both TLS chains at dispatch and again with the current route before
+accepting the reply. Snapshot headers and chunks also check the connection
+when leaving the bounded send queue. An expired certificate ends that
+transfer and retires only its own connection. Certificate verification is
+reused only for the same immutable client identity and roots, the exact
+server handshake and the same whole-second WebPKI timestamp. Every new
+certificate presentation requires verification, even for the same leaf.
+These checks issue no additional directory requests.
+
+The receiving voter checks the sender's certificate against the claimed
+member and the current membership revision before dispatch. A mismatched
+identity or stale route returns gRPC status `PERMISSION_DENIED`. An authenticated
+candidate with an older term receives a negative vote and the voter's
+current vote and last log ID. Pre-voting leaves the durable vote unchanged.
+A heartbeat with the exact committed predecessor acknowledges that log
+position. A second header in a snapshot stream aborts the transfer with
+gRPC status `INVALID_ARGUMENT` and leaves the selected snapshot unchanged.
+
+For `WorkerRegistryService.GetWorker`, the Root directory selects the authenticated certificate's
+role and enrollment on the same committed view. A Worker can read only
+its own ID and cannot supply an expected fence or a minimum applied log
+position. A Coordinator still needs a live registry credential and lease.
+Both paths authorize again after reading the Worker. Membership, route,
+process and recovery checks apply to the original view and its recheck.
+No role or permission is cached between calls.
+
+A Worker registration has separate limits for metadata (1 MiB) and the
+capability inventory (3 MiB). The decoder checks the remaining
+metadata allowance before allocating the rack identifier and each locality
+entry. It checks the entire metadata budget before copying the inventory.
+A lease-only
+renewal retains the exact charge for the static registration and its lease
+record. The registration digest, enrollment epoch and original command
+binding still have to match.
+
+Worker point and Watch reads use the scope, clock floor, generation and
+applied revision from their pinned Raft view. A paginated list owns a
+separate snapshot and validates it independently. Each new page rechecks
+the original Coordinator membership and the owner of the pinned revision.
+Cancellation during a page, failed validation or renewal of the original
+lease closes the cursor. Start a new list to obtain a complete revision.
+A failed page cannot be skipped by resuming the same cursor.
+
+The registry service groups Worker membership, telemetry and paged reads
+with the Coordinator membership and catalog baseline handlers. Both
+use the same read position encoding. The host supplies one cursor seal
+for the listener. Each consumer still verifies its own operation, actor and
+deadline. Worker point reads, list pages and Watch batches carry the latest
+authorization time and the shortened read deadline through response assembly.
+The service rechecks both before publishing a result or retaining the
+next list token. The catalog baseline, invalidation and configuration
+policy handlers also retain the final Coordinator authorization through
+response assembly. Both registries clear retained continuations when a
+trusted clock sample is unavailable or invalid. A clock fault prevents
+publication.
+
+The Source stage protocol owns the bounded object inventory, transfer slots,
+worker qualifications, independent observations and persisted state. Its
+transition checks and the task frame codec use the `capability-ingress`
+feature. The state machine enables that feature for admission. A protocol
+build without ingress can still read stage records without compiling the
+generated task request types. Admission bounds the request, seal and write
+binding, then decodes each frame and compares its canonical bytes once.
+The verified messages borrow their original input for the rest of that
+selection. The state machine still checks current authority, expiry and
+the exact object version, byte length and digest on each issue.
+
+The protocol codec stores signed epoch seconds and nanoseconds exactly.
+Operations requiring microsecond alignment reject finer values without
+rounding. Duration arithmetic checks both the carry into the next second
+and the timestamp range. The Raft read path samples the host's trusted clock
+at the read barrier and again before publication. A clock failure or regression
+makes the result unavailable. Expiry at the publication boundary denies access.
+
+Meta v1 transport uses bounded standard protobuf decoding: generated messages
+accept unknown fields and arbitrary field order, so additive schema evolution
+and Java/Prost oneof layouts interoperate without re-encoding equality. The
+shared wire-size bound still rejects oversized frames, and malformed protobuf
+frames are rejected before any handler. Canonical bytes remain enforced only
+at signed or persisted intent boundaries: the canonical intent codecs, signed
+manifests and refreshes, receipt bindings and stored canonical frames validate
+the exact bytes required by their domain contract (for example, a second
+ordering, duplicate member or unknown field inside an original canonical body
+still fails validation).
+
+Root group administration uses a single signed intent for provisioning or
+refresh and exact receipt resolution. The host owns file and TLS handling.
+The Rust group client and service map the three existing RPCs to the
+protocol model. The Java client exposes `RootGroupProvisionClient` for the same
+three RPCs, binding the canonical intent bytes to the selected root route,
+administrator certificate and receipt/status expectations. The Raft owner
+verifies the current administrator and selected root view before admitting an
+operation. A single ReadIndex
+selection retains the verified genesis marker, membership and the original
+descriptor bytes including their committed revision. The same selection
+checks that retention was released within the applied log. Refresh checks bind both
+the original manifest and the previous authorization at admission and
+again on apply. A known receipt must match the operation, creation position
+and signed commitment. Current group status is a separate linearizable read.
+
+Before activation, a provisioning witness permits bootstrap only. An
+active non-root group needs a matching qualified witness. Its descriptor's
+record revision must be at least the activation index and no later than
+the selected root applied index. The descriptor digest alone does not
+bind that revision. Directory lookup, group status and snapshot validation
+check the record against those bounds. A bootstrap acknowledgement binds
+the original creation and membership log IDs to the selected replica and
+its process. Activation ends access to the pending placement.
+See [non-root group operations](../deployment/meta-server-bare-metal.md#provision-or-refresh-a-non-root-group).
+
+The root administrator can read a snapshot role or a specific voter's grant
+through the Java client's `readRoleSlot` and `readGrantSlot` methods. Each
+call supplies an explicit pending scope attempt, floor advance attempt or
+expectation of no pending work. One authenticated read returns the current,
+pending and ordinary versions at the same applied position. The selected
+placement includes the live storage generation. Historical grants retain
+their original generation for comparison and cannot authorize a replacement
+replica. An empty slot describes only this observed position. It cannot
+establish that a previous proposal will never commit.
+
+A Worker point lookup and the start of a list use the activation version
+from the same route check that verified the scope and its committed clock.
+During a list, the first member selects the root and registry authority
+epochs for that pinned view. Every member still needs its own permanent
+process identity, enrollment, lease and lifecycle checks. The server checks
+the list owner again at page boundaries and reads fresh epochs for a new view.
+
+For a live Worker registry, execution owner or source publication scope,
+`readScopedArchiveRoleSlot` requests the activation witness and digest of
+the entire retention policy record at the same applied position. The v1
+`RootRecoveryControlService.ReadRootSnapshotSlot` request sets `include_archive_selection` to true
+only for an explicit role selection. An ordinary read omits the field.
+The service rejects explicit false and selection on a grant. The client
+rejects a missing or unsolicited pair, including a response from an older
+server that ignored the request.
+
+For a snapshot role or grant mutation, the leader checks the administrator,
+permanent process, archive state and target activation at one ReadIndex.
+An invalid issuing identity cannot use the target check to discover a stale
+route. Only explicit recovery and floor-advance operations may select a
+provisioning target. Apply rechecks current authority and the expected
+preimages before writing.
+
+The root administrator can pass that selection to `issueScopedArchiveRole`
+alongside the current anchor, target and expiry. The write compares the
+ordinary record, live witness and policy before committing. The current and
+pending recovery versions stay independent. If the result is unknown, read
+the slot and reconcile the original attempt before acting. An empty
+observation cannot settle an unknown write.
+
+The source publication path owns a single atomic transition in
+`meta-state-machine::source`. The protocol defines the stable intent,
+canonical encodings and receipt values. Selection pins one generation and
+records the exact preimages used by authorization, including absent keys.
+The write, task, session and catalog planners check current authority before
+receipt admission. A replay returns the original outcome without starting
+external work. For a new operation the state machine checks recovery coverage
+where required and stages all changes, quota deltas, watch records and the
+receipt in the same storage batch. A storage fault aborts the operation.
+
+Managed Iceberg catalog writes, file space changes and storage profile
+changes require a Ready Coordinator with current enrollment, a matching
+credential and a live lease. The state machine checks this evidence before
+receipt replay and again when applying a new change. Draining and retired
+Coordinators cannot submit these changes or recover their receipts.
+Existing execution reads have their own lifecycle rules.
+
+The earlier of the request deadline and the exclusive lease expiry limits
+proposal queueing and publication. A cold receipt lookup selects authority
+again and shortens its budget if the current lease ends sooner. A clock
+rollback before dispatch stops the proposal. If a submitted change loses
+authorization before its reply can be sent, its outcome remains unknown.
+Resolve the original operation under current authority before retrying.
+
+For example, an execution request enters `meta-service::execution`. The shared
+codec validates required fields, route epochs and timestamps. Transport identity
+comes from the verified TLS connection. The service selects an owned group and
+passes one ordinary request deadline through the consistency and authorization
+checks. The local limit is five seconds. The caller's earlier deadline wins.
+Catalog bootstrap and recovery retain their explicit budgets. A failed or
+noncanonical trusted clock makes the ordinary operation unavailable.
+
+A Worker execution proof uses one pinned state view. When the caller's role
+registry is the exact root or target scope already selected, that selection
+also supplies its route and lifecycle. A different registry still requires
+its own lookup. The service checks the original request budget, lease and
+proof expiry again after bounding the encoded reply and before publishing it.
+
+Execution ownership and Worker task proofs share an execution service while
+retaining different authorization rules and message limits. Missing state at
+an observed revision, rejected requests and unavailable authority are distinct.
+A failed response after dispatch cannot establish that a mutation did not commit.
+
+User-facing Meta services report business availability and rejection in-band
+through typed `oneof` results (`WorkerUnavailable`, `CurrentAnchorUnavailable`,
+`RootRecoveryUnavailable`, `SourceAuthorityUnavailable`,
+`TaskWindowUnavailable` and the per-domain rejected messages) whose reasons use
+generated proto enums. The gRPC status boundary is reserved for transport and
+protocol failures: mutual TLS chain extraction (`UNAUTHENTICATED`), malformed or
+oversized frames (`INVALID_ARGUMENT`/`RESOURCE_EXHAUSTED`), explicit per-service
+admission limits (`RESOURCE_EXHAUSTED`), reverse backup authority and the
+peer-listener surface. An in-band `unavailable` on a mutation does not prove
+that the mutation was not submitted; clients resolve the original operation
+under a fresh status deadline, and only an explicit typed rejection establishes
+a definite non-commit. Java clients validate generated reason enums with
+exhaustive switches and reject `UNRECOGNIZED` values instead of relying on
+numeric ranges.
+
+Query journal frame reads select the accepted record and its optional
+terminal event on one pinned view. The issuer and object provider each
+require their own current authorization. The provider must match that
+same accepted record, including the terminal reference when present.
+Claim redemption uses the original time sample for both the caller deadline
+and the sealed claim lifetime, then checks again after selecting and
+encoding the frames. A later request starts a fresh authorized selection.
+
+For a journal mutation the leader checks the selected member, execution
+owner and applicable query admission deadlines at dispatch. The replicated
+command carries that observation without changing the signed intent.
+A receipt from the live log or the archive requires valid authorization at
+delivery. An expired grant after a commit cannot turn the outcome into a
+definite refusal. Only an original START authorizes physical work. An ACK
+can preserve the original starter's known object version after foreground
+ownership ends. Receipt lookup uses its own status deadline and cannot
+issue another START. A conflict with a retained terminal event expires no
+later than the event's replay window.
+
+A Java Coordinator membership session can poll the catalog journal without
+suspending query admission on a verified empty interval. A changed interval
+closes local admission before waiting for any concurrent renewal. Renewal
+alone cannot restore it. A failed poll also closes admission for the same
+installation. After applying changes, the caller commits the verified
+interval or installs a complete baseline. A lost acknowledgement is resolved
+with the original request.
+
+Meta clients compare applied positions within one Raft group. Term, node
+ID and index must all be present. At an equal index the full log ID must
+match. At a higher index the term and node pair may not move backwards.
+All three fields use unsigned comparison.
+
+The Raft read path checks a quorum barrier and the local applied log before
+opening a domain observation. Coordinator reads bind the before and after
+checks to the same certificate, actor registration and live lease. For a
+Worker point lookup, a clock rollback after the final authorization invalidates
+the result. A permanent Worker identity is useful for fencing a revoked
+process. Its identity alone never confers access.
+
+A soft telemetry sample cannot extend a Worker lease. Publication checks
+the current authorization deadline after acquiring the sample lock. After
+a renewal the same sample still expires at its original lease boundary.
+A fresh sample under the renewed lease can replace it. A delayed report from
+an earlier process cannot overwrite the current sample. Within a group,
+the applied log position, lease revision and process fence must not regress.
+On a group transfer, both the ownership epoch and the root directory
+revision must advance. Log positions from different groups are independent.
+
+The task-window state machine validates the root, slot identities and revision
+bounds for reads, writes and snapshot verification. Snapshot validation checks
+each window's complete slot set once. It also verifies that every stored slot
+has a corresponding root and that the total matches the expected slot count.
+
+New task-window actions require the authenticated Coordinator ID and process
+incarnation to match the execution owner. A second Ready Coordinator cannot
+act by copying the current fence. An execution that has never been acquired
+produces a stale-owner rejection. A missing anchor with a surviving matching
+owner index or window root is a storage inconsistency.
+
+The Rust MetaServer also owns the V17 S28 bounded TaskWindow runtime for
+execution-scoped task issuance and recovery. A TaskWindow binds one exact
+execution/window identity, the current per-scope ExecutionAnchor owner fence,
+the execution scope fence (`owner_epoch` and `authority_epoch`), an immutable
+roster root covering the plan/split/task roster and expected participants, a
+finite quota envelope (reserved credits, slot count and scope fence) charged to
+the existing execution budget, and an expiry. Only the bounded window root,
+slot outcomes, coverage bitmap/frontier and immutable manifest references are
+stored in Raft; complete plans, canonical task reports, output fragments and
+evidence remain in immutable data frames or manifests. The registered
+typed TaskWindow RPC service exposes Open, Reserve, Dispatch, Complete, Cancel and
+Replace transitions over mTLS with per-method pre-decode bounds, ReadDeadline,
+try-acquire admission, idempotent receipt replay/resolve and no generic KV
+surface.
+
+A window covers between one and 64 slots. Completion requires exactly the
+declared slots. Empty windows, excess coverage bits and out-of-range widths
+cannot signal completion. Each slot retains at most four attempts. Replacing
+an attempt does not release its credits until the original work is drained.
+For a new transition, the execution anchor, its owner index and the issued
+token high-water mark must still match the selected values at commit.
+An operation cannot precede the anchor acquisition time. A known receipt
+remains replayable under its own conditions after the anchor expires.
+Draining an expired attempt still requires its original custody evidence.
+
+The Rust contract groups identity, coverage, attempt history, persisted rows
+and command validation by responsibility. The client supplies the execution
+intent. MetaServer checks the owner, budget, transition and replay conditions
+on the authoritative state.
+
+Execution ownership reads, mutation receipts and resolution responses keep
+the final authorization through response assembly, including a missing
+result and a receipt recovered from the archive. A committed write whose
+reply can no longer be authorized remains unresolved for the caller.
+The client can resolve it using the original operation ID and intent.
+A current execution anchor must also remain live at publication. The
+same clock sample checks the request deadline, the Coordinator lease and
+the anchor expiry, in that order. Worker telemetry uses the same final
+authorization check for observations, missing members and missing samples.
+
+Execution owner and task window proposals share the same queueing rule.
+The earlier of the caller's deadline, the signed operation deadline and
+the current authorization expiry bounds the wait for the proposal gate.
+Before handing the proposal to Raft, the server checks the deadline and
+rejects a clock rollback. It keeps the original command and receipt identity.
+The server records its last checked dispatch time in the replicated command.
+Each voter checks the execution anchor and window against that time, even
+if the proposal waited while the signed request and Coordinator lease were
+both valid. The operation ID, canonical intent and archive proof stay
+unchanged. Once dispatched, a missing reply still requires resolution.
+
+When the Java Coordinator uses MetaServer for execution ownership, an
+unresolved acquisition must be checked against its original receipt.
+The current owner record alone cannot establish that the caller received
+the grant. A late grant cannot authorize dispatch. A confirmed fresh grant
+that was never delivered can be yielded after matching the renewed roster
+and the current version. A replacement or a claimed expired execution can
+still have outstanding work. Neither lease expiry nor yielding the lease
+proves that physical work has stopped.
+
+Task windows use the execution owner's validated root and trusted clock.
+They have an independent admission limit. Before publishing an observation,
+receipt or missing result, the service rechecks the original wall and
+monotonic time budget for that RPC along with the latest Coordinator
+authorization. A cold receipt lookup keeps the earlier archive deadline
+and the clock samples collected while fetching evidence. If authorization
+expires while preparing a committed reply, an unavailable response leaves
+the submission outcome unknown. Resolution can look up an earlier
+operation after its deadline under a new status deadline. A timeout
+cannot establish that an operation is missing.
+
+For an external write that was reserved and never dispatched, the Java
+Coordinator can use `ExecutionOwnerClient.taskWindows()` on its existing
+authenticated channel. `prepare` reads the window once and matches the
+execution owner, scope, roster digest, slot, task and attempt against the
+original reservation. Every visible attempt must identify its credit
+release state. Unreleased visible attempts set a lower bound on credits
+used because prior attempts can retain credits and costs can exceed one.
+A missing, changed or unavailable reservation yields no submission handle.
+An eligible replacement shares the same deadline
+with the read. If dispatch wins the race, MetaServer rejects replacement
+of that external write when it applies the command. A different slot can
+finish a range covering this slot between selection and commit. Its coverage
+may appear in the committed receipt. That receipt proves supersession only.
+Dispatch requires a separate current authorization.
+
+Preserve `Replacement.original()` before the single `submit()` call.
+After a lost reply, use `resolve` with that exact request and a fresh
+status deadline. A missing receipt leaves the outcome uncertain. Neither
+a status read nor an expired window proves worker drain or releases credit.
+
+Confirmed coverage is the strict contiguous prefix from roster index 0;
+out-of-order and partial completions are accepted, duplicates and overlapping
+conflicts are rejected, and the root is complete only when the whole expected
+roster is confirmed. A maximum window ID, completion count or latest receipt
+never proves a missing prior completion. Unknown external writes remain
+UNKNOWN and are never treated as complete or blindly retried. Replacement is
+limited to a never-dispatched attempt or a task whose declared sink contract is
+explicitly pure/idempotent, with a new attempt id and explicit supersession.
+Quota and slot capacity are released from the execution budget only after
+proven worker drain or terminal custody; expiry, TTL, maximum counts and
+restart never release custody. Cancelling a superseded dispatched attempt
+preserves the newer replacement attempt and requires a proven drain before
+releasing the superseded attempt's hold. Scope budgets are immutable,
+root-provisioned policies: an invalid, overflowing or locally unrepresentable
+budget is rejected as a typed capacity/authority outcome without committing a
+partial scope or quarantining the applied state machine. The runtime is
+qualified by protocol, state machine, snapshot/restart and live
+production-listener tests, including coordinator replacement with an unchanged
+scope fence and a real mounted TaskWindow RPC service. A single-host
+three-voter production-runtime qualification exercises scope budget
+creation/replay/conflict, concurrent reservation capacity, cross-scope
+isolation, stale fences, leader failover with quorum loss/denial, and restart
+durability of committed occupancy; it does not substitute for cross-host failure-domain qualification.
+
+The Java client and the backup provider share the bounded message
+boundary in `org.pangrova.metastore.client.codec`. The transport codec
+enforces the configured frame size and decodes standard protobuf messages
+(unknown fields and arbitrary field order are tolerated); canonical byte
+equality remains enforced by the domain intent, receipt and stored-frame
+codecs. The client owns the authenticated channel and checks the remaining
+call budget before dispatch and again on return. `MetaClientConfig` accepts
+an explicit `tlsServerName` separate from the dial hostname, so a resolved
+address or NAT endpoint is dialed while TLS authority/SNI verification still
+uses the selected DNS name and the exact leaf pin remains mandatory. Encoding
+and decoding never start another RPC.
+
+In the Java client, `MetaWireCodec` encodes the exact directory route and
+converts timestamps shared by the generated RPCs. Route epochs and revisions
+retain their unsigned 64-bit representation. Both timestamp fields are
+required. The nanosecond fraction must be between 0 and 999,999,999. Each
+operation selects its own precision and deadline before encoding. The
+execution-anchor decoder checks the anchor identity and lease separately.
+The Java client checks execution and process IDs against the server limit
+of 128 Unicode scalar values and process incarnations against 64. It rejects
+unpaired surrogates before encoding. It treats a malformed identity in a
+root recovery anchor receipt as data loss. A scoped role write with a stale slot selection
+and a new intent is denied. Reading the slot after restart returns the
+original role alongside the independent installation role. To issue any
+snapshot role or grant, the client requires the dedicated root recovery
+execution ID. The server checks the current actor and fence. A retained DDL
+owner uses the ordinary execution ID rules, including the reserved recovery
+name exclusion. Its historical coordinator name and incarnation keep their
+original 4096-byte limits.
+
+The Coordinator, task publisher and registration client use the same
+ordered partition list from `OriginalArrowInputTaskPlan`. A partition
+describes the planned input. Object counts belong to the winning result
+and do not participate in the partition identity.
+
+Before uploading an original Source task, the Coordinator checks the
+execution, task and worker selectors against the 128-byte UTF-8 limit for
+this RPC. It also checks the millisecond deadline, frame sizes and the
+partition count (1 through 256). Registration checks the length and SHA-256
+of both immutable references against the original task and write binding.
+These limits apply to the task selector. They do not change historical
+receipt decoding.
+
+The original task registration RPC checks the canonical three frames, the
+selector and the immutable references before proposing a registration.
+Only this RPC can submit a registration. The generic task mutation accepts
+plan freeze, issue, finish and election. The Raft replica derives registration
+from the selected plan and uses the same authorization, receipt and archive
+checks as ordinary source mutations. If a cold lookup is necessary, the
+second selection must produce the original intent digest. A new lookup
+cannot extend the original request deadline.
+
+For source acceptance, preparation, staging, task operations and INSERT
+revocation, the authorization ends at the earliest expiry of the evidence
+required by that action. This can include the Coordinator lease,
+execution anchor, Worker lease and subject credentials. The service checks
+this bound again after encoding the registration reply. An expired reply
+returns `Unavailable` and leaves the original outcome to be resolved.
+
+The Java issuer, catalog, publication and file registry clients share the
+generated `SourceAuthorityService.MutateSourceAuthority` method. Each client enforces
+its own request and response size limits. The original route, operation ID,
+intent digest and absolute deadline travel together. The transport also
+checks the remaining monotonic budget before dispatch and after the reply.
+This includes both file-space and storage-profile mutations.
+
+The issuer, catalog and publication clients can resolve an unconfirmed
+operation by sending its original request under a bounded status deadline.
+A matching receipt reports the original outcome. Only an explicit entry
+response to the mutation can allow a new external action. An absence
+observation must match the operation ID and intent digest and include a
+complete applied log ID at or beyond the route revision, with an observation
+time before the status deadline. Absence at that revision does not rule out
+a later commit. An invalid response, denied lookup or unavailable service
+cannot establish absence or authorize a retry.
+
+For a selected read, MetaClient checks the route, applied log position
+and observation time before delivering the result. A requested Catalog
+or FILE authorization revision must match exactly. An invalid timestamp
+or a mismatched revision in a successful reply produces `DATA_LOSS`.
+A proof with a five-second lifetime can only shorten the caller's
+remaining budget. Query journal transfers also check the original
+monotonic deadline and the remaining wall-clock lifetime. A stored SQL
+session's expiry remains separate from this short observation window.
+
+The Rust MetaServer's S29 FILE/Stage namespace slice uses the same
+`system/security-source-publication/v1` SourceAuthority scope rather than a new
+Meta service or Raft record family. It owns only the authoritative Volume/Stage
+namespace records (stable UUID incarnation, catalog/schema/name mapping,
+external/managed binding, location, managed prefix, directory flag, owner and
+comment) and immutable named storage-profile definitions/revisions (including a
+stable incarnation, canonical option ordering and historical revision lookup).
+Deterministic apply derives file-space UUIDs and profile incarnations from the
+original operation identity, validates credential-free canonical locations and
+external-location non-overlap, enforces unique type/catalog/schema/name and
+profile names, supports create/if-not-exists, alter, rename, drop, profile
+create-if-absent and unregister/recreate with retained revision history, and
+shares the existing receipt, archive-admission, budget and snapshot accounting.
+FILE registry queries and mutations use the same state-machine selectors for
+space names, stable identifiers and storage-profile revisions. Raft checks the
+Coordinator's authority and pins the read view before selection. List operations
+validate the indexes before filtering. Two names for one space, a dangling
+index or a profile pointer to a different revision indicate corrupt state.
+Such reads fail closed and quarantine the affected store. Hitting a scan budget
+also stops the read, but does not establish corruption. Scans use bounded pages
+within the exact registry prefix and charge historical revisions to the total.
+
+Only bounded namespace/profile cells reach Raft; file bytes, multipart state,
+directory pages, per-object versions and manifests remain in native formats and
+object storage, and provider credentials are never accepted or returned by Meta.
+
+The typed `pangrova.protocol.meta.v1.SourceAuthorityService` mutation actions
+(intents 41/42) and the `SourceAuthorityService/ReadFileRegistry` RPC expose
+recorded mutations and bounded point/list reads
+for an authenticated current Coordinator actor over the existing source route,
+with `ReadRoute` echo and applied/observed cuts; reads require no read-only
+fallback. The Java `FileRegistryAuthorityClient`/canonical intent codec bind the
+same bytes and receipt/cut checks. In Coordinator Meta mode,
+`MetaFileSpaceRegistry` and `MetaStorageProfileRegistry` replace the JDBC
+Volume/Stage and storage-profile lookups used by SQL DDL tasks,
+`FileSpaceAccessService`, `FileSpaceFilesResource` and
+`StageImportCurrentAuthority`.
+
+`SourceAuthorityService.ReadSourceCatalogAcl` additionally accepts an optional exact
+`SourceFileAclCheck` target (Volume/Stage/storage-profile privilege, object
+kind, namespace and optional space/profile name) and
+`resolve_tenant_from_principal`, which resolves one current active membership
+inside the same pinned snapshot when no tenant claim is supplied. The Rust
+state-machine read path and Java `SourceCatalogAclView` enforce the original
+FILE privilege hierarchy, SCHEMA/CATALOG namespace cascade, space-kind
+isolation, column-scope exclusion, storage-profile coverage and tenant
+namespace allowlists; checks and observations remain exact-cut, revocable and
+bounded. Coordinator Meta mode wires `CoordinatorMetaFileAuthority` and
+`CoordinatorMetaFileAccessControl` into SQL DDL permission checks,
+`FileSpaceAccessService`, `FileSpaceFilesResource`, Volume/Stage/storage-profile
+tasks, `StageImportCurrentAuthority` and copy-source read-admission
+authorization, so those wired FILE decisions and subject tenant resolution no
+longer consult PostgreSQL grants or tenants. Other domains continue through
+their existing authorization provider until their own Meta cutover; durable
+copy-source admission, Stage import jobs and directory pages remain in their
+existing stores.
+
+In Meta mode the public Stage import API resolves the active tenant through
+the same FILE authority. Submission, discovery, publication and Worker source
+redemption each pin a verified subject for the duration of their authorization
+checks. A nested lookup cannot replace that subject with a different tenant
+or a newer ACL. Descriptor issuance verifies the subject again before token
+signing and checks the lease and ACL expiry before returning. A subsequent
+request obtains a fresh observation.
+
+Directory index and refresh, durable Stage import jobs, multipart `FILE`
+ingress, physical grants and receipts, retention and cleanup still need
+their separate S29 integration and end-to-end qualification.
+
+The protocol groups receipt admission and archive state under `receipt`.
+The archive index owns the read budget and traversal witness. A cold receipt
+lookup moves the verified path and leaf into the evidence for that request.
+It checks the original object version and byte range under the selected
+root. A conflicting intent does not trigger a read of the stored receipt.
+
+The Rust MetaServer's S19 terminal receipt archive also admits the Source
+publication scope. Only completed single-Raft-apply Source outcomes are
+eligible for retirement (SQL session open/assignment/close, source
+accept/prepare/revoke/subject/catalog/qualification receipts and unambiguous
+completed task actions); in-flight stage progress, task issue progress, task
+frame start/ack/verify progress and managed-format slot effects stay held hot. Retirement requires an exact committed retention policy/watermark
+covering the receipt's original deadline and, for session and frozen-query
+receipts, its committed expiry, together with matching scoped archive
+authority and provider transfer, root CAS and authoritative actor checks. SQL
+session and source bootstrap read/preflight paths accept exact archive
+admission evidence against the committed immutable root; exact historical
+receipts or observations are returned only after root commitment, proof path,
+leaf identity/digest and original receipt revision verify. Missing, stale,
+forged or unverified proof fails closed as unavailable/UNKNOWN and is never
+absence, permission to reissue or a new operation. The existing backup
+provider cold-admission wire also admits SourceAuthority receipts through
+typed SourceAuthority/SourceBootstrap mutation and resolve purposes, exact
+historical SQL session receipt reads, and exact provider generation/root
+proof lookup; the target source route, not the root route, binds bootstrap
+cold admission and historical reads verify the original receipt source proof
+rather than the read-intent digest. A production Source read or preflight with a nonempty archive
+root obtains the exact current provider proof without caller-supplied
+internal evidence; a missing or unhealthy provider remains unavailable.
+
+The Rust `meta_service::backup` module separates reverse authorization,
+provider transport, archive reads, witness spooling and lifecycle supervision.
+They share one codec for immutable object versions, provider admissions and
+coverage claims. Only the provider performs physical object operations.
+A cold receipt request must match its typed purpose and receipt kind.
+The original deadline is required except for Worker resolution and historical
+SQL session reads, which omit it. The authority rejects inconsistent headers
+before reserving storage for their proofs.
+
+The root backup supervisor retires one eligible terminal receipt at a time.
+It selects the committed phase again after each transition. Before either
+the receipt or index upload, the current role and recovery floor must cover
+the full operation deadline, with retention extending beyond it. The
+supervisor reserves provider capacity before committing START. It preserves
+the original ACK immediately. An acknowledged transfer may be verified
+within a shorter remaining window. A transfer with an unknown upload outcome
+stays held and cannot be dispatched again. Retirement checks the immutable
+index path and updates the archive root and hot receipt together.
+
+Cold receipt admission, incoming snapshot installation and root recovery
+receive separate interfaces to the same provider and I/O budget. A session
+opened for one purpose cannot be substituted at another entry point. The
+Raft pool remains available for the reverse authority read.
+
+The Rust MetaServer preflights both backup targets before reservation and
+checks each reserved target again before START. It acquires provider I/O
+capacity before committing a backup or retention-extension START. A timeout
+in that queue leaves the reservation intact. START, single-use provider
+admission, ACK and VERIFY are durable Raft transitions. Only the admitted
+backup provider writes the physical object.
+
+A reverse authorization request keeps one sequence of trusted clock samples
+through preflight, proof streaming, blocking verification, final selection
+and response construction. A clock rollback invalidates the request even if
+the last sample is newer than the header. Each phase retains the earlier
+deadline and any shorter authorization limit. Once an admission may have
+committed, a failed final check or inconsistent success receipt leaves the
+outcome unknown. Reconcile the original operation before any further action.
+
+For a retention extension, the Java provider verifies the current enrollment
+against the original admission before and after the storage SDK operation.
+A changed provider identity prevents a new write or a positive acknowledgement
+of an uncertain result. An independent reconciliation can use a newly enrolled
+read-only observer. It must present the original admission and the current
+owner's credentials. An ordinary backup manifest cannot establish authority
+to extend an archive object's retention.
+
+On restart, the supervisor selects the active or completed attempt from
+one linearizable read. It reads again after coverage maintenance, a claim
+or a slot transition. Each mutation still checks its own authority, deadline
+and expected state. If the leader fails after
+capture and before a provider ACK commits, the new leader cannot reuse the old
+leader's node-local capture artifact. It resumes only from durable
+ACK/VERIFIED state without repeating a PUT. Otherwise it may commit an
+explicit `RootBackupAction::Abandon` action bound to the exact attempt sequence, reservation
+revision, capture digests, current holder fence and still-selected recovery
+purpose, then recapture at the current applied frontier under the next
+never-reused sequence and fresh provider object keys. Abandon never changes a
+completed backup or proven recovery floor, never advances retention before
+verified ACK plus all-voter release, and is rejected for a fully
+acknowledged/verified two-slot attempt that can finish normally. Missing local
+capture bytes are never treated as a usable capture; they can only select the
+explicit committed abandon path when the attempt is unresumable. Corrupt or
+partial local artifacts fail closed without abandoning, and stale
+attempt/fence bindings or provider content mismatches remain denied. The
+abandoned sequence stays consumed so its immutable provider objects can never
+be overwritten or reused.
+
+
+### Meta catalog/ACL metadata authority
+
+In explicit Meta mode the Coordinator uses the Rust MetaServer SourceAuthority
+catalog/ACL read (`SourceAuthorityService.ReadSourceCatalogAcl`) as the only
+authority for SQL metadata visibility. The typed request carries the exact
+selected source route, the authenticated session tenant and principal, an
+optional target `SELECT`/`SHOW_SCHEMAS`/`SHOW_TABLES`/`SHOW_COLUMNS` check and
+an optional expected authorization revision.
+
+Before handing a response to the transport, the service rechecks the caller
+deadline and clock for current actors, query admissions and SQL session reads.
+An admission must still be valid under the recovery floor from the same read.
+Historical OPEN and assignment receipts can outlive an active session. Their
+replay horizon, that recovery floor and any shorter archive lookup deadline
+still bound delivery. These checks preserve the original expiry and revision.
+An OPEN conflict cannot be returned after the replay horizon. An explicit
+receipt-expired response remains subject to the recovery floor.
+
+The source service assigns method-specific request and reply limits before
+decoding. Its ten authority methods authenticate the peer and hold a shared
+admission permit through response construction. SQL sessions, file registry
+reads, ACL checks, catalog observations and task registration each keep
+their own validation rules. The bootstrap service has a separate admission
+pool for provisioning and large import pages.
+
+Catalog ACL, FILE ACL, FILE registry and managed Iceberg reads select the
+enrolled TLS process, current credential, fence and live Coordinator lease in
+the same Raft snapshot as the requested metadata. These reads require a Ready
+Coordinator with a qualified invalidation baseline. A registered process may
+obtain its recovery-qualified catalog baseline before becoming Ready. Draining,
+retired and replaced processes cannot obtain new metadata authority. The server
+checks the shortened deadline before returning. ACL and managed catalog
+observations expire at the earliest of the caller deadline, five seconds from
+the start of the read or the selected member lease expiry. The same wall and
+monotonic limits apply after building the reply, including a missing FILE
+registry entry. The last Raft time sample guards against clock rollback. Task window and
+execution-owner reads also check the member lease and original deadline at
+publication, including when reporting that a record is absent.
+
+The Coordinator's catalog synchronization package owns the configuration
+policy, descriptor materialization and read-only deployment projection.
+The membership client holds the prepared projection with the original
+operation until its acknowledgement is confirmed. Publishing requires the
+same installation generation and the same previous projection. A cancelled
+installation, expired lease or concurrent replacement keeps local admission
+closed. Only previously confirmed identities enter the revision history.
+
+A FILE registry operation checks local readiness before reading enrollment
+and again before dispatch. Both found and missing results require a live
+workflow and local grant at delivery. Loss of that grant cannot discard a
+known mutation receipt or trigger another write.
+
+The Coordinator reads the catalog configuration policy on the selected cut.
+It compares the committed provider, scope digest and canonical key prefix
+with the configured versioned object location. Each descriptor must have
+the expected catalog name, incarnation, revision, object key and content
+digest. The Coordinator rechecks the policy under the original workflow
+deadline before acknowledging the installation. This policy authorizes the
+configuration namespace only. User access still requires a current
+SourceAuthority ACL decision.
+
+The server verifies the route, active tenant, exact membership, direct
+roles, all applicable role grants and the current authorization revision
+on one pinned view. A missing grant record, stale requested revision,
+foreign scope or inactive actor prevents authorization.
+
+An explicit tenant and principal select one membership key. When a FILE
+request omits the tenant, the server seeks the exact length-framed
+principal prefix in the selected generation. It reads one membership and
+checks for a second key before accepting the result. Missing or ambiguous
+membership grants no access. Other principals do not consume the request's
+512-record selection budget. The key layout applies to fresh deployments.
+Bootstrap and snapshot verification derive the same physical key from
+each membership record.
+
+A request without a target returns the complete tenant-visible serving
+catalog roster in UTF-8 byte order after reconciling catalog occupancy.
+An explicit target check reads the committed budget and at most the named
+catalog. This projection cannot stand in for a complete roster. The role
+and grant checks still apply to the original target. A storage profile
+has no catalog key. FILE authorization uses its own object scope even
+when no SQL catalog exists. A mismatched privilege shape, such as
+`SHOW_TABLES` on a table, is never authorized.
+
+The Coordinator checks local readiness and the original observation
+deadline before and after a catalog decision or FILE grant. Beginning a
+drain invalidates previously issued catalog access. If FILE issuance
+observes lost readiness or fails to load its ACL, a later renewal cannot
+revive that issuance. A new operation selects a fresh observation.
+
+`SHOW CATALOGS`, `SHOW SCHEMAS`, `SHOW TABLES` and `DESCRIBE CATALOG` in Meta
+mode consume one fresh observation each and filter using the returned effective
+ACL grants: catalogs require catalog `SELECT`, schemas use schema `SELECT`,
+tables use table `SELECT`, and tenant catalog/schema allowlists are enforced.
+The remote catalog response must match the installed verified
+`MetaCatalogDeploymentProjection` identity (name, incarnation, revision,
+provider, type, state, deployment use and allowed tenants), so a stale baseline
+projection fails closed instead of serving stale visibility. An unavailable,
+denied, expired or malformed Meta authority fails the metadata query without a
+PostgreSQL/JDBC grant lookup or local catalog fallback. `DESCRIBE TABLE` and
+table-control listings also recheck the Meta visibility decision while their
+existing configured authority continues to evaluate row/column policies and
+other SQL objects. REST catalog DDL, DML and row/column policy evaluation remain
+on their existing configured authority; the catalog/ACL protocol currently
+models the four SQL metadata visibility privileges above rather than policy
+masks or DDL grants.
+
+### Meta-managed Iceberg catalog bindings
+
+In explicit Meta mode a serving Iceberg catalog is Meta-managed only when its
+verified current Meta catalog descriptor records the `ManagedNativeAuthority::InternalMetaManaged`
+native-format owner with a bounded native namespace id and its materialized
+configuration selects `type=meta` (or `catalog-type=meta`). The catalog cell
+verifier decodes the managed source feature pair and this owner marker;
+baseline materialization rejects a mismatch between the descriptor owner and the
+configured selector. A descriptor with `ManagedNativeAuthority::ExternalProvider` ownership remains an
+external Iceberg catalog, keeps its configured JDBC/REST/Hadoop catalog as the
+sole commit authority, and never receives the managed authority port.
+
+For a managed catalog, `MetaIcebergCatalog` implements the official Apache
+Iceberg 1.12.0 `org.apache.iceberg.BaseMetastoreCatalog`/`org.apache.iceberg.catalog.SupportsNamespaces` and
+`MetaIcebergTableOperations` extends `org.apache.iceberg.BaseMetastoreTableOperations`. The SDK
+continues to write and own metadata JSON, manifests, snapshots, history,
+statistics and data files in the warehouse; Meta stores only bounded namespace
+bindings and the per-table UUID, location, current/previous metadata-location
+pointer, format version and monotonic revision. These values use the canonical
+managed Iceberg catalog intent (SourceAuthority command discriminator 40,
+SourceCell tags 19/20, receipt outcome tag 19) with create/alter/drop namespace
+and create/commit/rename/drop table actions. Each mutation compares the expected
+namespace revision or the table UUID, head revision and current metadata
+location; a stale comparison returns a conflict without moving the pointer.
+For namespace changes, Meta checks the final set after removals and updates.
+More than 128 properties or more than 16 KiB of UTF-8 keys and values in
+that set produces a conflict. A revision that would exceed the positive
+signed 64-bit range also produces a conflict. Both outcomes leave the previous
+binding intact. Drop compares the current revision without incrementing it.
+A corrupt stored value still fails the operation. The Java client checks
+each receipt against the original action and rejects wrapped revisions.
+
+Exact original operation replay returns the original receipt, and an unknown
+application acknowledgement is reconciled by resolving that exact original
+operation id over the selected mTLS channel rather than resending the mutation.
+
+`SourceAuthorityService.ReadManagedIcebergCatalog` returns one cut-limited typed
+observation (exact catalog name, incarnation and revision; presence and
+canonical bounded namespace/table rosters) after verifying the enrolled active
+Coordinator actor, selected route and clock, active tenant membership and the
+action or read privilege at the exact catalog/schema/table scope. The Java
+client verifies the read cut, expiry, catalog identity and query shape before
+decoding. The connector-owner `ManagedTableCatalogAuthority` port is present
+only for the verified internal descriptor and is propagated through the
+isolated connector host context. Metadata/DDL calls assert the authenticated
+session tenant and principal and propagate that actor scope to split planning
+and page source/sink resolution; an absent or foreign actor scope fails closed.
+No PostgreSQL `iceberg_tables` connection, metadata/manifest copy into Meta,
+dual write or local catalog fallback is used on this path.
+
+During signed bootstrap, the Java client checks that each ACL identity
+matches its storage key and that each catalog configuration uses the
+authorized provider, scope and object key. A single page must contain
+the complete roster, including the immutable revision for each current
+catalog. For multiple pages, each page must leave enough records for
+every other page and fit the remaining page capacity. A revision may
+arrive on a separate page. MetaServer checks the assembled roster
+before activation.
+
+Namespace lists within a catalog and table lists within a namespace use
+unsigned UTF-8 byte order. Each parent component has a length prefix. The
+final name ends with a zero byte and layout version 2. This keeps names in
+the same order across RocksDB pages, including a name and its extensions.
+Point reads and lists use the same key. Use this layout on a fresh cluster.
+Opening a store or validating a snapshot with a length-prefixed final name
+fails the record check.
+
+The Java client checks UTF-8 byte limits, rejects unpaired surrogates
+before encoding an intent and checks the returned order. Both endpoints
+reject ASCII control characters in names, locations and properties.
+A previous metadata location, when present, must be nonempty and differ
+from the current location. The unary read remains bounded to 1,024
+entries and a 4 MiB response.
+
+The current qualification covers the fixed official SDK on a local warehouse
+fixture, the Rust Meta state-machine over persisted state including replicated
+apply convergence and restart, and the Java typed mTLS client protocol
+fixture. On the production mTLS listener, a registered Coordinator creates
+namespace and table bindings, resolves the original receipt, reads across a
+storage page boundary and verifies the same bindings after restart. The
+listener denies an unauthorized principal, a Worker and an expired member. A live external REST catalog
+deployment, full SQL path on a live Rust MetaServer with an operator-provisioned
+managed catalog descriptor, and full replacement of the historical PostgreSQL
+publication journal and compaction/object-owner paths remain separate
+qualification work.
+
 The historical generic object-dependency graph (metadata relation service,
 catalog dependency store, and optional maintenance lineage adapter) has been
 retired: it had no production entry point or bootstrap registration, and its V9

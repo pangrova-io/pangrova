@@ -43,15 +43,30 @@ async def pull_batches(open_reader):
     finally:
         # Enqueue after any shielded in-flight pull, preserving thread affinity.
         closing = pool.submit(close)
+        close_future = asyncio.wrap_future(closing)
+        cancellation = None
         try:
-            await asyncio.shield(asyncio.wrap_future(closing))
+            # Repeated task cancellation must not block the async event loop
+            # while the sole owning thread is still inside next() or exit().
+            # Wait for actual closure, then propagate the cancellation.
+            while True:
+                try:
+                    await asyncio.shield(close_future)
+                    break
+                except asyncio.CancelledError as exc:
+                    cancellation = exc
+                    if close_future.done():
+                        break
         finally:
-            # Even a second cancellation must not leave an owning thread/stream.
+            # Closure has completed. Join the executor; no owning thread
+            # or stream is detached. Observe a failed pull even if close fails.
             pool.shutdown(wait=True)
-            closing.result()
             if pending is not None:
                 # Consume a later exception from an orphaned, cancelled waiter.
                 def observe(future):
                     if not future.cancelled():
                         future.exception()
                 pending.add_done_callback(observe)
+            closing.result()
+        if cancellation is not None:
+            raise cancellation

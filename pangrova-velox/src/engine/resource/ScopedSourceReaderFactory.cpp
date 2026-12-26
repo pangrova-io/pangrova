@@ -10,6 +10,7 @@
 #include "engine/split/ExactSourceIdentity.h"
 
 #include <stdexcept>
+#include <utility>
 
 namespace pangrova::resource {
 
@@ -36,28 +37,70 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedSourceReader(
   return openScopedS3SourceReader(selected, storage, tenant);
 }
 
-std::unique_ptr<ScopedObjectVersionReader> openScopedScalarIndexReader(
-    const split::ExactSourceReadContext& context, int ordinal, const std::string& tenant) {
-  const auto& selected = context.split;
-  const auto provider = selected.exact_source_revision().provider();
-  if (provider == protocol::v2::ExactObjectRevisionRef::PROVIDER_S3) {
-    return openScopedS3ScalarIndexReader(context, ordinal, tenant);
+struct ScopedScalarIndexReaders::Session {
+  std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> binding;
+  std::string root;
+  std::string scope;
+  S3IndexStorage s3{nullptr, pangrova_fs_s3_close};
+#ifdef PANGROVA_LINK_OSS_READER
+  std::shared_ptr<const OssProviderSession> oss;
+#endif
+};
+
+ScopedScalarIndexReaders::ScopedScalarIndexReaders(
+    const split::ExactSourceReadContext& context, std::string tenant)
+    : context_(context), tenant_(std::move(tenant)) {}
+
+ScopedScalarIndexReaders::~ScopedScalarIndexReaders() = default;
+
+std::unique_ptr<ScopedObjectVersionReader> ScopedScalarIndexReaders::open(int ordinal) {
+  const auto& selected = context_.split;
+  const auto& detail = selected.file_detail();
+  if (!context_.storage || ordinal < 0 || ordinal >= detail.index_eval_hints_size()) {
+    throw std::invalid_argument("Scalar index requires its original split and storage owner");
+  }
+  const auto& storage = *context_.storage;
+  const auto source = split::requireExactSourceIdentity(selected);
+  const auto& hint = detail.index_eval_hints(ordinal);
+  const auto& revision = hint.original_revision();
+  if (revision.provider() != source.provider || hint.data_file_path() != source.uri ||
+      revision.size_bytes() != hint.index_size_bytes()) {
+    throw std::invalid_argument("Scalar index differs from its original source");
+  }
+  (void)split::requireExactSourceStorageRoute(source, storage, tenant_);
+  auto route = requireRetainedExactObjectRoute(revision, hint.index_file_path(), selected.catalog(),
+      hint.index_root_uri(), ExactObjectRouteProfile::ScalarIndex, storage, tenant_);
+  // Pin the original binding, never a textual endpoint or a tenant-wide cache.
+  // The Java and Native contracts require one index root and scope per split.
+  if (!session_) {
+    auto next = std::make_unique<Session>();
+    next->binding = context_.storage;
+    next->root = hint.index_root_uri();
+    next->scope = revision.scope_sha256();
+    if (source.provider == protocol::v2::ExactObjectRevisionRef::PROVIDER_S3) {
+      next->s3 = openScopedS3IndexStorage(storage);
+#ifdef PANGROVA_LINK_OSS_READER
+    } else if (source.provider == protocol::v2::ExactObjectRevisionRef::PROVIDER_OSS) {
+      next->oss = std::make_shared<const OssProviderSession>(std::move(route), storage);
+#endif
+    } else {
+      throw std::invalid_argument("No qualified provider for the original scalar index member");
+    }
+    session_ = std::move(next);
+  } else if (session_->binding != context_.storage || session_->root != hint.index_root_uri() ||
+             session_->scope != revision.scope_sha256()) {
+    throw std::invalid_argument("Scalar index changed its original storage binding or scope");
+  }
+  if (session_->s3) {
+    return openScopedS3VersionReader(session_->s3.get(), hint.index_file_path(),
+        revision.version_id(), revision.size_bytes());
   }
 #ifdef PANGROVA_LINK_OSS_READER
-  if (provider == protocol::v2::ExactObjectRevisionRef::PROVIDER_OSS && context.storage && ordinal >= 0 &&
-      ordinal < selected.file_detail().index_eval_hints_size()) {
-    const auto& storage = *context.storage;
-    const auto source = split::requireExactSourceIdentity(selected);
-    (void)split::requireExactSourceStorageRoute(source, storage, tenant);
-    const auto& hint = selected.file_detail().index_eval_hints(ordinal);
-    const auto& revision = hint.original_revision();
-    auto route = requireRetainedExactObjectRoute(revision, hint.index_file_path(), selected.catalog(),
-        hint.index_root_uri(), ExactObjectRouteProfile::ScalarIndex, storage, tenant);
-    auto session = std::make_shared<const OssProviderSession>(std::move(route), storage);
-    return session->openVersion(hint.index_file_path(), revision.version_id(), revision.size_bytes());
+  if (session_->oss) {
+    return session_->oss->openVersion(hint.index_file_path(), revision.version_id(), revision.size_bytes());
   }
 #endif
-  throw std::invalid_argument("No qualified provider for the original scalar index member");
+  throw std::logic_error("Scalar index has no original provider session");
 }
 
 namespace {

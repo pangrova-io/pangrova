@@ -344,6 +344,7 @@ public final class FileSpaceAccessService {
                 expiresAt, space.id().toString(), principal.principal(), tenantId(principal),
                 revision.incarnationId(), revision.revision(), route, challenge,
                 challenge == null ? null : StageObjectRetention.StorageFence.from(profile), window));
+        context.authority().requireCurrentSubject(principal, space);
         String signature = FileAccessSignature.sign(context.signingSecret(), encoded);
         return new Resolved(space, principal, new FileAccessGrant(workerUrl, encoded, signature,
                 normalizedOperation.wireName(), normalizedPath, expiresAt), new StageHeadScope(space.id(),

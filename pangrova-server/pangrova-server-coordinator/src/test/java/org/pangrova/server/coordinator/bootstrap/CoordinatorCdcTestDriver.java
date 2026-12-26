@@ -15,7 +15,7 @@ import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal;
 import org.pangrova.persistence.query.api.transaction.WriteCommitQuarantineStore;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcCdcPreparedExecutionStore;
-import org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore;
+import org.pangrova.streaming.api.checkpoint.StreamOffsetStore;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.server.coordinator.bootstrap.enums.CdcVisit;
 import org.pangrova.streaming.api.checkpoint.StreamState;
@@ -73,7 +73,7 @@ public final class CoordinatorCdcTestDriver {
     }
 
     public record StreamingFixture(StreamDdlExecutor ddlExecutor, StreamStateStore stateStore,
-            JdbcStreamOffsetStore offsetStore, CdcSourceRegistry sourceRegistry,
+            StreamOffsetStore offsetStore, CdcSourceRegistry sourceRegistry,
             CdcRecordConverterRegistry converterRegistry) {}
 
     public static Function<ExecutionAnchor, CdcVisit> preparedRecovery(

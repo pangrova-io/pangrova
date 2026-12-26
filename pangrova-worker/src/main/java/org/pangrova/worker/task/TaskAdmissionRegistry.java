@@ -39,6 +39,13 @@ final class TaskAdmissionRegistry {
     private final AtomicInteger inFlightTaskCount = new AtomicInteger();
     // Advanced under entries before forgetting a drained admission or proving expired absence.
     private volatile long closedThroughDeadline;
+    // Shared across releases/retries: returning an unused physical slot never resets an original deadline.
+    private boolean admissionClockStarted;
+    private long anchorEpochMillis;
+    private long anchorNanos;
+    private long lastAdmissionTick;
+    private boolean monotonicClockFailed;
+    private long highestAdmissionMillis;
     private boolean closed;
 
     TaskAdmissionRegistry(int capacity, Clock clock) {
@@ -59,6 +66,14 @@ final class TaskAdmissionRegistry {
                 CanonicalTaskAdmissionSeals.digest(request), workerTaskId, TaskAdmissionOwnerKind.NATIVE_EXECUTION);
     }
 
+    /** Canonical network task was hashed once, before the original selected admission read. */
+    Reservation reserveOriginalTask(TaskAdmissionSealRequest original, String workerTaskId) {
+        CanonicalTaskAdmissionSeals.validate(original, original.getAttempt().getTaskId());
+        return reserve(original.getAttempt(), original.getDeadlineEpochMs(),
+                original.getCanonicalRequestChecksum().getDigest().toByteArray(), workerTaskId,
+                TaskAdmissionOwnerKind.NATIVE_EXECUTION);
+    }
+
     Reservation reserveSourcePreparation(TaskAdmissionSealRequest authority) {
         CanonicalTaskAdmissionSeals.validate(authority, authority.getAttempt().getTaskId());
         return reserve(authority.getAttempt(), authority.getDeadlineEpochMs(),
@@ -75,7 +90,7 @@ final class TaskAdmissionRegistry {
                 throw new IllegalStateException("Retained FILE no longer has a live original task");
             }
             requireSealMatch(entry, seal);
-            requireUnexpired(entry.deadline);
+            requireOriginalTime(entry);
         }
     }
 
@@ -221,6 +236,7 @@ final class TaskAdmissionRegistry {
                     throw new TaskAdmissionException(TaskAdmissionReason.IDENTITY_CONFLICT,
                             "Canonical task identity was reused for a different execution owner kind: " + taskId);
                 }
+                requireOriginalTime(current);
                 return new Reservation(taskId, current, false);
             }
             ensureCapacity(now);
@@ -229,7 +245,7 @@ final class TaskAdmissionRegistry {
                             digest,
                             workerTaskId,
                             deadline,
-                            attempt, ownerKind);
+                            attempt, ownerKind, lastAdmissionTick, now);
             Reservation reservation = new Reservation(taskId, added, true);
             entries.put(taskId, added);
             inFlightTaskCount.incrementAndGet();
@@ -276,6 +292,48 @@ final class TaskAdmissionRegistry {
     record PreparationTerminal(org.pangrova.protocol.v2.ResourceUsage usage,
                                org.pangrova.protocol.v2.ExecutionError error, boolean succeeded) {}
 
+    /**
+     * Process-local Java ownership transfer, not proof that a Native handle exists. Does not authorize starting
+     * Native: the original committed Meta task, current member/owner and Native lifecycle must also allow it.
+     */
+    final class CurrentOriginalHandoff {
+        private final Entry entry;
+        private final TaskAdmissionSealRequest seal;
+
+        private CurrentOriginalHandoff(Entry entry, TaskAdmissionSealRequest seal) {
+            this.entry = entry;
+            this.seal = seal;
+        }
+
+        /** The exact original receipt; never an admission or authority to open a new task. */
+        TaskAdmissionSealRequest requireCurrent() {
+            synchronized (entries) {
+                String id = seal.getAttempt().getTaskId();
+                if (entry == null || entries.get(id) != entry || !entry.handedOff || entry.sealed
+                        || entry.noOwnerExited || entry.drainReceipt != null
+                        || entry.ownerKind != TaskAdmissionOwnerKind.NATIVE_EXECUTION) {
+                    throw new TaskAdmissionException(TaskAdmissionReason.CLOSED, "No live original Worker handoff");
+                }
+                requireSealMatch(entry, seal);
+                requireOriginalTime(entry);
+                return seal;
+            }
+        }
+    }
+
+    /** Can be acquired only for the exact native task after Java ownership handoff and before seal/exit. */
+    CurrentOriginalHandoff originalHandoff(TaskAdmissionSealRequest original) {
+        if (!original.hasAttempt() || !original.getAttempt().hasWorkerExecutionIdentity()) {
+            throw new TaskAdmissionException(TaskAdmissionReason.IDENTITY_CONFLICT, "Missing original Worker identity");
+        }
+        CanonicalTaskAdmissionSeals.validate(original, original.getAttempt().getTaskId());
+        synchronized (entries) {
+            var handoff = new CurrentOriginalHandoff(entries.get(original.getAttempt().getTaskId()), original);
+            handoff.requireCurrent();
+            return handoff;
+        }
+    }
+
     boolean knownIdentity(TaskAdmissionSealRequest request) {
         synchronized (entries) {
             Entry entry = entries.get(request.getAttempt().getTaskId());
@@ -307,7 +365,7 @@ final class TaskAdmissionRegistry {
                 }
                 ensureCapacity(now);
                 entry = new Entry(digest, "", deadline, request.getAttempt(),
-                        TaskAdmissionOwnerKind.SEALED_WITHOUT_OWNER);
+                        TaskAdmissionOwnerKind.SEALED_WITHOUT_OWNER, lastAdmissionTick, now);
                 entry.sealed = true;
                 entry.noOwnerExited = true;
                 entry.admitted.complete("");
@@ -403,7 +461,59 @@ final class TaskAdmissionRegistry {
     }
 
     private long admissionTime() {
-        return Math.max(clock.millis(), closedThroughDeadline);
+        synchronized (entries) {
+            long ticks = nanoTime.getAsLong();
+            if (monotonicClockFailed || (admissionClockStarted && ticks - lastAdmissionTick < 0)) {
+                monotonicClockFailed = true;
+                throw new TaskAdmissionException(TaskAdmissionReason.CLOSED, "Worker admission clock moved backwards");
+            }
+            lastAdmissionTick = ticks;
+            long wall = Math.max(clock.millis(), closedThroughDeadline);
+            if (!admissionClockStarted) {
+                admissionClockStarted = true;
+                anchorEpochMillis = wall;
+                anchorNanos = ticks;
+                highestAdmissionMillis = wall;
+            }
+            long sinceAnchor = ticks - anchorNanos;
+            long millis = TimeUnit.NANOSECONDS.toMillis(Math.max(0, sinceAnchor));
+            long projected = anchorEpochMillis > Long.MAX_VALUE - millis ? Long.MAX_VALUE : anchorEpochMillis + millis;
+            highestAdmissionMillis = Math.max(highestAdmissionMillis, projected);
+            if (wall > highestAdmissionMillis) {
+                anchorEpochMillis = wall;
+                anchorNanos = ticks;
+                highestAdmissionMillis = wall;
+            }
+            return highestAdmissionMillis;
+        }
+    }
+
+    /** Never re-anchor an existing request's remaining duration after a wall-clock rollback. */
+    private void requireOriginalTime(Entry entry) {
+        remainingOriginalNanos(entry);
+    }
+
+    private long remainingOriginalNanos(Entry entry) {
+        synchronized (entries) {
+            long now = admissionTime();
+            long elapsed = lastAdmissionTick - entry.createdAtNanos;
+            // A shorter wall observation can tighten, never re-extend, the original monotonic grant.
+            if (now >= entry.deadline || elapsed < entry.lastObservedElapsed || elapsed >= entry.effectiveBudgetNanos) {
+                entry.effectiveBudgetNanos = 0;
+                throw new TaskAdmissionException(TaskAdmissionReason.EXPIRED, "Task admission deadline has expired");
+            }
+            entry.lastObservedElapsed = elapsed;
+            long remaining = entry.effectiveBudgetNanos - elapsed;
+            long wallRemaining = wallBudgetNanos(entry.deadline, now);
+            if (wallRemaining < remaining) entry.effectiveBudgetNanos = elapsed + wallRemaining;
+            return entry.effectiveBudgetNanos - elapsed;
+        }
+    }
+
+    private static long wallBudgetNanos(long deadline, long now) {
+        long remaining = deadline - now;
+        // The positive difference overflows only for artificial clocks spanning both long extrema.
+        return remaining < 0 ? Long.MAX_VALUE : TimeUnit.MILLISECONDS.toNanos(remaining);
     }
 
     boolean deadlineExpired(long deadline) {
@@ -437,11 +547,15 @@ final class TaskAdmissionRegistry {
         synchronized (entries) {
             Entry entry = entries.get(attempt.getTaskId());
             if (entry == null || entry.sealed || entry.drainReceipt != null || !entry.handedOff
-                    || entry.ownerKind != TaskAdmissionOwnerKind.NATIVE_EXECUTION || !entry.attempt.equals(attempt)
-                    || entry.deadline <= admissionTime()) {
+                    || entry.ownerKind != TaskAdmissionOwnerKind.NATIVE_EXECUTION || !entry.attempt.equals(attempt)) {
                 return null;
             }
-            return entry.workerTaskId;
+            try {
+                requireOriginalTime(entry);
+                return entry.workerTaskId;
+            } catch (TaskAdmissionException expired) {
+                return null;
+            }
         }
     }
 
@@ -546,10 +660,36 @@ final class TaskAdmissionRegistry {
             return entry.admitted.minimalCompletionStage();
         }
 
+        void installOriginalReply(org.pangrova.common.client.result.ResultEndpoint endpoint) {
+            synchronized (entries) {
+                requireOpen();
+                requireOriginalTime(entry);
+                requireUnsealed();
+                if (!first || entries.get(taskId) != entry || entry.replyPrepared) {
+                    throw new IllegalStateException("Original Worker reply already selected or not owned");
+                }
+                entry.resultEndpoint = endpoint;
+                entry.replyPrepared = true;
+            }
+        }
+
+        org.pangrova.common.client.result.ResultEndpoint originalReply(String originalWorkerTaskId) {
+            synchronized (entries) {
+                requireOriginalTime(entry);
+                requireUnsealed();
+                if (entries.get(taskId) != entry || !entry.handedOff || entry.noOwnerExited || !entry.replyPrepared
+                        || !entry.workerTaskId.equals(originalWorkerTaskId) || !entry.admitted.isDone()
+                        || entry.admitted.isCompletedExceptionally()) {
+                    throw new TaskAdmissionException(TaskAdmissionReason.CLOSED, "Original Worker reply unavailable");
+                }
+                return entry.resultEndpoint;
+            }
+        }
+
         void checkCanPublish() {
             synchronized (entries) {
                 requireOpen();
-                requireUnexpired(entry.deadline);
+                requireOriginalTime(entry);
                 requireUnsealed();
             }
         }
@@ -557,7 +697,7 @@ final class TaskAdmissionRegistry {
         void publish(Runnable publication) {
             synchronized (entries) {
                 requireOpen();
-                requireUnexpired(entry.deadline);
+                requireOriginalTime(entry);
                 requireUnsealed();
                 publication.run();
             }
@@ -572,7 +712,7 @@ final class TaskAdmissionRegistry {
         void handOff() {
             synchronized (entries) {
                 requireOpen();
-                requireUnexpired(entry.deadline);
+                requireOriginalTime(entry);
                 requireUnsealed();
                 entry.handedOff = true;
             }
@@ -580,13 +720,17 @@ final class TaskAdmissionRegistry {
 
         void completeTaskSetup() {
             synchronized (entries) {
-                requireUnexpired(entry.deadline);
+                requireOriginalTime(entry);
                 requireUnsealed();
             }
             entry.admitted.complete(entry.workerTaskId);
         }
 
         private void requireUnsealed() {
+            if (entries.get(taskId) != entry || entry.noOwnerExited) {
+                throw new TaskAdmissionException(TaskAdmissionReason.CLOSED,
+                        "Original task reservation is no longer owned");
+            }
             if (entry.sealed) {
                 throw new TaskAdmissionException(
                         TaskAdmissionReason.SEALED,
@@ -610,10 +754,11 @@ final class TaskAdmissionRegistry {
         }
 
         String awaitAdmission() {
-            long now = admissionTime();
-            requireUnexpired(entry.deadline, now);
+            long nanos = remainingOriginalNanos(entry);
             try {
-                return entry.admitted.get(entry.deadline - now, TimeUnit.MILLISECONDS);
+                String id = entry.admitted.get(nanos, TimeUnit.NANOSECONDS);
+                requireOriginalTime(entry);
+                return id;
             } catch (InterruptedException failure) {
                 Thread.currentThread().interrupt();
                 throw new IllegalStateException(
@@ -639,20 +784,27 @@ final class TaskAdmissionRegistry {
         private final byte[] digest;
         private final String workerTaskId;
         private final long deadline;
+        private final long createdAtNanos;
+        private long effectiveBudgetNanos;
+        private long lastObservedElapsed;
         private final TaskAttemptId attempt;
         private final TaskAdmissionOwnerKind ownerKind;
         private final CompletableFuture<String> admitted = new CompletableFuture<>();
         private boolean sealed;
         private boolean noOwnerExited;
         private boolean handedOff;
+        private boolean replyPrepared;
+        private org.pangrova.common.client.result.ResultEndpoint resultEndpoint;
         private Runnable recordedPlanningCancellation;
         private TaskReport drainReceipt;
         private long drainRecordedNanos;
         private PreparationTerminal preparationTerminal;
 
         private Entry(byte[] digest, String workerTaskId, long deadline, TaskAttemptId attempt,
-                TaskAdmissionOwnerKind ownerKind) {
+                TaskAdmissionOwnerKind ownerKind, long createdAtNanos, long admittedAtEpochMs) {
             this.digest = digest;
+            this.createdAtNanos = createdAtNanos;
+            this.effectiveBudgetNanos = wallBudgetNanos(deadline, admittedAtEpochMs);
             this.workerTaskId = java.util.Objects.requireNonNull(workerTaskId, "workerTaskId");
             this.deadline = deadline;
             this.attempt = attempt;

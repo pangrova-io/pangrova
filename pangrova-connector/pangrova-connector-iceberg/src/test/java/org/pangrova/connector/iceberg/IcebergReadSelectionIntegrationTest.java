@@ -117,6 +117,180 @@ class IcebergReadSelectionIntegrationTest {
         }
     }
 
+    @Test
+    void selectedNativePublicReadRechecksActualQueryAndNeverFallsBackToOrdinaryCatalog() throws Exception {
+        var name = new SchemaTableName("db", "seed");
+        try (var catalog = catalog();
+                var ca = new TestTlsAuthority(warehouse);
+                var wire = IcebergRetainedFileIOTest.versionedWire(TestHttpsEndpoint.serverContext(
+                        ca.root(), ca.issue("iceberg-selected-seed", "localhost", false)))) {
+            // Actual ordinary catalog contains a different nonempty table under
+            // the same name. A missed selected result must not read it.
+            Table ordinary = create(catalog, name.table());
+            write(ordinary, 19);
+            long foreignSnapshot = ordinary.currentSnapshot().snapshotId();
+            var tls = TestHttpsEndpoint.trustContext(ca.root());
+            var seed = originalSeed(name, wire.endpoint(), tls);
+            var query = new TestSelectedQuery();
+            var allowed = new java.util.concurrent.atomic.AtomicBoolean(true);
+            var present = new java.util.concurrent.atomic.AtomicBoolean(true);
+            var selected = (ManagedSourceCatalog.SelectedNative) java.lang.reflect.Proxy.newProxyInstance(
+                    ManagedSourceCatalog.class.getClassLoader(), new Class<?>[]{ManagedSourceCatalog.SelectedNative.class},
+                    (proxy, method, args) -> {
+                        if (method.getName().equals("deployment")) return seed.catalog().deployment();
+                        if (method.getName().equals("selectedDeclaration")) return seed.catalog();
+                        var caller = (ConnectorSession) args[0];
+                        if (caller.getQueryAuthority().orElse(null) != query || !allowed.get()
+                                || !caller.getUser().equals("reader")
+                                || !caller.getProperties().get("tenant_id").equals("tenant")) {
+                            throw new SecurityException("Test selected owner denied this original read");
+                        }
+                        return switch (method.getName()) {
+                            case "selectedIcebergSnapshot" -> Optional.empty();
+                            case "selectedIcebergInitialSeed" -> {
+                                assertThat(args[1]).isEqualTo(seed.key());
+                                yield present.get() ? Optional.of(seed) : Optional.empty();
+                            }
+                            default -> throw new AssertionError(method);
+                        };
+                    });
+            var reads = new IcebergAcceptedReads(Optional.of(selected), () -> IcebergRetainedFileIOTest.provider(tls));
+            var metadata = new IcebergMetadata(catalog, "bound", IcebergMetadata.DEFAULT_PIN_TTL_MS,
+                    IcebergMetadata.DEFAULT_COMMIT_TIMEOUT_MS, Set.of(), null, true,
+                    new IcebergMetadata.HostPorts(reads, Optional.empty()));
+            var session = selectedSession(Optional.of(query), "tenant", "reader");
+            wire.clearRequests();
+            assertThatThrownBy(() -> metadata.getTableHandle(SESSION, name))
+                    .isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> metadata.getTableHandle(selectedSession(Optional.of(query), "foreign", "reader"),
+                    name)).isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> metadata.getTableHandle(selectedSession(Optional.of(query), "tenant", "other"),
+                    name)).isInstanceOf(SecurityException.class);
+            assertThat(wire.requests()).isEmpty();
+
+            var handle = metadata.getTableHandle(session, name);
+            assertThat(handle).isNotNull();
+            assertThat(metadata.describeNamedTable(session, name)).isPresent();
+            assertThat(metadata.resolveSnapshotTimestamp(session, name.schema(), name.table(), foreignSnapshot)).isEmpty();
+            assertThat(metadata.listSnapshotReferences(session, handle)).isEmpty();
+            assertThat(wire.requests()).isNotEmpty().allSatisfy(request -> {
+                assertThat(request.method()).isIn("GET", "HEAD");
+                assertThat(request.query()).isEqualTo("versionId=" + seed.metadata().revision().versionId());
+            });
+            assertThat(query.operations.get()).isZero();
+            present.set(false);
+            wire.clearRequests();
+            assertThat(metadata.getTableHandle(session, name)).isNull();
+            assertThat(metadata.describeNamedTable(session, name)).isEmpty();
+            assertThat(wire.requests()).isEmpty();
+
+            present.set(true);
+            allowed.set(false);
+            assertThatThrownBy(() -> metadata.getTableHandle(session, name)).isInstanceOf(SecurityException.class);
+            assertThat(wire.requests()).isEmpty();
+            allowed.set(true);
+            query.closed.set(true);
+            assertThatThrownBy(() -> metadata.getTableHandle(session, name)).isInstanceOf(SecurityException.class);
+            assertThat(wire.requests()).isEmpty();
+            assertThat(query.operations.get()).isZero();
+        }
+    }
+
+    @Test
+    void selectedSplitCloseWaitsForInFlightOriginalAuthorizationAndReleasesExactlyOnce() throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var closeStarted = new java.util.concurrent.CountDownLatch(2);
+        var physicalCloses = new java.util.concurrent.atomic.AtomicInteger();
+        var permitCloses = new java.util.concurrent.atomic.AtomicInteger();
+        var physicalReads = new java.util.concurrent.atomic.AtomicInteger();
+        var original = new ConnectorSplitSource() {
+            @Override public List<org.pangrova.connector.api.metadata.ConnectorSplit> getNextBatch(int size) {
+                assertThat(permitCloses.get()).isZero();
+                physicalReads.incrementAndGet();
+                return List.of();
+            }
+            @Override public boolean isFinished() { return false; }
+            @Override public void close() { physicalCloses.incrementAndGet(); }
+        };
+        var selected = IcebergAcceptedReads.selectedSplits(original, permitCloses::incrementAndGet, () -> {
+            entered.countDown();
+            try {
+                if (!release.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                    throw new AssertionError("Selected original authority was not released");
+                }
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(failure);
+            }
+            assertThat(permitCloses.get()).isZero();
+        });
+        var executor = java.util.concurrent.Executors.newFixedThreadPool(3);
+        try {
+            var read = executor.submit(() -> selected.getNextBatch(4));
+            assertThat(entered.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            var firstClose = executor.submit(() -> {
+                closeStarted.countDown();
+                selected.close();
+            });
+            var secondClose = executor.submit(() -> {
+                closeStarted.countDown();
+                selected.close();
+            });
+            assertThat(closeStarted.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            assertThat(permitCloses.get()).isZero();
+            assertThat(physicalCloses.get()).isZero();
+            assertThat(firstClose.isDone()).isFalse();
+            assertThat(secondClose.isDone()).isFalse();
+            release.countDown();
+            assertThat(read.get(5, java.util.concurrent.TimeUnit.SECONDS)).isEmpty();
+            firstClose.get(5, java.util.concurrent.TimeUnit.SECONDS);
+            secondClose.get(5, java.util.concurrent.TimeUnit.SECONDS);
+            selected.close();
+            assertThat(physicalReads.get()).isEqualTo(1);
+            assertThat(physicalCloses.get()).isEqualTo(1);
+            assertThat(permitCloses.get()).isEqualTo(1);
+            assertThat(selected.isFinished()).isTrue();
+            assertThatThrownBy(() -> selected.getNextBatch(4)).isInstanceOf(IllegalStateException.class);
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private static ConnectorSession selectedSession(
+            Optional<org.pangrova.connector.api.query.ConnectorQueryAuthority> query, String tenant, String principal) {
+        return new ConnectorSession() {
+            @Override public String getUser() { return principal; }
+            @Override public Optional<String> getCatalog() { return Optional.of("bound"); }
+            @Override public Optional<String> getSchema() { return Optional.of("db"); }
+            @Override public Map<String, String> getProperties() {
+                // Deliberately identical text query ID even without a real query authority.
+                return Map.of("queryId", "read", "tenant_id", tenant);
+            }
+            @Override public Optional<org.pangrova.connector.api.query.ConnectorQueryAuthority> getQueryAuthority() {
+                return query;
+            }
+        };
+    }
+
+    private static final class TestSelectedQuery implements org.pangrova.connector.api.query.ConnectorQueryAuthority {
+        private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean();
+        private final java.util.concurrent.atomic.AtomicInteger operations = new java.util.concurrent.atomic.AtomicInteger();
+
+        @Override public String queryId() { return "read"; }
+        @Override public boolean isClosed() { return closed.get(); }
+        @Override public void requireDrained() {
+            if (operations.get() != 0) throw new IllegalStateException("Selected query not drained");
+        }
+        @Override public org.pangrova.connector.api.query.ConnectorQueryOperation enterOperation() {
+            if (closed.get()) throw new IllegalStateException("Selected query closed");
+            operations.incrementAndGet();
+            return operations::decrementAndGet;
+        }
+    }
+
     private static IcebergInitialWriteSeed originalSeed(SchemaTableName name, String endpoint,
             javax.net.ssl.SSLContext tls) throws Exception {
         String warehouseUri = "oss://fixture-bucket/warehouse";

@@ -1,7 +1,7 @@
 package org.pangrova.persistence.query.postgresql.state;
 
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent;
+import org.pangrova.protocol.shuffle.OriginalAdaptiveShuffleIntent;
 
 import java.io.IOException;
 import java.sql.Connection;

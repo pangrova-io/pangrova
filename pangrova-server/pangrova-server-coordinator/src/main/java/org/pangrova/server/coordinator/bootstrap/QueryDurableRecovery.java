@@ -11,6 +11,7 @@ import org.pangrova.config.enums.ShuffleMode;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
+import org.pangrova.persistence.query.api.lifecycle.ShuffleCleanupIntentStore;
 import org.pangrova.persistence.query.postgresql.shuffle.JdbcShuffleCleanupIntentStore;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcObservedWriteStaging;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
@@ -30,7 +31,7 @@ final class QueryDurableRecovery implements AutoCloseable {
     private final org.pangrova.server.coordinator.bootstrap.lifecycle.CoordinatorCallbackLifetime callbacks =
             new org.pangrova.server.coordinator.bootstrap.lifecycle.CoordinatorCallbackLifetime();
 
-    private JdbcShuffleCleanupIntentStore shuffleCleanupIntents;
+    private ShuffleCleanupIntentStore shuffleCleanupIntents;
     private QueryDispatcher queryDispatcher;
 
     QueryDurableRecovery(

@@ -15,7 +15,8 @@ add_library(pangrova_oss_probe_objects OBJECT EXCLUDE_FROM_ALL
   "${_oss_fixture}/FileContentIdentity.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/split/ExactSourceIdentity.cpp"
   "${_oss_fixture}/TaskObjectReadBudget.cpp"
-  "${_oss_fixture}/ScopedVersionReadLease.cpp"
+  "${_oss_fixture}/storage/lease/StorageReadLease.cpp"
+  "${_oss_fixture}/storage/lease/ScopedVersionReadLease.cpp"
   "${_oss_fixture}/WorkerStorageAuthority.cpp"
 )
 target_include_directories(pangrova_oss_probe_objects PUBLIC
@@ -45,7 +46,8 @@ target_link_libraries(pangrova_oss_sdk_lifetime PRIVATE pangrova_oss_qualified_s
 
 foreach(_oss_lease_test lease_open lease_call_start)
   add_executable(pangrova_oss_${_oss_lease_test} EXCLUDE_FROM_ALL
-    "${_oss_tools}/${_oss_lease_test}.cc" "${_oss_fixture}/TaskObjectReadBudget.cpp")
+    "${_oss_tools}/${_oss_lease_test}.cc" "${_oss_fixture}/TaskObjectReadBudget.cpp"
+    "${_oss_fixture}/storage/lease/StorageReadLease.cpp")
   target_include_directories(pangrova_oss_${_oss_lease_test} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
   target_compile_options(pangrova_oss_${_oss_lease_test} PRIVATE -Wall -Wextra -Werror)
   target_link_libraries(pangrova_oss_${_oss_lease_test} PRIVATE Threads::Threads)

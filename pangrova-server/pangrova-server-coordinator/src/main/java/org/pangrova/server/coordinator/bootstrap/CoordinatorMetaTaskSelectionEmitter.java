@@ -1,0 +1,84 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.coordinator.scheduler.MetaTaskSelectionEmitter;
+import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.TaskAttemptId;
+
+import java.util.Objects;
+import java.util.function.Supplier;
+
+/**
+ * Production Coordinator Meta task-selection boundary. It derives the exact
+ * canonical admission seal from the original fully bound network request,
+ * requires the Meta execution-route authority epoch and exact Worker
+ * incarnation, then delegates the original SourceAuthority selection to the
+ * one configured registrar. Missing prerequisites fail closed before any HTTP
+ * task submission; no legacy epoch or synthetic proof is substituted.
+ */
+final class CoordinatorMetaTaskSelectionEmitter implements MetaTaskSelectionEmitter {
+    private final Supplier<CoordinatorMetaRuntime> runtime;
+    private final CoordinatorMetaTaskSelectionRegistrar registrar;
+
+    CoordinatorMetaTaskSelectionEmitter(Supplier<CoordinatorMetaRuntime> runtime,
+            CoordinatorMetaTaskSelectionRegistrar registrar) {
+        this.runtime = Objects.requireNonNull(runtime, "runtime");
+        this.registrar = registrar;
+    }
+
+    @Override
+    public void emit(SubmitTaskRequest exactRequest, WorkerInfo worker) {
+        Objects.requireNonNull(exactRequest, "exactRequest");
+        Objects.requireNonNull(worker, "worker");
+        var task = exactRequest.taskRequest();
+        var attempt = task.getAttempt();
+        if (!attempt.hasExecutionOwner() || !attempt.hasWorkerExecutionIdentity()) {
+            throw new IllegalStateException(
+                    "Meta task selection requires bound execution owner and Worker execution identity");
+        }
+        var stampedWorker = attempt.getWorkerExecutionIdentity();
+        if (!stampedWorker.equals(worker.workerExecutionIdentity().toProto())) {
+            throw new IllegalStateException("Meta task selection Worker differs from the bound task attempt");
+        }
+        CoordinatorMetaRuntime selected = runtime.get();
+        if (selected == null) {
+            throw new IllegalStateException("Coordinator Meta task selection requires an initialized Meta runtime");
+        }
+        long authorityEpoch = selected.executionAuthorityEpoch();
+        if (authorityEpoch <= 0 || attempt.getControlEpoch() != authorityEpoch) {
+            throw new IllegalStateException(
+                    "Meta task selection control epoch does not equal the selected execution-route authority epoch");
+        }
+        var identity = selected.currentProcessFence().getIdentity();
+        var owner = attempt.getExecutionOwner();
+        if (!owner.getOwnerId().equals(identity.getCoordinatorId())
+                || !owner.getOwnerIncarnation().equals(identity.getIncarnation())) {
+            throw new IllegalStateException(
+                    "Meta task selection execution owner differs from the current Coordinator process");
+        }
+        TaskAdmissionSealRequest canonicalSeal;
+        try {
+            canonicalSeal = CanonicalTaskAdmissionSeals.create(task);
+            CanonicalTaskAdmissionSeals.validate(canonicalSeal, attempt.getTaskId());
+        } catch (IllegalArgumentException invalid) {
+            throw new IllegalStateException("Meta task selection request is not canonical", invalid);
+        }
+        if (owner.getFencingToken() <= 0) {
+            throw new IllegalStateException("Meta task selection requires a positive execution fencing token");
+        }
+        if (registrar == null) {
+            throw new IllegalStateException(
+                    "Meta task selection requires externally provisioned original SourceAuthority task records "
+                            + "(source head/catalog/ACL/admission/subject, signed source qualification and exact "
+                            + "task plan/frame/task/partition) for execution " + attempt.getQueryOrJobId());
+        }
+        registrar.ensureOriginalTaskSelection(selected, exactRequest, canonicalSeal, worker);
+        TaskAttemptId sealedAttempt = canonicalSeal.getAttempt();
+        if (!sealedAttempt.equals(attempt) || selected.executionAuthorityEpoch() != authorityEpoch
+                || !selected.currentProcessFence().getIdentity().equals(identity)) {
+            throw new IllegalStateException("Meta task selection changed while emitting the exact task");
+        }
+    }
+}

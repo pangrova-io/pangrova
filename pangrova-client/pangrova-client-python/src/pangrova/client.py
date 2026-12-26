@@ -21,7 +21,9 @@ from .media import MediaRef, resolve_media
 from ._flight import FlightBatchStream, DEFAULT_FLIGHT_MESSAGE_BYTES, MAXIMUM_FLIGHT_MESSAGE_BYTES
 from ._file_worker_http import FileWorkerHttp
 from .catalog import (CatalogCollectionLimits, CatalogMetadataCursor, ExtendedColumnDescription,
+                      IndexStatus, MaterializationStatus, StorageProfileDescription,
                       DEFAULT_COLLECTION_LIMITS, MAX_SCHEMA_NAMES, MAX_SCHEMA_BYTES,
+                      INDEX_DESCRIPTOR_FIELDS, INDEX_STATUS_FIELDS, MATERIALIZATION_STATUS_FIELDS, STORAGE_PROFILE_FIELDS,
                       collect, remaining, require_schema_bounds, sorted_unique)
 from ._http import RestTransport
 from ._arrow_ipc import require_ipc_output, write_ipc_batches
@@ -34,6 +36,12 @@ from .models import (BranchSelection, QueryHistoryStatus, QueryOwner, QueryStatu
 
 if TYPE_CHECKING:
     from pyarrow import RecordBatch
+
+# PangrovaTypeConverter FILE display, guarded by the exact signature in
+# connector-api FileColumnDeclaration.selectedStorage before publication.
+_FILE_ROW_DECLARATION = (
+    "ROW(uri VARCHAR,mime_type VARCHAR,size BIGINT,checksum VARCHAR,created_at TIMESTAMP)"
+)
 
 
 def _positive(value: float, name: str) -> float:
@@ -518,6 +526,7 @@ class Client:
         return monotonic() + (self.query_timeout if timeout is None else _positive(timeout, "timeout"))
 
     def _metadata_cursor(self, sql: str, *, expected_columns: tuple[str, ...] | None = None,
+                         expected_fields: tuple[tuple[str, str], ...] | None = None,
                          decode=lambda row: row, include=lambda row: True,
                          timeout: float | None = None, deadline: float | None = None,
                          require_drain: bool = False) -> CatalogMetadataCursor:
@@ -533,14 +542,23 @@ class Client:
                 if stream.schema is None:
                     raise ProtocolError("Metadata statement returned no result schema")
                 names = tuple(stream.schema.names)
+                if not names or not all(names):
+                    raise ProtocolError("Metadata statement returned a result schema with missing column names")
                 if len(set(names)) != len(names):
                     raise ProtocolError("Metadata statement returned duplicate column names")
                 if expected_columns is not None:
                     import pyarrow as pa
                     if names != expected_columns or any(not pa.types.is_string(field.type) for field in stream.schema):
                         raise ProtocolError("Metadata statement returned an unexpected result schema")
+                fixed_fields = None
+                if expected_fields is not None:
+                    import pyarrow as pa
+                    fixed_fields = tuple((name, pa.type_for_alias(dtype)) for name, dtype in expected_fields)
+                    if tuple((field.name, field.type) for field in stream.schema) != fixed_fields:
+                        raise ProtocolError("Metadata statement returned an unexpected result schema")
                 for batch in stream:
-                    if tuple(batch.schema.names) != names:
+                    if tuple(batch.schema.names) != names or (fixed_fields is not None and
+                            tuple((field.name, field.type) for field in batch.schema) != fixed_fields):
                         raise ProtocolError("Metadata batch changed the result schema")
                     for index in range(batch.num_rows):
                         remaining(deadline)
@@ -669,8 +687,8 @@ class Client:
             if row["file_storage"] not in (None, "MANAGED", "EXTERNAL"):
                 raise ProtocolError("Invalid FILE storage declaration")
             storage = row["file_storage"]
-            if storage is not None and data_type != "STRUCT":
-                raise ProtocolError("FILE storage declaration requires a STRUCT column")
+            if storage is not None and data_type not in ("STRUCT", _FILE_ROW_DECLARATION):
+                raise ProtocolError("FILE storage declaration requires the canonical FILE ROW or STRUCT column")
             write_default = row["write_default"]
             if write_default is not None and not isinstance(write_default, str):
                 raise ProtocolError("Expected write default text")
@@ -706,10 +724,12 @@ class Client:
         return self._metadata_cursor(command + _qualified_name(namespace), timeout=timeout)
 
     def _table_metadata(self, command: str, table: Sequence[str],
-                        timeout: float | None) -> CatalogMetadataCursor[dict]:
+                        timeout: float | None, *, suffix: str = "",
+                        expected_fields: tuple[tuple[str, str], ...] | None = None) -> CatalogMetadataCursor[dict]:
         if isinstance(table, (str, bytes)) or len(table) != 3:
             raise ValueError("Metadata requires catalog, schema, and object name")
-        return self._metadata_cursor(command + _qualified_name(table), timeout=timeout)
+        return self._metadata_cursor(command + _qualified_name(table) + suffix,
+                                     expected_fields=expected_fields, timeout=timeout)
 
     def iter_views(self, namespace: Sequence[str], *, timeout: float | None = None) -> CatalogMetadataCursor[dict]:
         return self._schema_metadata("SHOW VIEWS FROM ", namespace, timeout)
@@ -782,11 +802,39 @@ class Client:
         return collect(self.iter_table_controls(namespace, timeout=timeout), limits)
 
     def iter_indexes(self, table: Sequence[str], *, timeout: float | None = None) -> CatalogMetadataCursor[dict]:
-        return self._table_metadata("SHOW INDEXES FROM ", table, timeout)
+        return self._table_metadata("SHOW INDEXES FROM ", table, timeout, expected_fields=INDEX_DESCRIPTOR_FIELDS)
 
     def list_indexes(self, table: Sequence[str], *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
                    timeout: float | None = None) -> list[dict]:
         return collect(self.iter_indexes(table, timeout=timeout), limits)
+
+    def iter_indexes_with_status(self, table: Sequence[str], *,
+                                 timeout: float | None = None) -> CatalogMetadataCursor[IndexStatus]:
+        """Stream index publication and coverage status, retaining restricted measurements as SQL nulls."""
+        return self._table_metadata("SHOW INDEXES FROM ", table, timeout, suffix=" WITH STATUS",
+                                    expected_fields=INDEX_STATUS_FIELDS)
+
+    def list_indexes_with_status(self, table: Sequence[str], *,
+                                 limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                                 timeout: float | None = None) -> list[IndexStatus]:
+        return collect(self.iter_indexes_with_status(table, timeout=timeout), limits)
+
+    def iter_storage_profiles(self, *, timeout: float | None = None) -> CatalogMetadataCursor[StorageProfileDescription]:
+        """Stream the existing read-only listing of visible storage profile metadata."""
+        return self._metadata_cursor("SHOW STORAGE PROFILES", expected_fields=STORAGE_PROFILE_FIELDS, timeout=timeout)
+
+    def list_storage_profiles(self, *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                              timeout: float | None = None) -> list[StorageProfileDescription]:
+        return collect(self.iter_storage_profiles(timeout=timeout), limits)
+
+    def iter_materializations(self, *, timeout: float | None = None) -> CatalogMetadataCursor[MaterializationStatus]:
+        """Stream the tenant-visible read-only status of materializations, including unpublished objects."""
+        return self._metadata_cursor("SHOW MATERIALIZATIONS", expected_fields=MATERIALIZATION_STATUS_FIELDS,
+                                     timeout=timeout)
+
+    def list_materializations(self, *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                              timeout: float | None = None) -> list[MaterializationStatus]:
+        return collect(self.iter_materializations(timeout=timeout), limits)
 
     def iter_branches(self, table: Sequence[str], *, timeout: float | None = None) -> CatalogMetadataCursor[dict]:
         return self._table_metadata("SHOW BRANCHES ON ", table, timeout)

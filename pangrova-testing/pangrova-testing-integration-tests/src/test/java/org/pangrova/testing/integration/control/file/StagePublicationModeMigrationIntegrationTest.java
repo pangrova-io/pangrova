@@ -89,7 +89,7 @@ class StagePublicationModeMigrationIntegrationTest {
         assertThat(opened.manifest().publicationMode()).isEqualTo(StagePublicationMode.EXACT_VERSIONED);
         try (var remote = new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(), new NoOpTracingProvider(), "fixture");
                 var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 50, 24, 1000))) {
-            var planner = new StageImportPreparationDispatcher(opened.store(), journal, db,
+            var planner = new StageImportPreparationDispatcher(opened.store(), journal,
                     new WorkerManager(new InMemoryWorkerRegistry()), remote, () -> 1L);
             assertThatThrownBy(() -> planner.prepare(opened.manifest(), source, USER, opened.owner()))
                     .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Stage preparation mode differs from immutable manifest");

@@ -1229,11 +1229,11 @@ TEST(ParseTaskConfigTest, RetainedIcebergS3ReadPreservesTheTableMemberAndTaskBin
   EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::invalid_argument);
 }
 
-void addRetainedScalarIndex(proto::DataSplit* input) {
+void addRetainedScalarIndex(proto::DataSplit* input,
+    const std::string& id = "159c876a-84c8-4049-b506-82f38ded608a") {
   const bool oss = input->exact_source_revision().provider() == proto::ExactObjectRevisionRef::PROVIDER_OSS;
   const std::string bucket = oss ? "oss://bucket/" : "s3://bucket/";
   auto* hint = input->mutable_file_detail()->add_index_eval_hints();
-  const std::string id = "159c876a-84c8-4049-b506-82f38ded608a";
   // Retained g1 bytes may still be selected by the published g2 mapping.
   const auto key = "indexes/v3/lake/db/records/" + id +
       "/g1/0b6e6808-2b24-49db-9080-07b1b5458990/" +
@@ -1310,7 +1310,8 @@ TEST(ParseTaskConfigTest, ManagedOssParquetReadRequiresOneSealedSourceAndIndepen
   ASSERT_TRUE(scan.index_hints);
   ASSERT_EQ(scan.index_hints->size(), 1U);
   // Opening the linked session does not issue a GET. Transport starts inside the caller's read lease.
-  EXPECT_TRUE(resource::openScopedScalarIndexReader(*scan.exact_source, 0, request.security().tenant_id()));
+  resource::ScopedScalarIndexReaders readers(*scan.exact_source, request.security().tenant_id());
+  EXPECT_TRUE(readers.open(0));
   binding->mutable_ordinary_oss_write_policy();
   EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
   binding->clear_ordinary_oss_write_policy();
@@ -1361,6 +1362,36 @@ TEST(ParseTaskConfigTest, RetainedSpatialHintUsesOnlyExactClosedBoxAndOriginalRe
   hint->set_generation(2);
   input->mutable_exact_source_revision()->set_version_id("replacement-data");
   EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+}
+
+TEST(ParseTaskConfigTest, ScalarIndexReadersStayWithOneSplitAndOriginalStorageBinding) {
+  auto request = validRequest();
+  addRetainedIcebergInput(request);
+  auto* input = request.mutable_splits(0);
+  addRetainedScalarIndex(input);
+  addRetainedScalarIndex(input, "39f1a370-6f23-40cb-8612-eccc23d891a2");
+  auto* second = input->mutable_file_detail()->mutable_index_eval_hints(1);
+  second->mutable_original_revision()->set_version_id("other-index-version");
+  request.mutable_resource_grant()->set_object_store_read_bytes(resource::test::fixture::kSize + 256);
+  const auto parsed = taskConfigFromRequest(request, std::string(32, 'a'));
+  const auto& scan = parsed.splits.at(0);
+  ASSERT_TRUE(scan.exact_source);
+  ASSERT_TRUE(scan.index_hints);
+  ASSERT_EQ(scan.index_hints->size(), 2U);
+  auto context = *scan.exact_source;
+
+  // Opening a version reader binds the original key but performs no object GET.
+  resource::ScopedScalarIndexReaders readers(context, request.security().tenant_id());
+  EXPECT_TRUE(readers.open(0));
+  EXPECT_TRUE(readers.open(1));
+  EXPECT_THROW(readers.open(2), std::invalid_argument);
+  resource::ScopedScalarIndexReaders wrongTenant(context, "other");
+  EXPECT_THROW(wrongTenant.open(0), std::invalid_argument);
+
+  auto replacement = std::make_shared<proto::ObjectStoreExecutionBinding>(*context.storage);
+  replacement->mutable_s3()->set_security_token("other-task");
+  context.storage = replacement;
+  EXPECT_THROW(readers.open(1), std::invalid_argument);
 }
 
 TEST(ParseTaskConfigTest, RetainedScalarIndexBindsIndependentScopeAndOriginalTaskReadGrant) {

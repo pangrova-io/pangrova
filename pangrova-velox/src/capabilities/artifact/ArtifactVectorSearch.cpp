@@ -10,6 +10,7 @@
 
 #include "capabilities/artifact/RowLocatorIndex.h"
 #include "capabilities/artifact/VectorCandidateRescorer.h"
+#include "engine/resource/artifact/cache/ImmutableArtifactCache.h"
 #include "vector/VectorDistance.h"
 #include "vector/diskann/DiskAnnIndexCache.h"
 

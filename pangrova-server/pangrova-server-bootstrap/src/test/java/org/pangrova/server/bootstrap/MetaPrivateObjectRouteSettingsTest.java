@@ -1,0 +1,80 @@
+package org.pangrova.server.bootstrap;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.config.PangrovaConfiguration;
+
+import java.util.HashMap;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+class MetaPrivateObjectRouteSettingsTest {
+    private static final String BACKUP = "meta.backup-provider.storage.";
+    private static final String CATALOG = "meta.catalog-config-provider.storage.";
+    private static final String SOURCE_FRAME = "meta.source-frame-provider.storage.";
+    private static final String QUERY_JOURNAL = "meta.query-journal-provider.storage.";
+
+    @Test
+    void privateRoleRoutesAreExplicitDisjointAndPreserveOriginalProviderProfile() {
+        var values = new HashMap<String, String>();
+        values.putAll(route(BACKUP, "S3", "s3://bucket/backup"));
+        var backup = MetaPrivateObjectRouteSettings.read(PangrovaConfiguration.fromYaml(values),
+                MetaPrivateObjectRouteSettings.Purpose.BACKUP_PROVIDER);
+        assertThrows(IllegalArgumentException.class, () -> MetaPrivateObjectRouteSettings.read(
+                PangrovaConfiguration.fromYaml(values), MetaPrivateObjectRouteSettings.Purpose.CATALOG_CONFIG_PROVIDER));
+        values.putAll(route(CATALOG, "OSS", "oss://bucket/config"));
+        var catalog = MetaPrivateObjectRouteSettings.read(PangrovaConfiguration.fromYaml(values),
+                MetaPrivateObjectRouteSettings.Purpose.CATALOG_CONFIG_PROVIDER);
+        assertEquals(StorageType.S3, backup.profile().type());
+        assertEquals(StorageType.OSS, catalog.profile().type());
+        assertEquals("backup", backup.baseKey());
+        assertEquals("config", catalog.baseKey());
+        assertEquals("123456789012", backup.profile().expectedBucketOwner());
+        assertNotEquals(backup.revisionScopeSha256(), catalog.revisionScopeSha256());
+        values.remove(CATALOG + "secret-access-key");
+        assertThrows(IllegalArgumentException.class, () -> MetaPrivateObjectRouteSettings.read(
+                PangrovaConfiguration.fromYaml(values), MetaPrivateObjectRouteSettings.Purpose.CATALOG_CONFIG_PROVIDER));
+        values.put(CATALOG + "secret-access-key", "fixture-catalog-secret");
+        values.put(CATALOG + "endpoint", "http://storage.example");
+        assertThrows(IllegalArgumentException.class, () -> MetaPrivateObjectRouteSettings.read(
+                PangrovaConfiguration.fromYaml(values), MetaPrivateObjectRouteSettings.Purpose.CATALOG_CONFIG_PROVIDER));
+        values.put(CATALOG + "endpoint", "https://storage.example");
+        // The original source-frame provider is a third distinct private route, never a fallback role.
+        assertThrows(IllegalArgumentException.class, () -> MetaPrivateObjectRouteSettings.read(
+                PangrovaConfiguration.fromYaml(values), MetaPrivateObjectRouteSettings.Purpose.SOURCE_FRAME_PROVIDER));
+        values.putAll(route(SOURCE_FRAME, "S3", "s3://bucket/frames"));
+        var frames = MetaPrivateObjectRouteSettings.read(PangrovaConfiguration.fromYaml(values),
+                MetaPrivateObjectRouteSettings.Purpose.SOURCE_FRAME_PROVIDER);
+        assertEquals(StorageType.S3, frames.profile().type());
+        assertEquals("frames", frames.baseKey());
+        assertNotEquals(backup.revisionScopeSha256(), frames.revisionScopeSha256());
+        assertNotEquals(catalog.revisionScopeSha256(), frames.revisionScopeSha256());
+        values.remove(SOURCE_FRAME + "root-uri");
+        assertThrows(IllegalArgumentException.class, () -> MetaPrivateObjectRouteSettings.read(
+                PangrovaConfiguration.fromYaml(values), MetaPrivateObjectRouteSettings.Purpose.SOURCE_FRAME_PROVIDER));
+        // The accepted query journal provider has its own disjoint private route.
+        assertThrows(IllegalArgumentException.class, () -> MetaPrivateObjectRouteSettings.read(
+                PangrovaConfiguration.fromYaml(values), MetaPrivateObjectRouteSettings.Purpose.QUERY_JOURNAL_PROVIDER));
+        values.putAll(route(QUERY_JOURNAL, "S3", "s3://bucket/query-journal"));
+        var journal = MetaPrivateObjectRouteSettings.read(PangrovaConfiguration.fromYaml(values),
+                MetaPrivateObjectRouteSettings.Purpose.QUERY_JOURNAL_PROVIDER);
+        assertEquals(StorageType.S3, journal.profile().type());
+        assertEquals("query-journal", journal.baseKey());
+        assertNotEquals(backup.revisionScopeSha256(), journal.revisionScopeSha256());
+        assertNotEquals(frames.revisionScopeSha256(), journal.revisionScopeSha256());
+    }
+
+    private static Map<String, String> route(String prefix, String provider, String root) {
+        return Map.ofEntries(Map.entry(prefix + "provider", provider),
+                Map.entry(prefix + "scope-name", "fixture-private-route"),
+                Map.entry(prefix + "root-uri", root),
+                Map.entry(prefix + "endpoint", "https://storage.example"),
+                Map.entry(prefix + "region", "region"), Map.entry(prefix + "path-style-access", "true"),
+                Map.entry(prefix + "sse-type", "AES256"), Map.entry(prefix + "expected-owner", "123456789012"),
+                Map.entry(prefix + "access-key-id", "fixture-key"),
+                Map.entry(prefix + "secret-access-key", "fixture-secret"));
+    }
+}

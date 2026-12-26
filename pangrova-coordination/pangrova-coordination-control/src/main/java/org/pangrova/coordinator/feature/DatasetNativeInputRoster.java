@@ -2,7 +2,7 @@ package org.pangrova.coordinator.feature;
 
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract;
+import org.pangrova.protocol.generation.GeneratedInputWitnessArtifacts;
 import org.pangrova.protocol.v2.ArtifactBinding;
 import org.pangrova.protocol.v2.ArtifactObject;
 
@@ -14,6 +14,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
+import static org.pangrova.protocol.generation.GeneratedInputWitnessArtifacts.MAX_ROWS;
+
 /**
  * Exact small-cohort input proof from the original Stage and generated-value owners.
  * This verifier consumes only observations from a separately authorized and fenced
@@ -21,10 +23,6 @@ import java.util.Objects;
  * It is not itself permission to fetch those artifacts or publish a derived Dataset.
  */
 final class DatasetNativeInputRoster {
-    static final int MAX_ROWS = GeneratedInputWitnessReadContract.MAX_ROWS;
-    // First exact proof cohort is intentionally bounded independently of normal query reads.
-    static final long MAX_READ_BYTES = GeneratedInputWitnessReadContract.MAX_READ_BYTES;
-
     private DatasetNativeInputRoster() {}
 
     record ObservedRow(long ordinal, long physicalPosition, String inputSha256, boolean valuePresent) {
@@ -68,7 +66,7 @@ final class DatasetNativeInputRoster {
                 || original.getSplitObjectsCount() > 2 * MAX_ROWS) {
             throw invalid("Native input roster exceeds the exact proof bound");
         }
-        var prepared = prepare(original);
+        var prepared = GeneratedInputWitnessArtifacts.prepare(original);
         // This initial cohort deliberately accepts only distinct selected content.
         // Equal bytes under different Stage members cannot establish member identity.
         stage.requireDistinct(root);
@@ -88,10 +86,6 @@ final class DatasetNativeInputRoster {
             throw invalid("Native input roster is incomplete for its original source and Stage root");
         }
         return canonicalRoster(root, original, rowsByMember);
-    }
-
-    static GeneratedInputWitnessReadContract.Prepared prepare(ArtifactBinding original) {
-        return GeneratedInputWitnessReadContract.prepare(original);
     }
 
     private static void bindRows(ObservedSource source, Map<String, String> byDigest,

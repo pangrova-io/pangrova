@@ -45,7 +45,8 @@ final class CoordinatorShutdownSequence {
             PluginConnectorHandleFactory connectorHandleFactory,
             org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority executionAuthority,
             DataSource metadataDataSource, SecurityBootstrap security, ObservabilityBootstrap observability,
-            org.pangrova.persistence.coordination.api.provider.CoordinationProvider coordinationProvider) {}
+            org.pangrova.persistence.coordination.api.provider.CoordinationProvider coordinationProvider,
+            CoordinatorMetaRuntime metaRuntime) {}
 
     static void closeOwnedResources(CoordinatorLifecycleAdmission lifecycle,
             ShutdownOwners owners) {
@@ -66,6 +67,14 @@ final class CoordinatorShutdownSequence {
             CoordinatorLifecycleAdmission lifecycle, ShutdownOwners owners) {
         if (owners.query() != null) owners.query().sealAdmission();
         if (owners.ha() != null) owners.ha().stopQueryScheduling();
+        if (owners.metaRuntime() != null) {
+            try {
+                owners.metaRuntime().beginDrain();
+            } catch (RuntimeException failure) {
+                // Final retirement retries and reports a still-failing membership; shutdown must still drain locally.
+                LOG.error("event=meta_membership_early_drain_failed error={}", failure.getMessage(), failure);
+            }
+        }
         ResourceCloser.closeAll(null,
                 () -> lifecycle.step("maintenance",
                         present(owners.maintenanceLeadership(), MaintenanceLeadershipBootstrap::close)),
@@ -106,6 +115,8 @@ final class CoordinatorShutdownSequence {
         lifecycle.step("execution-authority", present(owners.executionAuthority(),
                 org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority::close));
         ResourceCloser.closeAll(primary,
+                () -> lifecycle.step("meta-membership",
+                        present(owners.metaRuntime(), CoordinatorMetaRuntime::shutdown)),
                 () -> lifecycle.step("coordinationProvider", present(owners.coordinationProvider(),
                         org.pangrova.persistence.coordination.api.provider.CoordinationProvider::close)),
                 () -> lifecycle.step("datasource",

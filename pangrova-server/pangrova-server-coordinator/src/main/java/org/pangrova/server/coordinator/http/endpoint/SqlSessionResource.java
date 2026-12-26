@@ -26,6 +26,8 @@ import org.pangrova.query.api.session.SqlSessionStore;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.security.api.authentication.ForegroundAuthenticationProof;
+import org.pangrova.security.authentication.AuthenticationManager;
 import org.pangrova.security.api.tenant.ResolvedTenantContext;
 import org.pangrova.security.tenant.TenantResolver;
 
@@ -55,10 +57,12 @@ public final class SqlSessionResource {
 
     private final SqlSessionStore store;
     private final TenantResolver tenants;
+    private final AuthenticationManager authentication;
 
-    public SqlSessionResource(SqlSessionStore store, TenantResolver tenants) {
+    public SqlSessionResource(SqlSessionStore store, TenantResolver tenants, AuthenticationManager authentication) {
         this.store = Objects.requireNonNull(store, "SQL session store");
         this.tenants = Objects.requireNonNull(tenants, "tenant resolver");
+        this.authentication = Objects.requireNonNull(authentication, "original authentication issuer");
     }
 
     /** Uses a client key and returns the immutable revision-zero receipt, not the latest head. */
@@ -67,6 +71,7 @@ public final class SqlSessionResource {
             @Context ContainerRequestContext context) {
         var owner = owner(context);
         var request = parseOpen(body, keys);
+        requireForeground(context, SqlSessionForegroundRequests.open(owner, request));
         return noStore(Response.ok(receipt(store.openOrReplay(owner, request))));
     }
 
@@ -74,7 +79,10 @@ public final class SqlSessionResource {
     @GET
     @Path("/{sessionId}")
     public Response activeHead(@PathParam("sessionId") String sessionId, @Context ContainerRequestContext context) {
-        return noStore(Response.ok(receipt(store.activeHead(owner(context), canonicalUuid(sessionId)))));
+        var owner = owner(context);
+        UUID session = canonicalUuid(sessionId);
+        requireForeground(context, SqlSessionForegroundRequests.activeHead(owner, session));
+        return noStore(Response.ok(receipt(store.activeHead(owner, session))));
     }
 
     /** Replays a specific accepted SET operation, even after a later revision or closure. */
@@ -84,6 +92,7 @@ public final class SqlSessionResource {
             @Context ContainerRequestContext context) {
         var owner = owner(context);
         var key = new SqlSessionState.ReceiptKey(canonicalUuid(sessionId), canonicalUuid(queryId).toString());
+        requireForeground(context, SqlSessionForegroundRequests.assignmentReceipt(owner, key));
         var accepted = store.mutationReceipt(owner, key)
                 .orElseThrow(() -> new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE));
         return noStore(Response.ok(receipt(accepted)));
@@ -93,8 +102,28 @@ public final class SqlSessionResource {
     @DELETE
     @Path("/{sessionId}")
     public Response close(@PathParam("sessionId") String sessionId, @Context ContainerRequestContext context) {
-        store.close(owner(context), canonicalUuid(sessionId));
+        var owner = owner(context);
+        UUID session = canonicalUuid(sessionId);
+        requireForeground(context, SqlSessionForegroundRequests.close(owner, session));
+        store.close(owner, session);
         return noStore(Response.noContent());
+    }
+
+    private void requireForeground(ContainerRequestContext context,
+            ForegroundAuthenticationProof.ForegroundSqlSessionRequest exact) {
+        Object issued = context.getProperty(AuthenticationFilter.FOREGROUND_PROOF_PROPERTY);
+        if (!(issued instanceof ForegroundAuthenticationProof proof)) {
+            throw new AuthenticationRequiredException("SQL session requires the original foreground authentication");
+        }
+        try {
+            proof.bindSessionRequest(exact);
+            var actual = authentication.requireIssuedForegroundSessionProof(proof, exact);
+            if (!actual.equals(context.getProperty(AuthenticationFilter.USER_IDENTITY_PROPERTY))) {
+                throw new SecurityException("Different original authenticated identity");
+            }
+        } catch (SecurityException invalid) {
+            throw new AuthenticationRequiredException("Original foreground SQL session authentication is unavailable");
+        }
     }
 
     private SqlSessionState.Owner owner(ContainerRequestContext context) {

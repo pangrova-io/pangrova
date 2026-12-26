@@ -111,6 +111,16 @@ public class IcebergSplitManager implements ConnectorSplitManager {
             ConnectorTableHandle table,
             DynamicFilter dynamicFilter,
             Constraint constraint) {
+        return IcebergCatalogSessionScope.withCatalog(catalog, session,
+                () -> getSplitsScoped(transaction, session, table, dynamicFilter, constraint));
+    }
+
+    private ConnectorSplitSource getSplitsScoped(
+            ConnectorTransactionHandle transaction,
+            ConnectorSession session,
+            ConnectorTableHandle table,
+            DynamicFilter dynamicFilter,
+            Constraint constraint) {
         if (table instanceof IcebergFileTableHandle files) {
             IcebergFileReadSelector.validate(files, resolveTable(files.baseTable()));
             return ConnectorSplitSource.fixed(files.manifests().stream()
@@ -158,16 +168,17 @@ public class IcebergSplitManager implements ConnectorSplitManager {
                 snapshotRegistry.pinSnapshotForQuery(session.getProperties().get("queryId"),
                         icebergTable.schemaName(), icebergTable.tableName(), selected.snapshot());
             }
-            return acceptedSplits(selected, icebergTable, null, constraint, null);
+            return acceptedSplits(session, selected, icebergTable, null, constraint, null);
         }
         var initial = acceptedReads.initialWriteSeed(session, icebergTable);
         if (initial.isPresent()) {
             final var selected = icebergTable;
-            return acceptedReads.withInitialTable(initial.orElseThrow(), sdk -> {
+            return acceptedReads.withInitialTable(session, initial.orElseThrow(), sdk -> {
                 IcebergReadBinder.validateSelected(sdk, selected);
                 return ConnectorSplitSource.fixed(List.of());
             });
         }
+        requireExternalSplitFallback();
         Table icebergSdkTable = resolveTable(icebergTable);
         IcebergReadBinder.validateSelected(icebergSdkTable, icebergTable);
         return planBoundSplits(session, icebergTable, icebergSdkTable, constraint, null);
@@ -177,6 +188,14 @@ public class IcebergSplitManager implements ConnectorSplitManager {
     public ConnectorSplitSource getBoundSplits(ConnectorTransactionHandle transaction,
             ConnectorSession session, ConnectorMetadata metadata, ConnectorReadSelection binding,
             DynamicFilter dynamicFilter, Constraint constraint, SplitPlanningBudget budget) {
+        return IcebergCatalogSessionScope.withCatalog(catalog, session,
+                () -> getBoundSplitsScoped(transaction, session, metadata, binding, dynamicFilter, constraint,
+                        budget));
+    }
+
+    private ConnectorSplitSource getBoundSplitsScoped(ConnectorTransactionHandle transaction,
+            ConnectorSession session, ConnectorMetadata metadata, ConnectorReadSelection binding,
+            DynamicFilter dynamicFilter, Constraint constraint, SplitPlanningBudget budget) {
         budget.check(0);
         if (binding.state() == org.pangrova.connector.api.enums.ReadSnapshotState.EMPTY
                 || !(binding.handle() instanceof IcebergTableHandle handle)) {
@@ -184,19 +203,26 @@ public class IcebergSplitManager implements ConnectorSplitManager {
                     transaction, session, metadata, binding, dynamicFilter, constraint, budget);
         }
         var accepted = acceptedReads.lookup(session, handle);
-        if (accepted.isPresent()) return acceptedSplits(accepted.get(), handle, binding, constraint, budget);
+        if (accepted.isPresent()) return acceptedSplits(session, accepted.get(), handle, binding, constraint, budget);
+        requireExternalSplitFallback();
         Table table = IcebergCatalogTables.resolveTable(catalog, handle);
         IcebergReadBinder.validate(table, handle, binding);
         return planBoundSplits(session, handle, table, constraint, budget);
     }
 
-    private ConnectorSplitSource acceptedSplits(RetainedIcebergSnapshot selected,
+    private void requireExternalSplitFallback() {
+        if (acceptedReads.selectedInternal()) {
+            throw new SecurityException("Selected Iceberg read has no exact original authority");
+        }
+    }
+
+    private ConnectorSplitSource acceptedSplits(ConnectorSession session, RetainedIcebergSnapshot selected,
             IcebergTableHandle handle, ConnectorReadSelection binding, Constraint constraint,
             SplitPlanningBudget budget) {
         if (IcebergTableHandle.READ_MODE_INCREMENTAL.equals(handle.readMode())) {
             throw new UnsupportedOperationException("Retained Iceberg publication needs one snapshot");
         }
-        return acceptedReads.openSplits(selected, handle, binding, constraint, budget);
+        return acceptedReads.openSplits(session, selected, handle, binding, constraint, budget);
     }
 
     private ConnectorSplitSource planBoundSplits(ConnectorSession session, IcebergTableHandle handle,

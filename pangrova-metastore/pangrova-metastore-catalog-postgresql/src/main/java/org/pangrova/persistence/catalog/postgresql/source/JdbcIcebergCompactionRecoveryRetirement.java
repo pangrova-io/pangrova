@@ -5,6 +5,7 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.persistence.jdbc.operation.JdbcExecutionIdentityLock;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
+import org.pangrova.persistence.workflow.api.maintenance.IcebergCompactionRecoveryRetirement;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -14,7 +15,7 @@ import java.util.UUID;
 
 /** Routes a retained Iceberg admission to its own successor and physical retirement decisions. */
 @Internal
-public final class JdbcIcebergCompactionRecoveryRetirement {
+public final class JdbcIcebergCompactionRecoveryRetirement implements IcebergCompactionRecoveryRetirement {
     private static final int UUID_LENGTH = 36;
     private static final String ORIGINAL = """
             FROM iceberg_compaction_admissions a
@@ -33,6 +34,7 @@ public final class JdbcIcebergCompactionRecoveryRetirement {
     }
 
     /** Advisory only. No current table name or successor lease may substitute for the original admission. */
+    @Override
     public boolean ownsOriginal(ExecutionAnchor claim) {
         UUID run = runId(claim);
         if (run == null) return false;
@@ -47,6 +49,7 @@ public final class JdbcIcebergCompactionRecoveryRetirement {
     }
 
     /** A pending final page may wait only when every original attempt has both a drain and output. */
+    @Override
     public boolean awaitsPublication(ExecutionAnchor claim) {
         UUID run = runId(claim);
         if (run == null) return false;
@@ -74,11 +77,13 @@ public final class JdbcIcebergCompactionRecoveryRetirement {
         }
     }
 
+    @Override
     public boolean confirmTerminal(ExecutionAnchor claim) {
         return confirm(claim, true);
     }
 
     /** The database fences the successor and rejects any issuance, object, settlement or live original lease. */
+    @Override
     public boolean confirmUnstarted(ExecutionAnchor claim) {
         return confirm(claim, false);
     }

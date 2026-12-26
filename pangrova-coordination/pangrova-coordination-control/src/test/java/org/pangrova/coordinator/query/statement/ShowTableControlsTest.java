@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.query.statement;
 
 import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
+import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority;
 
 import org.pangrova.metadata.testinfra.TestCatalogRegistry;
 
@@ -54,6 +55,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.pangrova.coordinator.query.statement.StatementTestSessions.context;
 import static org.pangrova.coordinator.query.statement.StatementTestSessions.executionContext;
 
@@ -98,6 +100,69 @@ class ShowTableControlsTest {
         assertThat(row.getString("table_id")).isNotBlank();
         assertThat(row.getString("format_table_uuid")).isEqualTo("uuid-orders");
         assertThat(row.getString("version_token")).isEqualTo("uuid-orders:snapshot-1");
+    }
+
+    @Test
+    void metaModeRejectsStaleCatalogProjectionForUnscopedTableControls() {
+        registry.tableControl().registrations().registerCreated("test_cat", "default", "orders", "alice",
+                Optional.of(identity("orders")), Optional.of(version("orders")));
+        CatalogMetadataAuthority.CatalogSnapshot stale = new CatalogMetadataAuthority.CatalogSnapshot(
+                "test_cat", "stale-incarnation", 999L, "00".repeat(32), "test",
+                "CONNECTOR", "ACTIVE", "SERVING", Set.of());
+        CatalogMetadataAuthority authority = new CatalogMetadataAuthority() {
+            @Override
+            public CatalogAccess read(String tenantId, String principal) {
+                assertThat(tenantId).isEqualTo("tenant-a");
+                assertThat(principal).isEqualTo("statement-user");
+                return new CatalogAccess() {
+                    @Override
+                    public List<String> visibleCatalogNames() {
+                        return List.of("test_cat");
+                    }
+
+                    @Override
+                    public Optional<CatalogSnapshot> catalog(String name) {
+                        return "test_cat".equals(name) ? Optional.of(stale) : Optional.empty();
+                    }
+
+                    @Override
+                    public boolean canAccessCatalog(String catalog) {
+                        return "test_cat".equals(catalog);
+                    }
+
+                    @Override
+                    public boolean canAccessSchema(String catalog, String schema) {
+                        return canAccessCatalog(catalog);
+                    }
+
+                    @Override
+                    public boolean canShowSchemas(String catalog) {
+                        return canAccessCatalog(catalog);
+                    }
+
+                    @Override
+                    public boolean canShowTables(String catalog, String schema) {
+                        return canAccessCatalog(catalog);
+                    }
+
+                    @Override
+                    public boolean canShowColumns(String catalog, String schema, String table) {
+                        return canAccessCatalog(catalog);
+                    }
+
+                    @Override
+                    public boolean canSelectTable(String catalog, String schema, String table) {
+                        return canAccessCatalog(catalog);
+                    }
+                };
+            }
+        };
+        var metaExecutor = new ShowDescribeExecutor(registry, null, authority);
+
+        assertThatThrownBy(() -> metaExecutor.executeShowTableControls(
+                statement("SHOW TABLE CONTROLS"), context()))
+                .isInstanceOf(org.pangrova.metadata.api.exception.CatalogBackendException.class)
+                .hasMessageContaining("Meta catalog baseline projection differs");
     }
 
     @Test

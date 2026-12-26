@@ -2,10 +2,11 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.protocol.catalog.enums.PaimonCompactionPreparationPhase;
+import org.pangrova.persistence.workflow.api.maintenance.enums.PaimonCompactionPreparationPhase;
 import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.persistence.jdbc.operation.JdbcExecutionIdentityLock;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
+import org.pangrova.persistence.workflow.api.maintenance.PaimonCompactionRecoveryRetirement;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -15,7 +16,7 @@ import java.util.UUID;
 
 /** Confirms only a format-owned terminal and its original physical exit, before ordinary execution retirement. */
 @Internal
-public final class JdbcPaimonCompactionRecoveryRetirement {
+public final class JdbcPaimonCompactionRecoveryRetirement implements PaimonCompactionRecoveryRetirement {
     private final JdbcConnectionSource connections;
 
     public JdbcPaimonCompactionRecoveryRetirement(DataSource data) {
@@ -23,6 +24,7 @@ public final class JdbcPaimonCompactionRecoveryRetirement {
     }
 
     /** Observes whether the original run has a retained Paimon compaction admission. */
+    @Override
     public boolean ownsOriginal(UUID runId) {
         try (var c = connections.open(); var select = c.prepareStatement(
                 "SELECT 1 FROM paimon_compaction_admissions WHERE run_id=?")) {
@@ -36,6 +38,7 @@ public final class JdbcPaimonCompactionRecoveryRetirement {
     }
 
     /** One advisory snapshot; the publication transaction still rechecks the original evidence. */
+    @Override
     public PaimonCompactionPreparationPhase observePreparation(UUID runId) {
         try (var c = connections.open(); var select = c.prepareStatement("""
                 SELECT CASE
@@ -67,6 +70,7 @@ public final class JdbcPaimonCompactionRecoveryRetirement {
     }
 
     /** A prepared start alone never permits another metadata submission. */
+    @Override
     public boolean confirmAbandonedPreparation(ExecutionAnchor claim, String holder, long epoch) {
         if (holder == null || holder.isBlank() || epoch <= 0) {
             throw new IllegalArgumentException("Expected an exact successor maintenance lease");
@@ -74,11 +78,13 @@ public final class JdbcPaimonCompactionRecoveryRetirement {
         return confirm(claim, "SELECT confirm_abandoned_paimon_compaction_preparation(?,?,?,?,?,?)", holder, epoch);
     }
 
+    @Override
     public boolean confirm(ExecutionAnchor claim) {
         return confirm(claim, "SELECT confirm_paimon_compaction_recovery_drained(?,?,?,?)");
     }
 
     /** No-dispatch recovery is a separate positive terminal decision, not a publication or drain inference. */
+    @Override
     public boolean confirmUnstarted(ExecutionAnchor claim) {
         return confirm(claim, "SELECT confirm_unstarted_worker_compaction_drained(?,?,?,?)");
     }

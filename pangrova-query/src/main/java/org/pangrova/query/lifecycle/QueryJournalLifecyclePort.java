@@ -45,6 +45,19 @@ public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
 
     Optional<QueryAcceptance> findAcceptance(String principal, String idempotencyKeyDigest);
 
+    /**
+     * Finds the exact retained acceptance for this request and statement. Meta
+     * mode resolves it from the authoritative retained QueryJournal record;
+     * local projections keep their existing lookup behavior.
+     */
+    default Optional<QueryAcceptance> findAcceptance(QuerySession session, QueryAcceptanceRequest request,
+            String sql) {
+        if (!request.explicitKey()) {
+            return Optional.empty();
+        }
+        return findAcceptance(request.principal(), request.idempotencyKeyDigest());
+    }
+
     void purgeExpiredAcceptances();
 
     void terminal(QueryTerminalCleanup.Context context);

@@ -47,6 +47,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.TrustManagerFactory;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Real SDK HTTPS requests against isolated temporary object protocol fixtures. */
 class S3ExpectedOwnerTlsTest {
@@ -201,6 +202,80 @@ class S3ExpectedOwnerTlsTest {
     }
 
     @Test
+    void boundedReservationKeepsOneVersioningPutAckAndNeverReplaysUnknown() throws Exception {
+        try (var fixture = new Fixture(directory); var client = fixture.client()) {
+            var location = fixture.location;
+            var storage = S3ObjectStoreAccessor.forScopedClient(client, location.profile());
+            var setup = java.time.Duration.ofSeconds(5);
+            var original = storage.putReservedRevision(location, "object", input(), DATA.length, null, setup);
+            assertThat(storage.statReservedRevision(location, original, setup).size()).isEqualTo(DATA.length);
+            assertThat(fixture.calls).containsExactly("VERSIONING", "PUT", "HEAD");
+            fixture.calls.clear();
+
+            try (var block = fixture.block("VERSIONING")) {
+                long start = System.nanoTime();
+                assertThatThrownBy(() -> storage.putReservedRevision(location, "attempt2", input(), DATA.length,
+                        null, java.time.Duration.ofMillis(500))).isInstanceOf(RuntimeException.class);
+                assertThat(block.entered.getCount()).isZero();
+                assertThat(java.time.Duration.ofNanos(System.nanoTime() - start)).isLessThan(setup);
+                assertThat(fixture.calls).containsExactly("VERSIONING");
+            }
+            fixture.calls.clear();
+            try (var block = fixture.block("PUT")) {
+                assertThatThrownBy(() -> storage.putReservedRevision(location, "attempt3", input(), DATA.length,
+                        null, java.time.Duration.ofSeconds(1))).isInstanceOf(RuntimeException.class);
+                assertThat(block.entered.getCount()).isZero();
+                assertThat(fixture.calls).containsExactly("VERSIONING", "PUT");
+                assertThat(fixture.uploads).hasSize(2);
+            }
+            fixture.calls.clear();
+            try (var block = fixture.block("HEAD")) {
+                assertThatThrownBy(() -> storage.statReservedRevision(location, original,
+                        java.time.Duration.ofMillis(500))).isInstanceOf(RuntimeException.class);
+                assertThat(block.entered.getCount()).isZero();
+                assertThat(fixture.calls).containsExactly("HEAD");
+            }
+            assertThat(storage.statReservedRevision(location, original, setup).size()).isEqualTo(DATA.length);
+        }
+    }
+
+    @Test
+    void boundedAcknowledgedMetadataReadPrechargesAndNeverReentersPut() throws Exception {
+        var cancellation = new java.util.concurrent.ScheduledThreadPoolExecutor(1);
+        try (var fixture = new Fixture(directory); var client = fixture.client()) {
+            var location = fixture.location;
+            var storage = S3ObjectStoreAccessor.forScopedClient(client, location.profile());
+            var budget = java.time.Duration.ofSeconds(5);
+            var target = location.exactTarget("object", DATA.length);
+            assertThatThrownBy(() -> org.pangrova.filesystem.api.object.ReservedObjectTransfer.putOriginal(
+                    storage, location, "object", target, input(), null, java.time.Duration.ZERO))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThat(fixture.calls).isEmpty();
+            var original = org.pangrova.filesystem.api.object.ReservedObjectTransfer.putOriginal(
+                    storage, location, "object", target, input(), null, budget);
+            assertThat(fixture.calls).containsExactly("VERSIONING", "PUT");
+            var charged = new java.util.concurrent.atomic.AtomicLong();
+            String sha = Sha256Digests.sha256Hex(DATA);
+            assertThat(ExactObjectRangeTransfer.readVerifiedReserved(storage, location, original, sha,
+                    DATA.length, charged::addAndGet, () -> budget, cancellation, () -> {})).isEqualTo(DATA);
+            assertThat(charged.get()).isEqualTo(DATA.length);
+            assertThat(fixture.calls).containsExactly("VERSIONING", "PUT", "HEAD", "RANGE");
+            assertThatThrownBy(() -> ExactObjectRangeTransfer.readVerifiedReserved(storage, location, original,
+                    sha, DATA.length, ignored -> { throw new IllegalStateException("budget denied"); },
+                    () -> budget, cancellation, () -> {})).isInstanceOf(IllegalStateException.class);
+            assertThat(fixture.calls).containsExactly("VERSIONING", "PUT", "HEAD", "RANGE");
+            assertThatThrownBy(() -> ExactObjectRangeTransfer.readVerifiedReserved(storage, location, original,
+                    Sha256Digests.sha256Hex(new byte[]{1}), DATA.length, charged::addAndGet,
+                    () -> budget, cancellation, () -> {})).isInstanceOf(IOException.class);
+            assertThat(fixture.calls).containsExactly("VERSIONING", "PUT", "HEAD", "RANGE", "HEAD", "RANGE");
+            assertThat(fixture.uploads).hasSize(1);
+            fixture.verifyOwner();
+        } finally {
+            cancellation.shutdownNow();
+        }
+    }
+
+    @Test
     void normalObjectOperationsPreserveTheDeclaredBucketOwner() throws Exception {
         try (var fixture = new Fixture(directory);
                 var client = fixture.client()) {
@@ -313,6 +388,40 @@ class S3ExpectedOwnerTlsTest {
         private final List<String> versionQueries = new CopyOnWriteArrayList<>();
         private volatile boolean omitHeadVersion;
         private volatile boolean deleted;
+        private volatile Block deadlineBlock;
+
+        Block block(String operation) {
+            var value = new Block(operation);
+            deadlineBlock = value;
+            return value;
+        }
+
+        private final class Block implements AutoCloseable {
+            final String operation;
+            final java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+            final java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+
+            private Block(String operation) { this.operation = operation; }
+
+            @Override public void close() {
+                deadlineBlock = null;
+                release.countDown();
+            }
+        }
+
+        private void awaitBlock(String operation) throws IOException {
+            var block = deadlineBlock;
+            if (block == null || !operation.equals(block.operation)) return;
+            block.entered.countDown();
+            try {
+                if (!block.release.await(6, java.util.concurrent.TimeUnit.SECONDS)) {
+                    throw new IOException("Fixture request not released");
+                }
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+                throw new IOException(failure);
+            }
+        }
 
         Fixture(Path directory) throws Exception {
             ca = new TestTlsAuthority(directory);
@@ -361,6 +470,7 @@ class S3ExpectedOwnerTlsTest {
                 String authorization = exchange.getRequestHeaders().getFirst("Authorization");
                 signedOwners.add(authorization != null && authorization.contains("SignedHeaders=")
                         && authorization.contains("x-amz-expected-bucket-owner"));
+                if (!"PUT".equals(operation)) awaitBlock(operation);
                 switch (operation) {
                     case "HEAD" -> {
                         metadata(exchange);
@@ -379,6 +489,7 @@ class S3ExpectedOwnerTlsTest {
                             + "</VersioningConfiguration>");
                     case "PUT", "PART" -> {
                         uploads.add(S3UploadWire.read(exchange));
+                        awaitBlock(operation);
                         metadata(exchange);
                         exchange.sendResponseHeaders(200, -1);
                     }

@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.common.client.query.PublicQuerySettingSchema;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.common.enums.StorageType;
 import org.apache.iceberg.CatalogUtil;
@@ -15,6 +16,7 @@ import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.plugin.ConnectorContext;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
 import org.pangrova.connector.api.metadata.ConnectorStorageContract;
+import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority;
 import org.pangrova.connector.api.enums.RoutePolicy;
 import org.pangrova.connector.api.enums.WarehouseRoute;
 
@@ -33,6 +35,12 @@ public class IcebergConnectorFactory implements ConnectorFactory {
 
     private static final String CATALOG_TYPE_KEY = "catalog-type";
     private static final String CATALOG_TYPE_REST = "rest";
+
+    @Override
+    public Map<String, PublicQuerySettingSchema.Rule> publicQuerySettings(
+            PublicQuerySettingSchema.CatalogResourceBounds bounds) {
+        return bounds.eagerFirstStripeDeclaration();
+    }
 
     @Override
     public int apiVersion() {
@@ -69,11 +77,43 @@ public class IcebergConnectorFactory implements ConnectorFactory {
     public Connector create(String catalogName, Map<String, String> config, ConnectorContext context) {
         Map<String, String> properties = normalizeCatalogProperties(config);
         IcebergScopedFileIO.validate(properties);
+        boolean metaType = "meta".equals(properties.get("type"));
+        if (metaType && (context == null || context.managedTableCatalogAuthority().isEmpty())) {
+            throw new IllegalArgumentException(
+                    "Iceberg catalog type=meta requires verified internal Meta managed catalog authority");
+        }
         Set<String> accessibleKeys = parseAccessibleKeys(properties.get(ENCRYPTION_ACCESSIBLE_KEYS));
         var hadoopConf = new org.apache.hadoop.conf.Configuration();
         Catalog catalog;
         FileIO fileIO = null;
-        if (IcebergScopedFileIO.isScoped(properties)) {
+        var tableAuthority = context == null
+                ? java.util.Optional.<ManagedTableCatalogAuthority>empty()
+                : context.managedTableCatalogAuthority();
+        if (tableAuthority.isPresent() && !metaType) {
+            throw new IllegalArgumentException(
+                    "Managed Meta table catalog authority requires an explicit Iceberg type=meta catalog");
+        }
+        if (tableAuthority.isPresent()) {
+            hadoopConf.set("fs.file.impl", org.apache.hadoop.fs.RawLocalFileSystem.class.getName());
+            hadoopConf.setBoolean("fs.file.impl.disable.cache", true);
+            hadoopConf.set("fs.defaultFS", "file:///");
+            properties.forEach(hadoopConf::set);
+            FileIO selected;
+            if (IcebergScopedFileIO.isScoped(properties)) {
+                selected = IcebergScopedFileIO.create(properties);
+            } else {
+                selected = new HadoopFileIO(hadoopConf);
+            }
+            try {
+                catalog = new MetaIcebergCatalog(catalogName, tableAuthority.orElseThrow(),
+                        IcebergCatalogSessionScope::requireCurrent, selected, properties,
+                        properties.get("warehouse"));
+            } catch (RuntimeException | Error failure) {
+                ResourceCloser.closeOnFailure(failure, selected);
+                throw failure;
+            }
+            fileIO = selected;
+        } else if (IcebergScopedFileIO.isScoped(properties)) {
             var scoped = IcebergScopedFileIO.create(properties);
             try {
                 catalog = IcebergJdbcCatalogScope.open(catalogName, properties, hadoopConf, scoped);
@@ -116,7 +156,8 @@ public class IcebergConnectorFactory implements ConnectorFactory {
                     && properties.getOrDefault("uri", "").startsWith("jdbc:postgresql:");
             var accepted = IcebergAcceptedReads.NONE;
             if (IcebergScopedFileIO.isScoped(properties) && context != null
-                    && context.managedSourceCatalog().isPresent()) {
+                    && context.managedSourceCatalog().isPresent()
+                    && context.managedTableCatalogAuthority().isEmpty()) {
                 String warehouse = properties.get("warehouse");
                 String scheme = URI.create(warehouse).getScheme();
                 StorageType type = StorageType.valueOf(scheme.toUpperCase(Locale.ROOT));
@@ -167,11 +208,14 @@ public class IcebergConnectorFactory implements ConnectorFactory {
             selected = selected != null ? selected : "hadoop";
             properties.put("type", selected);
         }
-        if ("hadoop".equals(selected) || "jdbc".equals(selected)) {
+        if ("hadoop".equals(selected) || "jdbc".equals(selected) || "meta".equals(selected)) {
             requireProperty(properties, "warehouse", selected);
         }
         if ("jdbc".equals(selected) || "rest".equals(selected)) {
             requireProperty(properties, "uri", selected);
+        }
+        if ("rest".equals(selected) && properties.containsKey("catalog-impl")) {
+            throw new IllegalArgumentException("REST Iceberg cannot mix type=rest and catalog-impl");
         }
         return properties;
     }

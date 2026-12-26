@@ -142,5 +142,22 @@ public final class StageImportAccess {
         }
     }
 
+    /** Exact original historical preparation issuance for recovery; neither new admission nor proof of drain. */
+    @org.pangrova.common.api.annotation.Internal
+    public record PredecessorIssuance(Attempt attempt, OriginalIssuance original, long timestampMs,
+            String workerHost, int workerHttpPort) {
+        private static final int MAX_TCP_PORT = 65_535;
+
+        public PredecessorIssuance {
+            Objects.requireNonNull(attempt);
+            Objects.requireNonNull(original);
+            if (!Sha256Digests.equalSha256(attempt.admissionSha256(), original.admissionSha256())
+                    || workerHost == null || workerHost.isBlank() || workerHttpPort <= 0
+                    || workerHttpPort > MAX_TCP_PORT || timestampMs < 0) {
+                throw new IllegalArgumentException("Invalid original Stage predecessor issuance");
+            }
+        }
+    }
+
     public record Redemption(StageImportManifest manifest, StageImportManifest.Source source) {}
 }

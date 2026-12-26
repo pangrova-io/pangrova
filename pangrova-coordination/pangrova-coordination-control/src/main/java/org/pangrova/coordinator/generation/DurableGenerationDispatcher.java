@@ -386,7 +386,7 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
                 ownedJobs.remove(key, anchor);
             }
             case PUBLISHED, FAILED, CANCELLED -> {
-                executionOwnership.release(key);
+                executionOwnership.release(anchor);
                 ownedJobs.remove(key, anchor);
             }
             default -> graphs.resume(key, anchor);

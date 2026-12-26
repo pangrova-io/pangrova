@@ -1,0 +1,210 @@
+name: V17 R0 Rust candidate qualification
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+    paths:
+      - '.pangrova/metastore-v17/qualification/rust/**'
+      - '.github/workflows/metastore-r0-rust-qualification.yml'
+      - 'pangrova-lance/rust-toolchain.toml'
+      - '.pangrova/scripts/proto-descriptor-diff.sh'
+      - 'pom.xml'
+  workflow_dispatch:
+    inputs:
+      expected-sha:
+        description: Exact branch commit to qualify
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    name: Select changed R0 probe or explicit exact-SHA qualification
+    runs-on: ubuntu-24.04
+    outputs:
+      selected: ${{ steps.scope.outputs.selected }}
+      tested-sha: ${{ steps.scope.outputs.tested-sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check exact revision and avoid unrelated native rebuild
+        id: scope
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || inputs.expected-sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          BEFORE_SHA: ${{ github.event.before }}
+        shell: bash
+        run: |
+          python3 .pangrova/metastore-v17/qualification/rust/tests/test_r0_scope.py
+          bash .pangrova/metastore-v17/qualification/rust/select-r0-scope.sh
+
+  qualify:
+    name: R0 selected native dependency probe (${{ matrix.target }})
+    needs: select
+    if: needs.select.outputs.selected == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu, protoc: linux-x86_64 }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, protoc: linux-aarch_64 }
+          - { runner: macos-15-intel, target: x86_64-apple-darwin, protoc: osx-x86_64 }
+          - { runner: macos-15, target: aarch64-apple-darwin, protoc: osx-aarch_64 }
+    env:
+      PROBE: .pangrova/metastore-v17/qualification/rust
+      TESTED_SHA: ${{ needs.select.outputs.tested-sha }}
+      EXPECTED_HOST: ${{ matrix.target }}
+      PROTOC_CLASSIFIER: ${{ matrix.protoc }}
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: never
+      RUSTFLAGS: '-D warnings'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.select.outputs.tested-sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Verify pinned host compiler and original protocol toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/r0-evidence"
+          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+          printf 'source.commit=%s\nhost=%s\n' "$TESTED_SHA" "$EXPECTED_HOST" > "$RUNNER_TEMP/r0-evidence/identity.txt"
+          channel="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' pangrova-lance/rust-toolchain.toml)"
+          test "$channel" = 1.98.1
+          rustup toolchain install "$channel" --profile minimal
+          export RUSTUP_TOOLCHAIN="$channel"
+          [[ "$(rustc --version)" == "rustc $channel "* ]]
+          [[ "$(cargo --version)" == "cargo $channel "* ]]
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "$EXPECTED_HOST"
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends build-essential clang libclang-dev openssl cmake pkg-config
+          fi
+          command -v clang
+          command -v c++
+          command -v openssl
+          command -v cmake
+          command -v pkg-config
+          resource_dir="$(clang -print-resource-dir)"
+          test -s "$resource_dir/include/stdbool.h"
+          libclang_dir="$(dirname "$(dirname "$resource_dir")")"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            test -n "$(find "$libclang_dir" -maxdepth 1 -name 'libclang.so*' -print -quit)"
+          else
+            test -s "$libclang_dir/libclang.dylib"
+          fi
+          echo "LIBCLANG_PATH=$libclang_dir" >> "$GITHUB_ENV"
+          echo "BINDGEN_EXTRA_CLANG_ARGS=-resource-dir=$resource_dir" >> "$GITHUB_ENV"
+          export MAVEN_REPO_LOCAL="$RUNNER_TEMP/r0-maven"
+          # Existing --prepare-only resolves only protoc/protobuf-java with Maven -C and verifies --version.
+          bash .pangrova/scripts/proto-descriptor-diff.sh --prepare-only
+          protoc="$MAVEN_REPO_LOCAL/com/google/protobuf/protoc/4.36.2/protoc-4.36.2-$PROTOC_CLASSIFIER.exe"
+          test "$("$protoc" --version)" = 'libprotoc 36.2'
+          echo "PROTOC=$protoc" >> "$GITHUB_ENV"
+          {
+            printf 'source.commit=%s\n' "$TESTED_SHA"
+            printf 'host=%s\n' "$EXPECTED_HOST"
+            rustc -vV
+            cargo --version
+            "$protoc" --version
+            clang --version
+            c++ --version
+            uname -a
+          } > "$RUNNER_TEMP/r0-evidence/toolchain.txt"
+          python3 - "$PROBE/Cargo.lock" "$protoc" > "$RUNNER_TEMP/r0-evidence/input-sha256.txt" <<'PY'
+          from pathlib import Path
+          import hashlib, sys
+          for name, path in zip(("Cargo.lock", "protoc"), sys.argv[1:]):
+              print(hashlib.sha256(Path(path).read_bytes()).hexdigest(), name)
+          PY
+      - name: Resolve exact selected host crate graph
+        working-directory: ${{ env.PROBE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --all-features --format-version 1 --filter-platform "$EXPECTED_HOST" > "$RUNNER_TEMP/r0-metadata.json"
+          cargo tree --locked --all-features -e normal,build > "$RUNNER_TEMP/r0-evidence/dependency-tree.txt"
+          cargo tree --locked --all-features --duplicates > "$RUNNER_TEMP/r0-evidence/duplicates.txt"
+          python3 - "$RUNNER_TEMP/r0-metadata.json" "$RUNNER_TEMP/r0-evidence/selected-host-packages.json" <<'PY'
+          import hashlib, json, sys, tomllib
+          from pathlib import Path
+          metadata = json.loads(Path(sys.argv[1]).read_text())
+          lock = {(p["name"], p["version"]): p for p in tomllib.loads(Path("Cargo.lock").read_text())["package"]}
+          packages = {p["id"]: p for p in metadata["packages"]}
+          def label(p):
+              return p["name"] + "@" + p["version"]
+          inventory = []
+          verified = 0
+          for package in sorted(packages.values(), key=label):
+              locked = lock[package["name"], package["version"]]
+              checksum = locked.get("checksum")
+              row = {"package": label(package), "license": package["license"], "registry_sha256": checksum}
+              if package["source"] is None:
+                  if checksum is not None:
+                      raise ValueError("local package unexpectedly has registry checksum")
+              else:
+                  if package["source"] != "registry+https://github.com/rust-lang/crates.io-index" or not checksum:
+                      raise ValueError("unexpected dependency source: " + label(package))
+                  manifest = Path(package["manifest_path"])
+                  registry = manifest.parent.parent.parent.parent
+                  if manifest.parent.parent.parent.name != "src" or registry.name != "registry":
+                      raise ValueError("unexpected registry cache path for " + label(package))
+                  archive = registry / "cache" / manifest.parent.parent.name / (package["name"] + "-" + package["version"] + ".crate")
+                  with archive.open("rb") as stream:
+                      actual = hashlib.file_digest(stream, "sha256").hexdigest()
+                  if actual != checksum:
+                      raise ValueError("registry archive checksum mismatch: " + label(package))
+                  row["archive_verified"] = True
+                  verified += 1
+              inventory.append(row)
+          if verified == 0:
+              raise ValueError("no registry dependency archives verified")
+          graph = [
+              {"package": label(packages[n["id"]]), "features": sorted(n["features"]),
+               "dependencies": sorted(label(packages[d]) for d in n["dependencies"])}
+              for n in sorted(metadata["resolve"]["nodes"], key=lambda n: label(packages[n["id"]]))
+          ]
+          features_by_name = {n["package"].split("@",1)[0]: set(n["features"]) for n in graph}
+          if "aws_lc_rs" not in features_by_name.get("rustls", set()) or "ring" in features_by_name.get("rustls", set()):
+              raise ValueError("selected rustls must use AWS-LC only")
+          if "tls-aws-lc" not in features_by_name.get("tonic", set()) or "tls-ring" in features_by_name.get("tonic", set()) or "ring" in features_by_name.get("rustls-webpki", set()):
+              raise ValueError("selected transport/WebPKI must not activate ring")
+          for required in ("aws-lc-rs","aws-lc-sys","serde_json","zmij"):
+              if required not in features_by_name:
+                  raise ValueError("new exact dependency absent from selected host graph: "+required)
+          Path(sys.argv[2]).write_text(json.dumps({"scope": "test-only selected host declared-license inventory", "registry_archives_verified": verified, "packages": inventory, "graph": graph}, indent=2) + "\n")
+          PY
+      - name: Compile, link and execute selected native release qualification
+        working-directory: ${{ env.PROBE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash run-core-probe.sh --native-release 2>&1 | tee "$RUNNER_TEMP/r0-evidence/native-release-tests.log"
+          grep -F 'test native::native_cross_cf_sync_snapshot_reopen_and_group_isolation ... ok' "$RUNNER_TEMP/r0-evidence/native-release-tests.log"
+          grep -F 'test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' "$RUNNER_TEMP/r0-evidence/native-release-tests.log"
+          echo "Selected library probe passed; this is not production Raft storage-suite, S03, or deployment qualification."
+      - name: Preserve exact test outcome and dependency evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: v17-r0-rust-${{ matrix.target }}-${{ needs.select.outputs.tested-sha }}
+          path: ${{ runner.temp }}/r0-evidence/
+          if-no-files-found: error
+          retention-days: 14

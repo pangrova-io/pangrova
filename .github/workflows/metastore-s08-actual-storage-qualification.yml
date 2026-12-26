@@ -1,0 +1,377 @@
+name: V17 actual typed storage and StateMachine qualification
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+    paths:
+      - 'pangrova-metastore/pangrova-metastore-server/**'
+      - 'pangrova-metastore/pangrova-metastore-client/**'
+      - '.pangrova/metastore-v17/qualification/actual-store/**'
+      - '.pangrova/metastore-v17/qualification/g6/**'
+      - '.github/workflows/metastore-s08-actual-storage-qualification.yml'
+      - '.pangrova/metastore-v17/qualification/rust/Cargo.lock'
+      - 'pangrova-lance/rust-toolchain.toml'
+      - 'pangrova-protocol/src/main/proto/pangrova/protocol/meta/v1/**'
+      - '.pangrova/scripts/proto-descriptors/canonical-v2.descriptor'
+      - 'pangrova-protocol/src/main/resources/function-contracts/sql-bindings.json'
+      - 'pangrova-protocol/src/main/resources/function-contracts/execution-selection.json'
+      - 'pangrova-protocol/src/main/java/org/pangrova/protocol/constants/BuiltInCapabilityIdentifiers.java'
+      - 'pangrova-protocol/src/main/java/org/pangrova/protocol/capability/BuiltInCapabilityCatalog.java'
+      - '.pangrova/scripts/proto-descriptor-diff.sh'
+      - 'pom.xml'
+  workflow_dispatch:
+    inputs:
+      expected-sha:
+        description: Exact branch commit to qualify
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    name: Select exact actual storage source change
+    runs-on: ubuntu-24.04
+    outputs:
+      selected: ${{ steps.scope.outputs.selected }}
+      tested-sha: ${{ steps.scope.outputs.tested-sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Confirm source and scope
+        id: scope
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || inputs.expected-sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          BEFORE_SHA: ${{ github.event.before }}
+        shell: bash
+        run: |
+          python3 .pangrova/metastore-v17/qualification/actual-store/test_qualification_inputs.py
+          python3 .pangrova/metastore-v17/qualification/g6/test_g6_evidence.py
+          bash .pangrova/metastore-v17/qualification/actual-store/select-s08-scope.sh
+
+  qualify:
+    name: Actual typed RocksDB, OpenRaft log and state machine (Linux x86_64)
+    needs: select
+    if: needs.select.outputs.selected == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      TESTED_SHA: ${{ needs.select.outputs.tested-sha }}
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: never
+      STORE: pangrova-metastore/pangrova-metastore-server
+      PROBE: .pangrova/metastore-v17/qualification/actual-store
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.select.outputs.tested-sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Verify exact host and pinned compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/s08-evidence"
+          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+          channel="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' pangrova-lance/rust-toolchain.toml)"
+          test "$channel" = 1.98.1
+          rustup toolchain install "$channel" --profile minimal
+          export RUSTUP_TOOLCHAIN="$channel"
+          test "$(rustc -vV | sed -n 's/^host: //p')" = x86_64-unknown-linux-gnu
+          [[ "$(rustc --version)" == "rustc $channel "* ]]
+          [[ "$(cargo --version)" == "cargo $channel "* ]]
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang libclang-dev cmake pkg-config
+          resource_dir="$(clang -print-resource-dir)"
+          test -s "$resource_dir/include/stdbool.h"
+          libclang_dir="$(dirname "$(dirname "$resource_dir")")"
+          test -n "$(find "$libclang_dir" -maxdepth 1 -name 'libclang.so*' -print -quit)"
+          echo "LIBCLANG_PATH=$libclang_dir" >> "$GITHUB_ENV"
+          echo "BINDGEN_EXTRA_CLANG_ARGS=-resource-dir=$resource_dir" >> "$GITHUB_ENV"
+          export MAVEN_REPO_LOCAL="$RUNNER_TEMP/s08-maven"
+          bash .pangrova/scripts/proto-descriptor-diff.sh --prepare-only
+          protoc="$MAVEN_REPO_LOCAL/com/google/protobuf/protoc/4.36.2/protoc-4.36.2-linux-x86_64.exe"
+          test "$("$protoc" --version)" = 'libprotoc 36.2'
+          echo "PROTOC=$protoc" >> "$GITHUB_ENV"
+          {
+            printf 'source.commit=%s\n' "$TESTED_SHA"
+            rustc -vV
+            cargo --version
+            "$protoc" --version
+            clang --version
+            c++ --version
+            uname -a
+          } > "$RUNNER_TEMP/s08-evidence/toolchain.txt"
+          sha256sum "$STORE/Cargo.lock" .pangrova/metastore-v17/qualification/rust/Cargo.lock > "$RUNNER_TEMP/s08-evidence/lock-sha256.txt"
+      - name: Resolve actual workspace and verify approved locked registry bytes
+        id: resolved
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo metadata --manifest-path "$STORE/Cargo.toml" --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu > "$RUNNER_TEMP/s08-metadata.json"
+          cargo tree --manifest-path "$STORE/Cargo.toml" --locked -e normal,build > "$RUNNER_TEMP/s08-evidence/dependency-tree.txt"
+          python3 "$PROBE/verify-r0-lock-subset.py" .pangrova/metastore-v17/qualification/rust/Cargo.lock "$STORE/Cargo.lock" "$RUNNER_TEMP/s08-metadata.json" "$RUNNER_TEMP/s08-evidence/selected-host-packages.json"
+      # The one-off pre-fix comparator was actually RED2 -> GREEN2 in
+      # frozen run51614862649. Keep its historical source/evidence recipe;
+      # every current regression test remains mandatory below.
+      - name: Execute actual linked storage and concrete typed log adapter tests
+        if: always() && steps.resolved.outcome == 'success'
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/s08-current-target
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+          test "$CARGO_TARGET_DIR" = "$RUNNER_TEMP/s08-current-target"
+          test ! -e "$CARGO_TARGET_DIR"
+          # One product workspace and an isolated fresh target; no alternate local test crate.
+          cargo test --manifest-path "$STORE/Cargo.toml" --locked --workspace --lib --no-run --message-format=json > "$RUNNER_TEMP/s08-evidence/current-build.jsonl"
+          python3 "$PROBE/verify-build-provenance.py" build "$RUNNER_TEMP/s08-evidence/current-build.jsonl" "$(git rev-parse --show-toplevel)" "$CARGO_TARGET_DIR" "$RUNNER_TEMP/s08-evidence/current-build-provenance.json" meta-common meta-protocol meta-raft meta-storage meta-state-machine meta-service meta-server
+          # Preserve actual directed/ApplicationSuite results even when the
+          # unmodified official Storage Suite fails. Neither outcome can
+          # turn a failed Cargo test invocation green. --no-fail-fast
+          # also executes later actual crate binaries on a real earlier failure.
+          set +e
+          cargo test --manifest-path "$STORE/Cargo.toml" --locked --workspace --lib --no-fail-fast -- --test-threads=1 --show-output 2>&1 | tee "$RUNNER_TEMP/s08-evidence/actual-tests.log"
+          cargo_status=${PIPESTATUS[0]}
+          python3 "$PROBE/test_qualification_inputs.py" "$RUNNER_TEMP/s08-evidence/actual-tests.log"
+          evidence_status=$?
+          python3 "$PROBE/verify-build-provenance.py" run "$RUNNER_TEMP/s08-evidence/actual-tests.log" "$RUNNER_TEMP/s08-evidence/current-build-provenance.json"
+          provenance_status=$?
+          # Same actual executable/aggregate only; full original A01–32 G6
+          # remains explicitly missing until real deployment/data-plane evidence.
+          python3 .pangrova/metastore-v17/qualification/g6/record-g6.py \
+            --repo "$(git rev-parse --show-toplevel)" --tested-sha "$TESTED_SHA" \
+            --native-evidence "$RUNNER_TEMP/s08-evidence" --cargo-status "$cargo_status" \
+            --output "$RUNNER_TEMP/s08-evidence/g6-native-support.json"
+          g6_evidence_status=$?
+          # A libtest process abort loses its buffered earlier failure output.
+          # Keep the exact aggregate result above authoritative and retain bounded
+          # same-product, same-target diagnostics in separate evidence only.
+          if [ "$cargo_status" != 0 ]; then
+            diagnostic_dir="$RUNNER_TEMP/s08-evidence/raft-isolated-diagnostics"
+            mkdir -p "$diagnostic_dir"
+            # Use the already freshly built workspace executable. A new
+            # package-only Cargo invocation could select another feature graph.
+            actual_raft_test=$(python3 -c '
+          import hashlib,json,pathlib,sys
+          record=json.loads(pathlib.Path(sys.argv[1]).read_text())
+          source=pathlib.Path(sys.argv[2]).resolve(strict=True)
+          target=pathlib.Path(sys.argv[3]).resolve(strict=True)
+          manifest=pathlib.Path(sys.argv[4]).resolve(strict=True)/"crates/meta-raft/Cargo.toml"
+          assert pathlib.Path(record["source_root"])==source
+          assert pathlib.Path(record["target_root"])==target
+          items=[item for item in record["executables"] if item["crate"]=="meta-raft"]
+          assert len(items)==1
+          item=items[0]
+          executable=pathlib.Path(item["executable"]).resolve(strict=True)
+          assert pathlib.Path(item["manifest"])==manifest
+          assert executable.is_relative_to(target/"debug/deps") and executable.is_file()
+          with executable.open("rb") as stream:
+              assert hashlib.file_digest(stream,"sha256").hexdigest()==item["sha256"]
+          pathlib.Path(sys.argv[5]).write_text(json.dumps(item,sort_keys=True)+"\n")
+          print(executable)
+          ' "$RUNNER_TEMP/s08-evidence/current-build-provenance.json" "$(git rev-parse --show-toplevel)" "$CARGO_TARGET_DIR" "$STORE" "$diagnostic_dir/executable.json")
+            diagnostic_identity_status=$?
+            if [ "$diagnostic_identity_status" = 0 ]; then
+              for test_name in \
+                replica::execution::tests::actual_root_and_ordinary_global_tokens_and_authenticated_bulk_renewal \
+                replica::archive::tests::actual_archive_control_root_cas_and_hot_miss_fail_closed \
+                replica::archive::tests::actual_archive_higher_fence_rebind_holds_unknown_until_exact_ack \
+                replica::archive::tests::scope::actual_colocated_root_admin_issue_grant_and_revoke_prior_authority \
+                replica::archive::tests::actual_archive_safety_is_independent_of_replica_local_snapshot_selection \
+                log_store::retention::qualification::actual_released_root_log_ceiling_and_legacy_overcap_reopen \
+                replica::read::tests::actual_three_replica_readindex_same_state_and_partition \
+                replica::root::recovery::tests::actual_invalidated_recovery_floor_reopens_prior_purged_prefix_without_new_purge \
+                replica::root::recovery::tests::actual_prior_floor_cold_restart_near_expiry_preserves_original_horizon \
+                replica::root::recovery::tests::actual_root_backup_selected_original_role_grants_and_one_shot_stage \
+                replica::root::recovery::tests::actual_source_pending_one_renew_reserved_and_unknown_never_replayed \
+                replica::worker::tests::actual_worker_lifecycle_common_receipt_conflicts_snapshot_reopen \
+                replica::worker::tests::watch::actual_watch_complete_list_dense_pages_and_compaction_resync \
+                log_store::tests::suite::concrete::actual_streamed_snapshot_exact_bytes_and_original_local_selection \
+                log_store::tests::suite::concrete::actual_unmodified_official_openraft_storage_suite \
+                log_store::tests::suite::fixture::actual_explicit_fixture_openraft_storage_suite_all_47 \
+                log_store::tests::suite::generic_contract::actual_direct_generic_openraft_storage_contract_27; do
+                diagnostic_name="${test_name##*::}"
+                (cd "$STORE/crates/meta-raft" && timeout 180s "$actual_raft_test" "$test_name" --exact --nocapture --test-threads=1) > "$diagnostic_dir/$diagnostic_name.log" 2>&1
+                diagnostic_status=$?
+                printf '%s\t%s\n' "$test_name" "$diagnostic_status" >> "$diagnostic_dir/status.tsv"
+              done
+            else
+              printf 'verified original executable unavailable\t%s\n' "$diagnostic_identity_status" > "$diagnostic_dir/status.tsv"
+            fi
+          fi
+          # Build and execute the actual sole product CLI even when the raw
+          # official Suite failed; no alternate workspace or cached binary.
+          cargo build --manifest-path "$STORE/Cargo.toml" --locked -p meta-server --bin meta-server --message-format=json > "$RUNNER_TEMP/s08-evidence/product-cli-build.jsonl"
+          cli_status=$?
+          if [ "$cli_status" = 0 ]; then
+            python3 "$PROBE/verify-build-provenance.py" cli "$RUNNER_TEMP/s08-evidence/product-cli-build.jsonl" "$(git rev-parse --show-toplevel)" "$CARGO_TARGET_DIR" "$RUNNER_TEMP/s08-evidence/product-cli-provenance.json"
+            cli_status=$?
+          fi
+          if [ "$cli_status" = 0 ]; then
+            "$CARGO_TARGET_DIR/debug/meta-server" --version > "$RUNNER_TEMP/s08-evidence/product-cli-version.txt"
+            cli_status=$?
+          fi
+          if [ "$cli_status" = 0 ]; then
+            python3 "$PROBE/verify-build-provenance.py" cli-run "$RUNNER_TEMP/s08-evidence/product-cli-provenance.json" "$RUNNER_TEMP/s08-evidence/product-cli-version.txt"
+            cli_status=$?
+          fi
+          set -e
+          test "$cli_status" = 0
+          test "$cargo_status" = 0
+          test "$evidence_status" = 0
+          test "$provenance_status" = 0
+          test "$g6_evidence_status" = 0
+          git diff --exit-code -- "$STORE/Cargo.lock" .pangrova/metastore-v17/qualification/rust/Cargo.lock
+      - name: Preserve actual source and result evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: v17-s08-actual-storage-${{ needs.select.outputs.tested-sha }}
+          path: ${{ runner.temp }}/s08-evidence
+          if-no-files-found: error
+          retention-days: 14
+
+  rust-workspace-gates:
+    name: Rust format, clippy baseline and workspace tests (Linux x86_64)
+    needs: select
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      TESTED_SHA: ${{ needs.select.outputs.tested-sha }}
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: never
+      STORE: pangrova-metastore/pangrova-metastore-server
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.select.outputs.tested-sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare pinned Rust and protocol toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+          channel="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' pangrova-lance/rust-toolchain.toml)"
+          test "$channel" = 1.98.1
+          rustup toolchain install "$channel" --profile minimal
+          rustup component add rustfmt clippy --toolchain "$channel"
+          export RUSTUP_TOOLCHAIN="$channel"
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang libclang-dev cmake pkg-config
+          resource_dir="$(clang -print-resource-dir)"
+          test -s "$resource_dir/include/stdbool.h"
+          libclang_dir="$(dirname "$(dirname "$resource_dir")")"
+          test -n "$(find "$libclang_dir" -maxdepth 1 -name 'libclang.so*' -print -quit)"
+          echo "LIBCLANG_PATH=$libclang_dir" >> "$GITHUB_ENV"
+          echo "BINDGEN_EXTRA_CLANG_ARGS=-resource-dir=$resource_dir" >> "$GITHUB_ENV"
+          export MAVEN_REPO_LOCAL="$RUNNER_TEMP/meta-maven"
+          bash .pangrova/scripts/proto-descriptor-diff.sh --prepare-only
+          protoc="$MAVEN_REPO_LOCAL/com/google/protobuf/protoc/4.36.2/protoc-4.36.2-linux-x86_64.exe"
+          test "$("$protoc" --version)" = 'libprotoc 36.2'
+          echo "PROTOC=$protoc" >> "$GITHUB_ENV"
+      - name: Check Rust formatting
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+          (cd "$STORE" && cargo fmt --all -- --check)
+      # Existing workspace crates currently carry pre-existing clippy findings
+      # (meta-protocol, meta-storage, etc.). Keep the full deny-warnings command
+      # visible without pretending the baseline is clean; make this blocking once
+      # that debt is cleared.
+      - name: Report Rust clippy baseline
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+          cargo clippy --manifest-path "$STORE/Cargo.toml" --locked --workspace --all-targets -- -D warnings
+      - name: Run workspace unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+          cargo test --manifest-path "$STORE/Cargo.toml" --locked --workspace --lib --no-fail-fast -- --test-threads=1
+      - name: Run workspace integration and process tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+          cargo test --manifest-path "$STORE/Cargo.toml" --locked --workspace --tests --no-fail-fast -- --test-threads=1
+
+  java-meta-interop:
+    name: Java client to Rust meta-server interop (Linux x86_64)
+    needs: select
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      TESTED_SHA: ${{ needs.select.outputs.tested-sha }}
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: never
+      STORE: pangrova-metastore/pangrova-metastore-server
+      PANGROVA_REQUIRE_META_INTEROP: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.select.outputs.tested-sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare pinned Rust and protocol toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+          channel="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' pangrova-lance/rust-toolchain.toml)"
+          test "$channel" = 1.98.1
+          rustup toolchain install "$channel" --profile minimal
+          export RUSTUP_TOOLCHAIN="$channel"
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang libclang-dev cmake pkg-config
+          resource_dir="$(clang -print-resource-dir)"
+          test -s "$resource_dir/include/stdbool.h"
+          libclang_dir="$(dirname "$(dirname "$resource_dir")")"
+          test -n "$(find "$libclang_dir" -maxdepth 1 -name 'libclang.so*' -print -quit)"
+          echo "LIBCLANG_PATH=$libclang_dir" >> "$GITHUB_ENV"
+          echo "BINDGEN_EXTRA_CLANG_ARGS=-resource-dir=$resource_dir" >> "$GITHUB_ENV"
+          export MAVEN_REPO_LOCAL="$RUNNER_TEMP/meta-maven"
+          bash .pangrova/scripts/proto-descriptor-diff.sh --prepare-only
+          protoc="$MAVEN_REPO_LOCAL/com/google/protobuf/protoc/4.36.2/protoc-4.36.2-linux-x86_64.exe"
+          test "$("$protoc" --version)" = 'libprotoc 36.2'
+          echo "PROTOC=$protoc" >> "$GITHUB_ENV"
+      - name: Build meta-server binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+          cargo build --manifest-path "$STORE/Cargo.toml" --locked -p meta-server --bin meta-server
+          test -x "$STORE/target/debug/meta-server"
+      - name: Run Java client interop against the built meta-server
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+          mvn -B -pl pangrova-metastore/pangrova-metastore-client -am test \
+            -Dtest=RustMetaServerInteropTest,RustMetaServerWorkerRegistryWatchInteropTest \
+            -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false \
+            -Dpangrova.meta.server.bin="$PWD/$STORE/target/debug/meta-server"

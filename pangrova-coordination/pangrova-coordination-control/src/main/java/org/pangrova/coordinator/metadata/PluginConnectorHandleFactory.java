@@ -20,6 +20,7 @@ import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
+import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -47,6 +48,7 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
             externalReadDiscovery;
     private final Function<CatalogDescriptor, Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog>>
             sourceCatalog;
+    private final Function<CatalogDescriptor, Optional<ManagedTableCatalogAuthority>> tableCatalog;
 
     /** Creates a factory for catalogs with no managed source publication capability. */
     public PluginConnectorHandleFactory(ClassLoader spiClassLoader, SecretResolver secretResolver,
@@ -105,6 +107,22 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
                     externalReadDiscovery,
             Function<CatalogDescriptor, Optional<org.pangrova.connector.api.metadata.ExternalRegistrationReadDiscovery>>
                     originalRead) {
+        this(spiClassLoader, secretResolver, nativeControl, sourceCatalog, pluginDirectory, externalRegistration,
+                externalReadDiscovery, originalRead, descriptor -> Optional.empty());
+    }
+
+    /** Adds verified internal Meta managed table-catalog authority; existing constructors stay unavailable. */
+    public PluginConnectorHandleFactory(ClassLoader spiClassLoader, SecretResolver secretResolver,
+            Function<CatalogDescriptor, Optional<NativeDatasetControlPlane>> nativeControl,
+            Function<CatalogDescriptor, Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog>>
+                    sourceCatalog, Optional<Path> pluginDirectory,
+            Function<CatalogDescriptor, Optional<ExternalSourceRegistrationService>> externalRegistration,
+            Function<CatalogDescriptor, Optional<org.pangrova.metadata.api.catalog.ExternalIcebergReadDiscovery>>
+                    externalReadDiscovery,
+            Function<CatalogDescriptor, Optional<org.pangrova.connector.api.metadata.ExternalRegistrationReadDiscovery>>
+                    originalRead,
+            Function<CatalogDescriptor, Optional<ManagedTableCatalogAuthority>> tableCatalog) {
+        this.tableCatalog = java.util.Objects.requireNonNull(tableCatalog, "tableCatalog");
         this.originalRead = java.util.Objects.requireNonNull(originalRead);
         this.externalReadDiscovery = java.util.Objects.requireNonNull(externalReadDiscovery);
         this.secretResolver = secretResolver;
@@ -199,10 +217,12 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
         Optional<NativeDatasetControlPlane> port = java.util.Objects.requireNonNull(nativeControl.apply(descriptor));
         var source = java.util.Objects.requireNonNull(sourceCatalog.apply(descriptor));
         var external = java.util.Objects.requireNonNull(externalRegistration.apply(descriptor));
+        var table = java.util.Objects.requireNonNull(tableCatalog.apply(descriptor));
         ConnectorContext context = new ConnectorContext() {
             @Override public Optional<NativeDatasetControlPlane> nativeDatasetControlPlane() { return port; }
             @Override public Optional<ExternalSourceRegistrationService> externalSourceRegistration() { return external; }
             @Override public Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog> managedSourceCatalog() { return source; }
+            @Override public Optional<ManagedTableCatalogAuthority> managedTableCatalogAuthority() { return table; }
         };
         factory.validateConfiguration(resolvedProps);
         return factory.create(descriptor.name(), resolvedProps, context);

@@ -11,6 +11,7 @@ import org.pangrova.persistence.catalog.postgresql.source.JdbcLanceSnapshotRegis
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.coordinator.query.task.TaskStatusReceiver;
 import org.pangrova.coordinator.worker.WorkerManager;
+import org.pangrova.persistence.coordination.api.membership.WorkerRegistry;
 import org.pangrova.metadata.api.resolution.MetadataService;
 import org.pangrova.observability.noop.UnavailableProfiler;
 import org.pangrova.observability.profiling.ProfilerEndpoint;
@@ -38,6 +39,7 @@ final class HttpBootstrap {
     private final org.pangrova.observability.api.metrics.MetricsProvider metricsProvider;
     private final QueryProfileService queryProfileService;
     private final WorkerManager workerManager;
+    private final WorkerRegistry workerRegistry;
     private final CdcLifecycleManager cdcLifecycleManager;
     private final CoordinatorBootstrap coordinatorBootstrap;
     private final MetadataService metadataService;
@@ -71,11 +73,13 @@ final class HttpBootstrap {
         this.metricsProvider = queryBootstrap.metricsProvider();
         this.queryProfileService = queryBootstrap.queryAuditServices().profileService();
         this.workerManager = workerManager;
+        // Reuse the selected authority; private custody must not reconstruct a backend.
+        this.workerRegistry = queryBootstrap.workerRegistry();
         this.cdcLifecycleManager = cdcLifecycleManager;
         this.coordinatorBootstrap = coordinatorBootstrap;
         this.metadataService = metadataService;
         this.trainingDatasetsResource = queryBootstrap.trainingDatasetsResource();
-        this.sqlSessionResource = queryBootstrap.sqlSessionResource();
+        this.sqlSessionResource = queryBootstrap.sqlSessionResource(authenticationManager);
         this.stageImportsResource = queryBootstrap.stageImportsResource();
         this.stageImportSourceResource = queryBootstrap.stageImportSourceResource();
         this.tenantResolver = queryBootstrap.tenantResolver();
@@ -120,8 +124,7 @@ final class HttpBootstrap {
                         var roster = OrdinaryFileDeployment.readRoster(path);
                         coordinatorBootstrap.enrollDatasetWorkers(roster);
                         return OrdinaryFileDeployment.control(roster, config.transport().shuffleTls(),
-                                new org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry(
-                                        coordinatorBootstrap.metadataDataSource()), config.workerHealth(),
+                                workerRegistry, config.workerHealth(),
                                 coordinatorBootstrap.ordinaryFileExchange(),
                                 coordinatorBootstrap.originalPaimonReadExchange(),
                                 coordinatorBootstrap.originalIcebergReadExchange(),

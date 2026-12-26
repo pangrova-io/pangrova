@@ -28,15 +28,23 @@ final class WorkerBootstrapCleanup {
         // Stopping the heartbeat before draining made the Coordinator declare
         // this worker dead once coordinator.worker.heartbeat-timeout elapsed,
         // which failed every in-flight query the drain was trying to finish.
+        steps.attempt(() -> WorkerHeartbeatBootstrap.beginDrain(refs));
         steps.attempt(() -> WorkerHttpBootstrap.stopHttp(refs));
         steps.attempt(() -> WorkerShutdownSequence.drainTasks(refs.worker(), refs.taskManager()));
         steps.attempt(this::closeTasks);
         steps.requireSuccess();
         closePendingWorkerBackends();
-        steps.attempt(this::closeHeartbeat);
+        boolean meta = refs.metaMembership() != null;
+        if (!meta) {
+            steps.attempt(this::closeHeartbeat);
+        }
         steps.attempt(() -> WorkerHeartbeatBootstrap.deregister(refs, config.workerId()));
+        if (meta) {
+            steps.attempt(this::closeHeartbeat);
+        }
         steps.requireSuccess();
         steps.attempt(this::closeRegistrationClient);
+        steps.attempt(this::closeMetaMembership);
         steps.requireSuccess();
         steps.attempt(this::closeWriter);
         steps.attempt(() -> NativeFunctionBootstrap.close(refs));
@@ -59,6 +67,16 @@ final class WorkerBootstrapCleanup {
         }
         client.close();
         refs.setRegistrationClient(null);
+    }
+
+    private void closeMetaMembership() {
+        var membership = refs.metaMembership();
+        if (membership == null) {
+            return;
+        }
+        membership.close();
+        refs.setMetaMembership(null);
+        refs.setTaskAdmissionAuthority(null);
     }
 
     private void closeTasks() {

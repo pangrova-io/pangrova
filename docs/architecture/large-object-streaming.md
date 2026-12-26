@@ -450,13 +450,22 @@ OSS route before signing with the stable official C++ SDK; its bounded
 libcurl HTTPS transport rejects all non-206 or unproved range identities before
 body, supports joined cancellation and never exposes its signed version URL.
 TLS loopback qualification verifies the actual V4 HMAC, old-version reads,
-credential rotation and both path-style and virtual-host addressing. The
-generic `ScopedVersionReadLease` adapts the previously existing
-`StorageReadLease` to this reader and preserves its in-flight cap, earlier
-caller/task/credential deadlines, typed failures, cumulative task-budget
-admission and drain; the provider reports actual call start once. A caller
-using this lease must not also reserve the same range through
-`ExactSourceReadFile`. The old arbitrary relative-key/version OSS reader is
+credential rotation and both path-style and virtual-host addressing.
+
+The Native `engine/resource/storage/lease` package keeps the task deadline,
+credential grant and exact version together. `ScopedTaskReadDeadline` anchors
+the original task deadline to a monotonic clock. `StorageReadLease` limits
+concurrent calls and bytes for one credential generation. Revocation waits
+for admitted operations to finish. `ScopedVersionReadLease` binds the reader
+to the original object receipt and takes the earliest of the caller, task
+and credential deadlines. An exact metadata observation holds a call slot
+without spending payload bytes. Range reads debit the task's shared
+`TaskObjectReadBudget` once. The provider signals actual call start, and
+the lease records completion before releasing the slot. Typed failures
+distinguish cancellation, deadlines and exhausted budgets. Callers must
+not also reserve the same range through `ExactSourceReadFile`.
+
+The old arbitrary relative-key/version OSS reader is
 removed, not retained as a second transport. A Worker built with `-DPANGROVA_LINK_OSS_READER=ON` includes the pinned
 OSS signer and can open an admitted OSS revision using its local storage binding.
 The option defaults to off. SQL admission for OSS requires separate qualification. The shared scoped source factory now
@@ -485,9 +494,15 @@ remaining task deadline, capped at 30 seconds. Expiry drops the Rust read
 future before control returns to the owner of the destination buffer. Null vector gaps perform
 no provider I/O; the ordered vector returns its logical span as the Velox API
 requires. Region payloads are allocated in the admitted task memory pool and
-their IOBuf owners retain that pool until consumption. Contiguous caller-owned
-buffers are filled in bounded chunks; the convenience owning-string API has an
-8 MiB limit. Async reads and hidden gap coalescing are not exposed.
+their IOBuf owners retain that pool until consumption. Without a range cache,
+up to 1,024 adjacent, nonempty regions in request order can share one provider
+read of up to 64 KiB. The task pool supplies the temporary buffer. If the pool
+has no scratch capacity, reads use the original destinations directly. Each
+region keeps its own allocation and the complete vector is published together
+after the final cancellation and deadline check. The range cache preserves
+each region's key and version checks. Contiguous caller-owned buffers are
+filled in bounded chunks. The convenience owning-string API has an 8 MiB
+limit. Async reads and hidden gap coalescing are not exposed.
 
 The exact reader bypasses the Velox path cache and asynchronous prefetch.
 Path-only prefetch rejects exact splits. Ordinary warehouse-scoped receipts,

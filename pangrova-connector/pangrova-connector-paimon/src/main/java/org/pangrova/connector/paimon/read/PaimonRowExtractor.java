@@ -4,6 +4,7 @@ import org.apache.paimon.data.DataGetters;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.InternalVector;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.MapType;
@@ -11,6 +12,7 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.types.LocalZonedTimestampType;
+import org.apache.paimon.types.VectorType;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.types.value.ColumnValue;
 
@@ -48,6 +50,7 @@ public final class PaimonRowExtractor {
             case TIME_WITHOUT_TIME_ZONE -> new ColumnValue.TimeValue(
                     java.time.LocalTime.ofNanoOfDay(values.getInt(ordinal) * NANOS_PER_MILLISECOND));
             case ARRAY -> array(values.getArray(ordinal), (ArrayType) type);
+            case VECTOR -> vector(values.getVector(ordinal), (VectorType) type);
             case MAP -> map(values.getMap(ordinal), (MapType) type);
             case ROW -> {
                 var rowType = (RowType) type;
@@ -58,11 +61,35 @@ public final class PaimonRowExtractor {
     }
 
     private static ColumnValue.ArrayValue array(InternalArray array, ArrayType type) {
+        return elements(array, type.getElementType());
+    }
+
+    private static ColumnValue.ArrayValue elements(InternalArray array, DataType elementType) {
         var values = new ArrayList<Object>(array.size());
         for (int i = 0; i < array.size(); i++) {
-            values.add(raw(array, i, type.getElementType()));
+            values.add(raw(array, i, elementType));
         }
         return new ColumnValue.ArrayValue(values);
+    }
+
+    private static ColumnValue vector(InternalVector vector, VectorType type) {
+        if (vector.size() != type.getLength()) {
+            throw new IllegalArgumentException("Paimon vector dimension differs from its declaration");
+        }
+        for (int i = 0; i < vector.size(); i++) {
+            if (vector.isNullAt(i)) {
+                throw new IllegalArgumentException("Paimon vector elements cannot be null");
+            }
+        }
+        // SDK vectors use primitive coordinates; the column itself may still be SQL NULL.
+        // Preserve the same float/double vs ARRAY mapping as the published column declaration.
+        DataType elementType = type.getElementType();
+        return switch (elementType.getTypeRoot()) {
+            case FLOAT -> new ColumnValue.VectorValue(vector.toFloatArray());
+            case DOUBLE -> new ColumnValue.DoubleVectorValue(vector.toDoubleArray());
+            case BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT -> elements(vector, elementType);
+            default -> throw new IllegalArgumentException("Unsupported Paimon vector element: " + elementType);
+        };
     }
 
     private static ColumnValue.MapValue map(InternalMap map, MapType type) {

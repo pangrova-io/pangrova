@@ -1,5 +1,6 @@
 package org.pangrova.connector.runtime.discovery;
 
+import org.pangrova.common.client.query.PublicQuerySettingSchema;
 import org.pangrova.connector.api.constants.ConnectorFactoryContract;
 
 import org.junit.jupiter.api.Test;
@@ -49,6 +50,31 @@ class ConnectorFactoryRegistryTest {
             assertThatThrownBy(() -> ConnectorFactoryRegistry.of(List.of(factory)))
                     .isInstanceOf(ConfigurationException.class).hasMessageContaining("storage contract");
         }
+    }
+
+    @Test
+    void rejectsPreviousFactoryApiEvenWithNoPublicSettings() {
+        assertThatThrownBy(() -> ConnectorFactoryRegistry.of(List.of(new VersionedFactory("old", 3))))
+                .isInstanceOf(ConfigurationException.class).hasMessageContaining("requires 4");
+    }
+
+    @Test
+    void roleSelectedPublicDeclarationIsImmutableAndUnknownRoleCannotSupplyIt() {
+        var mutable = new java.util.HashMap<String, PublicQuerySettingSchema.Rule>();
+        mutable.put("bounded_example", new PublicQuerySettingSchema.IntegerRule(1, 8));
+        var owner = new TestFactory("lake") {
+            @Override public Set<ConnectorRole> roles() { return Set.of(ConnectorRole.COORDINATOR); }
+            @Override public java.util.Map<String, PublicQuerySettingSchema.Rule> publicQuerySettings(
+                    PublicQuerySettingSchema.CatalogResourceBounds bounds) { return mutable; }
+        };
+        var qualified = new PublicQuerySettingSchema.CatalogResourceBounds(2L << 20);
+        var coordinator = ConnectorFactoryRegistry.of(List.of(owner), ConnectorRole.COORDINATOR);
+        var selected = coordinator.publicQuerySettings("lake", "actual.catalog", qualified);
+        mutable.clear();
+        assertThat(selected).containsOnlyKeys("bounded_example");
+        var worker = ConnectorFactoryRegistry.of(List.of(owner), ConnectorRole.WORKER);
+        assertThatThrownBy(() -> worker.publicQuerySettings("lake", "actual.catalog", qualified))
+                .isInstanceOf(ConfigurationException.class);
     }
 
     @Test
@@ -131,6 +157,12 @@ class ConnectorFactoryRegistryTest {
         }
 
         @Override
+        public java.util.Map<String, PublicQuerySettingSchema.Rule> publicQuerySettings(
+                PublicQuerySettingSchema.CatalogResourceBounds bounds) {
+            return java.util.Map.of();
+        }
+
+        @Override
         public int apiVersion() {
             return version;
         }
@@ -193,6 +225,12 @@ class ConnectorFactoryRegistryTest {
         @Override
         public ConnectorStorageContract storageContract() {
             return ConnectorStorageContract.unscoped(getName());
+        }
+
+        @Override
+        public java.util.Map<String, PublicQuerySettingSchema.Rule> publicQuerySettings(
+                PublicQuerySettingSchema.CatalogResourceBounds bounds) {
+            return java.util.Map.of();
         }
 
         @Override

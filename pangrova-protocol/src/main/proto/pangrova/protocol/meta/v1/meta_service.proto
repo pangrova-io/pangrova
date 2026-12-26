@@ -1,0 +1,3327 @@
+syntax = "proto3";
+
+package pangrova.protocol.meta.v1;
+option java_package = "org.pangrova.protocol.meta.v1";
+option java_multiple_files = true;
+
+import "pangrova/protocol/meta/v1/meta_types.proto";
+
+message ReadCurrentExecutionAnchorRequest {
+  ReadRoute route = 1;
+  string execution_id = 2;
+  AnchorInstant absolute_deadline = 3;
+  optional uint64 minimum_applied_revision = 4; // Only from a prior verified observation of this exact route.
+  // Requester identity, role and effective scope must be authenticated out of band.
+}
+
+message CurrentExecutionAnchor {
+  string execution_id = 1;
+  string owner_id = 2;
+  string owner_incarnation = 3;
+  optional int64 fencing_token = 4;
+  AnchorInstant acquired_at = 5;
+  AnchorInstant expires_at = 6;
+}
+
+message CurrentAnchorAbsent {}
+
+// Only a successful authoritative read barrier may produce this observation.
+message CurrentAnchorObservation {
+  ReadRoute route = 1;
+  optional uint64 applied_revision = 2;
+  AnchorInstant observed_at = 3;
+  oneof value {
+    CurrentExecutionAnchor live = 4;
+    CurrentAnchorAbsent absent = 5;
+  }
+  string execution_id = 6; // Exact request binding even if no live anchor exists.
+}
+
+message CurrentAnchorUnavailable {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    NO_QUORUM = 1;
+    UNAVAILABLE = 2;
+    STALE_ROUTE = 3;
+    PERMISSION_DENIED = 4;
+    DEADLINE_EXCEEDED = 5;
+  }
+  Reason reason = 1;
+}
+
+message ReadCurrentExecutionAnchorResponse {
+  oneof result {
+    CurrentAnchorObservation observation = 1;
+    CurrentAnchorUnavailable unavailable = 2;
+  }
+}
+
+// Internal coordinator-only port. A read result never authorizes later publication.
+message ReadWorkerExecutionAuthorityRequest {
+  ReadRoute root_route = 1;
+  ReadRoute worker_registry_route = 2;
+  string execution_id = 3;
+  string task_id = 4;
+  string owner_id = 5;
+  string owner_incarnation = 6;
+  optional int64 fencing_token = 7;
+  bytes attempt_sha256 = 8;
+  bytes original_request_sha256 = 9;
+  bytes admission_seal_sha256 = 10;
+  optional uint64 original_control_epoch = 11;
+  AnchorInstant status_deadline = 12;
+  bytes canonical_attempt_body = 13;
+}
+message WorkerExecutionAuthorityObservation {
+  ReadRoute root_route = 1;
+  ReadRoute worker_registry_route = 2;
+  ReadRoute selected_source_route = 3;
+  ReadRoute selected_execution_route = 4;
+  RaftLogId applied = 5;
+  AnchorInstant observed_at = 6;
+  AnchorInstant expires_at = 7;
+  optional uint64 task_revision = 8;
+  WorkerProcessFence selected_worker = 9;
+  optional uint64 worker_enrollment_revision = 10;
+  optional uint64 worker_registration_revision = 11;
+  bytes attempt_sha256 = 12;
+  bytes original_request_sha256 = 13;
+  bytes admission_seal_sha256 = 14;
+  optional uint64 original_control_epoch = 15;
+}
+message ReadWorkerExecutionAuthorityResponse {
+  oneof result {
+    WorkerExecutionAuthorityObservation observation = 1;
+    CurrentAnchorUnavailable unavailable = 2;
+  }
+}
+
+service ExecutionOwnerService {
+  rpc ReadWorkerExecutionAuthority(ReadWorkerExecutionAuthorityRequest) returns (ReadWorkerExecutionAuthorityResponse);
+  rpc ReadCurrentExecutionAnchor(ReadCurrentExecutionAnchorRequest) returns (ReadCurrentExecutionAnchorResponse);
+  rpc ReadExecutionOwnership(ReadExecutionOwnershipRequest) returns (ReadExecutionOwnershipResponse);
+  rpc MutateExecutionOwner(ExecutionOwnerMutationRequest) returns (ExecutionOwnerMutationResponse);
+  rpc ResolveExecutionOwner(ResolveExecutionOwnerRequest) returns (ResolveExecutionOwnerResponse);
+}
+
+// Worker registry: one exact durable owner, typed actions, no requester role claim.
+// All request actors, process identity and scope permissions are derived from
+// the original authenticated service context before proposing a command.
+message WorkerProcessIdentity {
+  string worker_id = 1;
+  string admission_domain_id = 2;
+  string incarnation_id = 3;
+}
+
+message WorkerProcessFence {
+  WorkerProcessIdentity identity = 1;
+  optional uint64 generation = 2;
+  optional int64 fencing_token = 3;
+}
+
+message WorkerShuffleDeployment {
+  enum Mode {
+    MODE_UNSPECIFIED = 0;
+    NATIVE = 1;
+    LOCAL = 2;
+    REMOTE = 3;
+  }
+  Mode mode = 1;
+  optional string provider = 2; // Present only for REMOTE.
+}
+
+message WorkerStagePreparation {
+  enum Mode {
+    MODE_UNSPECIFIED = 0;
+    EXACT_VERSIONED = 1;
+    GOVERNED_CONTENT = 2;
+  }
+  Mode mode = 1;
+  bytes backend_scope_sha256 = 2;
+  optional int64 max_source_bytes = 3;
+  repeated string allowed_mime_types = 4;
+}
+
+// Only original hard registration metadata. No heartbeat resource metrics.
+message WorkerRegistration {
+  WorkerProcessIdentity identity = 1;
+  string host = 2;
+  optional uint32 http_port = 3;
+  optional uint32 transport_port = 4;
+  optional uint32 result_port = 5; // Explicit zero is valid.
+  optional uint32 copy_tls_port = 6; // Explicit zero is valid.
+  optional uint32 protocol_version = 7;
+  optional string rack_id = 8; // Absent and empty are distinct.
+  repeated string data_locality = 9;
+  bytes capability_inventory = 10; // Exact original generated v2 inventory; validated by Meta.
+  WorkerShuffleDeployment shuffle = 11;
+  optional bool cdc_ingest_supported = 12;
+  WorkerStagePreparation stage = 13;
+}
+
+message RegisterWorker {
+  WorkerRegistration registration = 1;
+  optional int64 lease_millis = 2;
+}
+message RefreshWorker {
+  WorkerProcessFence expected = 1;
+  WorkerRegistration registration = 2;
+  optional int64 lease_millis = 3;
+}
+message ReplaceWorker {
+  WorkerProcessFence expected_predecessor = 1;
+  WorkerRegistration registration = 2;
+  optional int64 lease_millis = 3;
+}
+message RenewWorker {
+  WorkerProcessFence expected = 1;
+  optional int64 lease_millis = 2;
+}
+message MarkWorkerReady {
+  WorkerProcessFence expected = 1;
+  optional uint64 registration_revision = 2;
+  bytes registration_record_sha256 = 3;
+}
+message BeginWorkerDrain { WorkerProcessFence expected = 1; }
+message UnregisterWorker { WorkerProcessFence expected = 1; }
+
+message WorkerMutationRequest {
+  ReadRoute route = 1;
+  bytes operation_id = 2;
+  bytes intent_sha256 = 3; // Exact original typed intent, re-derived and validated by Meta.
+  AnchorInstant absolute_deadline = 4;
+  oneof action {
+    RegisterWorker register = 5;
+    RefreshWorker refresh = 6;
+    ReplaceWorker replace = 7;
+    RenewWorker renew = 8;
+    MarkWorkerReady mark_ready = 9;
+    BeginWorkerDrain begin_drain = 10;
+    UnregisterWorker unregister = 11;
+  }
+}
+
+enum WorkerLifecycle {
+  WORKER_LIFECYCLE_UNSPECIFIED = 0;
+  WORKER_REGISTERED = 1;
+  WORKER_READY = 2;
+  WORKER_DRAINING = 3;
+  WORKER_RETIRED = 4; // No inference of physical task drain.
+}
+
+message WorkerLease {
+  WorkerProcessFence fence = 1;
+  optional uint64 revision = 2;
+  optional uint64 registration_revision = 3;
+  bytes registration_record_sha256 = 4;
+  WorkerLifecycle lifecycle = 5;
+  AnchorInstant committed_expires_at = 6;
+}
+
+message WorkerMemberApplied {
+  WorkerLease lease = 1;
+  AnchorInstant registered_at = 2;
+  bytes registration_payload_sha256 = 3; // Distinct from the full static record digest.
+  optional string qualified_worker_pool_id = 4; // Current admin-qualified immutable static member fact, never self report.
+}
+message WorkerNotAdmitted {} // No new lease, receipt or occupancy committed.
+message WorkerMutationRejected {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    STALE_ROUTE = 1;
+    FENCED = 2;
+    ABSENT = 3;
+    CONFLICT = 4;
+    CAPACITY = 5;
+    QUALIFICATION_MISMATCH = 6;
+    INVALID_TRANSITION = 7;
+  }
+  Reason reason = 1;
+}
+message WorkerMutationReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  optional uint64 applied_revision = 3;
+  AnchorInstant absolute_deadline = 4;
+  oneof outcome {
+    WorkerMemberApplied member = 5;
+    WorkerNotAdmitted not_admitted = 6;
+    WorkerMutationRejected rejected = 7;
+  }
+}
+message WorkerUnavailable {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    NO_QUORUM = 1;
+    UNAVAILABLE = 2;
+    STALE_ROUTE = 3;
+    PERMISSION_DENIED = 4;
+    DEADLINE_EXCEEDED = 5;
+    CAPACITY = 6;
+  }
+  Reason reason = 1;
+}
+message WorkerMutationResponse {
+  oneof result {
+    WorkerMutationReceipt receipt = 1;
+    WorkerUnavailable unavailable = 2;
+  }
+}
+message ResolveWorkerOperationRequest {
+  ReadRoute route = 1;
+  bytes operation_id = 2;
+  bytes intent_sha256 = 3;
+  AnchorInstant absolute_deadline = 4;
+}
+// Strong exact hot-ledger observation, not proof of a safe retry.
+message WorkerReceiptAbsent {
+  WorkerReadCut cut = 1;
+  bytes operation_id = 2;
+  bytes intent_sha256 = 3;
+}
+message ResolveWorkerOperationResponse {
+  oneof result {
+    WorkerMutationReceipt receipt = 1;
+    WorkerReceiptAbsent absent = 2;
+    WorkerUnavailable unavailable = 3;
+  }
+}
+
+message WorkerReadCut {
+  ReadRoute route = 1;
+  optional uint64 generation = 2;
+  optional uint64 activation_version = 3;
+  RaftLogId applied = 4;
+  AnchorInstant observed_at = 5;
+  AnchorInstant expires_at = 6;
+}
+message WorkerMemberObservation {
+  WorkerRegistration registration = 1;
+  WorkerLease lease = 2;
+  AnchorInstant registered_at = 3;
+  optional string qualified_worker_pool_id = 4;
+  optional bool transport_fenced = 5; // Required presence; current root identity, not lease retirement.
+}
+message GetWorkerRequest {
+  ReadRoute route = 1;
+  string worker_id = 2;
+  WorkerProcessFence expected = 3;
+  AnchorInstant absolute_deadline = 4;
+  RaftLogId minimum_applied = 5; // Only a prior verified observation of exact same route.
+}
+message WorkerKnownAbsent {}
+message WorkerFenced { WorkerProcessFence expected = 1; }
+message WorkerPointObservation {
+  WorkerReadCut cut = 1;
+  string worker_id = 2;
+  oneof value {
+    WorkerMemberObservation member = 3;
+    WorkerKnownAbsent absent = 4;
+    WorkerFenced fenced = 5;
+  }
+}
+message GetWorkerResponse {
+  oneof result {
+    WorkerPointObservation observation = 1;
+    WorkerUnavailable unavailable = 2;
+  }
+}
+
+// Dense committed event sequence distinct from the full producing Raft log.
+message WorkerWatchPosition {
+  optional uint64 sequence = 1;
+  RaftLogId producing_log = 2;
+}
+message WorkerWatchCursor {
+  ReadRoute route = 1;
+  optional uint64 generation = 2;
+  RaftLogId applied = 3;
+  WorkerWatchPosition after = 4; // Absent before the first event.
+  bytes sealed_token = 5; // Issued by service, not bearer authorization; bound to verified actor.
+  optional uint64 activation_version = 6;
+}
+message StartWorkerList {}
+message ListWorkersRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  optional uint32 max_members = 3;
+  optional uint32 max_response_bytes = 4;
+  oneof start {
+    StartWorkerList fresh = 5;
+    bytes page_token = 6; // Server-issued, same fixed read cut and actor only.
+  }
+  RaftLogId minimum_applied = 7; // Fresh List only, from prior verified exact route.
+}
+message WorkerListPage {
+  WorkerReadCut cut = 1;
+  repeated WorkerMemberObservation members = 2;
+  oneof continuation {
+    bytes next_page_token = 3;
+    WorkerWatchCursor complete_watch_cursor = 4; // Only after complete exact roster.
+  }
+}
+message WorkerResyncRequired {}
+message ListWorkersResponse {
+  oneof result {
+    WorkerListPage page = 1;
+    WorkerResyncRequired resync_required = 2;
+    WorkerUnavailable unavailable = 3;
+  }
+}
+message WatchWorkersRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  WorkerWatchCursor cursor = 3;
+  optional uint32 max_events = 4;
+  optional uint32 max_response_bytes = 5;
+}
+message WorkerWatchEvent {
+  WorkerWatchPosition position = 1;
+  WorkerLease lease = 2;
+  optional bool registration_changed = 3; // No full static inventory or soft telemetry fanout.
+  optional bool transport_fenced = 4; // Required presence; root revoke preserves original lease.
+}
+message WorkerWatchPage {
+  WorkerReadCut cut = 1;
+  repeated WorkerWatchEvent events = 2;
+  WorkerWatchCursor next = 3;
+  optional bool has_more = 4;
+}
+message WatchWorkersResponse {
+  oneof result {
+    WorkerWatchPage page = 1;
+    WorkerResyncRequired resync_required = 2;
+    WorkerUnavailable unavailable = 3;
+  }
+}
+
+// Bounded, advisory Worker soft resource telemetry. It carries no identity,
+// credential, durable history or dispatch authority; the exact current Ready
+// Worker lease and certificate authorize every report.
+enum WorkerMemoryPressure {
+  WORKER_MEMORY_PRESSURE_UNSPECIFIED = 0;
+  WORKER_MEMORY_PRESSURE_NONE = 1;
+  WORKER_MEMORY_PRESSURE_LOW = 2;
+  WORKER_MEMORY_PRESSURE_MEDIUM = 3;
+  WORKER_MEMORY_PRESSURE_HIGH = 4;
+  WORKER_MEMORY_PRESSURE_CRITICAL = 5;
+}
+message WorkerTenantUsage {
+  string tenant_id = 1;
+  int64 memory_bytes = 2;
+  uint32 active_queries = 3;
+}
+message WorkerSoftTelemetry {
+  WorkerMemoryPressure memory_pressure = 1;
+  double cpu_utilization = 2;
+  uint32 in_flight_task_count = 3;
+  int64 available_memory_bytes = 4;
+  repeated string cached_file_paths = 5;
+  repeated WorkerTenantUsage tenant_usage = 6;
+  uint64 sample_sequence = 7;
+}
+message ReportWorkerSoftTelemetryRequest {
+  ReadRoute route = 1;
+  WorkerProcessFence expected = 2;
+  AnchorInstant absolute_deadline = 3;
+  WorkerSoftTelemetry sample = 4;
+}
+message WorkerSoftTelemetryAccepted {}
+message ReportWorkerSoftTelemetryResponse {
+  oneof result {
+    WorkerSoftTelemetryAccepted accepted = 1;
+    WorkerUnavailable unavailable = 2;
+  }
+}
+message ReadWorkerSoftTelemetryRequest {
+  ReadRoute route = 1;
+  string worker_id = 2;
+  AnchorInstant absolute_deadline = 3;
+}
+message WorkerSoftTelemetryObservation {
+  WorkerReadCut cut = 1;
+  WorkerLease lease = 2;
+  string worker_id = 3;
+  WorkerSoftTelemetry sample = 4;
+}
+message WorkerSoftTelemetryAbsent {
+  WorkerReadCut cut = 1;
+  string worker_id = 2;
+}
+message ReadWorkerSoftTelemetryResponse {
+  oneof result {
+    WorkerSoftTelemetryObservation observation = 1;
+    WorkerSoftTelemetryAbsent absent = 2;
+    WorkerUnavailable unavailable = 3;
+  }
+}
+
+// Internal soft telemetry receiver verifies the original presented Worker TLS leaf.
+// Only an authenticated Coordinator in this exact registry scope may call.
+// This is a short-lived observation, not a bearer credential or dispatch authority.
+message VerifyWorkerTelemetryPeerRequest {
+  ReadRoute route = 1;
+  bytes original_leaf_sha256 = 2;
+  WorkerProcessIdentity expected = 3;
+  AnchorInstant absolute_deadline = 4;
+}
+message WorkerTelemetryPeerGrant {
+  WorkerReadCut cut = 1;
+  WorkerLease lease = 2;
+  bytes original_leaf_sha256 = 3;
+  optional uint64 root_authority_epoch = 4;
+  RaftLogId root_applied = 5;
+  optional uint64 root_enrollment_revision = 6;
+}
+message VerifyWorkerTelemetryPeerResponse {
+  oneof result {
+    WorkerTelemetryPeerGrant grant = 1;
+    WorkerUnavailable unavailable = 2;
+  }
+}
+
+// One typed mutation entry point and one original shared receipt authority.
+// Registry discovery is Coordinator-scoped, not an authority to dispatch.
+service WorkerRegistryService {
+  // Ordinary actions only; 16KiB original request limit before decode.
+  rpc MutateWorker(WorkerMutationRequest) returns (WorkerMutationResponse);
+  // Original large static registration actions only, same owner and receipt.
+  rpc MutateWorkerRegistration(WorkerMutationRequest) returns (WorkerMutationResponse);
+  rpc ResolveWorkerOperation(ResolveWorkerOperationRequest) returns (ResolveWorkerOperationResponse);
+  rpc GetWorker(GetWorkerRequest) returns (GetWorkerResponse);
+  // Worker exact Ready fence reports one bounded current soft sample; no Raft entry.
+  rpc ReportWorkerSoftTelemetry(ReportWorkerSoftTelemetryRequest) returns (ReportWorkerSoftTelemetryResponse);
+  // Coordinator reads one bounded current sample; absence remains fail-closed.
+  rpc ReadWorkerSoftTelemetry(ReadWorkerSoftTelemetryRequest) returns (ReadWorkerSoftTelemetryResponse);
+  rpc VerifyWorkerTelemetryPeer(VerifyWorkerTelemetryPeerRequest) returns (VerifyWorkerTelemetryPeerResponse);
+  rpc VerifyWorkerPrivatePeer(VerifyWorkerPrivatePeerRequest) returns (VerifyWorkerPrivatePeerResponse);
+  rpc ListWorkers(ListWorkersRequest) returns (ListWorkersResponse);
+  rpc WatchWorkers(WatchWorkersRequest) returns (stream WatchWorkersResponse);
+}
+
+// The original current root administrator is derived from verified mTLS
+// leaf DER and a fresh root quorum read, never a caller actor field.
+enum RootEnrollmentRole {
+  ROOT_ENROLLMENT_ROLE_UNSPECIFIED = 0;
+  ROOT_ENROLLMENT_ROLE_COORDINATOR = 1;
+  ROOT_ENROLLMENT_ROLE_WORKER = 2;
+  ROOT_ENROLLMENT_ROLE_ADMINISTRATOR = 3;
+  ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER = 4;
+  ROOT_ENROLLMENT_ROLE_BACKUP_PROVIDER = 5;
+  ROOT_ENROLLMENT_ROLE_SHUFFLE = 6;
+  ROOT_ENROLLMENT_ROLE_CATALOG_CONFIG_PROVIDER = 7;
+  ROOT_ENROLLMENT_ROLE_QUERY_JOURNAL_PROVIDER = 8;
+}
+message RootEnrollActor {
+  bytes certificate_sha256 = 1;
+  RootEnrollmentRole role = 2;
+  string logical_id = 3;
+  string process_incarnation = 4;
+  optional string worker_admission_domain_id = 5;
+  repeated bytes allowed_scope_ids = 6;
+  optional uint64 registry_authority_epoch = 7;
+  optional string qualified_worker_pool_id = 8; // Worker role only, admin-qualified process identity.
+}
+message RootRevokeActor {
+  bytes certificate_sha256 = 1;
+  optional uint64 expected_enrollment_revision = 2;
+}
+message RootAcquireRecoveryAnchor {
+  optional int64 lease_millis = 1;
+}
+message RootRenewRecoveryAnchor {
+  optional int64 lease_millis = 1;
+  optional int64 expected_fencing_token = 2;
+}
+message RootRecoveryActorFence {
+  string execution_id = 1;
+  string owner_id = 2;
+  string owner_incarnation = 3;
+  optional int64 fencing_token = 4;
+}
+message RootSnapshotRoleIssue {
+  RootRecoveryActorFence anchor = 1;
+  optional uint32 capabilities = 2;
+  AnchorInstant expires_at = 3;
+}
+message RootSnapshotRoleRevoke {}
+message RootSnapshotRoleChange {
+  optional bytes expected_role_sha256 = 1;
+  oneof action {
+    RootSnapshotRoleIssue issue = 2;
+    RootSnapshotRoleRevoke revoke = 3;
+    RootSnapshotRecoveryRoleIssue issue_recovery = 4;
+    RootSnapshotScopedArchiveRoleIssue issue_scoped_archive = 6;
+    RootSnapshotScopedArchiveRevoke revoke_scoped_archive = 7;
+    RootSnapshotFloorRoleIssue issue_floor_advance = 8;
+  }
+  ReadRoute target_route = 5;
+}
+message RootSnapshotTarget {
+  bytes cluster_incarnation = 1;
+  bytes group_id = 2;
+  optional uint64 node_id = 3;
+  optional uint64 storage_generation = 4;
+}
+message RootSnapshotGrantIssue {
+  RaftLogId maximum_target = 1;
+  AnchorInstant expires_at = 2;
+}
+message RootSnapshotGrantRevoke {}
+message RootSnapshotGrantChange {
+  RootSnapshotTarget target = 1;
+  RootRecoveryActorFence anchor = 2;
+  bytes expected_role_sha256 = 3;
+  optional bytes expected_grant_sha256 = 4;
+  oneof action {
+    RootSnapshotGrantIssue issue = 5;
+    RootSnapshotGrantRevoke revoke = 6;
+    RootSnapshotRecoveryGrantIssue issue_recovery = 7;
+    RootSnapshotScopedArchiveGrantIssue issue_scoped_archive = 9;
+    RootSnapshotScopedArchiveRevoke revoke_scoped_archive = 10;
+    RootSnapshotFloorGrantIssue issue_floor_advance = 11;
+  }
+  ReadRoute target_route = 8;
+}
+message RootRecoveryMutationRequest {
+  ReadRoute route = 1;
+  // Required for actor and anchor operations. Scope-role and node-grant
+  // changes use their original exact selected preimage replay authority.
+  optional bytes operation_id = 2;
+  AnchorInstant absolute_deadline = 3;
+  oneof action {
+    RootEnrollActor enroll = 4;
+    RootRevokeActor revoke = 5;
+    RootAcquireRecoveryAnchor acquire = 6;
+    RootRenewRecoveryAnchor renew = 7;
+    RootSnapshotRoleChange role = 8;
+    RootSnapshotGrantChange grant = 9;
+    ProvisionRootScope provision_scope = 12;
+  }  // Exact immutable original administrator identity from the self-only
+  // current root actor read. Mandatory for actor/anchor operation identity.
+  optional bytes original_admin_certificate_sha256 = 10;
+  optional uint64 original_admin_enrollment_revision = 11;
+}
+message RootActorMutationReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  optional uint64 applied_revision = 3;
+  AnchorInstant original_deadline = 4;
+  bytes certificate_sha256 = 5;
+  optional bool active = 6;
+}
+message RootRecoveryAnchorMutationReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  optional uint64 applied_revision = 3;
+  AnchorInstant original_deadline = 4;
+  CurrentExecutionAnchor anchor = 5;
+  optional int64 anchor_version = 6;
+}
+message RootSnapshotControlReceipt {
+  optional uint64 applied_revision = 1;
+  optional uint64 record_revision = 2;
+  bytes record_sha256 = 3;
+  optional bool replay = 4;
+}
+enum RootRecoveryUnavailableReason {
+  ROOT_RECOVERY_UNAVAILABLE_REASON_UNSPECIFIED = 0;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_NO_QUORUM = 1;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_STALE_ROUTE = 2;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_PERMISSION_DENIED = 3;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_DEADLINE = 4;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_CONFLICT = 5;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_CAPACITY = 6;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_ARCHIVE_UNAVAILABLE = 7;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_UNAVAILABLE = 8;
+}
+message RootRecoveryUnavailable {
+  RootRecoveryUnavailableReason reason = 1;
+}
+message RootRecoveryMutationResponse {
+  oneof result {
+    RootActorMutationReceipt actor = 1;
+    RootRecoveryAnchorMutationReceipt anchor = 2;
+    RootSnapshotControlReceipt snapshot = 3;
+    RootRecoveryUnavailable unavailable = 4;
+    RootScopeProvisionReceipt scope = 5;
+  }
+}
+message ResolveRootRecoveryOperationRequest {
+  // Exact original actor/anchor action, including its original mutation
+  // deadline and operation id. The current immutable actor enrollment
+  // reconstructs the same stable intent without admitting new work.
+  RootRecoveryMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+message RootRecoveryOperationMissing {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  RaftLogId applied = 3;
+}
+message ResolveRootRecoveryOperationResponse {
+  oneof result {
+    RootActorMutationReceipt actor = 1;
+    RootRecoveryAnchorMutationReceipt anchor = 2;
+    RootRecoveryOperationMissing missing = 3;
+    RootRecoveryUnavailable unavailable = 4;
+    RootScopeProvisionReceipt scope = 5;
+  }
+}
+message ReadRootRecoveryActorRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+}
+message CurrentRootRecoveryActor {
+  ReadRoute route = 1;
+  bytes certificate_sha256 = 2;
+  optional uint64 enrollment_revision = 3;
+  string logical_id = 4;
+  string process_incarnation = 5;
+  RaftLogId applied = 6;
+  AnchorInstant observed_at = 7;
+}
+message ReadRootRecoveryActorResponse {
+  oneof result {
+    CurrentRootRecoveryActor actor = 1;
+    RootRecoveryUnavailable unavailable = 2;
+  }
+}
+// Signed emergency administration is a distinct operator intent, not
+// ordinary current-admin mutation. Actual mTLS leaf is supplied by ingress.
+message SignedRootEmergencyIntent {
+  bytes canonical_body = 1;
+  bytes operator_public_key = 2;
+  bytes detached_signature = 3;
+}
+message RecoverRootAdministratorRequest { SignedRootEmergencyIntent original = 1; }
+message ResolveRootAdministratorRecoveryRequest {
+  SignedRootEmergencyIntent original = 1;
+  AnchorInstant absolute_deadline = 2;
+}
+message RootEmergencyRecoveryReceipt {
+  bytes canonical_receipt = 1;
+  // Actual full committed/applied observation; receipt retains original
+  // applied revision and stable operation identity.
+  RaftLogId observed_applied = 2;
+}
+message RootEmergencyRecoveryResponse {
+  oneof result {
+    RootEmergencyRecoveryReceipt receipt = 1;
+    RootRecoveryUnavailable unavailable = 2;
+  }
+}
+service RootRecoveryControlService {
+  rpc ReadRootRecoveryActor(ReadRootRecoveryActorRequest) returns (ReadRootRecoveryActorResponse);
+  rpc ReadRootScopeStatus(ReadRootScopeStatusRequest) returns (ReadRootScopeStatusResponse);
+  rpc ReadRootSnapshotSlot(ReadRootSnapshotSlotRequest) returns (ReadRootSnapshotSlotResponse);
+  rpc MutateRootRecovery(RootRecoveryMutationRequest) returns (RootRecoveryMutationResponse);
+  rpc ResolveRootRecoveryOperation(ResolveRootRecoveryOperationRequest) returns (ResolveRootRecoveryOperationResponse);
+  rpc RecoverRootAdministrator(RecoverRootAdministratorRequest) returns (RootEmergencyRecoveryResponse);
+  rpc ResolveRootAdministratorRecovery(ResolveRootAdministratorRecoveryRequest) returns (RootEmergencyRecoveryResponse);
+}
+
+// Dedicated Meta backup provider transport. Messages are claims only: the
+// original current root authority, authenticated TLS peers, and committed
+// exact slot/grant are mandatory; no URI, user credential or generic file RPC.
+enum MetaBackupObjectProvider {
+  META_BACKUP_OBJECT_PROVIDER_UNSPECIFIED = 0;
+  META_BACKUP_OBJECT_PROVIDER_S3 = 1;
+  META_BACKUP_OBJECT_PROVIDER_OSS = 2;
+}
+enum MetaBackupSlot {
+  META_BACKUP_SLOT_UNSPECIFIED = 0;
+  META_BACKUP_SLOT_MANIFEST = 1;
+  META_BACKUP_SLOT_CONTENT = 2;
+  META_BACKUP_SLOT_RECEIPT = 3; // Exact original selected terminal hot receipt.
+  META_BACKUP_SLOT_INDEX = 4; // Exact canonical reserved index page.
+}
+message MetaBackupObjectTarget {
+  MetaBackupObjectProvider provider = 1;
+  bytes provider_scope_sha256 = 2;
+  string object_key = 3;
+  optional int64 size_bytes = 4;
+  bytes content_sha256 = 5;
+}
+message MetaBackupObjectRevision {
+  MetaBackupObjectTarget target = 1;
+  string version_id = 2;
+}
+message MetaBackupOwner {
+  string execution_id = 1;
+  string owner_id = 2;
+  string owner_incarnation = 3;
+  optional int64 fencing_token = 4;
+  bytes certificate_sha256 = 5;
+  bytes scoped_role_sha256 = 6;
+}
+message MetaBackupSlotClaim {
+  ReadRoute route = 1;
+  optional uint64 sequence = 2;
+  MetaBackupSlot slot = 3;
+  MetaBackupObjectTarget target = 4;
+  MetaBackupOwner owner = 5;
+  AnchorInstant absolute_deadline = 6;
+  // Original exact requested fixed protection horizon; frozen at START.
+  AnchorInstant required_through = 7;
+  bytes archive_operation_id = 8; // Required exactly for RECEIPT/INDEX; absent for MANIFEST/CONTENT.
+}
+message MetaBackupPreflightRequest {
+  // Pure check: next exact backup/terminal receipt reservation, or the
+  // actual durable Reserved index slot, never arbitrary target permission.
+  // Every receipt/index check binds its original selected operation.
+  MetaBackupSlotClaim claim = 1;
+  RaftLogId expected_applied = 2;
+}
+message MetaBackupPreflightResponse {
+  MetaBackupSlotClaim claim = 1;
+  RaftLogId observed_applied = 2;
+  // Actual same configured original provider bucket default COMPLIANCE proof.
+  AnchorInstant observed_at = 3;
+  AnchorInstant default_compliance_through = 4;
+}
+message MetaBackupStartedClaim {
+  MetaBackupSlotClaim claim = 1;
+  RaftLogId started_at = 2;
+}
+message MetaBackupPutHeader {
+  MetaBackupStartedClaim started = 1;
+}
+message MetaBackupDataChunk {
+  optional uint64 offset = 1;
+  bytes data = 2;
+}
+message MetaBackupPutFrame {
+  oneof value {
+    MetaBackupPutHeader header = 1;
+    MetaBackupDataChunk chunk = 2;
+  }
+}
+message MetaBackupProviderAdmission {
+  RaftLogId started_at = 1;
+  RaftLogId admitted_at = 2;
+  bytes claim_id = 3;
+  bytes provider_certificate_sha256 = 4;
+  optional uint64 provider_enrollment_revision = 5;
+  bytes provider_enrollment_sha256 = 6;
+  bytes permanent_process_sha256 = 7;
+}
+message MetaBackupPutAck {
+  MetaBackupStartedClaim started = 1;
+  MetaBackupProviderAdmission admission = 2;
+  MetaBackupObjectRevision original = 3;
+}
+message MetaBackupVerifyRequest {
+  MetaBackupStartedClaim started = 1;
+  RaftLogId acknowledged_at = 2;
+  MetaBackupObjectRevision original = 3;
+  AnchorInstant required_through = 4;
+  MetaBackupProviderAdmission admission = 5;
+  MetaBackupOwner current_owner = 6; // Exact higher-fence recovery holder may verify known ACK.
+  AnchorInstant absolute_deadline = 7; // Current read-only verification deadline, never the expired START deadline.
+}
+message MetaBackupVerifyResponse {
+  MetaBackupVerifyRequest request = 1;
+  bytes observed_content_sha256 = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant retained_through = 4;
+}
+enum MetaBackupCapturedReadUse {
+  META_BACKUP_CAPTURED_READ_USE_UNSPECIFIED = 0;
+  META_BACKUP_CAPTURED_READ_USE_RANGE = 1;
+  META_BACKUP_CAPTURED_READ_USE_FIXED_RETENTION = 2;
+}
+enum MetaBackupArchiveSlotKind {
+  META_BACKUP_ARCHIVE_SLOT_KIND_UNSPECIFIED = 0;
+  META_BACKUP_ARCHIVE_SLOT_KIND_RECEIPT = 1;
+  META_BACKUP_ARCHIVE_SLOT_KIND_INDEX = 2;
+}
+message MetaBackupCapturedWitness {
+  ReadRoute scope_route = 1;
+  // Bounded canonical original rooted page prefix, verified independently
+  // against the exact selected captured scope and immutable target.
+  reserved 2; // whole original canonical witness is carried only in ordered frames
+  MetaBackupCapturedReadUse usage = 3;
+}
+// Current committed coverage cursor, not a captured snapshot grant.
+message MetaCoverageCurrentWitness {
+  ReadRoute scope_route = 1;
+  bytes expected_progress_sha256 = 2;
+  MetaBackupOwner current_owner = 3;
+  MetaBackupCapturedReadUse usage = 4;
+}
+// Exact current active terminal receipt's canonical index path only.
+// No captured recovery grant, generic object read, or receipt payload.
+message MetaReceiptIndexPathWitness {
+  ReadRoute scope_route = 1;
+  optional uint64 transfer_sequence = 2;
+  bytes archive_operation_id = 3;
+  MetaBackupOwner current_owner = 4;
+  bytes root_commitment_sha256 = 5;
+  RaftLogId expected_applied = 6;
+}
+// Original authenticated ordinary operation only. The exact typed intent
+// is sealed in a separate bounded ordered stream section before its
+// original index/receipt witness. A Worker Resolve has its small original
+// operation+digest request instead of an unavailable registration body.
+enum MetaReceiptAdmissionPurpose {
+  META_RECEIPT_ADMISSION_PURPOSE_UNSPECIFIED = 0;
+  META_RECEIPT_ADMISSION_PURPOSE_WORKER_MUTATION = 1;
+  META_RECEIPT_ADMISSION_PURPOSE_WORKER_RESOLVE = 2;
+  META_RECEIPT_ADMISSION_PURPOSE_EXECUTION_MUTATION = 3;
+  META_RECEIPT_ADMISSION_PURPOSE_EXECUTION_RESOLVE = 4;
+  META_RECEIPT_ADMISSION_PURPOSE_QUERY_JOURNAL_MUTATION = 5;
+  META_RECEIPT_ADMISSION_PURPOSE_QUERY_JOURNAL_RESOLVE = 6;
+  META_RECEIPT_ADMISSION_PURPOSE_TASK_WINDOW_MUTATION = 7;
+  META_RECEIPT_ADMISSION_PURPOSE_TASK_WINDOW_RESOLVE = 8;
+  META_RECEIPT_ADMISSION_PURPOSE_SOURCE_AUTHORITY_MUTATION = 9;
+  META_RECEIPT_ADMISSION_PURPOSE_SOURCE_AUTHORITY_RESOLVE = 10;
+  META_RECEIPT_ADMISSION_PURPOSE_SOURCE_BOOTSTRAP_MUTATION = 11;
+  META_RECEIPT_ADMISSION_PURPOSE_SOURCE_BOOTSTRAP_RESOLVE = 12;
+  META_RECEIPT_ADMISSION_PURPOSE_SOURCE_AUTHORITY_HISTORY_READ = 13;
+}
+enum MetaReceiptAdmissionKind {
+  META_RECEIPT_ADMISSION_KIND_UNSPECIFIED = 0;
+  META_RECEIPT_ADMISSION_KIND_WORKER = 2;
+  META_RECEIPT_ADMISSION_KIND_SOURCE_AUTHORITY = 4;
+  META_RECEIPT_ADMISSION_KIND_EXECUTION_OWNER = 10;
+  META_RECEIPT_ADMISSION_KIND_QUERY_JOURNAL = 13;
+  META_RECEIPT_ADMISSION_KIND_TASK_WINDOW = 14;
+}
+message MetaReceiptAdmissionWitness {
+  ReadRoute scope_route = 1;
+  MetaReceiptAdmissionPurpose purpose = 2;
+  MetaReceiptAdmissionKind receipt_kind = 3;
+  bytes archive_operation_id = 4;
+  bytes stable_intent_sha256 = 5;
+  bytes original_user_certificate_sha256 = 6; // exact original presented user TLS identity
+  bytes original_user_authority_sha256 = 7; // independently recomputed current selected typed actor facts
+  AnchorInstant original_absolute_deadline = 8; // absent only Worker Resolve and historical SourceAuthority read
+  bytes root_commitment_sha256 = 9;
+  RaftLogId expected_applied = 10;
+}
+message MetaBackupKnownCustody {
+  ReadRoute scope_route = 1;
+  optional uint64 transfer_sequence = 2;
+  MetaBackupArchiveSlotKind slot = 3;
+  MetaBackupCapturedReadUse usage = 4;
+}
+// Captured proof has precisely one ordered stream. The provider and
+// reverse current root independently consume the entire canonical witness
+// before authorizing actual original object I/O. No full witness echo.
+message MetaBackupCapturedReadHeader {
+  MetaBackupReadClaim claim = 1;
+  optional uint64 witness_bytes = 2;
+  bytes witness_sha256 = 3;
+  optional uint64 original_intent_bytes = 4; // admission only, before witness chunks
+  bytes original_intent_sha256 = 5;
+}
+message MetaBackupCapturedAuthorityHeader {
+  MetaBackupAuthorityRequest request = 1;
+  optional uint64 witness_bytes = 2;
+  bytes witness_sha256 = 3;
+  optional uint64 original_intent_bytes = 4; // admission only, before witness chunks
+  bytes original_intent_sha256 = 5;
+}
+message MetaBackupWitnessChunk {
+  optional uint64 offset = 1;
+  bytes data = 2;
+}
+message MetaBackupCapturedReadFrame {
+  oneof value {
+    MetaBackupCapturedReadHeader header = 1;
+    MetaBackupWitnessChunk chunk = 2;
+    MetaBackupWitnessChunk original_intent_chunk = 3; // own exact offset, admission only
+  }
+}
+message MetaBackupCapturedAuthorityFrame {
+  oneof value {
+    MetaBackupCapturedAuthorityHeader header = 1;
+    MetaBackupWitnessChunk chunk = 2;
+    MetaBackupWitnessChunk original_intent_chunk = 3; // own exact offset, admission only
+  }
+}
+message MetaBackupCapturedAuthorityObservation {
+  MetaBackupAuthorityObservation observation = 1;
+  optional uint64 witness_bytes = 2;
+  bytes witness_sha256 = 3;
+  optional uint64 original_intent_bytes = 4;
+  bytes original_intent_sha256 = 5; // no full original intent echo
+}
+message MetaBackupReadClaim {
+  ReadRoute route = 1;
+  // Exact current recovery session/manifest and committed provider object
+  // membership (backup or authenticated archive object); not an arbitrary key.
+  bytes canonical_snapshot_manifest_sha256 = 2;
+  MetaBackupObjectRevision original = 3;
+  AnchorInstant absolute_deadline = 4;
+  optional uint64 offset = 5;
+  optional uint64 length = 6;
+  AnchorInstant required_through = 7;
+  // Absent ONLY for the exact original backup manifest/content. Captured
+  // members use the distinct bounded method; FixedRetention is offset=0,
+  // length=0, exact provider stat only, no data payload.
+  oneof captured_archive_member {
+    MetaBackupCapturedWitness captured_witness = 8;
+    MetaBackupKnownCustody captured_custody = 9;
+    MetaCoverageCurrentWitness coverage_current_witness = 10; // current cursor; snapshot-manifest digest must be absent
+    MetaReceiptIndexPathWitness receipt_index_path_witness = 11; // exact current active receipt; index pages only
+    MetaReceiptAdmissionWitness receipt_admission_witness = 12; // exact current original user intent; index path and matching leaf range
+  }
+}
+message MetaBackupReadEnd {
+  optional uint64 next_offset = 1;
+  optional uint64 bytes_read = 2;
+  bytes range_sha256 = 3;
+  AnchorInstant observed_at = 4; // Current original exact-version provider COMPLIANCE observation.
+  AnchorInstant retained_through = 5;
+}
+message MetaBackupReadFrame {
+  oneof value {
+    MetaBackupDataChunk chunk = 1;
+    MetaBackupReadEnd end = 2;
+  }
+}
+// Provider-only reverse authority port at the actual root. Both the enrolled
+// provider and the original calling process are checked against the same
+// committed root authority. Caller certificate digest is derived from the
+// original provider listener TLS connection, never trusted by itself.
+message MetaBackupAuthorityRequest {
+  bytes original_peer_certificate_sha256 = 1;
+  oneof operation {
+    MetaBackupPreflightRequest preflight = 2;
+    MetaBackupVerifyRequest verify = 3;
+    MetaBackupReadClaim read = 4;
+    MetaBackupStartedClaim preview_put = 5; // Read-only; never permits provider PUT.
+  }
+}
+message MetaBackupProviderPreview {
+  bytes claim_id = 1;
+  bytes provider_certificate_sha256 = 2;
+  optional uint64 provider_enrollment_revision = 3;
+  bytes provider_enrollment_sha256 = 4;
+  bytes permanent_process_sha256 = 5;
+}
+message MetaBackupAuthorityObservation {
+  MetaBackupAuthorityRequest request = 1;
+  RaftLogId observed_applied = 2;
+  AnchorInstant expires_at = 3;
+  MetaBackupProviderPreview preview = 4; // Present exactly for preview_put.
+  string provider_logical_id = 5;
+  string provider_process_incarnation = 6; // Match this running Java process, not old cert possession.
+}
+// Exclusive one-time provider admission, a durable root slot transition,
+// not a read grant or an idempotent success response. On any unknown, neither
+// authority response replay nor another provider process may issue a PUT.
+message MetaBackupAdmitPutRequest {
+  MetaBackupStartedClaim started = 1;
+  bytes original_peer_certificate_sha256 = 2;
+  bytes claim_id = 3; // Exact root-derived claim; never a reusable success receipt.
+  optional uint64 provider_enrollment_revision = 4;
+}
+message MetaBackupAdmitPutResponse {
+  MetaBackupStartedClaim started = 1;
+  MetaBackupProviderAdmission admission = 2;
+  AnchorInstant expires_at = 3;
+  string provider_logical_id = 4;
+  string provider_process_incarnation = 5;
+}
+// Scoped immutable coverage retention extension. The typed current root
+// cursor is the sole authority. No caller URL, latest-version lookup,
+// content PUT, or inferred acknowledgement.
+enum MetaCoverageExtensionSlot {
+  META_COVERAGE_EXTENSION_SLOT_UNSPECIFIED = 0;
+  META_COVERAGE_EXTENSION_SLOT_PAGE = 1;
+  META_COVERAGE_EXTENSION_SLOT_RECEIPT = 2;
+}
+message MetaCoverageExtensionStart {
+  ReadRoute scope_route = 1;
+  bytes expected_progress_sha256 = 2;
+  MetaCoverageExtensionSlot slot = 3;
+  MetaBackupObjectRevision original = 4;
+  MetaBackupOwner original_owner = 5;
+  RaftLogId started_at = 6;
+  AnchorInstant absolute_deadline = 7;
+  AnchorInstant prior_observed_at = 8;
+  AnchorInstant prior_required_through = 9;
+  AnchorInstant prior_retained_through = 10;
+  AnchorInstant required_through = 11;
+}
+message MetaCoverageExtensionAdmission {
+  MetaBackupProviderAdmission provider_admission = 1;
+  bytes prior_progress_sha256 = 2;
+  AnchorInstant original_absolute_deadline = 3;
+}
+message MetaCoverageExtensionReconcile {
+  MetaCoverageExtensionStart original_start = 1;
+  MetaCoverageExtensionAdmission original_admission = 2;
+  bytes expected_current_progress_sha256 = 3;
+  MetaBackupOwner current_owner = 4;
+  AnchorInstant absolute_deadline = 5;
+}
+message MetaCoverageExtensionAuthorityRequest {
+  bytes original_peer_certificate_sha256 = 1;
+  oneof purpose {
+    MetaCoverageExtensionStart preview_started = 2;
+    MetaCoverageExtensionReconcile reconcile_admitted = 3;
+  }
+}
+message MetaCoverageExtensionObserver {
+  bytes certificate_sha256 = 1;
+  optional uint64 enrollment_revision = 2;
+  bytes enrollment_sha256 = 3;
+  bytes permanent_process_sha256 = 4;
+}
+message MetaCoverageExtensionAuthorityObservation {
+  MetaCoverageExtensionAuthorityRequest request = 1;
+  RaftLogId observed_applied = 2;
+  AnchorInstant expires_at = 3;
+  oneof selected {
+    MetaBackupProviderPreview preview_started = 4;
+    MetaCoverageExtensionObserver current_read_only_observer = 7;
+  }
+  string provider_logical_id = 5;
+  string provider_process_incarnation = 6;
+}
+message MetaCoverageExtensionAdmitRequest {
+  bytes original_peer_certificate_sha256 = 1;
+  MetaCoverageExtensionStart original_start = 2;
+  bytes claim_id = 3;
+  optional uint64 provider_enrollment_revision = 4;
+}
+message MetaCoverageExtensionAdmitResponse {
+  MetaCoverageExtensionStart original_start = 1;
+  MetaCoverageExtensionAdmission admission = 2;
+  bytes admitted_progress_sha256 = 3;
+  AnchorInstant expires_at = 4;
+  string provider_logical_id = 5;
+  string provider_process_incarnation = 6;
+}
+message MetaCoverageExtensionReadback {
+  MetaBackupObjectRevision original = 1;
+  bytes observed_content_sha256 = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant retained_through = 4;
+}
+message MetaCoverageExtensionAck {
+  MetaCoverageExtensionStart original_start = 1;
+  MetaCoverageExtensionAdmission admission = 2;
+  MetaCoverageExtensionReadback readback = 3;
+  bytes admitted_progress_sha256 = 4;
+}
+message MetaCoverageExtensionReconciled {
+  MetaCoverageExtensionReconcile request = 1;
+  MetaCoverageExtensionReadback readback = 2;
+}
+service MetaBackupOperationAuthorityService {
+  rpc ReadCurrentBackupAuthority(MetaBackupAuthorityRequest) returns (MetaBackupAuthorityObservation);
+  rpc ReadCurrentCapturedBackupAuthority(stream MetaBackupCapturedAuthorityFrame) returns (MetaBackupCapturedAuthorityObservation);
+  rpc AdmitBackupPut(MetaBackupAdmitPutRequest) returns (MetaBackupAdmitPutResponse);
+  rpc ReadCurrentCoverageExtension(MetaCoverageExtensionAuthorityRequest) returns (MetaCoverageExtensionAuthorityObservation);
+  rpc AdmitCoverageExtension(MetaCoverageExtensionAdmitRequest) returns (MetaCoverageExtensionAdmitResponse);
+}
+service MetaBackupProviderService {
+  rpc PreflightBackupTarget(MetaBackupPreflightRequest) returns (MetaBackupPreflightResponse);
+  // Bounded stream staged and verified before the one successful admission;
+  // exactly one original provider PUT, ACK only, no HEAD/VERIFY or retry here.
+  rpc PutReservedBackup(stream MetaBackupPutFrame) returns (MetaBackupPutAck);
+  // Root persists exact original ACK before permitting this read-only call.
+  rpc VerifyReservedBackup(MetaBackupVerifyRequest) returns (MetaBackupVerifyResponse);
+  rpc ReadExactBackupRange(MetaBackupReadClaim) returns (stream MetaBackupReadFrame);
+  rpc ReadCapturedArchiveRange(stream MetaBackupCapturedReadFrame) returns (stream MetaBackupReadFrame);
+  // Exactly one known fresh admission may enter the original SDK PUT-retention.
+  rpc ExtendExactCoverageRetention(MetaCoverageExtensionStart) returns (MetaCoverageExtensionAck);
+  // Distinct read-only reconciliation never enters the retention mutation.
+  rpc ReconcileExactCoverageRetention(MetaCoverageExtensionReconcile) returns (MetaCoverageExtensionReconciled);
+}
+
+
+// Coordinator self-membership uses the original enrolled mTLS process only.
+// No caller-supplied role, singleton lease, or cache-readiness assertion.
+message CoordinatorProcessIdentity {
+  string coordinator_id = 1;
+  string incarnation = 2;
+}
+message CoordinatorProcessFence {
+  CoordinatorProcessIdentity identity = 1;
+  optional uint64 generation = 2;
+  optional int64 token = 3;
+}
+message CoordinatorRegistration {
+  CoordinatorProcessIdentity identity = 1;
+  string host = 2;
+  optional uint32 http_port = 3;
+  optional string capabilities = 4;
+}
+message CoordinatorRegister {
+  CoordinatorRegistration registration = 1;
+  CoordinatorProcessFence expected = 2;
+  optional int64 lease_millis = 3;
+}
+message CoordinatorRenew {
+  CoordinatorProcessFence expected = 1;
+  optional int64 lease_millis = 2;
+}
+message CoordinatorBeginDrain { CoordinatorProcessFence expected = 1; }
+message CoordinatorRetire { CoordinatorProcessFence expected = 1; }
+message CoordinatorMembershipMutationRequest {
+  ReadRoute route = 1;
+  bytes operation_id = 2;
+  bytes intent_sha256 = 3;
+  AnchorInstant absolute_deadline = 4;
+  bytes original_certificate_sha256 = 5;
+  optional uint64 original_enrollment_revision = 6;
+  oneof action {
+    CoordinatorRegister register = 7;
+    CoordinatorRenew renew = 8;
+    CoordinatorBeginDrain begin_drain = 9;
+    CoordinatorRetire retire = 10;
+    CoordinatorMarkReady mark_ready = 11;
+    CoordinatorCommitInvalidation commit_invalidation = 12;
+  }
+}
+enum CoordinatorMemberLifecycle {
+  COORDINATOR_MEMBER_LIFECYCLE_UNSPECIFIED = 0;
+  COORDINATOR_MEMBER_REGISTERED = 1;
+  COORDINATOR_MEMBER_READY = 2;
+  COORDINATOR_MEMBER_DRAINING = 3;
+  COORDINATOR_MEMBER_RETIRED = 4;
+}
+message CoordinatorMembershipReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  AnchorInstant original_deadline = 3;
+  optional uint64 applied_revision = 4;
+  CoordinatorProcessFence fence = 5;
+  CoordinatorMemberLifecycle lifecycle = 6;
+  bytes registration_sha256 = 7;
+  optional uint64 registration_revision = 8;
+  AnchorInstant expires_at = 9;
+  optional int64 member_version = 10;
+}
+message CoordinatorMembershipOutcome {
+  enum Rejection {
+    REJECTION_UNSPECIFIED = 0;
+    PERMISSION_DENIED = 1;
+    STALE_ROUTE = 2;
+    CLOCK_REGRESSION = 3;
+    CONFLICT = 4;
+    FENCED = 5;
+    INVALID_TRANSITION = 6;
+    CAPACITY = 7;
+    BASELINE_SUPERSEDED = 8;
+  }
+  Rejection reason = 1;
+}
+message CoordinatorMembershipMutationResponse {
+  oneof result {
+    CoordinatorMembershipReceipt receipt = 1;
+    CoordinatorMembershipOutcome rejected = 2;
+    WorkerUnavailable unavailable = 3;
+  }
+}
+message ReadCoordinatorEnrollmentRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+}
+message CurrentCoordinatorEnrollment {
+  ReadRoute route = 1;
+  bytes certificate_sha256 = 2;
+  optional uint64 enrollment_revision = 3;
+  CoordinatorProcessIdentity identity = 4;
+  RaftLogId root_applied = 5;
+  AnchorInstant observed_at = 6;
+}
+message ReadCoordinatorEnrollmentResponse {
+  oneof result {
+    CurrentCoordinatorEnrollment enrollment = 1;
+    WorkerUnavailable unavailable = 2;
+  }
+}
+message ResolveCoordinatorMembershipRequest {
+  CoordinatorMembershipMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+message CoordinatorMembershipMissing {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+}
+message ResolveCoordinatorMembershipResponse {
+  oneof result {
+    CoordinatorMembershipReceipt receipt = 1;
+    CoordinatorMembershipMissing missing = 2;
+    WorkerUnavailable unavailable = 3;
+  }
+}
+service CoordinatorMembershipService {
+  rpc ReadCoordinatorEnrollment(ReadCoordinatorEnrollmentRequest) returns (ReadCoordinatorEnrollmentResponse);
+  rpc MutateCoordinatorMembership(CoordinatorMembershipMutationRequest) returns (CoordinatorMembershipMutationResponse);
+  rpc ResolveCoordinatorMembership(ResolveCoordinatorMembershipRequest) returns (ResolveCoordinatorMembershipResponse);
+  rpc ReadCoordinatorCatalogBaseline(ReadCoordinatorCatalogBaselineRequest) returns (ReadCoordinatorCatalogBaselineResponse);
+  rpc ReadCoordinatorCatalogInvalidation(ReadCoordinatorCatalogInvalidationRequest) returns (ReadCoordinatorCatalogInvalidationResponse);
+  rpc ReadCoordinatorCatalogConfigPolicy(ReadCoordinatorCatalogConfigPolicyRequest) returns (ReadCoordinatorCatalogConfigPolicyResponse);
+}
+
+
+// Authenticated root directory observation. Scope activation is explicit;
+// this does not authorize dispatch, mutation or following an arbitrary peer.
+message ResolveScopeRouteRequest {
+  ReadRoute root_route = 1;
+  bytes scope_id = 2;
+  AnchorInstant absolute_deadline = 3;
+}
+message ResolvedScopeRoute {
+  ReadRoute route = 1;
+  RaftLogId root_applied = 2;
+  RaftLogId group_membership = 3;
+  AnchorInstant observed_at = 4;
+  AnchorInstant expires_at = 5;
+}
+message ResolveScopeRouteResponse {
+  oneof result {
+    ResolvedScopeRoute route = 1;
+    WorkerUnavailable unavailable = 2;
+  }
+}
+service RootDirectoryReadService {
+  rpc ResolveScopeRoute(ResolveScopeRouteRequest) returns (ResolveScopeRouteResponse);
+}
+
+
+// Immutable complete original catalog roster observation. The exact current
+// selected group must still hold the same dense invalidation watermark at
+// readiness commit; the seal is not general authorization.
+message CoordinatorCatalogBaseline {
+  ReadRoute catalog_route = 1;
+  RaftLogId applied = 2;
+  optional uint64 generation = 3;
+  optional uint64 activation_version = 4;
+  WorkerWatchPosition newest = 5;
+  optional uint64 registration_revision = 6;
+  bytes registration_sha256 = 7;
+  optional uint64 catalog_count = 8;
+  bytes catalog_roster_sha256 = 9;
+}
+message CoordinatorMarkReady {
+  CoordinatorProcessFence expected = 1;
+  CoordinatorCatalogBaseline baseline = 2;
+  bytes completed_seal = 3;
+}
+message CoordinatorCatalogInvalidationProgress {
+  ReadRoute catalog_route = 1;
+  RaftLogId applied = 2;
+  optional uint64 generation = 3;
+  optional uint64 activation_version = 4;
+  WorkerWatchPosition from = 5;
+  WorkerWatchPosition to = 6;
+  bytes events_sha256 = 7;
+  optional uint32 event_count = 8;
+  optional uint64 registration_revision = 9;
+  bytes registration_sha256 = 10;
+}
+message CoordinatorCommitInvalidation {
+  CoordinatorProcessFence expected = 1;
+  CoordinatorCatalogInvalidationProgress progress = 2;
+  bytes completed_seal = 3;
+}
+message ReadCoordinatorCatalogBaselineRequest {
+  ReadRoute registry_route = 1;
+  CoordinatorProcessFence expected = 2;
+  AnchorInstant absolute_deadline = 3;
+  optional uint32 max_page_records = 4;
+  optional uint32 max_response_bytes = 5;
+  oneof start {
+    StartWorkerList fresh = 6;
+    bytes page_token = 7;
+  }
+}
+message CoordinatorCatalogRecord {
+  string catalog_name = 1;
+  string catalog_incarnation = 2;
+  optional uint64 descriptor_revision = 3;
+  bytes descriptor_sha256 = 4;
+  // Exact canonical original compact descriptor (immutable config ref, not
+  // the provider credentials or an inferred configuration).
+  bytes canonical_catalog_cell = 5;
+}
+message CoordinatorCatalogBaselineComplete {
+  CoordinatorCatalogBaseline baseline = 1;
+  bytes completed_seal = 2;
+}
+message CoordinatorCatalogBaselinePage {
+  WorkerReadCut cut = 1;
+  repeated CoordinatorCatalogRecord catalogs = 2;
+  oneof continuation {
+    bytes next_page_token = 3;
+    CoordinatorCatalogBaselineComplete complete = 4;
+  }
+}
+message ReadCoordinatorCatalogBaselineResponse {
+  oneof result {
+    CoordinatorCatalogBaselinePage page = 1;
+    WorkerResyncRequired resync_required = 2;
+    WorkerUnavailable unavailable = 3;
+  }
+}
+
+message ReadCoordinatorCatalogInvalidationRequest {
+  ReadRoute registry_route = 1;
+  CoordinatorProcessFence expected = 2;
+  AnchorInstant absolute_deadline = 3;
+  optional uint32 max_response_bytes = 4;
+}
+message CoordinatorCatalogInvalidationRecord {
+  WorkerWatchPosition position = 1;
+  string catalog_name = 2;
+  string catalog_incarnation = 3;
+  optional uint64 descriptor_revision = 4;
+  bytes descriptor_sha256 = 5;
+  bytes canonical_event = 6;
+}
+message CoordinatorCatalogInvalidationPage {
+  WorkerReadCut cut = 1;
+  repeated CoordinatorCatalogInvalidationRecord events = 2;
+  CoordinatorCatalogInvalidationProgress progress = 3;
+  bytes completed_seal = 4;
+  repeated CoordinatorCatalogRecord affected_catalogs = 5;
+}
+message ReadCoordinatorCatalogInvalidationResponse {
+  oneof result {
+    CoordinatorCatalogInvalidationPage page = 1;
+    WorkerResyncRequired resync_required = 2;
+    WorkerUnavailable unavailable = 3;
+  }
+}
+
+// Explicit typed initial scope capacity, never a raw key/value write.
+// Root admin creates a Provisioning scope; this receipt does not authorize
+// ordinary use. Separate recovered group proof activates the exact route.
+message RootCoordinatorScopePolicy {
+  optional int64 max_lease_millis = 1;
+  optional uint64 max_members = 2;
+  optional uint64 max_retired = 3;
+  optional uint64 max_credentials = 4;
+  optional uint64 max_bytes = 5;
+}
+message RootWorkerScopePolicy {
+  optional int64 max_lease_millis = 1;
+  optional uint64 max_members = 2;
+  optional uint64 max_retired_identities = 3;
+  optional uint64 max_bytes = 4;
+  optional uint64 max_watch_events = 5;
+}
+message RootExecutionOwnerScopePolicy {
+  optional uint64 max_anchors = 1;
+  optional uint64 max_protections = 2;
+  optional uint64 max_windows = 3;
+  optional uint32 max_windows_per_execution = 4;
+  optional uint64 max_bytes = 5;
+  optional int64 max_lease_millis = 6;
+  optional uint64 max_journal_records = 7;
+  optional uint64 max_journal_bytes = 8;
+  RootQueryJournalProviderPolicy journal_provider = 9;
+  optional uint64 max_task_windows = 10;
+  optional uint64 max_task_window_slots = 11;
+  optional uint64 max_task_window_credits = 12;
+}
+message RootQueryJournalProviderPolicy {
+  RootScopeArchivePolicy.Provider provider = 1;
+  bytes provider_scope_sha256 = 2;
+  string exact_key_prefix = 3;
+  bytes signer_sha256 = 4;
+  optional uint64 maximum_event_bytes = 5; // one authoritative cap shared with execution budget
+}
+message RootSourceFramePolicy {
+  RootScopeArchivePolicy.Provider provider = 1;
+  bytes provider_scope_sha256 = 2;
+  string exact_key_prefix = 3;
+  optional uint32 purpose_mask = 4;
+}
+message RootCatalogConfigProviderPolicy {
+  RootScopeArchivePolicy.Provider provider = 1;
+  bytes provider_scope_sha256 = 2;
+  string exact_key_prefix = 3;
+}
+message RootSourceAuthorityCheckpoint {
+  MetaBackupObjectRevision exact_manifest = 1;
+  bytes semantic_roster_sha256 = 2;
+  bytes origin_authority_sha256 = 3;
+  optional uint64 records = 4;
+  optional uint64 bytes = 5;
+  optional uint64 authorization_revision = 6;
+  optional uint64 max_key_bytes = 7;
+  optional uint64 max_value_bytes = 8;
+  optional uint64 reference_records = 9;
+  optional uint64 reference_bytes = 10;
+  optional uint32 pages = 11;
+}
+message RootSecuritySourceScopePolicy {
+  optional uint64 max_records = 1;
+  optional uint64 max_bytes = 2;
+  optional uint64 max_watch_events = 3;
+  optional uint64 catalog_baseline_max_records = 4;
+  optional uint64 catalog_baseline_max_bytes = 5;
+  RootSourceFramePolicy frame_provider = 6;
+  bytes native_release_signer_sha256 = 7;
+  bytes frame_provider_signer_sha256 = 8;
+  bytes bootstrap_authority_signer_sha256 = 9;
+  RootSourceAuthorityCheckpoint initial_authority = 10;
+  RootCatalogConfigProviderPolicy catalog_config_provider = 11;
+  bytes catalog_config_signer_sha256 = 12;
+}
+message RootScopeReceiptPolicy {
+  optional uint32 max_roster_anchors = 1;
+  optional uint32 max_receipt_payload = 2;
+  optional uint64 max_count = 3;
+  optional uint64 max_bytes = 4;
+}
+message RootScopeArchivePolicy {
+  enum Provider {
+    PROVIDER_UNSPECIFIED = 0;
+    S3 = 1;
+    OSS = 2;
+  }
+  Provider provider = 1;
+  bytes provider_scope_sha256 = 2;
+  string exact_key_prefix = 3;
+  optional uint64 min_hot_replay_millis = 4;
+  optional uint64 min_archive_protection_millis = 5;
+  optional uint64 max_object_bytes = 6;
+  optional uint32 max_leaf_bytes = 7;
+}
+message ProvisionRootScope {
+  RootScopeReceiptPolicy receipt = 1;
+  RootScopeArchivePolicy archive = 2;
+  oneof policy {
+    RootCoordinatorScopePolicy coordinator = 3;
+    RootWorkerScopePolicy worker = 4;
+    RootExecutionOwnerScopePolicy execution_owner = 5;
+    RootSecuritySourceScopePolicy security_source_publication = 6;
+  }
+}
+message RootScopeProvisionReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  optional uint64 applied_revision = 3;
+  AnchorInstant original_deadline = 4;
+  ReadRoute provisioned_route = 5;
+}
+message ReadRootScopeStatusRequest {
+  ReadRoute root_route = 1;
+  bytes scope_id = 2;
+  AnchorInstant absolute_deadline = 3;
+}
+message RootScopePendingRecovery {
+  ReadRoute route = 1;
+  RaftLogId created = 2;
+  RaftLogId membership = 3;
+  bytes group_descriptor_sha256 = 4;
+}
+message RootScopeActiveRecovery {
+  ReadRoute route = 1;
+  RaftLogId created = 2;
+  RaftLogId activated = 3;
+  RaftLogId recoverable_floor = 4;
+  bytes proof_sha256 = 5;
+  AnchorInstant retained_through = 6;
+}
+message RootScopeStatus {
+  RaftLogId applied = 1;
+  AnchorInstant observed_at = 2;
+  oneof state {
+    RootScopePendingRecovery pending = 3;
+    RootScopeActiveRecovery active = 4;
+  }
+}
+message ReadRootScopeStatusResponse {
+  oneof result {
+    RootScopeStatus status = 1;
+    RootRecoveryUnavailable unavailable = 2;
+  }
+}
+
+message RootScopeRecoveryAttempt {
+  bytes pending_scope_id = 1;
+  RaftLogId created = 2;
+}
+message RootSnapshotRecoveryRoleIssue {
+  RootScopeRecoveryAttempt attempt = 1;
+  RootRecoveryActorFence anchor = 2;
+  AnchorInstant expires_at = 3;
+}
+message RootSnapshotRecoveryGrantIssue {
+  RootScopeRecoveryAttempt attempt = 1;
+  RaftLogId maximum_target = 2;
+  AnchorInstant expires_at = 3;
+}
+
+// Exact original global ExecutionAnchor owner. A read is not a mutation grant.
+message ExecutionExpectedOwner {
+  string owner_id = 1;
+  string owner_incarnation = 2;
+  optional int64 fencing_token = 3;
+  optional int64 version = 4;
+}
+message ExecutionAcquireFresh { optional int64 lease_millis = 1; }
+message ExecutionReplaceExpired { ExecutionExpectedOwner expected = 1; optional int64 lease_millis = 2; }
+message ExecutionYieldOwner { ExecutionExpectedOwner expected = 1; }
+message ExecutionRenewOwned { optional int64 lease_millis = 1; }
+message ExecutionYieldOwned {}
+message ExecutionClaimExpired { optional int64 lease_millis = 1; optional uint32 max_batch = 2; }
+message ExecutionOwnerMutationRequest {
+  ReadRoute route = 1;
+  bytes operation_id = 2;
+  string execution_id = 3;
+  CoordinatorProcessFence owner = 4;
+  AnchorInstant absolute_deadline = 5;
+  bytes intent_sha256 = 6;
+  oneof action {
+    ExecutionAcquireFresh acquire_fresh = 7;
+    ExecutionReplaceExpired replace_expired = 8;
+    ExecutionYieldOwner yield_owner = 9;
+    ExecutionRenewOwned renew_owned = 10;
+    ExecutionYieldOwned yield_owned = 11;
+    ExecutionClaimExpired claim_expired = 12;
+  }
+}
+message ExecutionOwnerMutationReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  AnchorInstant original_deadline = 3;
+  optional uint64 applied_revision = 4;
+  CoordinatorProcessFence owner = 5;
+  oneof outcome {
+    PersistedExecutionOwnership anchor = 6;
+    ExecutionRenewedOwned renewed_owned = 7;
+    ExecutionOwnedLeaseCapacity owned_lease_capacity = 8;
+    ExecutionYieldedOwned yielded_owned = 9;
+    ExecutionClaimedExpired claimed_expired = 10;
+  }
+}
+message ExecutionRenewedOwned { repeated CurrentExecutionAnchor anchors = 1; }
+message ExecutionOwnedLeaseCapacity {}
+message ExecutionYieldedOwned { optional uint32 count = 1; }
+message ExecutionClaimedExpired { repeated CurrentExecutionAnchor anchors = 1; }
+message ExecutionOwnerRejected {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    PERMISSION_DENIED = 1;
+    STALE_ROUTE = 2;
+    CLOCK_REGRESSION = 3;
+    CONFLICT = 4;
+    PROTECTED = 5;
+    CAPACITY = 6;
+  }
+  Reason reason = 1;
+}
+message ExecutionOwnerMutationResponse {
+  oneof result {
+    ExecutionOwnerMutationReceipt receipt = 1;
+    ExecutionOwnerRejected rejected = 2;
+    CurrentAnchorUnavailable unavailable = 3;
+  }
+}
+message ResolveExecutionOwnerRequest {
+  ExecutionOwnerMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+message ExecutionOwnerMissing {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+}
+message ResolveExecutionOwnerResponse {
+  oneof result {
+    ExecutionOwnerMutationReceipt receipt = 1;
+    ExecutionOwnerMissing missing = 2;
+    CurrentAnchorUnavailable unavailable = 3;
+  }
+}
+message ReadExecutionOwnershipRequest {
+  ReadRoute route = 1;
+  string execution_id = 2;
+  AnchorInstant absolute_deadline = 3;
+}
+message PersistedExecutionOwnership {
+  CurrentExecutionAnchor anchor = 1;
+  optional int64 version = 2;
+  optional uint32 recovery_drain_state = 3;
+}
+message ExecutionOwnershipObservation {
+  ReadRoute route = 1;
+  string execution_id = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+  oneof value {
+    PersistedExecutionOwnership owner = 5;
+    CurrentAnchorAbsent missing = 6;
+  }
+}
+message ReadExecutionOwnershipResponse {
+  oneof result {
+    ExecutionOwnershipObservation observation = 1;
+    CurrentAnchorUnavailable unavailable = 2;
+  }
+}
+
+message RootSnapshotRoleSlot {}
+message ReadRootSnapshotSlotRequest {
+  ReadRoute root_route = 1;
+  ReadRoute target_route = 2;
+  AnchorInstant absolute_deadline = 3;
+  oneof slot {
+    RootSnapshotRoleSlot role = 4;
+    RootSnapshotTarget grant = 5;
+  }
+  oneof expected_pending {
+    RootScopeRecoveryAttempt expected_attempt = 6;
+    RootFloorAdvanceAttempt expected_floor_advance = 7;
+  }
+  // Present only as true for an explicit active, non-root terminal role.
+  // Absent preserves the historical slot read, including its wire encoding.
+  optional bool include_archive_selection = 8;
+}
+message RootSnapshotOrdinaryVersion {}
+message RootSnapshotRootOrdinaryVersion {}
+message RootFloorAdvanceAttempt { RaftLogId created = 1; bytes pending_sha256 = 2; }
+message RootSnapshotFloorRoleIssue { RootFloorAdvanceAttempt attempt = 1; RootRecoveryActorFence anchor = 2; AnchorInstant expires_at = 3; }
+message RootSnapshotFloorGrantIssue { RootFloorAdvanceAttempt attempt = 1; RaftLogId maximum_target = 2; AnchorInstant expires_at = 3; }
+message RootSnapshotQualifiedAdvanceVersion {
+  RootFloorAdvanceAttempt attempt = 1;
+  RaftLogId floor = 2;
+  RaftLogId activated = 3;
+  bytes proof_sha256 = 4;
+}
+message RootSnapshotQualifiedVersion {
+  RootScopeRecoveryAttempt attempt = 1;
+  RaftLogId floor = 2;
+  RaftLogId activated = 3;
+  bytes proof_sha256 = 4;
+}
+message RootSnapshotRoleVersion { optional uint32 capabilities = 1; }
+message RootSnapshotGrantVersion {
+  RootSnapshotTarget target = 1;
+  RaftLogId maximum_target = 2;
+  bytes role_sha256 = 3;
+}
+message RootSnapshotSlotVersion {
+  bytes record_sha256 = 1;
+  RaftLogId issued = 2;
+  RaftLogId changed = 3;
+  AnchorInstant expires_at = 4;
+  optional bool active = 5;
+  bytes certificate_sha256 = 6;
+  oneof usage {
+    RootSnapshotOrdinaryVersion ordinary = 7;
+    RootScopeRecoveryAttempt pending = 8;
+    RootSnapshotQualifiedVersion qualified = 9;
+    RootScopedArchiveAuthority scoped_ordinary = 12;
+    RootSnapshotRootOrdinaryVersion root_ordinary = 13;
+    RootFloorAdvanceAttempt pending_advance = 14;
+    RootSnapshotQualifiedAdvanceVersion qualified_advance = 15;
+  }
+  oneof details {
+    RootSnapshotRoleVersion role = 10;
+    RootSnapshotGrantVersion grant = 11;
+  }
+}
+message RootSnapshotSlotObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  oneof slot {
+    RootSnapshotRoleSlot role = 4;
+    RootSnapshotTarget grant = 5;
+  }
+  // Both absent means the exact selected slot had no record at this cut.
+  // This never proves that an in-flight previous proposal cannot commit.
+  RootSnapshotSlotVersion current = 6;
+  RootSnapshotSlotVersion pending = 7;
+  RootSnapshotSlotVersion ordinary_scoped = 8;
+  // Both fields are required on a successful explicit selection and absent
+  // otherwise. They describe this cut and confer no grant. A role issue
+  // compares the full policy record separately from the witness config.
+  RootScopedArchiveAuthority scoped_archive = 9;
+  optional bytes policy_record_sha256 = 10;
+}
+message ReadRootSnapshotSlotResponse {
+  oneof result {
+    RootSnapshotSlotObservation observation = 1;
+    RootRecoveryUnavailable unavailable = 2;
+  }
+}
+
+
+// Actual selected original catalog config provider role, independently
+// signed at inactive source provisioning. This read does not grant storage
+// access, return credentials or authorize arbitrary provider reads.
+message ReadCoordinatorCatalogConfigPolicyRequest {
+  ReadRoute registry_route = 1;
+  CoordinatorProcessFence expected = 2;
+  AnchorInstant absolute_deadline = 3;
+}
+message CoordinatorCatalogConfigPolicy {
+  enum Provider {
+    PROVIDER_UNSPECIFIED = 0;
+    S3 = 1;
+    OSS = 2;
+  }
+  Provider provider = 1;
+  bytes scope_sha256 = 2;
+  string key_prefix = 3;
+  bytes provider_policy_sha256 = 4;
+  bytes source_scope_policy_sha256 = 5;
+  bytes qualification_sha256 = 6;
+  bytes acceptance_sha256 = 7;
+  WorkerReadCut cut = 8;
+}
+message ReadCoordinatorCatalogConfigPolicyResponse {
+  oneof result {
+    CoordinatorCatalogConfigPolicy policy = 1;
+    WorkerUnavailable unavailable = 2;
+  }
+}
+
+// Source bootstrap only: exact original signed typed M policy import. Each
+// page is a canonical SourceBootstrapImportPage, never arbitrary KV or I data.
+// Separate bounded ingress limit on the same actual root mTLS listener.
+service SourceBootstrapService {
+  rpc InstallCatalogConfigQualification(InstallCatalogConfigQualificationRequest) returns (SourceBootstrapMutationResponse);
+  rpc ResolveCatalogConfigQualification(ResolveCatalogConfigQualificationRequest) returns (ResolveSourceBootstrapResponse);
+  rpc MutateSourceBootstrap(SourceBootstrapMutationRequest) returns (SourceBootstrapMutationResponse);
+  rpc ResolveSourceBootstrap(ResolveSourceBootstrapRequest) returns (ResolveSourceBootstrapResponse);
+}
+message SourceBootstrapImport {
+  bytes signed_canonical_page = 1;
+}
+message SourceBootstrapComplete {
+  bytes signed_canonical_evidence = 1;
+}
+message SourceBootstrapMutationRequest {
+  ReadRoute root_route = 1;
+  ReadRoute target_route = 2;
+  bytes original_admin_certificate_sha256 = 3;
+  optional uint64 original_admin_enrollment_revision = 4;
+  AnchorInstant absolute_deadline = 5;
+  bytes intent_sha256 = 6;
+  oneof action {
+    SourceBootstrapImport import_page = 7;
+    SourceBootstrapComplete verify_complete = 8;
+  }
+}
+message SourceBootstrapPageReceipt { bytes progress_sha256 = 1; }
+message SourceBootstrapCompleteReceipt { bytes receipt_sha256 = 1; }
+message SourceBootstrapMutationReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  AnchorInstant original_deadline = 3;
+  optional uint64 applied_revision = 4;
+  oneof outcome {
+    SourceBootstrapPageReceipt page = 5;
+    SourceBootstrapCompleteReceipt complete = 6;
+    CatalogConfigQualificationReceipt catalog_qualification = 7;
+  }
+}
+message SourceBootstrapMutationResponse {
+  oneof result {
+    SourceBootstrapMutationReceipt receipt = 1;
+    RootRecoveryUnavailable unavailable = 2;
+  }
+}
+message ResolveSourceBootstrapRequest {
+  SourceBootstrapMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+message ResolveSourceBootstrapResponse {
+  oneof result {
+    SourceBootstrapMutationReceipt receipt = 1;
+    RootRecoveryOperationMissing missing = 2;
+    RootRecoveryUnavailable unavailable = 3;
+  }
+}
+
+
+// Explicit ordinary scoped archive authority is distinct from the protected
+// current and pending floor INSTALL witnesses; never a scope wildcard.
+message RootScopedArchiveAuthority {
+  RaftLogId activated = 1;
+  bytes qualification_sha256 = 2;
+  bytes policy_config_sha256 = 3;
+}
+message RootSnapshotScopedArchiveRoleIssue {
+  RootRecoveryActorFence anchor = 1;
+  optional uint32 capabilities = 2;
+  AnchorInstant expires_at = 3;
+  RootScopedArchiveAuthority witness = 4;
+  bytes expected_policy_sha256 = 5;
+}
+message RootSnapshotScopedArchiveGrantIssue {
+  RaftLogId maximum_target = 1;
+  AnchorInstant expires_at = 2;
+  RootScopedArchiveAuthority witness = 3;
+}
+message RootSnapshotScopedArchiveRevoke {
+  RootScopedArchiveAuthority witness = 1;
+}
+
+// Separate private receiver identity observation. The actual original signed
+// FILE/Stage operation role and exact task ownership remain receiver checks.
+// No local static enrollment map or soft heartbeat is an authority.
+enum WorkerPrivatePeerPurpose {
+  WORKER_PRIVATE_PEER_PURPOSE_UNSPECIFIED = 0;
+  WORKER_PRIVATE_PEER_PURPOSE_EXISTING_FILE_CUSTODY = 1;
+  WORKER_PRIVATE_PEER_PURPOSE_EXISTING_NATIVE_STAGE = 2;
+}
+message VerifyWorkerPrivatePeerRequest {
+  ReadRoute route = 1;
+  bytes original_leaf_sha256 = 2;
+  WorkerProcessIdentity expected = 3; // optional exact original operation identity
+  AnchorInstant absolute_deadline = 4;
+  WorkerPrivatePeerPurpose purpose = 5;
+}
+message WorkerPrivatePeerObservation {
+  WorkerReadCut cut = 1;
+  WorkerLease lease = 2;
+  bytes original_leaf_sha256 = 3;
+  optional uint64 root_authority_epoch = 4;
+  RaftLogId root_applied = 5;
+  optional uint64 root_enrollment_revision = 6;
+  bytes capability_inventory_sha256 = 7;
+  CoordinatorProcessFence coordinator = 8;
+  WorkerPrivatePeerPurpose purpose = 9;
+}
+message VerifyWorkerPrivatePeerResponse {
+  oneof result {
+    WorkerPrivatePeerObservation observation = 1;
+    WorkerUnavailable unavailable = 2;
+  }
+}
+
+// Current root admin group provisioning only. Activation is deliberately
+// absent: the real authenticated all-voter collector is the sole producer.
+service RootGroupProvisionService {
+  rpc MutateRootGroup(RootGroupMutationRequest) returns (RootGroupMutationResponse);
+  rpc ResolveRootGroup(ResolveRootGroupRequest) returns (ResolveRootGroupResponse);
+  rpc ReadRootGroupStatus(ReadRootGroupStatusRequest) returns (ReadRootGroupStatusResponse);
+}
+message RootGroupProvision {
+  bytes signed_canonical_manifest = 1;
+}
+message RootGroupRefresh {
+  bytes group_id = 1;
+  bytes signed_canonical_refresh = 2;
+}
+message RootGroupMutationRequest {
+  ReadRoute root_route = 1;
+  bytes operation_id = 2;
+  bytes original_admin_certificate_sha256 = 3;
+  optional uint64 original_admin_enrollment_revision = 4;
+  AnchorInstant absolute_deadline = 5;
+  bytes intent_sha256 = 6;
+  oneof action {
+    RootGroupProvision provision = 7;
+    RootGroupRefresh refresh = 8;
+  }
+}
+message RootGroupMutationReceipt {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    PROVISIONED = 1;
+    REFRESHED = 2;
+    ACTIVATED = 3;
+  }
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  AnchorInstant original_deadline = 3;
+  bytes group_id = 4;
+  RaftLogId created = 5;
+  RaftLogId changed = 6;
+  bytes commitment_sha256 = 7;
+  Outcome outcome = 8;
+}
+message RootGroupMutationResponse {
+  oneof result {
+    RootGroupMutationReceipt receipt = 1;
+    RootRecoveryUnavailable unavailable = 2;
+  }
+}
+message ResolveRootGroupRequest {
+  RootGroupMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+message ResolveRootGroupResponse {
+  oneof result {
+    RootGroupMutationReceipt receipt = 1;
+    RootRecoveryOperationMissing missing = 2;
+    RootRecoveryUnavailable unavailable = 3;
+  }
+}
+message ReadRootGroupStatusRequest {
+  ReadRoute root_route = 1;
+  bytes group_id = 2;
+  AnchorInstant absolute_deadline = 3;
+}
+message RootGroupKnownAbsent {}
+message RootGroupPending {
+  RaftLogId created = 1;
+  RaftLogId changed = 2;
+  bytes manifest_sha256 = 3;
+  bytes authorization_sha256 = 4;
+  AnchorInstant expires_at = 5;
+}
+message RootGroupQualified {
+  RaftLogId created = 1;
+  RaftLogId activated = 2;
+  RaftLogId initial_membership = 3;
+  RaftLogId bootstrap_committed = 4;
+  bytes manifest_sha256 = 5;
+  bytes body_sha256 = 6;
+  bytes descriptor_sha256 = 7;
+  bytes proof_sha256 = 8;
+}
+message RootGroupObservation {
+  bytes group_id = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  oneof state {
+    RootGroupKnownAbsent absent = 4;
+    RootGroupPending pending = 5;
+    RootGroupQualified qualified = 6;
+  }
+}
+message ReadRootGroupStatusResponse {
+  oneof result {
+    RootGroupObservation observation = 1;
+    RootRecoveryUnavailable unavailable = 2;
+  }
+}
+
+
+// Original independent signed catalog configuration role, only under the
+// selected pending source root administrator. No provider credentials.
+message InstallCatalogConfigQualificationRequest {
+  ReadRoute root_route = 1;
+  ReadRoute target_route = 2;
+  bytes operation_id = 3;
+  bytes original_admin_certificate_sha256 = 4;
+  optional uint64 original_admin_enrollment_revision = 5;
+  AnchorInstant absolute_deadline = 6;
+  bytes intent_sha256 = 7;
+  bytes scope_policy_sha256 = 8;
+  bytes signer_public_key = 9;
+  bytes canonical_original_acceptance = 10;
+  bytes detached_signature = 11;
+}
+message ResolveCatalogConfigQualificationRequest {
+  InstallCatalogConfigQualificationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+message CatalogConfigQualificationReceipt {
+  bytes policy_sha256 = 1;
+  bytes acceptance_sha256 = 2;
+}
+
+// Sole original source authority over exact typed canonical original domain
+// bodies. Each oneof selects one model parser. No caller-supplied accepted
+// actor, observed clock, activation version, archive proof or raw Raft command.
+service SourceAuthorityService {
+  rpc MutateSourceAuthority(SourceAuthorityMutationRequest) returns (SourceAuthorityMutationResponse);
+  rpc ResolveSourceAuthority(ResolveSourceAuthorityRequest) returns (ResolveSourceAuthorityResponse);
+  rpc ReadCatalogConfigTransfer(ReadCatalogConfigTransferRequest) returns (ReadCatalogConfigTransferResponse);
+  rpc ReadSourceQueryAdmission(ReadSourceQueryAdmissionRequest) returns (ReadSourceQueryAdmissionResponse);
+  rpc ReadCurrentSourceActor(ReadCurrentSourceActorRequest) returns (ReadCurrentSourceActorResponse);
+  rpc ReadSourceSqlSession(ReadSourceSqlSessionRequest) returns (ReadSourceSqlSessionResponse);
+  // Exact current effective catalog/ACL view for one authenticated tenant/principal.
+  // This read never grants a mutation, provider START or ACL/role change.
+  rpc ReadSourceCatalogAcl(ReadSourceCatalogAclRequest) returns (ReadSourceCatalogAclResponse);
+  // Bounded current namespace/table bindings and metadata-location pointer for
+  // one authenticated Coordinator actor. No native metadata or manifest bytes.
+  rpc ReadManagedIcebergCatalog(ReadManagedIcebergCatalogRequest) returns (ReadManagedIcebergCatalogResponse);
+  // Exact original task admission selection for one canonical network TaskRequest
+  // and its externally uploaded immutable write/request frames. No new authority.
+  rpc RegisterOriginalSourceTask(RegisterOriginalSourceTaskRequest) returns (SourceAuthorityMutationResponse);
+  rpc ReadFileRegistry(ReadFileRegistryRequest) returns (ReadFileRegistryResponse);
+}
+message SourceAcceptOperationIntent { bytes canonical_original_body = 1; }
+message SourceRevokeOperationIntent { bytes canonical_original_body = 1; }
+message SourceSubjectOperationIntent { bytes canonical_original_body = 1; }
+message SourceSessionOperationIntent { bytes canonical_original_body = 1; }
+message SourceQueryFreezeOperationIntent { bytes canonical_original_body = 1; }
+message SourceCatalogOperationIntent { bytes canonical_original_body = 1; }
+message SourcePrepareOperationIntent { bytes canonical_original_body = 1; }
+message SourceStageOperationIntent { bytes canonical_original_body = 1; }
+message SourceTaskOperationIntent { bytes canonical_original_body = 1; }
+message SourceFileSpaceOperationIntent { bytes canonical_original_body = 1; }
+message SourceStorageProfileOperationIntent { bytes canonical_original_body = 1; }
+message OriginalTaskFrameReference {
+  uint32 provider = 1; // 1 = S3, 2 = OSS; no other provider.
+  bytes scope_sha256 = 2;
+  string object_key = 3;
+  string version_id = 4;
+  uint64 size_bytes = 5;
+  bytes content_sha256 = 6;
+}
+message OriginalTaskPartition {
+  int32 stage = 1;
+  int32 partition = 2;
+}
+message RegisterOriginalSourceTaskRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  string execution_id = 3;
+  string task_id = 4;
+  string worker_id = 5;
+  bytes task_request = 6;       // Exact canonical v2 TaskRequest bytes.
+  bytes admission_seal = 7;     // Exact canonical v2 TaskAdmissionSealRequest bytes.
+  bytes original_write_binding = 8; // Exact canonical unissued WriteOutputBinding bytes.
+  bytes authorization_receipt_sha256 = 9;
+  OriginalTaskFrameReference write_binding_frame = 10;
+  OriginalTaskFrameReference request_frame = 11;
+  repeated OriginalTaskPartition partitions = 12;
+}
+message SourceQualificationOperationIntent { bytes canonical_original_body = 1; }
+message ManagedFormatOperationIntent { bytes canonical_original_body = 1; }
+message ManagedIcebergOperationIntent { bytes canonical_original_body = 1; }
+message SourceAuthorityMutationRequest {
+  ReadRoute route = 1;
+  bytes operation_id = 2;
+  AnchorInstant absolute_deadline = 3;
+  bytes intent_sha256 = 4;
+  reserved 5 to 9;
+  oneof action {
+    SourceAcceptOperationIntent accept = 10;
+    SourceRevokeOperationIntent revoke = 11;
+    SourceSubjectOperationIntent subject = 12;
+    SourceSessionOperationIntent session = 13;
+    SourceQueryFreezeOperationIntent freeze_query = 14;
+    SourceCatalogOperationIntent catalog = 15;
+    SourcePrepareOperationIntent prepare = 16;
+    SourceStageOperationIntent stage = 17;
+    SourceTaskOperationIntent task = 18;
+    SourceQualificationOperationIntent qualify = 19;
+    ManagedFormatOperationIntent managed_format = 20;
+    SourceFileSpaceOperationIntent file_space = 21;
+    SourceStorageProfileOperationIntent storage_profile = 22;
+    ManagedIcebergOperationIntent managed_iceberg = 23;
+  }
+}
+message SourceAcceptedOutcome {
+  bytes native_root_sha256 = 1;
+  optional uint64 version = 2;
+  optional uint64 head_revision = 3;
+  bytes manifest_sha256 = 4;
+}
+message SourceRevokedInsertOutcome {
+  optional uint32 removed_count = 1;
+  optional uint64 authorization_revision = 2;
+  AnchorInstant recorded_at = 3;
+}
+message SourceSubjectAttestedOutcome { bytes attestation_sha256 = 1; }
+message SourceSqlProperty {
+  oneof value {
+    string catalog = 1;
+    string schema = 2;
+    string timezone = 3;
+    string locale = 4;
+  }
+}
+message SourceSqlSessionOutcome {
+  bytes session_id = 1;
+  optional uint64 revision = 2;
+  AnchorInstant expires_at = 3;
+  repeated SourceSqlProperty properties = 4;
+  optional bool closed = 5;
+}
+message SourceQueryFrozenOutcome {
+  bytes admission_sha256 = 1;
+  AnchorInstant admitted_at = 2; // Original committed observation, never caller time.
+  AnchorInstant expires_at = 3;
+}
+message SourceCatalogChangedOutcome {
+  optional bytes descriptor_sha256 = 1;
+  optional uint64 revision = 2;
+}
+message SourceAllocatedOutcome { bytes allocation_sha256 = 1; }
+message SourcePreparedOutcome {
+  bytes allocation_sha256 = 1;
+  bytes stage_sha256 = 2;
+  bytes candidate_sha256 = 3;
+}
+message SourceStageProgressOutcome {
+  optional uint32 action = 1;
+  optional uint32 phase = 2;
+  optional uint32 ordinal = 3;
+  bytes state_sha256 = 4;
+}
+message SourceTaskProgressOutcome {
+  optional uint32 action = 1;
+  bytes state_sha256 = 2;
+}
+message SourceQualifiedOutcome {
+  bytes stable_scope_sha256 = 1;
+  bytes native_acceptance_sha256 = 2;
+  bytes frame_authority_sha256 = 3;
+}
+message SourceCatalogConfigProgressOutcome {
+  optional uint32 action = 1;
+  optional uint32 phase = 2;
+  bytes transfer_sha256 = 3;
+}
+message ManagedFormatOutcome {
+  enum Format {
+    FORMAT_UNSPECIFIED = 0;
+    ICEBERG = 1;
+    PAIMON = 2;
+  }
+  Format format = 1;
+  optional uint32 action = 2;
+  bytes journal_sha256 = 3;
+  bytes head_sha256 = 4;
+  optional bytes effect_state_sha256 = 5;
+}
+message ManagedIcebergCatalogOutcome {
+  uint32 action = 1;
+  string catalog = 2;
+  string namespace = 3;
+  string table = 4;
+  bytes table_uuid = 5;
+  uint64 namespace_revision = 6;
+  uint64 head_revision = 7;
+  string metadata_location = 8;
+}
+message NativeProofPolicyQualifiedOutcome {
+  bytes policy_sha256 = 1;
+  bytes exclusive_namespace_sha256 = 2;
+  bytes custody_root_sha256 = 3;
+}
+message FileRegistryFileSpace {
+  bytes file_space_id = 1; // 16-byte stable namespace UUID
+  uint32 space_type = 2; // 1 = VOLUME, 2 = STAGE
+  string catalog = 3;
+  string schema = 4;
+  string name = 5;
+  bool external = 6;
+  string storage_profile = 7;
+  string location = 8;
+  string managed_root = 9;
+  bool directory_enabled = 10;
+  string comment = 11;
+  string owner = 12;
+  AnchorInstant created_at = 13;
+  AnchorInstant updated_at = 14;
+}
+message FileRegistryStorageProfileOption {
+  string key = 1;
+  string value = 2;
+}
+message FileRegistryStorageProfile {
+  string name = 1;
+  uint32 storage_type = 2; // 1 = LOCAL, 2 = S3, 3 = OSS, 4 = GCS, 5 = ADLS
+  string bucket = 3;
+  string prefix = 4;
+  string endpoint = 5;
+  string region = 6;
+  repeated FileRegistryStorageProfileOption options = 7;
+  bytes incarnation_id = 8; // 16-byte immutable incarnation UUID
+  uint64 revision = 9;
+}
+message SourceFileSpaceOutcome {
+  uint32 action = 1; // 1 = CREATE, 2 = ALTER, 3 = RENAME, 4 = DROP
+  optional FileRegistryFileSpace space = 2;
+  bool changed = 3;
+}
+message SourceStorageProfileOutcome {
+  uint32 action = 1; // 1 = CREATE_IF_ABSENT, 2 = UNREGISTER
+  optional FileRegistryStorageProfile profile = 2;
+  bool changed = 3;
+}
+message SourceAuthorityMutationReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  AnchorInstant original_deadline = 3;
+  optional uint64 applied_revision = 4;
+  reserved 5 to 9;
+  oneof outcome {
+    SourceAcceptedOutcome accepted = 10;
+    SourceRevokedInsertOutcome revoked_insert = 11;
+    SourceSubjectAttestedOutcome subject_attested = 12;
+    SourceSqlSessionOutcome sql_session = 13;
+    SourceQueryFrozenOutcome query_frozen = 14;
+    SourceCatalogChangedOutcome catalog_changed = 15;
+    SourceAllocatedOutcome allocated = 16;
+    SourcePreparedOutcome prepared = 17;
+    SourceStageProgressOutcome stage_progress = 18;
+    SourceTaskProgressOutcome task_progress = 19;
+    SourceQualifiedOutcome qualified = 20;
+    SourceCatalogConfigProgressOutcome catalog_config_progress = 21;
+    ManagedFormatOutcome managed_format = 22;
+    NativeProofPolicyQualifiedOutcome native_proof_policy_qualified = 23;
+    SourceFileSpaceOutcome file_space = 24;
+    SourceStorageProfileOutcome storage_profile = 25;
+    ManagedIcebergCatalogOutcome managed_iceberg_catalog = 26;
+  }
+}
+message SourceAuthorityEntered {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    STAGE = 1;
+    TASK = 2;
+    CATALOG_CONFIG = 3;
+    NATIVE_PROVIDER = 4;
+  }
+  Kind kind = 1;
+  SourceAuthorityMutationReceipt receipt = 2;
+}
+message SourceAuthorityUnavailable {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    STALE_ROUTE = 1;
+    PERMISSION_DENIED = 2;
+    CONFLICT = 3;
+    CAPACITY = 4;
+    UNSUPPORTED = 5;
+    CLOCK_REGRESSION = 6;
+    NO_QUORUM = 7;
+    DEADLINE = 8;
+    ARCHIVE_UNAVAILABLE = 9;
+    UNAVAILABLE = 10;
+  }
+  Reason reason = 1;
+}
+message SourceAuthorityMutationResponse {
+  oneof result {
+    SourceAuthorityMutationReceipt receipt = 1;
+    SourceAuthorityEntered entered = 2; // only new committed I/O transition
+    SourceAuthorityUnavailable unavailable = 3;
+  }
+}
+message ResolveSourceAuthorityRequest {
+  SourceAuthorityMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+message SourceAuthorityMissing {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+}
+message ResolveSourceAuthorityResponse {
+  oneof result {
+    SourceAuthorityMutationReceipt receipt = 1; // never entered on replay
+    SourceAuthorityMissing missing = 2;
+    SourceAuthorityUnavailable unavailable = 3;
+  }
+}
+
+
+// Exact original selected pending configuration transfer. This is status only,
+// not a new START authorization or an arbitrary provider read.
+enum CatalogConfigTransferReadPurpose {
+  CATALOG_CONFIG_TRANSFER_READ_PURPOSE_UNSPECIFIED = 0;
+  CATALOG_CONFIG_TRANSFER_READ_PURPOSE_LIVE_ORIGINAL_DDL = 1;
+  CATALOG_CONFIG_TRANSFER_READ_PURPOSE_ORIGINAL_STARTED_CUSTODY = 2;
+}
+message ReadCatalogConfigTransferRequest {
+  SourceAuthorityMutationRequest original = 1; // exact original Reserve or Start
+  AnchorInstant status_deadline = 2;
+  CatalogConfigTransferReadPurpose purpose = 3; // mandatory explicit purpose
+}
+message CatalogConfigTransferObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  optional uint64 cell_revision = 4;
+  CatalogConfigTransferReadPurpose purpose = 5;
+  optional uint32 phase = 6;
+  bytes transfer_sha256 = 7;
+  bytes canonical_immutable_target = 8; // existing exact original object target codec
+  optional bytes original_start_sha256 = 9;
+  optional bytes canonical_acknowledged_ref = 10; // existing exact original immutable ref codec
+  optional bytes verified_descriptor_sha256 = 11;
+  bytes provider_policy_sha256 = 12;
+  bytes provider_acceptance_sha256 = 13;
+  optional bytes original_start_certificate_sha256 = 14;
+  optional uint64 original_start_enrollment_revision = 15;
+}
+message ReadCatalogConfigTransferResponse {
+  oneof result {
+    CatalogConfigTransferObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+message ReadSourceQueryAdmissionRequest {
+  SourceAuthorityMutationRequest original = 1; // exact original FreezeQuery
+  AnchorInstant status_deadline = 2;
+}
+message SourceQueryAdmissionObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  optional uint64 cell_revision = 4;
+  string tenant = 5;
+  string principal = 6;
+  bytes query_operation_id = 7;
+  bytes session_id = 8;
+  optional uint64 session_revision = 9;
+  AnchorInstant admitted_at = 10;
+  AnchorInstant expires_at = 11;
+  bytes raw_request_fingerprint = 12;
+  bytes scoped_request_fingerprint = 13;
+  bytes effective_properties_sha256 = 14;
+  bytes admission_sha256 = 15;
+}
+message ReadSourceQueryAdmissionResponse {
+  oneof result {
+    SourceQueryAdmissionObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+
+// Current TLS self identity only; never a source, DDL, provider or mutation grant.
+message ReadCurrentSourceActorRequest {
+  ReadRoute route = 1;
+  RootEnrollmentRole expected_role = 2; // only AuthenticationIssuer or CatalogConfigProvider
+  AnchorInstant absolute_deadline = 3;
+}
+message CurrentSourceActorObservation {
+  ReadRoute route = 1;
+  ReadRoute root_route = 2;
+  ReadRoute registry_route = 3;
+  RaftLogId applied = 4;
+  AnchorInstant observed_at = 5;
+  AnchorInstant expires_at = 6;
+  RootEnrollmentRole role = 7;
+  bytes certificate_sha256 = 8;
+  optional uint64 enrollment_revision = 9;
+  bytes enrollment_sha256 = 10;
+  bytes permanent_process_sha256 = 11;
+}
+message ReadCurrentSourceActorResponse {
+  oneof result {
+    CurrentSourceActorObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+
+// Same exact existing SQL session head or original assignment receipt; no new grant.
+message SourceSqlSessionActiveHead {}
+message SourceSqlSessionAssignmentReceipt { bytes original_operation_id = 1; }
+message SourceSqlSessionOpenReceipt {
+  bytes original_key_sha256 = 1;
+  optional uint64 original_lifetime_ms = 2;
+  repeated SourceSqlProperty original_properties = 3;
+}
+enum SourceSqlSessionRejection {
+  SOURCE_SQL_SESSION_REJECTION_UNSPECIFIED = 0;
+  SOURCE_SQL_SESSION_REJECTION_REVISION_CONFLICT = 1;
+  SOURCE_SQL_SESSION_REJECTION_MUTATION_CONFLICT = 2;
+  SOURCE_SQL_SESSION_REJECTION_REVISION_LIMIT = 3;
+  SOURCE_SQL_SESSION_REJECTION_OPEN_CONFLICT = 4;
+  SOURCE_SQL_SESSION_REJECTION_ACTIVE_QUOTA = 5;
+  SOURCE_SQL_SESSION_REJECTION_RECEIPT_EXPIRED = 6;
+}
+message SourceSqlSessionRejected { SourceSqlSessionRejection reason = 1; }
+message ReadSourceSqlSessionRequest {
+  ReadRoute route = 1;
+  string tenant = 2;
+  string principal = 3;
+  bytes session_id = 4; // Empty only for OpenReceipt (server originally issued session ID).
+  AnchorInstant absolute_deadline = 5;
+  oneof purpose {
+    SourceSqlSessionActiveHead active_head = 6;
+    SourceSqlSessionAssignmentReceipt assignment_receipt = 7;
+    SourceSqlSessionOpenReceipt open_receipt = 8;
+  }
+}
+message SourceSqlSessionObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  string tenant = 5;
+  string principal = 6;
+  bytes session_id = 7;
+  optional uint64 revision = 8;
+  repeated SourceSqlProperty properties = 9;
+  AnchorInstant expires_at = 10;
+  optional uint64 row_revision = 11;
+  oneof purpose {
+    SourceSqlSessionActiveHead active_head = 12;
+    SourceSqlSessionAssignmentReceipt assignment_receipt = 13;
+    SourceSqlSessionOpenReceipt open_receipt = 14;
+  }
+}
+message ReadSourceSqlSessionResponse {
+  oneof result {
+    SourceSqlSessionObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+    SourceSqlSessionRejected rejected = 3;
+  }
+}
+
+// Current catalog/ACL observation for SQL metadata queries and FILE/Stage/
+// storage-profile authorization. The server selects the exact committed source
+// generation, active tenant membership, complete direct-role grants and
+// authorization revision; the caller supplies no actor, observed clock,
+// activation, role or grant.
+enum SourceMetadataPrivilege {
+  SOURCE_METADATA_PRIVILEGE_UNSPECIFIED = 0; // no single target check; effective ACL/list view only
+  SOURCE_METADATA_PRIVILEGE_SELECT = 1;
+  SOURCE_METADATA_PRIVILEGE_SHOW_SCHEMAS = 2;
+  SOURCE_METADATA_PRIVILEGE_SHOW_TABLES = 3;
+  SOURCE_METADATA_PRIVILEGE_SHOW_COLUMNS = 4;
+}
+// Exact FILE/Stage/storage-profile privilege target. The privilege vocabulary
+// is the original grant privilege name; the server evaluates the same original
+// namespace/storage-profile scope rules as the SQL FILE plane.
+enum SourceFileAclObject {
+  SOURCE_FILE_ACL_OBJECT_UNSPECIFIED = 0;
+  SOURCE_FILE_ACL_OBJECT_VOLUME = 1;
+  SOURCE_FILE_ACL_OBJECT_STAGE = 2;
+  SOURCE_FILE_ACL_OBJECT_STORAGE_PROFILE = 3;
+}
+message SourceFileAclCheck {
+  string privilege = 1; // exact original privilege name
+  SourceFileAclObject object = 2;
+  optional string catalog = 3; // volume/stage catalog
+  optional string schema = 4; // volume/stage schema
+  optional string name = 5; // volume/stage name when required; storage profile name
+}
+message ReadSourceCatalogAclRequest {
+  ReadRoute route = 1;
+  string tenant = 2;
+  string principal = 3;
+  AnchorInstant absolute_deadline = 4;
+  SourceMetadataPrivilege privilege = 5;
+  string catalog = 6;
+  string schema = 7;
+  string table = 8;
+  optional uint64 expected_authorization_revision = 9;
+  // Optional exact FILE/Stage/storage-profile target check. Mutually exclusive
+  // with the SQL metadata target fields above.
+  SourceFileAclCheck file_check = 10;
+  // When true, tenant must be empty and the server resolves the exact current
+  // active tenant membership by principal inside the pinned selected view.
+  // No metadata target fields may accompany this mode.
+  bool resolve_tenant_from_principal = 11;
+}
+message SourceCatalogAclGrant {
+  uint64 id = 1;
+  string privilege = 2;
+  string object_type = 3;
+  optional string catalog = 4;
+  optional string schema = 5;
+  optional string table = 6;
+  optional string column = 7;
+  bool with_grant_option = 8;
+  bool cascade_revoke = 9;
+  optional string granted_by = 10;
+  AnchorInstant granted_at = 11;
+  optional uint64 parent_grant_id = 12;
+}
+message SourceCatalogAclRole {
+  string role = 1;
+  repeated SourceCatalogAclGrant grants = 2;
+}
+message SourceCatalogAclCatalog {
+  string catalog_name = 1;
+  string catalog_incarnation = 2;
+  uint64 descriptor_revision = 3;
+  bytes descriptor_sha256 = 4;
+  string provider = 5;
+  string catalog_type = 6;
+  string catalog_state = 7;
+  string deployment_use = 8;
+  repeated string allowed_tenants = 9;
+}
+message SourceCatalogAclObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  uint64 authorization_revision = 5;
+  string tenant = 6;
+  string principal = 7;
+  bool tenant_active = 8;
+  repeated string allowed_catalogs = 9;
+  repeated string allowed_schemas = 10;
+  string membership_role = 11;
+  repeated string direct_roles = 12;
+  repeated SourceCatalogAclRole role_grants = 13;
+  repeated SourceCatalogAclCatalog catalogs = 14;
+  bool checked = 15;
+  bool authorized = 16;
+}
+message ReadSourceCatalogAclResponse {
+  oneof result {
+    SourceCatalogAclObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+message ReadManagedIcebergCatalogRequest {
+  ReadRoute route = 1;
+  string tenant = 2;
+  string principal = 3;
+  string catalog = 4;
+  AnchorInstant absolute_deadline = 5;
+  oneof query {
+    ManagedIcebergListNamespaces list_namespaces = 6;
+    ManagedIcebergNamespaceQuery namespace = 7;
+    ManagedIcebergListTables list_tables = 8;
+    ManagedIcebergTableQuery table = 9;
+  }
+}
+message ManagedIcebergListNamespaces {}
+message ManagedIcebergNamespaceQuery { string namespace = 1; }
+message ManagedIcebergListTables { string namespace = 1; }
+message ManagedIcebergTableQuery { string namespace = 1; string table = 2; }
+message ManagedIcebergProperty { string key = 1; string value = 2; }
+message ManagedIcebergNamespaceObservation {
+  string namespace = 1;
+  repeated ManagedIcebergProperty properties = 2;
+  uint64 revision = 3;
+}
+message ManagedIcebergTableObservation {
+  string namespace = 1;
+  string table = 2;
+  bytes table_uuid = 3;
+  string location = 4;
+  string metadata_location = 5;
+  optional string previous_metadata_location = 6;
+  uint32 format_version = 7;
+  uint64 head_revision = 8;
+}
+message ManagedIcebergCatalogObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  string catalog = 5;
+  string catalog_incarnation = 6;
+  uint64 catalog_revision = 7;
+  bool present = 8;
+  repeated ManagedIcebergNamespaceObservation namespaces = 9;
+  repeated ManagedIcebergTableObservation tables = 10;
+}
+message ReadManagedIcebergCatalogResponse {
+  oneof result {
+    ManagedIcebergCatalogObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+// One original execution-scoped query journal and external immutable event
+// owner. Root/admin qualifies the exact pending provider; Coordinator and
+// independently enrolled provider perform original typed actions. The
+// listener must use the bounded exact mTLS actor, not caller actor headers.
+service QueryJournalService {
+  rpc MutateQueryJournal(QueryJournalMutationRequest) returns (QueryJournalMutationResponse);
+  rpc ResolveQueryJournal(ResolveQueryJournalRequest) returns (ResolveQueryJournalResponse);
+  rpc ReadQueryJournalAcceptance(ReadQueryJournalAcceptanceRequest) returns (ReadQueryJournalAcceptanceResponse);
+  rpc ReadQueryJournalTransfer(ReadQueryJournalTransferRequest) returns (ReadQueryJournalTransferResponse);
+  rpc ReadQueryJournalAcceptedFrame(ReadQueryJournalAcceptedFrameRequest) returns (ReadQueryJournalAcceptedFrameResponse);
+  rpc ReadCurrentJournalProviderActor(ReadCurrentJournalProviderActorRequest) returns (ReadCurrentSourceActorResponse);
+}
+
+// Canonical original model bodies, individually bounded and checked against
+// the explicit selected action; no accepted clock, route proof, or raw data.
+message JournalQualifyProviderIntent { bytes canonical_original_body = 1; }
+message JournalReserveIntent { bytes canonical_original_body = 1; }
+message JournalStartIntent { bytes canonical_original_body = 1; }
+message JournalAckIntent { bytes canonical_original_body = 1; }
+message JournalVerifyIntent { bytes canonical_original_body = 1; }
+message JournalCommitIntent { bytes canonical_original_body = 1; }
+message JournalReserveTerminalIntent { bytes canonical_original_body = 1; }
+message JournalStartTerminalIntent { bytes canonical_original_body = 1; }
+message JournalAckTerminalIntent { bytes canonical_original_body = 1; }
+message JournalVerifyTerminalIntent { bytes canonical_original_body = 1; }
+message JournalCommitTerminalIntent { bytes canonical_original_body = 1; }
+
+enum QueryJournalAction {
+  QUERY_JOURNAL_ACTION_UNSPECIFIED = 0;
+  QUERY_JOURNAL_ACTION_QUALIFY_PROVIDER = 1;
+  QUERY_JOURNAL_ACTION_RESERVE = 2;
+  QUERY_JOURNAL_ACTION_START = 3;
+  QUERY_JOURNAL_ACTION_ACK = 4;
+  QUERY_JOURNAL_ACTION_VERIFY = 5;
+  QUERY_JOURNAL_ACTION_COMMIT = 6;
+  QUERY_JOURNAL_ACTION_RESERVE_TERMINAL = 7;
+  QUERY_JOURNAL_ACTION_START_TERMINAL = 8;
+  QUERY_JOURNAL_ACTION_ACK_TERMINAL = 9;
+  QUERY_JOURNAL_ACTION_VERIFY_TERMINAL = 10;
+  QUERY_JOURNAL_ACTION_COMMIT_TERMINAL = 11;
+}
+message QueryJournalMutationRequest {
+  ReadRoute route = 1;
+  bytes operation_id = 2;
+  AnchorInstant absolute_deadline = 3;
+  bytes intent_sha256 = 4;
+  reserved 5 to 9;
+  oneof action {
+    JournalQualifyProviderIntent qualify_provider = 10;
+    JournalReserveIntent reserve = 11;
+    JournalStartIntent start = 12;
+    JournalAckIntent ack = 13;
+    JournalVerifyIntent verify = 14;
+    JournalCommitIntent commit = 15;
+    JournalReserveTerminalIntent reserve_terminal = 16;
+    JournalStartTerminalIntent start_terminal = 17;
+    JournalAckTerminalIntent ack_terminal = 18;
+    JournalVerifyTerminalIntent verify_terminal = 19;
+    JournalCommitTerminalIntent commit_terminal = 20;
+  }
+}
+message QueryJournalQualifiedOutcome {
+  bytes scope_policy_sha256 = 1;
+  bytes provider_acceptance_sha256 = 2;
+}
+message QueryJournalProgressOutcome {
+  QueryJournalAction action = 1;
+  string query_id = 2;
+  bytes event_id = 3;
+  bytes primary_sha256 = 4;
+}
+message QueryJournalMutationReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  AnchorInstant original_deadline = 3;
+  optional uint64 applied_revision = 4;
+  reserved 5 to 9;
+  oneof outcome {
+    QueryJournalQualifiedOutcome qualified = 10;
+    QueryJournalProgressOutcome progress = 11;
+  }
+}
+// Only the first genuinely new START/START_TERMINAL returns this new-entry
+// result. A durable exact replay/status is a receipt, never an I/O token.
+message QueryJournalEntered { QueryJournalMutationReceipt receipt = 1; }
+message QueryJournalMutationResponse {
+  oneof result {
+    QueryJournalMutationReceipt receipt = 1;
+    QueryJournalEntered entered = 2;
+    SourceAuthorityUnavailable unavailable = 3;
+  }
+}
+message ResolveQueryJournalRequest {
+  QueryJournalMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+message ResolveQueryJournalResponse {
+  oneof result {
+    QueryJournalMutationReceipt receipt = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+// Original retained principal/key lookup on the current dedicated
+// AuthenticationIssuer transport, independently authorized at selected
+// source+execution routes. It does not renew the old execution owner.
+message ReadQueryJournalAcceptanceRequest {
+  ReadRoute source_route = 1;
+  ReadRoute execution_route = 2;
+  string tenant = 3;
+  string principal = 4;
+  bytes original_idempotency_key_sha256 = 5;
+  bytes original_scoped_request_sha256 = 6;
+  AnchorInstant absolute_deadline = 7;
+  bytes expected_journal_provider_certificate_sha256 = 8; // actual selected dedicated role8 TLS leaf
+}
+enum QueryJournalRetainedCondition {
+  QUERY_JOURNAL_RETAINED_CONDITION_UNSPECIFIED = 0;
+  QUERY_JOURNAL_RETAINED_PENDING_HELD = 1;
+  QUERY_JOURNAL_RETAINED_CONFLICT = 2;
+  QUERY_JOURNAL_RETAINED_RECEIPT_EXPIRED = 3;
+  QUERY_JOURNAL_RETAINED_ABSENT = 4;
+}
+message QueryJournalAcceptedEvent {
+  bytes event_id = 1;
+  optional uint64 timestamp_ms = 2;
+  bytes canonical_immutable_ref = 3;
+  bytes original_event_acceptance_sha256 = 4;
+}
+enum QueryJournalTerminalState {
+  QUERY_JOURNAL_TERMINAL_STATE_UNSPECIFIED = 0;
+  QUERY_JOURNAL_TERMINAL_FINISHED = 1;
+  QUERY_JOURNAL_TERMINAL_FAILED = 2;
+  QUERY_JOURNAL_TERMINAL_CANCELLED = 3;
+}
+message QueryJournalTerminalEvent {
+  QueryJournalTerminalState state = 1;
+  bytes event_id = 2;
+  optional uint64 timestamp_ms = 3;
+  bytes canonical_immutable_ref = 4;
+}
+message QueryJournalAcceptanceObservation {
+  ReadRoute source_route = 1;
+  ReadRoute execution_route = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+  AnchorInstant observation_expires_at = 5;
+  optional uint64 primary_revision = 6;
+  string tenant = 7;
+  string principal = 8;
+  string query_id = 9;
+  bytes original_idempotency_key_sha256 = 10;
+  bytes original_scoped_request_sha256 = 11;
+  optional uint64 maximum_event_bytes = 12;
+  optional uint64 original_retention_ms = 13;
+  optional bool explicit_key = 14;
+  bytes canonical_original_accepted_body = 15;
+  QueryJournalAcceptedEvent accepted = 16;
+  QueryJournalTerminalEvent terminal = 17; // only exact committed terminal
+  AnchorInstant original_replay_valid_through = 18; // only terminal
+  QueryJournalAcceptedFrameClaim frame_claim = 19;
+}
+message ReadQueryJournalAcceptanceResponse {
+  oneof result {
+    QueryJournalAcceptanceObservation observation = 1;
+    QueryJournalRetainedCondition condition = 2;
+    SourceAuthorityUnavailable unavailable = 3; // missing is not new admission
+  }
+}
+enum QueryJournalTransferPurpose {
+  QUERY_JOURNAL_TRANSFER_PURPOSE_UNSPECIFIED = 0;
+  QUERY_JOURNAL_TRANSFER_LIVE_ORIGINAL_OWNER = 1;
+  QUERY_JOURNAL_TRANSFER_ORIGINAL_STARTED_CUSTODY = 2;
+}
+enum QueryJournalTransferPhase {
+  QUERY_JOURNAL_TRANSFER_PHASE_UNSPECIFIED = 0;
+  QUERY_JOURNAL_TRANSFER_RESERVED = 1;
+  QUERY_JOURNAL_TRANSFER_STARTED = 2;
+  QUERY_JOURNAL_TRANSFER_ACKNOWLEDGED = 3;
+  QUERY_JOURNAL_TRANSFER_VERIFIED = 4;
+}
+message ReadQueryJournalTransferRequest {
+  ReadRoute execution_route = 1;
+  string query_id = 2;
+  bytes event_id = 3;
+  bytes original_draft_sha256 = 4;
+  optional bool terminal = 5;
+  QueryJournalTransferPurpose purpose = 6;
+  AnchorInstant absolute_deadline = 7;
+}
+message QueryJournalProviderPolicyObservation {
+  RootScopeArchivePolicy.Provider provider = 1;
+  bytes provider_scope_sha256 = 2;
+  string exact_key_prefix = 3;
+  bytes signer_sha256 = 4;
+  optional uint64 maximum_event_bytes = 5;
+  bytes provider_policy_sha256 = 6;
+  bytes provider_acceptance_sha256 = 7;
+}
+message QueryJournalTransferObservation {
+  ReadRoute execution_route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  optional uint64 primary_revision = 5;
+  QueryJournalTransferPurpose purpose = 6;
+  QueryJournalTransferPhase phase = 7;
+  string query_id = 8;
+  bytes event_id = 9;
+  bytes original_draft_sha256 = 10;
+  optional bool terminal = 11;
+  bytes canonical_original_reserve_body = 12;
+  bytes canonical_immutable_target = 13;
+  optional bytes original_start_sha256 = 14;
+  optional bytes original_start_certificate_sha256 = 15;
+  optional uint64 original_start_enrollment_revision = 16;
+  optional bytes canonical_acknowledged_ref = 17;
+  bytes original_event_acceptance_sha256 = 18;
+  QueryJournalProviderPolicyObservation provider_policy = 19;
+  AnchorInstant original_live_valid_through = 20; // live only, never custody authority
+  AnchorInstant original_start_deadline = 21; // only durable started phases, exact stable original bound
+}
+message ReadQueryJournalTransferResponse {
+  oneof result {
+    QueryJournalTransferObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+// Exact self only, role8 fixed by server, reuse the original selected actor
+// observation codec; no user-supplied certificate or alternate membership.
+message ReadCurrentJournalProviderActorRequest {
+  ReadRoute execution_route = 1;
+  AnchorInstant absolute_deadline = 2;
+}
+
+// Short-lived process-local provenance of the actual role4 authenticated
+// read, sealed by the existing ReadCursorSeal. It is never authority by
+// itself. The actual role8 mTLS certificate and both current enrollments,
+// source/exec routes, current tenant/retention and exact selected primary
+// and immutable refs must all be selected again. No durable per-read row.
+message QueryJournalAcceptedFrameClaim {
+  ReadRoute source_route = 1;
+  ReadRoute execution_route = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+  AnchorInstant expires_at = 5;
+  string tenant = 6;
+  string principal = 7;
+  string query_id = 8;
+  bytes original_idempotency_key_sha256 = 9;
+  bytes original_scoped_request_sha256 = 10;
+  optional uint64 primary_revision = 11;
+  CurrentSourceActorObservation original_issuer = 12;
+  CurrentSourceActorObservation intended_provider = 13;
+  bytes canonical_accepted_body_sha256 = 14;
+  bytes accepted_ref_sha256 = 15;
+  optional bytes terminal_ref_sha256 = 16;
+  AnchorInstant original_replay_valid_through = 17;
+  bytes sealed_token = 18;
+}
+message ReadQueryJournalAcceptedFrameRequest {
+  QueryJournalAcceptedFrameClaim original_claim = 1;
+  AnchorInstant absolute_deadline = 2;
+}
+message QueryJournalAcceptedFrameObservation {
+  ReadRoute source_route = 1;
+  ReadRoute execution_route = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+  AnchorInstant observation_expires_at = 5;
+  optional uint64 primary_revision = 6;
+  QueryJournalAcceptedEvent accepted = 7;
+  QueryJournalTerminalEvent terminal = 8;
+  QueryJournalProviderPolicyObservation provider_policy = 9;
+  bytes canonical_original_accepted_body = 10;
+  AnchorInstant original_replay_valid_through = 11;
+}
+message ReadQueryJournalAcceptedFrameResponse {
+  oneof result {
+    QueryJournalAcceptedFrameObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+// V17 S28 bounded TaskWindow/scope recovery runtime. Window identity binds an
+// exact execution, window attempt, current ExecutionAnchor owner fence and
+// execution-scope fence. Only bounded roots, slot outcomes, coverage and
+// immutable manifest references are stored in Raft; full plans/results stay in
+// immutable data frames/manifests.
+service TaskWindowService {
+  rpc MutateTaskWindow(TaskWindowMutationRequest) returns (TaskWindowMutationResponse);
+  rpc ResolveTaskWindow(ResolveTaskWindowRequest) returns (ResolveTaskWindowResponse);
+  rpc ReadTaskWindow(ReadTaskWindowRequest) returns (ReadTaskWindowResponse);
+}
+
+enum TaskWindowState {
+  TASK_WINDOW_STATE_UNSPECIFIED = 0;
+  TASK_WINDOW_STATE_OPEN = 1;
+  TASK_WINDOW_STATE_COMPLETE = 2;
+  TASK_WINDOW_STATE_CANCELLED = 3;
+}
+
+enum TaskWindowSinkContract {
+  TASK_WINDOW_SINK_CONTRACT_UNSPECIFIED = 0;
+  TASK_WINDOW_SINK_CONTRACT_EXTERNAL_WRITES = 1;
+  TASK_WINDOW_SINK_CONTRACT_PURE_IDEMPOTENT = 2;
+}
+
+enum TaskWindowAttemptState {
+  TASK_WINDOW_ATTEMPT_STATE_UNSPECIFIED = 0;
+  TASK_WINDOW_ATTEMPT_STATE_RESERVED = 1;
+  TASK_WINDOW_ATTEMPT_STATE_DISPATCHED = 2;
+  TASK_WINDOW_ATTEMPT_STATE_COMPLETED = 3;
+  TASK_WINDOW_ATTEMPT_STATE_CANCELLED = 4;
+  TASK_WINDOW_ATTEMPT_STATE_SUPERSEDED = 5;
+  TASK_WINDOW_ATTEMPT_STATE_UNKNOWN = 6;
+}
+
+enum TaskWindowOutcome {
+  TASK_WINDOW_OUTCOME_UNSPECIFIED = 0;
+  TASK_WINDOW_OUTCOME_FINISHED = 1;
+  TASK_WINDOW_OUTCOME_FAILED = 2;
+  TASK_WINDOW_OUTCOME_CANCELLED = 3;
+  TASK_WINDOW_OUTCOME_UNKNOWN = 4;
+}
+
+enum TaskWindowDrainState {
+  TASK_WINDOW_DRAIN_STATE_UNSPECIFIED = 0;
+  TASK_WINDOW_DRAIN_STATE_ACTIVE = 1;
+  TASK_WINDOW_DRAIN_STATE_DRAINING = 2;
+  TASK_WINDOW_DRAIN_STATE_DRAINED = 3;
+}
+
+message TaskWindowOwnerFence {
+  string execution_id = 1;
+  string owner_id = 2;
+  string owner_incarnation = 3;
+  optional int64 fencing_token = 4;
+}
+
+message TaskWindowScopeFence {
+  bytes cluster_incarnation = 1;
+  bytes group_id = 2;
+  bytes scope_id = 3;
+  optional uint64 owner_epoch = 4;
+  optional uint64 authority_epoch = 5;
+}
+
+// Inclusive bounded roster interval; the stored window keeps a fixed 64-bit
+// bitmap and only a deterministic contiguous-prefix frontier.
+message TaskWindowInterval {
+  optional uint32 start = 1;
+  optional uint32 end = 2;
+}
+
+message TaskWindowOpenAction {
+  TaskWindowOwnerFence owner_fence = 1;
+  TaskWindowScopeFence scope_fence = 2;
+  optional uint64 reserved_credits = 3;
+  optional uint32 slot_count = 4;
+  bytes plan_roster_sha256 = 5;
+  bytes participant_set_sha256 = 6;
+  bytes canonical_roster_manifest_ref = 7;
+  optional uint32 expected_slots = 8;
+  AnchorInstant expires_at = 9;
+}
+
+message TaskWindowReserveAction {
+  TaskWindowOwnerFence owner_fence = 1;
+  optional uint32 slot_index = 2;
+  string task_id = 3;
+  TaskWindowSinkContract sink = 4;
+  bytes roster_entry_sha256 = 5;
+  optional uint64 credit_cost = 6;
+  bytes attempt_id = 7;
+}
+
+message TaskWindowDispatchAction {
+  TaskWindowOwnerFence owner_fence = 1;
+  optional uint32 slot_index = 2;
+  optional uint32 attempt_number = 3;
+  bytes attempt_id = 4;
+  bytes worker_incarnation_sha256 = 5;
+  string task_id = 6;
+  bytes plan_roster_sha256 = 7;
+  bytes request_checksum = 8;
+}
+
+message TaskWindowCompleteAction {
+  TaskWindowOwnerFence owner_fence = 1;
+  optional uint32 slot_index = 2;
+  optional uint32 attempt_number = 3;
+  bytes attempt_id = 4;
+  bytes request_checksum = 5;
+  TaskWindowOutcome outcome = 6;
+  repeated TaskWindowInterval coverage = 7;
+  TaskWindowDrainState drain_state = 8;
+  optional uint32 winning_attempt_number = 9;
+  bytes canonical_output_manifest_ref = 10;
+  bytes report_sha256 = 11;
+}
+
+message TaskWindowCancelAction {
+  TaskWindowOwnerFence owner_fence = 1;
+  optional uint32 slot_index = 2;
+  optional uint32 attempt_number = 3;
+  bytes attempt_id = 4;
+  bytes request_checksum = 5;
+  optional bool cancel_window = 6;
+  optional bool proven_drain = 7;
+  bytes drain_proof_sha256 = 8;
+}
+
+message TaskWindowReplaceAction {
+  TaskWindowOwnerFence owner_fence = 1;
+  optional uint32 slot_index = 2;
+  optional uint32 superseded_attempt_number = 3;
+  bytes superseded_attempt_id = 4;
+  optional uint32 new_attempt_number = 5;
+  bytes new_attempt_id = 6;
+  optional uint64 credit_cost = 7;
+}
+
+message TaskWindowMutationRequest {
+  ReadRoute route = 1;
+  bytes operation_id = 2;
+  string execution_id = 3;
+  bytes window_id = 4;
+  optional uint32 window_attempt_number = 5;
+  CoordinatorProcessFence owner = 6;
+  AnchorInstant absolute_deadline = 7;
+  bytes intent_sha256 = 8;
+  reserved 9;
+  oneof action {
+    TaskWindowOpenAction open = 10;
+    TaskWindowReserveAction reserve = 11;
+    TaskWindowDispatchAction dispatch = 12;
+    TaskWindowCompleteAction complete = 13;
+    TaskWindowCancelAction cancel = 14;
+    TaskWindowReplaceAction replace = 15;
+  }
+}
+
+message TaskWindowOpenedOutcome {
+  TaskWindowOwnerFence owner_fence = 1;
+  TaskWindowScopeFence scope_fence = 2;
+  optional uint64 reserved_credits = 3;
+  optional uint32 slot_count = 4;
+  bytes plan_roster_sha256 = 5;
+  bytes participant_set_sha256 = 6;
+  bytes canonical_roster_manifest_ref = 7;
+  optional uint32 expected_slots = 8;
+  AnchorInstant expires_at = 9;
+}
+
+message TaskWindowReservedOutcome {
+  TaskWindowOwnerFence owner_fence = 1;
+  optional uint32 slot_index = 2;
+  string task_id = 3;
+  TaskWindowSinkContract sink = 4;
+  optional uint32 attempt_number = 5;
+  bytes attempt_id = 6;
+  bytes roster_entry_sha256 = 7;
+  optional uint64 credit_cost = 8;
+}
+
+message TaskWindowDispatchedOutcome {
+  TaskWindowOwnerFence owner_fence = 1;
+  optional uint32 slot_index = 2;
+  optional uint32 attempt_number = 3;
+  bytes attempt_id = 4;
+  bytes worker_incarnation_sha256 = 5;
+  string task_id = 6;
+  bytes plan_roster_sha256 = 7;
+  bytes request_checksum = 8;
+}
+
+message TaskWindowCompletedOutcome {
+  TaskWindowOwnerFence owner_fence = 1;
+  optional uint32 slot_index = 2;
+  optional uint32 attempt_number = 3;
+  bytes attempt_id = 4;
+  bytes request_checksum = 5;
+  TaskWindowOutcome outcome = 6;
+  repeated TaskWindowInterval coverage = 7;
+  TaskWindowDrainState drain_state = 8;
+  optional uint32 winning_attempt_number = 9;
+  bytes canonical_output_manifest_ref = 10;
+  bytes report_sha256 = 11;
+}
+
+message TaskWindowCancelledOutcome {
+  TaskWindowOwnerFence owner_fence = 1;
+  optional uint32 slot_index = 2;
+  optional uint32 attempt_number = 3;
+  bytes attempt_id = 4;
+  bytes request_checksum = 5;
+  optional bool cancel_window = 6;
+  optional bool proven_drain = 7;
+}
+
+message TaskWindowReplacedOutcome {
+  TaskWindowOwnerFence owner_fence = 1;
+  optional uint32 slot_index = 2;
+  optional uint32 superseded_attempt_number = 3;
+  bytes superseded_attempt_id = 4;
+  optional uint32 new_attempt_number = 5;
+  bytes new_attempt_id = 6;
+  optional uint64 credit_cost = 7;
+}
+
+message TaskWindowMutationReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  AnchorInstant original_deadline = 3;
+  optional uint64 applied_revision = 4;
+  CoordinatorProcessFence owner = 5;
+  string execution_id = 6;
+  bytes window_id = 7;
+  optional uint32 window_attempt_number = 8;
+  TaskWindowState state = 9;
+  bytes coverage_bitmap = 10;
+  optional uint32 confirmed_frontier = 11;
+  optional bool released = 12;
+  optional uint64 credits_used = 13;
+  optional uint32 slots_reserved = 14;
+  reserved 15 to 19;
+  oneof outcome {
+    TaskWindowOpenedOutcome opened = 20;
+    TaskWindowReservedOutcome reserved = 21;
+    TaskWindowDispatchedOutcome dispatched = 22;
+    TaskWindowCompletedOutcome completed = 23;
+    TaskWindowCancelledOutcome cancelled = 24;
+    TaskWindowReplacedOutcome replaced = 25;
+  }
+}
+
+message TaskWindowUnavailable {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    STALE_ROUTE = 1;
+    PERMISSION_DENIED = 2;
+    CONFLICT = 3;
+    CAPACITY = 4;
+    STALE_OWNER_FENCE = 5;
+    STALE_SCOPE_FENCE = 6;
+    CLOCK_REGRESSION = 7;
+    DRAIN_UNPROVEN = 8;
+    UNKNOWN_OUTCOME = 9;
+    WINDOW_CLOSED = 10;
+    EXPIRED = 11;
+    NO_QUORUM = 12;
+    DEADLINE = 13;
+    UNAVAILABLE = 14;
+    STALE_ATTEMPT = 15;
+  }
+  Reason reason = 1;
+}
+
+message TaskWindowMutationResponse {
+  oneof result {
+    TaskWindowMutationReceipt receipt = 1;
+    TaskWindowUnavailable unavailable = 2;
+  }
+}
+
+message ResolveTaskWindowRequest {
+  TaskWindowMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+
+message TaskWindowMissing {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+}
+
+message ResolveTaskWindowResponse {
+  oneof result {
+    TaskWindowMutationReceipt receipt = 1;
+    TaskWindowMissing missing = 2;
+    TaskWindowUnavailable unavailable = 3;
+  }
+}
+
+message ReadTaskWindowRequest {
+  ReadRoute route = 1;
+  string execution_id = 2;
+  bytes window_id = 3;
+  optional uint32 window_attempt_number = 4;
+  AnchorInstant absolute_deadline = 5;
+}
+
+message TaskWindowSlotObservation {
+  optional uint32 slot_index = 1;
+  string task_id = 2;
+  TaskWindowSinkContract sink = 3;
+  optional uint32 attempt_number = 4;
+  bytes attempt_id = 5;
+  TaskWindowAttemptState state = 6;
+  TaskWindowOutcome outcome = 7;
+  TaskWindowDrainState drain_state = 8;
+  optional uint32 winning_attempt_number = 9;
+  bytes coverage_bitmap = 10;
+  bytes worker_incarnation_sha256 = 11;
+  bytes plan_roster_sha256 = 12;
+  bytes request_checksum = 13;
+  bytes canonical_output_manifest_ref = 14;
+  optional bool credit_released = 15;
+}
+
+message TaskWindowObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  string execution_id = 4;
+  bytes window_id = 5;
+  optional uint32 window_attempt_number = 6;
+  TaskWindowOwnerFence owner_fence = 7;
+  TaskWindowState state = 8;
+  bytes coverage_bitmap = 9;
+  optional uint32 confirmed_frontier = 10;
+  optional bool released = 11;
+  optional uint64 credits_used = 12;
+  optional uint32 slots_reserved = 13;
+  TaskWindowScopeFence scope_fence = 14;
+  optional uint64 reserved_credits = 15;
+  optional uint32 slot_count = 16;
+  bytes plan_roster_sha256 = 17;
+  bytes participant_set_sha256 = 18;
+  bytes canonical_roster_manifest_ref = 19;
+  optional uint32 expected_slots = 20;
+  AnchorInstant expires_at = 21;
+  repeated TaskWindowSlotObservation slots = 22;
+}
+
+message TaskWindowKnownAbsent {}
+message ReadTaskWindowResponse {
+  oneof result {
+    TaskWindowObservation observation = 1;
+    TaskWindowUnavailable unavailable = 2;
+    TaskWindowKnownAbsent absent = 3;
+  }
+}
+
+message ReadFileRegistryRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  reserved 3 to 9;
+  oneof query {
+    FileRegistryFileSpaceById file_space_by_id = 10;
+    FileRegistryFileSpaceByName file_space_by_name = 11;
+    FileRegistryListFileSpaces list_file_spaces = 12;
+    FileRegistryStorageProfileCurrent storage_profile_current = 13;
+    FileRegistryStorageProfileRevision storage_profile_revision = 14;
+    FileRegistryListStorageProfiles list_storage_profiles = 15;
+  }
+}
+message FileRegistryFileSpaceById { bytes file_space_id = 1; }
+message FileRegistryFileSpaceByName {
+  uint32 space_type = 1;
+  string catalog = 2;
+  string schema = 3;
+  string name = 4;
+}
+message FileRegistryListFileSpaces {
+  uint32 space_type = 1;
+  optional string catalog = 2;
+  optional string schema = 3;
+}
+message FileRegistryStorageProfileCurrent { string name = 1; }
+message FileRegistryStorageProfileRevision {
+  string name = 1;
+  bytes incarnation_id = 2;
+  uint64 revision = 3;
+}
+message FileRegistryListStorageProfiles {}
+message FileRegistryCut {
+  RaftLogId applied = 1;
+  AnchorInstant observed_at = 2;
+}
+message ReadFileRegistryResponse {
+  oneof result {
+    FileRegistryFileSpaceObservation file_space = 1;
+    FileRegistryFileSpaceListObservation file_spaces = 2;
+    FileRegistryStorageProfileObservation storage_profile = 3;
+    FileRegistryStorageProfileListObservation storage_profiles = 4;
+    FileRegistryMissing missing = 5;
+    SourceAuthorityUnavailable unavailable = 6;
+  }
+  ReadRoute route = 7; // exact selected source route echoed for client binding
+}
+message FileRegistryFileSpaceObservation {
+  FileRegistryFileSpace space = 1;
+  FileRegistryCut cut = 2;
+}
+message FileRegistryFileSpaceListObservation {
+  repeated FileRegistryFileSpace spaces = 1;
+  FileRegistryCut cut = 2;
+}
+message FileRegistryStorageProfileObservation {
+  FileRegistryStorageProfile profile = 1;
+  FileRegistryCut cut = 2;
+}
+message FileRegistryStorageProfileListObservation {
+  repeated FileRegistryStorageProfile profiles = 1;
+  FileRegistryCut cut = 2;
+}
+message FileRegistryMissing { FileRegistryCut cut = 1; }

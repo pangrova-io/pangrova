@@ -9,9 +9,11 @@ import java.util.Locale;
 
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.config.MetaDeploymentSettings;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.config.ConfigValidator;
 import org.pangrova.config.constants.CoordinatorOptions;
+import org.pangrova.config.constants.MetaDeploymentOptions;
 import org.pangrova.scheduler.api.resource.SpillBudget;
 import org.pangrova.server.bootstrap.ServerConfigurationLoader;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
@@ -291,7 +293,60 @@ public final class PangrovaCoordinatorMain {
         datasets.icebergMixedPolicy(java.util.stream.Stream.concat(
                 originalProofs.stream(), release.exactStage().stream().map(TrustedExactStageRelease::verified)))
                 .ifPresent(bootstrap::configureIcebergMixedRead);
+        configureMetaDeployment(configuration, bootstrap);
         return bootstrap;
+    }
+
+    /** Meta mode is selected only by an explicit meta.client.host; partial or malformed values fail startup. */
+    private static void configureMetaDeployment(PangrovaConfiguration configuration, CoordinatorBootstrap bootstrap) {
+        if (!configuration.getOptional(MetaDeploymentOptions.HOST).isPresent()) {
+            if (configuration.toMap().keySet().stream().anyMatch(key -> key.startsWith("meta.client."))) {
+                throw new IllegalArgumentException("Partial meta.client configuration requires meta.client.host");
+            }
+            return;
+        }
+        bootstrap.configureMetaDeployment(MetaDeploymentSettings.from(configuration));
+        bootstrap.configureMetaSqlSession(org.pangrova.config.MetaSqlSessionSettings.from(configuration));
+        var journalLocation = org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.read(configuration,
+                org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.Purpose.QUERY_JOURNAL_PROVIDER);
+        var journalAccessor = org.pangrova.filesystem.api.object.ObjectStoreProviders.openExplicit(
+                journalLocation.profile());
+        try {
+            bootstrap.configureMetaQueryJournalProvider(journalLocation, journalAccessor);
+        } catch (RuntimeException failure) {
+            journalAccessor.close();
+            throw failure;
+        }
+        boolean catalogConfigRoute = configuration.toMap().keySet().stream()
+                .anyMatch(key -> key.startsWith("meta.catalog-config-provider.storage."));
+        if (catalogConfigRoute) {
+            var location = org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.read(configuration,
+                    org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.Purpose.CATALOG_CONFIG_PROVIDER);
+            org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider accessor =
+                    org.pangrova.filesystem.api.object.ObjectStoreProviders.openExplicit(location.profile());
+            try {
+                bootstrap.configureMetaCatalogConfigProvider(location, accessor);
+            } catch (RuntimeException failure) {
+                accessor.close();
+                throw failure;
+            }
+        }
+        boolean sourceFrameRoute = configuration.toMap().keySet().stream()
+                .anyMatch(key -> key.startsWith("meta.source-frame-provider.storage."));
+        if (sourceFrameRoute) {
+            var location = org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.read(configuration,
+                    org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.Purpose.SOURCE_FRAME_PROVIDER);
+            org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider accessor =
+                    org.pangrova.filesystem.api.object.ObjectStoreProviders.openExplicit(location.profile());
+            try {
+                bootstrap.configureMetaSourceFrameProvider(location, accessor);
+            } catch (RuntimeException failure) {
+                accessor.close();
+                throw failure;
+            }
+        }
+        LOG.info("event=coordinator_membership_selected type=MetaServer catalogConfigRoute={} sourceFrameRoute={}",
+                catalogConfigRoute, sourceFrameRoute);
     }
 
     static CoordinatorQueryReleasePolicies.GeneratedSourceRole generatedSourcePolicy(
@@ -397,9 +452,11 @@ public final class PangrovaCoordinatorMain {
     public static CoordinatorBootstrap qualifiedBootstrap(PangrovaConfiguration configuration,
             CoordinatorBootstrapConfig config, CoordinatorCompactionDeployment deployment) {
         CoordinatorCompactionDeployments.requireUnconfigured(configuration);
-        return new CoordinatorBootstrap(config,
+        var bootstrap = new CoordinatorBootstrap(config,
                 Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
                 java.util.Objects.requireNonNull(deployment, "qualified compaction deployment"));
+        configureMetaDeployment(configuration, bootstrap);
+        return bootstrap;
     }
 
     /** Trusted packaged embedding: compose Lance with the same owner before recovery and public admission. */
@@ -408,11 +465,13 @@ public final class PangrovaCoordinatorMain {
             CoordinatorBootstrapConfig config, CoordinatorCompactionDeployment base,
             LanceRecordedCompactionDeployment.Startup lance) {
         CoordinatorCompactionDeployments.requireUnconfigured(configuration);
-        return new CoordinatorBootstrap(config,
+        var bootstrap = new CoordinatorBootstrap(config,
                 Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
                 java.util.Objects.requireNonNull(base, "qualified compaction deployment"), null, null,
                 new CoordinatorQueryReleasePolicies(java.util.Optional.empty(), java.util.Optional.empty()),
                 java.util.Objects.requireNonNull(lance, "verified Lance startup"));
+        configureMetaDeployment(configuration, bootstrap);
+        return bootstrap;
     }
 
     static void validateProductionInternalAuth(CoordinatorBootstrapConfig config) {
