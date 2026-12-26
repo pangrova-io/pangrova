@@ -21,6 +21,7 @@ fn select(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group
  if cell.enrollment.enrollment_revision!=enrollment.enrollment.enrollment_revision||credential.require_current(&cell,registry,certificate).is_err()||!matches!(cell.member.lifecycle,CoordinatorLifecycle::Registered|CoordinatorLifecycle::Ready)||cell.member.expires_at<=observed{return Ok(Err(ReadFailure::PermissionDenied))}
  let Some(raw)=view.read(Family::State,&state_model::clock_key(g,COORDINATOR_REGISTRY_SCOPE).map_err(err)?).map_err(err)?else{return inner.corrupt("catalog baseline registry clock absent")};let(rr,clock)=state_model::decode_clock(&raw).map_err(err)?;if rr>applied.index||cell.require_clock_floor(clock).is_err(){return inner.corrupt("catalog baseline registry clock/member mismatch")}
  let scope=SECURITY_SOURCE_PUBLICATION_SCOPE;let Some(directory)=decode_scope(inner,view,selected,scope,cluster,applied)?else{return Ok(Err(ReadFailure::Unavailable))};let catalog_route=directory.binding().map_err(err)?;if !directory.permits_ordinary(&catalog_route).map_err(err)?||catalog_route.group_id!=group{return Ok(Err(ReadFailure::Unavailable))}if let Err(e)=exact_scope(inner,view,selected,cluster,group,applied,observed,&catalog_route)?{return Ok(Err(e))}
+ if let Err(e)=super::authority_read::require_qualified_scope(inner,view,selected,&directory,applied)?{return Ok(Err(e))}
  let Some(raw)=view.read(Family::State,&state_model::route_key(g,scope).map_err(err)?).map_err(err)?else{return inner.corrupt("catalog physical route absent")};let(rr,physical,activation)=state_model::decode_route(&raw).map_err(err)?;if rr>applied.index||physical!=catalog_route{return inner.corrupt("catalog baseline physical route mismatch")}
  let Some(raw)=view.read(Family::State,&watch_model::watermark_key(g,scope).map_err(err)?).map_err(err)?else{return inner.corrupt("catalog baseline current watermark absent")};let watermark=WatchWatermark::decode(&raw).map_err(err)?;watermark.require_applied(applied).map_err(err)?;
  use meta_protocol::{source_scope_policy::{SourceScopePolicy,source_scope_policy_key},source_qualification_model::{InstallCatalogConfigQualification,catalog_config_qualification_key}};
@@ -55,7 +56,9 @@ pub(crate) async fn recheck_baseline(root:&ActualRaft,registry:MetaScopeRoute,ex
   if applied.term!=baseline.applied.term||applied.node_id!=baseline.applied.node_id||baseline.require_current(&current.cell.member,&expected,&registry,&current.catalog_route,selected.generation,current.activation,applied,&current.watermark).is_err(){return Ok(Ok(None))}
   Ok(Ok(Some((current.actor,current.cell.member.expires_at))))
  }).await?;
- let Some((actor,expiry))=cut.value else{return Ok(None)};let now=clock.now().map_err(|_|ReadFailure::Unavailable)?;if now>=expiry{return Err(ReadFailure::PermissionDenied)}deadline_check(deadline,clock.as_ref(),Some(cut.observed))?;Ok(Some(actor))
+ let Some((actor,expiry))=cut.value else{return Ok(None)};
+ super::current_anchor_read::check_publication(deadline,clock.as_ref(),cut.observed,expiry)?;
+ Ok(Some(actor))
 }
 #[derive(Debug)]pub struct CatalogInvalidationCapture{pub actor:CatalogCacheActor,pub progress:CoordinatorInvalidationProgress,pub observed:InstantValue,pub deadline:ReadDeadline,pub events:Vec<(WatchEvent,Vec<u8>)>,pub affected_catalogs:Vec<CatalogBaselineRecord>}
 pub(crate) async fn capture_invalidation(root:&ActualRaft,registry:MetaScopeRoute,expected:CoordinatorFence,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>,max_response_bytes:usize,memory:Arc<tokio::sync::OwnedSemaphorePermit>)->Result<CatalogInvalidationCapture,ReadFailure>{
@@ -90,7 +93,9 @@ pub(crate) async fn capture_invalidation(root:&ActualRaft,registry:MetaScopeRout
 pub(crate) async fn recheck_invalidation(root:&ActualRaft,registry:MetaScopeRoute,expected:CoordinatorFence,certificate:[u8;32],progress:CoordinatorInvalidationProgress,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<Option<CatalogCacheActor>,ReadFailure>{
  let slice=read_slice(deadline,clock.as_ref())?;let cut=with_verified_view(root,slice,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{let current=match select(inner,view,selected,cluster,group,applied,observed,&registry,certificate,&expected)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
  if applied.term!=progress.applied.term||applied.node_id!=progress.applied.node_id||progress.require_current(&current.cell.member,&expected,&registry,&current.catalog_route,selected.generation,current.activation,applied,&current.watermark).is_err(){return Ok(Ok(None))}Ok(Ok(Some((current.actor,current.cell.member.expires_at))))}).await?;
- let Some((actor,expiry))=cut.value else{return Ok(None)};let now=clock.now().map_err(|_|ReadFailure::Unavailable)?;if now>=expiry{return Err(ReadFailure::PermissionDenied)}deadline_check(deadline,clock.as_ref(),Some(cut.observed))?;Ok(Some(actor))
+ let Some((actor,expiry))=cut.value else{return Ok(None)};
+ super::current_anchor_read::check_publication(deadline,clock.as_ref(),cut.observed,expiry)?;
+ Ok(Some(actor))
 }
 
 pub(crate) async fn read_config_policy(root:&ActualRaft,registry:MetaScopeRoute,expected:CoordinatorFence,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CatalogConfigPolicyObservation,ReadFailure>{
@@ -98,7 +103,10 @@ pub(crate) async fn read_config_policy(root:&ActualRaft,registry:MetaScopeRoute,
   let current=match select(inner,view,selected,cluster,group,applied,observed,&registry,certificate,&expected)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   Ok(Ok(current.config))
  }).await?;
- deadline_check(deadline,clock.as_ref(),Some(cut.observed))?;
- if clock.now().map_err(|_|ReadFailure::Unavailable)? >=cut.value.expires{return Err(ReadFailure::PermissionDenied)}
- Ok(cut.value)
+ super::current_anchor_read::check_publication(deadline,clock.as_ref(),cut.observed,cut.value.expires)?;
+ // The caller may already be bound by an earlier baseline cut. A policy
+ // read must never extend that workflow, even after a Coordinator renewal.
+ let mut config=cut.value;
+ config.expires=config.expires.min(deadline.absolute_deadline());
+ Ok(config)
 }

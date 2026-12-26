@@ -160,9 +160,21 @@ catalog/ACL read (`SourceAuthorityService.ReadSourceCatalogAcl`) as the only
 authority for SQL metadata visibility. The typed request carries the exact
 selected source route, the authenticated session tenant and principal, an
 optional target `SELECT`/`SHOW_SCHEMAS`/`SHOW_TABLES`/`SHOW_COLUMNS` check and
-an optional expected authorization revision. On the selected committed
-SourceAuthority snapshot the server verifies the enrolled active Coordinator TLS
-actor and current route, the active tenant authority, exact tenant membership,
+an optional expected authorization revision.
+
+Catalog ACL, FILE ACL, FILE registry and managed Iceberg reads select the
+enrolled TLS process, current credential, fence and live Coordinator lease in
+the same Raft snapshot as the requested metadata. These reads require a Ready
+Coordinator with a qualified invalidation baseline. A registered process may
+obtain its recovery-qualified catalog baseline before becoming Ready. Draining,
+retired and replaced processes cannot obtain new metadata authority. The server
+checks the shortened deadline before returning. ACL and managed catalog
+observations expire at the earliest of the caller deadline, five seconds from
+the start of the read or the selected member lease expiry. Task window and
+execution-owner reads also check the member lease and original deadline at
+publication, including when reporting that a record is absent.
+
+The server verifies the current route, active tenant authority, exact tenant membership,
 non-empty direct roles, complete role-grant rows and the present monotonic
 authorization revision. It returns that effective ACL view together with the
 tenant-filtered current serving catalog roster; missing/inactive tenant or

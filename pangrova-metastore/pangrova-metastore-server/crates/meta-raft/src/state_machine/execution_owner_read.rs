@@ -6,13 +6,28 @@ use meta_storage::{Family,ReadView};
 use super::{StateMachine,apply_core::{Inner,Selected},authority_read::{self,VerifiedActorContext},current_anchor_read::{with_verified_view,exact_scope,deadline_check,ReadFailure,TrustedReadClock},read_deadline::ReadDeadline};
 use crate::codec::MetaConfig;type ActualRaft=openraft::Raft<MetaConfig,StateMachine>;
 fn err(e:impl std::fmt::Display)->io::Error{io::Error::other(e.to_string())}
-fn require_route(route:&MetaScopeRoute)->Result<(),ReadFailure>{if route.scope_id!=EXECUTION_OWNER_SCOPE||route.validate().is_err(){Err(ReadFailure::StaleRoute)}else{Ok(())}}
-async fn authorization(root:&ActualRaft,route:&MetaScopeRoute,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<VerifiedActorContext,ReadFailure>{
+pub(super) fn require_route(route:&MetaScopeRoute)->Result<(),ReadFailure>{if route.scope_id!=EXECUTION_OWNER_SCOPE||route.validate().is_err(){Err(ReadFailure::StaleRoute)}else{Ok(())}}
+pub(super) async fn authorization(root:&ActualRaft,route:&MetaScopeRoute,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<VerifiedActorContext,ReadFailure>{
  require_route(route)?;let v=authority_read::authorize(root,root,route.clone(),certificate,deadline,clock).await?;
  if v.cut.root.group_id!=route.group_id||v.cut.registry.group_id!=route.group_id{return Err(ReadFailure::StaleRoute)}Ok(v)
 }
 pub(super) fn same(a:&VerifiedActorContext,b:&VerifiedActorContext)->bool{a.cut==b.cut&&a.fence==b.fence&&a.member_revision==b.member_revision&&a.credential_revision==b.credential_revision&&a.member_expires_at==b.member_expires_at&&a.root_applied.at_or_before(b.root_applied)&&a.registry_applied.at_or_before(b.registry_applied)&&a.observed<=b.observed}
-async fn finish(root:&ActualRaft,route:&MetaScopeRoute,certificate:[u8;32],before:&VerifiedActorContext,observed:InstantValue,deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<VerifiedActorContext,ReadFailure>{let after=authorization(root,route,certificate,deadline,clock.clone()).await?;if !same(before,&after)||after.observed<observed{return Err(ReadFailure::Unavailable)}deadline_check(deadline,clock.as_ref(),Some(after.observed))?;if clock.now().map_err(|_|ReadFailure::Unavailable)? >= after.member_expires_at{return Err(ReadFailure::PermissionDenied)}Ok(after)}
+/// The last ReadIndex may complete after the Coordinator lease expires.
+/// Check the caller deadline and lease at one final instant for every result,
+/// including known absence and replayed receipts.
+pub(super) async fn finish(
+    root: &ActualRaft, route: &MetaScopeRoute, certificate: [u8; 32],
+    before: &VerifiedActorContext, observed: InstantValue, deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<(), ReadFailure> {
+    let after = authorization(root, route, certificate, deadline, clock.clone()).await?;
+    if !same(before, &after) || after.observed < observed {
+        return Err(ReadFailure::Unavailable);
+    }
+    super::current_anchor_read::check_publication(
+        deadline, clock.as_ref(), after.observed, after.authority_expires_at(),
+    )
+}
 pub(super) fn check_selected(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,route:&MetaScopeRoute,ctx:&VerifiedActorContext)->io::Result<Result<(),ReadFailure>>{
  if observed<ctx.observed||!ctx.registry_applied.at_or_before(applied)||observed>=ctx.member_expires_at{return Ok(Err(ReadFailure::Unavailable))}
  if let Err(e)=authority_read::exact_membership(selected,&ctx.cut.target_group,cluster,group,applied){return Ok(Err(e))}

@@ -1,6 +1,7 @@
 //! Qualification only: actual OpenRaft ReadIndex and the same native state
 //! machine. Transport is in-process loopback between three actual Raft nodes;
 //! this is not deployed peer transport or production actor authorization.
+mod coordinator_reads;
 use super::{StateMachine,SnapshotData,ApplyLimits,SnapshotRuntimeLimits,read_deadline::ReadDeadline,current_anchor_read::{ReadRequest,ReadFailure,ReadOutcome,read_current_anchor,TrustedReadClock}};
 use crate::{codec::{MetaConfig},store_adapter::{StoreAdapter,StoreLimits,CanonicalLogCodec}};
 use meta_protocol::{command_model::{InstantValue,TypedCommand,TypedResponse},entry_model::EntryLimits,snapshot_model::SnapshotLimits,state_model::GroupPlacementIdentity,storage_model::{MembershipLimits}};

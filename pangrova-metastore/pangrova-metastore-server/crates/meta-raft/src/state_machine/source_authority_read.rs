@@ -32,6 +32,10 @@ fn selected_route(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u
  Ok(Ok((route,activation)))
 }
 pub(super) fn select_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,expected_route:&MetaScopeRoute,role:&RootActorRole,certificate:[u8;32],expected_revision:Option<u64>)->io::Result<Result<(MetaScopeRoute,u64,SourceTransportActor),ReadFailure>>{
+ Ok(select_enrolled_actor(inner,view,selected,cluster,group,applied,observed,expected_route,role,certificate,expected_revision)?
+  .map(|(route,activation,transport,_)|(route,activation,transport)))
+}
+fn select_enrolled_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,expected_route:&MetaScopeRoute,role:&RootActorRole,certificate:[u8;32],expected_revision:Option<u64>)->io::Result<Result<(MetaScopeRoute,u64,SourceTransportActor,RootActorEnrollment),ReadFailure>>{
  let target_scope=expected_route.scope_id.as_slice();
  if target_scope!=SECURITY_SOURCE_PUBLICATION_SCOPE
   &&!(target_scope==meta_protocol::root_directory_model::EXECUTION_OWNER_SCOPE
@@ -57,7 +61,7 @@ pub(super) fn select_actor(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cl
  let registry_id=registry_scope(role).map_err(err)?;
  let(registry,_)=match selected_route(inner,view,selected,cluster,group,applied,observed,registry_id)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
  let Ok(transport_actor)=SourceTransportActor::from_selected(role,root,registry,&target,certificate,&actor_raw,&process_raw,applied)else{return Ok(Err(ReadFailure::PermissionDenied))};
- Ok(Ok((target,activation,transport_actor)))
+ Ok(Ok((target,activation,transport_actor,actor)))
 }
 fn select_transport(inner:&Inner,view:&ReadView<'_>,selected:&Selected,cluster:&[u8],group:&[u8],applied:PersistedLogId,observed:InstantValue,original:&SourceAuthorityOriginal,certificate:[u8;32])->io::Result<Result<SourceAuthorityCommand,ReadFailure>>{
  if original.route.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE{return Ok(Err(ReadFailure::StaleRoute))}
@@ -218,13 +222,6 @@ pub(crate) async fn prepare_original_task_registration(root:&ActualRaft,route:Me
   let Some(raw)=view.read(Family::State,&state_model::archive_root_key(g,scope).map_err(err)?).map_err(err)?else{return inner.corrupt("source archive root missing")};
   let(ar,archive)=ArchiveRoot::decode(&raw,limits).map_err(err)?;
   if [br,pr,ar].iter().any(|n|*n>applied.index)||policy.scope_id!=scope||archive.scope_id!=scope{return inner.corrupt("source archive selected mismatch")}
-  if let Some(raw)=view.read(Family::Auxiliary,&state_model::receipt_key(g,scope,&request.operation_id).map_err(err)?).map_err(err)?{
-   let value=state_model::decode_operation_receipt(&raw,limits.max_receipt_payload,limits.max_roster_anchors).map_err(err)?;
-   if value.operation_id().map_err(err)?!=request.operation_id||value.applied_revision().map_err(err)?>applied.index{return inner.corrupt("source current receipt key/revision mismatch")}
-   let OperationReceipt::SourceAuthority(receipt)=value else{return Ok(Err(ReadFailure::PermissionDenied))};
-   if !matches!(receipt.outcome,SourceOutcome::TaskProgress{action:5,..})||receipt.absolute_deadline!=absolute{return Ok(Err(ReadFailure::PermissionDenied))}
-   return Ok(Ok(SourceAuthorityPrepared::Known(receipt)));
-  }
   let membership=crate::codec::stored_from_library(&selected.applied.1);
   let prepared=match meta_state_machine::prepare_original_task_selection(view,g,applied,&target,&transport_actor,&request,observed,membership.clone(),inner.apply_limits,inner.crypto_provider()?)?{
    Some(v)=>v,None=>return Ok(Err(ReadFailure::PermissionDenied)),
@@ -238,6 +235,14 @@ pub(crate) async fn prepare_original_task_registration(root:&ActualRaft,route:Me
   command.intent_sha256=match command.digest(){Ok(v)=>v,Err(_)=>return Ok(Err(ReadFailure::PermissionDenied))};
   if !meta_state_machine::qualify_source_transport(view,g,applied,&command.route,&command.intent,&command.transport_actor,observed,membership,inner.apply_limits,inner.crypto_provider()?)?{
    return Ok(Err(ReadFailure::PermissionDenied))
+  }
+  // The operation key commits to request bytes, not the mTLS caller. A
+  // duplicate registration must pass the same current owner and Worker
+  // selection as an archived replay before revealing a hot receipt.
+  match known_receipt(inner,view,selected,applied,&command,limits)?{
+   Ok(Some(receipt))=>return Ok(Ok(SourceAuthorityPrepared::Known(receipt))),
+   Ok(None)=>(),
+   Err(failure)=>return Ok(Err(failure)),
   }
   if archive.count!=0&&archive_evidence.is_none(){
    let original=SourceAuthorityOriginal{route:command.route.clone(),operation_id:command.operation_id.clone(),absolute_deadline:command.absolute_deadline,intent_sha256:command.intent_sha256,intent:command.intent.clone(),archive_evidence:None};
@@ -328,11 +333,73 @@ pub(crate) async fn read_current_source_actor(root:&ActualRaft,route:MetaScopeRo
  Selected(SelectedSqlSessionObservation),
  Cold{route:MetaScopeRoute,intent:OriginalSqlSessionRead,operation_id:Vec<u8>},
 }
-#[derive(Clone,Debug)]
-pub struct CatalogAclReadObservation{
- pub route:MetaScopeRoute,pub applied:PersistedLogId,pub observed:InstantValue,pub expires_at:InstantValue,
- pub value:meta_state_machine::EffectiveCatalogAcl,
+#[derive(Clone, Debug)]
+pub struct CoordinatorMetadataRead<T> {
+    pub route: MetaScopeRoute,
+    pub applied: PersistedLogId,
+    pub observed: InstantValue,
+    pub expires_at: InstantValue,
+    pub value: T,
 }
+pub type CatalogAclReadObservation = CoordinatorMetadataRead<meta_state_machine::EffectiveCatalogAcl>;
+pub type ManagedIcebergCatalogReadObservation =
+    CoordinatorMetadataRead<meta_protocol::managed_iceberg_catalog::ManagedIcebergCatalogRead>;
+
+/// These reads can start new work and carry no proof of an existing execution.
+/// Select the Ready process, current credential and domain rows on one ReadIndex
+/// snapshot. A draining process may only finish explicitly existing work.
+pub(super) async fn with_coordinator_metadata<T, F>(
+    root: &ActualRaft,
+    route: MetaScopeRoute,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+    read: F,
+) -> Result<CoordinatorMetadataRead<T>, ReadFailure>
+where
+    T: Send + 'static,
+    F: FnOnce(&Inner, &ReadView<'_>, &Selected, PersistedLogId, InstantValue, &MetaScopeRoute,
+        &SourceTransportActor) -> io::Result<Option<T>> + Send + 'static,
+{
+    use super::authority_read::coordinator_lease;
+    use super::current_anchor_read::deadline_check;
+    use meta_protocol::coordinator_model::CoordinatorPurpose;
+
+    let cut = with_verified_view(root, deadline, clock.clone(),
+        move |inner, view, selected, cluster, group, applied, observed| {
+            if route.scope_id != SECURITY_SOURCE_PUBLICATION_SCOPE {
+                return Ok(Err(ReadFailure::StaleRoute));
+            }
+            let (target, _, transport, enrollment) = match select_enrolled_actor(
+                inner, view, selected, cluster, group, applied, observed, &route,
+                &RootActorRole::Coordinator, certificate, None,
+            )? {
+                Ok(v) => v,
+                Err(e) => return Ok(Err(e)),
+            };
+            let lease = match coordinator_lease(
+                inner, view, selected, applied, observed, &enrollment, transport.enrollment_revision,
+                &transport.registry_route, &target, CoordinatorPurpose::NewQuery,
+            )? {
+                Ok(v) => v,
+                Err(e) => return Ok(Err(e)),
+            };
+            let Ok(limit) = deadline.shorten_to(observed, lease.expires_at) else {
+                return Ok(Err(ReadFailure::DeadlineExceeded));
+            };
+            let Some(value) = read(inner, view, selected, applied, observed, &target, &transport)? else {
+                return Ok(Err(ReadFailure::PermissionDenied));
+            };
+            Ok(Ok((target, value, limit)))
+        },
+    ).await?;
+    let (route, value, limit) = cut.value;
+    deadline_check(limit, clock.as_ref(), Some(cut.observed))?;
+    Ok(CoordinatorMetadataRead {
+        route, applied: cut.applied, observed: cut.observed, expires_at: limit.absolute, value,
+    })
+}
+
 /// Exact current catalog/ACL observation for one authenticated Coordinator
 /// actor and selected source snapshot. The authenticated TLS certificate is the
 /// only actor identity; tenant/principal are SQL session values, never actor
@@ -340,37 +407,20 @@ pub struct CatalogAclReadObservation{
 pub(crate) async fn read_catalog_acl(root:&ActualRaft,route:MetaScopeRoute,tenant:String,principal:String,
  check:Option<meta_state_machine::CatalogAclCheck>,expected_authorization_revision:Option<u64>,certificate:[u8;32],
  deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CatalogAclReadObservation,ReadFailure>{
- let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
-  if route.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE{return Ok(Err(ReadFailure::StaleRoute))}
-  let(target,_,transport_actor)=match select_actor(inner,view,selected,cluster,group,applied,observed,&route,&RootActorRole::Coordinator,certificate,None)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+ with_coordinator_metadata(root,route,certificate,deadline,clock,move|inner,view,selected,applied,observed,target,transport_actor|{
   let membership=crate::codec::stored_from_library(&selected.applied.1);
-  let Some(value)=meta_state_machine::read_catalog_acl(view,selected.generation,applied,&target,&tenant,&principal,check.as_ref(),expected_authorization_revision,&transport_actor,observed,membership,inner.apply_limits)?else{return Ok(Err(ReadFailure::PermissionDenied))};
-  let expires_at=deadline.absolute.min(state_model::plus_millis(deadline.start_wall,5000).map_err(err)?);
-  if expires_at<=observed{return Ok(Err(ReadFailure::DeadlineExceeded))}
-  Ok(Ok(CatalogAclReadObservation{route:target,applied,observed,expires_at,value}))
- }).await?;
- Ok(cut.value)
-}
-#[derive(Clone,Debug)]
-pub struct ManagedIcebergCatalogReadObservation{
- pub route:MetaScopeRoute,pub applied:PersistedLogId,pub observed:InstantValue,pub expires_at:InstantValue,
- pub value:meta_protocol::managed_iceberg_catalog::ManagedIcebergCatalogRead,
+  meta_state_machine::read_catalog_acl(view,selected.generation,applied,target,&tenant,&principal,check.as_ref(),expected_authorization_revision,transport_actor,observed,membership,inner.apply_limits)
+ }).await
 }
 /// Exact bounded current managed Iceberg namespace/table binding observation
 /// for one authenticated Coordinator actor and selected source cut.
 pub(crate) async fn read_managed_iceberg_catalog(root:&ActualRaft,route:MetaScopeRoute,tenant:String,principal:String,
  catalog:String,query:meta_protocol::managed_iceberg_catalog::ManagedIcebergCatalogQuery,certificate:[u8;32],
  deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<ManagedIcebergCatalogReadObservation,ReadFailure>{
- let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
-  if route.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE{return Ok(Err(ReadFailure::StaleRoute))}
-  let(target,_,transport_actor)=match select_actor(inner,view,selected,cluster,group,applied,observed,&route,&RootActorRole::Coordinator,certificate,None)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+ with_coordinator_metadata(root,route,certificate,deadline,clock,move|inner,view,selected,applied,observed,target,transport_actor|{
   let membership=crate::codec::stored_from_library(&selected.applied.1);
-  let Some(value)=meta_state_machine::read_managed_iceberg_catalog(view,selected.generation,applied,&target,&tenant,&principal,&catalog,&query,&transport_actor,observed,membership,inner.apply_limits)?else{return Ok(Err(ReadFailure::PermissionDenied))};
-  let expires_at=deadline.absolute.min(state_model::plus_millis(deadline.start_wall,5000).map_err(err)?);
-  if expires_at<=observed{return Ok(Err(ReadFailure::DeadlineExceeded))}
-  Ok(Ok(ManagedIcebergCatalogReadObservation{route:target,applied,observed,expires_at,value}))
- }).await?;
- Ok(cut.value)
+  meta_state_machine::read_managed_iceberg_catalog(view,selected.generation,applied,target,&tenant,&principal,&catalog,&query,transport_actor,observed,membership,inner.apply_limits)
+ }).await
 }
 /// Exact current FILE/Stage/storage-profile ACL observation for one authenticated
 /// Coordinator actor and selected source snapshot. When tenant is absent, the
@@ -379,16 +429,10 @@ pub(crate) async fn read_managed_iceberg_catalog(root:&ActualRaft,route:MetaScop
 pub(crate) async fn read_file_acl(root:&ActualRaft,route:MetaScopeRoute,tenant:Option<String>,principal:String,
  check:Option<meta_state_machine::FileAclCheck>,expected_authorization_revision:Option<u64>,certificate:[u8;32],
  deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<CatalogAclReadObservation,ReadFailure>{
- let cut=with_verified_view(root,deadline,clock,move|inner,view,selected,cluster,group,applied,observed|{
-  if route.scope_id!=SECURITY_SOURCE_PUBLICATION_SCOPE{return Ok(Err(ReadFailure::StaleRoute))}
-  let(target,_,transport_actor)=match select_actor(inner,view,selected,cluster,group,applied,observed,&route,&RootActorRole::Coordinator,certificate,None)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+ with_coordinator_metadata(root,route,certificate,deadline,clock,move|inner,view,selected,applied,observed,target,transport_actor|{
   let membership=crate::codec::stored_from_library(&selected.applied.1);
-  let Some(value)=meta_state_machine::read_file_acl(view,selected.generation,applied,&target,tenant.as_deref(),&principal,check.as_ref(),expected_authorization_revision,&transport_actor,observed,membership,inner.apply_limits)?else{return Ok(Err(ReadFailure::PermissionDenied))};
-  let expires_at=deadline.absolute.min(state_model::plus_millis(deadline.start_wall,5000).map_err(err)?);
-  if expires_at<=observed{return Ok(Err(ReadFailure::DeadlineExceeded))}
-  Ok(Ok(CatalogAclReadObservation{route:target,applied,observed,expires_at,value}))
- }).await?;
- Ok(cut.value)
+  meta_state_machine::read_file_acl(view,selected.generation,applied,target,tenant.as_deref(),&principal,check.as_ref(),expected_authorization_revision,transport_actor,observed,membership,inner.apply_limits)
+ }).await
 }
 pub(crate) async fn read_source_sql_session(root:&ActualRaft,route:MetaScopeRoute,intent:OriginalSqlSessionRead,archive_evidence:Option<ArchiveAdmissionEvidence>,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<SourceSqlSessionReadOutcome,ReadFailure>{
  use meta_protocol::source_sql_session_model::SelectedSqlSessionRead;

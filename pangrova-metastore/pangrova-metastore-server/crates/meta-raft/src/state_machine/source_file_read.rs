@@ -2,13 +2,11 @@
 //! immutable storage-profile registry. Only an authenticated current
 //! Coordinator actor may read through the existing selected source route.
 use super::{
-    current_anchor_read::with_verified_view,
-    source_authority_read::select_actor,
+    source_authority_read::with_coordinator_metadata,
     ReadFailure, TrustedReadClock, read_deadline::ReadDeadline,
 };
 use meta_protocol::{
     command_model::{InstantValue, MetaScopeRoute},
-    root_directory_model::{RootActorRole, SECURITY_SOURCE_PUBLICATION_SCOPE},
     source_file_model::{
         file_registry_prefix, file_space_key, file_space_name_key, storage_profile_current_key,
         storage_profile_key, FileRegistryObservation, FileRegistryQuery, FileSpaceState,
@@ -424,43 +422,14 @@ pub(crate) async fn read_file_registry(
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
 ) -> Result<SelectedFileRegistryObservation, ReadFailure> {
-    let route_for_result = route.clone();
-    let cut = with_verified_view(
-        root,
-        deadline,
-        clock,
-        move |inner, view, selected, cluster, group, applied, observed| {
-            if route.scope_id != SECURITY_SOURCE_PUBLICATION_SCOPE {
-                return Ok(Err(ReadFailure::StaleRoute));
-            }
-            let (target, _, _) = match select_actor(
-                inner,
-                view,
-                selected,
-                cluster,
-                group,
-                applied,
-                observed,
-                &route,
-                &RootActorRole::Coordinator,
-                certificate,
-                None,
-            )? {
-                Ok(value) => value,
-                Err(failure) => return Ok(Err(failure)),
-            };
-            if target != route {
-                return Ok(Err(ReadFailure::StaleRoute));
-            }
-            match execute(inner, view, selected.generation, applied.index, &query) {
-                Ok(observation) => Ok(Ok(observation)),
-                Err(_) => Ok(Err(ReadFailure::Unavailable)),
-            }
+    let cut = with_coordinator_metadata(
+        root, route, certificate, deadline, clock,
+        move |inner, view, selected, applied, _, _, _| {
+            execute(inner, view, selected.generation, applied.index, &query).map(Some)
         },
-    )
-    .await?;
+    ).await?;
     Ok(SelectedFileRegistryObservation {
-        route: route_for_result,
+        route: cut.route,
         applied: cut.applied,
         observed: cut.observed,
         observation: cut.value,

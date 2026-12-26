@@ -21,8 +21,22 @@ fn checked_clock(clock:&dyn TrustedReadClock)->Result<InstantValue,ReadFailure>{
  let now=clock.now().map_err(|_|ReadFailure::Unavailable)?;
  if now.validate().is_err()||now.nano%1000!=0{return Err(ReadFailure::Unavailable)}Ok(now)
 }
+fn checked_at(deadline:ReadDeadline,clock:&dyn TrustedReadClock,observed:Option<InstantValue>)->Result<InstantValue,ReadFailure>{
+ let wall=checked_clock(clock)?;
+ match deadline.check(wall,observed){Ok(())=>Ok(wall),Err(DeadlineFailure::Exceeded)=>Err(ReadFailure::DeadlineExceeded),Err(DeadlineFailure::ClockRegressed)=>Err(ReadFailure::Unavailable)}
+}
 pub(super) fn deadline_check(deadline:ReadDeadline,clock:&dyn TrustedReadClock,observed:Option<InstantValue>)->Result<(),ReadFailure>{
- match deadline.check(checked_clock(clock)?,observed){Ok(())=>Ok(()),Err(DeadlineFailure::Exceeded)=>Err(ReadFailure::DeadlineExceeded),Err(DeadlineFailure::ClockRegressed)=>Err(ReadFailure::Unavailable)}
+ checked_at(deadline,clock,observed).map(|_|())
+}
+/// A read can finish after the last ReadIndex observation. Check both
+/// bounds at one trusted instant before returning a Coordinator result.
+pub(super) fn check_publication(
+    deadline: ReadDeadline, clock: &dyn TrustedReadClock, observed: InstantValue, expires: InstantValue,
+) -> Result<(), ReadFailure> {
+    if checked_at(deadline, clock, Some(observed))? >= expires {
+        return Err(ReadFailure::PermissionDenied);
+    }
+    Ok(())
 }
 pub(super) struct PinnedResult<T>{pub(super) value:T,pub(super) applied:PersistedLogId,pub(super) observed:InstantValue}
 /// Generic only within the state owner; no remote arbitrary read API.

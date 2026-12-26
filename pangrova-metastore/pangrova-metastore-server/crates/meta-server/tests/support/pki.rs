@@ -288,22 +288,32 @@ pub fn issue_cert(dir: &Path, name: &str) -> [u8; 32] {
 /// Generate the test operator Ed25519 key. Writes DER PKCS#8 `operator.key`
 /// and raw public key `operator.pub`, returning the raw public key.
 pub fn operator_key(dir: &Path) -> [u8; 32] {
+    let public = signer_key(dir, "operator");
+    write_private(&dir.join("operator.pub"), &public);
+    public
+}
+
+/// Give each authority its own key, independent from the TLS identities.
+pub fn signer_key(dir: &Path, name: &str) -> [u8; 32] {
     let pkcs8 = Ed25519KeyPair::generate_pkcs8v1(&SystemRandom::new())
         .unwrap()
         .as_ref()
         .to_vec();
     let pair = Ed25519KeyPair::from_pkcs8(&pkcs8).unwrap();
     let public: [u8; 32] = pair.public_key().as_ref().try_into().unwrap();
-    write_private(&dir.join("operator.key"), &pkcs8);
-    write_private(&dir.join("operator.pub"), &public);
+    write_private(&dir.join(format!("{name}.key")), &pkcs8);
     public
 }
 
 /// Sign bytes with the directory's operator Ed25519 key.
 pub fn sign_operator(dir: &Path, body: &[u8]) -> Vec<u8> {
-    let pkcs8 = fs::read(dir.join("operator.key")).unwrap();
+    sign_ed25519(dir, "operator", body).to_vec()
+}
+
+pub fn sign_ed25519(dir: &Path, name: &str, body: &[u8]) -> [u8; 64] {
+    let pkcs8 = fs::read(dir.join(format!("{name}.key"))).unwrap();
     let pair = Ed25519KeyPair::from_pkcs8(&pkcs8).unwrap();
-    pair.sign(body).as_ref().to_vec()
+    pair.sign(body).as_ref().try_into().unwrap()
 }
 
 /// Write `manifest.body`, `manifest.sig` and the signed `manifest.signed`

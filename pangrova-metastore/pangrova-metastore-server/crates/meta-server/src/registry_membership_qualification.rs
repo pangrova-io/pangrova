@@ -34,7 +34,7 @@ use meta_protocol::{
         TaskWindowIntent, TaskWindowOutcome, TaskWindowOwnerFence, TaskWindowScopeFence,
         TaskWindowSinkContract,
     },
-    source_acl_model::{AclCell, TenantAuthority},
+    source_acl_model::{AclCell, DirectRoleAssignments, GrantChildren, OriginalGrant, RoleGrants, TenantAuthority, TenantMembership},
     source_bootstrap_import::{
         SourceBootstrapAction, SourceBootstrapCell, SourceBootstrapImportPage,
     },
@@ -60,16 +60,17 @@ use meta_protocol::{
 use meta_raft::state_machine::{
     read_deadline::ReadDeadline, TrustedReadClock,
 };
-use rustls::pki_types::{CertificateDer, pem::PemObject};
+#[path = "../tests/support/pki.rs"]
+mod pki;
+use pki::{issue_cert as cert, sign_ed25519, signer_key};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
     net::{SocketAddr, TcpListener as StdListener},
     path::{Path, PathBuf},
-    process::Command,
     sync::{
-        atomic::{AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicI64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -86,7 +87,6 @@ const CLUSTER: &[u8] = b"registry-membership-qualification";
 const GROUP: &[u8] = b"root";
 const FEATURES: u64 = 1 | 2 | 4 | 8 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048;
 const DOMAIN: &str = "00000000-0000-0000-0000-000000000001";
-static SIGN_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 struct Fixture(PathBuf);
 impl Drop for Fixture {
@@ -105,133 +105,8 @@ fn private(path: &Path) {
     b.create(path).unwrap();
 }
 
-fn private_file(path: &Path, bytes: &[u8]) {
-    use std::io::Write;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path).unwrap().write_all(bytes).unwrap();
-}
-
-fn openssl(root: &Path, args: &[&str]) {
-    let result = Command::new("openssl")
-        .current_dir(root)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "test-only openssl: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-}
-
-fn cert(root: &Path, name: &str) -> [u8; 32] {
-    let key = format!("{name}.key");
-    let csr = format!("{name}.csr");
-    let pem = format!("{name}.pem");
-    openssl(
-        root,
-        &[
-            "req",
-            "-new",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:P-256",
-            "-nodes",
-            "-subj",
-            "/CN=127.0.0.1",
-            "-keyout",
-            &key,
-            "-out",
-            &csr,
-        ],
-    );
-    openssl(
-        root,
-        &[
-            "x509",
-            "-req",
-            "-in",
-            &csr,
-            "-CA",
-            "ca.pem",
-            "-CAkey",
-            "ca.key",
-            "-CAcreateserial",
-            "-days",
-            "1",
-            "-extfile",
-            "leaf.ext",
-            "-out",
-            &pem,
-        ],
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(root.join(&key), fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    pem_leaf(&root.join(pem))
-}
-
-fn pem_leaf(path: &Path) -> [u8; 32] {
-    let raw = fs::read(path).unwrap();
-    let leaf = CertificateDer::pem_slice_iter(&raw).next().unwrap().unwrap();
-    Sha256::digest(leaf.as_ref()).into()
-}
-
 fn hex(values: &[u8]) -> String {
     values.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn ed25519_public(root: &Path, name: &str) -> [u8; 32] {
-    let key = format!("{name}.key");
-    let der = format!("{name}.pub.der");
-    openssl(
-        root,
-        &["genpkey", "-algorithm", "ED25519", "-out", &key],
-    );
-    openssl(
-        root,
-        &["pkey", "-in", &key, "-pubout", "-outform", "DER", "-out", &der],
-    );
-    let raw = fs::read(root.join(&der)).unwrap();
-    let prefix = [
-        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-    ];
-    raw.strip_prefix(&prefix).unwrap().try_into().unwrap()
-}
-
-fn sign_ed25519(root: &Path, key_name: &str, body: &[u8]) -> [u8; 64] {
-    let id = SIGN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let input = format!("sign-{id}.bin");
-    let output = format!("sign-{id}.sig");
-    private_file(&root.join(&input), body);
-    let key = format!("{key_name}.key");
-    openssl(
-        root,
-        &[
-            "pkeyutl",
-            "-sign",
-            "-rawin",
-            "-inkey",
-            &key,
-            "-in",
-            &input,
-            "-out",
-            &output,
-        ],
-    );
-    let sig = fs::read(root.join(&output)).unwrap();
-    let _ = fs::remove_file(root.join(&input));
-    let _ = fs::remove_file(root.join(&output));
-    sig.try_into().unwrap()
 }
 
 struct AdvancingClock {
@@ -976,30 +851,7 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
     private(&path);
     let root = Fixture(fs::canonicalize(path).unwrap());
     let dir = &root.0;
-    openssl(
-        dir,
-        &[
-            "req",
-            "-x509",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:P-256",
-            "-nodes",
-            "-subj",
-            "/CN=Pangrova Registry Qualification Root",
-            "-keyout",
-            "ca.key",
-            "-out",
-            "ca.pem",
-            "-days",
-            "1",
-        ],
-    );
-    private_file(
-        &dir.join("leaf.ext"),
-        b"subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth\nbasicConstraints=CA:FALSE\n",
-    );
+    pki::write_ca(dir);
     let admin_leaf = cert(dir, "admin");
     let peer_leaf = cert(dir, "peer-0");
     let _user_leaf = cert(dir, "user-0");
@@ -1016,11 +868,11 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
     let addrs = reserve_addrs(3);
     let (peer_addr, user_addr, provider_addr) = (addrs[0], addrs[1], addrs[2]);
 
-    let operator_pub = ed25519_public(dir, "operator");
+    let operator_pub = signer_key(dir, "operator");
     let operator_key_sha: [u8; 32] = Sha256::digest(operator_pub).into();
-    let source_pub = ed25519_public(dir, "source-signer");
-    let catalog_pub = ed25519_public(dir, "catalog-signer");
-    let journal_pub = ed25519_public(dir, "journal-signer");
+    let source_pub = signer_key(dir, "source-signer");
+    let catalog_pub = signer_key(dir, "catalog-signer");
+    let journal_pub = signer_key(dir, "journal-signer");
     let crypto = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let advancing = Arc::new(AdvancingClock::new(SystemReadClock::default().now().unwrap()));
     let clock: Arc<dyn TrustedReadClock> = advancing.clone();
@@ -1479,8 +1331,7 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
         SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),
         WORKER_REGISTRY_SCOPE.to_vec(),
     ];
-    // Build the exact minimal canonical source (ACL revision + tenant + empty
-    // SQL tenant roster) and its signed bootstrap page.
+    // Sign a real tenant, membership, direct role and exact storage-profile grant.
     let mut source_rows = vec![
         SourceBootstrapCell::Acl(AclCell::AuthorizationRevision(1)),
         SourceBootstrapCell::Acl(AclCell::Tenant(TenantAuthority {
@@ -1488,6 +1339,25 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
             active: true,
             allowed_catalogs: vec![],
             allowed_schemas: vec![],
+        })),
+        SourceBootstrapCell::Acl(AclCell::Membership(TenantMembership {
+            tenant: "tenant-a".into(), principal: "alice".into(), role: "MEMBER".into(),
+        })),
+        SourceBootstrapCell::Acl(AclCell::DirectRoles(DirectRoleAssignments {
+            principal: "alice".into(), roles: vec!["reader".into()],
+        })),
+        SourceBootstrapCell::Acl(AclCell::RoleGrants(RoleGrants {
+            role: "reader".into(),
+            grants: vec![OriginalGrant {
+                id: 1, privilege: "VIEW_STORAGE_PROFILE".into(), object_type: "STORAGE_PROFILE".into(),
+                catalog: Some("media".into()), schema: None, table: None, column: None,
+                with_grant_option: false, cascade_revoke: false, granted_by: Some("admin".into()),
+                granted_at: base_now, parent_grant_id: None,
+            }],
+        })),
+        // Imported grants require a complete child index, including leaves.
+        SourceBootstrapCell::Acl(AclCell::GrantChildren(GrantChildren {
+            parent: 1, children: vec![],
         })),
         SourceBootstrapCell::Session(SqlSessionCell::TenantRoster(
             SqlTenantRoster::empty("tenant-a").unwrap(),
@@ -2069,6 +1939,8 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
 
     // Worker Register -> MarkReady (wrong revision/digest first) -> Renew.
     let w_deadline = || shift(clock.now().unwrap(), 20);
+    // A valid enrollment with no current member does not grant metadata reads.
+    metadata_reads::denied(&coord2_channel, &source_route, w_deadline()).await;
     let receipt = worker_mutate(
         &mut worker_a1_client,
         true,
@@ -2594,6 +2466,7 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
         .await,
     );
     assert_eq!(drained.lifecycle, 3);
+    metadata_reads::denied(&coord1_channel, &source_route, w_deadline()).await;
     let (action, wire_action) = coord_retire(fence1.clone());
     let retired = coord_receipt(
         coord_mutate(
@@ -2776,6 +2649,7 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
         .await,
     );
     assert_eq!(tampered, 8); // BASELINE_SUPERSEDED
+    metadata_reads::denied(&coord2_channel, &source_route, w_deadline()).await;
     let (action, wire_action) = coord_mark_ready(
         fence2.clone(),
         baseline_rust,
@@ -2812,6 +2686,9 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
         .await,
     );
     assert_eq!(ready_renew.lifecycle, 2);
+    metadata_reads::ready(&coord2_channel, &source_route, w_deadline(), &ready_renew).await;
+    metadata_reads::denied(&coord1_channel, &source_route, w_deadline()).await;
+    metadata_reads::denied(&worker_c_channel, &source_route, w_deadline()).await;
 
     // Real generated Worker Registry List/Get/Watch on the same listener,
     // authenticated by the current Ready Coordinator mTLS leaf.
@@ -4128,6 +4005,7 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
         .await
         .expect("restart production user listener");
     let restarted_channel = channel(dir, user_addr, "coord-3").await;
+    metadata_reads::ready(&restarted_channel, &source_route, w_deadline(), &ready3).await;
     let mut task_client_restarted = TaskWindowClient::new(restarted_channel.clone());
     let after_restart = live_window_read(&mut task_client_restarted, &execution_route_live, &after_change)
         .await
@@ -4153,11 +4031,22 @@ async fn actual_user_listener_worker_registry_and_coordinator_membership_inner()
         other => panic!("restarted TaskWindow resolve failed: {other:?}"),
     }
     drop(task_client_restarted);
+    // Keep the transport, enrollment and SQL principal unchanged. The
+    // selected member lease alone must shorten, then end, read authority.
+    let lease_end = from_wire_time(ready3.expires_at.as_ref().unwrap());
+    let expires_in = lease_end.epoch_second - base_now.epoch_second;
+    assert!(expires_in > advancing.offset.load(Ordering::Acquire) + 2);
+    advancing.offset.store(expires_in - 2, Ordering::Release);
+    metadata_reads::ready(&restarted_channel, &source_route, w_deadline(), &ready3).await;
+    advancing.offset.store(expires_in + 1, Ordering::Release);
+    metadata_reads::denied(&restarted_channel, &source_route, w_deadline()).await;
     drop(restarted_channel);
     let _ = provider_stop.send(());
     let _ = tokio::time::timeout(Duration::from_secs(5), provider_task).await;
     serving2.shutdown().await.unwrap();
 }
+
+mod metadata_reads;
 
 type RootClient = wire::root_recovery_control_service_client::RootRecoveryControlServiceClient<Channel>;
 type SourceClient = wire::source_bootstrap_service_client::SourceBootstrapServiceClient<Channel>;

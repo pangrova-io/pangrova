@@ -147,6 +147,39 @@ pub(super) async fn authorize(root:&ActualRaft,registry:&ActualRaft,target:MetaS
 pub(super) async fn authorize_live(root:&ActualRaft,registry:&ActualRaft,target:MetaScopeRoute,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)->Result<VerifiedActorContext,ReadFailure>{
  authorize_with_floor(root,registry,target,certificate,deadline,clock,true).await
 }
+pub(super) struct CoordinatorLease {
+    fence: CoordinatorFence,
+    member_revision: u64,
+    credential_revision: u64,
+    pub(super) expires_at: InstantValue,
+}
+
+/// The caller has checked the exact registry route, clock and applied boundary.
+/// Read its credential and member together. Root enrollment alone never proves
+/// that a process completed registration or still owns its current lease.
+pub(super) fn coordinator_lease(
+    inner: &Inner, view: &ReadView<'_>, selected: &Selected, applied: PersistedLogId,
+    observed: InstantValue, enrollment: &RootActorEnrollment, enrollment_revision: u64,
+    registry: &MetaScopeRoute, target: &MetaScopeRoute, purpose: CoordinatorPurpose,
+) -> io::Result<Result<CoordinatorLease, ReadFailure>> {
+  let certificate=enrollment.certificate_sha256;
+  let Some(credential_raw)=view.read(Family::Auxiliary,&coordinator_model::credential_key(selected.generation,certificate).map_err(err)?).map_err(err)?else{return Ok(Err(ReadFailure::PermissionDenied))};
+  let(credential_revision,credential)=CoordinatorCredentialIndex::decode(&credential_raw).map_err(|e|{inner.db.quarantine();err(e)})?;
+  if credential_revision>applied.index||credential.certificate_sha256!=certificate{return inner.corrupt("credential key/revision mismatch")}
+  if credential.retired{return Ok(Err(ReadFailure::PermissionDenied))}
+  let Some(member_raw)=view.read(Family::State,&coordinator_model::member_key(selected.generation,&credential.fence.identity.coordinator_id).map_err(err)?).map_err(err)?else{return inner.corrupt("current credential missing member")};
+  let(member_revision,cell)=CoordinatorMembershipCell::decode(&member_raw).map_err(|e|{inner.db.quarantine();err(e)})?;
+  if member_revision>applied.index||cell.member.fence!=credential.fence{return inner.corrupt("credential member identity/revision mismatch")}
+  let Some(clock_raw)=view.read(Family::State,&state_model::clock_key(selected.generation,COORDINATOR_REGISTRY_SCOPE).map_err(err)?).map_err(err)?else{return inner.corrupt("registry missing clock floor")};
+  let(_,floor)=state_model::decode_clock(&clock_raw).map_err(err)?;
+  if cell.require_clock_floor(floor).is_err(){return inner.corrupt("registry member beyond clock floor")}
+  if cell.enrollment.enrollment_revision!=enrollment_revision||cell.member.fence.identity.coordinator_id!=enrollment.logical_id||cell.member.fence.identity.incarnation!=enrollment.process_incarnation{return Ok(Err(ReadFailure::PermissionDenied))}
+  if credential.require_current(&cell,registry,certificate).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
+  let actor=VerifiedCoordinatorActor{fence:credential.fence.clone(),membership_route:registry.clone(),authorized_route:target.clone()};
+  if coordinator_model::check_actor(&cell.member,&actor,registry,target,observed,purpose,None).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
+  Ok(Ok(CoordinatorLease{fence:actor.fence,member_revision,credential_revision,expires_at:cell.member.expires_at}))
+}
+
 async fn authorize_with_floor(root:&ActualRaft,registry:&ActualRaft,target:MetaScopeRoute,certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>,ordinary:bool)->Result<VerifiedActorContext,ReadFailure>{
  if certificate==[0;32]{return Err(ReadFailure::PermissionDenied)}
  let root_cut=with_verified_view(root,deadline,clock.clone(),move|inner,view,selected,cluster,group,applied,observed|{
@@ -181,24 +214,11 @@ async fn authorize_with_floor(root:&ActualRaft,registry:&ActualRaft,target:MetaS
   if observed<root_cut.observed{return Ok(Err(ReadFailure::Unavailable))}
   if let Err(e)=exact_membership(selected,&lookup.registry_group,cluster,group,applied){return Ok(Err(e))}
   if let Err(e)=exact_scope(inner,view,selected,cluster,group,applied,observed,&lookup.registry)?{return Ok(Err(e))}
-  let Some(credential_raw)=view.read(Family::Auxiliary,&coordinator_model::credential_key(selected.generation,certificate).map_err(err)?).map_err(err)?else{return Ok(Err(ReadFailure::PermissionDenied))};
-  let(credential_revision,credential)=CoordinatorCredentialIndex::decode(&credential_raw).map_err(|e|{inner.db.quarantine();err(e)})?;
-  if credential_revision>applied.index||credential.certificate_sha256!=certificate{return inner.corrupt("credential key/revision mismatch")}
-  if credential.retired{return Ok(Err(ReadFailure::PermissionDenied))}
-  let Some(member_raw)=view.read(Family::State,&coordinator_model::member_key(selected.generation,&credential.fence.identity.coordinator_id).map_err(err)?).map_err(err)?else{return inner.corrupt("current credential missing member")};
-  let(member_revision,cell)=CoordinatorMembershipCell::decode(&member_raw).map_err(|e|{inner.db.quarantine();err(e)})?;
-  if member_revision>applied.index||cell.member.fence!=credential.fence{return inner.corrupt("credential member identity/revision mismatch")}
-  let Some(clock_raw)=view.read(Family::State,&state_model::clock_key(selected.generation,COORDINATOR_REGISTRY_SCOPE).map_err(err)?).map_err(err)?else{return inner.corrupt("registry missing clock floor")};
-  let(_,floor)=state_model::decode_clock(&clock_raw).map_err(err)?;
-  if cell.require_clock_floor(floor).is_err(){return inner.corrupt("registry member beyond clock floor")}
-  if cell.enrollment.enrollment_revision!=lookup.enrollment_revision||cell.member.fence.identity.coordinator_id!=lookup.enrollment.logical_id||cell.member.fence.identity.incarnation!=lookup.enrollment.process_incarnation{return Ok(Err(ReadFailure::PermissionDenied))}
-  if credential.require_current(&cell,&lookup.registry,certificate).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
-  let actor=VerifiedCoordinatorActor{fence:credential.fence.clone(),membership_route:lookup.registry.clone(),authorized_route:lookup.target.clone()};
-  if coordinator_model::check_actor(&cell.member,&actor,&lookup.registry,&lookup.target,observed,CoordinatorPurpose::ExistingExecutionRead,None).is_err(){return Ok(Err(ReadFailure::PermissionDenied))}
-  Ok(Ok((actor.fence,member_revision,credential_revision,cell.member.expires_at)))
+  coordinator_lease(inner,view,selected,applied,observed,&lookup.enrollment,lookup.enrollment_revision,
+   &lookup.registry,&lookup.target,CoordinatorPurpose::ExistingExecutionRead)
  }).await?;
  if ordinary&&cut.ordinary_floor.is_none_or(|(_,until)|member.observed>=until){return Err(ReadFailure::Unavailable)}
- Ok(VerifiedActorContext{certificate,fence:member.value.0,member_revision:member.value.1,credential_revision:member.value.2,member_expires_at:member.value.3,cut,root_applied:root_cut.applied,registry_applied:member.applied,observed:member.observed})
+ Ok(VerifiedActorContext{certificate,fence:member.value.fence,member_revision:member.value.member_revision,credential_revision:member.value.credential_revision,member_expires_at:member.value.expires_at,cut,root_applied:root_cut.applied,registry_applied:member.applied,observed:member.observed})
 }
 
 /// Reads only the original internal current ExecutionAnchor operation. Root,

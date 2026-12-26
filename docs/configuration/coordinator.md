@@ -187,8 +187,9 @@ MetaServer independently verifies the canonical bytes, current source head,
 catalog, ACL, admission, subject, execution anchor, Worker qualification and
 frame provider policy, then persists the original task plan, logical/request
 frames, issued partition and task records through the original SourceAuthority
-task command. An exact duplicate returns the original receipt without mutation;
-conflicting existing records, stale or mismatched owner/Worker/control epoch,
+task command. An exact duplicate returns the original receipt without mutation
+only after rechecking the current owner, Worker and intent. This applies to both
+hot and archived receipts. Conflicting records, stale or mismatched owner/Worker/control epoch,
 unavailable/denied responses, missing provider route, read/other write shapes
 and failed frame readback all fail closed before dispatch. No legacy path,
 synthetic record or fallback provider is used.

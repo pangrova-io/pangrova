@@ -16,31 +16,13 @@ use meta_protocol::{
 use meta_storage::{Family, ReadView, ScanStart, StateFamily};
 use super::{
     StateMachine, apply_core::Inner,
-    authority_read::{self, VerifiedActorContext},
+    authority_read,
     current_anchor_read::{with_verified_view, deadline_check, ReadFailure, TrustedReadClock},
     execution_owner_read, read_deadline::ReadDeadline,
 };
 use crate::codec::MetaConfig;
 type ActualRaft = openraft::Raft<MetaConfig, StateMachine>;
 fn err(error: impl std::fmt::Display) -> io::Error { io::Error::other(error.to_string()) }
-fn require_route(route: &MetaScopeRoute) -> Result<(), ReadFailure> {
-    if route.scope_id != EXECUTION_OWNER_SCOPE || route.validate().is_err() {
-        Err(ReadFailure::StaleRoute)
-    } else {
-        Ok(())
-    }
-}
-async fn authorization(
-    root: &ActualRaft, route: &MetaScopeRoute, certificate: [u8; 32],
-    deadline: ReadDeadline, clock: Arc<dyn TrustedReadClock>,
-) -> Result<VerifiedActorContext, ReadFailure> {
-    require_route(route)?;
-    let value = authority_read::authorize(root, root, route.clone(), certificate, deadline, clock).await?;
-    if value.cut.root.group_id != route.group_id || value.cut.registry.group_id != route.group_id {
-        return Err(ReadFailure::StaleRoute);
-    }
-    Ok(value)
-}
 fn selected_archive(
     inner: &Inner, view: &ReadView<'_>, g: u64, applied: PersistedLogId, route: &MetaScopeRoute,
 ) -> io::Result<(u64, ArchiveRoot, ArchiveLimits)> {
@@ -96,7 +78,7 @@ pub(crate) async fn resolve(
     root: &ActualRaft, route: MetaScopeRoute, intent: TaskWindowIntent, digest: [u8; 32],
     certificate: [u8; 32], deadline: ReadDeadline, clock: Arc<dyn TrustedReadClock>,
 ) -> Result<TaskWindowOperationStatus, ReadFailure> {
-    let before = authorization(root, &route, certificate, deadline, clock.clone()).await?;
+    let before = execution_owner_read::authorization(root, &route, certificate, deadline, clock.clone()).await?;
     if before.fence != intent.owner || intent.digest().map_err(|_| ReadFailure::PermissionDenied)? != digest {
         return Err(ReadFailure::PermissionDenied);
     }
@@ -125,11 +107,7 @@ pub(crate) async fn resolve(
         }
         Ok(Ok(TaskWindowOperationStatus::Receipt(receipt)))
     }).await?;
-    let after = authorization(root, &route, certificate, deadline, clock.clone()).await?;
-    if !execution_owner_read::same(&before, &after) || after.observed < cut.observed {
-        return Err(ReadFailure::Unavailable);
-    }
-    deadline_check(deadline, clock.as_ref(), Some(after.observed))?;
+    execution_owner_read::finish(root, &route, certificate, &before, cut.observed, deadline, clock).await?;
     Ok(cut.value)
 }
 fn load_slots(
@@ -162,9 +140,9 @@ pub(crate) async fn read(
     root: &ActualRaft, route: MetaScopeRoute, identity: TaskWindowIdentity, certificate: [u8; 32],
     deadline: ReadDeadline, clock: Arc<dyn TrustedReadClock>,
 ) -> Result<Option<(TaskWindowSnapshot, PersistedLogId, InstantValue)>, ReadFailure> {
-    require_route(&route)?;
+    execution_owner_read::require_route(&route)?;
     identity.validate().map_err(|_| ReadFailure::PermissionDenied)?;
-    let before = authorization(root, &route, certificate, deadline, clock.clone()).await?;
+    let before = execution_owner_read::authorization(root, &route, certificate, deadline, clock.clone()).await?;
     let route_copy = route.clone();
     let context = before.clone();
     let cut = with_verified_view(root, deadline, clock.clone(), move |inner, view, selected, cluster, group, applied, observed| {
@@ -182,10 +160,6 @@ pub(crate) async fn read(
         snapshot.validate().map_err(err)?;
         Ok(Ok(Some((snapshot, applied, observed))))
     }).await?;
-    let after = authorization(root, &route, certificate, deadline, clock.clone()).await?;
-    if !execution_owner_read::same(&before, &after) || after.observed < cut.observed {
-        return Err(ReadFailure::Unavailable);
-    }
-    deadline_check(deadline, clock.as_ref(), Some(after.observed))?;
+    execution_owner_read::finish(root, &route, certificate, &before, cut.observed, deadline, clock).await?;
     Ok(cut.value)
 }
