@@ -29,6 +29,8 @@ class ObserveSchemaMutationRequest;
 class ObserveSchemaMutationResult;
 class ObserveRowDeletionRequest;
 class ObserveRowDeletionResult;
+class LanceBlobExtentProofRequest;
+class LanceBlobExtentProofResult;
 class LanceBlobPlanRequest;
 class LanceBlobPlanResult;
 class LanceBlobReadRequest;
