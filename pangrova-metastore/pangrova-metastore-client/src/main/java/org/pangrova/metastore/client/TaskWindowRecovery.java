@@ -69,10 +69,26 @@ public final class TaskWindowRecovery {
 
     /** Prepare one initial window mutation. Replacement always requires a fresh reservation read. */
     public Operation begin(TaskWindowMutationRequest draft) {
+        var copy = unsigned(draft);
+        require(copy.hasOpen() || copy.hasReserve(), "Expected an Open or Reserve");
+        return operation(copy);
+    }
+
+    /** Record the exact reserved attempt before sending any task bytes to its bound Worker. */
+    public Operation dispatch(TaskWindowMutationRequest draft) {
+        var copy = unsigned(draft);
+        require(copy.hasDispatch(), "Expected a Dispatch");
+        return operation(copy);
+    }
+
+    private static TaskWindowMutationRequest unsigned(TaskWindowMutationRequest draft) {
         requireSize(draft);
         var copy = MetaWireCodec.snapshot(draft, TaskWindowMutationRequest.parser());
-        require((copy.hasOpen() || copy.hasReserve()) && copy.getIntentSha256().isEmpty(),
-                "Expected an unsigned Open or Reserve");
+        require(copy.getIntentSha256().isEmpty(), "Expected an unsigned task window operation");
+        return copy;
+    }
+
+    private Operation operation(TaskWindowMutationRequest copy) {
         var workflow = MetaCallDeadline.start(MetaWireCodec.decodeInstant(copy.getAbsoluteDeadline()), CAP);
         var original = copy.toBuilder().setIntentSha256(digest(copy)).build();
         requireSize(original);

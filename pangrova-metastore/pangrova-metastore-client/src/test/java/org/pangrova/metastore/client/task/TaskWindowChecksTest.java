@@ -6,6 +6,8 @@ import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
 import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.TaskWindowDispatchAction;
+import org.pangrova.protocol.meta.v1.TaskWindowDispatchedOutcome;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationReceipt;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
 import org.pangrova.protocol.meta.v1.TaskWindowOpenAction;
@@ -151,6 +153,53 @@ final class TaskWindowChecksTest {
         reject(request, result, b -> b.setCoverageBitmap(bigEndian(-1)).setConfirmedFrontier(64));
         reject(request, result, b -> b.setCreditsUsed(TaskWindowChecks.MAX_CREDITS + 1));
         reject(request, result, b -> b.setSlotsReserved(65));
+    }
+
+    private static TaskWindowMutationRequest dispatch(int slot) {
+        return original("dispatch").setDispatch(TaskWindowDispatchAction.newBuilder()
+                .setOwnerFence(FENCE).setSlotIndex(slot).setAttemptNumber(2).setAttemptId(ATTEMPT)
+                .setWorkerIncarnationSha256(OTHER).setTaskId("task").setPlanRosterSha256(DIGEST)
+                .setRequestChecksum(text("r".repeat(32)))).build();
+    }
+
+    private static TaskWindowMutationReceipt.Builder dispatched(TaskWindowMutationRequest request) {
+        return receipt(request).setDispatched(TaskWindowDispatchedOutcome.newBuilder()
+                .setOwnerFence(FENCE).setSlotIndex(request.getDispatch().getSlotIndex()).setAttemptNumber(2)
+                .setAttemptId(ATTEMPT).setWorkerIncarnationSha256(OTHER).setTaskId("task")
+                .setPlanRosterSha256(DIGEST).setRequestChecksum(text("r".repeat(32))));
+    }
+
+    @Test
+    void dispatchBindsTheCurrentAttemptWorkerAndExactTaskBytes() {
+        var request = dispatch(0);
+        var result = dispatched(request).setSlotsReserved(1).setCreditsUsed(4).build();
+        requireReceipt(request, result);
+        reject(request, result, b -> b.getDispatchedBuilder().setOwnerFence(FENCE.toBuilder().setFencingToken(9)));
+        reject(request, result, b -> b.getDispatchedBuilder().clearSlotIndex());
+        reject(request, result, b -> b.getDispatchedBuilder().setSlotIndex(1));
+        reject(request, result, b -> b.getDispatchedBuilder().setAttemptNumber(1));
+        reject(request, result, b -> b.getDispatchedBuilder().setAttemptId(text("x".repeat(16))));
+        reject(request, result, b -> b.getDispatchedBuilder().setWorkerIncarnationSha256(DIGEST));
+        reject(request, result, b -> b.getDispatchedBuilder().setTaskId("another"));
+        reject(request, result, b -> b.getDispatchedBuilder().setPlanRosterSha256(OTHER));
+        reject(request, result, b -> b.getDispatchedBuilder().setRequestChecksum(OTHER));
+        reject(request, result, b -> b.setReserved(reservation(0)));
+        reject(request, result, b -> b.setCreditsUsed(0));
+        reject(request, result, b -> b.setSlotsReserved(0));
+        reject(request, result, b -> b.setCoverageBitmap(bigEndian(2)));
+    }
+
+    @Test
+    void dispatchCanOverlapAnotherFinishedSlotButCannotSupplyItsOwnCompletion() {
+        var request = dispatch(63);
+        var result = dispatched(request).setSlotsReserved(2).setCreditsUsed(1)
+                .setCoverageBitmap(bigEndian(Long.MIN_VALUE | 1)).setConfirmedFrontier(1).build();
+        requireReceipt(request, result);
+        reject(request, result, b -> b.setCoverageBitmap(bigEndian(Long.MIN_VALUE)).setConfirmedFrontier(0));
+        reject(request, result, b -> b.setConfirmedFrontier(2));
+        reject(request, result, b -> b.setCoverageBitmap(bigEndian(-1)).setConfirmedFrontier(64));
+        reject(request, result, b -> b.setReleased(true));
+        reject(request, result, b -> b.setState(TaskWindowState.TASK_WINDOW_STATE_COMPLETE));
     }
 
     @Test

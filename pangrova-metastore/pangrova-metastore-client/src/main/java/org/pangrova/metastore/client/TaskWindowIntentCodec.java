@@ -5,7 +5,9 @@ import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.metastore.client.task.TaskWindowChecks;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.TaskWindowDispatchAction;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
+import org.pangrova.protocol.meta.v1.TaskWindowOwnerFence;
 import org.pangrova.protocol.meta.v1.TaskWindowReplaceAction;
 import org.pangrova.protocol.meta.v1.TaskWindowReserveAction;
 import org.pangrova.protocol.meta.v1.TaskWindowSinkContract;
@@ -30,13 +32,6 @@ final class TaskWindowIntentCodec {
         AnchorIdentity.requireOrdinaryExecution(input.getExecutionId());
         var deadline = MetaWireCodec.decodeInstant(input.getAbsoluteDeadline());
         ExecutionOwnerIntentCodec.requireMicros(deadline);
-        var fence = switch (input.getActionCase()) {
-            case OPEN -> input.getOpen().getOwnerFence();
-            case RESERVE -> input.getReserve().getOwnerFence();
-            case REPLACE -> input.getReplace().getOwnerFence();
-            default -> throw new IllegalArgumentException("Unsupported task window action");
-        };
-        TaskWindowChecks.requireOwner(input, fence);
         var body = new ByteArrayOutputStream();
         try (var out = new DataOutputStream(body)) {
             out.writeBytes("PANGROVA-META-TASK-WINDOW-INTENT-V1\0");
@@ -47,21 +42,39 @@ final class TaskWindowIntentCodec {
             CoordinatorMembershipIntentCodec.fence(out, owner);
             out.writeLong(deadline.getEpochSecond());
             out.writeInt(deadline.getNano());
-            out.writeByte(input.hasOpen() ? 1 : input.hasReserve() ? 2 : 6);
-            frame(out, fence.getExecutionIdBytes());
-            frame(out, fence.getOwnerIdBytes());
-            frame(out, fence.getOwnerIncarnationBytes());
-            out.writeLong(fence.getFencingToken());
             switch (input.getActionCase()) {
-                case OPEN -> open(out, input);
-                case RESERVE -> reserve(out, input.getReserve());
-                case REPLACE -> replace(out, input.getReplace());
+                case OPEN -> {
+                    owner(out, input, 1, input.getOpen().getOwnerFence());
+                    open(out, input);
+                }
+                case RESERVE -> {
+                    owner(out, input, 2, input.getReserve().getOwnerFence());
+                    reserve(out, input.getReserve());
+                }
+                case DISPATCH -> {
+                    owner(out, input, 3, input.getDispatch().getOwnerFence());
+                    dispatch(out, input.getDispatch());
+                }
+                case REPLACE -> {
+                    owner(out, input, 6, input.getReplace().getOwnerFence());
+                    replace(out, input.getReplace());
+                }
                 default -> throw new IllegalArgumentException("Unsupported task window action");
             }
             return WorkerRegistryIntentCodec.sha256(ByteString.copyFrom(body.toByteArray()));
         } catch (IOException impossible) {
             throw new AssertionError(impossible);
         }
+    }
+
+    private static void owner(DataOutputStream out, TaskWindowMutationRequest input, int tag,
+            TaskWindowOwnerFence fence) throws IOException {
+        TaskWindowChecks.requireOwner(input, fence);
+        out.writeByte(tag);
+        frame(out, fence.getExecutionIdBytes());
+        frame(out, fence.getOwnerIdBytes());
+        frame(out, fence.getOwnerIncarnationBytes());
+        out.writeLong(fence.getFencingToken());
     }
 
     private static void open(DataOutputStream out, TaskWindowMutationRequest input) throws IOException {
@@ -96,13 +109,12 @@ final class TaskWindowIntentCodec {
     }
 
     private static void reserve(DataOutputStream out, TaskWindowReserveAction action) throws IOException {
-        String task = action.getTaskId();
         require(action.hasSlotIndex() && action.getSlotIndex() >= 0 && action.getSlotIndex() < 64
                 && action.getCreditCost() > 0 && action.getCreditCost() <= TaskWindowChecks.MAX_CREDITS
                 && TaskWindowChecks.validAttemptId(action.getAttemptId())
                 && TaskWindowChecks.validDigest(action.getRosterEntrySha256())
                 && action.getSink() == TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_EXTERNAL_WRITES
-                && !task.isBlank() && task.indexOf(0) < 0 && task.codePointCount(0, task.length()) <= 256,
+                && validTask(action.getTaskId()),
                 "Invalid external write reservation");
         out.writeInt(action.getSlotIndex());
         frame(out, action.getTaskIdBytes());
@@ -110,6 +122,26 @@ final class TaskWindowIntentCodec {
         action.getRosterEntrySha256().writeTo(out);
         out.writeLong(action.getCreditCost());
         action.getAttemptId().writeTo(out);
+    }
+
+    private static boolean validTask(String task) {
+        return !task.isBlank() && task.indexOf(0) < 0 && task.codePointCount(0, task.length()) <= 256;
+    }
+
+    private static void dispatch(DataOutputStream out, TaskWindowDispatchAction action) throws IOException {
+        require(action.hasSlotIndex() && action.getSlotIndex() >= 0 && action.getSlotIndex() < 64
+                && action.getAttemptNumber() > 0 && action.getAttemptNumber() <= 4
+                && TaskWindowChecks.validAttemptId(action.getAttemptId())
+                && TaskWindowChecks.validDigest(action.getWorkerIncarnationSha256())
+                && validTask(action.getTaskId()) && TaskWindowChecks.validDigest(action.getPlanRosterSha256())
+                && TaskWindowChecks.validDigest(action.getRequestChecksum()), "Invalid task dispatch");
+        out.writeInt(action.getSlotIndex());
+        out.writeInt(action.getAttemptNumber());
+        action.getAttemptId().writeTo(out);
+        action.getWorkerIncarnationSha256().writeTo(out);
+        frame(out, action.getTaskIdBytes());
+        action.getPlanRosterSha256().writeTo(out);
+        action.getRequestChecksum().writeTo(out);
     }
 
     private static void replace(DataOutputStream out, TaskWindowReplaceAction action) throws IOException {

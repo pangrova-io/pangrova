@@ -849,8 +849,14 @@ or external-write Reserve with `taskWindows().begin(draft)`. Save the returned
 operation's `original()` before its single `submit()`. After a lost reply,
 use `resolve(original, statusDeadline)` with the saved request. A missing
 result grants no permission to resend or release credits. Replace requires
-a fresh read of the undispatched reservation through `prepare`. These client
-operations alone do not authorize dispatch or persist scheduler state.
+a fresh read of the undispatched reservation through `prepare`.
+
+Before sending task bytes, `taskWindows().dispatch(draft)` prepares the
+transition for the exact slot, attempt, Worker incarnation, task, plan
+roster and request checksum. Save and submit it under the same single-use
+rule. A committed Dispatch prevents replacement of that external write.
+It cannot establish delivery, current Worker authorization or physical
+drain. Callers remain responsible for durable scheduler state.
 
 A window covers between one and 64 slots. Completion requires exactly the
 declared slots. Empty windows, excess coverage bits and out-of-range widths

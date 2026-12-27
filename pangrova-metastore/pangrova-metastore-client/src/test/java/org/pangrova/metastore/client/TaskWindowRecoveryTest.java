@@ -18,6 +18,7 @@ import org.pangrova.protocol.meta.v1.ReadTaskWindowResponse;
 import org.pangrova.protocol.meta.v1.ResolveTaskWindowRequest;
 import org.pangrova.protocol.meta.v1.ResolveTaskWindowResponse;
 import org.pangrova.protocol.meta.v1.TaskWindowAttemptState;
+import org.pangrova.protocol.meta.v1.TaskWindowDispatchAction;
 import org.pangrova.protocol.meta.v1.TaskWindowMissing;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationReceipt;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
@@ -60,6 +61,51 @@ final class TaskWindowRecoveryTest {
     private static final RaftLogId APPLIED = RaftLogId.newBuilder().setTerm(1).setNodeId(0).setIndex(8).build();
 
     private static Instant now() { return Instant.now().truncatedTo(ChronoUnit.MICROS); }
+
+    @Test
+    void dispatchRejectsForeignOrIncompleteAttemptsBeforeAnyCall() throws Exception {
+        try (var f = new Fixture()) {
+            var draft = f.dispatch();
+            assertThrows(IllegalArgumentException.class, () -> f.recovery.begin(draft));
+            assertThrows(IllegalArgumentException.class, () -> f.recovery.dispatch(f.open()));
+            assertThrows(IllegalArgumentException.class, () -> f.recovery.dispatch(f.reserve()));
+            var action = draft.getDispatch();
+            for (var invalid : new TaskWindowDispatchAction[] {
+                    action.toBuilder().setOwnerFence(action.getOwnerFence().toBuilder().setOwnerId("other")).build(),
+                    action.toBuilder().clearSlotIndex().build(), action.toBuilder().setSlotIndex(64).build(),
+                    action.toBuilder().clearAttemptNumber().build(), action.toBuilder().setAttemptNumber(0).build(),
+                    action.toBuilder().setAttemptId(NEXT.substring(1)).build(),
+                    action.toBuilder().setAttemptId(ByteString.copyFrom(new byte[16])).build(),
+                    action.toBuilder().clearTaskId().build(), action.toBuilder().clearPlanRosterSha256().build(),
+                    action.toBuilder().setRequestChecksum(ByteString.copyFrom(new byte[32])).build(),
+                    action.toBuilder().setWorkerIncarnationSha256(NEXT).build()}) {
+                assertThrows(IllegalArgumentException.class,
+                        () -> f.recovery.dispatch(draft.toBuilder().setDispatch(invalid).build()));
+            }
+            f.requireNoCalls();
+        }
+    }
+
+    @Test
+    void dispatchResolutionBindsTheTaskWorkerRosterAttemptAndChecksumWithoutSubmitting() throws Exception {
+        try (var f = new Fixture()) {
+            var draft = f.dispatch();
+            var signed = f.recovery.dispatch(draft).original();
+            assertThrows(IllegalArgumentException.class, () -> f.recovery.dispatch(signed));
+            var action = draft.getDispatch();
+            var other = ByteString.copyFromUtf8("c".repeat(32));
+            for (var changed : new TaskWindowDispatchAction[] {
+                    action.toBuilder().setAttemptId(NEXT).build(), action.toBuilder().setAttemptNumber(2).build(),
+                    action.toBuilder().setTaskId("task-1").build(), action.toBuilder().setSlotIndex(1).build(),
+                    action.toBuilder().setPlanRosterSha256(other).build(),
+                    action.toBuilder().setWorkerIncarnationSha256(other).build(),
+                    action.toBuilder().setRequestChecksum(other).build()}) {
+                var altered = signed.toBuilder().setDispatch(changed).build();
+                assertThrows(IllegalArgumentException.class, () -> f.recovery.resolve(altered, now().plusSeconds(4)));
+            }
+            f.requireNoCalls();
+        }
+    }
 
     @Test
     void openAndReserveFreezeTheOriginalBeforeTheOnlySubmission() throws Exception {
@@ -420,6 +466,17 @@ final class TaskWindowRecoveryTest {
                     .setOwnerFence(window.getOwnerFence()).setSlotIndex(slot.getSlotIndex()).setTaskId(slot.getTaskId())
                     .setSink(slot.getSink()).setRosterEntrySha256(EXPECTED.planRosterSha256())
                     .setCreditCost(1).setAttemptId(slot.getAttemptId())).build();
+        }
+
+        TaskWindowMutationRequest dispatch() {
+            var window = service.view.get();
+            var slot = window.getSlots(0);
+            return draft("dispatch-slot").setDispatch(TaskWindowDispatchAction.newBuilder()
+                    .setOwnerFence(window.getOwnerFence()).setSlotIndex(slot.getSlotIndex()).setTaskId(slot.getTaskId())
+                    .setAttemptNumber(slot.getAttemptNumber()).setAttemptId(slot.getAttemptId())
+                    .setWorkerIncarnationSha256(ByteString.copyFromUtf8("w".repeat(32)))
+                    .setPlanRosterSha256(window.getPlanRosterSha256())
+                    .setRequestChecksum(ByteString.copyFromUtf8("r".repeat(32)))).build();
         }
 
         void requireNoCalls() {

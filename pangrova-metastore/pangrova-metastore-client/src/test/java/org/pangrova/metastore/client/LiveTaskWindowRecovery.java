@@ -15,6 +15,7 @@ import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
 import org.pangrova.protocol.meta.v1.RootExecutionOwnerScopePolicy;
 import org.pangrova.protocol.meta.v1.RootQueryJournalProviderPolicy;
 import org.pangrova.protocol.meta.v1.RootScopeArchivePolicy;
+import org.pangrova.protocol.meta.v1.TaskWindowDispatchAction;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
 import org.pangrova.protocol.meta.v1.TaskWindowOpenAction;
 import org.pangrova.protocol.meta.v1.TaskWindowOwnerFence;
@@ -99,6 +100,45 @@ final class LiveTaskWindowRecovery {
                 recovery.prepare(expected, ByteString.copyFromUtf8("late"), bytes(5, 16), 1, deadline()));
         var tampered = original.toBuilder().setOperationId(ByteString.copyFromUtf8("changed")).build();
         assertThrows(IllegalArgumentException.class, () -> recovery.resolve(tampered, deadline()));
+        verifyDispatch(recovery, original, committed.getReceipt().getReplaced().getNewAttemptId(), fence);
+    }
+
+    private static void verifyDispatch(TaskWindowRecovery recovery, TaskWindowMutationRequest replaced,
+            ByteString currentId, TaskWindowOwnerFence fence) throws IOException {
+        var current = new ExternalWriteReservation(EXECUTION, WINDOW, 1, fence.getFencingToken(), ROSTER,
+                0, TASK, 2, currentId);
+        var delayed = assertInstanceOf(TaskWindowRecovery.Replacement.class,
+                recovery.prepare(current, ByteString.copyFromUtf8("replace-dispatched"), bytes(6, 16), 1, deadline()));
+        var action = TaskWindowDispatchAction.newBuilder().setOwnerFence(fence).setSlotIndex(0).setTaskId(TASK)
+                .setAttemptNumber(1).setAttemptId(ATTEMPT).setWorkerIncarnationSha256(bytes(9, 32))
+                .setPlanRosterSha256(ROSTER).setRequestChecksum(bytes(10, 32));
+        var draft = replaced.toBuilder().clearIntentSha256()
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline()));
+        // A matching historical attempt exists, but it is superseded. A mixed number and ID selects no attempt.
+        var old = draft.setOperationId(ByteString.copyFromUtf8("dispatch-superseded")).setDispatch(action).build();
+        assertEquals(TaskWindowUnavailable.Reason.CONFLICT,
+                recovery.dispatch(old).submit().getUnavailable().getReason());
+        var mixed = draft.setOperationId(ByteString.copyFromUtf8("dispatch-stale"))
+                .setDispatch(action.setAttemptNumber(2)).build();
+        assertEquals(TaskWindowUnavailable.Reason.STALE_ATTEMPT,
+                recovery.dispatch(mixed).submit().getUnavailable().getReason());
+        var request = draft.setOperationId(ByteString.copyFromUtf8("dispatch-current"))
+                .setDispatch(action.setAttemptId(currentId)).build();
+        var dispatch = recovery.dispatch(request);
+        assertEquals(signed(request, fence), dispatch.original());
+        assertTrue(recovery.resolve(dispatch.original(), deadline()).hasMissing());
+        var committed = dispatch.submit();
+        assertTrue(committed.getReceipt().hasDispatched(), committed::toString);
+        var dispatched = committed.getReceipt().getDispatched();
+        assertEquals(2, dispatched.getAttemptNumber());
+        assertEquals(currentId, dispatched.getAttemptId());
+        assertEquals(request.getDispatch().getRequestChecksum(), dispatched.getRequestChecksum());
+        assertEquals(request.getDispatch().getWorkerIncarnationSha256(), dispatched.getWorkerIncarnationSha256());
+        assertEquals(committed.getReceipt(), recovery.resolve(dispatch.original(), deadline()).getReceipt());
+        assertThrows(IllegalStateException.class, dispatch::submit);
+        assertEquals(TaskWindowUnavailable.Reason.CONFLICT, delayed.submit().getUnavailable().getReason());
+        assertInstanceOf(TaskWindowRecovery.Changed.class,
+                recovery.prepare(current, ByteString.copyFromUtf8("late-dispatched"), bytes(6, 16), 1, deadline()));
     }
 
     private static Instant deadline() { return Instant.now().plusSeconds(4).truncatedTo(ChronoUnit.MICROS); }
@@ -165,7 +205,12 @@ final class LiveTaskWindowRecovery {
             CoordinatorMembershipIntentCodec.fence(out, input.getOwner());
             out.writeLong(input.getAbsoluteDeadline().getEpochSecond());
             out.writeInt(input.getAbsoluteDeadline().getNano());
-            out.writeByte(input.hasOpen() ? 1 : 2);
+            out.writeByte(switch (input.getActionCase()) {
+                case OPEN -> 1;
+                case RESERVE -> 2;
+                case DISPATCH -> 3;
+                default -> throw new AssertionError("Unexpected fixture action");
+            });
             frame(out, fence.getExecutionIdBytes());
             frame(out, fence.getOwnerIdBytes());
             frame(out, fence.getOwnerIncarnationBytes());
@@ -186,6 +231,15 @@ final class LiveTaskWindowRecovery {
                 out.writeInt(action.getExpectedSlots());
                 out.writeLong(action.getExpiresAt().getEpochSecond());
                 out.writeInt(action.getExpiresAt().getNano());
+            } else if (input.hasDispatch()) {
+                var action = input.getDispatch();
+                out.writeInt(action.getSlotIndex());
+                out.writeInt(action.getAttemptNumber());
+                action.getAttemptId().writeTo(out);
+                action.getWorkerIncarnationSha256().writeTo(out);
+                frame(out, action.getTaskIdBytes());
+                action.getPlanRosterSha256().writeTo(out);
+                action.getRequestChecksum().writeTo(out);
             } else {
                 var action = input.getReserve();
                 out.writeInt(action.getSlotIndex());

@@ -122,6 +122,7 @@ public final class TaskWindowChecks {
         switch (original.getActionCase()) {
             case OPEN -> requireOpened(original, receipt, bits);
             case RESERVE -> requireReserved(original, receipt, bits);
+            case DISPATCH -> requireDispatched(original, receipt, bits);
             case REPLACE -> requireReplaced(original, receipt);
             default -> throw new IllegalArgumentException("Unsupported task window receipt");
         }
@@ -177,12 +178,40 @@ public final class TaskWindowChecks {
                 && outcome.getRosterEntrySha256().equals(expected.getRosterEntrySha256())
                 && outcome.getCreditCost() == expected.getCreditCost() && outcome.getCreditCost() > 0
                 && receipt.getCreditsUsed() >= outcome.getCreditCost(), "Foreign task reservation receipt");
-        // A prior completion can cover this slot only as part of its own range.
+        requirePendingCoverage(receipt, outcome.getSlotIndex(), bits);
         if (receipt.getSlotsReserved() == 1) {
-            require(bits == 0 && receipt.getCreditsUsed() == outcome.getCreditCost(), "Invalid first reservation");
-        } else {
-            require(bits != (1L << outcome.getSlotIndex()), "Reservation cannot complete its own slot");
+            require(receipt.getCreditsUsed() == outcome.getCreditCost(), "Invalid first reservation");
         }
+    }
+
+    private static void requireDispatched(TaskWindowMutationRequest original, TaskWindowMutationReceipt receipt,
+            long bits) {
+        var expected = original.getDispatch();
+        var outcome = receipt.getDispatched();
+        requireOwner(original, outcome.getOwnerFence());
+        // A superseded attempt can still hold credit, even in a single-slot window.
+        require(receipt.hasDispatched() && receipt.getSlotsReserved() > 0 && receipt.getCreditsUsed() > 0
+                && outcome.getOwnerFence().equals(expected.getOwnerFence())
+                && expected.hasSlotIndex() && outcome.hasSlotIndex()
+                && outcome.getSlotIndex() == expected.getSlotIndex()
+                && outcome.getSlotIndex() >= 0 && outcome.getSlotIndex() < 64
+                && outcome.getAttemptNumber() >= 1 && outcome.getAttemptNumber() <= 4
+                && outcome.getAttemptNumber() == expected.getAttemptNumber()
+                && validAttemptId(outcome.getAttemptId()) && outcome.getAttemptId().equals(expected.getAttemptId())
+                && validDigest(outcome.getWorkerIncarnationSha256())
+                && outcome.getWorkerIncarnationSha256().equals(expected.getWorkerIncarnationSha256())
+                && outcome.getTaskId().equals(expected.getTaskId())
+                && validDigest(outcome.getPlanRosterSha256())
+                && outcome.getPlanRosterSha256().equals(expected.getPlanRosterSha256())
+                && validDigest(outcome.getRequestChecksum())
+                && outcome.getRequestChecksum().equals(expected.getRequestChecksum()), "Foreign task dispatch receipt");
+        requirePendingCoverage(receipt, outcome.getSlotIndex(), bits);
+    }
+
+    private static void requirePendingCoverage(TaskWindowMutationReceipt receipt, int slot, long bits) {
+        // Only another completed slot can cover a pending task, and its own bit must be present.
+        require(bits == 0 || (receipt.getSlotsReserved() > 1 && bits != (1L << slot)),
+                "Pending task cannot supply its own completion");
     }
 
     private static void requireReplaced(TaskWindowMutationRequest original, TaskWindowMutationReceipt receipt) {
