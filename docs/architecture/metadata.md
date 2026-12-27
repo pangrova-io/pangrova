@@ -597,9 +597,15 @@ proposal with an earlier timestamp would regress the registry clock.
 A proposal at or beyond the deadline cannot apply. This proof only clears
 the local block. It cannot authorize dispatch or certify physical exit.
 
-For a bulk renewal, an exact receipt or a missing receipt covered by
-that clock proof clears the outstanding request. The Coordinator still
-needs a fresh successful renewal before publishing the current leases.
+Acquisition, takeover, renewal and release commit the ownership change
+and its receipt together. An absent hot receipt only establishes absence
+when the archive is empty or the current archive root also proves that
+the operation is absent. An unavailable archive leaves the request pending.
+Once the committed clock excludes late application, that proven absence
+clears only the original local request. It cannot deliver a grant or
+confirm a release. An exact receipt for a grant that the caller never
+received keeps it out of the published roster. The Coordinator needs a
+fresh successful renewal before publishing current leases.
 
 If the terminal journal write fails, cleanup can still cancel and drain
 the original work. After drain, the same process can confirm exit with
@@ -736,11 +742,25 @@ unchanged. Once dispatched, a missing reply still requires resolution.
 When the Java Coordinator uses MetaServer for execution ownership, an
 unresolved acquisition must be checked against its original receipt.
 The current owner record alone cannot establish that the caller received
-the grant. A late grant cannot authorize dispatch. A confirmed fresh grant
-that was never delivered can be yielded after matching the renewed roster
-and the current version. A replacement or a claimed expired execution can
-still have outstanding work. Neither lease expiry nor yielding the lease
-proves that physical work has stopped.
+the grant. A late grant cannot authorize dispatch. For an undelivered
+fresh grant, the Coordinator checks the renewed roster and current version.
+It yields a grant without a tenant permit. A charged grant requires a
+positive retirement check and conditional retirement to free the slot.
+For a confirmed takeover that was never delivered,
+the first matching renewal and ownership read establish the recovery
+version. A batch claim does not return individual versions. A later
+renewal must show the same process, token, acquisition time and recovery
+state. A current read must match that renewed grant and advance the
+version. Only then can the Coordinator yield that precise version for
+another recovery attempt. The operation retains the tenant charge and
+predecessor work. Neither lease expiry nor yielding the lease proves
+that physical work has stopped.
+
+Each renewal checks up to 32 withheld grants within one shared second.
+The Coordinator rotates a grant to the back of the queue when it attempts
+the check. A failed check ends that pass so a single slow or unavailable
+peer cannot consume the remaining renewal budget. Rows that did not get
+a turn keep their position for the next pass.
 
 Task windows use the execution owner's validated root and trusted clock.
 They have an independent admission limit. Before publishing an observation,

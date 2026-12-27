@@ -55,18 +55,17 @@ public final class ExecutionOwnerOperation {
     }
 
     /**
-     * Clear the previous renewal only. Every applied roster change commits its receipt atomically.
-     * A proven absence at or beyond the registry clock fence rules out both prior and late application.
-     * Neither result supplies live grants. Only a new renewal can publish a new roster.
+     * Resolve the exact ownership operation without reissuing it. Each committed change, including
+     * an empty claim, records its receipt atomically. A missing receipt is conclusive only when
+     * the same registry's committed clock also excludes late application. Callers must check
+     * unresolved() before removing the local fence. Work markers require a separate owner proof.
      */
-    public synchronized boolean reconcileRenewal(Instant deadline,
+    public synchronized ResolveExecutionOwnerResponse reconcileOwnership(Instant deadline,
             Optional<CoordinatorMembershipSession> membership) {
-        if (!isRenewal()) throw new IllegalStateException("Expected a bulk execution renewal");
+        if (isCoordinatorWork()) throw new IllegalStateException("Coordinator work requires ownership evidence");
         var status = resolve(deadline);
-        if (status.hasReceipt()) return true;
-        if (!status.hasMissing() || !pastApplyDeadline(status.getMissing(), membership)) return false;
-        settle();
-        return true;
+        if (status.hasMissing() && pastApplyDeadline(status.getMissing(), membership)) settle();
+        return status;
     }
 
     private boolean pastApplyDeadline(ExecutionOwnerMissing missing,
@@ -74,7 +73,7 @@ public final class ExecutionOwnerOperation {
         Instant cutoff = MetaWireCodec.decodeInstant(original.getAbsoluteDeadline());
         return !MetaWireCodec.decodeInstant(missing.getObservedAt()).isBefore(cutoff)
                 && membership.isPresent()
-                && membership.get().provesWorkDeadline(client, cutoff, missing.getApplied().getIndex());
+                && membership.get().provesExecutionDeadline(client, cutoff, missing.getApplied().getIndex());
     }
 
     /**

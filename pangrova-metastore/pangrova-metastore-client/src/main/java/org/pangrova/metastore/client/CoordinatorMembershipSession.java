@@ -401,7 +401,7 @@ public final class CoordinatorMembershipSession {
 
     // Execution apply rejects timestamps below the committed registry clock. Observe a single
     // acknowledged lease without taking the mutation monitor while an RPC might be in flight.
-    boolean provesWorkDeadline(ExecutionOwnerClient executions, Instant deadline, long missingRevision) {
+    boolean provesExecutionDeadline(ExecutionOwnerClient executions, Instant deadline, long missingRevision) {
         Admission member = gate.registered;
         return member != null
                 && (member.lifecycle() == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY

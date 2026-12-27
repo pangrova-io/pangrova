@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.ExecutionCoordinatorWorkAction;
 import org.pangrova.protocol.meta.v1.ExecutionExpectedOwner;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationResponse;
@@ -37,6 +38,17 @@ final class MetaCoordinatorWork {
                 && grant.fencingToken() == value.getFencingToken()
                 && grant.acquiredAt().getEpochSecond() == value.getAcquiredAt().getEpochSecond()
                 && grant.acquiredAt().getNano() == value.getAcquiredAt().getNano();
+    }
+
+    boolean canReserveAfterRenewal(ExecutionAnchor grant, ExecutionOwnershipObservation previous,
+            ExecutionOwnershipObservation current) {
+        var before = previous.getOwner();
+        var renewed = current.getOwner();
+        return current.hasOwner() && MetaWireCodec.later(previous.getApplied(), current.getApplied())
+                && matches(grant, renewed) && !renewed.hasCoordinatorWork()
+                && renewed.getVersion() > before.getVersion()
+                && MetaWireCodec.decodeInstant(renewed.getAnchor().getExpiresAt())
+                        .isAfter(MetaWireCodec.decodeInstant(before.getAnchor().getExpiresAt()));
     }
 
     boolean ownsMarker(PersistedExecutionOwnership owner) {

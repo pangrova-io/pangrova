@@ -236,8 +236,16 @@ Coordinator continues renewing its other live queries. It reconciles the
 original operation before attempting cleanup. At an unchanged grant version,
 an expired lease and a missing receipt still require an acknowledged
 membership heartbeat covering the original deadline. Keep membership
-renewals running during drain. A failed terminal publication allows
-drained work to record its exit, but the tenant slot remains charged
+renewals running during drain. A lost acquisition or takeover reply can
+delay other renewals until the original receipt is recovered or the
+server proves absence after the deadline. Check the membership heartbeat
+and receipt archive availability before retrying cleanup. When a takeover
+committed but never reached its caller, the Coordinator verifies it across
+renewals before yielding the lease. Recovery still has to verify the
+predecessor's work and tenant charge.
+
+A failed terminal publication allows drained work to record its exit,
+but the tenant slot remains charged
 until the terminal event and retirement are confirmed. A process that
 dies before confirming exit leaves the slot occupied.
 

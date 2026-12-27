@@ -17,6 +17,8 @@ import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
 import io.grpc.stub.StreamObserver;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
@@ -47,6 +49,9 @@ import org.pangrova.protocol.meta.v1.CoordinatorRegister;
 import org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment;
 import org.pangrova.protocol.meta.v1.CurrentAnchorUnavailable;
 import org.pangrova.protocol.meta.v1.CurrentExecutionAnchor;
+import org.pangrova.protocol.meta.v1.ExecutionAcquireFresh;
+import org.pangrova.protocol.meta.v1.ExecutionClaimExpired;
+import org.pangrova.protocol.meta.v1.ExecutionClaimedExpired;
 import org.pangrova.protocol.meta.v1.ExecutionCoordinatorWork;
 import org.pangrova.protocol.meta.v1.ExecutionCoordinatorWorkAction;
 import org.pangrova.protocol.meta.v1.ExecutionExpectedOwner;
@@ -56,6 +61,7 @@ import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationResponse;
 import org.pangrova.protocol.meta.v1.ExecutionRenewOwned;
 import org.pangrova.protocol.meta.v1.ExecutionRenewedOwned;
+import org.pangrova.protocol.meta.v1.ExecutionTenantPermit;
 import org.pangrova.protocol.meta.v1.PersistedExecutionOwnership;
 import org.pangrova.protocol.meta.v1.ResolveExecutionOwnerRequest;
 import org.pangrova.protocol.meta.v1.ResolveExecutionOwnerResponse;
@@ -168,46 +174,50 @@ final class CoordinatorMembershipClientTlsTest {
             service.owner = service.pendingExit();
             var exit = client.begin(exitAction(service.owner), deadline());
             assertThrows(StatusRuntimeException.class, exit::submit);
-            assertThrows(IllegalStateException.class, () -> exit.reconcileRenewal(deadline(), Optional.of(session)));
+            assertThrows(IllegalStateException.class,
+                    () -> exit.reconcileOwnership(deadline(), Optional.of(session)));
+            assertTrue(exit.unresolved());
+            assertEquals(0, service.resolutions);
             var cutoff = Instant.now().truncatedTo(ChronoUnit.MILLIS).plusSeconds(1).plusNanos(500_000);
             var lost = client.begin(renewalAction("lost-renewal"), cutoff);
             assertEquals(Status.Code.CANCELLED, assertThrows(StatusRuntimeException.class, lost::submit)
                     .getStatus().getCode());
-            assertEquals(lost.original(), service.lostRenewal);
+            assertEquals(lost.original(), service.lostOwnership);
             assertTrue(lost.unresolved());
 
             long wait = Duration.between(Instant.now(), cutoff.plusMillis(2)).toNanos();
             var timer = CompletableFuture.delayedExecutor(Math.max(0, wait), TimeUnit.NANOSECONDS);
             CompletableFuture.runAsync(() -> {}, timer).get(5, TimeUnit.SECONDS);
-            assertFalse(lost.reconcileRenewal(deadline(), Optional.of(session)));
+            assertPendingMissing(lost, Optional.of(session));
             fixture.service.renewedAt = cutoff.plusNanos(1_000);
             service.missingCut = log(session.renew(deadline()).getAppliedRevision());
-            assertFalse(lost.reconcileRenewal(deadline(), Optional.of(session)));
+            assertPendingMissing(lost, Optional.of(session));
 
             fixture.service.renewedAt = null;
             long revision = session.renew(deadline()).getAppliedRevision();
-            assertFalse(lost.reconcileRenewal(deadline(), Optional.of(session)));
+            assertPendingMissing(lost, Optional.of(session));
             service.missingCut = log(revision);
-            assertFalse(lost.reconcileRenewal(deadline(), Optional.empty()));
-            service.renewalObserved = cutoff.minusNanos(1_000);
-            assertFalse(lost.reconcileRenewal(deadline(), Optional.of(session)));
-            service.renewalObserved = null;
-            service.renewalResult = ResolveExecutionOwnerResponse.newBuilder().setUnavailable(
+            assertPendingMissing(lost, Optional.empty());
+            service.ownershipObserved = cutoff.minusNanos(1_000);
+            assertPendingMissing(lost, Optional.of(session));
+            service.ownershipObserved = null;
+            service.ownershipResult = ResolveExecutionOwnerResponse.newBuilder().setUnavailable(
                     CurrentAnchorUnavailable.newBuilder().setReason(CurrentAnchorUnavailable.Reason.NO_QUORUM)).build();
-            assertFalse(lost.reconcileRenewal(deadline(), Optional.of(session)));
+            assertEquals(service.ownershipResult, lost.reconcileOwnership(deadline(), Optional.of(session)));
+            assertTrue(lost.unresolved());
             var fresh = client.begin(renewalAction("new-renewal"), deadline());
             assertThrows(IllegalStateException.class, fresh::submit);
-            service.renewalResult = null;
-            assertTrue(lost.reconcileRenewal(deadline(), Optional.of(session)));
+            service.ownershipResult = null;
+            assertTrue(lost.reconcileOwnership(deadline(), Optional.of(session)).hasMissing());
             assertFalse(lost.unresolved());
             assertThrows(IllegalStateException.class, lost::submit);
             assertThrows(IllegalStateException.class, () -> lost.resolve(deadline()));
             assertTrue(exit.unresolved());
             assertEquals(1, service.exitCalls);
-            assertEquals(1, service.renewalCalls);
+            assertEquals(1, service.ownershipCalls);
             assertEquals(0, service.reads);
             assertTrue(fresh.submit().getReceipt().hasRenewedOwned());
-            assertEquals(2, service.renewalCalls);
+            assertEquals(2, service.ownershipCalls);
         }
     }
 
@@ -223,18 +233,129 @@ final class CoordinatorMembershipClientTlsTest {
             assertThrows(StatusRuntimeException.class, lost::submit);
             var acquired = service.anchor.acquiredAt();
             var expired = service.pendingExit().getAnchor().toBuilder().setExpiresAt(at(acquired.plusMillis(500)));
-            var receipt = service.renewalReceipt(service.lostRenewal).toBuilder()
+            var receipt = service.renewalReceipt(service.lostOwnership).toBuilder()
                     .setRenewedOwned(ExecutionRenewedOwned.newBuilder().addAnchors(expired)).build();
-            service.renewalResult = ResolveExecutionOwnerResponse.newBuilder().setReceipt(receipt.toBuilder()
+            service.ownershipResult = ResolveExecutionOwnerResponse.newBuilder().setReceipt(receipt.toBuilder()
                     .setOperationId(ByteString.copyFromUtf8("wrong"))).build();
             assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
-                    () -> lost.reconcileRenewal(deadline(), Optional.of(session))).getStatus().getCode());
+                    () -> lost.reconcileOwnership(deadline(), Optional.of(session))).getStatus().getCode());
             assertTrue(lost.unresolved());
-            service.renewalResult = ResolveExecutionOwnerResponse.newBuilder().setReceipt(receipt).build();
-            assertTrue(lost.reconcileRenewal(deadline(), Optional.empty()));
+            service.ownershipResult = ResolveExecutionOwnerResponse.newBuilder().setReceipt(receipt).build();
+            assertEquals(receipt, lost.reconcileOwnership(deadline(), Optional.empty()).getReceipt());
             assertFalse(lost.unresolved());
-            assertThrows(IllegalStateException.class, () -> lost.reconcileRenewal(deadline(), Optional.of(session)));
-            assertEquals(1, service.renewalCalls);
+            assertThrows(IllegalStateException.class,
+                    () -> lost.reconcileOwnership(deadline(), Optional.of(session)));
+            assertEquals(1, service.ownershipCalls);
+            assertEquals(0, service.reads);
+        }
+    }
+
+    private static void assertPendingMissing(ExecutionOwnerOperation lost,
+            Optional<CoordinatorMembershipSession> membership) {
+        var result = lost.reconcileOwnership(deadline(), membership);
+        assertTrue(result.hasMissing());
+        assertEquals(lost.original().getOperationId(), result.getMissing().getOperationId());
+        assertEquals(lost.original().getIntentSha256(), result.getMissing().getIntentSha256());
+        assertTrue(lost.unresolved());
+    }
+
+    private enum GrantAction { FRESH, TENANT, CLAIM }
+
+    private static ExecutionOwnerMutationRequest grantAction(GrantAction action, String operation) {
+        var request = ExecutionOwnerMutationRequest.newBuilder().setOperationId(ByteString.copyFromUtf8(operation));
+        if (action == GrantAction.CLAIM) {
+            return request.setClaimExpired(ExecutionClaimExpired.newBuilder().setLeaseMillis(5000)
+                    .setMaxBatch(1)).build();
+        }
+        var fresh = ExecutionAcquireFresh.newBuilder().setLeaseMillis(5000);
+        if (action == GrantAction.TENANT) {
+            fresh.setTenantPermit(ExecutionTenantPermit.newBuilder().setTenantId("tenant").setMaxConcurrentQueries(1));
+        }
+        return request.setExecutionId("new-query").setAcquireFresh(fresh).build();
+    }
+
+    @ParameterizedTest
+    @EnumSource(GrantAction.class)
+    void missingGrantNeedsOrderedHeartbeatBeforeClearingOnlyTheOriginal(GrantAction action) throws Exception {
+        try (var fixture = new Fixture()) {
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            var registered = session.register(Optional.empty(), deadline());
+            var client = fixture.client.executionOwner(EXECUTION_ROUTE, registered.getFence(), 1);
+            var ready = session.markReady(session.readCatalogBaseline(
+                    new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536), deadline()), deadline());
+            var service = fixture.execution;
+            service.missingCut = log(ready.getAppliedRevision());
+            var cutoff = Instant.now().plusSeconds(1).truncatedTo(ChronoUnit.MILLIS);
+            var lost = client.begin(grantAction(action, "lost-grant"), cutoff);
+            assertEquals(Status.Code.CANCELLED,
+                    assertThrows(StatusRuntimeException.class, lost::submit).getStatus().getCode());
+            assertEquals(lost.original(), service.lostOwnership);
+            assertTrue(lost.unresolved());
+
+            // No state was committed. A later read alone cannot exclude an older proposal still in flight.
+            long wait = Duration.between(Instant.now(), cutoff.plusMillis(2)).toNanos();
+            var timer = CompletableFuture.delayedExecutor(Math.max(0, wait), TimeUnit.NANOSECONDS);
+            CompletableFuture.runAsync(() -> {}, timer).get(5, TimeUnit.SECONDS);
+            assertPendingMissing(lost, Optional.of(session));
+            fixture.service.renewedAt = cutoff;
+            var heartbeat = session.renew(deadline());
+            assertPendingMissing(lost, Optional.of(session));
+            service.missingCut = log(heartbeat.getAppliedRevision());
+            assertPendingMissing(lost, Optional.empty());
+            var next = client.begin(grantAction(action, "new-grant"), deadline());
+            assertThrows(IllegalStateException.class, next::submit);
+            assertEquals(1, service.ownershipCalls);
+
+            var result = lost.reconcileOwnership(deadline(), Optional.of(session));
+            assertTrue(result.hasMissing());
+            assertEquals(lost.original().getOperationId(), result.getMissing().getOperationId());
+            assertEquals(lost.original().getIntentSha256(), result.getMissing().getIntentSha256());
+            assertEquals(service.missingCut, result.getMissing().getApplied());
+            assertFalse(lost.unresolved());
+            assertThrows(IllegalStateException.class, lost::submit);
+            assertThrows(IllegalStateException.class, () -> lost.resolve(deadline()));
+            assertEquals(1, service.ownershipCalls);
+            assertEquals(0, service.reads);
+            assertEquals(next.original().getOperationId(), next.submit().getReceipt().getOperationId());
+            assertEquals(2, service.ownershipCalls);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(GrantAction.class)
+    void committedGrantReturnsExactOriginalReceiptWithoutResubmission(GrantAction action) throws Exception {
+        try (var fixture = new Fixture()) {
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            var registered = session.register(Optional.empty(), deadline());
+            var client = fixture.client.executionOwner(EXECUTION_ROUTE, registered.getFence(), 1);
+            session.markReady(session.readCatalogBaseline(
+                    new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536), deadline()), deadline());
+            var service = fixture.execution;
+            service.commitBeforeCancellation = true;
+            var lost = client.begin(grantAction(action, "lost-grant"), deadline());
+            assertEquals(Status.Code.CANCELLED,
+                    assertThrows(StatusRuntimeException.class, lost::submit).getStatus().getCode());
+            assertEquals(lost.original(), service.lostOwnership);
+            var receipt = service.committedGrant;
+            assertEquals(lost.original().getOperationId(), receipt.getOperationId());
+            assertEquals(lost.original().getIntentSha256(), receipt.getIntentSha256());
+            assertEquals(lost.original().getAbsoluteDeadline(), receipt.getOriginalDeadline());
+            if (action == GrantAction.CLAIM) {
+                assertEquals(1, receipt.getClaimedExpired().getAnchorsCount());
+            } else {
+                assertEquals(lost.original().getExecutionId(), receipt.getAnchor().getAnchor().getExecutionId());
+            }
+            service.ownershipResult = ResolveExecutionOwnerResponse.newBuilder().setReceipt(receipt.toBuilder()
+                    .setIntentSha256(ByteString.copyFrom(new byte[32]))).build();
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> lost.reconcileOwnership(deadline(), Optional.of(session))).getStatus().getCode());
+            assertTrue(lost.unresolved());
+            service.ownershipResult = null;
+            assertEquals(receipt, lost.reconcileOwnership(deadline(), Optional.empty()).getReceipt());
+            assertFalse(lost.unresolved());
+            assertThrows(IllegalStateException.class, lost::submit);
+            assertEquals(1, service.ownershipCalls);
+            assertEquals(2, service.resolutions);
             assertEquals(0, service.reads);
         }
     }
@@ -334,6 +455,10 @@ final class CoordinatorMembershipClientTlsTest {
             var timer = CompletableFuture.delayedExecutor(Math.max(0, Duration.between(Instant.now(), cutoff).toNanos()),
                     TimeUnit.NANOSECONDS);
             CompletableFuture.runAsync(() -> {}, timer).get(5, TimeUnit.SECONDS);
+            assertThrows(IllegalStateException.class,
+                    () -> original.reconcileOwnership(deadline(), Optional.of(session)));
+            assertTrue(original.unresolved());
+            assertEquals(0, service.resolutions);
             service.ownerCut = log(32);
             service.missingCut = service.ownerCut;
             assertFalse(original.reconcileCoordinatorWork(deadline(), Optional.of(session)));
@@ -357,7 +482,7 @@ final class CoordinatorMembershipClientTlsTest {
             var session = new CoordinatorMembershipSession(membership, REGISTRATION, LEASE);
             var fence = session.register(Optional.empty(), deadline()).getFence();
             var local = new ExecutionOwnerClient(selected.channel(), EXECUTION_ROUTE, fence, 1);
-            assertFalse(session.provesWorkDeadline(local, Instant.EPOCH, -1L));
+            assertFalse(session.provesExecutionDeadline(local, Instant.EPOCH, -1L));
             var draining = session.beginDrain(deadline());
             var group = new MetaRoute(ROUTE.clusterIncarnation(), new byte[]{3}, EXECUTION_ROUTE.scopeId(), 1, 1, 1);
             var cluster = new MetaRoute(new byte[]{3}, ROUTE.groupId(), EXECUTION_ROUTE.scopeId(), 1, 1, 1);
@@ -366,12 +491,12 @@ final class CoordinatorMembershipClientTlsTest {
                     new ExecutionOwnerClient(selected.channel(), group, fence, 1),
                     new ExecutionOwnerClient(selected.channel(), cluster, fence, 1),
                     new ExecutionOwnerClient(selected.channel(), EXECUTION_ROUTE, stale, 1))) {
-                assertFalse(session.provesWorkDeadline(other, Instant.EPOCH, -1L));
+                assertFalse(session.provesExecutionDeadline(other, Instant.EPOCH, -1L));
             }
-            assertFalse(session.provesWorkDeadline(local, Instant.EPOCH, draining.getAppliedRevision() - 1));
-            assertTrue(session.provesWorkDeadline(local, Instant.EPOCH, -1L));
+            assertFalse(session.provesExecutionDeadline(local, Instant.EPOCH, draining.getAppliedRevision() - 1));
+            assertTrue(session.provesExecutionDeadline(local, Instant.EPOCH, -1L));
             session.retire(deadline());
-            assertFalse(session.provesWorkDeadline(local, Instant.EPOCH, -1L));
+            assertFalse(session.provesExecutionDeadline(local, Instant.EPOCH, -1L));
         }
     }
 
@@ -1473,16 +1598,39 @@ final class CoordinatorMembershipClientTlsTest {
         volatile RaftLogId ownerCut = log(15);
         volatile int exitCalls;
         volatile int reserveCalls;
-        volatile int renewalCalls;
-        volatile ExecutionOwnerMutationRequest lostRenewal;
-        volatile ResolveExecutionOwnerResponse renewalResult;
-        volatile Instant renewalObserved;
+        volatile int ownershipCalls;
+        volatile int resolutions;
+        volatile ExecutionOwnerMutationRequest lostOwnership;
+        volatile boolean commitBeforeCancellation;
+        volatile ExecutionOwnerMutationReceipt committedGrant;
+        volatile ResolveExecutionOwnerResponse ownershipResult;
+        volatile Instant ownershipObserved;
 
-        ExecutionOwnerMutationReceipt renewalReceipt(ExecutionOwnerMutationRequest request) {
+        private ExecutionOwnerMutationReceipt.Builder receipt(ExecutionOwnerMutationRequest request) {
             return ExecutionOwnerMutationReceipt.newBuilder().setOperationId(request.getOperationId())
                     .setIntentSha256(request.getIntentSha256()).setOriginalDeadline(request.getAbsoluteDeadline())
-                    .setOwner(request.getOwner()).setAppliedRevision(missingCut.getIndex() + 1)
-                    .setRenewedOwned(ExecutionRenewedOwned.getDefaultInstance()).build();
+                    .setOwner(request.getOwner()).setAppliedRevision(missingCut.getIndex() + 1);
+        }
+
+        ExecutionOwnerMutationReceipt renewalReceipt(ExecutionOwnerMutationRequest request) {
+            return receipt(request).setRenewedOwned(ExecutionRenewedOwned.getDefaultInstance()).build();
+        }
+
+        private ExecutionOwnerMutationReceipt grantReceipt(ExecutionOwnerMutationRequest request) {
+            var acquired = Instant.now().truncatedTo(ChronoUnit.MICROS);
+            var grant = CurrentExecutionAnchor.newBuilder().setOwnerId(anchor.ownerId())
+                    .setOwnerIncarnation(anchor.ownerIncarnation()).setFencingToken(anchor.fencingToken() + 1)
+                    .setAcquiredAt(at(acquired));
+            if (request.hasClaimExpired()) {
+                grant.setExecutionId("expired-query")
+                        .setExpiresAt(at(acquired.plusMillis(request.getClaimExpired().getLeaseMillis())));
+                return receipt(request).setClaimedExpired(ExecutionClaimedExpired.newBuilder()
+                        .addAnchors(grant)).build();
+            }
+            grant.setExecutionId(request.getExecutionId())
+                    .setExpiresAt(at(acquired.plusMillis(request.getAcquireFresh().getLeaseMillis())));
+            return receipt(request).setAnchor(PersistedExecutionOwnership.newBuilder().setAnchor(grant)
+                    .setVersion(1).setRecoveryDrainState(0).setRetired(false)).build();
         }
 
         PersistedExecutionOwnership pendingExit() {
@@ -1501,15 +1649,18 @@ final class CoordinatorMembershipClientTlsTest {
                 StreamObserver<ExecutionOwnerMutationResponse> out) {
             if (!leaf.equals(TLS_LEAF.get())) throw Status.PERMISSION_DENIED.asRuntimeException();
             assertEquals(MetaWireCodec.encodeRoute(EXECUTION_ROUTE), request.getRoute());
-            if (request.hasRenewOwned()) {
+            if (request.hasRenewOwned() || request.hasAcquireFresh() || request.hasClaimExpired()) {
                 assertEquals(ExecutionOwnerIntentCodec.digest(request), request.getIntentSha256());
-                renewalCalls++;
-                if (lostRenewal == null) {
-                    lostRenewal = request;
+                ownershipCalls++;
+                if (lostOwnership == null) {
+                    lostOwnership = request;
+                    if (commitBeforeCancellation) committedGrant = grantReceipt(request);
                     out.onError(Status.CANCELLED.asRuntimeException());
                 } else {
-                    assertEquals(ByteString.copyFromUtf8("new-renewal"), request.getOperationId());
-                    out.onNext(ExecutionOwnerMutationResponse.newBuilder().setReceipt(renewalReceipt(request)).build());
+                    String expected = request.hasRenewOwned() ? "new-renewal" : "new-grant";
+                    assertEquals(ByteString.copyFromUtf8(expected), request.getOperationId());
+                    var result = request.hasRenewOwned() ? renewalReceipt(request) : grantReceipt(request);
+                    out.onNext(ExecutionOwnerMutationResponse.newBuilder().setReceipt(result).build());
                     out.onCompleted();
                 }
                 return;
@@ -1544,15 +1695,22 @@ final class CoordinatorMembershipClientTlsTest {
         @Override public void resolveExecutionOwner(ResolveExecutionOwnerRequest request,
                 StreamObserver<ResolveExecutionOwnerResponse> out) {
             if (!leaf.equals(TLS_LEAF.get())) throw Status.PERMISSION_DENIED.asRuntimeException();
-            boolean renewal = request.getOriginal().hasRenewOwned();
-            var lost = renewal ? lostRenewal : lostWork;
-            assertEquals(lost, request.getOriginal());
-            if (renewal && renewalResult != null) {
-                out.onNext(renewalResult);
+            resolutions++;
+            var original = request.getOriginal();
+            boolean work = original.hasReserveCoordinatorWork() || original.hasExitCoordinatorWork();
+            var lost = work ? lostWork : lostOwnership;
+            assertEquals(lost, original);
+            if (!work && ownershipResult != null) {
+                out.onNext(ownershipResult);
                 out.onCompleted();
                 return;
             }
-            var observed = renewal && renewalObserved != null ? renewalObserved : Instant.now();
+            if (!work && committedGrant != null) {
+                out.onNext(ResolveExecutionOwnerResponse.newBuilder().setReceipt(committedGrant).build());
+                out.onCompleted();
+                return;
+            }
+            var observed = !work && ownershipObserved != null ? ownershipObserved : Instant.now();
             var missing = ExecutionOwnerMissing.newBuilder().setOperationId(lost.getOperationId())
                     .setIntentSha256(lost.getIntentSha256()).setApplied(missingCut)
                     .setObservedAt(at(observed.truncatedTo(ChronoUnit.MICROS)));
