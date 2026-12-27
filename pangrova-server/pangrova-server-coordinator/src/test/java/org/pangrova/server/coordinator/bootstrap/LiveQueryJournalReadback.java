@@ -1,0 +1,157 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.common.client.query.SubmitQueryRequest;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.metastore.client.MetaClient;
+import org.pangrova.metastore.client.QueryJournalAcceptedRecordCodec.AcceptedRecord;
+import org.pangrova.metastore.client.QueryJournalAcceptedRecordCodec.HistoricalOwner;
+import org.pangrova.metastore.client.QueryJournalAuthorityClient.RetainedCondition;
+import org.pangrova.metastore.client.QueryJournalAuthorityClient.VerifiedAcceptance;
+import org.pangrova.metastore.client.QueryJournalAuthorityClient.VerifiedAcceptedFrame;
+import org.pangrova.metastore.client.QueryJournalIntentCodec;
+import org.pangrova.metastore.client.QueryJournalIntentCodec.EventFields;
+import org.pangrova.metastore.client.QueryJournalIntentCodec.ProviderEvent;
+import org.pangrova.metastore.client.QueryJournalIntentCodec.TerminalFields;
+import org.pangrova.metastore.client.QueryJournalIntentCodec.TerminalState;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec;
+import org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment;
+import org.pangrova.protocol.meta.v1.QueryJournalProviderPolicyObservation;
+import org.pangrova.protocol.meta.v1.QueryJournalRetainedCondition;
+import org.pangrova.protocol.meta.v1.RootScopeArchivePolicy;
+import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.query.api.journal.JournalEventContext;
+import org.pangrova.query.api.journal.QueryAcceptance;
+import org.pangrova.query.lifecycle.QueryStateMachine;
+import org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.JournalStorage;
+import org.pangrova.server.coordinator.http.request.QueryRequestFingerprint;
+
+import java.io.IOException;
+import java.time.Duration;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+
+/** Reopen the exact original SHOW acceptance using only observations made independently of its storage read. */
+public record LiveQueryJournalReadback(ExecutionAnchor grant, JournalEventContext initial,
+        JournalEventContext terminal, List<ExactObjectRevision> versions) {
+    static final String KEY = "show-catalogs-original";
+    private static final Duration CALL = Duration.ofSeconds(5);
+    private static final SourceIssuerIntentCodec.Owner SUBJECT =
+            new SourceIssuerIntentCodec.Owner("tenant-a", "lake-owner");
+
+    public LiveQueryJournalReadback {
+        versions = List.copyOf(versions);
+    }
+
+    static LiveQueryJournalReadback capture(QueryStateMachine local, String query, List<ExactObjectRevision> versions) {
+        var accepted = local.journalEvent(QueryState.QUEUED, () -> {
+            throw new AssertionError("The host never retained the accepted event");
+        });
+        var finished = local.journalEvent(QueryState.FINISHED, () -> {
+            throw new AssertionError("The host never retained the terminal event");
+        });
+        assertEquals(query, local.journalGrant().executionId());
+        assertEquals(query, accepted.queryId());
+        assertEquals(query, finished.queryId());
+        assertEquals(QueryState.QUEUED.name(), accepted.state());
+        assertEquals(QueryState.FINISHED.name(), finished.state());
+        return new LiveQueryJournalReadback(local.journalGrant(), accepted.context(), finished.context(), versions);
+    }
+
+    public record Journal(AcceptedRecord record, long revision, QueryJournalProviderPolicyObservation policy) {}
+
+    public Journal verify(MetaRoute source, MetaRoute execution, CurrentCoordinatorEnrollment enrollment,
+            MetaClient issuer, MetaClient provider, JournalStorage objects) throws IOException {
+        assertEquals(versions, objects.versions());
+        var reader = issuer.queryJournalAuthority(execution);
+        var storage = provider.queryJournalAuthority(execution);
+        var deadline = MetaCallDeadline.absoluteAfter(CALL);
+        var workflow = MetaCallDeadline.start(deadline, CALL);
+        var issuerActor = issuer.sourceIssuerAuthority(source).currentIssuerActor(deadline, workflow);
+        var providerActor = storage.currentProviderActor(deadline, workflow);
+        String key = QueryRequestFingerprint.keyDigest(KEY);
+        var conflict = reader.readAcceptance(source, SUBJECT, key, fingerprint("SHOW SCHEMAS"), issuerActor,
+                storage, providerActor, deadline, workflow);
+        assertEquals(QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_CONFLICT,
+                assertInstanceOf(RetainedCondition.class, conflict, conflict::toString).condition());
+        String scoped = fingerprint("SHOW CATALOGS");
+        var result = reader.readAcceptance(source, SUBJECT, key, scoped, issuerActor, storage, providerActor,
+                deadline, workflow);
+        var proof = assertInstanceOf(VerifiedAcceptance.class, result, result::toString);
+        proof.requireLive(workflow);
+        var read = storage.redeemAcceptedFrame(proof, providerActor, deadline, workflow);
+        var frame = assertInstanceOf(VerifiedAcceptedFrame.class, read, read::toString);
+        frame.requireLive(workflow);
+        var policy = frame.observation().getProviderPolicy();
+        assertEquals(RootScopeArchivePolicy.Provider.S3, policy.getProvider());
+        assertEquals(objects.location().baseKey(), policy.getExactKeyPrefix());
+        assertEquals(objects.location().revisionScopeSha256(),
+                HexFormat.of().formatHex(policy.getProviderScopeSha256().toByteArray()));
+        assertThat(frame.observation().getPrimaryRevision()).isPositive();
+        var identity = enrollment.getIdentity();
+        assertEquals(grant.ownerId(), identity.getCoordinatorId());
+        assertEquals(grant.ownerIncarnation(), identity.getIncarnation());
+        var owner = new DdlOwner(grant, HexFormat.of().formatHex(enrollment.getCertificateSha256().toByteArray()),
+                enrollment.getEnrollmentRevision());
+        var record = proof.record();
+        assertEquals(new HistoricalOwner(grant.executionId(), grant.ownerId(), grant.ownerIncarnation(),
+                grant.fencingToken(), owner.coordinatorCertificate(), owner.enrollmentRevision()), record.owner());
+        assertEquals(SUBJECT, record.subject());
+        assertEquals(key, record.originalKeySha256());
+        assertEquals(scoped, record.originalScopedRequestSha256());
+        assertThat(record.explicitKey()).isTrue();
+        assertThat(record.assignmentStatementSha256()).isEmpty();
+        assertEquals(QueryAcceptance.DEFAULT_RETENTION_MS, record.retentionMillis());
+        var first = record.accepted();
+        var last = record.terminal().orElseThrow();
+        assertEquals(initial.eventId(), first.eventId());
+        assertEquals(initial.timestampMs(), first.timestampMillis());
+        assertEquals(terminal.eventId(), last.eventId());
+        assertEquals(terminal.timestampMs(), last.timestampMillis());
+        assertEquals(TerminalState.FINISHED.tag(), last.state());
+        String original = QueryJournalIntentCodec.eventAcceptanceSha256(record.sqlAdmissionSha256(), first.eventId());
+        assertEquals(original, first.acceptanceSha256());
+        var accepted = new EventFields(owner, SUBJECT, key, scoped, record.sqlAdmissionSha256(), Optional.empty(),
+                true, QueryAcceptance.DEFAULT_RETENTION_MS, initial.eventId(), initial.timestampMs(), original);
+        var finished = new TerminalFields(owner, TerminalState.FINISHED, terminal.eventId(), terminal.timestampMs(),
+                original);
+        requireOriginal(objects, frame, workflow, accepted, first.reference());
+        requireOriginal(objects, frame, workflow, finished, last.reference());
+        frame.requireLive(workflow);
+        assertEquals(versions, objects.versions());
+        return new Journal(record, frame.observation().getPrimaryRevision(), policy);
+    }
+
+    private static String fingerprint(String sql) {
+        return SourceIssuerIntentCodec.scopedRequestCommitment(SUBJECT, new SourceIssuerIntentCodec.Ordinary(),
+                QueryRequestFingerprint.request(new SubmitQueryRequest(sql, Map.of())));
+    }
+
+    private void requireOriginal(JournalStorage objects, VerifiedAcceptedFrame frame, MetaCallDeadline workflow,
+            ProviderEvent event, ObjectRef reference) {
+        var location = objects.location();
+        var content = event.canonicalBytes();
+        var target = QueryJournalIntentCodec.providerTarget(location.baseKey(), location.revisionScopeSha256(),
+                location.profile().type(), grant.executionId(), event.eventId(), content);
+        target.requireMatches(reference, frame.observation().getProviderPolicy().getMaximumEventBytes());
+        var revision = reference.revision();
+        assertThat(versions).containsOnlyOnce(revision);
+        frame.requireLive(workflow);
+        var bytes = objects.readExact().apply(revision, Duration.ofNanos(frame.remainingNanos(workflow)));
+        frame.requireLive(workflow);
+        assertEquals(reference.contentSha256(), Sha256Digests.sha256Hex(bytes));
+        assertArrayEquals(content, bytes);
+    }
+}

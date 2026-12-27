@@ -146,6 +146,9 @@ import org.pangrova.security.exception.TenantQuotaExceededException;
 import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
 import org.pangrova.server.coordinator.http.request.QueryRequestFingerprint;
 import org.pangrova.server.coordinator.http.endpoint.SqlSessionHttp;
+import org.pangrova.server.coordinator.http.endpoint.QueryPeerRouting;
+import org.pangrova.query.runtime.QueryManager;
+import org.pangrova.coordinator.testinfra.StatusOnlyQueryManagerFixture;
 import org.pangrova.server.coordinator.http.endpoint.SqlSessionResource;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
@@ -205,6 +208,120 @@ final class MetaSqlSessionEndToEndTlsTest {
     private static final Context.Key<String> CLIENT_LEAF = Context.key("test-client-leaf");
 
     @TempDir Path temporary;
+
+    private static QueryStateMachine resident(QueryManager manager, String id, String tenant) {
+        var state = new QueryStateMachine(false, PRINCIPAL);
+        state.bindSql("SHOW CATALOGS");
+        state.setTenantId(tenant);
+        manager.registerStateMachine(id, state);
+        return state;
+    }
+
+    @Test
+    void metaResidentQueriesUseCurrentTenantForEveryHttpSurface() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture()) {
+            var manager = fixture.statusManager(issuer);
+            var id = UUID.randomUUID().toString();
+            var running = resident(manager, id, TENANT);
+            var other = UUID.randomUUID().toString();
+            resident(manager, other, "tenant-b");
+            var completed = UUID.randomUUID().toString();
+            resident(manager, completed, TENANT);
+            assertThat(manager.cancelQuery(completed)).isTrue();
+            var state = fixture.state;
+            try (var http = fixture.http(issuer, manager, COORDINATOR_ID, null)) {
+                var pages = List.of("/api/queries", "/v1/query-status");
+                var reads = List.of("/v1/query/" + id + "/state", "/v1/query-status/" + id,
+                        "/v1/query-status/" + id + "/stages", "/api/queries/" + completed + "/profile",
+                        "/v1/query/profile/" + completed + "/json");
+                for (String page : pages) {
+                    var before = state.membershipReads.get();
+                    var listed = http.get(page);
+                    assertThat(listed.statusCode()).as(listed.body()).isEqualTo(200);
+                    assertThat(listed.body()).contains(id).doesNotContain(other);
+                    assertThat(state.membershipReads).hasValue(before + 1);
+                }
+                for (String path : reads) {
+                    var read = http.get(path);
+                    assertThat(read.statusCode()).as(path + " " + read.body()).isEqualTo(200);
+                }
+                assertThat(http.get("/v1/query/profile/" + id).statusCode()).isEqualTo(501);
+                state.membershipTenant = "tenant-b";
+                for (String page : pages) {
+                    assertThat(http.get(page).body()).contains(other).doesNotContain(id, completed);
+                }
+                for (String path : reads) {
+                    assertThat(http.get(path).statusCode()).as(path).isEqualTo(404);
+                }
+                assertThat(http.get("/v1/query/profile/" + id).statusCode()).isEqualTo(404);
+                assertThat(http.cancel(id).statusCode()).isEqualTo(404);
+                assertThat(running.isTerminal()).isFalse();
+                state.tenantClaim = TENANT;
+                assertThat(http.get("/v1/query-status/" + other).statusCode()).isEqualTo(403);
+                state.tenantClaim = null;
+                state.tenantActive = false;
+                assertThat(http.get("/v1/query-status").statusCode()).isEqualTo(403);
+                assertThat(http.cancel(other).statusCode()).isEqualTo(403);
+                state.tenantActive = true;
+                state.expiredMembership = true;
+                assertThat(http.get("/v1/query-status/" + other).statusCode()).isEqualTo(503);
+                state.expiredMembership = false;
+                state.membershipTenant = TENANT;
+                assertThat(http.cancel(id).statusCode()).isEqualTo(202);
+                assertThat(running.getState()).isEqualTo(QueryState.CANCELLED);
+            }
+        }
+    }
+
+    @Test
+    void deliveryRechecksMembershipAfterASuspendedObservation() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture()) {
+            var manager = fixture.statusManager(issuer);
+            var id = UUID.randomUUID().toString();
+            var running = resident(manager, id, TENANT);
+            try (var http = fixture.http(issuer, manager, COORDINATOR_ID, null)) {
+                var observer = UUID.randomUUID().toString();
+                long version = running.status().version();
+                var first = http.waitForChange(id, version, observer);
+                var second = http.waitForChange(id, version, observer);
+                // A duplicate rejection confirms the original observer is attached, without polling or sleeping.
+                var duplicate = first.applyToEither(second, response -> response).get(3, TimeUnit.SECONDS);
+                assertThat(duplicate.statusCode()).as(duplicate.body()).isEqualTo(409);
+                fixture.state.membershipTenant = "tenant-b";
+                assertThat(running.tryTransition(QueryState.PLANNING)).isTrue();
+                var delivered = (first.get(3, TimeUnit.SECONDS) == duplicate ? second : first)
+                        .get(3, TimeUnit.SECONDS);
+                assertThat(delivered.statusCode()).as(delivered.body()).isEqualTo(404);
+                assertThat(fixture.state.membershipReads).hasValue(3);
+            }
+        }
+    }
+
+    @Test
+    void relayedQueriesRecheckPrincipalAndClaimAtTheOwner() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture();
+                var peers = new QueryPeerRouting(UUID.randomUUID().toString())) {
+            var manager = fixture.statusManager(issuer);
+            var id = UUID.randomUUID().toString();
+            resident(manager, id, TENANT);
+            var state = fixture.state;
+            try (var local = fixture.http(issuer, manager, COORDINATOR_ID, peers);
+                    var ingress = fixture.http(issuer, fixture.statusManager(issuer), "ingress", peers)) {
+                var ticket = local.ticket(peers, COORDINATOR_ID, INCARNATION, id, PRINCIPAL);
+                var path = "/v1/query/" + id + "/state";
+                var initial = ingress.relay(path, ticket);
+                assertThat(initial.statusCode()).as(initial.body()).isEqualTo(200);
+                state.tenantClaim = "tenant-b";
+                assertThat(ingress.relay(path, ticket).statusCode()).isEqualTo(403);
+                state.tenantClaim = null;
+                state.membershipTenant = "tenant-b";
+                assertThat(ingress.relay(path, ticket).statusCode()).isEqualTo(404);
+                state.tenantActive = false;
+                assertThat(ingress.relay(path, ticket).statusCode()).isEqualTo(403);
+                assertThat(state.membershipReads).hasValue(4);
+            }
+        }
+    }
 
     @Test
     void authenticatedHttpSessionUsesMembershipWithoutCatalogRolesOrJdbc() throws Exception {
@@ -1753,7 +1870,19 @@ final class MetaSqlSessionEndToEndTlsTest {
                     Optional.of(new InMemoryWorkerRegistry()), Optional.of(journalAuthority())));
         }
 
+        QueryManager statusManager(SignedOidcIssuer issuer) {
+            return StatusOnlyQueryManagerFixture.create(
+                    new org.pangrova.coordinator.worker.WorkerManager(20_000, 60_000, new InMemoryWorkerRegistry()),
+                    new org.pangrova.coordinator.task.CoordinatorTaskTracker(), new InMemoryQueryStateJournal(),
+                    queryRuntime(issuer, UUID.randomUUID().toString()).tenantAdmission());
+        }
+
         SqlSessionHttp http(SignedOidcIssuer issuer) throws Exception {
+            return http(issuer, null, null, null);
+        }
+
+        SqlSessionHttp http(SignedOidcIssuer issuer, QueryManager queries, String id, QueryPeerRouting peers)
+                throws Exception {
             var membership = QueryBootstrap.sessionMembership(true, sessionMembership(), () -> {
                 throw new AssertionError("SQL session touched the JDBC tenant resolver in Meta mode");
             });
@@ -1771,7 +1900,7 @@ final class MetaSqlSessionEndToEndTlsTest {
             authenticator.init(Map.of("issuerUri", issuer.uri(), "audience", "pangrova"));
             var manager = new AuthenticationManager(List.of(authenticator));
             return new SqlSessionHttp(manager, new SqlSessionResource(membership, manager),
-                    issuer.token("pangrova", true, PRINCIPAL));
+                    issuer.token("pangrova", true, PRINCIPAL), queries, id, INCARNATION, peers);
         }
 
         private void requireReady() {

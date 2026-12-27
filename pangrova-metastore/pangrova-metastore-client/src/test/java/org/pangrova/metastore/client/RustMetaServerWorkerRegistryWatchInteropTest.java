@@ -86,6 +86,7 @@ import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WriteOutputBinding;
+import org.pangrova.protocol.meta.v1.WorkerShuffleDeployment;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
 import java.nio.charset.StandardCharsets;
@@ -145,9 +146,14 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
 
     @Test
     void javaTypedClientQualifiesLiveWorkerRegistryListWatchProvisioningAndReconciliation() throws Exception {
+        qualify(temporary, Optional.empty());
+    }
+
+    /** Both qualifications use identical signed genesis, scope provisioning and real Rust process transitions. */
+    static <T> void qualify(Path temporary, Optional<LiveQueryHostScenario<T>> host) throws Exception {
         Path binary = locateMetaServerBinary();
         if (binary == null || !Files.isExecutable(binary)) {
-            if ("1".equals(System.getenv("PANGROVA_REQUIRE_META_INTEROP"))) {
+            if (host.isPresent() || "1".equals(System.getenv("PANGROVA_REQUIRE_META_INTEROP"))) {
                 throw new IllegalStateException("Rust meta-server binary is required for Java interop tests "
                         + "when PANGROVA_REQUIRE_META_INTEROP=1; build meta-server and set "
                         + "-Dpangrova.meta.server.bin");
@@ -156,7 +162,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         }
 
         byte[] inventory;
-        try (var input = getClass().getResourceAsStream("/worker-capability-inventory.bin")) {
+        try (var input = RustMetaServerWorkerRegistryWatchInteropTest.class
+                .getResourceAsStream("/worker-capability-inventory.bin")) {
             assertNotNull(input, "Canonical worker capability inventory test resource required");
             inventory = input.readAllBytes();
         }
@@ -357,11 +364,17 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             assertEquals(maximumTarget, grantAfterRestart.getCurrent().getGrant().getMaximumTarget());
 
             // 3. Provision and activate the source scope with real signed bootstrap/catalog qualification flows.
-            var sourceRows = LiveManagedIcebergCatalog.rows();
+            // Keep all ACL rows. Only the registry scenario signs the synthetic Iceberg descriptor.
+            var sourceRows = host.isPresent()
+                    ? LiveManagedIcebergCatalog.emptyCatalogRows() : LiveManagedIcebergCatalog.rows();
+            byte[] frameScope = host.map(scenario -> HexFormat.of().parseHex(scenario.frameScope()))
+                    .orElseGet(() -> fill(11));
+            byte[] configScope = host.map(scenario -> HexFormat.of().parseHex(scenario.catalogScope()))
+                    .orElseGet(() -> fill(12));
             var summary = SourceBootstrapCodec.rosterSummary(sourceRows);
             var sourcePolicy = new SourceBootstrapCodec.SourcePolicy(64, 1_048_576, 128, 64, 262_144,
-                    new SourceBootstrapCodec.FramePolicy(1, fill(11), "private/source-frame", 15),
-                    new SourceBootstrapCodec.CatalogConfigPolicy(1, fill(12), "private/catalog-config"),
+                    new SourceBootstrapCodec.FramePolicy(1, frameScope, "private/source-frame", 15),
+                    new SourceBootstrapCodec.CatalogConfigPolicy(1, configScope, "private/catalog-config"),
                     Sha256Digests.sha256().digest(sourcePub), Sha256Digests.sha256().digest(sourcePub),
                     Sha256Digests.sha256().digest(sourcePub), Sha256Digests.sha256().digest(catalogPub),
                     new SourceBootstrapCodec.InitialAuthority(
@@ -483,8 +496,16 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             assertInstanceOf(ActiveScope.class, rootAdmin.readScopeStatus(COORD_SCOPE, deadline(10), call(deadline(10))));
 
             var journalSigner = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
-            var executionSpec = scopeSpec(LiveTaskWindowRecovery.policy(
-                    Sha256Digests.sha256().digest(rawPublic(journalSigner))), fill(24), "archive/execution");
+            var executionPolicy = LiveTaskWindowRecovery.policy(
+                    Sha256Digests.sha256().digest(rawPublic(journalSigner)));
+            if (host.isPresent()) {
+                var policy = host.orElseThrow();
+                var provider = executionPolicy.getJournalProvider().toBuilder()
+                        .setProviderScopeSha256(ByteString.copyFrom(HexFormat.of().parseHex(policy.journalScope())))
+                        .setExactKeyPrefix(policy.journalPrefix());
+                executionPolicy = executionPolicy.toBuilder().setJournalProvider(provider).build();
+            }
+            var executionSpec = scopeSpec(executionPolicy, fill(24), "archive/execution");
             var execution = provisionScope(rootAdmin, "provision-execution", executionSpec).provisionedRoute();
             var executionScope = LiveTaskWindowRecovery.SCOPE;
             var executionPending = pending(rootAdmin.readScopeStatus(executionScope, deadline(10), call(deadline(10))));
@@ -538,6 +559,51 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             enroll(rootAdmin, actor(epsilonLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER,
                     "worker-epsilon", epsilonInc, DOMAIN, List.of(WORKER_SCOPE)), "enroll-worker-epsilon",
                     deadline(10));
+
+            if (host.isPresent()) {
+                var alphaClient = client(clients, authority, alphaId, userPort, userLeafHex);
+                var alpha = workerRegistration("worker-alpha", DOMAIN, alphaInc, inventory)
+                        .setShuffle(WorkerShuffleDeployment.newBuilder()
+                                .setMode(WorkerShuffleDeployment.Mode.NATIVE))
+                        .build();
+                var member = alphaClient.workerMembership(workerRoute, alpha, Duration.ofSeconds(180));
+                member.register(Optional.empty(), deadline(10));
+                assertEquals(WorkerLifecycle.WORKER_READY, member.markReady(deadline(10)).getLifecycle());
+                var hostId = authority.issueForMappedEndpoint("query-host", "localhost", loopback);
+                var hostLeaf = HexFormat.of().parseHex(leafSha256Hex(hostId.certificateChain()));
+                var coordinator = new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
+                        hostId.certificateChain(), hostId.privateKey(), userLeafHex);
+                var enrolled = rootAdmin;
+                var deployment = new LiveQueryHostScenario.Deployment(work, rootRoute, coordinator, issuerId, journalId,
+                        identity -> enroll(enrolled, actor(hostLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+                                identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
+                                "enroll-dedicated-host", deadline(10)));
+                var live = host.orElseThrow().host().start(deployment);
+                var original = live.observe(deployment, coordRoute, sourceRoute, execution, deadline(10));
+                assertArrayEquals(hostLeaf, original.certificate().toByteArray());
+                alphaClient.close();
+                adminFinal.close();
+                server.stopGracefully();
+                var restarted = LiveMetaServerProcess.start(binary, List.of("serve",
+                        configPath.toString(), hex(GROUP), hex(PROCESS)));
+                processes.add(restarted);
+                restarted.awaitListenerReady(Duration.ofSeconds(30));
+                assertEquals(original, live.observe(deployment, coordRoute, sourceRoute, execution, deadline(10)));
+
+                var readerId = authority.issueForMappedEndpoint("query-reader", "localhost", loopback);
+                var readerLeaf = HexFormat.of().parseHex(leafSha256Hex(readerId.certificateChain()));
+                assertFalse(java.util.Arrays.equals(hostLeaf, readerLeaf));
+                var reader = new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
+                        readerId.certificateChain(), readerId.privateKey(), userLeafHex);
+                var admin = client(clients, authority, adminId, userPort, userLeafHex)
+                        .rootRecoveryAuthority(rootRoute, adminRev);
+                live.history().verify(new LiveQueryHostScenario.Deployment(work, rootRoute, reader, issuerId, journalId,
+                        identity -> enroll(admin, actor(readerLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+                                identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
+                                "enroll-history-reader", deadline(10))));
+                restarted.stopGracefully();
+                return;
+            }
 
             // 7. Ready Coordinators require real catalog baseline read + MarkReady; Workers Register -> MarkReady.
             MetaClient coordAClient = client(clients, authority, coordAId, userPort, userLeafHex);
@@ -904,14 +970,19 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         return client;
     }
 
-    private static WorkerMembershipSession workerSession(MetaClient client, MetaRoute route, String id,
-            String domain, String incarnation, Duration lease, byte[] inventory, boolean ready) throws Exception {
-        var registration = WorkerRegistration.newBuilder()
+    private static WorkerRegistration.Builder workerRegistration(String id, String domain,
+            String incarnation, byte[] inventory) {
+        return WorkerRegistration.newBuilder()
                 .setIdentity(WorkerProcessIdentity.newBuilder().setWorkerId(id).setAdmissionDomainId(domain)
                         .setIncarnationId(incarnation))
                 .setHost(id + ".worker.example").setHttpPort(8090).setTransportPort(8091)
                 .setResultPort(0).setCopyTlsPort(0).setProtocolVersion(2).setCdcIngestSupported(false)
-                .setCapabilityInventory(ByteString.copyFrom(inventory)).build();
+                .setCapabilityInventory(ByteString.copyFrom(inventory));
+    }
+
+    private static WorkerMembershipSession workerSession(MetaClient client, MetaRoute route, String id,
+            String domain, String incarnation, Duration lease, byte[] inventory, boolean ready) throws Exception {
+        var registration = workerRegistration(id, domain, incarnation, inventory).build();
         var session = client.workerMembership(route, registration, lease);
         session.register(Optional.empty(), deadline(10));
         if (ready) {

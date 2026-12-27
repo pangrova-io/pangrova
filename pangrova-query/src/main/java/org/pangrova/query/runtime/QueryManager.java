@@ -26,6 +26,7 @@ import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.query.api.session.SqlSessionAdmission;
 import org.pangrova.query.lifecycle.TenantAdmissionPort.VerifiedTenant;
+import org.pangrova.query.lifecycle.TenantAdmissionPort.QueryAccess;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 
 import java.time.Duration;
@@ -926,6 +927,24 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
         admission.setClusterController(controller);
     }
 
+    /** Resolve the authenticated caller before touching the registry or suspending a status observer. */
+    public QueryAccess readAccess(String principal, String tenantClaim) {
+        var access = tenantAdmission == null ? QueryAccess.byPrincipal(principal)
+                : tenantAdmission.readAccess(principal, tenantClaim);
+        if (!access.principal().equals(principal == null ? "anonymous" : principal)) {
+            throw new AuthorizationDeniedException("Query visibility principal differs from the caller");
+        }
+        access.requireCurrent();
+        return access;
+    }
+
+    /** Cancels only the exact visible resident, never a replacement or a pending submission sharing its id. */
+    public boolean cancelResident(String queryId, QueryStateMachine owner, QueryAccess access) {
+        if (!access.permits(owner) || queries.get(queryId) != owner) return false;
+        access.requireCurrent();
+        return cancelRegistered(queryId, owner);
+    }
+
     /** Requests cancellation and completes terminal effects for the query. */
     @Override
     public boolean cancelQuery(String queryId) {
@@ -936,7 +955,10 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             pendingCancellations.remove(queryId);
             return cancelled || pending.getState() == QueryState.CANCELLED;
         }
-        QueryStateMachine registered = queries.get(queryId);
+        return cancelRegistered(queryId, queries.get(queryId));
+    }
+
+    private boolean cancelRegistered(String queryId, QueryStateMachine registered) {
         boolean cancelled = registered != null && registered.tryTransition(QueryState.CANCELLED);
         if (registered != null) {
             if (cancelled) {

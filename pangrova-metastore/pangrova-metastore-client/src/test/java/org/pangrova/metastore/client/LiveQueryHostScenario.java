@@ -1,0 +1,74 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
+import org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
+
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.function.Consumer;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** Inputs to a host qualification on the same authenticated Rust cluster as the registry test. */
+record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String journalScope,
+        String journalPrefix, Start<T> host) {
+    /** Only the designated host and its two service identities leave the client fixture. */
+    record Deployment(Path directory, MetaRoute root, MetaClientConfig coordinator,
+            TestTlsAuthority.Identity issuer, TestTlsAuthority.Identity provider,
+            Consumer<CoordinatorProcessIdentity> enroll) {
+        private MetaClient connect(TestTlsAuthority.Identity account) {
+            return new MetaClient(new MetaClientConfig(coordinator.hostname(), coordinator.port(),
+                    coordinator.tlsServerName(), coordinator.clusterIncarnation(), coordinator.groupId(),
+                    coordinator.rootCa(), account.certificateChain(), account.privateKey(),
+                    coordinator.peerCertificateSha256()));
+        }
+    }
+
+    record Observation(MetaRoute source, MetaRoute execution, CurrentCoordinatorEnrollment enrollment,
+            MetaClient issuer, MetaClient provider) {}
+
+    record Witness<T>(CoordinatorProcessFence member, ByteString certificate, long enrollmentRevision, T journal) {}
+
+    record Publication<T>(CoordinatorProcessIdentity identity, Read<T> read, History history) {
+        /** Reopen all three mTLS channels for each observation. No proof survives the restart. */
+        Witness<T> observe(Deployment deployment, MetaRoute registry, MetaRoute source, MetaRoute execution,
+                Instant deadline) throws Exception {
+            try (var observer = new MetaClient(deployment.coordinator());
+                 var issuer = deployment.connect(deployment.issuer());
+                 var provider = deployment.connect(deployment.provider())) {
+                var response = observer.coordinatorMembershipClient(registry, identity).readEnrollment(deadline);
+                assertTrue(response.hasEnrollment(), response::toString);
+                var enrollment = response.getEnrollment();
+                assertTrue(enrollment.hasMemberFence());
+                assertEquals(identity, enrollment.getMemberFence().getIdentity());
+                observer.requireLocalLeafSha256(HexFormat.of().formatHex(enrollment.getCertificateSha256().toByteArray()));
+                var journal = read.verify(new Observation(source, execution, enrollment, issuer, provider));
+                assertNotNull(journal);
+                return new Witness<>(enrollment.getMemberFence(), enrollment.getCertificateSha256(),
+                        enrollment.getEnrollmentRevision(), journal);
+            }
+        }
+    }
+
+    @FunctionalInterface
+    interface History {
+        void verify(Deployment deployment) throws Exception;
+    }
+
+    @FunctionalInterface
+    interface Start<T> {
+        Publication<T> start(Deployment deployment) throws Exception;
+    }
+
+    @FunctionalInterface
+    interface Read<T> {
+        T verify(Observation observation) throws Exception;
+    }
+}

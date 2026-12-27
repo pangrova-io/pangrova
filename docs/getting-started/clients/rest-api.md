@@ -742,7 +742,15 @@ cancellation requests are scoped to the submitting principal.
 `GET /v1/query/{queryId}/state?history=true` reads diagnostic history and returns
 only `query_id` and the recorded `state`.
 
-In Meta mode, use the submitting principal with an active membership in
+In Meta mode, live query status, cancellation, query lists, the web UI and
+resident profiles require the submitting principal and the original tenant.
+A supplied `tenant_id` must match active membership. The owner checks this
+scope on forwarded requests and again before returning a suspended status
+response. A tenant change can therefore hide an earlier query from the same
+principal. An unavailable membership authority returns HTTP 503. These reads
+do not acquire a query slot.
+
+For Meta diagnostic history, use the submitting principal with active membership in
 the original tenant. The serving Coordinator reads the retained journal
 by query ID, including when the original Coordinator is offline. An
 accepted query without a committed terminal event reports `QUEUED`.

@@ -26,6 +26,7 @@ import org.pangrova.server.coordinator.http.request.QueryRequestFingerprint;
 import org.pangrova.server.coordinator.http.request.QueryStatusWaits;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.query.lifecycle.QueryStateMachine;
+import org.pangrova.query.lifecycle.TenantAdmissionPort.QueryAccess;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.observability.profiling.ProfilerEndpoint;
 import org.pangrova.query.profiling.QueryProfileService;
@@ -163,6 +164,18 @@ public final class QueryResource {
         return (prop instanceof UserIdentity uid) ? uid : null;
     }
 
+    /** Only the verified request identity or a signed peer command supplies this constraint. */
+    record Caller(String principal, String tenantClaim) {
+        QueryAccess select(QueryManager manager) {
+            return manager.readAccess(principal, tenantClaim);
+        }
+    }
+
+    static Caller caller(ContainerRequestContext request) {
+        var user = extractUserIdentity(request);
+        return user == null ? new Caller(null, null) : new Caller(user.principal(), user.attributes().get("tenant_id"));
+    }
+
     /** Reads the owner projection or suspends an observer until its selected event or deadline. */
     @GET
     @Path("/{queryId}/state")
@@ -176,19 +189,19 @@ public final class QueryResource {
                               @Suspended AsyncResponse response) {
         var observation = new Observation(afterVersion, waitMillis, target, observer);
         validateObservation(observation, history);
-        String principal = AuthenticationFilter.queryPrincipal(requestContext);
+        var caller = caller(requestContext);
         QueryStateMachine owner = queryManager.getStateMachine(queryId);
         if (history) {
             var identity = extractUserIdentity(requestContext);
-            response.resume(identity == null || owner != null && !owner.isOwnedBy(principal)
+            response.resume(identity == null || owner != null && !owner.isOwnedBy(identity.principal())
                     ? queryNotFound(queryId) : historicalStatus(queryId, identity));
             return;
         }
         if (owner == null
-                && relay(queryId, principal, QueryPeerOperation.STATE, observation, requestContext, response)) {
+                && relay(queryId, caller, QueryPeerOperation.STATE, observation, requestContext, response)) {
             return;
         }
-        observe(queryId, principal, observation, owner, response);
+        observe(queryId, caller, observation, owner, response);
     }
 
     /** Returns the original authenticated receipt outcome after durable physical retirement. */
@@ -230,37 +243,40 @@ public final class QueryResource {
         }
     }
 
-    void observeLocal(String queryId, String principal, Observation observation, AsyncResponse response) {
+    void observeLocal(String queryId, Caller caller, Observation observation, AsyncResponse response) {
         validateObservation(observation, false);
-        observe(queryId, principal, observation, queryManager.getStateMachine(queryId), response);
+        observe(queryId, caller, observation, queryManager.getStateMachine(queryId), response);
     }
 
-    private void observe(String queryId, String principal, Observation observation, QueryStateMachine owner,
+    private void observe(String queryId, Caller caller, Observation observation, QueryStateMachine owner,
             AsyncResponse response) {
         if (owner == null) {
             response.resume(observation.afterVersion() >= 0 ? ownerUnavailable() : queryNotFound(queryId));
             return;
         }
-        if (!owner.isOwnedBy(principal)) {
+        var access = caller.select(queryManager);
+        if (!access.permits(owner)) {
             response.resume(queryNotFound(queryId));
             return;
         }
         var current = queryManager.observeOwnerStatus(queryId, owner);
+        access.requireCurrent();
         if (observation.waitMillis() == 0 || current.reaches(observation.target(), observation.afterVersion())) {
-            response.resume(statusResponse(queryId, current, owner));
+            response.resume(statusResponse(queryId, current, owner, access));
             return;
         }
-        statusWaits.suspend(queryId, principal, observation.observer(), owner, observation.target(),
+        // QueryStatusWaits renders on the HTTP executor or timeout handler, outside the state transition.
+        statusWaits.suspend(queryId, access.principal(), observation.observer(), owner, observation.target(),
                 observation.afterVersion(), observation.waitMillis(), response,
-                status -> statusResponse(queryId, status, owner));
+                status -> statusResponse(queryId, status, owner, caller.select(queryManager)));
     }
 
-    boolean relay(String queryId, String principal, QueryPeerOperation operation, Observation observation,
+    boolean relay(String queryId, Caller caller, QueryPeerOperation operation, Observation observation,
             ContainerRequestContext requestContext, AsyncResponse response) {
-        if (queryPeers == null || extractUserIdentity(requestContext) == null) return false;
+        if (queryPeers == null || caller.principal() == null) return false;
         String ticket = requestContext.getHeaderString(QueryOwnerEndpoint.ROUTE_HEADER);
-        return ticket != null && queryPeers.forward(ticket, queryId, principal, ownerEndpoint.get(),
-                operation, observation, response);
+        return ticket != null && queryPeers.forward(ticket, queryId, caller.principal(), caller.tenantClaim(),
+                ownerEndpoint.get(), operation, observation, response);
     }
 
     private Response historicalStatus(String queryId, UserIdentity identity) {
@@ -283,11 +299,14 @@ public final class QueryResource {
     }
 
     private static Response statusResponse(String queryId, QueryStateMachine.Status status,
-            QueryStateMachine owner) {
+            QueryStateMachine owner, QueryAccess access) {
+        if (!access.permits(owner)) return queryNotFound(queryId);
         ErrorDetail error = status.error() == null ? null : QueryResponseMapper.failure(status.error());
-        return Response.ok(new QueryStatusResponse(queryId, status.state().name(),
+        var result = Response.ok(new QueryStatusResponse(queryId, status.state().name(),
                 error, stats(status, owner), status.disposition(), status.endpoint(), status.version(),
                 status.drained(), QueryResponseMapper.branchSelection(status.branchSelection()))).build();
+        access.requireCurrent();
+        return result;
     }
 
     /**
@@ -315,29 +334,32 @@ public final class QueryResource {
     @Path("/{queryId}/cancel")
     public void cancelQuery(@PathParam("queryId") String queryId,
             @Context ContainerRequestContext requestContext, @Suspended AsyncResponse response) {
-        String principal = AuthenticationFilter.queryPrincipal(requestContext);
+        var caller = caller(requestContext);
         var owner = queryManager.getStateMachine(queryId);
-        if (owner == null && relay(queryId, principal, QueryPeerOperation.CANCEL, null, requestContext, response)) {
+        if (owner == null && relay(queryId, caller, QueryPeerOperation.CANCEL, null, requestContext, response)) {
             return;
         }
-        response.resume(cancelLocal(queryId, principal, owner));
+        response.resume(cancelLocal(queryId, caller, owner));
     }
 
-    Response cancelLocal(String queryId, String principal) {
-        return cancelLocal(queryId, principal, queryManager.getStateMachine(queryId));
+    Response cancelLocal(String queryId, Caller caller) {
+        return cancelLocal(queryId, caller, queryManager.getStateMachine(queryId));
     }
 
-    private Response cancelLocal(String queryId, String principal, QueryStateMachine owner) {
-        if (owner == null || !owner.isOwnedBy(principal)) {
+    private Response cancelLocal(String queryId, Caller caller, QueryStateMachine owner) {
+        var access = caller.select(queryManager);
+        if (!access.permits(owner)) {
             return Response.status(Response.Status.NOT_FOUND)
                     .entity(new CancelResponse(queryId, false, "NOT_FOUND"))
                     .build();
         }
-        if (isTerminalState(owner.status().state())) {
+        var state = owner.status().state();
+        access.requireCurrent();
+        if (isTerminalState(state)) {
             return Response.ok(new CancelResponse(queryId, false, "ALREADY_TERMINAL"))
                     .build();
         }
-        boolean cancelled = queryManager.cancelQuery(queryId);
+        boolean cancelled = queryManager.cancelResident(queryId, owner, access);
         if (cancelled) {
             return Response.status(HTTP_STATUS_ACCEPTED)
                     .entity(new CancelResponse(queryId, true, "CANCEL_ACCEPTED"))
@@ -353,27 +375,28 @@ public final class QueryResource {
     @Produces("image/svg+xml")
     public void getProfile(@PathParam("queryId") String queryId,
             @Context ContainerRequestContext requestContext, @Suspended AsyncResponse response) {
-        String principal = AuthenticationFilter.queryPrincipal(requestContext);
+        var caller = caller(requestContext);
         var owner = queryManager.getStateMachine(queryId);
         if (owner == null
-                && relay(queryId, principal, QueryPeerOperation.FLAME_GRAPH, null, requestContext, response)) {
+                && relay(queryId, caller, QueryPeerOperation.FLAME_GRAPH, null, requestContext, response)) {
             return;
         }
-        response.resume(flameGraph(queryId, principal, owner));
+        response.resume(flameGraph(queryId, caller, owner));
     }
 
-    Response flameGraphLocal(String queryId, String principal) {
-        return flameGraph(queryId, principal, queryManager.getStateMachine(queryId));
+    Response flameGraphLocal(String queryId, Caller caller) {
+        return flameGraph(queryId, caller, queryManager.getStateMachine(queryId));
     }
 
-    private Response flameGraph(String queryId, String principal, QueryStateMachine owner) {
+    private Response flameGraph(String queryId, Caller caller, QueryStateMachine owner) {
         if (profilerEndpoint == null) {
             return Response.status(Response.Status.NOT_FOUND)
                     .type(MediaType.APPLICATION_JSON)
                     .entity(new ErrorDetail("NOT_FOUND", "NOT_FOUND", "Profiler not available"))
                     .build();
         }
-        if (owner != null && !owner.isOwnedBy(principal)) {
+        var access = caller.select(queryManager);
+        if ((owner != null || access.tenant().isPresent()) && !access.permits(owner)) {
             return profileNotFound(queryId);
         }
         byte[] flameGraphData;
@@ -389,6 +412,7 @@ public final class QueryResource {
         if (flameGraphData == null || flameGraphData.length == 0 || owner == null) {
             return profileNotFound(queryId);
         }
+        access.requireCurrent();
         return Response.ok(flameGraphData, "image/svg+xml").build();
     }
 
@@ -399,27 +423,27 @@ public final class QueryResource {
     public void getProfileJson(@PathParam("queryId") String queryId,
             @QueryParam("history") @DefaultValue("false") boolean history,
             @Context ContainerRequestContext requestContext, @Suspended AsyncResponse response) {
-        String principal = AuthenticationFilter.queryPrincipal(requestContext);
+        var caller = caller(requestContext);
         var owner = queryManager.getStateMachine(queryId);
         if (!history && owner == null
-                && relay(queryId, principal, QueryPeerOperation.PROFILE, null, requestContext, response)) {
+                && relay(queryId, caller, QueryPeerOperation.PROFILE, null, requestContext, response)) {
             return;
         }
-        response.resume(jsonProfile(queryId, principal, history, owner));
+        response.resume(jsonProfile(queryId, caller, history, owner));
     }
 
-    Response jsonProfileLocal(String queryId, String principal) {
-        return jsonProfile(queryId, principal, false, queryManager.getStateMachine(queryId));
+    Response jsonProfileLocal(String queryId, Caller caller) {
+        return jsonProfile(queryId, caller, false, queryManager.getStateMachine(queryId));
     }
 
-    private Response jsonProfile(String queryId, String principal, boolean history, QueryStateMachine owner) {
+    private Response jsonProfile(String queryId, Caller caller, boolean history, QueryStateMachine owner) {
         if (queryProfileService == null) {
             return Response.status(Response.Status.NOT_FOUND)
                     .entity(new ErrorDetail("NOT_FOUND", "NOT_FOUND",
                             "Query profile service not available"))
                     .build();
         }
-        return queryProfileService.getVisibleProfile(queryId, principal, owner, history)
+        return queryProfileService.getVisibleProfile(queryId, caller.select(queryManager), owner, history)
                 .map(profile -> Response.ok(profile).build()).orElseGet(() -> profileNotFound(queryId));
     }
 

@@ -30,6 +30,7 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import org.pangrova.query.api.exception.IdempotencyConflictException;
+import org.pangrova.query.api.exception.QueryRejectedException;
 import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.journal.QueryAcceptance;
 import org.pangrova.query.api.journal.QueryAcceptanceAdmission;
@@ -307,16 +308,16 @@ final class MetaQueryJournalPublisher {
                 for (var state : TerminalState.values()) {
                     if (state.tag() == tag) return Optional.of(QueryState.valueOf(state.name()));
                 }
-                throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+                throw new QueryRejectedException("Meta query history is unavailable");
             }
             if (result instanceof QueryJournalAuthorityClient.RetainedCondition condition
                     && (condition.condition() == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_ABSENT
                     || condition.condition() == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_RECEIPT_EXPIRED)) {
                 return Optional.empty();
             }
-            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+            throw new QueryRejectedException("Meta query history is unavailable");
         } catch (StatusRuntimeException | IOException failure) {
-            throw MetaQueryJournalTransfer.unavailable("history", SourceAuthorityUnavailable.Reason.UNAVAILABLE);
+            throw new QueryRejectedException("Meta query history is unavailable");
         }
     }
 

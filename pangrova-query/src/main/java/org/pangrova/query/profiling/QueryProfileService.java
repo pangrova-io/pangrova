@@ -3,6 +3,7 @@ package org.pangrova.query.profiling;
 import org.pangrova.query.api.audit.QueryAuditRecord;
 import org.pangrova.query.audit.QueryAuditService;
 import org.pangrova.query.lifecycle.QueryStateMachine;
+import org.pangrova.query.lifecycle.TenantAdmissionPort.QueryAccess;
 
 import java.util.List;
 import java.util.Optional;
@@ -26,19 +27,22 @@ public final class QueryProfileService {
     /** Retrieves a durable profile for the exact submitting principal. */
     public Optional<QueryProfile> getProfile(String queryId, String principal) {
         if (principal == null || principal.isBlank()) return Optional.empty();
-        return auditService.findByQueryId(queryId, principal).map(this::buildProfile);
+        return getVisibleProfile(queryId, QueryAccess.byPrincipal(principal), null, true);
     }
 
     /** Observes the local query, or reads durable audit history when explicitly requested. */
-    public Optional<QueryProfile> getVisibleProfile(String queryId, String principal, QueryStateMachine owner,
+    public Optional<QueryProfile> getVisibleProfile(String queryId, QueryAccess access, QueryStateMachine owner,
             boolean history) {
-        if (owner != null && !owner.isOwnedBy(principal)) {
-            return Optional.empty();
-        }
-        if (history) {
-            return getProfile(queryId, principal);
-        }
-        return owner == null ? Optional.empty() : owner.terminalAudit().map(this::buildProfile);
+        if (owner != null && !access.permits(owner)) return Optional.empty();
+        access.requireCurrent();
+        var record = history ? auditService.findByQueryId(queryId, access.principal())
+                : Optional.ofNullable(owner).flatMap(QueryStateMachine::terminalAudit);
+        var visible = record.filter(row -> queryId.equals(row.queryId())
+                && access.permits(row.userId(), row.tenantId()));
+        access.requireCurrent();
+        var profile = visible.map(this::buildProfile);
+        access.requireCurrent();
+        return profile;
     }
 
     private QueryProfile buildProfile(QueryAuditRecord record) {

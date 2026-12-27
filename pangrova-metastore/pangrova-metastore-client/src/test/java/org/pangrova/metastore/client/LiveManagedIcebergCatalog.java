@@ -45,6 +45,14 @@ final class LiveManagedIcebergCatalog {
     private LiveManagedIcebergCatalog() {}
 
     static List<Row> rows() throws IOException {
+        return rows(true);
+    }
+
+    static List<Row> emptyCatalogRows() throws IOException {
+        return rows(false);
+    }
+
+    private static List<Row> rows(boolean includeDescriptors) throws IOException {
         var rows = new ArrayList<Row>();
         rows.add(SourceBootstrapCodec.aclAuthorizationRevision(1));
         rows.add(SourceBootstrapCodec.aclTenant(TENANT, true, List.of(), List.of(),
@@ -55,11 +63,13 @@ final class LiveManagedIcebergCatalog {
             assertNotNull(input);
             var lines = new String(input.readAllBytes(), StandardCharsets.US_ASCII).lines().toList();
             assertEquals(6, lines.size());
-            for (int index = 0; index < lines.size(); index++) {
+            int aclRows = 4;
+            int selected = includeDescriptors ? lines.size() : aclRows;
+            for (int index = 0; index < selected; index++) {
                 var pair = lines.get(index).split(" ");
                 assertEquals(2, pair.length);
                 rows.add(new Row(HexFormat.of().parseHex(pair[0]), HexFormat.of().parseHex(pair[1]),
-                        index < 4 ? 1 : 6, index == 4));
+                        index < aclRows ? 1 : 6, index == aclRows));
             }
         }
         return List.copyOf(rows);

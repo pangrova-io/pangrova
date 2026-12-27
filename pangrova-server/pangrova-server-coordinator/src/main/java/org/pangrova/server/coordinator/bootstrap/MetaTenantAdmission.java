@@ -20,6 +20,13 @@ record MetaTenantAdmission(MetaTenantMembership tenants, Duration timeout) imple
     }
 
     @Override
+    public QueryAccess readAccess(String principal, String tenantClaim) {
+        var selection = tenants.resolve(principal, tenantClaim, timeout);
+        return QueryAccess.scoped(selection.active().principal(), selection.active().tenant(),
+                selection.requireCurrent());
+    }
+
+    @Override
     public VerifiedTenant resolveTenant(UserIdentity user, Function<String, LocalUsage> usageByTenant) {
         Objects.requireNonNull(usageByTenant, "usageByTenant");
         var selected = tenants.resolve(user, timeout);

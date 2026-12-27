@@ -4607,6 +4607,7 @@ artifacts:
         - pangrova-metastore-workflow-api
         - pangrova-metastore-workflow-postgresql
         - pangrova-observability-api
+        - pangrova-observability-instrumentation
         - pangrova-observability-sdk
         - pangrova-parser
         - pangrova-planner
