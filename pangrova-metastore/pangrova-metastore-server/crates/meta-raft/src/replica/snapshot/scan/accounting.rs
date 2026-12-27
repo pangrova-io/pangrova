@@ -248,6 +248,11 @@ impl GenerationQuota {
         if &actual != receipt {
             return Err(err("receipt differs under committed scope policy"));
         }
+        if let OperationReceipt::SourceAuthority(original) = receipt {
+            crate::replica::source::snapshot::require_session_assignment(
+                view, generation, original,
+            )?;
+        }
         if let state::OperationReceipt::Worker(r) = receipt {
             let actor = SnapshotOwner::worker_pool_actor(view, generation, &r.identity)?;
             r.require_qualified_pool(actor.qualified_worker_pool_id.as_deref())

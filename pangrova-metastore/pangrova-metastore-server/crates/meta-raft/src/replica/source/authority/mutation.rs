@@ -254,5 +254,11 @@ pub(crate) async fn prepare(
     )
     .await?;
     let (value, expires) = cut.value;
+    let deadline = match &value {
+        SourceAuthorityPrepared::Known(receipt) => {
+            super::replay_deadline(deadline, cut.observed, receipt)?
+        }
+        _ => deadline,
+    };
     Ok((value, ReadPublication::new(deadline, cut.observed, expires)))
 }

@@ -258,12 +258,13 @@ final class MetaSqlSessionStoreTest {
     private static final class InProcessSourceService extends SourceAuthorityServiceGrpc.SourceAuthorityServiceImplBase {
         private record SessionRecord(UUID id, long rev, Instant expiresAt, List<SourceSqlProperty> props,
                 boolean closed, String openKeyHex) {}
+        private record Assignment(SessionRecord revision, SourceSqlProperty property) {}
 
         private final byte[] clientLeafBytes;
         private final AtomicLong logIndex = new AtomicLong(10);
         private final Map<UUID, SessionRecord> sessions = new ConcurrentHashMap<>();
         private final Map<String, SessionRecord> openReceipts = new ConcurrentHashMap<>();
-        private final Map<String, SessionRecord> assignmentReceipts = new ConcurrentHashMap<>();
+        private final Map<String, Assignment> assignmentReceipts = new ConcurrentHashMap<>();
         volatile boolean forceExpiredReceipt;
 
         InProcessSourceService(String clientLeafHex) {
@@ -357,7 +358,7 @@ final class MetaSqlSessionStoreTest {
                 SessionRecord next = new SessionRecord(sessionId, expectedRev + 1,
                         current.expiresAt(), updated, false, current.openKeyHex());
                 sessions.put(sessionId, next);
-                assignmentReceipts.put(sessionId + ":" + assignmentOp, next);
+                assignmentReceipts.put(sessionId + ":" + assignmentOp, new Assignment(next, prop));
                 replyCommitted(out, req, rev, next);
             } else if (actionTag == 3) { // CLOSE: uuid16
                 UUID sessionId = readUuid(buf);
@@ -407,14 +408,15 @@ final class MetaSqlSessionStoreTest {
                     }
                     UUID id = toUuid(req.getSessionId());
                     String op = req.getAssignmentReceipt().getOriginalOperationId().toStringUtf8();
-                    SessionRecord rec = assignmentReceipts.get(id + ":" + op);
-                    if (rec == null) {
+                    Assignment assignment = assignmentReceipts.get(id + ":" + op);
+                    if (assignment == null) {
                         out.onNext(ReadSourceSqlSessionResponse.newBuilder()
                                 .setUnavailable(SourceAuthorityUnavailable.newBuilder()
                                         .setReason(SourceAuthorityUnavailable.Reason.UNAVAILABLE)).build());
                     } else {
                         out.onNext(ReadSourceSqlSessionResponse.newBuilder()
-                                .setObservation(observation(req, idx, now, rec)
+                                .setObservation(observation(req, idx, now, assignment.revision())
+                                        .setAssignedProperty(assignment.property())
                                         .setAssignmentReceipt(req.getAssignmentReceipt()))
                                 .build());
                     }

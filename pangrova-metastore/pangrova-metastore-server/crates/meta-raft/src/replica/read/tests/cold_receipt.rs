@@ -1624,7 +1624,23 @@ async fn body(first_retirement: bool) {
     })
     .await
     .unwrap();
+    let original = crate::replica::SourceAuthorityOriginal {
+        route: source_route.clone(),
+        operation_id: source_op.clone(),
+        absolute_deadline: shift(base, 6),
+        intent_sha256: source_receipt.intent_sha256,
+        intent: source_intent.clone(),
+        archive_evidence: None,
+    };
     if let Some(second) = second {
+        // This fixture retired execution receipts only. The original SQL OPEN is hot.
+        Box::pin(source::replay_window(
+            &group,
+            &original,
+            &source_receipt,
+            || crate::replica::source::authority::SourceCaller::initial(issuer_cert),
+        ))
+        .await;
         let actor = Box::pin(selection::issue(
             &group,
             &f.root.route,
@@ -1913,14 +1929,6 @@ async fn body(first_retirement: bool) {
         other => panic!("exact archived source SQL OPEN read required: {other:?}"),
     }
     assert!(controlled.reads.load(Ordering::SeqCst) > source_reads);
-    let original = crate::replica::SourceAuthorityOriginal {
-        route: source_route.clone(),
-        operation_id: source_op.clone(),
-        absolute_deadline: shift(base, 6),
-        intent_sha256: source_receipt.intent_sha256,
-        intent: source_intent.clone(),
-        archive_evidence: None,
-    };
     Box::pin(source::qualify(
         &group,
         &controlled,

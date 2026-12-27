@@ -37,38 +37,38 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
     public QueryAcceptanceAdmission accept(String queryId, String sql, QuerySession session,
             QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs,
             ExecutionAnchor anchor) {
-        if (session.sqlSessionAdmission().isEmpty()) {
-            return local.accept(queryId, sql, session, state, request, retentionMs, anchor);
-        }
-        var meta = accepted.accept(queryId, sql, session, request, retentionMs, anchor);
-        if (!meta.newExecution()) {
-            return meta;
-        }
-        var durable = local.accept(queryId, sql, session, state, request, retentionMs, anchor);
-        if (!durable.newExecution()) {
-            throw new IllegalStateException(
-                    "Local query acceptance already existed after Meta accepted this exact query");
-        }
-        return new QueryAcceptanceAdmission(true, durable.acceptance());
+        requireOrdinary(session);
+        return local.accept(queryId, sql, session, state, request, retentionMs, anchor);
     }
 
     @Override
     public QueryAcceptanceAdmission acceptRecoverableRead(String queryId, String sql, QuerySession session,
             QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs,
             ExecutionAnchor anchor) {
-        if (session.sqlSessionAdmission().isEmpty()) {
-            return local.acceptRecoverableRead(queryId, sql, session, state, request, retentionMs, anchor);
+        requireOrdinary(session);
+        return local.acceptRecoverableRead(queryId, sql, session, state, request, retentionMs, anchor);
+    }
+
+    private static void requireOrdinary(QuerySession session) {
+        if (session.sqlSessionAdmission().isPresent()) {
+            throw new IllegalArgumentException("Selected SQL session requires original query acceptance");
         }
-        var meta = accepted.accept(queryId, sql, session, request, retentionMs, anchor);
+    }
+
+    @Override
+    public QueryAcceptanceAdmission acceptSession(String queryId, String originalSql, QuerySession session,
+            QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs,
+            ExecutionAnchor anchor) {
+        var meta = accepted.accept(queryId, originalSql, session, request, retentionMs, anchor);
         if (!meta.newExecution()) {
             return meta;
         }
-        var durable = local.acceptRecoverableRead(queryId, sql, session, state, request, retentionMs, anchor);
+        var durable = local.accept(queryId, state.getSql(), session, state, request, retentionMs, anchor);
         if (!durable.newExecution()) {
             throw new IllegalStateException(
                     "Local query acceptance already existed after Meta accepted this exact query");
         }
-        return new QueryAcceptanceAdmission(true, durable.acceptance());
+        return durable;
     }
 
     @Override public boolean reserveCoordinatorStatement(ExecutionAnchor anchor) {

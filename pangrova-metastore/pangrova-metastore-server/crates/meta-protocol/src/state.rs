@@ -2182,6 +2182,7 @@ mod tests {
                 revision: 0,
                 expires_at: instant(1000),
                 properties: SqlProperties(vec![SqlProperty::Catalog("a".repeat(200))]),
+                assigned_property_rank: None,
                 closed: false,
             },
         });

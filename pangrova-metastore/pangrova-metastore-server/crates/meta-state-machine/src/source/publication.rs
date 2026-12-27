@@ -478,7 +478,7 @@ pub(super) fn plan_sql_session(
                 revision,
                 expires_at,
                 properties,
-                closed: _,
+                ..
             } if *session_id == h.session_id
                 && *revision == r.revision
                 && *expires_at == h.expires_at
@@ -508,11 +508,12 @@ pub(super) fn plan_sql_session(
                 session_id,
                 expected_revision,
                 assignment_operation_id,
+                property,
                 ..
             } => {
                 if *session_id != h.session_id
                     || expected_revision.checked_add(1) != Some(r.revision)
-                    || r.assigned_operation.as_ref() != Some(assignment_operation_id)
+                    || r.assignment()? != (assignment_operation_id.as_slice(), property)
                 {
                     return Err(CodecError::Inconsistent);
                 }
@@ -533,7 +534,7 @@ pub(super) fn plan_sql_session(
         return Err(CodecError::Inconsistent);
     }
     let mut changes = Vec::new();
-    let (h, r, closed) = match &i.mutation {
+    let (h, r, closed, assigned_property_rank) = match &i.mutation {
         SqlSessionMutation::Open {
             session_id,
             open_key_sha256,
@@ -562,7 +563,7 @@ pub(super) fn plan_sql_session(
             }));
             changes.push(SqlSessionCell::TenantRoster(roster));
             changes.push(SqlSessionCell::Revision(r.clone()));
-            (h, r, false)
+            (h, r, false, None)
         }
         SqlSessionMutation::Set {
             session_id,
@@ -595,7 +596,7 @@ pub(super) fn plan_sql_session(
                 now,
             )?;
             changes.push(SqlSessionCell::Revision(r.clone()));
-            (h, r, false)
+            (h, r, false, Some(property.rank()))
         }
         SqlSessionMutation::Close { session_id } => {
             let head = current.head.ok_or(CodecError::Inconsistent)?;
@@ -606,7 +607,7 @@ pub(super) fn plan_sql_session(
             let roster = current.tenant_roster.close(head, now)?;
             let h = sessions::plan_close(head, &i.actor.owner, *session_id, now)?;
             changes.push(SqlSessionCell::TenantRoster(roster));
-            (h, r.clone(), true)
+            (h, r.clone(), true, None)
         }
     };
     changes.push(SqlSessionCell::Head(h.clone()));
@@ -623,6 +624,7 @@ pub(super) fn plan_sql_session(
             revision: r.revision,
             expires_at: h.expires_at,
             properties: r.properties,
+            assigned_property_rank,
             closed,
         },
     };

@@ -143,6 +143,7 @@ pub(super) async fn qualify(
             };
             publication.check(clock.as_ref()).unwrap();
             assert_eq!(replayed, receipt);
+            Box::pin(replay_window(group, &original, &receipt, caller)).await;
             assert!(matches!(
                 history.unwrap(),
                 SourceSqlSessionReadOutcome::Selected(
@@ -164,6 +165,70 @@ pub(super) async fn qualify(
             );
         }
     }
+}
+
+/// Recheck the actual hot record or the exact provider evidence on the last
+/// ReadIndex. Advance only the status clock. The original operation deadline
+/// is long past, but the SQL receipt still has one second of replay left.
+pub(super) async fn replay_window(
+    group: &RootGroup,
+    original: &SourceAuthorityOriginal,
+    receipt: &meta_protocol::source::publication::SourceAuthorityReceipt,
+    caller: impl Fn() -> SourceCaller,
+) {
+    use meta_protocol::source::publication::SourceOutcome;
+    let SourceOutcome::SqlSession { expires_at, .. } = &receipt.outcome else {
+        panic!("expected SQL receipt")
+    };
+    let end = shift(*expires_at, 7 * 24 * 60 * 60);
+    let start = shift(end, -1);
+    let raft = group.qualification_raft();
+    let deadline = ReadDeadline::start(start, shift(end, 3)).unwrap();
+    let clock = Arc::new(ActualClock(Mutex::new(start)));
+    let (SourceAuthorityResolved::Status(SourceAuthorityStatus::Receipt(found)), status) =
+        authority::resolve(&raft, original.clone(), caller(), deadline, clock.clone())
+            .await
+            .unwrap()
+    else {
+        panic!("live history must resolve the original receipt")
+    };
+    assert_eq!(&found, receipt);
+    let prepare = || {
+        authority::prepare(
+            &raft,
+            SourceMutation::Command(original.clone()),
+            caller(),
+            deadline,
+            clock.clone(),
+        )
+    };
+    let (SourceAuthorityPrepared::Known(found), preflight) = prepare().await.unwrap() else {
+        panic!("live preflight must retain the operation")
+    };
+    assert_eq!(&found, receipt);
+    status.check(clock.as_ref()).unwrap();
+    preflight.check(clock.as_ref()).unwrap();
+    *clock.0.lock().unwrap() = end;
+    assert!(deadline.check(end, Some(start)).is_ok());
+    for proof in [status, preflight] {
+        assert_eq!(
+            proof.check(clock.as_ref()),
+            Err(ReadFailure::DeadlineExceeded),
+            "late SQL receipt published after the exclusive replay boundary"
+        );
+    }
+    assert_eq!(
+        authority::resolve(&raft, original.clone(), caller(), deadline, clock.clone())
+            .await
+            .err(),
+        Some(ReadFailure::Unavailable),
+        "expired history must not produce a receipt or a missing-operation result"
+    );
+    assert_eq!(
+        prepare().await.err(),
+        Some(ReadFailure::Unavailable),
+        "expired history must not authorize reusing this operation id"
+    );
 }
 
 /// Observe both original history lookups one second before the live recovery

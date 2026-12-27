@@ -88,7 +88,7 @@ pub enum SqlProperty {
     Locale(String),
 }
 impl SqlProperty {
-    fn rank(&self) -> u8 {
+    pub fn rank(&self) -> u8 {
         match self {
             Self::Catalog(_) => 1,
             Self::Schema(_) => 2,
@@ -145,6 +145,12 @@ impl SqlProperties {
         let v = Self(entries);
         v.append(&mut Vec::new())?;
         Ok(v)
+    }
+    pub(crate) fn by_rank(&self, rank: u8) -> Result<&SqlProperty, CodecError> {
+        self.0
+            .iter()
+            .find(|property| property.rank() == rank)
+            .ok_or(CodecError::Inconsistent)
     }
     fn replace(&self, property: SqlProperty) -> Result<Self, CodecError> {
         let mut values = self.0.clone();
@@ -324,6 +330,7 @@ pub fn assignment_receipt_operation_id(
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SqlSessionReadPurpose {
     ActiveHead,
+    ClosedHead,
     AssignmentReceipt { operation_id: Vec<u8> },
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -351,6 +358,7 @@ pub struct SqlSessionReadObservation {
     pub session_id: [u8; 16],
     pub revision: u64,
     pub properties: SqlProperties,
+    pub assigned_property: Option<SqlProperty>,
     pub expires_at: InstantValue,
     pub row_revision: u64,
     pub valid_through: InstantValue,
@@ -373,8 +381,31 @@ impl SqlSessionReadObservation {
             return Err(CodecError::Inconsistent);
         }
         head.require_active(&intent.owner, intent.session_id, revision.revision, now)?;
-        Self::selected(intent, head, revision, row_revision)
+        Self::selected(intent, head, revision, row_revision, None)
     }
+    /// A close changes only the head. The last revision row must predate it.
+    pub fn from_closed(
+        intent: &SqlSessionReadIntent,
+        head: &SqlSessionHead,
+        revision: &SqlSessionRevision,
+        head_revision: u64,
+        row_revision: u64,
+        now: InstantValue,
+    ) -> Result<Self, CodecError> {
+        intent.validate()?;
+        now.validate()?;
+        if intent.purpose != SqlSessionReadPurpose::ClosedHead
+            || head.closed_at.is_none_or(|closed| closed > now)
+            || now >= head.replay_until()?
+            || row_revision == 0
+            || head_revision <= row_revision
+            || revision.revision != head.current_revision
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        Self::selected(intent, head, revision, head_revision, None)
+    }
+
     pub fn from_assignment(
         intent: &SqlSessionReadIntent,
         head: &SqlSessionHead,
@@ -383,39 +414,18 @@ impl SqlSessionReadObservation {
         receipt: &crate::source::publication::SourceAuthorityReceipt,
         now: InstantValue,
     ) -> Result<SelectedSqlSessionRead, CodecError> {
-        use crate::source::publication::SourceOutcome;
         intent.validate()?;
         now.validate()?;
         let SqlSessionReadPurpose::AssignmentReceipt { operation_id } = &intent.purpose else {
             return Err(CodecError::Kind);
         };
-        if now < head.opened_at
-            || row_revision != receipt.applied_revision
-            || receipt.operation_id
-                != assignment_receipt_operation_id(&intent.owner, intent.session_id, operation_id)?
-            || revision.revision == 0
-            || revision.assigned_operation.as_ref() != Some(operation_id)
-        {
+        let (operation, property) =
+            revision.require_assignment_receipt(head, row_revision, receipt)?;
+        if now < head.opened_at || operation != operation_id.as_slice() {
             return Err(CodecError::Inconsistent);
         }
-        let SourceOutcome::SqlSession {
-            session_id,
-            revision: assigned,
-            expires_at,
-            properties,
-            closed: false,
-        } = &receipt.outcome
-        else {
-            return Err(CodecError::Kind);
-        };
-        if *session_id != intent.session_id
-            || *assigned != revision.revision
-            || *expires_at != head.expires_at
-            || properties != &revision.properties
-        {
-            return Err(CodecError::Inconsistent);
-        }
-        let original = Self::selected(intent, head, revision, row_revision)?;
+        let original =
+            Self::selected(intent, head, revision, row_revision, Some(property.clone()))?;
         if now >= original.valid_through {
             return Ok(SelectedSqlSessionRead::Rejected(
                 SqlSessionRejection::ReceiptExpired,
@@ -457,6 +467,7 @@ impl SqlSessionReadObservation {
             revision: 0,
             expires_at,
             properties,
+            assigned_property_rank: None,
             closed: false,
         } = &receipt.outcome
         else {
@@ -484,6 +495,7 @@ impl SqlSessionReadObservation {
             session_id: head.session_id,
             revision: 0,
             properties: revision.properties.clone(),
+            assigned_property: None,
             expires_at: head.expires_at,
             row_revision,
             valid_through: horizon,
@@ -494,6 +506,7 @@ impl SqlSessionReadObservation {
         head: &SqlSessionHead,
         revision: &SqlSessionRevision,
         row_revision: u64,
+        assigned_property: Option<SqlProperty>,
     ) -> Result<Self, CodecError> {
         head.append(&mut Vec::new())?;
         revision.append(&mut Vec::new())?;
@@ -507,13 +520,16 @@ impl SqlSessionReadObservation {
         }
         let valid_through = match intent.purpose {
             SqlSessionReadPurpose::ActiveHead => head.expires_at,
-            SqlSessionReadPurpose::AssignmentReceipt { .. } => head.replay_until()?,
+            SqlSessionReadPurpose::ClosedHead | SqlSessionReadPurpose::AssignmentReceipt { .. } => {
+                head.replay_until()?
+            }
         };
         Ok(Self {
             owner: intent.owner.clone(),
             session_id: intent.session_id,
             revision: revision.revision,
             properties: revision.properties.clone(),
+            assigned_property,
             expires_at: head.expires_at,
             row_revision,
             valid_through,
@@ -531,6 +547,11 @@ pub struct SqlSessionHead {
     pub open_key_sha256: Hash,
     pub lifetime_ms: u64,
 }
+/// A receipt retains the expiry fixed at OPEN, even after SET, close or archival.
+pub fn sql_session_replay_until(expires_at: InstantValue) -> Result<InstantValue, CodecError> {
+    expires_at.checked_add_millis(168 * 60 * 60 * 1000)
+}
+
 impl SqlSessionHead {
     fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         self.owner.append(p)?;
@@ -581,7 +602,7 @@ impl SqlSessionHead {
         Ok(v)
     }
     pub fn replay_until(&self) -> Result<InstantValue, CodecError> {
-        self.expires_at.checked_add_millis(168 * 60 * 60 * 1000)
+        sql_session_replay_until(self.expires_at)
     }
     pub fn require_active(
         &self,
@@ -609,9 +630,60 @@ pub struct SqlSessionRevision {
     pub session_id: [u8; 16],
     pub revision: u64,
     pub properties: SqlProperties,
-    pub assigned_operation: Option<Vec<u8>>,
+    assigned_operation: Option<SqlAssignment>,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SqlAssignment {
+    operation_id: Vec<u8>,
+    // SET can leave every value unchanged. Its key cannot be inferred from the resulting map.
+    property_rank: u8,
 }
 impl SqlSessionRevision {
+    pub fn assignment(&self) -> Result<(&[u8], &SqlProperty), CodecError> {
+        let assignment = self
+            .assigned_operation
+            .as_ref()
+            .ok_or(CodecError::Inconsistent)?;
+        let property = self.properties.by_rank(assignment.property_rank)?;
+        Ok((&assignment.operation_id, property))
+    }
+    /// Check immutable identity before applying any caller's read window.
+    /// Snapshot validation has no issuer, active session or current DDL owner.
+    pub fn require_assignment_receipt(
+        &self,
+        head: &SqlSessionHead,
+        row_revision: u64,
+        receipt: &crate::source::publication::SourceAuthorityReceipt,
+    ) -> Result<(&[u8], &SqlProperty), CodecError> {
+        let crate::source::publication::SourceOutcome::SqlSession {
+            session_id,
+            revision,
+            expires_at,
+            properties,
+            assigned_property_rank: Some(rank),
+            closed: false,
+        } = &receipt.outcome
+        else {
+            return Err(CodecError::Kind);
+        };
+        let (operation, property) = self.assignment()?;
+        if row_revision == 0
+            || row_revision != receipt.applied_revision
+            || self.session_id != head.session_id
+            || self.session_id != *session_id
+            || self.revision == 0
+            || self.revision != *revision
+            || self.revision > head.current_revision
+            || *expires_at != head.expires_at
+            || properties != &self.properties
+            || *rank != property.rank()
+            || receipt.operation_id
+                != assignment_receipt_operation_id(&head.owner, self.session_id, operation)?
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        Ok((operation, property))
+    }
     fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         if self.session_id == [0; 16]
             || self.revision > MAX_REVISION
@@ -624,10 +696,12 @@ impl SqlSessionRevision {
         self.properties.append(p)?;
         match &self.assigned_operation {
             None => p.push(0),
-            Some(op) => {
+            Some(_) => {
+                let (op, property) = self.assignment()?;
                 opaque(op)?;
                 p.push(1);
                 framed(p, op)?;
+                p.push(property.rank());
             }
         }
         Ok(())
@@ -639,7 +713,10 @@ impl SqlSessionRevision {
             properties: SqlProperties::read(r)?,
             assigned_operation: match r.u8()? {
                 0 => None,
-                1 => Some(read_frame(r, 128)?),
+                1 => Some(SqlAssignment {
+                    operation_id: read_frame(r, 128)?,
+                    property_rank: r.u8()?,
+                }),
                 _ => return Err(CodecError::NonCanonical),
             },
         };
@@ -1195,11 +1272,15 @@ pub fn plan_set(
     }
     let mut h = head.clone();
     h.current_revision += 1;
+    let property_rank = property.rank();
     let next = SqlSessionRevision {
         session_id: session,
         revision: h.current_revision,
         properties: current.properties.replace(property)?,
-        assigned_operation: Some(operation.to_vec()),
+        assigned_operation: Some(SqlAssignment {
+            operation_id: operation.to_vec(),
+            property_rank,
+        }),
     };
     next.append(&mut Vec::new())?;
     Ok((h, next))
@@ -1535,7 +1616,10 @@ mod selected_session_read_tests {
             session_id: [1; 16],
             revision: 1,
             properties: SqlProperties(vec![SqlProperty::Catalog("lake".into())]),
-            assigned_operation: Some(b"query".to_vec()),
+            assigned_operation: Some(SqlAssignment {
+                operation_id: b"query".to_vec(),
+                property_rank: 1,
+            }),
         }
     }
     fn active() -> SqlSessionReadIntent {
@@ -1545,6 +1629,33 @@ mod selected_session_read_tests {
             purpose: SqlSessionReadPurpose::ActiveHead,
         }
     }
+    #[test]
+    fn closed_head_requires_committed_close_exact_owner_revision_and_live_replay_window() {
+        let request = SqlSessionReadIntent {
+            purpose: SqlSessionReadPurpose::ClosedHead,
+            ..active()
+        };
+        let mut h = head();
+        let row = revision();
+        let read = SqlSessionReadObservation::from_closed;
+        assert!(read(&request, &h, &row, 8, 7, when(25)).is_err());
+        h.closed_at = Some(when(25));
+        let closed = read(&request, &h, &row, 8, 7, when(25)).unwrap();
+        assert_eq!(closed.row_revision, 8);
+        assert_eq!(closed.valid_through, h.replay_until().unwrap());
+        assert!(read(&request, &h, &row, 8, 7, when(111)).is_ok());
+        assert!(read(&request, &h, &row, 8, 7, when(24)).is_err());
+        assert!(read(&request, &h, &row, 8, 7, h.replay_until().unwrap()).is_err());
+        assert!(read(&request, &h, &row, 7, 7, when(25)).is_err());
+        assert!(read(&active(), &h, &row, 8, 7, when(25)).is_err());
+        let mut foreign = request.clone();
+        foreign.owner.principal = "other".into();
+        assert!(read(&foreign, &h, &row, 8, 7, when(25)).is_err());
+        let mut stale = h.clone();
+        stale.current_revision += 1;
+        assert!(read(&request, &stale, &row, 8, 7, when(25)).is_err());
+    }
+
     fn assignment() -> SqlSessionReadIntent {
         SqlSessionReadIntent {
             purpose: SqlSessionReadPurpose::AssignmentReceipt {
@@ -1564,6 +1675,7 @@ mod selected_session_read_tests {
                 revision: 1,
                 expires_at: when(110),
                 properties: revision().properties,
+                assigned_property_rank: Some(1),
                 closed: false,
             },
         }
@@ -1653,6 +1765,125 @@ mod selected_session_read_tests {
         assert!(SqlSessionReadObservation::from_active(&i, &closed, &r, 20, 20, when(52)).is_err());
     }
     #[test]
+    fn unchanged_set_retains_the_exact_assignment_in_the_revision() {
+        let mut h = head();
+        h.current_revision = 0;
+        let catalog = SqlProperty::Catalog("lake".into());
+        let schema = SqlProperty::Schema("sales".into());
+        let open = SqlSessionRevision {
+            session_id: h.session_id,
+            revision: 0,
+            properties: SqlProperties(vec![catalog.clone(), schema.clone()]),
+            assigned_operation: None,
+        };
+        for property in [catalog, schema] {
+            let (head, next) = plan_set(
+                &h,
+                &open,
+                &owner(),
+                h.session_id,
+                0,
+                b"query",
+                property.clone(),
+                when(50),
+            )
+            .unwrap();
+            assert_eq!(next.properties, open.properties);
+            let encoded = SqlSessionCell::Revision(next).encode(20).unwrap();
+            let (20, SqlSessionCell::Revision(mut restored)) =
+                SqlSessionCell::decode(&encoded).unwrap()
+            else {
+                panic!()
+            };
+            let mut original = receipt();
+            let SourceOutcome::SqlSession {
+                properties,
+                assigned_property_rank,
+                ..
+            } = &mut original.outcome
+            else {
+                panic!()
+            };
+            *properties = open.properties.clone();
+            *assigned_property_rank = Some(property.rank());
+            let original =
+                SourceAuthorityReceipt::decode(&original.encode(4096).unwrap(), 4096).unwrap();
+            let SelectedSqlSessionRead::Observed(read) =
+                SqlSessionReadObservation::from_assignment(
+                    &assignment(),
+                    &head,
+                    &restored,
+                    20,
+                    &original,
+                    when(120),
+                )
+                .unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(read.assigned_property, Some(property.clone()));
+
+            // A different existing key also forms a canonical revision. Only the
+            // independent original receipt can rule it out on a read-only replay.
+            let mut substituted = restored.clone();
+            let other = open.properties.0.iter().find(|p| **p != property).unwrap();
+            substituted
+                .assigned_operation
+                .as_mut()
+                .unwrap()
+                .property_rank = other.rank();
+            let bytes = SqlSessionCell::Revision(substituted).encode(20).unwrap();
+            let (20, SqlSessionCell::Revision(other_key)) = SqlSessionCell::decode(&bytes).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(other_key.assignment().unwrap().1, other);
+            assert!(SqlSessionReadObservation::from_assignment(
+                &assignment(),
+                &head,
+                &other_key,
+                20,
+                &original,
+                when(120),
+            )
+            .is_err());
+
+            let mut payload = Vec::new();
+            restored.append(&mut payload).unwrap();
+            payload.pop();
+            assert!(SqlSessionRevision::read(&mut Cursor::new(&payload)).is_err());
+            restored.assigned_operation.as_mut().unwrap().property_rank = 3;
+            assert!(SqlSessionCell::Revision(restored).encode(20).is_err());
+        }
+    }
+
+    #[test]
+    fn receipt_key_is_mandatory_only_for_set_and_must_select_an_existing_property() {
+        for (revision, closed, rank) in [
+            (1, false, None),
+            (1, false, Some(0)),
+            (1, false, Some(2)),
+            (0, false, Some(1)),
+            (1, true, Some(1)),
+        ] {
+            let mut invalid = receipt();
+            let SourceOutcome::SqlSession {
+                revision: logical,
+                closed: is_closed,
+                assigned_property_rank,
+                ..
+            } = &mut invalid.outcome
+            else {
+                panic!()
+            };
+            *logical = revision;
+            *is_closed = closed;
+            *assigned_property_rank = rank;
+            assert!(invalid.encode(4096).is_err());
+        }
+    }
+
+    #[test]
     fn original_assignment_survives_later_revision_close_and_expiry_only_with_exact_receipt() {
         let mut h = head();
         h.current_revision = 2;
@@ -1670,6 +1901,10 @@ mod selected_session_read_tests {
         };
         assert_eq!(got.revision, 1);
         assert_eq!(got.properties, r.properties);
+        assert_eq!(
+            got.assigned_property,
+            Some(SqlProperty::Catalog("lake".into()))
+        );
         assert_eq!(got.expires_at, when(110));
         assert_eq!(got.valid_through, h.replay_until().unwrap());
         assert!(
@@ -1745,6 +1980,7 @@ mod selected_session_read_tests {
                 revision: 0,
                 expires_at: h.expires_at,
                 properties: r.properties.clone(),
+                assigned_property_rank: None,
                 closed: false,
             },
         };

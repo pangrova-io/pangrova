@@ -1484,23 +1484,30 @@ impl SourceIntent {
                 SourceOutcome::SqlSession {
                     session_id,
                     revision,
+                    properties,
+                    assigned_property_rank,
                     closed,
                     ..
                 },
-            ) => match i.mutation {
-                SqlSessionMutation::Open { .. } => !*closed && *revision == 0,
+            ) => match &i.mutation {
+                SqlSessionMutation::Open { .. } => {
+                    !*closed && *revision == 0 && assigned_property_rank.is_none()
+                }
                 SqlSessionMutation::Set {
                     session_id: expected,
                     expected_revision,
+                    property,
                     ..
                 } => {
-                    *session_id == expected
+                    session_id == expected
                         && expected_revision.checked_add(1) == Some(*revision)
+                        && assigned_property_rank
+                            .is_some_and(|rank| properties.by_rank(rank) == Ok(property))
                         && !*closed
                 }
                 SqlSessionMutation::Close {
                     session_id: expected,
-                } => *session_id == expected && *closed,
+                } => session_id == expected && *closed && assigned_property_rank.is_none(),
             },
             (Self::Catalog(i), SourceOutcome::CatalogConfigProgress { action, phase, .. }) => {
                 i.action.number() == *action && action == phase && (1..=4).contains(action)
@@ -1956,6 +1963,8 @@ pub enum SourceOutcome {
         revision: u64,
         expires_at: InstantValue,
         properties: SqlProperties,
+        // Only SET carries the canonical key of its original assignment.
+        assigned_property_rank: Option<u8>,
         closed: bool,
     },
     QueryFrozen {
@@ -2103,10 +2112,18 @@ impl SourceAuthorityReceipt {
                 revision,
                 expires_at,
                 ref properties,
+                assigned_property_rank,
                 closed,
             } => {
                 if session_id == [0; 16] || revision > 4096 {
                     return Err(CodecError::Bounds);
+                }
+                match (assigned_property_rank, !closed && revision > 0) {
+                    (Some(rank), true) => {
+                        properties.by_rank(rank)?;
+                    }
+                    (None, false) => {}
+                    _ => return Err(CodecError::Inconsistent),
                 }
                 expires_at.validate()?;
                 p.push(4);
@@ -2115,6 +2132,7 @@ impl SourceAuthorityReceipt {
                 expires_at.append(&mut p);
                 properties.append(&mut p)?;
                 p.push(u8::from(closed));
+                p.push(assigned_property_rank.unwrap_or(0));
             }
             SourceOutcome::QueryFrozen {
                 admission_sha256,
@@ -2361,6 +2379,10 @@ impl SourceAuthorityReceipt {
                     0 => false,
                     1 => true,
                     _ => return Err(CodecError::NonCanonical),
+                },
+                assigned_property_rank: match r.u8()? {
+                    0 => None,
+                    rank => Some(rank),
                 },
             },
             5 => SourceOutcome::QueryFrozen {

@@ -4,9 +4,9 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec;
 import org.pangrova.metastore.client.SourceIssuerAuthorityClient;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.FreezeQuery;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.FrozenAdmission;
-import org.pangrova.metastore.client.SourceIssuerIntentCodec.Issuer;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Owner;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Property;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.PropertyName;
@@ -16,6 +16,7 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.api.session.SqlSessionAdmission;
 import org.pangrova.query.api.session.SqlSessionState;
 
 import java.time.Duration;
@@ -26,13 +27,12 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.UUID;
 import java.util.function.Function;
 
 /**
  * Real production Meta prerequisite chain for a durable SQL session SET:
  * exact live execution anchor + fresh Coordinator root-actor enrollment +
- * SourceAuthority role4 FreezeQuery admission for the same query id, session
+ * SourceAuthority role4 read of the accepted FreezeQuery for the same query id, session
  * revision and effective properties. The source authority's SET mutation
  * separately requires the query journal accepted record and qualified journal
  * provider policy; those are never inferred or synthesized here.
@@ -42,7 +42,27 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
     private static final Duration MAX_CALL_TIMEOUT = Duration.ofSeconds(10);
 
     /** Exact original query owner and frozen SourceAuthority admission for one session revision. */
-    record Admitted(SourceCatalogIntentCodec.DdlOwner ddlOwner, FrozenAdmission admission) {}
+    record Admitted(SourceCatalogIntentCodec.DdlOwner ddlOwner, FrozenAdmission admission,
+            Instant deadline, SqlSessionAdmission selection) {
+        void bind(SqlSessionAdmission selected) {
+            selected.bindAcceptedQuery(new Original(selection, admission, deadline));
+        }
+    }
+
+    /** A selector only. The issuer and the live server observation are required at each SET. */
+    private static final class Original extends SqlSessionAdmission.OriginalQuery {
+        private final FreezeQuery request;
+        private final Instant deadline;
+        private final String commitment;
+
+        private Original(SqlSessionAdmission selection, FrozenAdmission admission, Instant deadline) {
+            super(selection, admission.original().query(),
+                    SourceIssuerIntentCodec.scopedRequestCommitment(admission.original()));
+            this.request = admission.original();
+            this.deadline = deadline;
+            this.commitment = admission.admissionSha256();
+        }
+    }
 
     /** Fresh process authority, never a cached identity. */
     interface ProcessAuthority {
@@ -50,43 +70,42 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         CurrentCoordinatorEnrollment readEnrollment(Instant deadline);
     }
 
-    /** Original role4 issuer channel; the Coordinator certificate cannot impersonate it. */
+    /** The SET path can only look up an already frozen original. */
     @FunctionalInterface
-    interface QueryAdmissionIssuer {
-        FrozenAdmission freeze(Owner owner, String queryId, UUID sessionId, long revision,
-                String rawRequestFingerprint, List<Property> effectiveProperties, Instant deadline);
+    interface QueryAdmissionReader {
+        FrozenAdmission read(FreezeQuery original, Instant originalDeadline, Instant statusDeadline);
     }
 
-    /** Production adapter over one dedicated AuthenticationIssuer Meta channel. */
-    static QueryAdmissionIssuer issuerClient(SourceIssuerAuthorityClient client) {
+    static QueryAdmissionReader issuerClient(SourceIssuerAuthorityClient client) {
         Objects.requireNonNull(client, "client");
-        return (owner, queryId, sessionId, revision, rawRequestFingerprint, effectiveProperties, deadline) -> {
-            var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
-            try {
-                var actor = client.currentIssuerActor(deadline, workflow);
-                Issuer issuer = client.requireIssuerActor(owner, actor, workflow);
-                FreezeQuery query = new FreezeQuery(issuer, queryId, sessionId, revision, rawRequestFingerprint,
-                        effectiveProperties);
-                var result = client.freeze(query, deadline, workflow);
-                if (result instanceof SourceIssuerAuthorityClient.VerifiedAdmission verified) {
-                    verified.requireLive(workflow);
-                    return verified.admission();
-                }
-                if (result instanceof SourceIssuerAuthorityClient.HistoricalAdmission) {
-                    throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
-                }
-                var rejected = (SourceIssuerAuthorityClient.Rejected) result;
-                if (rejected.reason() == SourceAuthorityUnavailable.Reason.CONFLICT) {
-                    throw new SqlSessionException(SqlSessionFailureReason.REVISION_CONFLICT);
-                }
-                if (rejected.reason() == SourceAuthorityUnavailable.Reason.CAPACITY) {
-                    throw new SqlSessionException(SqlSessionFailureReason.ACTIVE_QUOTA);
-                }
-                throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
-            } catch (io.grpc.StatusRuntimeException unavailable) {
+        return (original, originalDeadline, statusDeadline) -> {
+            var workflow = MetaCallDeadline.start(statusDeadline, MAX_CALL_TIMEOUT);
+            var actor = client.currentIssuerActor(statusDeadline, workflow);
+            var issuer = client.requireIssuerActor(original.issuer().owner(), actor, workflow);
+            if (!issuer.equals(original.issuer())) {
                 throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
             }
+            var result = client.readAdmission(original, originalDeadline, statusDeadline, workflow);
+            client.requireIssuerActor(issuer.owner(), actor, workflow);
+            return live(result, workflow);
         };
+    }
+
+    private static FrozenAdmission live(SourceIssuerAuthorityClient.AdmissionResult result,
+            MetaCallDeadline workflow) {
+        if (result instanceof SourceIssuerAuthorityClient.VerifiedAdmission verified) {
+            verified.requireLive(workflow);
+            return verified.admission();
+        }
+        if (result instanceof SourceIssuerAuthorityClient.Rejected rejected) {
+            if (rejected.reason() == SourceAuthorityUnavailable.Reason.CONFLICT) {
+                throw new SqlSessionException(SqlSessionFailureReason.REVISION_CONFLICT);
+            }
+            if (rejected.reason() == SourceAuthorityUnavailable.Reason.CAPACITY) {
+                throw new SqlSessionException(SqlSessionFailureReason.ACTIVE_QUOTA);
+            }
+        }
+        throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
     }
 
     static ProcessAuthority processAuthority(CoordinatorMetaRuntime runtime) {
@@ -104,13 +123,13 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
 
     private final ProcessAuthority process;
     private final Function<String, Optional<ExecutionAnchor>> anchors;
-    private final QueryAdmissionIssuer issuer;
+    private final QueryAdmissionReader reader;
 
     CoordinatorMetaSqlSessionAdmission(ProcessAuthority process,
-            Function<String, Optional<ExecutionAnchor>> anchors, QueryAdmissionIssuer issuer) {
+            Function<String, Optional<ExecutionAnchor>> anchors, QueryAdmissionReader reader) {
         this.process = Objects.requireNonNull(process, "process");
         this.anchors = Objects.requireNonNull(anchors, "anchors");
-        this.issuer = Objects.requireNonNull(issuer, "issuer");
+        this.reader = Objects.requireNonNull(reader, "reader");
     }
 
     @Override
@@ -136,21 +155,62 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
                 .filter(candidate -> candidate.expiresAt().isAfter(now))
                 .orElseThrow(() -> new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE));
         Instant deadline = now.plus(CALL_TIMEOUT).truncatedTo(ChronoUnit.MICROS);
-        return admitted(process, issuer, session, anchor, queryId, selection, owner,
-                admitted.rawRequestFingerprint(), admitted.effectiveProperties(), deadline).ddlOwner();
+        var ddlOwner = requireOwner(process, anchor, queryId, deadline);
+        var original = admitted.acceptedQuery()
+                .filter(Original.class::isInstance).map(Original.class::cast)
+                .orElseThrow(() -> new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE));
+        var request = original.request;
+        if (!request.issuer().owner().equals(new Owner(owner.tenantId(), owner.principal()))
+                || !request.query().equals(queryId)
+                || !request.session().equals(selection.sessionId())
+                || request.revision() != selection.revision()
+                || !request.rawRequestSha256().equals(admitted.rawRequestFingerprint())
+                || !request.effectiveProperties().equals(properties(admitted.effectiveProperties()))) {
+            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+        }
+        FrozenAdmission selected;
+        try {
+            selected = reader.read(request, original.deadline, deadline);
+        } catch (SqlSessionException failure) {
+            throw failure;
+        } catch (RuntimeException failure) {
+            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+        }
+        if (!selected.original().equals(request)
+                || !selected.admissionSha256().equals(original.commitment)
+                || !selected.expiresAt().isAfter(Instant.now())) {
+            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+        }
+        return ddlOwner;
     }
 
-    /** Freezes one exact query/session revision with the original execution anchor and issuer channel. */
-    static Admitted admitted(ProcessAuthority process, QueryAdmissionIssuer issuer, QuerySession session,
-            ExecutionAnchor anchor, String queryId, SqlSessionState.Selection selection,
-            SqlSessionState.Owner owner, String rawRequestFingerprint,
-            java.util.Map<String, String> effectiveProperties, Instant deadline) {
-        Objects.requireNonNull(session, "session");
-        Objects.requireNonNull(anchor, "anchor");
-        Objects.requireNonNull(selection, "selection");
-        Objects.requireNonNull(owner, "owner");
-        Instant now = Instant.now();
-        if (!anchor.executionId().equals(queryId) || !anchor.expiresAt().isAfter(now)) {
+    /** Only a new journal acceptance can issue a FreezeQuery. */
+    static Admitted freeze(ProcessAuthority process, SourceIssuerAuthorityClient client,
+            SqlSessionAdmission admitted, ExecutionAnchor anchor, Instant deadline) {
+        var ddlOwner = requireOwner(process, anchor, admitted.queryId(), deadline);
+        var owner = admitted.state().owner();
+        var selection = admitted.state().selection();
+        var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
+        try {
+            var actor = client.currentIssuerActor(deadline, workflow);
+            var issuer = client.requireIssuerActor(new Owner(owner.tenantId(), owner.principal()), actor, workflow);
+            var query = new FreezeQuery(issuer, admitted.queryId(), selection.sessionId(), selection.revision(),
+                    admitted.rawRequestFingerprint(), properties(admitted.effectiveProperties()));
+            var frozen = live(client.freeze(query, deadline, workflow), workflow);
+            if (!frozen.original().equals(query) || !frozen.expiresAt().isAfter(Instant.now())) {
+                throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+            }
+            return new Admitted(ddlOwner, frozen, deadline, admitted);
+        } catch (SqlSessionException failure) {
+            throw failure;
+        } catch (RuntimeException failure) {
+            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+        }
+    }
+
+    private static SourceCatalogIntentCodec.DdlOwner requireOwner(ProcessAuthority process,
+            ExecutionAnchor anchor, String queryId, Instant deadline) {
+        if (!anchor.executionId().equals(queryId) || !anchor.expiresAt().isAfter(Instant.now())) {
             throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         }
         var fence = process.currentProcessFence();
@@ -168,31 +228,7 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
             throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         }
         String certificate = HexFormat.of().formatHex(enrollment.getCertificateSha256().toByteArray());
-        var ddlOwner = new SourceCatalogIntentCodec.DdlOwner(anchor, certificate,
-                enrollment.getEnrollmentRevision());
-        var queryOwner = new Owner(owner.tenantId(), owner.principal());
-        var properties = properties(effectiveProperties);
-        FrozenAdmission frozen;
-        try {
-            frozen = issuer.freeze(queryOwner, queryId, selection.sessionId(), selection.revision(),
-                    rawRequestFingerprint, properties, deadline);
-        } catch (SqlSessionException failure) {
-            throw failure;
-        } catch (RuntimeException failure) {
-            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
-        }
-        var original = frozen.original();
-        if (!original.issuer().owner().equals(queryOwner)
-                || !original.query().equals(queryId)
-                || !original.session().equals(selection.sessionId())
-                || original.revision() != selection.revision()
-                || !original.rawRequestSha256().equals(rawRequestFingerprint)
-                || !original.effectiveProperties().equals(properties)
-                || !frozen.admittedAt().isBefore(frozen.expiresAt())
-                || !frozen.expiresAt().isAfter(Instant.now())) {
-            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
-        }
-        return new Admitted(ddlOwner, frozen);
+        return new SourceCatalogIntentCodec.DdlOwner(anchor, certificate, enrollment.getEnrollmentRevision());
     }
 
     static List<Property> properties(java.util.Map<String, String> effectiveProperties) {

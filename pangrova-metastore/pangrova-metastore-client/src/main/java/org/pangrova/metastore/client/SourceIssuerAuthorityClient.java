@@ -25,6 +25,7 @@ import org.pangrova.protocol.meta.v1.ReadSourceQueryAdmissionResponse;
 import org.pangrova.protocol.meta.v1.ReadSourceSqlSessionRequest;
 import org.pangrova.protocol.meta.v1.ReadSourceSqlSessionResponse;
 import org.pangrova.protocol.meta.v1.SourceSqlSessionActiveHead;
+import org.pangrova.protocol.meta.v1.SourceSqlSessionClosedHead;
 import org.pangrova.protocol.meta.v1.SourceSqlSessionAssignmentReceipt;
 import org.pangrova.protocol.meta.v1.SourceSqlSessionObservation;
 import org.pangrova.protocol.meta.v1.SourceSqlSessionOpenReceipt;
@@ -173,19 +174,21 @@ public final class SourceIssuerAuthorityClient {
         private final UUID session;
         private final long revision;
         private final List<Property> properties;
+        private final Property assignedProperty;
         private final Instant expiresAt;
         private final MetaCallDeadline workflow;
         private final ReadSourceSqlSessionRequest.PurposeCase purpose;
         private final ReadObservationChecks.ProofExpiry cutExpiry;
 
         private VerifiedSessionRead(SourceIssuerIntentCodec.Owner owner, UUID session, long revision,
-                List<Property> properties, Instant expiresAt, MetaCallDeadline workflow,
+                List<Property> properties, Property assignedProperty, Instant expiresAt, MetaCallDeadline workflow,
                 ReadSourceSqlSessionRequest.PurposeCase purpose,
                 ReadObservationChecks.ProofExpiry cutExpiry) {
             this.owner = owner;
             this.session = session;
             this.revision = revision;
             this.properties = List.copyOf(properties);
+            this.assignedProperty = assignedProperty;
             this.expiresAt = expiresAt;
             this.workflow = workflow;
             this.purpose = purpose;
@@ -206,12 +209,26 @@ public final class SourceIssuerAuthorityClient {
             requireLive(expected);
         }
 
+        /** Verify that the closed head is still observable in its original owner-bound workflow. */
+        public void requireClosedHead(MetaCallDeadline expected) {
+            if (purpose != ReadSourceSqlSessionRequest.PurposeCase.CLOSED_HEAD) {
+                throw invalid("Expected a closed session head");
+            }
+            requireLive(expected);
+        }
+
         /** Consume only the original retained assignment observation. */
         public void requireAssignmentReceipt(MetaCallDeadline expected) {
             if (purpose != ReadSourceSqlSessionRequest.PurposeCase.ASSIGNMENT_RECEIPT) {
                 throw invalid("Selected read is not an original assignment receipt");
             }
             requireLive(expected);
+        }
+
+        /** Return the original SET key and value even when the assignment left the revision's values unchanged. */
+        public Property assignedProperty(MetaCallDeadline expected) {
+            requireAssignmentReceipt(expected);
+            return assignedProperty;
         }
 
         /** Consume only the exact original keyed OPEN receipt. */
@@ -236,6 +253,14 @@ public final class SourceIssuerAuthorityClient {
         return readSession(owner, session, actor, deadline, workflow,
                 ReadSourceSqlSessionRequest.newBuilder()
                         .setActiveHead(SourceSqlSessionActiveHead.getDefaultInstance()));
+    }
+
+    /** Confirm the committed close with a fresh owner and issuer check. */
+    public SessionReadResult readClosedHead(SourceIssuerIntentCodec.Owner owner, UUID session,
+            SourceAuthorityActorClient.VerifiedCurrentActor actor, Instant deadline, MetaCallDeadline workflow) {
+        return readSession(owner, session, actor, deadline, workflow,
+                ReadSourceSqlSessionRequest.newBuilder()
+                        .setClosedHead(SourceSqlSessionClosedHead.getDefaultInstance()));
     }
 
     /** Reads one exact accepted SET receipt in its original replay horizon; no new assignment authority. */
@@ -300,6 +325,13 @@ public final class SourceIssuerAuthorityClient {
             throw invalid("Changed original SQL session read");
         }
         var selectedProperties = properties(value.getPropertiesList());
+        if (value.hasAssignedProperty() != original.hasAssignmentReceipt()) {
+            throw invalid("Wrong SQL session assignment property presence");
+        }
+        Property assignedProperty = value.hasAssignedProperty() ? property(value.getAssignedProperty()) : null;
+        if (assignedProperty != null && !selectedProperties.contains(assignedProperty)) {
+            throw invalid("Original SET property disagrees with its revision");
+        }
         if (opened && (value.getRevision() != 0
                 || !selectedProperties.equals(properties(original.getOpenReceipt().getOriginalPropertiesList())))) {
             throw invalid("Changed original keyed OPEN receipt");
@@ -311,7 +343,7 @@ public final class SourceIssuerAuthorityClient {
         var expiry = ReadObservationChecks.ProofExpiry.from(started, observed, cutExpires,
                 Instant.now(), workflow.remainingNanos());
         var selected = new VerifiedSessionRead(owner, selectedSession, value.getRevision(),
-                selectedProperties, expires, workflow, original.getPurposeCase(), expiry);
+                selectedProperties, assignedProperty, expires, workflow, original.getPurposeCase(), expiry);
         selected.requireLive(workflow);
         return selected;
     }
@@ -319,6 +351,7 @@ public final class SourceIssuerAuthorityClient {
     private static boolean samePurpose(ReadSourceSqlSessionRequest original, SourceSqlSessionObservation value) {
         return switch (original.getPurposeCase()) {
             case ACTIVE_HEAD -> value.hasActiveHead();
+            case CLOSED_HEAD -> value.hasClosedHead();
             case ASSIGNMENT_RECEIPT -> value.hasAssignmentReceipt() && value.getRevision() > 0
                     && value.getAssignmentReceipt().equals(original.getAssignmentReceipt());
             case OPEN_RECEIPT -> value.hasOpenReceipt() && value.getOpenReceipt().equals(original.getOpenReceipt());
@@ -352,16 +385,20 @@ public final class SourceIssuerAuthorityClient {
         }).toList();
     }
 
-    private static List<Property> properties(List<org.pangrova.protocol.meta.v1.SourceSqlProperty> values) {
-        var properties = values.stream().map(p -> switch (p.getValueCase()) {
+    private static List<Property> properties(List<SourceSqlProperty> values) {
+        var properties = values.stream().map(SourceIssuerAuthorityClient::property).toList();
+        SourceIssuerIntentCodec.propertiesCommitment(properties);
+        return properties;
+    }
+
+    private static Property property(SourceSqlProperty p) {
+        return switch (p.getValueCase()) {
             case CATALOG -> new Property(PropertyName.CATALOG, p.getCatalog());
             case SCHEMA -> new Property(PropertyName.SCHEMA, p.getSchema());
             case TIMEZONE -> new Property(PropertyName.TIMEZONE, p.getTimezone());
             case LOCALE -> new Property(PropertyName.LOCALE, p.getLocale());
             default -> throw invalid("Unknown original session property");
-        }).toList();
-        SourceIssuerIntentCodec.propertiesCommitment(properties);
-        return properties;
+        };
     }
 
     /** Freeze original current session admission using the exact server-committed admitted time and expiry. */

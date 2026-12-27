@@ -1694,3 +1694,117 @@ async fn session_receipt_limit_rejects_atomically_and_allows_next_entry() {
     assert_eq!(apply_cmd(&sm, &mut execution, within).await, result);
     assert_eq!(rows(), admitted);
 }
+
+#[tokio::test]
+async fn committed_close_has_a_distinct_owner_bound_read_without_a_second_write() {
+    use meta_state_machine::source::{read_source_sql_session, SourceSqlSessionRead};
+    use sql::{SqlSessionReadIntent, SqlSessionReadPurpose};
+    let f = Fixture::new();
+    let (db, sm, mut e) = f.qualified(SourceFixture::Standard).await;
+    let g = generation(&db);
+    let (source, activation) = source_route(&db);
+    let cert = [61; 32];
+    let issuer = enroll_fixture_role(
+        &sm,
+        &mut e,
+        &source,
+        RootActorRole::AuthenticationIssuer,
+        cert,
+        "close-confirmation",
+    )
+    .await;
+    let owner = SqlOwner {
+        tenant: "tenant-a".into(),
+        principal: "alice".into(),
+    };
+    let id = [31; 16];
+    let open = session_open(&owner, cert, issuer, id, [32; 32], 60_000);
+    let close = SqlSessionIntent {
+        actor: open.actor.clone(),
+        mutation: SqlSessionMutation::Close { session_id: id },
+    };
+    let command = |e: &QualifiedExecutionFixture, intent: SqlSessionIntent, now| {
+        let op = intent.shared_operation_id().unwrap();
+        source_command(
+            &db,
+            e,
+            &source,
+            activation,
+            cert,
+            SourceIntent::SqlSession(intent),
+            op,
+            now,
+            40,
+            Some(empty_evidence(&db, SECURITY_SOURCE_PUBLICATION_SCOPE)),
+        )
+    };
+    let open = command(&e, open, 4);
+    assert!(matches!(
+        apply_cmd(&sm, &mut e, open).await,
+        TypedResponse::SourceAuthority(_)
+    ));
+    let read = |e: &QualifiedExecutionFixture, purpose, owner, now| {
+        let transport = transport_for(&db, e, RootActorRole::AuthenticationIssuer, &source, cert);
+        let applied =
+            PersistedLogId::decode(&value(&db, Family::HardState, state::LAST_APPLIED_KEY))
+                .unwrap();
+        let membership = meta_protocol::storage::PersistedStoredMembership::decode(
+            &value(&db, Family::HardState, state::APPLIED_MEMBERSHIP_KEY),
+            f.entry.membership,
+        )
+        .unwrap();
+        read_source_sql_session(
+            &db.read_view().unwrap(),
+            g,
+            applied,
+            &source,
+            &SqlSessionReadIntent {
+                owner,
+                session_id: id,
+                purpose,
+            },
+            &transport,
+            t(now),
+            membership,
+            f.apply,
+            &f.crypto,
+            None,
+        )
+        .unwrap()
+    };
+    let closed = SqlSessionReadPurpose::ClosedHead;
+    assert!(matches!(
+        read(&e, closed.clone(), owner.clone(), 5),
+        SourceSqlSessionRead::Unavailable
+    ));
+    let command = command(&e, close, 6);
+    let TypedResponse::SourceAuthority(receipt) = apply_cmd(&sm, &mut e, command).await else {
+        panic!("close must commit");
+    };
+    assert!(matches!(
+        receipt.outcome,
+        SourceOutcome::SqlSession { closed: true, .. }
+    ));
+    let applied = value(&db, Family::HardState, state::LAST_APPLIED_KEY);
+    let SourceSqlSessionRead::Observed(head) = read(&e, closed.clone(), owner.clone(), 7) else {
+        panic!("committed close must be observable by its owner");
+    };
+    assert_eq!(head.row_revision, receipt.applied_revision);
+    assert_eq!(head.session_id, id);
+    assert_eq!(head.revision, 0);
+    assert!(matches!(
+        read(&e, SqlSessionReadPurpose::ActiveHead, owner.clone(), 7),
+        SourceSqlSessionRead::Unavailable
+    ));
+    let mut foreign = owner;
+    foreign.principal = "other".into();
+    assert!(matches!(
+        read(&e, closed, foreign, 7),
+        SourceSqlSessionRead::Unavailable
+    ));
+    assert_eq!(
+        applied,
+        value(&db, Family::HardState, state::LAST_APPLIED_KEY)
+    );
+    db.check_healthy().unwrap();
+}

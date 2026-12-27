@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CountDownLatch;
@@ -21,10 +22,12 @@ import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
 import org.pangrova.coordinator.testinfra.QueryManagerTestContexts;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.observability.sdk.tracing.otel.OtelTracingProvider;
@@ -34,14 +37,18 @@ import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.exception.IdempotencyConflictException;
+import org.pangrova.query.api.journal.QueryAcceptance;
 import org.pangrova.query.api.journal.QueryAcceptanceAdmission;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 import org.pangrova.query.api.journal.QueryStateEvent;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.query.api.submission.AsyncSubmitConfig;
 import org.pangrova.query.api.submission.QuerySubmissionResult;
+import org.pangrova.query.lifecycle.QueryJournalLifecyclePort;
 import org.pangrova.query.lifecycle.QueryStateMachine;
+import org.pangrova.query.lifecycle.QueryTerminalCleanup;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.query.runtime.QueryManagerContext;
 import org.pangrova.security.api.enums.TenantRole;
@@ -50,6 +57,7 @@ import org.pangrova.security.api.tenant.ResolvedTenantContext;
 import org.pangrova.security.api.tenant.ResourceQuota;
 import org.pangrova.security.api.tenant.Tenant;
 import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.security.exception.TenantQuotaExceededException;
 import org.pangrova.testing.testkit.constants.TestObservability;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -58,6 +66,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class QueryManagerDurableAcceptanceTest {
     private static final String KEY_DIGEST = "a".repeat(64);
     private static final String FINGERPRINT = "b".repeat(64);
+    private static final String SESSION_SQL = "SET 'schema' = 'sales'";
+    private static final SqlSessionState.Selection SELECTION =
+            new SqlSessionState.Selection(new UUID(1, 2), 7);
     private final ExecutorService executor = Executors.newFixedThreadPool(4);
     private final CountDownLatch releaseFirst = new CountDownLatch(1);
     private final CountDownLatch releaseSecond = new CountDownLatch(1);
@@ -459,6 +470,82 @@ class QueryManagerDurableAcceptanceTest {
     }
 
     @Test
+    void sessionQuotaDenialReplaysAcceptanceCommittedRemotelyDuringAdmission() throws Exception {
+        var journal = new SessionJournal(Projection.REMOTE);
+        var manager = sessionManager(journal);
+        var replay = manager.submitSessionQueryAsync("q-candidate", SESSION_SQL, session("q-candidate", "alice"),
+                acceptance("alice", FINGERPRINT), SELECTION, Optional.empty())
+                .toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+        assertThat(replay.queryId()).isEqualTo("q-remote");
+        assertThat(journal.authorityReads).isEqualTo(2);
+        assertThat(journal.localReads).isZero();
+        assertThat(manager.getStateMachine("q-candidate")).isNull();
+        assertThat(secondDispatcher.calls).hasValue(0);
+    }
+
+    @Test
+    void sessionQuotaDenialCannotReplayOnlyALocalProjection() {
+        var journal = new SessionJournal(Projection.STALE_LOCAL);
+        var manager = sessionManager(journal);
+        assertThatThrownBy(() -> manager.submitSessionQueryAsync("q-candidate", SESSION_SQL,
+                session("q-candidate", "alice"), acceptance("alice", FINGERPRINT), SELECTION, Optional.empty()))
+                .isInstanceOf(TenantQuotaExceededException.class)
+                .hasMessageContaining("tenant is full");
+
+        assertThat(journal.authorityReads).isEqualTo(2);
+        assertThat(journal.localReads).isZero();
+        assertThat(manager.getStateMachine("q-candidate")).isNull();
+        assertThat(secondDispatcher.calls).hasValue(0);
+    }
+
+    @Test
+    void setAcceptanceSendsOriginalOnlyToSessionAdmissionAndRedactsTheJournal() throws Exception {
+        var journal = new SessionJournal(Projection.NONE);
+        var manager = sessionManager(journal);
+        var accepted = manager.submitSessionQueryAsync("q-session", SESSION_SQL, session("q-session", "alice"),
+                acceptance("alice", FINGERPRINT), SELECTION, Optional.empty())
+                .toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+        assertThat(accepted.queryId()).isEqualTo("q-session");
+        assertThat(journal.sessionStatements).containsExactly(SESSION_SQL);
+        assertThat(journal.stateSql).isEqualTo("SET [redacted]");
+        assertThat(journal.accepted.sql()).isEqualTo("SET [redacted]");
+        assertThat(journal.accepted.sessionJson()).doesNotContain("sales");
+        assertThat(journal.accepted.acceptance().receipt()).isEqualTo(accepted);
+    }
+
+    @Test
+    void setAcceptanceWithoutSessionKeepsOnlyTheRedactedStatement() throws Exception {
+        var journal = new SessionJournal(Projection.NONE);
+        var manager = sessionManager(journal);
+        var accepted = manager.submitAuthenticatedQueryAsync("q-ordinary", SESSION_SQL,
+                session("q-ordinary", "alice"), acceptance("alice", FINGERPRINT))
+                .toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+        assertThat(accepted.queryId()).isEqualTo("q-ordinary");
+        assertThat(journal.sessionStatements).isEmpty();
+        assertThat(journal.authorityReads).isZero();
+        assertThat(journal.stateSql).isEqualTo("SET [redacted]");
+        assertThat(journal.accepted.sql()).isEqualTo("SET [redacted]");
+        assertThat(journal.accepted.acceptance().receipt()).isEqualTo(accepted);
+    }
+
+    private QueryManager sessionManager(SessionJournal journal) {
+        var base = QueryManagerTestContexts.minimalAsync(secondDispatcher, TestObservability.TRACING,
+                AsyncSubmitConfig.defaultEnabled(), executor, new InMemoryQueryStateJournal(),
+                new CountingAdmission(journal.projection != Projection.NONE));
+        var tenant = new Tenant("tenant", "Session tenant", TenantStatus.ACTIVE,
+                new ResourceQuota(0, 10, 10, 0, 0, 0, 0, 0), List.of(), List.of(), null, Map.of(),
+                Instant.EPOCH, "fixture");
+        return new QueryManager(new QueryManagerContext(base.queryDispatcher(), base.tracingProvider(),
+                base.metricsProvider(), (actor, usage) -> new ResolvedTenantContext(tenant, TenantRole.MEMBER),
+                base.admission(), base.audit(), journal, base.eventDispatcher(), base.asyncSubmitConfig(),
+                base.asyncExecutor(), base.submitDeadlines(), base.traceContexts(), (owner, selected) ->
+                        new SqlSessionState(owner, selected, Map.of("schema", "old"), Instant.now().plusSeconds(60))));
+    }
+
+    @Test
     void replayReleasesCandidateAdmissionAndThrottle() throws Exception {
         var journal = new InMemoryQueryStateJournal();
         var first = manager(firstDispatcher, journal);
@@ -540,6 +627,107 @@ class QueryManagerDurableAcceptanceTest {
                 new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
                 java.util.Map.of(), false, java.util.OptionalLong.empty(),
                 java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
+    }
+
+    /** The quota cases make the local projection and session authority disagree after the first lookup. */
+    private enum Projection { NONE, REMOTE, STALE_LOCAL }
+
+    private static final class SessionJournal implements QueryJournalLifecyclePort {
+        private final QueryJournalLifecycle local = new QueryJournalLifecycle(new InMemoryQueryStateJournal());
+        private final Projection projection;
+        private final List<String> sessionStatements = new java.util.ArrayList<>();
+        private QueryAcceptanceRequest original;
+        private QueryStateEvent accepted;
+        private String stateSql;
+        private int authorityReads;
+        private int localReads;
+
+        private SessionJournal(Projection projection) {
+            this.projection = projection;
+        }
+
+        @Override
+        public Optional<QueryAcceptance> findAcceptance(QuerySession session, QueryAcceptanceRequest request,
+                String sql) {
+            authorityReads++;
+            assertThat(sql).isEqualTo(SESSION_SQL);
+            assertThat(session.tenantId()).isEqualTo("tenant");
+            assertThat(request.principal()).isEqualTo("alice");
+            assertThat(request.idempotencyKeyDigest()).isEqualTo(KEY_DIGEST);
+            if (authorityReads == 1) {
+                assertThat(session.sqlSessionAdmission()).isEmpty();
+                original = request;
+                return Optional.empty();
+            }
+            var admission = session.sqlSessionAdmission().orElseThrow();
+            assertThat(admission.state().selection()).isEqualTo(SELECTION);
+            assertThat(admission.scopedRequestFingerprint()).isEqualTo(original.requestFingerprint());
+            assertThat(request).isEqualTo(original);
+            return projection == Projection.REMOTE ? receipt("q-remote") : Optional.empty();
+        }
+
+        @Override
+        public Optional<QueryAcceptance> findAcceptance(String principal, String key) {
+            localReads++;
+            assertThat(principal).isEqualTo(original.principal());
+            assertThat(key).isEqualTo(original.idempotencyKeyDigest());
+            return projection == Projection.STALE_LOCAL ? receipt("q-stale-local") : Optional.empty();
+        }
+
+        private Optional<QueryAcceptance> receipt(String queryId) {
+            return Optional.of(QueryAcceptance.pending(original, queryId, QueryAcceptance.DEFAULT_RETENTION_MS));
+        }
+
+        @Override public QueryAcceptanceAdmission acceptSession(String queryId, String originalSql,
+                QuerySession session, QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs,
+                ExecutionAnchor anchor) {
+            assertThat(session.sqlSessionAdmission().orElseThrow().state().selection()).isEqualTo(SELECTION);
+            assertThat(request).isEqualTo(original);
+            sessionStatements.add(originalSql);
+            return QueryJournalLifecyclePort.super.acceptSession(
+                    queryId, originalSql, session, state, request, retentionMs, anchor);
+        }
+
+        @Override public QueryAcceptanceAdmission accept(String queryId, String sql, QuerySession session,
+                QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs, ExecutionAnchor anchor) {
+            if (projection != Projection.NONE) {
+                throw new AssertionError("A rejected candidate cannot create an acceptance");
+            }
+            stateSql = state.getSql();
+            var result = local.accept(queryId, sql, session, state, request, retentionMs, anchor);
+            accepted = local.latestQueryEvent(queryId).orElseThrow();
+            return result;
+        }
+
+        @Override public void queued(String queryId, String sql, QuerySession session, QueryStateMachine state,
+                ExecutionAnchor anchor) {
+            throw new AssertionError("A rejected candidate cannot be queued");
+        }
+
+        @Override public boolean reserveCoordinatorStatement(ExecutionAnchor anchor) {
+            return local.reserveCoordinatorStatement(anchor);
+        }
+        @Override public void purgeExpiredAcceptances() { local.purgeExpiredAcceptances(); }
+        @Override public void terminal(QueryTerminalCleanup.Context context) { local.terminal(context); }
+        @Override public Optional<QueryState> lookup(String id) { return local.lookup(id); }
+        @Override public Optional<QueryState> lookupForPrincipal(String id, String principal) {
+            return local.lookupForPrincipal(id, principal);
+        }
+        @Override public void setOwner(String owner) { local.setOwner(owner); }
+        @Override public Optional<Predicate<ExecutionAnchor>> durableRetirement() { return local.durableRetirement(); }
+        @Override public void purgeLocal(String id, QueryStateMachine state) { local.purgeLocal(id, state); }
+        @Override public boolean hasLatestEvent(String id) { return local.hasLatestEvent(id); }
+        @Override public void appendQueryEvent(QueryStateEvent event) { local.appendQueryEvent(event); }
+        @Override public void appendQueryEventSync(QueryStateEvent event) { local.appendQueryEventSync(event); }
+        @Override public void appendTaskEvent(TaskStateEvent event) { local.appendTaskEvent(event); }
+        @Override public void appendTaskEventSync(TaskStateEvent event) { local.appendTaskEventSync(event); }
+        @Override public void purgeQuery(String id) { local.purgeQuery(id); }
+        @Override public void close() { local.close(); }
+        @Override public boolean isDrained() { return local.isDrained(); }
+        @Override public Optional<QueryStateEvent> latestQueryEvent(String id) { return local.latestQueryEvent(id); }
+        @Override public Optional<String> latestQueryStateForPrincipal(String id, String principal) {
+            return local.latestQueryStateForPrincipal(id, principal);
+        }
     }
 
     private static final class CountingAdmission implements org.pangrova.query.lifecycle.QueryAdmissionPort {

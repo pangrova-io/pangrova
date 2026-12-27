@@ -169,7 +169,7 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
                 return replay.orElseThrow();
             }
         }
-        return commitNew(queryId, sql, session, admitted, request, retentionMs, anchor, deadline);
+        return commitNew(queryId, sql, admitted, request, retentionMs, anchor, deadline);
     }
 
     /**
@@ -196,16 +196,12 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
                 request, deadline).map(QueryAcceptanceAdmission::acceptance);
     }
 
-    private QueryAcceptanceAdmission commitNew(String queryId, String sql, QuerySession session,
+    private QueryAcceptanceAdmission commitNew(String queryId, String sql,
             SqlSessionAdmission admitted, QueryAcceptanceRequest request, long retentionMs,
             ExecutionAnchor anchor, Instant deadline) {
         try {
-            var issuerClient = authorities.issuer();
-            var issuer = CoordinatorMetaSqlSessionAdmission.issuerClient(issuerClient);
-            var issued = CoordinatorMetaSqlSessionAdmission.admitted(
-                    authorities.process(), issuer, session, anchor,
-                    queryId, admitted.state().selection(), admitted.state().owner(),
-                    admitted.rawRequestFingerprint(), admitted.effectiveProperties(), deadline);
+            var issued = CoordinatorMetaSqlSessionAdmission.freeze(
+                    authorities.process(), authorities.issuer(), admitted, anchor, deadline);
             var frozen = issued.admission();
             Instant journalDeadline = boundedDeadline(frozen, anchor, callTimeout);
             UUID eventId = UUID.randomUUID();
@@ -272,6 +268,7 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
             verifyContent(accessor, selected, original, verification);
             verify(provider, selector, providerActor, target, original, startSha, expiry, verification);
             commit(coordinator, selector, issued.ddlOwner(), frozen, anchor);
+            issued.bind(admitted);
             return new QueryAcceptanceAdmission(true,
                     QueryAcceptance.pending(request, queryId, retentionMs));
         } catch (IOException failure) {

@@ -36,6 +36,15 @@ public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
     QueryAcceptanceAdmission accept(String queryId, String sql, QuerySession session,
             QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs, ExecutionAnchor anchor);
 
+    /**
+     * A selected SQL session may need the original statement for the assignment commitment.
+     * Journal storage and diagnostics only receive the reporting form held by the state machine.
+     */
+    default QueryAcceptanceAdmission acceptSession(String queryId, String originalSql, QuerySession session,
+            QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs, ExecutionAnchor anchor) {
+        return accept(queryId, state.getSql(), session, state, request, retentionMs, anchor);
+    }
+
     /** Same durable admission, with a checkpoint permit only for the qualified original HTTP owner. */
     default QueryAcceptanceAdmission acceptRecoverableRead(String queryId, String sql, QuerySession session,
             QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs, ExecutionAnchor anchor) {

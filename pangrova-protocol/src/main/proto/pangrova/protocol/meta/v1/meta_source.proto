@@ -514,6 +514,9 @@ message ReadCurrentSourceActorResponse {
 // Same exact existing SQL session head or original assignment receipt; no new grant.
 message SourceSqlSessionActiveHead {}
 
+// Owner-bound confirmation of a committed close. Never admits a query.
+message SourceSqlSessionClosedHead {}
+
 message SourceSqlSessionAssignmentReceipt { bytes original_operation_id = 1; }
 
 message SourceSqlSessionOpenReceipt {
@@ -544,6 +547,7 @@ message ReadSourceSqlSessionRequest {
     SourceSqlSessionActiveHead active_head = 6;
     SourceSqlSessionAssignmentReceipt assignment_receipt = 7;
     SourceSqlSessionOpenReceipt open_receipt = 8;
+    SourceSqlSessionClosedHead closed_head = 9;
   }
 }
 
@@ -563,7 +567,10 @@ message SourceSqlSessionObservation {
     SourceSqlSessionActiveHead active_head = 12;
     SourceSqlSessionAssignmentReceipt assignment_receipt = 13;
     SourceSqlSessionOpenReceipt open_receipt = 14;
+    SourceSqlSessionClosedHead closed_head = 15;
   }
+  // Required only for assignment_receipt. The original SET key and its value in this revision.
+  SourceSqlProperty assigned_property = 16;
 }
 
 message ReadSourceSqlSessionResponse {

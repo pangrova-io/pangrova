@@ -3065,6 +3065,7 @@ file {
     oneof_decl { name: "result" }
   }
   message_type { name: "SourceSqlSessionActiveHead" }
+  message_type { name: "SourceSqlSessionClosedHead" }
   message_type {
     name: "SourceSqlSessionAssignmentReceipt"
     field { name: "original_operation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalOperationId" }
@@ -3090,6 +3091,7 @@ file {
     field { name: "active_head" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSqlSessionActiveHead" oneof_index: 0 json_name: "activeHead" }
     field { name: "assignment_receipt" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSqlSessionAssignmentReceipt" oneof_index: 0 json_name: "assignmentReceipt" }
     field { name: "open_receipt" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSqlSessionOpenReceipt" oneof_index: 0 json_name: "openReceipt" }
+    field { name: "closed_head" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSqlSessionClosedHead" oneof_index: 0 json_name: "closedHead" }
     oneof_decl { name: "purpose" }
   }
   message_type {
@@ -3108,6 +3110,8 @@ file {
     field { name: "active_head" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSqlSessionActiveHead" oneof_index: 0 json_name: "activeHead" }
     field { name: "assignment_receipt" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSqlSessionAssignmentReceipt" oneof_index: 0 json_name: "assignmentReceipt" }
     field { name: "open_receipt" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSqlSessionOpenReceipt" oneof_index: 0 json_name: "openReceipt" }
+    field { name: "closed_head" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSqlSessionClosedHead" oneof_index: 0 json_name: "closedHead" }
+    field { name: "assigned_property" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSqlProperty" json_name: "assignedProperty" }
     oneof_decl { name: "purpose" }
     oneof_decl { name: "_revision" }
     oneof_decl { name: "_row_revision" }

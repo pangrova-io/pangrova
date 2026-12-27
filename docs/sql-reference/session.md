@@ -26,7 +26,10 @@ settings in the query request or connection configuration instead.
 See [versioning](versioning.md).
 
 Open a client session with explicit defaults, lifetime and a caller-retained
-key. PostgreSQL records its initial identity and immutable revision receipt.
+key. In Meta mode the Rust MetaServer records the session identity, revisions
+and assignment receipts. The Coordinator still requires a durable query journal
+and retirement owner. Deployments using the PostgreSQL session store record
+the session and its receipts in that database.
 Query admission selects an exact active revision and freezes those defaults
 for that query. A SET atomically advances the active head and records its
 assignment receipt under the accepted query UUID. A later SET does not alter
@@ -45,12 +48,18 @@ The lifecycle endpoints are documented in the [REST API](../getting-started/clie
 A Coordinator without all durable session prerequisites retains stateless
 behavior and does not install the SQL session lifecycle endpoint.
 
-New sessions are admitted by a serialized PostgreSQL tenant authority,
-with at most eight active sessions per principal and 128 per tenant. Closing or
+The session authority serializes admission for each tenant. It allows up to
+eight active sessions per principal and 128 per tenant. Closing or
 expiration releases capacity; retrying an exact keyed open does not allocate
 capacity. Exhausted capacity returns `SESSION_ACTIVE_QUOTA` (HTTP 429).
 The original accepted expiry fixes a seven-day receipt replay horizon.
-Existing pre-policy receipts retain their previous unbounded replay contract.
+In Meta mode OPEN, SET and close use the same exclusive deadline, 168 hours
+after the original session expiry. A second close can succeed within that
+window if Meta confirms the closed head for the same tenant, user and session.
+Closing a session never extends the receipt window. A SET replay must match
+the original property and value even if both were already present in the
+defaults. Revision 4,096 is the last writable revision. Open a new session
+to make further changes.
 The policy does not physically delete historical identities or receipts, and an
 elapsed horizon returns `SESSION_RECEIPT_EXPIRED` (HTTP 410) without
 reissuing an open key or session ID. After the deadline, the session store

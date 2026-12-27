@@ -448,6 +448,24 @@ fn qualify_command(
     }
     Ok(Ok((command, archive, limits, authorization.expires_at)))
 }
+/// Narrow only an already identified replay. Expiry can never prove absence
+/// or let the operation proceed as a new proposal. Both hot and archived
+/// receipts carry the original session expiry.
+fn replay_deadline(
+    deadline: ReadDeadline,
+    observed: InstantValue,
+    receipt: &SourceAuthorityReceipt,
+) -> Result<ReadDeadline, ReadFailure> {
+    use meta_protocol::source::{publication::SourceOutcome, session::sql_session_replay_until};
+    let SourceOutcome::SqlSession { expires_at, .. } = &receipt.outcome else {
+        return Ok(deadline);
+    };
+    let horizon = sql_session_replay_until(*expires_at).map_err(|_| ReadFailure::Unavailable)?;
+    deadline
+        .shorten_to(observed, horizon)
+        .map_err(|_| ReadFailure::Unavailable)
+}
+
 fn known_receipt(
     inner: &Inner,
     view: &ReadView<'_>,
@@ -941,6 +959,12 @@ pub(crate) async fn resolve(
     )
     .await?;
     let (value, expires) = cut.value;
+    let deadline = match &value {
+        SourceAuthorityResolved::Status(SourceAuthorityStatus::Receipt(receipt)) => {
+            replay_deadline(deadline, cut.observed, receipt)?
+        }
+        _ => deadline,
+    };
     Ok((value, ReadPublication::new(deadline, cut.observed, expires)))
 }
 

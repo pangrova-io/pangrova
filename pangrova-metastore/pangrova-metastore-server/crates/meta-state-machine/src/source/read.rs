@@ -474,16 +474,19 @@ pub fn read_source_sql_session(
         return Ok(Unavailable);
     }
     let observation = match &intent.purpose {
-        sql::SqlSessionReadPurpose::ActiveHead => {
+        sql::SqlSessionReadPurpose::ActiveHead | sql::SqlSessionReadPurpose::ClosedHead => {
             let Some((row_rev, SqlSessionCell::Revision(revision))) = selected.session_record(
                 sql::sql_revision_key(g, intent.session_id, head.current_revision).map_err(err)?,
             )?
             else {
                 return Ok(Unavailable);
             };
-            match sql::SqlSessionReadObservation::from_active(
-                intent, &head, &revision, head_rev, row_rev, now,
-            ) {
+            let observe = if intent.purpose == sql::SqlSessionReadPurpose::ClosedHead {
+                sql::SqlSessionReadObservation::from_closed
+            } else {
+                sql::SqlSessionReadObservation::from_active
+            };
+            match observe(intent, &head, &revision, head_rev, row_rev, now) {
                 Ok(v) => sql::SelectedSqlSessionRead::Observed(v),
                 Err(_) => sql::SelectedSqlSessionRead::Unavailable,
             }

@@ -939,6 +939,16 @@ still bound delivery. These checks preserve the original expiry and revision.
 An OPEN conflict cannot be returned after the replay horizon. An explicit
 receipt-expired response remains subject to the recovery floor.
 
+Each positive SQL session revision stores the assignment operation and the
+property key together. A receipt read returns that key and its value from
+the same immutable revision. This distinguishes two assignments which leave
+the same effective defaults. CLOSE advances the head and keeps the last
+revision. A closed-head observation checks that the committed close is newer
+than that revision, matches the owner and is inside the replay window.
+It cannot serve as an active head. The common mutation and resolution paths
+bound hot and archived SQL receipts by the same 168-hour horizon after
+session expiry. A late reply cannot establish absence or authorize a write.
+
 The source service assigns method-specific request and reply limits before
 decoding. Its ten authority methods authenticate the peer and hold a shared
 admission permit through response construction. SQL sessions, file registry

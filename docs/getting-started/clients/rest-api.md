@@ -355,7 +355,7 @@ tenancy, signed query peers and persistent admission ownership:
 | `POST /v1/sql-sessions` | Open with an explicit `Idempotency-Key`, `properties` string map and integer `lifetime_ms` from 1,000 through 86,400,000. Returns the original revision-zero receipt, also on matching retries within the replay contract. |
 | `GET /v1/sql-sessions/{sessionId}` | Observe the active head. |
 | `GET /v1/sql-sessions/{sessionId}/receipts/{queryId}` | Retrieve an accepted SET assignment receipt by query UUID, including after active closure. |
-| `DELETE /v1/sql-sessions/{sessionId}` | Close the active head (204); already admitted queries retain their frozen defaults. |
+| `DELETE /v1/sql-sessions/{sessionId}` | Close the active head (204). Already admitted queries retain their frozen defaults. A repeated Meta close requires confirmation of the same owner’s closed session within its receipt window. |
 
 Each revision receipt contains `session_id`, `revision`, `properties` and
 `expires_at`. Only `catalog`, `schema`, `timezone` and `locale` can be stored

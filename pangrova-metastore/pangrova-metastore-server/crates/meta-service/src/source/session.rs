@@ -133,35 +133,30 @@ pub(super) async fn read_sql_session(
         tenant: w.tenant,
         principal: w.principal,
     };
+    let known = |purpose| {
+        let request = SqlSessionReadIntent {
+            owner: owner.clone(),
+            session_id: w
+                .session_id
+                .as_slice()
+                .try_into()
+                .map_err(|_| invalid("exact original session UUID"))?,
+            purpose,
+        };
+        request
+            .validate()
+            .map_err(|_| invalid("exact original SQL session read identity"))?;
+        Ok::<_, Status>(OriginalSqlSessionRead::Known(request))
+    };
     let (intent, echo) = match required(w.purpose, "exact source SQL session read purpose")? {
-        P::ActiveHead(v) => {
-            let i = SqlSessionReadIntent {
-                owner,
-                session_id: w
-                    .session_id
-                    .try_into()
-                    .map_err(|_| invalid("exact original session UUID"))?,
-                purpose: SqlSessionReadPurpose::ActiveHead,
-            };
-            i.validate()
-                .map_err(|_| invalid("exact original SQL session read identity"))?;
-            (OriginalSqlSessionRead::Known(i), O::ActiveHead(v))
-        }
-        P::AssignmentReceipt(v) => {
-            let i = SqlSessionReadIntent {
-                owner,
-                session_id: w
-                    .session_id
-                    .try_into()
-                    .map_err(|_| invalid("exact original session UUID"))?,
-                purpose: SqlSessionReadPurpose::AssignmentReceipt {
-                    operation_id: v.original_operation_id.clone(),
-                },
-            };
-            i.validate()
-                .map_err(|_| invalid("exact original SQL assignment identity"))?;
-            (OriginalSqlSessionRead::Known(i), O::AssignmentReceipt(v))
-        }
+        P::ActiveHead(v) => (known(SqlSessionReadPurpose::ActiveHead)?, O::ActiveHead(v)),
+        P::ClosedHead(v) => (known(SqlSessionReadPurpose::ClosedHead)?, O::ClosedHead(v)),
+        P::AssignmentReceipt(v) => (
+            known(SqlSessionReadPurpose::AssignmentReceipt {
+                operation_id: v.original_operation_id.clone(),
+            })?,
+            O::AssignmentReceipt(v),
+        ),
         P::OpenReceipt(v) => {
             use wire::source_sql_property::Value;
             if !w.session_id.is_empty() {
@@ -225,6 +220,7 @@ pub(super) async fn read_sql_session(
                     session_id: a.session_id.to_vec(),
                     revision: Some(a.revision),
                     properties: wire_properties(a.properties),
+                    assigned_property: a.assigned_property.map(super::codec::wire_property),
                     expires_at: Some(wire_time(a.expires_at)),
                     row_revision: Some(a.row_revision),
                     purpose: Some(echo),

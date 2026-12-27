@@ -179,6 +179,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             var userId = authority.issueForMappedEndpoint("user-0", "localhost", loopback);
             var adminId = authority.issueForMappedEndpoint("admin", "localhost", loopback);
             var providerId = authority.issueForMappedEndpoint("provider", "localhost", loopback);
+            var issuerId = authority.issueForMappedEndpoint("issuer", "localhost", loopback);
             var coordAId = authority.issueForMappedEndpoint("coord-a", "localhost", loopback);
             var coordBId = authority.issueForMappedEndpoint("coord-b", "localhost", loopback);
             var alphaId = authority.issueForMappedEndpoint("worker-alpha", "localhost", loopback);
@@ -504,6 +505,9 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     "coordinator-a", "inc-one", null, coordScopes), "enroll-coord-a", deadline(10));
             enroll(rootAdmin, actor(coordBLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
                     "coordinator-b", "inc-two", null, coordScopes), "enroll-coord-b", deadline(10));
+            var issuerLeaf = HexFormat.of().parseHex(leafSha256Hex(issuerId.certificateChain()));
+            enroll(rootAdmin, actor(issuerLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER,
+                    "issuer", "inc-issuer", null, List.of(SOURCE_SCOPE)), "enroll-issuer", deadline(10));
             String alphaInc = "00000000-0000-0000-0000-000000000011";
             String betaInc = "00000000-0000-0000-0000-000000000012";
             String gammaInc = "00000000-0000-0000-0000-000000000013";
@@ -550,6 +554,9 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             assertEquals(workerRoute, coordAClient.resolveScopeRoute(rootRoute, WORKER_SCOPE, deadline(10)));
             assertEquals(coordRoute, coordAClient.resolveScopeRoute(rootRoute, COORD_SCOPE, deadline(10)));
             verifyOriginalTaskSelectorIngress(coordAClient, alphaClient, sourceRoute);
+            var issuerClient = client(clients, authority, issuerId, userPort, userLeafHex);
+            var closedSession = LiveSqlSession.verify(issuerClient.sourceIssuerAuthority(sourceRoute));
+            issuerClient.close();
             var publications = LiveManagedIcebergCatalog.verify(coordAClient, alphaClient, sourceRoute, coordinatorTls);
 
             // 8. Fixed-cut paged List + Watch cursor/events, multiple clients, bounded ack, denials and restart.
@@ -755,6 +762,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             assertEquals(workerRoles.getOrdinaryScoped(), retained.getOrdinaryScoped());
             assertTrue(Long.compareUnsigned(retained.getApplied().getIndex(), workerRoles.getApplied().getIndex()) > 0);
             MetaClient coordAfter = client(clients, authority, coordAId, userPort, userLeafHex);
+            var issuerAfter = client(clients, authority, issuerId, userPort, userLeafHex);
+            LiveSqlSession.requireClosed(issuerAfter.sourceIssuerAuthority(sourceRoute), closedSession);
             LiveManagedIcebergCatalog.requirePersisted(coordAfter, sourceRoute, publications);
             try (RegistryWatchSession staleSeal = coordAfter.watchWorkers(workerRoute,
                     watchRequest(workerRoute, deadline(10), preRestartCursor, 1))) {

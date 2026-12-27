@@ -58,17 +58,18 @@ pub(super) fn decode(
 pub(super) fn wire_properties(
     v: meta_protocol::source::session::SqlProperties,
 ) -> Vec<wire::SourceSqlProperty> {
+    v.0.into_iter().map(wire_property).collect()
+}
+pub(super) fn wire_property(p: SqlProperty) -> wire::SourceSqlProperty {
     use wire::source_sql_property::Value;
-    v.0.into_iter()
-        .map(|p| wire::SourceSqlProperty {
-            value: Some(match p {
-                SqlProperty::Catalog(v) => Value::Catalog(v),
-                SqlProperty::Schema(v) => Value::Schema(v),
-                SqlProperty::Timezone(v) => Value::Timezone(v),
-                SqlProperty::Locale(v) => Value::Locale(v),
-            }),
-        })
-        .collect()
+    wire::SourceSqlProperty {
+        value: Some(match p {
+            SqlProperty::Catalog(v) => Value::Catalog(v),
+            SqlProperty::Schema(v) => Value::Schema(v),
+            SqlProperty::Timezone(v) => Value::Timezone(v),
+            SqlProperty::Locale(v) => Value::Locale(v),
+        }),
+    }
 }
 pub(super) fn wire_file_space(v: &FileSpaceState) -> wire::FileRegistryFileSpace {
     wire::FileRegistryFileSpace {
@@ -145,6 +146,7 @@ pub(super) fn receipt(
             expires_at,
             properties,
             closed,
+            ..
         } => {
             let properties = wire_properties(properties);
             O::SqlSession(wire::SourceSqlSessionOutcome {

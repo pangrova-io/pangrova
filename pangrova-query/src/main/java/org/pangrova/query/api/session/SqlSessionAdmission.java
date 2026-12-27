@@ -1,23 +1,47 @@
 package org.pangrova.query.api.session;
 
-import org.pangrova.common.client.query.SqlSessionProperties;
-import org.pangrova.query.api.exception.SqlSessionException;
-import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.common.client.query.SqlSessionProperties;
+import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.query.api.enums.SqlSessionFailureReason;
+import org.pangrova.query.api.exception.SqlSessionException;
+import org.pangrova.security.api.authentication.ForegroundAuthenticationProof;
 
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import org.pangrova.security.api.authentication.ForegroundAuthenticationProof;
 
 /** Frozen session defaults for one query. Later SET or close cannot alter an admitted query. */
 @Experimental
-public record SqlSessionAdmission(String queryId, SqlSessionState state, Map<String, String> effectiveProperties,
-        Optional<ForegroundAuthenticationProof> foregroundProof, String rawRequestFingerprint,
-        String scopedRequestFingerprint) {
-    public SqlSessionAdmission {
+@ThreadSafe
+public final class SqlSessionAdmission {
+    /** The original six immutable admission fields define equality, independent of execution progress. */
+    private record Value(String queryId, SqlSessionState state, Map<String, String> effectiveProperties,
+            Optional<ForegroundAuthenticationProof> foregroundProof, String rawRequestFingerprint,
+            String scopedRequestFingerprint) {}
+
+    private final Value value;
+    private OriginalQuery acceptedQuery;
+
+    /** Provider-owned selector for a live read, bound to the instance used to freeze the request. */
+    public abstract static class OriginalQuery {
+        private final SqlSessionAdmission selection;
+
+        protected OriginalQuery(SqlSessionAdmission selection, String queryId, String scopedRequestFingerprint) {
+            if (!selection.queryId().equals(queryId)
+                    || !selection.scopedRequestFingerprint().equals(scopedRequestFingerprint)) {
+                throw new IllegalArgumentException("SQL query acceptance belongs to another request");
+            }
+            this.selection = selection;
+        }
+    }
+
+    /** Freeze one exact query, its selected revision and the caller’s effective SQL defaults. */
+    public SqlSessionAdmission(String queryId, SqlSessionState state, Map<String, String> effectiveProperties,
+            Optional<ForegroundAuthenticationProof> foregroundProof, String rawRequestFingerprint,
+            String scopedRequestFingerprint) {
         if (queryId == null || queryId.isBlank()) throw new IllegalArgumentException("SQL admission requires a query");
         Objects.requireNonNull(state, "session state");
         Objects.requireNonNull(foregroundProof, "foreground proof");
@@ -32,7 +56,41 @@ public record SqlSessionAdmission(String queryId, SqlSessionState state, Map<Str
             throw new IllegalArgumentException(
                     "SQL admission fingerprint does not identify the exact session revision");
         }
-        effectiveProperties = Map.copyOf(SqlSessionProperties.copy(effectiveProperties));
+        value = new Value(queryId, state, Map.copyOf(SqlSessionProperties.copy(effectiveProperties)),
+                foregroundProof, rawRequestFingerprint, scopedRequestFingerprint);
+    }
+
+    public String queryId() { return value.queryId(); }
+    public SqlSessionState state() { return value.state(); }
+    public Map<String, String> effectiveProperties() { return value.effectiveProperties(); }
+    public Optional<ForegroundAuthenticationProof> foregroundProof() { return value.foregroundProof(); }
+    public String rawRequestFingerprint() { return value.rawRequestFingerprint(); }
+    public String scopedRequestFingerprint() { return value.scopedRequestFingerprint(); }
+
+    @Override
+    public boolean equals(Object other) {
+        return this == other || other instanceof SqlSessionAdmission that && value.equals(that.value);
+    }
+
+    @Override
+    public int hashCode() {
+        return value.hashCode();
+    }
+
+    /** Only execution copies sharing this admission can consume its original selector. */
+    public synchronized Optional<OriginalQuery> acceptedQuery() {
+        return Optional.ofNullable(acceptedQuery);
+    }
+
+    /** Bind once after journal commit. A separate admission with equal fields has a distinct lifetime. */
+    public synchronized void bindAcceptedQuery(OriginalQuery original) {
+        if (original.selection != this) {
+            throw new IllegalArgumentException("SQL query acceptance belongs to another admission");
+        }
+        if (acceptedQuery != null) {
+            throw new IllegalStateException("SQL query acceptance is already bound");
+        }
+        acceptedQuery = original;
     }
 
     /** Resolve the owner from the authenticated, tenant-resolved query, never from request properties. */
@@ -65,10 +123,11 @@ public record SqlSessionAdmission(String queryId, SqlSessionState state, Map<Str
 
     /** Exact original request and resolved session identity; the configured issuer verifies provenance. */
     public ForegroundAuthenticationProof.ForegroundQueryAdmission foregroundBinding() {
+        var state = state();
         return new ForegroundAuthenticationProof.ForegroundQueryAdmission(
-                new ForegroundAuthenticationProof.ForegroundQueryRequest(queryId, state.owner().principal(),
-                        state.selection().sessionId(), state.selection().revision(), rawRequestFingerprint),
-                state.owner().tenantId(), scopedRequestFingerprint);
+                new ForegroundAuthenticationProof.ForegroundQueryRequest(queryId(), state.owner().principal(),
+                        state.selection().sessionId(), state.selection().revision(), rawRequestFingerprint()),
+                state.owner().tenantId(), scopedRequestFingerprint());
     }
 
     public void requireQuery(QuerySession query) {
@@ -77,15 +136,16 @@ public record SqlSessionAdmission(String queryId, SqlSessionState state, Map<Str
     }
 
     void requireContext(String actualQueryId, String tenant, String principal, Map<String, String> properties) {
-        if (!queryId.equals(actualQueryId) || !state.owner().tenantId().equals(tenant)
+        var state = state();
+        if (!queryId().equals(actualQueryId) || !state.owner().tenantId().equals(tenant)
                 || !state.owner().principal().equals(principal)) {
             throw new IllegalStateException("SQL session admission belongs to a different query");
         }
         var selected = new HashMap<String, String>();
-        properties.forEach((key, value) -> {
-            if (SqlSessionProperties.isDurable(key)) selected.put(key, value);
+        properties.forEach((key, setting) -> {
+            if (SqlSessionProperties.isDurable(key)) selected.put(key, setting);
         });
-        if (!effectiveProperties.equals(selected)) {
+        if (!effectiveProperties().equals(selected)) {
             throw new IllegalStateException("Frozen SQL session properties cannot be replaced");
         }
     }

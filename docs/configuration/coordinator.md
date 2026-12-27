@@ -45,8 +45,9 @@ and an active exclusive `coordinator.admission.state-directory` process owner.
 Use the same authoritative metadata database and signed peer key across
 query-serving Coordinators, with independent persistent process directories.
 The service uses the existing durable query acceptance and retirement journal.
-If these prerequisites are not met, no SQL session lifecycle endpoint is
-installed; legacy request-scoped settings remain available.
+In Meta mode the Rust service owns session state and admissions. Missing
+required Meta credentials or durable admission prerequisites prevent startup.
+Outside Meta mode the lifecycle endpoint is absent without its prerequisites.
 
 
 ### Meta mode
@@ -177,6 +178,13 @@ AuthenticationIssuer channel reads retained acceptance. The dedicated
 QueryJournalProvider channel handles START, ACK and VERIFY. The Coordinator
 process uploads and reads immutable events through the
 configured versioned object route.
+
+For a selected SET, the Coordinator derives the assignment commitment from
+the original statement. The local query journal receives the redacted SQL
+text. Execution reads the original admission with the current issuer and
+checks its query identity, deadline and commitment. It never freezes that
+query a second time. An acceptance replay identifies the previously
+accepted query and does not authorize another execution.
 
 The upload has only the time remaining on the original START grant. Once
 the provider returns an exact version, the Coordinator records that version

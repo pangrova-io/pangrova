@@ -322,6 +322,8 @@ final class SourceSelectedReadsTlsTest {
             var prior = assertInstanceOf(SourceIssuerAuthorityClient.VerifiedSessionRead.class,
                     issuer.readAssignmentReceipt(ISSUER.owner(), SESSION, "original-query", actor, deadline, live));
             prior.requireAssignmentReceipt(live);
+            assertEquals(new Property(PropertyName.CATALOG, "lake"), prior.assignedProperty(live));
+            assertThrows(StatusRuntimeException.class, () -> head.assignedProperty(live));
             assertThrows(StatusRuntimeException.class, () -> prior.requireActiveHead(live));
             assertThrows(StatusRuntimeException.class, () -> head.requireAssignmentReceipt(live));
             assertEquals(1, prior.revision());
@@ -342,6 +344,28 @@ final class SourceSelectedReadsTlsTest {
                 assertThrows(StatusRuntimeException.class, () -> issuer.readAssignmentReceipt(
                         ISSUER.owner(), SESSION, "original-query", actor, deadline, live));
             }
+        }
+    }
+
+    @Test
+    void assignmentPropertyMustBePresentOnlyOnItsOwnRevision() throws Exception {
+        try (var f = new Fixture()) {
+            var issuer = f.client.sourceIssuerAuthority(ROUTE);
+            Instant deadline = Instant.now().plusSeconds(30);
+            var live = workflow(deadline);
+            var actor = issuer.currentIssuerActor(deadline, live);
+            for (int mode : List.of(55, 56, 57)) {
+                f.service.mode = mode;
+                var malformed = assertThrows(StatusRuntimeException.class, () -> issuer.readAssignmentReceipt(
+                        ISSUER.owner(), SESSION, "original-query", actor, deadline, live));
+                assertEquals(Status.Code.DATA_LOSS, malformed.getStatus().getCode());
+            }
+            f.service.mode = 58;
+            assertThrows(StatusRuntimeException.class, () -> issuer.readActiveHead(
+                    ISSUER.owner(), SESSION, actor, deadline, live));
+            assertThrows(StatusRuntimeException.class, () -> issuer.readOpenReceipt(
+                    ISSUER.owner(), "04".repeat(32), 1000, List.of(new Property(PropertyName.CATALOG, "lake")),
+                    actor, deadline, live));
         }
     }
 
@@ -706,9 +730,16 @@ final class SourceSelectedReadsTlsTest {
                 builder.setOpenReceipt(mode == 31 ? request.getOpenReceipt().toBuilder().setOriginalLifetimeMs(2000).build()
                         : request.getOpenReceipt());
                 if (mode == 33) builder.clearProperties().addProperties(SourceSqlProperty.newBuilder().setCatalog("wrong"));
-            } else builder.setAssignmentReceipt(mode == 21
-                    ? SourceSqlSessionAssignmentReceipt.newBuilder().setOriginalOperationId(ByteString.copyFromUtf8("other-query")).build()
-                    : request.getAssignmentReceipt());
+            } else {
+                builder.setAssignmentReceipt(mode == 21
+                        ? SourceSqlSessionAssignmentReceipt.newBuilder()
+                                .setOriginalOperationId(ByteString.copyFromUtf8("other-query")).build()
+                        : request.getAssignmentReceipt());
+                if (mode != 55) builder.setAssignedProperty(SourceSqlProperty.newBuilder()
+                        .setCatalog(mode == 56 ? "other" : "lake"));
+                if (mode == 57) builder.setAssignedProperty(SourceSqlProperty.getDefaultInstance());
+            }
+            if (mode == 58) builder.setAssignedProperty(SourceSqlProperty.newBuilder().setCatalog("lake"));
             out.onNext(ReadSourceSqlSessionResponse.newBuilder().setObservation(builder).build());
             out.onCompleted();
         }

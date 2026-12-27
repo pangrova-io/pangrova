@@ -532,9 +532,11 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                         || acceptanceRequest == null || !acceptanceRequest.explicitKey()) {
                     throw denied;
                 }
-                var previous = journalLifecycle.findAcceptance(
-                        acceptanceRequest.principal(), acceptanceRequest.idempotencyKeyDigest())
-                        .orElseThrow(() -> denied);
+                var retained = sqlSession != null
+                        ? journalLifecycle.findAcceptance(enriched, acceptanceRequest, sql)
+                        : journalLifecycle.findAcceptance(
+                                acceptanceRequest.principal(), acceptanceRequest.idempotencyKeyDigest());
+                var previous = retained.orElseThrow(() -> denied);
                 if (!previous.requestFingerprint().equals(acceptanceRequest.requestFingerprint())) {
                     throw new IdempotencyConflictException();
                 }
@@ -552,11 +554,16 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             } else if (acceptanceRequest == null) {
                 journalLifecycle.queued(queryId, sm.getSql(), enriched, sm, ownership.anchor());
             } else {
-                acceptanceAdmission = authenticatedOrdinary && ordinaryRetry.installed()
-                        ? journalLifecycle.acceptRecoverableRead(queryId, sm.getSql(), enriched, sm,
-                                acceptanceRequest, QueryAcceptance.DEFAULT_RETENTION_MS, ownership.anchor())
-                        : journalLifecycle.accept(queryId, sm.getSql(), enriched, sm,
-                                acceptanceRequest, QueryAcceptance.DEFAULT_RETENTION_MS, ownership.anchor());
+                if (sqlSession != null) {
+                    acceptanceAdmission = journalLifecycle.acceptSession(queryId, sql, enriched, sm,
+                            acceptanceRequest, QueryAcceptance.DEFAULT_RETENTION_MS, ownership.anchor());
+                } else if (authenticatedOrdinary && ordinaryRetry.installed()) {
+                    acceptanceAdmission = journalLifecycle.acceptRecoverableRead(queryId, sm.getSql(), enriched, sm,
+                            acceptanceRequest, QueryAcceptance.DEFAULT_RETENTION_MS, ownership.anchor());
+                } else {
+                    acceptanceAdmission = journalLifecycle.accept(queryId, sm.getSql(), enriched, sm,
+                            acceptanceRequest, QueryAcceptance.DEFAULT_RETENTION_MS, ownership.anchor());
+                }
                 if (!acceptanceAdmission.newExecution()) {
                     return replayWithFreshIdentity(queryId, sm, acceptanceAdmission.acceptance(), acceptanceRequest,
                             enriched, authenticatedOrdinary);

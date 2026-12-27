@@ -157,7 +157,9 @@ impl RunningGroup {
                 SqlSessionReadPurpose::AssignmentReceipt { .. } => {
                     SqlSessionReceiptRead::Assignment(i.clone())
                 }
-                SqlSessionReadPurpose::ActiveHead => return Err(ReadFailure::PermissionDenied),
+                SqlSessionReadPurpose::ActiveHead | SqlSessionReadPurpose::ClosedHead => {
+                    return Err(ReadFailure::PermissionDenied)
+                }
             },
             OriginalSqlSessionRead::Open(i) => SqlSessionReceiptRead::Open(i.clone()),
         };

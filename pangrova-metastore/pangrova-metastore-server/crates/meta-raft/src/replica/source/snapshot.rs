@@ -29,6 +29,43 @@ fn read(view: &ReadView<'_>, key: Vec<u8>) -> io::Result<Option<Vec<u8>>> {
 fn need(view: &ReadView<'_>, key: Vec<u8>) -> io::Result<Vec<u8>> {
     read(view, key)?.ok_or_else(|| err("selected source scope required record missing"))
 }
+/// Verify a retained SET against the exact immutable rows of this generation.
+/// Archived operations are checked when their selected evidence is read.
+pub(in crate::replica) fn require_session_assignment(
+    view: &ReadView<'_>,
+    generation: u64,
+    receipt: &meta_protocol::source::publication::SourceAuthorityReceipt,
+) -> io::Result<()> {
+    use meta_protocol::source::{
+        publication::SourceOutcome,
+        session::{sql_head_key, sql_revision_key, SqlSessionCell},
+    };
+    let SourceOutcome::SqlSession {
+        session_id,
+        revision,
+        assigned_property_rank: Some(_),
+        ..
+    } = &receipt.outcome
+    else {
+        return Ok(());
+    };
+    let head_key = sql_head_key(generation, *session_id).map_err(err)?;
+    let revision_key = sql_revision_key(generation, *session_id, *revision).map_err(err)?;
+    let (_, SqlSessionCell::Head(head)) =
+        SqlSessionCell::decode(&need(view, head_key)?).map_err(err)?
+    else {
+        return Err(err("missing SQL session head for retained SET"));
+    };
+    let (applied, SqlSessionCell::Revision(row)) =
+        SqlSessionCell::decode(&need(view, revision_key)?).map_err(err)?
+    else {
+        return Err(err("missing SQL session revision for retained SET"));
+    };
+    row.require_assignment_receipt(&head, applied, receipt)
+        .map_err(|_| err("retained SET differs from its SQL session revision"))?;
+    Ok(())
+}
+
 fn prior(rev: u64, id: PersistedLogId) -> io::Result<()> {
     if rev == 0 || rev > id.index {
         return Err(err("source scope record outside selected applied"));

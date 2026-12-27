@@ -2349,9 +2349,17 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
         6,
     )
     .await;
-    assert!(
-        matches!(applied,TypedResponse::SourceAuthority(r) if matches!(r.outcome,SourceOutcome::SqlSession{revision:1,..}))
-    );
+    let TypedResponse::SourceAuthority(mut set_receipt) = applied else {
+        panic!("expected a committed SET")
+    };
+    assert!(matches!(
+        set_receipt.outcome,
+        SourceOutcome::SqlSession {
+            revision: 1,
+            assigned_property_rank: Some(2),
+            ..
+        }
+    ));
     let event = [30; 16];
     let target = target_for(event, [31; 32]);
     let terminal = QueryJournalTerminalDraft {
@@ -2765,6 +2773,25 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
         other.reference_sha256[0] ^= 1;
         assert!(redeem(&provider_actor, accepted, Some(&other)).is_none());
     }
+    // Closing the session keeps the receipt bound to the originally assigned key.
+    // Both keys are present in the retained revision.
+    let check = crate::replica::source::snapshot::require_session_assignment;
+    check(&view, g, &set_receipt).unwrap();
+    if let SourceOutcome::SqlSession {
+        assigned_property_rank,
+        ..
+    } = &mut set_receipt.outcome
+    {
+        *assigned_property_rank = Some(1);
+    }
+    let encoded = set_receipt.encode(32768).unwrap();
+    let changed =
+        meta_protocol::source::publication::SourceAuthorityReceipt::decode(&encoded, 32768)
+            .unwrap();
+    assert!(check(&view, g, &changed)
+        .unwrap_err()
+        .to_string()
+        .contains("retained SET differs"));
     // Actual selected snapshot proof accepts the genuine original chronology.
     // A checksum-valid alternative with the same exact original semantic event
     // and index cannot transplant a Reserve before original admission.

@@ -218,21 +218,23 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
                 session.userIdentity() == null ? null : session.userIdentity().principal()))) {
             throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         }
-        var ddlOwner = setAdmission.admit(session, mutation);
-        if (ddlOwner == null || !ddlOwner.anchor().executionId().equals(mutation.operationId())) {
-            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
-        }
-        return setWithOwner(owner, mutation, ddlOwner);
+        return setWithOwner(owner, mutation, setAdmission.admit(session, mutation));
     }
 
     private SqlSessionState setWithOwner(SqlSessionState.Owner owner, SqlSessionState.Mutation mutation,
             SourceCatalogIntentCodec.DdlOwner ddlOwner) {
+        if (ddlOwner == null || !ddlOwner.anchor().executionId().equals(mutation.operationId())) {
+            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+        }
         var metaOwner = toMetaOwner(owner);
         Instant deadline = deadline();
         var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
         try {
             var actor = issuerClient.currentIssuerActor(deadline, workflow);
             var issuer = issuerClient.requireIssuerActor(metaOwner, actor, workflow);
+            if (mutation.expected().revision() == SqlSessionState.MAX_REVISION) {
+                throw new SqlSessionException(revisionLimitFailure(metaOwner, mutation, actor, deadline, workflow));
+            }
             var action = new SetProperty(mutation.expected().sessionId(), mutation.expected().revision(),
                     mutation.operationId(), ddlOwner, toMetaProperty(mutation.property(), mutation.value()));
             var result = issuerClient.mutateSession(issuer, action, deadline, workflow);
@@ -245,13 +247,37 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
             if (replay != null) {
                 return replay;
             }
-            if (mutation.expected().revision() >= SqlSessionState.MAX_REVISION) {
-                throw new SqlSessionException(SqlSessionFailureReason.REVISION_LIMIT);
-            }
             throw new SqlSessionException(mapSetUnavailable(rejected.reason()));
         } catch (StatusRuntimeException rpc) {
             throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         }
+    }
+
+    private SqlSessionFailureReason revisionLimitFailure(SourceIssuerIntentCodec.Owner owner,
+            SqlSessionState.Mutation mutation, SourceAuthorityActorClient.VerifiedCurrentActor actor,
+            Instant deadline, MetaCallDeadline workflow) {
+        var expected = mutation.expected();
+        var replay = issuerClient.readAssignmentReceipt(owner, expected.sessionId(),
+                mutation.operationId(), actor, deadline, workflow);
+        if (replay instanceof SourceIssuerAuthorityClient.VerifiedSessionRead prior) {
+            prior.requireAssignmentReceipt(workflow);
+            // Any committed SET has a predecessor strictly below MAX_REVISION.
+            return SqlSessionFailureReason.MUTATION_CONFLICT;
+        }
+        if (replay instanceof SourceIssuerAuthorityClient.SessionConditionRejected condition) {
+            return mapRejection(condition.reason());
+        }
+        if (((SourceIssuerAuthorityClient.Rejected) replay).reason() != SourceAuthorityUnavailable.Reason.UNAVAILABLE) {
+            return SqlSessionFailureReason.UNAVAILABLE;
+        }
+        // Only an authorized active head can establish the limit, never an unavailable receipt.
+        var head = issuerClient.readActiveHead(owner, expected.sessionId(), actor, deadline, workflow);
+        if (!(head instanceof SourceIssuerAuthorityClient.VerifiedSessionRead selected)) {
+            return SqlSessionFailureReason.UNAVAILABLE;
+        }
+        selected.requireActiveHead(workflow);
+        return selected.revision() == expected.revision()
+                ? SqlSessionFailureReason.REVISION_LIMIT : SqlSessionFailureReason.REVISION_CONFLICT;
     }
 
     private SqlSessionState replaySet(SourceIssuerIntentCodec.Owner metaOwner, SqlSessionState.Owner owner,
@@ -276,14 +302,13 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
         var replay = issuerClient.readAssignmentReceipt(metaOwner, mutation.expected().sessionId(),
                 mutation.operationId(), actor, deadline, workflow);
         if (replay instanceof SourceIssuerAuthorityClient.VerifiedSessionRead verified) {
-            verified.requireAssignmentReceipt(workflow);
-            SqlSessionState prior = toState(owner, verified.session(), verified.revision(),
-                    verified.properties(), verified.expiresAt());
-            if (prior.selection().revision() != mutation.expected().revision() + 1
-                    || !mutation.value().equals(prior.properties().get(mutation.property()))) {
+            var assigned = verified.assignedProperty(workflow);
+            if (verified.revision() != mutation.expected().revision() + 1
+                    || !assigned.equals(toMetaProperty(mutation.property(), mutation.value()))) {
                 throw new SqlSessionException(SqlSessionFailureReason.MUTATION_CONFLICT);
             }
-            return prior;
+            return toState(owner, verified.session(), verified.revision(),
+                    verified.properties(), verified.expiresAt());
         }
         if (replay instanceof SourceIssuerAuthorityClient.SessionConditionRejected condition) {
             throw new SqlSessionException(mapRejection(condition.reason()));
@@ -302,7 +327,16 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
             var actor = issuerClient.currentIssuerActor(deadline, workflow);
             var issuer = issuerClient.requireIssuerActor(metaOwner, actor, workflow);
             var result = issuerClient.mutateSession(issuer, new CloseSession(sessionId), deadline, workflow);
-            if (result instanceof SourceIssuerAuthorityClient.Rejected) {
+            if (result instanceof SourceIssuerAuthorityClient.Rejected rejected) {
+                // A new HTTP call cannot reuse the original mutation deadline.
+                // Only an independent, authorized observation proves closure.
+                if ((rejected.reason() == SourceAuthorityUnavailable.Reason.PERMISSION_DENIED
+                        || rejected.reason() == SourceAuthorityUnavailable.Reason.CONFLICT)
+                        && issuerClient.readClosedHead(metaOwner, sessionId, actor, deadline, workflow)
+                        instanceof SourceIssuerAuthorityClient.VerifiedSessionRead closed) {
+                    closed.requireClosedHead(workflow);
+                    return;
+                }
                 throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
             }
         } catch (StatusRuntimeException rpc) {
