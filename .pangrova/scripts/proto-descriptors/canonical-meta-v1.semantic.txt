@@ -1224,12 +1224,16 @@ file {
     name: "CurrentCoordinatorEnrollment"
     field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
     field { name: "certificate_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "certificateSha256" }
-    field { name: "enrollment_revision" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "enrollmentRevision" proto3_optional: true }
+    field { name: "enrollment_revision" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "enrollmentRevision" proto3_optional: true }
     field { name: "identity" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessIdentity" json_name: "identity" }
     field { name: "root_applied" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "rootApplied" }
     field { name: "observed_at" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "member_fence" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessFence" oneof_index: 0 json_name: "memberFence" }
+    field { name: "member_absent" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorMemberAbsent" oneof_index: 0 json_name: "memberAbsent" }
+    oneof_decl { name: "member" }
     oneof_decl { name: "_enrollment_revision" }
   }
+  message_type { name: "CoordinatorMemberAbsent" }
   message_type {
     name: "ReadCoordinatorEnrollmentResponse"
     field { name: "enrollment" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment" oneof_index: 0 json_name: "enrollment" }

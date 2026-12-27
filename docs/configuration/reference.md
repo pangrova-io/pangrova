@@ -30,6 +30,7 @@ Role and shared options are declared in `org.pangrova.config.constants`. Domain-
 | `metadata.cache.l1-max-size` | `10000` | L1 metadata cache entries |
 | `metadata.cache.l1-ttl` | `"60s"` | L1 metadata cache TTL |
 | `meta.client.*` | — | Coordinator Meta hard membership, authoritative Worker discovery and dedicated AuthenticationIssuer/QueryJournalProvider TLS material; see [Coordinator Meta mode](coordinator.md#meta-mode) |
+| `meta.client.coordinator.enrollment-ready-directory` | — | Required directory for the [Coordinator enrollment signal](coordinator.md#meta-mode) in Meta mode |
 | `meta.query-journal-provider.storage.*` | — | Exact versioned QueryJournalProvider object route for immutable accepted query journal events in Meta mode; see [Coordinator Meta mode](coordinator.md#meta-mode) |
 | `meta.catalog-config-provider.storage.*` | — | Exact versioned catalog config provider route for verified Meta baseline descriptors; see [Coordinator Meta mode](coordinator.md#meta-mode) |
 | `meta.source-frame-provider.storage.*` | — | Exact versioned source frame provider route for original SourceAuthority task selection; see [Coordinator Meta mode](coordinator.md#meta-mode) |

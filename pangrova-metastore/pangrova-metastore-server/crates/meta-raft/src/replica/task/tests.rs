@@ -1305,6 +1305,59 @@ async fn ready_coordinator_cannot_issue_against_another_process_anchor() {
         // obtains its own enrollment, current registry fence and Ready proof.
         let mut other = execution.coordinator.identity.clone();
         let expected = if replace_process {
+            // Retire the live member before replacing it. Its outstanding execution
+            // and task window remain bound to the original process.
+            use meta_protocol::coordinator::{
+                CoordinatorLifecycle, CoordinatorMembershipAction as Action,
+                CoordinatorMembershipCommand, CoordinatorMembershipIntent,
+                COORDINATOR_REGISTRY_SCOPE,
+            };
+            let route = execution
+                .root
+                .active_scopes
+                .iter()
+                .find(|route| route.scope_id == COORDINATOR_REGISTRY_SCOPE)
+                .unwrap()
+                .clone();
+            let expected = execution.coordinator.clone();
+            for (action, lifecycle, op) in [
+                (
+                    Action::BeginDrain {
+                        expected: expected.clone(),
+                    },
+                    CoordinatorLifecycle::Draining,
+                    "task-owner-drain",
+                ),
+                (
+                    Action::Retire { expected },
+                    CoordinatorLifecycle::Retired,
+                    "task-owner-retire",
+                ),
+            ] {
+                let cmd = CoordinatorMembershipCommand::from_intent(
+                    &CoordinatorMembershipIntent {
+                        operation_id: op.as_bytes().to_vec(),
+                        certificate_sha256: execution.certificate,
+                        enrollment_revision: execution.enrollment_revision,
+                        absolute_deadline: time(&execution.root, 200),
+                        action,
+                    },
+                    route.clone(),
+                    time(&execution.root, 4),
+                    1,
+                    Some(tests::empty_evidence(&db, COORDINATOR_REGISTRY_SCOPE)),
+                )
+                .unwrap();
+                let response = drive(
+                    &mut execution,
+                    &sm,
+                    TypedCommand::CoordinatorMembership(cmd),
+                )
+                .await;
+                assert!(matches!(response, TypedResponse::CoordinatorMembership(r)
+                    if r.lifecycle == lifecycle && r.fence == execution.coordinator));
+            }
+            assert_eq!(root_from_db(&db, &id), original);
             other.incarnation = "replacement-incarnation".into();
             Some(execution.coordinator)
         } else {

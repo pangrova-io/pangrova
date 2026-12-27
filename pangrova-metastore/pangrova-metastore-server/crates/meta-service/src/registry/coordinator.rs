@@ -7,7 +7,9 @@ use meta_protocol::{
 };
 use meta_raft::{
     node::RunningGroup,
-    replica::{CoordinatorOperationStatus, ReadDeadline, ReadFailure, TrustedReadClock},
+    replica::{
+        check_publication, CoordinatorOperationStatus, ReadDeadline, ReadFailure, TrustedReadClock,
+    },
 };
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -279,6 +281,7 @@ impl wire::coordinator_membership_service_server::CoordinatorMembershipService
         &self,
         request: Request<wire::ReadCoordinatorEnrollmentRequest>,
     ) -> Result<Response<wire::ReadCoordinatorEnrollmentResponse>, Status> {
+        use wire::current_coordinator_enrollment::Member;
         use wire::read_coordinator_enrollment_response::Result as R;
         let certificate = crate::transport::certificate(&request)?;
         let w = request.into_inner();
@@ -294,14 +297,20 @@ impl wire::coordinator_membership_service_server::CoordinatorMembershipService
                 .root
                 .read_coordinator_enrollment(route, certificate, d, self.clock.clone())
                 .await?;
-            Ok(R::Enrollment(wire::CurrentCoordinatorEnrollment {
+            let enrollment = wire::CurrentCoordinatorEnrollment {
                 route: Some(wire_route(v.route)),
                 certificate_sha256: v.certificate.to_vec(),
                 enrollment_revision: Some(v.enrollment_revision),
                 identity: Some(wire_identity(v.identity)),
                 root_applied: Some(crate::codec::wire_log(v.applied)),
                 observed_at: Some(wire_time(v.observed)),
-            }))
+                member: Some(match v.member_fence {
+                    Some(fence) => Member::MemberFence(wire_coordinator_fence(fence)),
+                    None => Member::MemberAbsent(wire::CoordinatorMemberAbsent {}),
+                }),
+            };
+            check_publication(d, self.clock.as_ref(), v.observed, absolute)?;
+            Ok(R::Enrollment(enrollment))
         }
         .await
         .unwrap_or_else(|e| R::Unavailable(crate::codec::worker_unavailable(e)));

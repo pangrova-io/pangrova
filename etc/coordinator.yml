@@ -16,7 +16,7 @@
 #   2. Adjust the values below for your environment
 #   3. Set secrets via environment variables (see pangrova-env.sh)
 #
-# All keys below are defined in CoordinatorOptions (pangrova-config).
+# CoordinatorOptions and MetaDeploymentOptions define the server and Meta client keys.
 # See docs/configuration/coordinator.md for the full reference.
 # ============================================================
 
@@ -106,6 +106,15 @@ coordinator:
 
 
 
+
+# Meta mode requires the complete client, SQL role and storage settings in
+# docs/configuration/coordinator.md. Merge this entry into that configuration.
+# Keep the directory local and restrict writes to its owner. Create the exact
+# marker only after Root confirms the new process and TLS leaf.
+# meta:
+#   client:
+#     coordinator:
+#       enrollment-ready-directory: "/run/pangrova/coordinator-enrollment"
 
 # ── Metadata ─────────────────────────────────────────────────
 metadata:

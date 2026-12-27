@@ -15,6 +15,17 @@
 #   ${ENV_VAR} or ${ENV_VAR:-default}
 # ============================================================
 
+# For Meta mode, complete the client and role settings in
+# docs/configuration/coordinator.md and docs/configuration/worker.md.
+# The Coordinator starts first. Signal each process separately after Root
+# confirms its own enrollment. Restrict each directory to its owner.
+# meta:
+#   client:
+#     coordinator:
+#       enrollment-ready-directory: "/run/pangrova/coordinator-enrollment"
+#     worker:
+#       enrollment-ready-directory: "/run/pangrova/worker-enrollment"
+
 # ====================================================================
 # Coordinator Configuration Section
 # ====================================================================

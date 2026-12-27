@@ -277,6 +277,20 @@ Both paths authorize again after reading the Worker. Membership, route,
 process and recovery checks apply to the original view and its recheck.
 No role or permission is cached between calls.
 
+The `CoordinatorMembershipService.ReadCoordinatorEnrollment` RPC uses one committed view to bind the caller's
+TLS certificate to its enrolled process and look up that Coordinator ID.
+The result must contain either `member_absent` or the exact `member_fence`.
+A retained member supplies its fence even after lease expiry or retirement.
+The lookup exposes no peer endpoints. The Java client copies this result
+into the registration precondition. A replacement must use a different
+process incarnation. The state machine requires an exact predecessor fence
+and either committed retirement or lease expiry at the operation time.
+An unexpired Registered, Ready or Draining member blocks replacement.
+A successful replacement advances the generation and token. The member
+version advances from its previous value, which can also reflect intervening
+renewals. Registration alone grants no Ready lease and confirms no physical
+exit of prior work.
+
 The Java Coordinator uses one monotonic budget of at most ten seconds for
 enrollment lookup and the following membership mutation. If enrollment
 exhausts the budget, the client sends no mutation and keeps no pending

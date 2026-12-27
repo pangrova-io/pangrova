@@ -43,6 +43,7 @@ public final class CoordinatorMembershipSession {
     private final LongSupplier monotonicClock;
     @GuardedBy("this")
     private CoordinatorMembershipMutationRequest pending;
+    private long pendingEnrollmentCut;
     private long pendingLeaseStartNanos;
     private Instant pendingLeaseStartWall;
     private Instant pendingLeaseLatestWall;
@@ -109,20 +110,11 @@ public final class CoordinatorMembershipSession {
         return HARD_OPERATION_BUDGET;
     }
 
-    /** Explicit initial or original predecessor identity; no locally inferred takeover. */
-    public synchronized CoordinatorMembershipReceipt register(Optional<CoordinatorProcessFence> predecessor,
-            Instant deadline) {
+    /** Register this new process using the member observed at the authenticated enrollment cut. */
+    public synchronized CoordinatorMembershipReceipt register(Instant deadline) {
         requireAvailable();
         if (current != null) throw new IllegalStateException("Coordinator membership already initialized");
         var register = CoordinatorRegister.newBuilder().setRegistration(registration).setLeaseMillis(leaseMillis);
-        predecessor.ifPresent(expected -> {
-            CoordinatorMembershipIntentCodec.requireFence(expected);
-            if (!expected.getIdentity().getCoordinatorId().equals(registration.getIdentity().getCoordinatorId())
-                    || expected.getIdentity().equals(registration.getIdentity())) {
-                throw new IllegalArgumentException("Invalid explicit original Coordinator predecessor");
-            }
-            register.setExpected(expected);
-        });
         return enter(base().setRegister(register).build(), deadline);
     }
 
@@ -550,7 +542,7 @@ public final class CoordinatorMembershipSession {
         workflow.limit(Instant.now().plusNanos(admitted.deadline().remainingNanos()));
         Instant deadline = capHardDeadline(Instant.now().plusNanos(workflow.remainingNanos()), admitted.deadline());
         var self = client.readEnrollment(deadline);
-        if (!self.hasEnrollment() || !self.getEnrollment().getIdentity().equals(identity)) {
+        if (!self.hasEnrollment() || !self.getEnrollment().getMemberFence().equals(admitted.fence())) {
             throw new IllegalStateException("Current exact Coordinator enrollment unavailable");
         }
         requireSourceAdmission(admitted, newQuery, workflow);
@@ -633,6 +625,10 @@ public final class CoordinatorMembershipSession {
                 wall, started, wall, Instant::now, monotonicClock);
         var selected = client.readEnrollment(deadline, workflow);
         if (!selected.hasEnrollment()) throw new IllegalStateException("Current Coordinator enrollment unavailable");
+        long applied = selected.getEnrollment().getRootApplied().getIndex();
+        if (current != null && Long.compareUnsigned(applied, current.getAppliedRevision()) < 0) {
+            throw new IllegalStateException("Coordinator enrollment predates its acknowledged membership");
+        }
         var original = client.prepare(action, selected.getEnrollment(), deadline);
         if (current != null) requireLive();
         // Freeze before exactly one direct request. A transport exception or
@@ -643,7 +639,7 @@ public final class CoordinatorMembershipSession {
         long leaseStartNanos = monotonicClock.getAsLong();
         Instant leaseStartWall = Instant.now();
         var response = client.mutate(original, workflow,
-                () -> recordDispatch(original, install, leaseStartNanos, leaseStartWall));
+                () -> recordDispatch(original, install, applied, leaseStartNanos, leaseStartWall));
         if (response.hasReceipt()) return accept(response.getReceipt());
         if (response.hasRejected()) {
             pending = null;
@@ -677,7 +673,8 @@ public final class CoordinatorMembershipSession {
 
     // Freeze only after the last local dispatch check. The caller still serializes this exact RPC.
     private synchronized void recordDispatch(CoordinatorMembershipMutationRequest original,
-            PendingCatalogInstall install, long leaseStartNanos, Instant leaseStartWall) {
+            PendingCatalogInstall install, long applied, long leaseStartNanos, Instant leaseStartWall) {
+        pendingEnrollmentCut = applied;
         pendingLeaseStartNanos = leaseStartNanos;
         pendingLeaseStartWall = leaseStartWall;
         pendingLeaseLatestWall = leaseStartWall;
@@ -718,7 +715,8 @@ public final class CoordinatorMembershipSession {
     }
 
     private CoordinatorMembershipReceipt accept(CoordinatorMembershipReceipt receipt) {
-        if (pending == null || !pending.getOperationId().equals(receipt.getOperationId())
+        if (pending == null || Long.compareUnsigned(receipt.getAppliedRevision(), pendingEnrollmentCut) <= 0
+                || !pending.getOperationId().equals(receipt.getOperationId())
                 || !CoordinatorMembershipIntentCodec.digestEquals(pending.getIntentSha256(), receipt.getIntentSha256())
                 || !receipt.getFence().getIdentity().equals(registration.getIdentity())) {
             throw new IllegalStateException("Foreign Coordinator receipt");

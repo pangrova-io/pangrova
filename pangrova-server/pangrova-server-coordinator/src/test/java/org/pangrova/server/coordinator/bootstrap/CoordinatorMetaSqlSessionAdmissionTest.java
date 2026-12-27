@@ -192,18 +192,20 @@ final class CoordinatorMetaSqlSessionAdmissionTest {
         return new MetaQueryOwner() {
             @Override public CoordinatorProcessFence currentProcessFence() {
                 return CoordinatorProcessFence.newBuilder().setIdentity(CoordinatorProcessIdentity.newBuilder()
-                        .setCoordinatorId("coordinator-a").setIncarnation("incarnation-a")).build();
+                        .setCoordinatorId("coordinator-a").setIncarnation("incarnation-a"))
+                        .setGeneration(1).setToken(1).build();
             }
 
             @Override public CurrentCoordinatorEnrollment readEnrollment(Instant deadline) {
                 return CurrentCoordinatorEnrollment.newBuilder()
                         .setIdentity(CoordinatorProcessIdentity.newBuilder()
                                 .setCoordinatorId("coordinator-a").setIncarnation("incarnation-a"))
+                        .setMemberFence(currentProcessFence())
                         .setCertificateSha256(ByteString.copyFrom(CERT))
                         .setEnrollmentRevision(4).setRootApplied(RaftLogId.newBuilder()
-                                .setTerm(1).setNodeId(0).setIndex(1))
+                                .setTerm(1).setNodeId(0).setIndex(5))
                         .setObservedAt(org.pangrova.protocol.meta.v1.AnchorInstant.newBuilder()
-                                .setEpochSecond(Instant.now().getEpochSecond()))
+                                .setEpochSecond(Instant.now().getEpochSecond()).setNano(0))
                         .build();
             }
         };

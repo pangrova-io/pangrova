@@ -1,6 +1,7 @@
 //! Actual current Coordinator enrollment and original membership receipt
 //! authority before registration/Ready. Only the same enrolled TLS process
 //! may mutate or resolve its original operation; no caller-assigned role.
+mod point;
 use crate::replica::{
     apply::{Inner, Selected},
     authority::selection::{decode_group, decode_scope, exact_membership, require_ready_root},
@@ -11,8 +12,8 @@ use crate::ActualRaft;
 use meta_protocol::{
     command::{InstantValue, MetaScopeRoute},
     coordinator::{
-        CoordinatorIdentity, CoordinatorMembershipIntent, CoordinatorMembershipReceipt,
-        COORDINATOR_REGISTRY_SCOPE,
+        CoordinatorFence, CoordinatorIdentity, CoordinatorMembershipIntent,
+        CoordinatorMembershipReceipt, COORDINATOR_REGISTRY_SCOPE,
     },
     receipt::archive::{
         retention::{ArchiveAdmissionEvidence, ArchiveRetentionPolicy},
@@ -39,15 +40,20 @@ pub struct CurrentCoordinatorEnrollment {
     pub identity: CoordinatorIdentity,
     pub applied: PersistedLogId,
     pub observed: InstantValue,
+    /// The exact registration CAS value, including an expired or retired member.
+    /// Only a verified absence can produce None. This is never a lease or exit proof.
+    pub member_fence: Option<CoordinatorFence>,
 }
-pub(in crate::replica) struct SelectedCoordinator {
-    pub(in crate::replica) enrollment: CurrentCoordinatorEnrollment,
-    pub(in crate::replica) allowed_scopes: Vec<Vec<u8>>,
+pub(super) struct SelectedCoordinator {
+    certificate: [u8; 32],
+    pub(super) enrollment_revision: u64,
+    pub(super) identity: CoordinatorIdentity,
+    pub(super) allowed_scopes: Vec<Vec<u8>>,
     activation: u64,
     archive: ArchiveRoot,
     limits: ArchiveLimits,
 }
-pub(in crate::replica) fn selected_coordinator(
+pub(super) fn selected_coordinator(
     inner: &Inner,
     view: &ReadView<'_>,
     selected: &Selected,
@@ -185,14 +191,6 @@ pub(in crate::replica) fn selected_coordinator(
         coordinator_id: actor.logical_id,
         incarnation: actor.process_incarnation,
     };
-    let enrollment = CurrentCoordinatorEnrollment {
-        route: route.clone(),
-        certificate,
-        enrollment_revision: rev,
-        identity,
-        applied,
-        observed,
-    };
     let Some(raw) = view
         .read(Family::State, &state::route_key(g, scope).map_err(err)?)
         .map_err(err)?
@@ -244,7 +242,9 @@ pub(in crate::replica) fn selected_coordinator(
         return inner.corrupt("coordinator archive root mismatch");
     }
     Ok(Ok(SelectedCoordinator {
-        enrollment,
+        certificate,
+        enrollment_revision: rev,
+        identity,
         allowed_scopes,
         activation,
         archive,
@@ -252,9 +252,9 @@ pub(in crate::replica) fn selected_coordinator(
     }))
 }
 fn exact_actor(c: &SelectedCoordinator, intent: &CoordinatorMembershipIntent) -> bool {
-    c.enrollment.certificate == intent.certificate_sha256
-        && c.enrollment.enrollment_revision == intent.enrollment_revision
-        && c.enrollment.identity == *intent.action.actor()
+    c.certificate == intent.certificate_sha256
+        && c.enrollment_revision == intent.enrollment_revision
+        && c.identity == *intent.action.actor()
 }
 pub(crate) async fn read_enrollment(
     root: &ActualRaft,
@@ -282,7 +282,16 @@ pub(crate) async fn read_enrollment(
                 Ok(c) => c,
                 Err(e) => return Ok(Err(e)),
             };
-            Ok(Ok(c.enrollment))
+            let member_fence = c.member_fence(inner, view, selected.generation, applied, &route)?;
+            Ok(Ok(CurrentCoordinatorEnrollment {
+                route,
+                certificate: c.certificate,
+                enrollment_revision: c.enrollment_revision,
+                identity: c.identity,
+                applied,
+                observed,
+                member_fence,
+            }))
         },
     )
     .await?;
@@ -295,14 +304,7 @@ pub(crate) async fn prepare(
     intent: CoordinatorMembershipIntent,
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
-) -> Result<
-    (
-        CurrentCoordinatorEnrollment,
-        u64,
-        Option<ArchiveAdmissionEvidence>,
-    ),
-    ReadFailure,
-> {
+) -> Result<(InstantValue, u64, Option<ArchiveAdmissionEvidence>), ReadFailure> {
     let cut = with_verified_view(
         root,
         deadline,
@@ -335,7 +337,7 @@ pub(crate) async fn prepare(
             } else {
                 None
             };
-            Ok(Ok((c.enrollment, c.activation, evidence)))
+            Ok(Ok((observed, c.activation, evidence)))
         },
     )
     .await?;
@@ -409,7 +411,7 @@ pub(crate) async fn resolve(
                 return Ok(Err(ReadFailure::PermissionDenied));
             };
             if r.intent_sha256 != digest
-                || r.fence.identity != c.enrollment.identity
+                || r.fence.identity != c.identity
                 || r.absolute_deadline != intent.absolute_deadline
             {
                 return Ok(Err(ReadFailure::PermissionDenied));

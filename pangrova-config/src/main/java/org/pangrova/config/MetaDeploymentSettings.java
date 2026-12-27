@@ -5,6 +5,7 @@ import org.pangrova.config.constants.MetaDeploymentOptions;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -50,6 +51,43 @@ public record MetaDeploymentSettings(String host, int port, byte[] clusterIncarn
         return from(config, MetaDeploymentOptions.CERTIFICATE_CHAIN, MetaDeploymentOptions.PRIVATE_KEY);
     }
 
+    /** Coordinator identity selected before publishing the process UUID for Root enrollment. */
+    public record CoordinatorIdentity(MetaDeploymentSettings deployment, String leafSha256,
+            Path enrollmentReadyDirectory) {
+        public CoordinatorIdentity {
+            Objects.requireNonNull(deployment, "deployment");
+            if (leafSha256 == null || !leafSha256.matches("[0-9a-f]{64}")) {
+                throw new IllegalArgumentException("Invalid Coordinator Meta leaf fingerprint");
+            }
+            enrollmentReadyDirectory = enrollmentReadyDirectory.toAbsolutePath();
+            if (!Files.isDirectory(enrollmentReadyDirectory, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IllegalArgumentException("Missing Coordinator enrollment directory for "
+                        + MetaDeploymentOptions.COORDINATOR_ENROLLMENT_READY_DIRECTORY.key());
+            }
+        }
+    }
+
+    /** Pins the configured Coordinator certificate for the operator signal and the actual client channel. */
+    public CoordinatorIdentity coordinatorIdentity(Path directory) {
+        var leaf = readLeaf(certificateChain, MetaDeploymentOptions.CERTIFICATE_CHAIN);
+        return new CoordinatorIdentity(this, fingerprint(leaf), directory);
+    }
+
+    /** Rejects partial Meta configuration before opening any Coordinator resources. */
+    public static Optional<CoordinatorIdentity> selectCoordinator(PangrovaConfiguration config) {
+        if (config.getOptional(MetaDeploymentOptions.HOST).isEmpty()) {
+            if (config.toMap().keySet().stream().anyMatch(key -> key.startsWith("meta.client."))) {
+                throw new IllegalArgumentException("Partial meta.client configuration requires meta.client.host");
+            }
+            return Optional.empty();
+        }
+        var deployment = from(config);
+        var option = MetaDeploymentOptions.COORDINATOR_ENROLLMENT_READY_DIRECTORY;
+        String value = required(config, option);
+        if (value.isBlank()) throw new IllegalArgumentException("Missing explicit Meta setting: " + option.key());
+        return Optional.of(deployment.coordinatorIdentity(Path.of(value)));
+    }
+
     /** Identity captured at role selection and required for both the enrollment signal and the mTLS channel. */
     public record WorkerIdentity(MetaDeploymentSettings deployment, String leafSha256) {}
 
@@ -68,11 +106,15 @@ public record MetaDeploymentSettings(String host, int port, byte[] clusterIncarn
                 MetaDeploymentOptions.AUTHENTICATION_ISSUER_PRIVATE_KEY);
         worker.requireSeparateRole(config, workerKey, MetaDeploymentOptions.QUERY_JOURNAL_PROVIDER_CERTIFICATE_CHAIN,
                 MetaDeploymentOptions.QUERY_JOURNAL_PROVIDER_PRIVATE_KEY);
+        return Optional.of(new WorkerIdentity(worker, fingerprint(leaf)));
+    }
+
+    private static String fingerprint(Certificate leaf) {
         try {
             var digest = MessageDigest.getInstance("SHA-256").digest(leaf.getEncoded());
-            return Optional.of(new WorkerIdentity(worker, HexFormat.of().formatHex(digest)));
+            return HexFormat.of().formatHex(digest);
         } catch (CertificateException | NoSuchAlgorithmException failure) {
-            throw new IllegalStateException("Cannot bind Worker Meta certificate identity", failure);
+            throw new IllegalStateException("Cannot bind Meta certificate identity", failure);
         }
     }
 

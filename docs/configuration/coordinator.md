@@ -25,7 +25,7 @@ in the `pangrova-config` module. The bundled defaults ship in
 | `coordinator.internal-auth-secret` | string | — | Shared internal control-plane secret, identical to `worker.internal-auth-secret`. The production process rejects absent, blank or fewer than 32 UTF-8 bytes, independently of client authentication. Inject through the YAML `${PANGROVA_INTERNAL_AUTH_SECRET}` placeholder. |
 | `coordinator.query-peer-key` | string | — | Enables live query forwarding through shared HTTP ingress. Use a separate signing key of at least 32 UTF-8 bytes shared by query-serving Coordinators with client authentication enabled. |
 
-| `coordinator.admission.state-directory` | string | `"data/coordinator-admission"` | Persistent local directory for the exclusive Coordinator process identity. Applies to QUERY and COMBINED roles using PostgreSQL. |
+| `coordinator.admission.state-directory` | string | `"data/coordinator-admission"` | Persistent local directory for the exclusive Coordinator process identity. Required in Meta mode and used by the QUERY and COMBINED roles with PostgreSQL. |
 
 Give each query-serving Coordinator a separate persistent directory. Keep the
 same directory across process restarts. Only a replacement holding its exclusive
@@ -94,11 +94,47 @@ acknowledgement can trigger one lookup of the exact operation within its
 remaining budget. This never replays the mutation. An unresolved outcome
 fails shutdown.
 
-Registration, baseline,
-readiness or route failures fail startup and never fall back to PostgreSQL
-registration. A fresh process registers directly; replacing an already
-registered Meta Coordinator process requires the exact previous process fence,
-which this client does not yet acquire automatically.
+Before each launch, retire the old Coordinator or wait for its lease to
+expire. A Draining member can still renew its lease. Keep the existing
+`coordinator.admission.state-directory` and provision a fresh Coordinator
+leaf certificate and private key. The previous certificate is bound to
+the previous process.
+
+1. Set `meta.client.coordinator.enrollment-ready-directory` to the canonical
+   path of an existing local directory. Deny group and other users write
+   access to both this directory and the signal file.
+2. Start the Coordinator. It locks its admission directory and publishes
+   a fresh process UUID. Read `admissionDomainId`, `incarnationId` and
+   `leafSha256` from the `meta_enrollment_wait` event. Check the domain
+   against the deployment and verify the lowercase SHA-256 digest of the
+   DER-encoded leaf against the intended certificate.
+3. Have the Root administrator enroll the Coordinator ID, that incarnation
+   and that certificate with the Coordinator role, current registry
+   authority epoch and the required scopes for Coordinator membership,
+   Worker discovery, source permissions and execution ownership. Confirm
+   the committed enrollment before signaling readiness.
+4. In the configured directory create an empty regular file named
+   `<admission-domain-uuid>.<incarnation-uuid>.<leaf-sha256>.ready`.
+   The file and directory must have the same owner.
+
+The Coordinator waits up to ten minutes before its first Meta route
+request. A marker for a previous launch cannot release it. An invalid
+signal for this launch, interruption, timeout or a change of the selected
+client certificate stops startup. The marker only synchronizes startup.
+MetaServer checks the actual channel identity and Root enrollment.
+
+The enrollment read also selects the current member for the Coordinator ID.
+An explicit
+`member_absent` permits registration without a predecessor. Otherwise the
+client supplies the exact previous process fence, including after the
+previous member expires or retires. MetaServer verifies the member and
+its lease again when applying the registration.
+
+An incomplete lookup, a matching process incarnation or a competing
+registration that changes the selected fence fails startup. The client
+never retries with a different fence. Registration, baseline, readiness
+or route failures never fall back to PostgreSQL registration. Replacing
+a member does not confirm the previous process has stopped its work.
 
 A PostgreSQL catalog seed directory is refused in Meta mode. When the verified
 baseline contains catalogs, the operator must configure the exact versioned
@@ -311,6 +347,7 @@ synthetic record or fallback provider is used.
 | `meta.client.directory-revision` | decimal | — | Exact nonzero route directory revision |
 | `meta.client.authority-epoch` | decimal | — | Exact nonzero scope authority epoch |
 | `meta.client.root-ca` | path | — | Operator PEM CA |
+| `meta.client.coordinator.enrollment-ready-directory` | path | — | Required local directory for per-process enrollment signals in Meta mode |
 | `meta.client.certificate-chain` | path | — | Enrolled Coordinator service PEM leaf and chain |
 | `meta.client.private-key` | path | — | Enrolled Coordinator service PEM private key |
 | `meta.client.peer-certificate-sha256` | hex | — | Pinned Meta server leaf SHA-256 |

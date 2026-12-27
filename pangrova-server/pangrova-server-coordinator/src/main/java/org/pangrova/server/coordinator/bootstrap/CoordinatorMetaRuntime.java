@@ -104,15 +104,16 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     private volatile boolean closed;
 
     /** Production Meta runtime with dedicated AuthenticationIssuer and QueryJournalProvider channels. */
-    public CoordinatorMetaRuntime(MetaDeploymentSettings settings, String coordinatorId, String incarnation,
-            String host, WorkerShuffleDeployment shuffleDeployment, MetaSqlSessionSettings sqlSessionSettings) {
-        this(settings, coordinatorId, incarnation, host, shuffleDeployment, Tuning.defaults(), sqlSessionSettings);
+    public CoordinatorMetaRuntime(MetaDeploymentSettings.CoordinatorIdentity selected, String coordinatorId,
+            String incarnation, String host, WorkerShuffleDeployment shuffleDeployment,
+            MetaSqlSessionSettings sqlSessionSettings) {
+        this(selected, coordinatorId, incarnation, host, shuffleDeployment, Tuning.defaults(), sqlSessionSettings);
     }
 
-    CoordinatorMetaRuntime(MetaDeploymentSettings settings, String coordinatorId, String incarnation,
-            String host, WorkerShuffleDeployment shuffleDeployment, Tuning tuning,
+    CoordinatorMetaRuntime(MetaDeploymentSettings.CoordinatorIdentity selected, String coordinatorId,
+            String incarnation, String host, WorkerShuffleDeployment shuffleDeployment, Tuning tuning,
             MetaSqlSessionSettings sqlSessionSettings) {
-        Objects.requireNonNull(settings, "settings");
+        var settings = Objects.requireNonNull(selected, "selected").deployment();
         Objects.requireNonNull(sqlSessionSettings, "sqlSessionSettings");
         this.coordinatorId = requiredText(coordinatorId, "coordinatorId");
         this.incarnation = requiredText(incarnation, "incarnation");
@@ -125,6 +126,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         MetaClient openedProvider = null;
         ScheduledExecutorService createdScheduler = null;
         try {
+            opened.client().requireLocalLeafSha256(selected.leafSha256());
             MetaRoute selectedRoot = opened.route();
             this.rootRoute = selectedRoot;
             openedIssuer = dedicated(settings, sqlSessionSettings.authenticationIssuerCertificateChain(),
@@ -185,7 +187,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         var endpoint = new QueryOwnerEndpoint(registration.getIdentity().getCoordinatorId(),
                 registration.getIdentity().getIncarnation(), registration.getHost(), registration.getHttpPort());
         session = client.coordinatorMembership(coordinatorRegistryRoute, registration, tuning.lease());
-        CoordinatorMembershipReceipt registeredReceipt = session.register(Optional.empty(),
+        CoordinatorMembershipReceipt registeredReceipt = session.register(
                 MetaCallDeadline.absoluteAfter(tuning.callBudget()));
         if (registeredReceipt.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED) {
             throw new IllegalStateException("Coordinator Meta registration not committed");
@@ -288,12 +290,12 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         if (selectedClient == null || closed || retired) {
             throw new IllegalStateException("Coordinator Meta membership is closed or not initialized");
         }
-        var identity = CoordinatorProcessIdentity.newBuilder()
-                .setCoordinatorId(coordinatorId).setIncarnation(incarnation).build();
-        var response = selectedClient.coordinatorMembershipClient(coordinatorRegistryRoute, identity)
+        var expected = currentProcessFence();
+        var response = selectedClient.coordinatorMembershipClient(coordinatorRegistryRoute, expected.getIdentity())
                 .readEnrollment(Objects.requireNonNull(deadline, "deadline"));
-        if (!response.hasEnrollment()) {
-            throw new IllegalStateException("Current Coordinator Meta enrollment is unavailable");
+        if (!response.hasEnrollment() || !expected.equals(response.getEnrollment().getMemberFence())
+                || !expected.equals(currentProcessFence())) {
+            throw new IllegalStateException("Current Coordinator Meta enrollment is unavailable or replaced");
         }
         return response.getEnrollment();
     }

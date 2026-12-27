@@ -36,6 +36,7 @@ import org.pangrova.protocol.meta.v1.CoordinatorCatalogBaselinePage;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogBaselineComplete;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogBaseline;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogRecord;
+import org.pangrova.protocol.meta.v1.CoordinatorMemberAbsent;
 import org.pangrova.protocol.meta.v1.CoordinatorMemberLifecycle;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipMissing;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipMutationRequest;
@@ -105,11 +106,109 @@ final class CoordinatorMembershipClientTlsTest {
     private static final Context.Key<ByteString> TLS_LEAF = Context.key("actual-test-peer-leaf");
     private static final Duration LEASE = Duration.ofSeconds(60);
 
+    private static CoordinatorProcessFence predecessor() {
+        return CoordinatorProcessFence.newBuilder().setIdentity(ID.toBuilder().setIncarnation("previous"))
+                .setGeneration(2).setToken(2).build();
+    }
+
+    @Test
+    void exactEnrollmentSuppliesTheOnlyRegistrationPredecessorEvenWhenAckIsLost() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.service.predecessor = predecessor();
+            fixture.service.lostAck = true;
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
+                    () -> session.register(deadline())).getStatus().getCode());
+            assertEquals(1, fixture.service.enrollmentReads);
+            assertEquals(predecessor(), fixture.service.originalMutation.getRegister().getExpected());
+            var registered = session.resolvePending(deadline()).orElseThrow();
+            assertEquals(3, registered.getFence().getGeneration());
+            assertEquals(3, registered.getFence().getToken());
+            assertEquals(7, registered.getMemberVersion());
+            assertEquals(registered.getAppliedRevision(), registered.getRegistrationRevision());
+            assertEquals(1, fixture.service.enrollmentReads);
+            assertEquals(1, fixture.service.mutations);
+            var self = fixture.client.coordinatorMembershipClient(ROUTE, ID).readEnrollment(deadline());
+            assertEquals(registered.getFence(), self.getEnrollment().getMemberFence());
+            assertEquals(8, session.renew(deadline()).getMemberVersion());
+        }
+    }
+
+    @Test
+    void membershipNeverInfersAbsenceOrSubstitutesCurrentProcessForAPredecessor() throws Exception {
+        try (var fixture = new Fixture()) {
+            var client = fixture.client.coordinatorMembershipClient(ROUTE, ID);
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            var absent = client.readEnrollment(deadline()).getEnrollment();
+            assertTrue(absent.hasMemberAbsent());
+            var supplied = CoordinatorRegister.newBuilder().setRegistration(REGISTRATION)
+                    .setLeaseMillis(60_000).setExpected(predecessor());
+            var action = CoordinatorMembershipMutationRequest.newBuilder().setRegister(supplied)
+                    .setOperationId(ByteString.copyFromUtf8("manual")).build();
+            assertThrows(IllegalArgumentException.class, () -> client.prepare(action, absent, deadline()));
+            fixture.service.badEnrollment = 3;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> session.register(deadline())).getStatus().getCode());
+            fixture.service.badEnrollment = 0;
+            var prior = predecessor();
+            for (var bad : java.util.List.of(
+                    prior.toBuilder().setIdentity(ID.toBuilder().setCoordinatorId("foreign")).build(),
+                    prior.toBuilder().clearIdentity().build(), prior.toBuilder().clearGeneration().build(),
+                    prior.toBuilder().setGeneration(0).build(), prior.toBuilder().clearToken().build(),
+                    prior.toBuilder().setToken(-1).build())) {
+                fixture.service.predecessor = bad;
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> session.register(deadline())).getStatus().getCode());
+            }
+            for (var bad : java.util.List.of(prior.toBuilder().setIdentity(ID).build(),
+                    prior.toBuilder().setGeneration(-1L).build(), prior.toBuilder().setToken(Long.MAX_VALUE).build())) {
+                fixture.service.predecessor = bad;
+                assertThrows(IllegalArgumentException.class, () -> session.register(deadline()));
+            }
+            assertFalse(session.hasUnresolvedOperation());
+            assertEquals(0, fixture.service.mutations);
+        }
+    }
+
+    @Test
+    void registrationDoesNotRetryAgainstAReplacementThatRacedTheRead() throws Exception {
+        try (var fixture = new Fixture()) {
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            fixture.service.beforeEnrollmentReply = () -> fixture.service.predecessor = predecessor();
+            assertThrows(IllegalStateException.class, () -> session.register(deadline()));
+            assertFalse(session.hasUnresolvedOperation());
+            assertFalse(session.registeredLeaseLive());
+            assertEquals(1, fixture.service.enrollmentReads);
+            assertEquals(1, fixture.service.mutations);
+        }
+    }
+
+    @Test
+    void replacementRequiresBothCountersAndANewRegistrationRevision() throws Exception {
+        try (var fixture = new Fixture()) {
+            var client = fixture.client.coordinatorMembershipClient(ROUTE, ID);
+            fixture.service.predecessor = predecessor();
+            var cutoff = deadline();
+            var enrollment = client.readEnrollment(cutoff).getEnrollment();
+            var original = client.prepare(CoordinatorMembershipMutationRequest.newBuilder()
+                    .setOperationId(ByteString.copyFromUtf8("predecessor-ack"))
+                    .setRegister(CoordinatorRegister.newBuilder().setRegistration(REGISTRATION)
+                            .setLeaseMillis(60_000)).build(), enrollment, cutoff);
+            assertTrue(client.mutate(original).hasReceipt());
+            for (int fault = 1; fault <= 5; fault++) {
+                fixture.service.registrationFault = fault;
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> client.resolve(original, deadline())).getStatus().getCode());
+            }
+            assertEquals(1, fixture.service.mutations);
+        }
+    }
+
     @Test
     void sourceActorRequiresSameChannelFreshRootAndExecutionForNewVersusExisting() throws Exception {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
-            var registered = session.register(Optional.empty(), deadline());
+            var registered = session.register(deadline());
             var execution = fixture.client.executionOwner(EXECUTION_ROUTE, registered.getFence(), 32);
             var expected = fixture.execution.anchor;
             assertThrows(IllegalStateException.class,
@@ -167,7 +266,7 @@ final class CoordinatorMembershipClientTlsTest {
     void lostRenewalNeedsACommittedClockAndAnOrderedMissingReceipt() throws Exception {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
-            var registered = session.register(Optional.empty(), deadline());
+            var registered = session.register(deadline());
             var client = fixture.client.executionOwner(EXECUTION_ROUTE, registered.getFence(), 1);
             session.beginDrain(deadline());
             var service = fixture.execution;
@@ -225,7 +324,7 @@ final class CoordinatorMembershipClientTlsTest {
     void renewalReconciliationAcceptsExactHistoricalReceiptOnly() throws Exception {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
-            var registered = session.register(Optional.empty(), deadline());
+            var registered = session.register(deadline());
             var client = fixture.client.executionOwner(EXECUTION_ROUTE, registered.getFence(), 1);
             session.beginDrain(deadline());
             var service = fixture.execution;
@@ -279,7 +378,7 @@ final class CoordinatorMembershipClientTlsTest {
     void missingGrantNeedsOrderedHeartbeatBeforeClearingOnlyTheOriginal(GrantAction action) throws Exception {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
-            var registered = session.register(Optional.empty(), deadline());
+            var registered = session.register(deadline());
             var client = fixture.client.executionOwner(EXECUTION_ROUTE, registered.getFence(), 1);
             var ready = session.markReady(session.readCatalogBaseline(
                     new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536), deadline()), deadline());
@@ -326,7 +425,7 @@ final class CoordinatorMembershipClientTlsTest {
     void committedGrantReturnsExactOriginalReceiptWithoutResubmission(GrantAction action) throws Exception {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
-            var registered = session.register(Optional.empty(), deadline());
+            var registered = session.register(deadline());
             var client = fixture.client.executionOwner(EXECUTION_ROUTE, registered.getFence(), 1);
             session.markReady(session.readCatalogBaseline(
                     new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536), deadline()), deadline());
@@ -369,7 +468,7 @@ final class CoordinatorMembershipClientTlsTest {
     void expiredExitNeedsALaterMembershipRenewalAndTwoOrderedProofs() throws Exception {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
-            var registered = session.register(Optional.empty(), deadline());
+            var registered = session.register(deadline());
             var client = fixture.client.executionOwner(EXECUTION_ROUTE, registered.getFence(), 1);
             session.markReady(session.readCatalogBaseline(
                     new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536), deadline()), deadline());
@@ -437,7 +536,7 @@ final class CoordinatorMembershipClientTlsTest {
     void expiredReservationNeedsAnUnmarkedGrantAndACoveringHeartbeat() throws Exception {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
-            var registered = session.register(Optional.empty(), deadline());
+            var registered = session.register(deadline());
             var client = fixture.client.executionOwner(EXECUTION_ROUTE, registered.getFence(), 1);
             session.markReady(session.readCatalogBaseline(
                     new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536), deadline()), deadline());
@@ -480,7 +579,7 @@ final class CoordinatorMembershipClientTlsTest {
         try (var fixture = new Fixture(); var selected = new MetaClientChannel(fixture.config)) {
             var membership = new CoordinatorMembershipClient(selected.channel(), ROUTE, ID, selected.localLeafSha256());
             var session = new CoordinatorMembershipSession(membership, REGISTRATION, LEASE);
-            var fence = session.register(Optional.empty(), deadline()).getFence();
+            var fence = session.register(deadline()).getFence();
             var local = new ExecutionOwnerClient(selected.channel(), EXECUTION_ROUTE, fence, 1);
             assertFalse(session.provesExecutionDeadline(local, Instant.EPOCH, -1L));
             var draining = session.beginDrain(deadline());
@@ -504,7 +603,7 @@ final class CoordinatorMembershipClientTlsTest {
     void renewalCannotProveALeaseStartingAfterTheOriginalDeadline() throws Exception {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
-            session.register(Optional.empty(), deadline());
+            session.register(deadline());
             fixture.service.renewedAt = Instant.now().plusSeconds(90);
             assertThrows(IllegalStateException.class, () -> session.renew(deadline()));
             assertTrue(session.hasUnresolvedOperation());
@@ -550,7 +649,7 @@ final class CoordinatorMembershipClientTlsTest {
             assertThrows(IllegalStateException.class, session::expectedPrivatePeerFence);
             fixture.service.lostAck = true;
             assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
-                    () -> session.register(Optional.empty(), deadline())).getStatus().getCode());
+                    () -> session.register(deadline())).getStatus().getCode());
             assertTrue(session.hasUnresolvedOperation());
             assertFalse(session.registeredLeaseLive());
             assertThrows(IllegalStateException.class, () -> session.renew(deadline()));
@@ -562,6 +661,8 @@ final class CoordinatorMembershipClientTlsTest {
             fixture.service.status = 0;
             var original = session.resolvePending(deadline()).orElseThrow();
             assertEquals(original.getFence(), session.expectedPrivatePeerFence());
+            assertFalse(fixture.service.originalMutation.getRegister().hasExpected());
+            assertEquals(1, original.getMemberVersion());
             assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED, original.getLifecycle());
             assertTrue(session.registeredLeaseLive());
             assertEquals(1, fixture.service.mutations);
@@ -590,14 +691,14 @@ final class CoordinatorMembershipClientTlsTest {
             var cap = CoordinatorMembershipSession.hardOperationBudget();
             fixture.service.beforeEnrollmentReply = () -> elapsed.set(cap.toNanos());
             assertEquals(Status.Code.DEADLINE_EXCEEDED, assertThrows(StatusRuntimeException.class,
-                    () -> session.register(Optional.empty(), Instant.now().plus(cap.multipliedBy(2))))
+                    () -> session.register(Instant.now().plus(cap.multipliedBy(2))))
                     .getStatus().getCode());
             assertEquals(0, fixture.service.mutations);
             assertEquals(0, fixture.service.statusCalls);
             assertFalse(session.hasUnresolvedOperation());
             assertFalse(session.registeredLeaseLive());
             fixture.service.beforeEnrollmentReply = () -> {};
-            session.register(Optional.empty(), deadline());
+            session.register(deadline());
             assertTrue(session.registeredLeaseLive());
             assertEquals(1, fixture.service.mutations);
         }
@@ -615,14 +716,14 @@ final class CoordinatorMembershipClientTlsTest {
             // lease start sample finish. Expire inside the local mutation checks.
             fixture.service.beforeEnrollmentReply = () -> samplesLeft.set(4);
             assertEquals(Status.Code.DEADLINE_EXCEEDED, assertThrows(StatusRuntimeException.class,
-                    () -> session.register(Optional.empty(), Instant.now().plus(cap.multipliedBy(2))))
+                    () -> session.register(Instant.now().plus(cap.multipliedBy(2))))
                     .getStatus().getCode());
             assertEquals(0, fixture.service.mutations);
             assertEquals(0, fixture.service.statusCalls);
             assertFalse(session.hasUnresolvedOperation());
             assertFalse(session.registeredLeaseLive());
             fixture.service.beforeEnrollmentReply = () -> {};
-            session.register(Optional.empty(), deadline());
+            session.register(deadline());
             assertTrue(session.registeredLeaseLive());
             assertEquals(1, fixture.service.mutations);
             assertEquals(0, fixture.service.statusCalls);
@@ -655,7 +756,7 @@ final class CoordinatorMembershipClientTlsTest {
             fixture.service.beforeEnrollmentReply = () -> samplesLeft.set(7);
             try {
                 var failure = assertThrows(StatusRuntimeException.class,
-                        () -> context.call(() -> session.register(Optional.empty(), deadline())));
+                        () -> context.call(() -> session.register(deadline())));
                 assertEquals(Status.Code.CANCELLED, failure.getStatus().getCode());
                 assertEquals(interrupt, Thread.currentThread().isInterrupted());
             } finally {
@@ -666,7 +767,7 @@ final class CoordinatorMembershipClientTlsTest {
             assertFalse(session.hasUnresolvedOperation());
             assertFalse(session.registeredLeaseLive());
             fixture.service.beforeEnrollmentReply = () -> {};
-            session.register(Optional.empty(), deadline());
+            session.register(deadline());
             assertTrue(session.registeredLeaseLive());
             assertEquals(1, fixture.service.mutations);
             assertEquals(0, fixture.service.statusCalls);
@@ -679,7 +780,7 @@ final class CoordinatorMembershipClientTlsTest {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
             fixture.service.cancelAfterRecord = context;
             var failure = assertThrows(StatusRuntimeException.class,
-                    () -> context.call(() -> session.register(Optional.empty(), deadline())));
+                    () -> context.call(() -> session.register(deadline())));
             assertEquals(Status.Code.CANCELLED, failure.getStatus().getCode());
             assertTrue(session.hasUnresolvedOperation());
             assertFalse(session.registeredLeaseLive());
@@ -701,7 +802,7 @@ final class CoordinatorMembershipClientTlsTest {
                     fixture.client.coordinatorMembershipClient(ROUTE, ID), REGISTRATION, LEASE, elapsed::get);
             fixture.service.lostAck = true;
             assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
-                    () -> session.register(Optional.empty(), deadline())).getStatus().getCode());
+                    () -> session.register(deadline())).getStatus().getCode());
             elapsed.set(LEASE.toNanos());
             var original = session.resolvePending(deadline()).orElseThrow();
             assertEquals(fixture.service.originalReceipt, original);
@@ -720,7 +821,7 @@ final class CoordinatorMembershipClientTlsTest {
             var elapsed = new AtomicLong();
             var session = new CoordinatorMembershipSession(
                     fixture.client.coordinatorMembershipClient(ROUTE, ID), REGISTRATION, LEASE, elapsed::get);
-            session.register(Optional.empty(), deadline());
+            session.register(deadline());
             long renewalStart = elapsed.addAndGet(TimeUnit.SECONDS.toNanos(10));
             fixture.service.lostAck = true;
             assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
@@ -743,7 +844,7 @@ final class CoordinatorMembershipClientTlsTest {
     void actualTlsRenewalCannotClaimDrainWithoutItsOriginalMutation() throws Exception {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
-            session.register(Optional.empty(), deadline());
+            session.register(deadline());
             var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
             session.markReady(session.readCatalogBaseline(limits, deadline()), deadline());
             fixture.service.falseDrainOnRenew = true;
@@ -765,7 +866,7 @@ final class CoordinatorMembershipClientTlsTest {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
             fixture.service.mutationUnavailable = WorkerUnavailable.Reason.DEADLINE_EXCEEDED;
-            assertThrows(IllegalStateException.class, () -> session.register(Optional.empty(), deadline()));
+            assertThrows(IllegalStateException.class, () -> session.register(deadline()));
             assertTrue(session.hasUnresolvedOperation());
             assertFalse(session.registeredLeaseLive());
             assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED,
@@ -788,7 +889,7 @@ final class CoordinatorMembershipClientTlsTest {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
             fixture.service.mutationUnavailableValue = 99;
             assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
-                    () -> session.register(Optional.empty(), deadline())).getStatus().getCode());
+                    () -> session.register(deadline())).getStatus().getCode());
             assertTrue(session.hasUnresolvedOperation());
             assertFalse(session.registeredLeaseLive());
             assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED,
@@ -830,7 +931,7 @@ final class CoordinatorMembershipClientTlsTest {
     void actualTlsCompleteReadyResyncAndIncrementalExactKnownReceipt() throws Exception {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
-            session.register(Optional.empty(), deadline());
+            session.register(deadline());
             var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
             assertFalse(session.readyLeaseLive());
             var first = session.readCatalogBaseline(limits, deadline());
@@ -869,7 +970,7 @@ final class CoordinatorMembershipClientTlsTest {
     void periodicEmptyObservationPreservesReadyUntilTheJournalCannotBeVerified() throws Exception {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
-            session.register(Optional.empty(), deadline());
+            session.register(deadline());
             var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
             session.markReady(session.readCatalogBaseline(limits, deadline()), deadline());
             var observed = session.pollCatalogInvalidation(65536, deadline());
@@ -896,7 +997,7 @@ final class CoordinatorMembershipClientTlsTest {
         try (var fixture = new Fixture()) {
             fixture.service.nonemptyInterval = true;
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
-            session.register(Optional.empty(), deadline());
+            session.register(deadline());
             var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
             session.markReady(session.readCatalogBaseline(limits, deadline()), deadline());
             fixture.service.intervalSelected = new java.util.concurrent.CountDownLatch(1);
@@ -936,7 +1037,7 @@ final class CoordinatorMembershipClientTlsTest {
         try (var fixture = new Fixture()) {
             fixture.service.nonemptyInterval = true;
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
-            session.register(Optional.empty(), deadline());
+            session.register(deadline());
             var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
             session.markReady(session.readCatalogBaseline(limits, deadline()), deadline());
             var changed = session.pollCatalogInvalidation(65536, deadline());
@@ -970,7 +1071,7 @@ final class CoordinatorMembershipClientTlsTest {
     void actualTlsOldPendingInstallCannotReopenNewLocalReadEpoch() throws Exception {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
-            session.register(Optional.empty(), deadline());
+            session.register(deadline());
             var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
             var baseline = session.readCatalogBaseline(limits, deadline());
             var visible = new AtomicReference<>("previous");
@@ -995,7 +1096,7 @@ final class CoordinatorMembershipClientTlsTest {
     void actualTlsKnownMarkReadyWithSupersededProjectionCannotReopenOnRenewal() throws Exception {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
-            session.register(Optional.empty(), deadline());
+            session.register(deadline());
             var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
             var baseline = session.readCatalogBaseline(limits, deadline());
             var visible = new AtomicReference<>("previous");
@@ -1026,7 +1127,7 @@ final class CoordinatorMembershipClientTlsTest {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
             fixture.service.nonemptyInterval = true;
-            session.register(Optional.empty(), deadline());
+            session.register(deadline());
             var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
             session.markReady(session.readCatalogBaseline(limits, deadline()), deadline());
             fixture.service.badAffected = true;
@@ -1062,7 +1163,7 @@ final class CoordinatorMembershipClientTlsTest {
     void localReadinessAndInvalidationNeverWaitForBlockedActualTlsRenew() throws Exception {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
-            session.register(Optional.empty(), deadline());
+            session.register(deadline());
             var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
             session.markReady(session.readCatalogBaseline(limits, deadline()), deadline());
             assertTrue(session.readyLeaseLive());
@@ -1098,7 +1199,7 @@ final class CoordinatorMembershipClientTlsTest {
     void lostRenewalKeepsOnlyThePeerIdentityAcrossCatalogInvalidation() throws Exception {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
-            var fence = session.register(Optional.empty(), deadline()).getFence();
+            var fence = session.register(deadline()).getFence();
             var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
             session.markReady(session.readCatalogBaseline(limits, deadline()), deadline());
             fixture.service.lostAck = true;
@@ -1127,7 +1228,7 @@ final class CoordinatorMembershipClientTlsTest {
     void actualTlsCatalogCommitUsesOneBoundedHardBudgetAndNonblockingAdmission() throws Exception {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
-            session.register(Optional.empty(), deadline());
+            session.register(deadline());
             var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
             Instant workflowEnd = Instant.now().plusSeconds(40);
             var baseline = session.readCatalogBaseline(limits, workflowEnd);
@@ -1180,7 +1281,7 @@ final class CoordinatorMembershipClientTlsTest {
     void policyReadChecksActualConcurrentRenewalAndRejectsACompletedDrain() throws Exception {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
-            session.register(Optional.empty(), deadline());
+            session.register(deadline());
             var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
             var baseline = session.readCatalogBaseline(limits, deadline());
             var executor = java.util.concurrent.Executors.newFixedThreadPool(2);
@@ -1222,7 +1323,7 @@ final class CoordinatorMembershipClientTlsTest {
     void actualTlsCatalogConfigPolicyUsesSameLiveWorkflowAndActivation() throws Exception {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
-            session.register(Optional.empty(), deadline());
+            session.register(deadline());
             var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
             var baseline = session.readCatalogBaseline(limits, deadline());
             var same = baseline.workflowDeadline();
@@ -1258,7 +1359,7 @@ final class CoordinatorMembershipClientTlsTest {
     void catalogPagesRetainExtensionsOnlyWithinTheCompleteByteLimit() throws Exception {
         try (var fixture = new Fixture()) {
             var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
-            session.register(Optional.empty(), deadline());
+            session.register(deadline());
             var extension = UnknownFieldSet.Field.newBuilder()
                     .addLengthDelimited(ByteString.copyFrom(new byte[4096])).build();
             var fields = UnknownFieldSet.newBuilder().addField(500, extension).build();
@@ -1289,6 +1390,9 @@ final class CoordinatorMembershipClientTlsTest {
         int statusCalls;
         int status;
         int badEnrollment;
+        volatile int enrollmentReads;
+        volatile int registrationFault;
+        volatile CoordinatorProcessFence predecessor;
         boolean lostAck;
         boolean badReceipt;
         boolean falseDrainOnRenew;
@@ -1330,10 +1434,16 @@ final class CoordinatorMembershipClientTlsTest {
                 StreamObserver<ReadCoordinatorEnrollmentResponse> out) {
             requireLeaf();
             enrollmentDeadline = request.getAbsoluteDeadline();
+            enrollmentReads++;
+            var member = current == null ? predecessor : current.getFence();
             var enrollment = CurrentCoordinatorEnrollment.newBuilder().setRoute(request.getRoute())
                     .setIdentity(badEnrollment == 1 ? ID.toBuilder().setIncarnation("foreign").build() : ID)
-                    .setCertificateSha256(expectedLeaf).setEnrollmentRevision(11).setRootApplied(log(12))
+                    .setCertificateSha256(expectedLeaf).setEnrollmentRevision(11)
+                    .setRootApplied(log(current == null ? 12 : current.getAppliedRevision()))
                     .setObservedAt(at(badEnrollment == 2 ? Instant.now().plusSeconds(20) : Instant.now()));
+            if (member == null) enrollment.setMemberAbsent(CoordinatorMemberAbsent.getDefaultInstance());
+            else enrollment.setMemberFence(member);
+            if (badEnrollment == 3) enrollment.clearMember();
             beforeEnrollmentReply.run();
             out.onNext(ReadCoordinatorEnrollmentResponse.newBuilder().setEnrollment(enrollment).build());
             out.onCompleted();
@@ -1377,7 +1487,18 @@ final class CoordinatorMembershipClientTlsTest {
                 return;
             }
             var previous = current;
-            var fence = CoordinatorProcessFence.newBuilder().setIdentity(ID).setGeneration(1).setToken(1).build();
+            if (request.hasRegister() && !java.util.Objects.equals(predecessor,
+                    request.getRegister().hasExpected() ? request.getRegister().getExpected() : null)) {
+                out.onNext(CoordinatorMembershipMutationResponse.newBuilder().setRejected(
+                        CoordinatorMembershipOutcome.newBuilder()
+                                .setReason(CoordinatorMembershipOutcome.Rejection.FENCED)).build());
+                out.onCompleted();
+                return;
+            }
+            var fence = CoordinatorProcessFence.newBuilder().setIdentity(ID)
+                    .setGeneration(predecessor == null ? 1 : predecessor.getGeneration() + 1)
+                    .setToken(predecessor == null ? 1 : predecessor.getToken() + 1).build();
+            long version = previous == null ? (predecessor == null ? 1 : 7) : previous.getMemberVersion() + 1;
             var life = switch (request.getActionCase()) {
                 case REGISTER -> CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED;
                 case RENEW -> previous.getLifecycle();
@@ -1393,7 +1514,7 @@ final class CoordinatorMembershipClientTlsTest {
                     .setIntentSha256(request.getIntentSha256()).setOriginalDeadline(request.getAbsoluteDeadline())
                     .setAppliedRevision(12 + mutations).setFence(fence).setLifecycle(life)
                     .setRegistrationSha256(CoordinatorMembershipIntentCodec.registrationSha256(REGISTRATION))
-                    .setRegistrationRevision(13).setMemberVersion(previous == null ? 1 : previous.getMemberVersion() + 1)
+                    .setRegistrationRevision(13).setMemberVersion(version)
                     .setExpiresAt(expiry).build();
             mutationsById.put(request.getOperationId(), request);
             receiptsById.put(request.getOperationId(), current);
@@ -1577,7 +1698,17 @@ final class CoordinatorMembershipClientTlsTest {
             } else if (status == 2) {
                 response.setUnavailable(WorkerUnavailable.newBuilder().setReason(WorkerUnavailable.Reason.NO_QUORUM));
             } else {
-                response.setReceipt(receiptsById.get(request.getOriginal().getOperationId()));
+                var selected = receiptsById.get(request.getOriginal().getOperationId());
+                var corrupt = selected.toBuilder();
+                switch (registrationFault) {
+                    case 1 -> corrupt.setFence(selected.getFence().toBuilder().setGeneration(4));
+                    case 2 -> corrupt.setFence(selected.getFence().toBuilder().setToken(4));
+                    case 3 -> corrupt.setMemberVersion(1);
+                    case 4 -> corrupt.setRegistrationRevision(12);
+                    case 5 -> corrupt.setMemberVersion(14);
+                    default -> { }
+                }
+                response.setReceipt(corrupt);
             }
             out.onNext(response.build());
             out.onCompleted();

@@ -33,7 +33,7 @@ impl RunningGroup {
         {
             return Err(ReadFailure::PermissionDenied);
         }
-        let (current, activation, evidence) = membership::prepare(
+        let (observed, activation, evidence) = membership::prepare(
             &self.raft,
             route.clone(),
             certificate,
@@ -43,11 +43,7 @@ impl RunningGroup {
         )
         .await?;
         let command = CoordinatorMembershipCommand::from_intent(
-            &intent,
-            route,
-            current.observed,
-            activation,
-            evidence,
+            &intent, route, observed, activation, evidence,
         )
         .map_err(|_| ReadFailure::PermissionDenied)?;
         self.submit_root_control_command(

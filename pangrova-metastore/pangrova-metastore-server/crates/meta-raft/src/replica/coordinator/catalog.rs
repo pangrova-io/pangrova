@@ -110,7 +110,7 @@ fn select(
         Ok(v) => v,
         Err(e) => return Ok(Err(e)),
     };
-    if enrollment.enrollment.identity != expected.identity
+    if enrollment.identity != expected.identity
         || enrollment
             .allowed_scopes
             .binary_search(&SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec())
@@ -149,7 +149,7 @@ fn select(
     if mr > applied.index || cell.member.fence != credential.fence {
         return inner.corrupt("catalog baseline current member/fence mismatch");
     }
-    if cell.enrollment.enrollment_revision != enrollment.enrollment.enrollment_revision
+    if cell.enrollment.enrollment_revision != enrollment.enrollment_revision
         || credential
             .require_current(&cell, registry, certificate)
             .is_err()

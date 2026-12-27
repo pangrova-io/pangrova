@@ -145,6 +145,7 @@ import org.pangrova.protocol.meta.v1.CoordinatorCatalogInvalidationPage;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogInvalidationProgress;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogInvalidationRecord;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogRecord;
+import org.pangrova.protocol.meta.v1.CoordinatorMemberAbsent;
 import org.pangrova.protocol.meta.v1.CoordinatorMemberLifecycle;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipMutationRequest;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipMutationResponse;
@@ -232,6 +233,31 @@ final class CoordinatorMetaRuntimeTlsTest {
     private static final Context.Key<String> CLIENT_LEAF = Context.key("runtime-test-client-leaf");
 
     @TempDir Path temporary;
+
+    @Test
+    void startUsesTheSelectedMemberAndRejectsAChangedSelfEnrollment() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            var previous = CoordinatorProcessFence.newBuilder().setIdentity(CoordinatorProcessIdentity.newBuilder()
+                    .setCoordinatorId(COORDINATOR_ID).setIncarnation("old-incarnation"))
+                    .setGeneration(1).setToken(1).build();
+            fixture.coordinator.predecessor = previous;
+            fixture.runtime.start(18080);
+            assertThat(fixture.coordinator.registrationPredecessor).isEqualTo(previous);
+            var current = fixture.runtime.currentProcessFence();
+            assertThat(current.getIdentity().getIncarnation()).isEqualTo(INCARNATION);
+            assertThat(current.getGeneration()).isEqualTo(2);
+            assertThat(current.getToken()).isEqualTo(2);
+            assertThat(fixture.runtime.readCoordinatorEnrollment(Instant.now().plusSeconds(2)).getMemberFence())
+                    .isEqualTo(current);
+            fixture.coordinator.foreignEnrollment = true;
+            try {
+                assertThatThrownBy(() -> fixture.runtime.readCoordinatorEnrollment(Instant.now().plusSeconds(2)))
+                        .isInstanceOf(IllegalStateException.class);
+            } finally {
+                fixture.coordinator.foreignEnrollment = false;
+            }
+        }
+    }
 
     @Test
     void registersRenewsPublishesWorkersDrainsAndRetires() throws Exception {
@@ -678,7 +704,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             assertThatThrownBy(() -> bootstrap.configureMetaSourceFrameProvider(
                     OriginalTaskHarness.location(), provider))
                     .isInstanceOf(IllegalStateException.class);
-            bootstrap.configureMetaDeployment(fixture.settings);
+            bootstrap.configureMetaDeployment(fixture.selected);
             assertThatThrownBy(() -> bootstrap.configureMetaSourceFrameProvider(
                     OriginalTaskHarness.location(), OriginalTaskHarness.foreignProvider()))
                     .isInstanceOf(IllegalArgumentException.class);
@@ -1559,7 +1585,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                     .currentProviderActor(deadline, MetaCallDeadline.start(deadline, Duration.ofSeconds(10))))
                     .isInstanceOf(io.grpc.StatusRuntimeException.class);
             var missing = new CoordinatorBootstrap(CoordinatorBootstrapConfig.withDefaults("meta-no-sql", 0));
-            missing.configureMetaDeployment(fixture.settings);
+            missing.configureMetaDeployment(fixture.selected);
             assertThatThrownBy(missing::start)
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("meta.client.authentication-issuer");
@@ -2525,13 +2551,64 @@ final class CoordinatorMetaRuntimeTlsTest {
                     "system/not-root/v1".getBytes(StandardCharsets.US_ASCII), 1, 1, 1,
                     fixture.settings.rootCa(), fixture.settings.certificateChain(),
                     fixture.settings.privateKey(), fixture.settings.peerCertificateSha256());
-            assertThatThrownBy(() -> new CoordinatorMetaRuntime(invalid, COORDINATOR_ID, INCARNATION,
+            assertThatThrownBy(() -> new CoordinatorMetaRuntime(invalid.coordinatorIdentity(temporary),
+                    COORDINATOR_ID, INCARNATION,
                     "coordinator.example", NATIVE, TUNING, fixture.sqlSessionSettings))
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining("exact selected initial root route");
-            assertThatThrownBy(() -> new CoordinatorMetaRuntime(fixture.settings, COORDINATOR_ID, INCARNATION,
+            assertThatThrownBy(() -> new CoordinatorMetaRuntime(fixture.selected, COORDINATOR_ID, INCARNATION,
                     "coordinator.example", NATIVE, null))
                     .isInstanceOf(NullPointerException.class).hasMessageContaining("sqlSessionSettings");
+        }
+    }
+
+    @Test
+    void enrollmentUsesPublishedProcessAndRequiresAnExactProtectedSignal() throws Exception {
+        try (var fixture = new Fixture()) {
+            var ledger = temporary.resolve("admission");
+            var process = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(ledger);
+            try {
+                var id = org.pangrova.common.lifecycle.ProcessIncarnationStore.readPublishedIdentity(ledger);
+                assertThat(id).isEqualTo(process.identity());
+                var selected = fixture.selected;
+                assertThat(selected.leafSha256()).isEqualTo(fingerprint(fixture.clientIdentity.certificateChain()));
+                var marker = selected.enrollmentReadyDirectory().resolve(id.ownershipDomainId() + "."
+                        + id.incarnationId() + "." + selected.leafSha256() + ".ready");
+                Files.createFile(marker, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                        java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")));
+                Files.writeString(marker, "unexpected content");
+                assertThatThrownBy(() -> CoordinatorBootstrap.awaitMetaEnrollment(selected, id))
+                        .isInstanceOf(IllegalStateException.class).hasCauseInstanceOf(java.io.IOException.class);
+                Files.writeString(marker, "");
+                CoordinatorBootstrap.awaitMetaEnrollment(selected, id);
+                Thread.currentThread().interrupt();
+                try {
+                    assertThatThrownBy(() -> CoordinatorBootstrap.awaitMetaEnrollment(selected, id))
+                            .isInstanceOf(IllegalStateException.class).hasCauseInstanceOf(InterruptedException.class);
+                    assertThat(Thread.currentThread().isInterrupted()).isTrue();
+                } finally {
+                    Thread.interrupted();
+                }
+            } finally {
+                process.closeAfterDrain(() -> {});
+            }
+        }
+    }
+
+    @Test
+    void changingTheCoordinatorLeafAfterSelectionFailsBeforeTheFirstRouteRead() throws Exception {
+        try (var fixture = new Fixture()) {
+            int before = fixture.root.routeReads.get();
+            var replacement = fixture.authority.issue("replacement", "localhost", false);
+            Files.copy(replacement.certificateChain(), fixture.settings.certificateChain(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            Files.copy(replacement.privateKey(), fixture.settings.privateKey(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            assertThatThrownBy(() -> new CoordinatorMetaRuntime(fixture.selected, COORDINATOR_ID, INCARNATION,
+                    "coordinator.example", NATIVE, TUNING, fixture.sqlSessionSettings))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("channel identity differs");
+            assertThat(fixture.root.routeReads.get()).isEqualTo(before);
         }
     }
 
@@ -2550,6 +2627,7 @@ final class CoordinatorMetaRuntimeTlsTest {
         final Server server;
         final int port;
         final MetaDeploymentSettings settings;
+        final MetaDeploymentSettings.CoordinatorIdentity selected;
         final CoordinatorMetaRuntime runtime;
 
         Fixture() throws Exception {
@@ -2586,7 +2664,8 @@ final class CoordinatorMetaRuntimeTlsTest {
                     "system/root-directory/v1".getBytes(StandardCharsets.US_ASCII), 1, 1, 1,
                     authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(),
                     fingerprint(serverIdentity.certificateChain()));
-            runtime = new CoordinatorMetaRuntime(settings, COORDINATOR_ID, INCARNATION,
+            selected = settings.coordinatorIdentity(temporary.toRealPath());
+            runtime = new CoordinatorMetaRuntime(selected, COORDINATOR_ID, INCARNATION,
                     "coordinator.example", NATIVE, tuning, sqlSessionSettings);
         }
 
@@ -2600,6 +2679,7 @@ final class CoordinatorMetaRuntimeTlsTest {
 
     private static final class RootService extends RootDirectoryReadServiceGrpc.RootDirectoryReadServiceImplBase {
         private final CoordinatorService coordinator;
+        private final AtomicInteger routeReads = new AtomicInteger();
 
         RootService(CoordinatorService coordinator) {
             this.coordinator = coordinator;
@@ -2608,6 +2688,7 @@ final class CoordinatorMetaRuntimeTlsTest {
         @Override
         public void resolveScopeRoute(ResolveScopeRouteRequest request,
                 StreamObserver<ResolveScopeRouteResponse> out) {
+            routeReads.incrementAndGet();
             String scope = request.getScopeId().toStringUtf8();
             var member = coordinator.current;
             boolean authorized = switch (scope) {
@@ -2661,6 +2742,9 @@ final class CoordinatorMetaRuntimeTlsTest {
         volatile boolean unavailableRetirement;
         private CoordinatorMembershipMutationRequest lostRequest;
         final AtomicReference<Runnable> beforeRenewalReply = new AtomicReference<>();
+        volatile CoordinatorProcessFence predecessor;
+        volatile CoordinatorProcessFence registrationPredecessor;
+        volatile boolean foreignEnrollment;
         volatile boolean failRegister;
         volatile boolean failBaseline;
         volatile CoordinatorMembershipReceipt current;
@@ -2675,8 +2759,12 @@ final class CoordinatorMetaRuntimeTlsTest {
             var enrollment = CurrentCoordinatorEnrollment.newBuilder().setRoute(request.getRoute())
                     .setIdentity(CoordinatorProcessIdentity.newBuilder()
                             .setCoordinatorId(COORDINATOR_ID).setIncarnation(INCARNATION))
-                    .setCertificateSha256(leaf).setEnrollmentRevision(1).setRootApplied(log(3))
-                    .setObservedAt(at(Instant.now().minusMillis(10))).build();
+                    .setCertificateSha256(leaf).setEnrollmentRevision(1)
+                    .setRootApplied(log(current == null ? 2 : current.getAppliedRevision()))
+                    .setObservedAt(at(Instant.now().minusMillis(10)));
+            var member = current == null || foreignEnrollment ? predecessor : current.getFence();
+            if (member == null) enrollment.setMemberAbsent(CoordinatorMemberAbsent.getDefaultInstance());
+            else enrollment.setMemberFence(member);
             out.onNext(ReadCoordinatorEnrollmentResponse.newBuilder().setEnrollment(enrollment).build());
             out.onCompleted();
         }
@@ -2688,7 +2776,9 @@ final class CoordinatorMetaRuntimeTlsTest {
             switch (request.getActionCase()) {
                 case REGISTER -> {
                     events.add("register");
-                    if (failRegister) {
+                    registrationPredecessor = request.getRegister().hasExpected()
+                            ? request.getRegister().getExpected() : null;
+                    if (failRegister || !java.util.Objects.equals(predecessor, registrationPredecessor)) {
                         response.setRejected(org.pangrova.protocol.meta.v1.CoordinatorMembershipOutcome.newBuilder()
                                 .setReason(org.pangrova.protocol.meta.v1.CoordinatorMembershipOutcome.Rejection
                                         .PERMISSION_DENIED));
@@ -2697,7 +2787,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                     current = receipt(request, CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED,
                             request.getRegister().getRegistration().getIdentity(),
                             registrationSha256(request.getRegister().getRegistration()),
-                            1L, request.getRegister().getLeaseMillis());
+                            3L, request.getRegister().getLeaseMillis());
                     response.setReceipt(current);
                 }
                 case MARK_READY -> {
@@ -2945,8 +3035,9 @@ final class CoordinatorMetaRuntimeTlsTest {
         private CoordinatorMembershipReceipt receipt(CoordinatorMembershipMutationRequest request,
                 CoordinatorMemberLifecycle lifecycle, CoordinatorProcessIdentity identity,
                 ByteString registrationSha, long registrationRevision, long leaseMillis) {
-            long nextRevision = current == null ? 1 : current.getAppliedRevision() + 1;
-            long nextVersion = current == null ? 1 : current.getMemberVersion() + 1;
+            long nextRevision = current == null ? 3 : current.getAppliedRevision() + 1;
+            long firstVersion = predecessor == null ? 1 : 2;
+            long nextVersion = current == null ? firstVersion : current.getMemberVersion() + 1;
             Instant expiry = lifecycle == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED
                     || request.hasRenew()
                     ? Instant.now().plusMillis(leaseMillis).truncatedTo(ChronoUnit.MICROS)
@@ -2956,7 +3047,9 @@ final class CoordinatorMetaRuntimeTlsTest {
             return CoordinatorMembershipReceipt.newBuilder().setOperationId(request.getOperationId())
                     .setIntentSha256(request.getIntentSha256()).setOriginalDeadline(request.getAbsoluteDeadline())
                     .setAppliedRevision(nextRevision).setFence(CoordinatorProcessFence.newBuilder()
-                            .setIdentity(identity).setGeneration(1).setToken(1))
+                            .setIdentity(identity)
+                            .setGeneration(predecessor == null ? 1 : predecessor.getGeneration() + 1)
+                            .setToken(predecessor == null ? 1 : predecessor.getToken() + 1))
                     .setLifecycle(lifecycle).setRegistrationSha256(registrationSha)
                     .setRegistrationRevision(registrationRevision).setMemberVersion(nextVersion)
                     .setExpiresAt(at(expiry)).build();

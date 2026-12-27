@@ -2,6 +2,7 @@ package org.pangrova.config;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.config.constants.MetaDeploymentOptions;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -44,6 +45,45 @@ class MetaDeploymentSettingsTest {
         }
         Files.delete(Path.of(config.get("meta.client.private-key")));
         assertThrows(RuntimeException.class, () -> MetaDeploymentSettings.from(PangrovaConfiguration.fromYaml(config)));
+    }
+
+    @Test
+    void coordinatorEnrollmentDirectoryIsExplicitAndRoleSpecific(@TempDir Path directory) throws Exception {
+        var option = MetaDeploymentOptions.COORDINATOR_ENROLLMENT_READY_DIRECTORY;
+        assertEquals("meta.client.coordinator.enrollment-ready-directory", option.key());
+        var defaults = PangrovaConfiguration.fromYaml(Map.of("metadata.enabled", "true"));
+        assertTrue(defaults.getOptional(option).isEmpty());
+        assertTrue(MetaDeploymentSettings.selectCoordinator(defaults).isEmpty());
+
+        var yaml = Files.writeString(directory.resolve("standalone.yml"), """
+                meta:
+                  client:
+                    coordinator:
+                      enrollment-ready-directory: "coordinator-ready"
+                    worker:
+                      enrollment-ready-directory: "worker-ready"
+                """);
+        var partial = PangrovaConfiguration.fromYaml(YamlConfigLoader.load(yaml));
+        assertEquals("coordinator-ready", partial.getString(option));
+        assertEquals("worker-ready", partial.getString(MetaDeploymentOptions.WORKER_ENROLLMENT_READY_DIRECTORY));
+        assertThrows(IllegalArgumentException.class, () -> MetaDeploymentSettings.selectCoordinator(partial));
+    }
+
+    @Test
+    void coordinatorEnrollmentRequiresARealLeafWithoutChangingGenericRouteParsing(@TempDir Path directory)
+            throws Exception {
+        var values = new HashMap<>(input(directory));
+        var ready = Files.createDirectory(directory.resolve("ready")).toRealPath();
+        values.put(MetaDeploymentOptions.COORDINATOR_ENROLLMENT_READY_DIRECTORY.key(), ready.toString());
+        var config = PangrovaConfiguration.fromYaml(values);
+        var generic = MetaDeploymentSettings.from(config);
+        assertThrows(IllegalArgumentException.class, () -> generic.coordinatorIdentity(ready));
+        for (int length : new int[]{0, 256 * 1024 + 1}) {
+            Files.write(generic.certificateChain(), new byte[length]);
+            var failure = assertThrows(IllegalArgumentException.class,
+                    () -> MetaDeploymentSettings.selectCoordinator(config));
+            assertTrue(failure.getMessage().contains(MetaDeploymentOptions.CERTIFICATE_CHAIN.key()));
+        }
     }
 
     private static Map<String, String> input(Path dir) throws Exception {

@@ -13,7 +13,6 @@ import org.pangrova.config.MetaDeploymentSettings;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.config.ConfigValidator;
 import org.pangrova.config.constants.CoordinatorOptions;
-import org.pangrova.config.constants.MetaDeploymentOptions;
 import org.pangrova.scheduler.api.resource.SpillBudget;
 import org.pangrova.server.bootstrap.ServerConfigurationLoader;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
@@ -299,13 +298,9 @@ public final class PangrovaCoordinatorMain {
 
     /** Meta mode is selected only by an explicit meta.client.host; partial or malformed values fail startup. */
     private static void configureMetaDeployment(PangrovaConfiguration configuration, CoordinatorBootstrap bootstrap) {
-        if (!configuration.getOptional(MetaDeploymentOptions.HOST).isPresent()) {
-            if (configuration.toMap().keySet().stream().anyMatch(key -> key.startsWith("meta.client."))) {
-                throw new IllegalArgumentException("Partial meta.client configuration requires meta.client.host");
-            }
-            return;
-        }
-        bootstrap.configureMetaDeployment(MetaDeploymentSettings.from(configuration));
+        var selected = MetaDeploymentSettings.selectCoordinator(configuration);
+        if (selected.isEmpty()) return;
+        bootstrap.configureMetaDeployment(selected.orElseThrow());
         bootstrap.configureMetaSqlSession(org.pangrova.config.MetaSqlSessionSettings.from(configuration));
         var journalLocation = org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.read(configuration,
                 org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.Purpose.QUERY_JOURNAL_PROVIDER);

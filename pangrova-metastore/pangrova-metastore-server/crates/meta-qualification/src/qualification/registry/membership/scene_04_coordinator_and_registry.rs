@@ -1,4 +1,13 @@
 {
+    use wire::current_coordinator_enrollment::Member;
+    assert!(matches!(
+        coord1_enrollment.member,
+        Some(Member::MemberAbsent(_))
+    ));
+    assert!(matches!(
+        coord2_enrollment.member,
+        Some(Member::MemberAbsent(_))
+    ));
     let coord1_register_request = coord_request(
         &coord_route,
         coord1_leaf,
@@ -18,6 +27,49 @@
     let fence1 = fence_from_wire(coord1_register_receipt.fence.as_ref().unwrap());
     assert_eq!(fence1.generation, 1);
     assert_eq!(fence1.token, 1);
+    let coord2_reg = CoordinatorRegistration {
+        identity: CoordinatorIdentity {
+            coordinator_id: "coordinator-a".into(),
+            incarnation: "inc-two".into(),
+        },
+        host: "coordinator.example".into(),
+        http_port: 8080,
+        capabilities: None,
+    };
+    let live_predecessor = {
+        let own = read_enrollment(&mut coord1_client, &coord_route, w_deadline()).await;
+        assert_eq!(own.member, Some(Member::MemberFence(wire_fence(&fence1))));
+        let previous = read_enrollment(&mut coord2_client, &coord_route, w_deadline()).await;
+        assert_eq!(previous.identity, coord2_enrollment.identity);
+        assert_eq!(previous.certificate_sha256, coord2_leaf.to_vec());
+        assert_eq!(previous.enrollment_revision, Some(coord2_rev));
+        assert_eq!(previous.member, own.member);
+        let Some(Member::MemberFence(prior)) = previous.member else {
+            panic!("missing live predecessor");
+        };
+        fence_from_wire(&prior)
+    };
+    // A successor can read the same fence across a renewal and drain. Only
+    // the state machine can decide whether the current lease permits succession.
+    let mut reject_live_replacement = async |operation_id: &[u8]| {
+        let (action, wire_action) =
+            coord_register(coord2_reg.clone(), Some(live_predecessor.clone()), 60_000);
+        let rejected = coord_rejected(
+            coord_mutate(
+                &mut coord2_client,
+                &coord_route,
+                coord2_leaf,
+                coord2_rev,
+                operation_id,
+                w_deadline(),
+                action,
+                wire_action,
+            )
+            .await,
+        );
+        assert_eq!(rejected, 6); // INVALID_TRANSITION
+    };
+    reject_live_replacement(b"coord-replace-registered").await;
     // Renew with the exact current fence advances member version.
     let (action, wire_action) = coord_renew(fence1.clone(), 60_000);
     let renew1 = coord_receipt(
@@ -72,6 +124,11 @@
         .await,
     );
     assert_eq!(drained.lifecycle, 3);
+    assert_eq!(
+        drained.member_version.unwrap(),
+        renew1.member_version.unwrap() + 1
+    );
+    reject_live_replacement(b"coord-replace-draining").await;
     metadata::denied(&coord1_channel, &source_route, w_deadline()).await;
     let (action, wire_action) = coord_retire(fence1.clone());
     let retired = coord_receipt(
@@ -88,6 +145,10 @@
         .await,
     );
     assert_eq!(retired.lifecycle, 4);
+    assert_eq!(
+        retired.member_version.unwrap(),
+        drained.member_version.unwrap() + 1
+    );
     let (action, wire_action) = coord_renew(fence1.clone(), 60_000);
     let retired_renew = coord_rejected(
         coord_mutate(
@@ -103,18 +164,35 @@
         .await,
     );
     assert_eq!(retired_renew, 5); // FENCED
-                                  // Replacement by a new enrolled process of the same coordinator id.
-    let coord2_reg = CoordinatorRegistration {
-        identity: CoordinatorIdentity {
-            coordinator_id: "coordinator-a".into(),
-            incarnation: "inc-two".into(),
-        },
-        host: "coordinator.example".into(),
-        http_port: 8080,
-        capabilities: None,
+
+    // Replacement by a new enrolled process of the same coordinator id.
+    let predecessor = {
+        // Retirement leaves the logical member in place. Registration without
+        // the predecessor is still rejected, and its exact CAS is readable.
+        let (action, wire_action) = coord_register(coord2_reg.clone(), None, 60_000);
+        let missing_predecessor = coord_rejected(
+            coord_mutate(
+                &mut coord2_client,
+                &coord_route,
+                coord2_leaf,
+                coord2_rev,
+                b"coord-replace-without-fence",
+                w_deadline(),
+                action,
+                wire_action,
+            )
+            .await,
+        );
+        assert_eq!(missing_predecessor, 6); // INVALID_TRANSITION
+        let current = read_enrollment(&mut coord2_client, &coord_route, w_deadline()).await;
+        assert_eq!(current.identity, coord2_enrollment.identity);
+        let Some(Member::MemberFence(prior)) = current.member else {
+            panic!("retired member lost its registration fence");
+        };
+        assert_eq!(prior, wire_fence(&fence1));
+        fence_from_wire(&prior)
     };
-    let (action, wire_action) =
-        coord_register(coord2_reg.clone(), Some(fence1.clone()), 60_000);
+    let (action, wire_action) = coord_register(coord2_reg.clone(), Some(predecessor), 60_000);
     let replaced = coord_receipt(
         coord_mutate(
             &mut coord2_client,
@@ -132,6 +210,11 @@
     let fence2 = fence_from_wire(replaced.fence.as_ref().unwrap());
     assert_eq!(fence2.generation, 2);
     assert_eq!(fence2.token, 2);
+    let replacement = read_enrollment(&mut coord2_client, &coord_route, w_deadline()).await;
+    assert_eq!(
+        replacement.member,
+        Some(Member::MemberFence(wire_fence(&fence2)))
+    );
     let (action, wire_action) = coord_renew(fence1.clone(), 60_000);
     let old_fence_renew = coord_rejected(
         coord_mutate(

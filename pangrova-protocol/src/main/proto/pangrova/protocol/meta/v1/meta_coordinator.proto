@@ -103,7 +103,17 @@ message CurrentCoordinatorEnrollment {
   CoordinatorProcessIdentity identity = 4;
   RaftLogId root_applied = 5;
   AnchorInstant observed_at = 6;
+  // Same cut and logical ID as the authenticated enrollment. An expired or
+  // retired member still supplies the exact registration CAS fence. This does
+  // not attest to liveness, physical exit, or permission to replace it.
+  oneof member {
+    CoordinatorProcessFence member_fence = 7;
+    CoordinatorMemberAbsent member_absent = 8;
+  }
 }
+
+// Only a verified point read can establish absence. An unset member is unknown.
+message CoordinatorMemberAbsent {}
 
 message ReadCoordinatorEnrollmentResponse {
   oneof result {

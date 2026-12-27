@@ -44,6 +44,7 @@ import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.coordinator.metadata.WorkerNativeDatasetControl;
 import org.pangrova.protocol.catalog.IcebergEqualityReadQualification;
 import org.pangrova.protocol.catalog.LanceOssBlobReadQualification;
+import org.pangrova.server.bootstrap.MetaEnrollmentReadiness;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
@@ -103,7 +104,7 @@ public final class CoordinatorBootstrap {
 
     private ProcessIncarnationStore processStore;
     private MetaExecutionAnchorStore metaExecutionAnchors;
-    private MetaDeploymentSettings metaDeployment;
+    private MetaDeploymentSettings.CoordinatorIdentity metaDeployment;
     private MetaCatalogDeploymentProjection metaCatalogProjection;
     private ObjectLocation metaCatalogConfigLocation;
     private ObjectStoreAccessorProvider metaCatalogConfigAccessor;
@@ -184,16 +185,16 @@ public final class CoordinatorBootstrap {
 
     /** Installs the one selected Meta deployment before startup; absence keeps legacy membership. */
     @org.pangrova.common.api.annotation.Internal
-    public synchronized void configureMetaDeployment(MetaDeploymentSettings settings) {
+    public synchronized void configureMetaDeployment(MetaDeploymentSettings.CoordinatorIdentity selected) {
         if (!lifecycle.canConfigureStartup() || metaDeployment != null) {
             throw new IllegalStateException("Coordinator Meta deployment must be configured once before startup");
         }
-        java.util.Objects.requireNonNull(settings, "settings");
+        var settings = java.util.Objects.requireNonNull(selected, "selected").deployment();
         if (!java.util.Arrays.equals(settings.scopeId(),
                 "system/root-directory/v1".getBytes(java.nio.charset.StandardCharsets.US_ASCII))) {
             throw new IllegalArgumentException("Meta hosts must configure the exact selected initial root route");
         }
-        metaDeployment = settings;
+        metaDeployment = selected;
         metaCatalogProjection = new MetaCatalogDeploymentProjection();
     }
 
@@ -410,12 +411,41 @@ public final class CoordinatorBootstrap {
             observability.start();
             startMetadata(equalityRead, mixedRead);
             bindExecutionAuthority();
+            if (metaDeployment != null) {
+                var process = processStore.identity();
+                lifecycle.awaitEnrollment(() -> awaitMetaEnrollment(metaDeployment, process));
+            }
             startRoleSubsystems();
             LOG.info("event=coordinator_bootstrap_completed coordinatorId={} role={}",
                     config.coordinatorId(), config.role());
         } catch (RuntimeException | Error failure) {
-            closeResources(failure);
+            // Executor joins must complete before the process lock can be released.
+            boolean interrupted = Thread.interrupted();
+            try {
+                closeResources(failure);
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt();
+            }
             throw failure;
+        }
+    }
+
+    static void awaitMetaEnrollment(MetaDeploymentSettings.CoordinatorIdentity selected,
+            ProcessIncarnationStore.Identity process) {
+        try {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException("Interrupted before Coordinator Meta enrollment");
+            }
+            MetaEnrollmentReadiness.await(selected.enrollmentReadyDirectory(), process, selected.leafSha256(),
+                    java.time.Duration.ofMinutes(10));
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException("Coordinator stopped while confirming Meta enrollment");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Coordinator Meta enrollment interrupted", interrupted);
+        } catch (java.io.IOException failure) {
+            throw new IllegalStateException("Coordinator Meta enrollment synchronization failed", failure);
         }
     }
 

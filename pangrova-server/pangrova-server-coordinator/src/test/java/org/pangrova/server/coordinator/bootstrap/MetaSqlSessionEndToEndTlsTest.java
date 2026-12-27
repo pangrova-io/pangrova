@@ -1383,7 +1383,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                     }
                     var enrollment = CurrentCoordinatorEnrollment.newBuilder()
                             .setRoute(state.wire(sourceRoute))
-                            .setIdentity(state.currentFence.getIdentity())
+                            .setIdentity(state.currentFence.getIdentity()).setMemberFence(state.currentFence)
                             .setCertificateSha256(hexBytes(state.currentEnrollmentLeaf))
                             .setEnrollmentRevision(state.coordinatorEnrollmentRevision)
                             .setRootApplied(log(100))

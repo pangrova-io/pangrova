@@ -5,6 +5,9 @@ import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import org.pangrova.common.concurrency.ExecutorDrain;
+import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -13,6 +16,79 @@ import static org.awaitility.Awaitility.await;
 
 /** Pure process-control failures; no task execution, ACK, or database durability is simulated. */
 class CoordinatorLifecycleAdmissionTest {
+    @Test
+    void closeInterruptsOnlyTheEnrollmentWaitAndJoinsTheStartupOwner() throws Exception {
+        var lifecycle = new CoordinatorLifecycleAdmission();
+        var entered = new CountDownLatch(1);
+        var signal = new CountDownLatch(1);
+        var exits = new AtomicInteger();
+        var pool = ManagedExecutorFactory.newFixedThreadPool("coordinator-enrollment-close", 2);
+        try {
+            var starter = pool.submit(() -> {
+                lifecycle.beginStart();
+                try {
+                    assertThatThrownBy(() -> lifecycle.awaitEnrollment(() -> {
+                        assertThat(Thread.holdsLock(lifecycle)).isFalse();
+                        entered.countDown();
+                        try {
+                            signal.await(10, TimeUnit.MINUTES);
+                        } catch (InterruptedException stopped) {
+                            Thread.currentThread().interrupt();
+                        }
+                    })).isInstanceOf(IllegalStateException.class).hasMessageContaining("stopped during enrollment");
+                    exits.incrementAndGet();
+                    return Thread.currentThread().isInterrupted();
+                } finally {
+                    lifecycle.endStart(false);
+                }
+            });
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            var closed = pool.submit(() -> lifecycle.close(() -> assertThat(exits).hasValue(1)));
+            closed.get(5, TimeUnit.SECONDS);
+            assertThat(starter.get(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(lifecycle.isRunning()).isFalse();
+        } finally {
+            signal.countDown();
+            ExecutorDrain.shutdownAndAwait(pool, 5000);
+        }
+    }
+
+    @Test
+    void closeAfterEnrollmentDoesNotInterruptLaterStartupWork() throws Exception {
+        var lifecycle = new CoordinatorLifecycleAdmission();
+        var entered = new CountDownLatch(1);
+        var finish = new CountDownLatch(1);
+        var closer = new AtomicReference<Thread>();
+        var pool = ManagedExecutorFactory.newFixedThreadPool("coordinator-startup-close", 2);
+        try {
+            var starter = pool.submit(() -> {
+                lifecycle.beginStart();
+                try {
+                    lifecycle.awaitEnrollment(() -> { });
+                    entered.countDown();
+                    return finish.await(10, TimeUnit.SECONDS) && !Thread.currentThread().isInterrupted();
+                } finally {
+                    lifecycle.endStart(true);
+                }
+            });
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            var closed = pool.submit(() -> {
+                closer.set(Thread.currentThread());
+                lifecycle.close(() -> { });
+            });
+            await().atMost(Duration.ofSeconds(5))
+                    .until(() -> closer.get() != null && closer.get().getState() == Thread.State.WAITING);
+            assertThat(closed.isDone()).isFalse();
+            finish.countDown();
+            assertThat(starter.get(5, TimeUnit.SECONDS)).isTrue();
+            closed.get(5, TimeUnit.SECONDS);
+            assertThat(lifecycle.isRunning()).isFalse();
+        } finally {
+            finish.countDown();
+            ExecutorDrain.shutdownAndAwait(pool, 5000);
+        }
+    }
+
     @Test
     void processWaitRetainsOwnershipAcrossPreStartCloseAndFailedCleanup() throws Exception {
         var lifecycle = new CoordinatorLifecycleAdmission();

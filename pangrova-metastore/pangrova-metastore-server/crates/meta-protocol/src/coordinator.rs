@@ -192,14 +192,14 @@ impl CoordinatorMember {
         self.version = self.version.checked_add(1).ok_or(CodecError::Bounds)?;
         Ok(())
     }
+    fn lease_live(&self, now: InstantValue) -> bool {
+        self.lifecycle != CoordinatorLifecycle::Retired && now < self.expires_at
+    }
     fn exact_live(&self, expected: &CoordinatorFence, now: InstantValue) -> Result<(), CodecError> {
         self.validate()?;
         expected.validate()?;
         now.validate_micros()?;
-        if self.fence != *expected
-            || self.lifecycle == CoordinatorLifecycle::Retired
-            || self.expires_at <= now
-            || millis(now)? < self.last_heartbeat_ms
+        if self.fence != *expected || !self.lease_live(now) || millis(now)? < self.last_heartbeat_ms
         {
             return Err(CodecError::Inconsistent);
         }
@@ -363,7 +363,9 @@ pub fn register(
                     displaced: None,
                 }
             } else {
-                if prior_identity_seen {
+                // Enrollment can expose a live fence. Renewal preserves that fence, so
+                // decide succession against the lease selected at apply.
+                if prior_identity_seen || old.lease_live(now) {
                     return Err(CodecError::Inconsistent);
                 }
                 let fence = CoordinatorFence {
@@ -1640,6 +1642,54 @@ mod tests {
         );
     }
     #[test]
+    fn replacement_must_observe_the_current_lease_even_when_the_fence_is_unchanged() {
+        let route = route(COORDINATOR_REGISTRY_SCOPE);
+        let registered = register(
+            &route,
+            None,
+            None,
+            reg("a", "i1"),
+            false,
+            t(1),
+            30_000,
+            policy(),
+            1,
+        )
+        .unwrap()
+        .member;
+        let active = ready("a", "i1");
+        let draining = begin_drain(&active, &active.fence, t(3)).unwrap();
+        for old in [registered, active, draining] {
+            let replace = |expected: &CoordinatorFence, current: &CoordinatorMember, now| {
+                register(
+                    &route,
+                    Some(current),
+                    Some(expected),
+                    reg("a", "i2"),
+                    false,
+                    now,
+                    30_000,
+                    policy(),
+                    10,
+                )
+            };
+            assert!(replace(&old.fence, &old, t(4)).is_err());
+            let renewed = renew(&old, &old.fence, t(5), 30_000, policy()).unwrap();
+            assert_eq!(renewed.fence, old.fence);
+            assert!(old.expires_at < renewed.expires_at);
+            assert!(replace(&old.fence, &renewed, old.expires_at).is_err());
+            let mut stale = old.fence.clone();
+            stale.token += 1;
+            assert!(replace(&stale, &renewed, renewed.expires_at).is_err());
+            let next = replace(&old.fence, &renewed, renewed.expires_at).unwrap();
+            assert_eq!(next.displaced, Some(old.fence));
+            assert_eq!(next.member.lifecycle, CoordinatorLifecycle::Registered);
+            assert_eq!(next.member.version, renewed.version + 1);
+            assert!(!next.member.invalidation_qualified);
+        }
+    }
+
+    #[test]
     fn replacement_preserves_watermark_not_readiness() {
         let old = ready("a", "i1");
         let old = update_invalidation(
@@ -1656,6 +1706,9 @@ mod tests {
             }),
         )
         .unwrap();
+        let draining = begin_drain(&old, &old.fence, t(3)).unwrap();
+        let old = unregister(&draining, &draining.fence, t(3)).unwrap();
+        assert!(t(4) < old.expires_at);
         let p = register(
             &route(COORDINATOR_REGISTRY_SCOPE),
             Some(&old),
@@ -1702,18 +1755,21 @@ mod tests {
             baseline_applied_revision: 20,
         };
         assert!(mark_ready(&p.member, &p.member.fence, t(5), &wrong).is_err());
-        assert!(register(
-            &route(COORDINATOR_REGISTRY_SCOPE),
-            Some(&p.member),
-            Some(&p.member.fence),
-            reg("a", "i1"),
-            true,
-            t(5),
-            30_000,
-            policy(),
-            5
-        )
-        .is_err());
+        // A previously used incarnation remains fenced after the successor expires.
+        for now in [t(5), p.member.expires_at] {
+            assert!(register(
+                &route(COORDINATOR_REGISTRY_SCOPE),
+                Some(&p.member),
+                Some(&p.member.fence),
+                reg("a", "i1"),
+                true,
+                now,
+                30_000,
+                policy(),
+                5
+            )
+            .is_err());
+        }
     }
     #[test]
     fn drain_retire_and_expiry_not_physical_exit() {
@@ -2320,7 +2376,7 @@ mod membership_command_tests {
             Some(&first.fence),
             registration("two"),
             false,
-            instant(11),
+            first.expires_at,
             5000,
             CoordinatorPolicy {
                 max_lease_ms: 10000,

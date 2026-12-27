@@ -21,6 +21,8 @@ public final class CoordinatorLifecycleAdmission {
     @GuardedBy("this")
     private Thread starter;
     @GuardedBy("this")
+    private boolean waitingForEnrollment;
+    @GuardedBy("this")
     private Thread closer;
     @GuardedBy("this")
     private CompletableFuture<Void> startExit;
@@ -38,6 +40,30 @@ public final class CoordinatorLifecycleAdmission {
         startEntered = true;
         starter = Thread.currentThread();
         startExit = exited;
+    }
+
+    /**
+     * Allows shutdown to interrupt only the startup owner's wait for an operator signal.
+     * @param wait blocking deployment synchronization outside the lifecycle monitor
+     */
+    public void awaitEnrollment(Runnable wait) {
+        Objects.requireNonNull(wait, "wait");
+        synchronized (this) {
+            if (starter != Thread.currentThread() || stopping || waitingForEnrollment) {
+                throw new IllegalStateException("Coordinator startup cannot await enrollment");
+            }
+            waitingForEnrollment = true;
+        }
+        boolean cancelled;
+        try {
+            wait.run();
+        } finally {
+            synchronized (this) {
+                waitingForEnrollment = false;
+                cancelled = stopping;
+            }
+        }
+        if (cancelled) throw new IllegalStateException("Coordinator stopped during enrollment");
     }
 
     /**
@@ -74,6 +100,8 @@ public final class CoordinatorLifecycleAdmission {
         synchronized (this) {
             if (!startEntered && !stopping) return;
             if (starter == Thread.currentThread()) throw new IllegalStateException("Startup cannot join itself");
+            // Keep the wakeup and wait exit ordered. Never interrupt subsequent startup or cleanup.
+            if (!stopping && waitingForEnrollment) starter.interrupt();
             stopping = true;
             running = false;
             started = startExit;

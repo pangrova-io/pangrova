@@ -98,8 +98,26 @@ public final class CoordinatorMembershipClient {
         var draft = action.toBuilder().setRoute(MetaWireCodec.encodeRoute(route))
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(originalDeadline))
                 .setOriginalCertificateSha256(localTlsLeafSha256)
-                .setOriginalEnrollmentRevision(enrollment.getEnrollmentRevision()).build();
-        var frozen = draft.toBuilder().setIntentSha256(CoordinatorMembershipIntentCodec.intentSha256(draft)).build();
+                .setOriginalEnrollmentRevision(enrollment.getEnrollmentRevision());
+        require(enrollment.getRootApplied().getIndex() != -1L, "Coordinator enrollment log exhausted");
+        if (action.hasRegister()) {
+            require(!action.getRegister().hasExpected(), "Coordinator predecessor must come from enrollment");
+            if (enrollment.hasMemberFence()) {
+                draft.getRegisterBuilder().setExpected(enrollment.getMemberFence());
+            }
+        } else {
+            var expected = switch (action.getActionCase()) {
+                case RENEW -> action.getRenew().getExpected();
+                case BEGIN_DRAIN -> action.getBeginDrain().getExpected();
+                case RETIRE -> action.getRetire().getExpected();
+                case MARK_READY -> action.getMarkReady().getExpected();
+                case COMMIT_INVALIDATION -> action.getCommitInvalidation().getExpected();
+                default -> throw new IllegalArgumentException("missing Coordinator membership action");
+            };
+            require(enrollment.hasMemberFence() && enrollment.getMemberFence().equals(expected),
+                    "different selected Coordinator member");
+        }
+        var frozen = draft.setIntentSha256(CoordinatorMembershipIntentCodec.intentSha256(draft.build())).build();
         requireOriginal(frozen);
         return frozen;
     }
@@ -182,13 +200,28 @@ public final class CoordinatorMembershipClient {
                 && enrollment.hasEnrollmentRevision() && enrollment.getEnrollmentRevision() != 0
                 && CoordinatorMembershipIntentCodec.digestEquals(enrollment.getCertificateSha256(), localTlsLeafSha256),
                 "different local enrolled Coordinator process");
+        require(enrollment.hasMemberAbsent() || enrollment.hasMemberFence(), "missing Coordinator member result");
+        if (enrollment.hasMemberFence()) {
+            var fence = enrollment.getMemberFence();
+            CoordinatorMembershipIntentCodec.requireFence(fence);
+            require(identity.getCoordinatorId().equals(fence.getIdentity().getCoordinatorId()),
+                    "foreign Coordinator member");
+        }
         requireCurrentLog(enrollment.getRootApplied());
         require(Long.compareUnsigned(enrollment.getRootApplied().getIndex(), enrollment.getEnrollmentRevision()) >= 0,
                 "enrollment revision exceeds exact root applied log");
         requireObserved(enrollment.getObservedAt(), deadline);
     }
 
+    private void requirePredecessor(CoordinatorProcessFence prior) {
+        require(!identity.equals(prior.getIdentity()) && prior.getGeneration() != -1L
+                && prior.getToken() < Long.MAX_VALUE, "Coordinator registration requires a new process and fence");
+    }
+
     private void requireOriginal(CoordinatorMembershipMutationRequest original) {
+        if (original.hasRegister() && original.getRegister().hasExpected()) {
+            requirePredecessor(original.getRegister().getExpected());
+        }
         require(original.hasRoute() && original.getRoute().equals(MetaWireCodec.encodeRoute(route))
                 && original.hasAbsoluteDeadline()
                 && CoordinatorMembershipIntentCodec.actor(original).equals(identity)
@@ -253,21 +286,22 @@ public final class CoordinatorMembershipClient {
         require(CoordinatorMembershipIntentCodec.digestEquals(receipt.getRegistrationSha256(),
                 CoordinatorMembershipIntentCodec.registrationSha256(register.getRegistration())),
                 "different Coordinator immutable registration");
+        require(receipt.getLifecycle() == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED
+                && receipt.getRegistrationRevision() == receipt.getAppliedRevision()
+                && Long.compareUnsigned(receipt.getAppliedRevision(), original.getOriginalEnrollmentRevision()) > 0,
+                "Coordinator registration must commit after enrollment");
         if (!register.hasExpected()) {
             require(receipt.getFence().getGeneration() == 1 && receipt.getFence().getToken() == 1
-                    && receipt.getLifecycle() == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED,
-                    "initial Coordinator not Registered");
+                    && receipt.getMemberVersion() == 1, "initial Coordinator not Registered");
         } else {
             CoordinatorProcessFence prior = register.getExpected();
-            if (prior.getIdentity().equals(receipt.getFence().getIdentity())) {
-                require(receipt.getFence().equals(prior) && isLiveState(receipt.getLifecycle()),
-                        "same Coordinator refresh changed fence");
-            } else {
-                require(prior.getGeneration() != -1L && receipt.getFence().getGeneration() == prior.getGeneration() + 1
-                        && prior.getToken() < Long.MAX_VALUE && receipt.getFence().getToken() == prior.getToken() + 1
-                        && receipt.getLifecycle() == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED,
-                        "Coordinator replacement did not advance exact predecessor");
-            }
+            // The predecessor's member version also reflects renewals. Its exact
+            // successor is checked by the state machine against the persisted row.
+            require(receipt.getFence().getGeneration() == prior.getGeneration() + 1
+                    && receipt.getFence().getToken() == prior.getToken() + 1
+                    && receipt.getMemberVersion() > 1
+                    && Long.compareUnsigned(receipt.getMemberVersion(), receipt.getAppliedRevision()) <= 0,
+                    "Coordinator replacement did not advance exact predecessor");
         }
     }
 

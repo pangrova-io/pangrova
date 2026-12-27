@@ -27,10 +27,15 @@ import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Snapshot;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.Partition;
 import org.pangrova.protocol.meta.v1.CoordinatorMemberLifecycle;
+import org.pangrova.protocol.meta.v1.CoordinatorMembershipMutationRequest;
+import org.pangrova.protocol.meta.v1.CoordinatorMembershipOutcome;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipReceipt;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
+import org.pangrova.protocol.meta.v1.CoordinatorRegister;
 import org.pangrova.protocol.meta.v1.CoordinatorRegistration;
+import org.pangrova.protocol.meta.v1.CoordinatorRenew;
+import org.pangrova.protocol.meta.v1.CoordinatorRetire;
 import org.pangrova.protocol.meta.v1.GetWorkerRequest;
 import org.pangrova.protocol.meta.v1.GetWorkerResponse;
 import org.pangrova.protocol.meta.v1.ListWorkersRequest;
@@ -183,6 +188,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             var journalId = authority.issueForMappedEndpoint("query-journal", "localhost", loopback);
             var coordAId = authority.issueForMappedEndpoint("coord-a", "localhost", loopback);
             var coordBId = authority.issueForMappedEndpoint("coord-b", "localhost", loopback);
+            var successor = authority.issueForMappedEndpoint("coord-a-next", "localhost", loopback);
             var alphaId = authority.issueForMappedEndpoint("worker-alpha", "localhost", loopback);
             var betaId = authority.issueForMappedEndpoint("worker-beta", "localhost", loopback);
             var gammaId = authority.issueForMappedEndpoint("worker-gamma", "localhost", loopback);
@@ -827,8 +833,17 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             assertTrue(expiredMutation.getReceipt().hasRejected());
             assertEquals(WorkerMutationRejected.Reason.FENCED,
                     expiredMutation.getReceipt().getRejected().getReason());
-            // Drain A only after its final authenticated Worker observation.
-            tenantMembership.verifyDrain(coordAfter, coordRoute, sourceRoute, coordSessionA.expectedPrivatePeerFence());
+            // 10. Enroll a distinct TLS process only after A's final authenticated Worker observation.
+            var previous = coordSessionA.expectedPrivatePeerFence();
+            var replacement = coordinatorRegistration(previous.getIdentity().getCoordinatorId(), "inc-next");
+            var successorLeaf = HexFormat.of().parseHex(leafSha256Hex(successor.certificateChain()));
+            enroll(adminAfter.rootRecoveryAuthority(rootRoute, adminRev),
+                    actor(successorLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+                            replacement.getIdentity().getCoordinatorId(), replacement.getIdentity().getIncarnation(),
+                            null, coordScopes), "enroll-coord-a-next", deadline(10));
+            var next = client(clients, authority, successor, userPort, userLeafHex);
+            verifyCoordinatorReplacement(coordAfter, next, coordRoute, sourceRoute, previous, replacement,
+                    tenantMembership);
             restarted.stopGracefully();
         } finally {
             for (AutoCloseable resource : resources) {
@@ -906,15 +921,22 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         return session;
     }
 
-    private static CoordinatorMembershipSession readyCoordinator(MetaClient client, MetaRoute route,
-            String id, String incarnation) {
-        var registration = CoordinatorRegistration.newBuilder()
+    private static CoordinatorRegistration coordinatorRegistration(String id, String incarnation) {
+        return CoordinatorRegistration.newBuilder()
                 .setIdentity(CoordinatorProcessIdentity.newBuilder().setCoordinatorId(id)
                         .setIncarnation(incarnation))
                 .setHost(id + ".coordinator.example").setHttpPort(8080).build();
+    }
+
+    private static CoordinatorMembershipSession readyCoordinator(MetaClient client, MetaRoute route,
+            String id, String incarnation) {
+        var registration = coordinatorRegistration(id, incarnation);
         var session = client.coordinatorMembership(route, registration, Duration.ofSeconds(180));
-        var registered = session.register(Optional.empty(), deadline(10));
+        var registered = session.register(deadline(10));
         assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED, registered.getLifecycle());
+        var self = client.coordinatorMembershipClient(route, registration.getIdentity()).readEnrollment(deadline(10));
+        assertTrue(self.hasEnrollment());
+        assertEquals(registered.getFence(), self.getEnrollment().getMemberFence());
         var baseline = session.readCatalogBaseline(
                 new CoordinatorCatalogBaselineClient.Limits(128, 65_536, 128, 262_144), deadline(10));
         LiveManagedIcebergCatalog.requireBaseline(baseline);
@@ -922,6 +944,88 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY, ready.getLifecycle());
         assertTrue(session.readyLeaseLive());
         return session;
+    }
+
+    private static void verifyCoordinatorReplacement(MetaClient original, MetaClient successor, MetaRoute registry,
+            MetaRoute source, CoordinatorProcessFence previous, CoordinatorRegistration registration,
+            LiveTenantMembership tenants) {
+        var next = successor.coordinatorMembershipClient(registry, registration.getIdentity());
+        rejectLiveReplacement(next, registration, previous);
+        tenants.requirePersisted(original.sourceCatalogAuthority(source));
+        tenants.verifyDrain(original, registry, source, previous);
+        rejectLiveReplacement(next, registration, previous);
+
+        // Prepare a renewal under the old fence and send it only after replacement.
+        var prior = original.coordinatorMembershipClient(registry, previous.getIdentity());
+        var end = deadline(10);
+        var enrollment = prior.readEnrollment(end);
+        assertTrue(enrollment.hasEnrollment(), enrollment::toString);
+        assertEquals(previous, enrollment.getEnrollment().getMemberFence());
+        var renewal = membershipAction().setRenew(CoordinatorRenew.newBuilder()
+                .setExpected(previous).setLeaseMillis(180_000)).build();
+        var stale = prior.prepare(renewal, enrollment.getEnrollment(), end);
+        var retire = membershipAction().setRetire(CoordinatorRetire.newBuilder().setExpected(previous)).build();
+        var result = prior.mutate(prior.prepare(retire, enrollment.getEnrollment(), end));
+        assertTrue(result.hasReceipt(), result::toString);
+        CoordinatorMembershipReceipt retired = result.getReceipt();
+        assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, retired.getLifecycle());
+        assertEquals(previous, retired.getFence());
+
+        var predecessor = next.readEnrollment(deadline(10));
+        assertTrue(predecessor.hasEnrollment(), predecessor::toString);
+        assertEquals(previous, predecessor.getEnrollment().getMemberFence());
+        var session = successor.coordinatorMembership(registry, registration, Duration.ofSeconds(180));
+        var registered = session.register(deadline(10));
+        assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED, registered.getLifecycle());
+        assertEquals(registration.getIdentity(), registered.getFence().getIdentity());
+        assertEquals(previous.getGeneration() + 1, registered.getFence().getGeneration());
+        assertEquals(previous.getToken() + 1, registered.getFence().getToken());
+        assertEquals(retired.getMemberVersion() + 1, registered.getMemberVersion());
+        assertTrue(Long.compareUnsigned(registered.getAppliedRevision(), retired.getAppliedRevision()) > 0);
+        assertFalse(session.readyLeaseLive());
+
+        var rejected = prior.mutate(stale);
+        assertTrue(rejected.hasRejected(), rejected::toString);
+        assertEquals(CoordinatorMembershipOutcome.Rejection.FENCED, rejected.getRejected().getReason());
+        var displaced = prior.readEnrollment(deadline(10));
+        assertTrue(displaced.hasEnrollment(), displaced::toString);
+        assertEquals(registered.getFence(), displaced.getEnrollment().getMemberFence());
+        assertThrows(IllegalArgumentException.class,
+                () -> prior.prepare(renewal, displaced.getEnrollment(), deadline(10)));
+        var selected = next.readEnrollment(deadline(10));
+        assertTrue(selected.hasEnrollment(), selected::toString);
+        assertEquals(registered.getFence(), selected.getEnrollment().getMemberFence());
+        tenants.requireDenied(successor.sourceCatalogAuthority(source));
+
+        var baseline = session.readCatalogBaseline(
+                new CoordinatorCatalogBaselineClient.Limits(128, 65_536, 128, 262_144), deadline(10));
+        LiveManagedIcebergCatalog.requireBaseline(baseline);
+        var ready = session.markReady(baseline, deadline(10));
+        assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY, ready.getLifecycle());
+        assertEquals(registered.getFence(), ready.getFence());
+        assertTrue(session.readyLeaseLive());
+        tenants.requirePersisted(successor.sourceCatalogAuthority(source));
+        tenants.requireDenied(original.sourceCatalogAuthority(source));
+    }
+
+    private static void rejectLiveReplacement(CoordinatorMembershipClient candidate,
+            CoordinatorRegistration registration, CoordinatorProcessFence previous) {
+        var end = deadline(10);
+        var selected = candidate.readEnrollment(end);
+        assertTrue(selected.hasEnrollment(), selected::toString);
+        assertEquals(previous, selected.getEnrollment().getMemberFence());
+        var action = membershipAction().setRegister(CoordinatorRegister.newBuilder()
+                .setRegistration(registration).setLeaseMillis(180_000)).build();
+        var request = candidate.prepare(action, selected.getEnrollment(), end);
+        assertEquals(previous, request.getRegister().getExpected());
+        var result = candidate.mutate(request);
+        assertTrue(result.hasRejected(), result::toString);
+        assertEquals(CoordinatorMembershipOutcome.Rejection.INVALID_TRANSITION, result.getRejected().getReason());
+    }
+
+    private static CoordinatorMembershipMutationRequest.Builder membershipAction() {
+        return CoordinatorMembershipMutationRequest.newBuilder()
+                .setOperationId(ByteString.copyFromUtf8(UUID.randomUUID().toString()));
     }
 
     private static ListWorkersResponse listOnce(MetaClient client, MetaRoute route, Instant deadline) {

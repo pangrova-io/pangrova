@@ -205,6 +205,31 @@ async fn coordinator_read_case() {
         policy_publication.check(&at(caller_limit)),
         Err(ReadFailure::DeadlineExceeded)
     );
+    // The hard lease can expire without erasing the registration CAS.
+    // This read cannot make the same expired member eligible for catalog work.
+    let expired_deadline = || ReadDeadline::start(expiry, shift(expiry, 5)).unwrap();
+    let enrolled = crate::replica::coordinator::membership::read_enrollment(
+        &node,
+        registry.clone(),
+        f.certificate,
+        expired_deadline(),
+        Arc::new(at(expiry)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(enrolled.member_fence.as_ref(), Some(&f.coordinator));
+    assert!(matches!(
+        catalog::read_config_policy(
+            &node,
+            registry.clone(),
+            f.coordinator.clone(),
+            f.certificate,
+            expired_deadline(),
+            Arc::new(at(expiry)),
+        )
+        .await,
+        Err(ReadFailure::PermissionDenied)
+    ));
     require_final_lease(expiry, async |deadline, clock| {
         let result = route::resolve_scope(
             &node,

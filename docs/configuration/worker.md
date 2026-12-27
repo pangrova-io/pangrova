@@ -237,7 +237,10 @@ and `meta.client.worker.private-key` in every topology. Move any existing
 Worker credentials from the unqualified certificate and key settings to
 these two keys. In a combined configuration, keep the Coordinator credentials
 at `meta.client.certificate-chain` and `meta.client.private-key` and supply
-the [Coordinator's required SQL roles and journal storage](coordinator.md#meta-mode).
+`meta.client.coordinator.enrollment-ready-directory` along with the
+[Coordinator's SQL roles and journal storage](coordinator.md#meta-mode).
+Confirm the Coordinator and Worker enrollments separately using each
+process's own UUID and leaf digest.
 The Worker shares the endpoint, CA, server pin and initial route with the Coordinator.
 It requires a distinct leaf key pair from the Coordinator, AuthenticationIssuer
 and QueryJournalProvider. Copying a certificate to another path still fails

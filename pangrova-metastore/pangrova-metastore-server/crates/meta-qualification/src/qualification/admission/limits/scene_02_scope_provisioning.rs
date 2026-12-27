@@ -506,6 +506,15 @@
     let register_receipt = coord_receipt(register_reply);
     assert_eq!(register_receipt.lifecycle, 1);
     let fence1 = fence_from_wire(register_receipt.fence.as_ref().unwrap());
+    // A separate logical ID cannot observe coordinator-a through enrollment.
+    {
+        let isolated = read_enrollment(&mut coord_b, &coord_route, d30()).await;
+        assert_eq!(isolated.identity, coord_b_enrollment.identity);
+        assert!(matches!(
+            isolated.member,
+            Some(wire::current_coordinator_enrollment::Member::MemberAbsent(_))
+        ));
+    }
     let baseline_reply = coord_a
         .read_coordinator_catalog_baseline(wire::ReadCoordinatorCatalogBaselineRequest {
             registry_route: Some(wire_route(&coord_route)),
