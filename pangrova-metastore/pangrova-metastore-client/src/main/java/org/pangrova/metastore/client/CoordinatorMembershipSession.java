@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.concurrency.GuardedBy;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.CoordinatorBeginDrain;
@@ -39,21 +40,19 @@ public final class CoordinatorMembershipSession {
     private final CoordinatorRegistration registration;
     private final long leaseMillis;
     private final LongSupplier monotonicClock;
+    @GuardedBy("this")
     private CoordinatorMembershipMutationRequest pending;
     private long pendingLeaseStartNanos;
     private Instant pendingLeaseStartWall;
     private Instant pendingLeaseLatestWall;
-    private CoordinatorMembershipReceipt current;
+    // The peer check can read the last acknowledged immutable identity without waiting on an RPC.
+    private volatile CoordinatorMembershipReceipt current;
     private MetaCallDeadline leaseDeadline;
     private boolean terminal;
-    private final Object admissionMonitor = new Object();
-    // Expected own identity only. The actual private peer RPC independently reopens current root/registry authority.
-    private volatile CoordinatorProcessFence expectedPrivateFence;
-    private volatile Admission registeredAdmission;
-    private volatile Admission readyAdmission;
-    private boolean catalogReady;
-    private long localReadEpoch = 1;
+    private final AdmissionGate gate = new AdmissionGate();
+    @GuardedBy("this")
     private Optional<WorkerWatchPosition> catalogPosition = Optional.empty();
+    @GuardedBy("this")
     private WorkerReadCut catalogCut;
     private PendingCatalogInstall pendingCatalogInstall;
 
@@ -136,7 +135,7 @@ public final class CoordinatorMembershipSession {
         synchronized (this) {
             requireAvailable();
             requireLive();
-            epoch = invalidateLocalCatalog();
+            epoch = gate.invalidate();
             member = current;
         }
         return client.readCatalogBaseline(member, limits, deadline).boundToReadEpoch(epoch);
@@ -204,7 +203,7 @@ public final class CoordinatorMembershipSession {
                 && current.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY) {
             throw new IllegalStateException("Coordinator cannot install a new catalog baseline");
         }
-        if (installed.localReadEpoch() != readEpoch()) {
+        if (installed.localReadEpoch() != gate.epoch()) {
             throw new IllegalStateException("Superseded local baseline before Coordinator readiness");
         }
         installed.requireLive();
@@ -242,7 +241,7 @@ public final class CoordinatorMembershipSession {
             if (catalogCut == null || current.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY) {
                 throw new IllegalStateException("Exact complete local catalog baseline required");
             }
-            epoch = poll ? readEpoch() : invalidateLocalCatalog();
+            epoch = poll ? gate.epoch() : gate.invalidate();
             member = current;
             previous = catalogPosition;
             previousCut = catalogCut;
@@ -253,24 +252,19 @@ public final class CoordinatorMembershipSession {
             if (!poll) return result.boundToReadEpoch(epoch);
             // A renewal can hold the mutation monitor while it waits for an RPC.
             // Fence a changed interval first so that renewal cannot republish
-            // the old catalog. Never hold admissionMonitor while acquiring this.
+            // the old catalog. The gate never acquires the mutation monitor.
             boolean changed = !result.records().isEmpty();
-            long selectedEpoch = changed ? fenceChangedCatalog(epoch) : epoch;
+            long selectedEpoch = changed ? gate.fenceChanged(epoch) : epoch;
             synchronized (this) {
                 requireAvailable();
                 requireLive();
                 result.requireLive();
-                synchronized (admissionMonitor) {
-                    if (catalogCut != previousCut || selectedEpoch != localReadEpoch || (!changed && !catalogReady)) {
-                        throw new IllegalStateException("Superseded local catalog poll");
-                    }
-                    return result.boundToReadEpoch(selectedEpoch);
-                }
+                if (catalogCut != previousCut) throw new IllegalStateException("Superseded local catalog poll");
+                gate.requirePoll(selectedEpoch, changed);
+                return result.boundToReadEpoch(selectedEpoch);
             }
         } catch (RuntimeException failure) {
-            synchronized (admissionMonitor) {
-                if (poll && epoch == localReadEpoch) invalidateLocalCatalog();
-            }
+            if (poll) gate.invalidateIfCurrent(epoch);
             throw failure;
         }
     }
@@ -304,7 +298,7 @@ public final class CoordinatorMembershipSession {
         requireAvailable();
         requireLive();
         if (catalogCut == null || current.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY
-                || installed.localReadEpoch() != readEpoch()) {
+                || installed.localReadEpoch() != gate.epoch()) {
             throw new IllegalStateException("Exact current local invalidation installation required");
         }
         installed.requireLive();
@@ -326,43 +320,69 @@ public final class CoordinatorMembershipSession {
     }
 
     /** Close local catalog readiness immediately; never wait on the request serialization monitor. */
-    public void invalidateCatalogReadiness() { invalidateLocalCatalog(); }
+    public void invalidateCatalogReadiness() { gate.invalidate(); }
 
-    private long fenceChangedCatalog(long epoch) {
-        synchronized (admissionMonitor) {
-            if (!catalogReady || epoch != localReadEpoch) {
+    /**
+     * The mutation monitor owns the installed cut and serializes RPCs. This shorter monitor
+     * orders invalidation with publication, including when renewal has suspended both readers.
+     * It never enters the mutation monitor, consults the lease clock or performs I/O.
+     */
+    private static final class AdmissionGate {
+        private volatile Admission registered;
+        private volatile Admission ready;
+        @GuardedBy("this")
+        private boolean catalogReady;
+        @GuardedBy("this")
+        private long epoch = 1;
+
+        synchronized long epoch() {
+            return epoch;
+        }
+
+        synchronized long invalidate() {
+            ready = null;
+            catalogReady = false;
+            epoch = Math.incrementExact(epoch);
+            return epoch;
+        }
+
+        synchronized void invalidateIfCurrent(long expected) {
+            if (epoch == expected) invalidate();
+        }
+
+        synchronized long fenceChanged(long expected) {
+            requirePoll(expected, false);
+            return invalidate();
+        }
+
+        synchronized void requirePoll(long expected, boolean changed) {
+            if (epoch != expected || (!changed && !catalogReady)) {
                 throw new IllegalStateException("Superseded local catalog poll");
             }
-            return invalidateLocalCatalog();
         }
-    }
 
-    private long invalidateLocalCatalog() {
-        synchronized (admissionMonitor) {
-            readyAdmission = null;
-            catalogReady = false;
-            localReadEpoch = Math.incrementExact(localReadEpoch);
-            return localReadEpoch;
+        synchronized void suspendForRpc() {
+            ready = null;
+            registered = null;
         }
-    }
 
-    private long readEpoch() {
-        synchronized (admissionMonitor) {
-            return localReadEpoch;
+        synchronized boolean publish(Admission member, PendingCatalogInstall install, boolean liveInstall) {
+            if (member == null || member.lifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY) {
+                catalogReady = false;
+            } else if (install != null) {
+                catalogReady = liveInstall && install.epoch() == epoch
+                        && !Thread.currentThread().isInterrupted() && install.publication().publish();
+            }
+            registered = member;
+            ready = catalogReady ? member : null;
+            return catalogReady;
         }
     }
 
     private void requireCurrentInstall(long expectedEpoch, Runnable requireDeadline) {
         requireDeadline.run();
-        if (expectedEpoch != readEpoch()) {
+        if (expectedEpoch != gate.epoch()) {
             throw new IllegalStateException("Superseded local catalog installation");
-        }
-    }
-
-    private void suspendForRpc() {
-        synchronized (admissionMonitor) {
-            readyAdmission = null;
-            registeredAdmission = null;
         }
     }
 
@@ -380,8 +400,8 @@ public final class CoordinatorMembershipSession {
 
     /** Current hard Ready and the same still-installed local baseline. No network/long monitor. */
     public boolean readyLeaseLive() {
-        Admission observed = readyAdmission;
-        return observed != null && observed.live() && observed == readyAdmission;
+        Admission observed = gate.ready;
+        return observed != null && observed.live() && observed == gate.ready;
     }
 
     /**
@@ -480,11 +500,11 @@ public final class CoordinatorMembershipSession {
 
     /** The exact last acknowledged own identity for fresh private peer correlation, never authorization. */
     public CoordinatorProcessFence expectedPrivatePeerFence() {
-        var expected = expectedPrivateFence;
+        var expected = current;
         if (expected == null) {
             throw new IllegalStateException("No exact acknowledged Coordinator process for private peer verification");
         }
-        return expected;
+        return expected.getFence();
     }
 
     /** Only a currently Ready Coordinator with the installed original catalog may produce new query identity. */
@@ -505,7 +525,7 @@ public final class CoordinatorMembershipSession {
         Objects.requireNonNull(executions);
         Objects.requireNonNull(expected);
         Objects.requireNonNull(workflow);
-        Admission admitted = newQuery ? readyAdmission : registeredAdmission;
+        Admission admitted = newQuery ? gate.ready : gate.registered;
         requireSourceAdmission(admitted, newQuery, workflow);
         var identity = admitted.fence().getIdentity();
         if (!expected.ownerId().equals(identity.getCoordinatorId())
@@ -552,7 +572,7 @@ public final class CoordinatorMembershipSession {
         if (admitted == null || !admitted.live()
                 || admitted.lifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY
                         && (newQuery || admitted.lifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING)
-                || admitted != (newQuery ? readyAdmission : registeredAdmission)) {
+                || admitted != (newQuery ? gate.ready : gate.registered)) {
             throw new IllegalStateException("Current exact Coordinator hard admission unavailable");
         }
     }
@@ -575,8 +595,8 @@ public final class CoordinatorMembershipSession {
 
     /** A known live exact hard lease, not new SQL, task or singleton-control authority. */
     public boolean registeredLeaseLive() {
-        Admission observed = registeredAdmission;
-        return observed != null && observed.live() && observed == registeredAdmission;
+        Admission observed = gate.registered;
+        return observed != null && observed.live() && observed == gate.registered;
     }
 
     public synchronized boolean hasUnresolvedOperation() {
@@ -589,7 +609,7 @@ public final class CoordinatorMembershipSession {
 
     private CoordinatorMembershipReceipt enter(CoordinatorMembershipMutationRequest action, Instant deadline,
             Runnable beforeMutation, PendingCatalogInstall install) {
-        suspendForRpc();
+        gate.suspendForRpc();
         // One cap covers both the exact enrollment round trip and mutation. A catalog workflow
         // may materialize for longer outside this monitor, but cannot monopolize hard renewal here.
         long started = monotonicClock.getAsLong();
@@ -608,15 +628,8 @@ public final class CoordinatorMembershipSession {
         // A status read may have its own transport deadline, but it cannot restart this lease.
         long leaseStartNanos = monotonicClock.getAsLong();
         Instant leaseStartWall = Instant.now();
-        var response = client.mutate(original, workflow, () -> {
-            // Local validation and deadline checks can still fail before dispatch.
-            // Once the transport takes over, retain the original even on timeout.
-            pendingLeaseStartNanos = leaseStartNanos;
-            pendingLeaseStartWall = leaseStartWall;
-            pendingLeaseLatestWall = leaseStartWall;
-            pending = original;
-            pendingCatalogInstall = install;
-        });
+        var response = client.mutate(original, workflow,
+                () -> recordDispatch(original, install, leaseStartNanos, leaseStartWall));
         if (response.hasReceipt()) return accept(response.getReceipt());
         if (response.hasRejected()) {
             pending = null;
@@ -632,13 +645,11 @@ public final class CoordinatorMembershipSession {
             if (superseded && install != null) {
                 invalidateCatalogReadiness();
                 catalogCut = null;
-                synchronized (admissionMonitor) {
-                    publishAdmission();
-                }
+                gate.publish(currentAdmission(), null, false);
                 throw new IllegalStateException("Exact catalog proof superseded; fresh complete baseline required");
             }
             terminal = true;
-            expectedPrivateFence = null;
+            current = null;
             leaseDeadline = null;
             throw new IllegalStateException("Coordinator membership rejected: " + reason);
         }
@@ -648,6 +659,16 @@ public final class CoordinatorMembershipSession {
             case REASON_UNSPECIFIED, NO_QUORUM, UNAVAILABLE, STALE_ROUTE, PERMISSION_DENIED, DEADLINE_EXCEEDED,
                     CAPACITY, UNRECOGNIZED -> new MissingAcknowledgement();
         };
+    }
+
+    // Freeze only after the last local dispatch check. The caller still serializes this exact RPC.
+    private synchronized void recordDispatch(CoordinatorMembershipMutationRequest original,
+            PendingCatalogInstall install, long leaseStartNanos, Instant leaseStartWall) {
+        pendingLeaseStartNanos = leaseStartNanos;
+        pendingLeaseStartWall = leaseStartWall;
+        pendingLeaseLatestWall = leaseStartWall;
+        pending = original;
+        pendingCatalogInstall = install;
     }
 
     private static Instant capHardDeadline(Instant requested, MetaCallDeadline currentLease) {
@@ -713,42 +734,32 @@ public final class CoordinatorMembershipSession {
             leaseDeadline = originalLease(expiry);
         }
         var install = pendingCatalogInstall;
+        terminal = receipt.getLifecycle() == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED;
+        current = terminal ? null : receipt;
+        if (terminal) leaseDeadline = null;
+        var original = pending;
+        pending = null;
+        pendingCatalogInstall = null;
         // The deadline has its own monitor. Sample it before the short admission section.
-        boolean liveInstall = install != null && leaseDeadline != null
-                && new Admission(leaseDeadline, receipt.getFence(), receipt.getLifecycle()).live();
-        synchronized (admissionMonitor) {
-            if (install != null) {
-                catalogReady = liveInstall && install.epoch() == localReadEpoch
-                        && receipt.getLifecycle() == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY
-                        && !Thread.currentThread().isInterrupted() && install.publication().publish();
-                catalogCut = catalogReady ? install.cut() : null;
-                pendingCatalogInstall = null;
-                if (pending.getActionCase() == CoordinatorMembershipMutationRequest.ActionCase.MARK_READY) {
-                    var baseline = pending.getMarkReady().getBaseline();
-                    catalogPosition = baseline.hasNewest() ? Optional.of(baseline.getNewest()) : Optional.empty();
-                } else {
-                    var progress = pending.getCommitInvalidation().getProgress();
-                    catalogPosition = progress.hasTo() ? Optional.of(progress.getTo()) : Optional.empty();
-                }
+        var member = currentAdmission();
+        boolean liveInstall = install != null && member != null && member.live();
+        boolean installed = gate.publish(member, install, liveInstall);
+        if (install != null) {
+            catalogCut = installed ? install.cut() : null;
+            if (original.hasMarkReady()) {
+                var baseline = original.getMarkReady().getBaseline();
+                catalogPosition = baseline.hasNewest() ? Optional.of(baseline.getNewest()) : Optional.empty();
+            } else {
+                var progress = original.getCommitInvalidation().getProgress();
+                catalogPosition = progress.hasTo() ? Optional.of(progress.getTo()) : Optional.empty();
             }
-            current = receipt;
-            pending = null;
-            terminal = receipt.getLifecycle() == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED;
-            expectedPrivateFence = terminal ? null : receipt.getFence();
-            if (terminal) leaseDeadline = null;
-            if (receipt.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY) catalogReady = false;
-            publishAdmission();
         }
         return receipt;
     }
 
-    /** Caller holds only the short admission monitor (and the existing mutation serialization monitor). */
-    private void publishAdmission() {
-        registeredAdmission = terminal || pending != null || current == null || leaseDeadline == null
+    private Admission currentAdmission() {
+        return current == null || leaseDeadline == null
                 ? null : new Admission(leaseDeadline, current.getFence(), current.getLifecycle());
-        readyAdmission = catalogReady && current != null
-                && current.getLifecycle() == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY
-                ? registeredAdmission : null;
     }
 
     private static CoordinatorMembershipMutationRequest.Builder base() {

@@ -294,6 +294,12 @@ admission, keeps the hard lease alive while physical tasks drain, then
 unregisters the exact incarnation. If enrollment or TLS verification fails,
 the Worker fails startup without attempting HTTP registration.
 
+If a membership receipt is missing or contradicts the previous grant, the
+Worker stops admitting tasks and checks the original operation on the same
+channel. Renewal preserves the current lifecycle and cannot shorten the
+lease. Marking the Worker ready, starting drain or unregistering preserves
+the expiry. Only registration, replacement and renewal can grant a new lease.
+
 Meta mode does not start the legacy HTTP heartbeat sender. In its place,
 `WorkerHeartbeatBootstrap` schedules one bounded soft telemetry sender at
 `worker.heartbeat-interval` on the same selected mTLS channel while the exact

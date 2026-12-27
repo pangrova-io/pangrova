@@ -1,6 +1,7 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.common.concurrency.GuardedBy;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.BeginWorkerDrain;
@@ -30,16 +31,19 @@ public final class WorkerMembershipSession {
     private final MetaRoute route;
     private final WorkerRegistration registration;
     private final long leaseMillis;
+    @GuardedBy("this")
     private WorkerMutationRequest pending;
     private Instant pendingStartWall;
     private Instant pendingLatestWall;
     private long pendingStartNanos;
     private boolean pendingClockFailed;
     private WorkerLease current;
-    private Optional<String> admittedPool = Optional.empty();
+    private RegistrationEvidence admittedRegistration;
     private MetaCallDeadline leaseDeadline;
     private boolean terminal;
     // Task admission never waits on the membership RPC monitor.
+
+    private record RegistrationEvidence(Instant registeredAt, ByteString payloadSha256, Optional<String> pool) {}
 
     private record LiveMember(WorkerLease lease, MetaCallDeadline deadline) {}
 
@@ -168,18 +172,19 @@ public final class WorkerMembershipSession {
         Instant startWall = Instant.now();
         long startNanos = System.nanoTime();
         var original = client.prepareWorkerMutation(route, request.build());
-        var response = client.mutateWorker(route, original, () -> {
-            // A local rejection cannot invalidate an existing live lease. Once dispatched,
-            // only this original may resolve the outcome, using its initial clock sample.
-            admission = null;
-            pendingStartWall = startWall;
-            pendingLatestWall = startWall;
-            pendingStartNanos = startNanos;
-            pendingClockFailed = false;
-            pending = original;
-        });
+        var response = client.mutateWorker(route, original, () -> recordDispatch(original, startWall, startNanos));
         if (!response.hasReceipt()) throw new IllegalStateException("Worker operation outcome is unknown");
         return accept(response.getReceipt());
+    }
+
+    // MetaUnaryInvoker calls this synchronously after the final local checks and before transport handoff.
+    private synchronized void recordDispatch(WorkerMutationRequest original, Instant startWall, long startNanos) {
+        admission = null;
+        pendingStartWall = startWall;
+        pendingLatestWall = startWall;
+        pendingStartNanos = startNanos;
+        pendingClockFailed = false;
+        pending = original;
     }
 
     private WorkerLease accept(WorkerMutationReceipt receipt) {
@@ -198,25 +203,35 @@ public final class WorkerMembershipSession {
             pending = null;
             throw new IllegalStateException("Worker membership operation not admitted: " + receipt.getOutcomeCase());
         }
-        var next = receipt.getMember().getLease();
-        var nextPool = WorkerRegistryIntentCodec.qualifiedPool(receipt.getMember().hasQualifiedWorkerPoolId(),
-                receipt.getMember().getQualifiedWorkerPoolId());
+        var member = receipt.getMember();
+        var next = member.getLease();
+        var evidence = new RegistrationEvidence(MetaWireCodec.decodeInstant(member.getRegisteredAt()),
+                member.getRegistrationPayloadSha256(),
+                WorkerRegistryIntentCodec.qualifiedPool(member.hasQualifiedWorkerPoolId(),
+                        member.getQualifiedWorkerPoolId()));
         if (!next.getFence().getIdentity().equals(registration.getIdentity())
                 || current != null && (!next.getFence().equals(current.getFence())
                 || Long.compareUnsigned(next.getRevision(), current.getRevision()) <= 0
-                || !nextPool.equals(admittedPool)
+                || !evidence.equals(admittedRegistration)
                 || next.getRegistrationRevision() != current.getRegistrationRevision()
                 || !next.getRegistrationRecordSha256().equals(current.getRegistrationRecordSha256()))) {
             // A contradictory positive is not a confirmed rejection. Admission
             // stays closed and only this pending operation may be resolved.
             throw new IllegalStateException("Worker receipt has foreign or nonprogressing process fence");
         }
+        Instant expiry = MetaWireCodec.decodeInstant(next.getCommittedExpiresAt());
+        Instant previous = current == null ? null : MetaWireCodec.decodeInstant(current.getCommittedExpiresAt());
+        // Only renewal can advance expiry. Renewal itself cannot make a registered or draining process Ready.
+        if (previous != null && (entered.hasRenew()
+                ? next.getLifecycle() != current.getLifecycle() || expiry.isBefore(previous)
+                : !expiry.equals(previous))) {
+            throw new IllegalStateException("Worker receipt contradicts the original lifecycle or lease");
+        }
         // A recovered historic positive never extends a previous same expiry.
         samplePendingClock();
-        Instant expiry = MetaWireCodec.decodeInstant(next.getCommittedExpiresAt());
         if (pendingClockFailed) {
             leaseDeadline = null;
-        } else if (current == null || !next.getCommittedExpiresAt().equals(current.getCommittedExpiresAt())) {
+        } else if (!expiry.equals(previous)) {
             leaseDeadline = null;
             try {
                 leaseDeadline = MetaCallDeadline.fromOriginalSample(expiry, Duration.ofMillis(leaseMillis),
@@ -226,7 +241,7 @@ public final class WorkerMembershipSession {
             }
         }
         current = next;
-        admittedPool = nextPool;
+        admittedRegistration = evidence;
         pending = null;
         terminal = current.getLifecycle() == WorkerLifecycle.WORKER_RETIRED;
         if (!terminal && (current.getLifecycle() == WorkerLifecycle.WORKER_READY

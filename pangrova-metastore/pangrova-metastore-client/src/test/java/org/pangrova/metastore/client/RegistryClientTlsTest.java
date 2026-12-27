@@ -974,6 +974,97 @@ final class RegistryClientTlsTest {
         }
     }
 
+    @Test void lostRenewalCannotUndoDrainOrShortenTheOriginalLease() throws Exception {
+        try (var f = new Fixture()) {
+            var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofSeconds(30));
+            session.register(Optional.empty(), Instant.now().plusSeconds(4));
+            var ready = session.markReady(Instant.now().plusSeconds(4));
+            var drained = session.beginDrain(Instant.now().plusSeconds(4));
+            f.service.loseAck = true;
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
+                    () -> session.renew(Instant.now().plusSeconds(4))).getStatus().getCode());
+            var renewal = f.service.memberLease;
+            assertContradictoryLease(f.service, session, drained,
+                    renewal.toBuilder().setLifecycle(WorkerLifecycle.WORKER_READY).build());
+            var previousExpiry = MetaWireCodec.decodeInstant(drained.getCommittedExpiresAt());
+            assertContradictoryLease(f.service, session, drained,
+                    renewal.toBuilder().setCommittedExpiresAt(at(previousExpiry.minusMillis(1))).build());
+            assertEquals(renewal, session.resolvePending(Instant.now().plusSeconds(4)).orElseThrow());
+            assertFalse(session.unresolved());
+            assertFalse(session.admissionOpen());
+            assertEquals(renewal, session.existingMembership(ready).orElseThrow());
+            assertEquals(4, f.service.mutations.get());
+            assertEquals(3, f.service.resolutions.get());
+        }
+    }
+
+    @Test void markingReadyCannotGrantANewLeaseThroughResolution() throws Exception {
+        try (var f = new Fixture()) {
+            var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofSeconds(30));
+            var registered = session.register(Optional.empty(), Instant.now().plusSeconds(4));
+            f.service.loseAck = true;
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
+                    () -> session.markReady(Instant.now().plusSeconds(4))).getStatus().getCode());
+            var expiry = MetaWireCodec.decodeInstant(registered.getCommittedExpiresAt());
+            var ready = f.service.memberLease;
+            assertContradictoryLease(f.service, session, registered,
+                    ready.toBuilder().setCommittedExpiresAt(at(expiry.plusSeconds(1))).build());
+            assertEquals(ready, session.resolvePending(Instant.now().plusSeconds(4)).orElseThrow());
+            assertEquals(ready, session.admissionReadyLease().orElseThrow());
+            assertEquals(2, f.service.mutations.get());
+            assertEquals(2, f.service.resolutions.get());
+        }
+    }
+
+    private static void assertContradictoryLease(FixtureService service, WorkerMembershipSession session,
+            WorkerLease previous, WorkerLease contradictory) {
+        var original = service.receipts.values().stream()
+                .filter(receipt -> receipt.getMember().getLease().equals(service.memberLease))
+                .findFirst().orElseThrow();
+        var operation = original.getOperationId();
+        var changed = original.toBuilder().setMember(original.getMember().toBuilder().setLease(contradictory)).build();
+        assertTrue(service.receipts.replace(operation, original, changed));
+        assertThrows(IllegalStateException.class, () -> session.resolvePending(Instant.now().plusSeconds(4)));
+        assertEquals(previous, session.current().orElseThrow());
+        assertTrue(session.unresolved());
+        assertFalse(session.terminal());
+        assertFalse(session.admissionOpen());
+        assertThrows(IllegalStateException.class, () -> session.renew(Instant.now().plusSeconds(4)));
+        assertTrue(service.receipts.replace(operation, changed, original));
+    }
+
+    @Test void renewalMustKeepTheRegisteredInstantAndPayloadOfTheOriginalProcess() throws Exception {
+        try (var f = new Fixture()) {
+            var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofSeconds(30));
+            session.register(Optional.empty(), Instant.now().plusSeconds(4));
+            var ready = session.markReady(Instant.now().plusSeconds(4));
+            f.service.loseAck = true;
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
+                    () -> session.renew(Instant.now().plusSeconds(4))).getStatus().getCode());
+            var saved = f.service.receipts.values().stream()
+                    .filter(receipt -> receipt.getMember().getLease().equals(f.service.memberLease))
+                    .findFirst().orElseThrow();
+            var member = saved.getMember();
+            var changedTime = at(MetaWireCodec.decodeInstant(member.getRegisteredAt()).minusMillis(1));
+            var changedPayload = WorkerRegistryIntentCodec.sha256(
+                    WorkerRegistryIntentCodec.registrationPayload(registration("b", 3)));
+            for (var changed : List.of(member.toBuilder().setRegisteredAt(changedTime).build(),
+                    member.toBuilder().setRegistrationPayloadSha256(changedPayload).build())) {
+                var inconsistent = saved.toBuilder().setMember(changed).build();
+                assertTrue(f.service.receipts.replace(saved.getOperationId(), saved, inconsistent));
+                assertThrows(IllegalStateException.class, () -> session.resolvePending(Instant.now().plusSeconds(4)));
+                assertTrue(session.unresolved());
+                assertFalse(session.admissionOpen());
+                assertEquals(ready, session.current().orElseThrow());
+                assertTrue(f.service.receipts.replace(saved.getOperationId(), inconsistent, saved));
+            }
+            var original = session.resolvePending(Instant.now().plusSeconds(4)).orElseThrow();
+            assertEquals(original, session.admissionReadyLease().orElseThrow());
+            assertEquals(3, f.service.mutations.get());
+            assertEquals(3, f.service.resolutions.get());
+        }
+    }
+
     @Test void cancelledWorkerRegistrationDoesNotRequireResolution() throws Exception {
         try (var f = new Fixture(); var context = Context.current().withCancellation()) {
             var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofSeconds(30));

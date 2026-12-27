@@ -667,6 +667,7 @@ final class CoordinatorMembershipClientTlsTest {
             var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
             session.markReady(session.readCatalogBaseline(limits, deadline()), deadline());
             assertTrue(session.readyLeaseLive());
+            var fence = session.expectedPrivatePeerFence();
             fixture.service.blockRenew = new java.util.concurrent.CountDownLatch(1);
             fixture.service.renewEntered = new java.util.concurrent.CountDownLatch(1);
             var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
@@ -674,6 +675,7 @@ final class CoordinatorMembershipClientTlsTest {
                 var renewal = executor.submit(() -> session.renew(deadline()));
                 assertTrue(fixture.service.renewEntered.await(5, TimeUnit.SECONDS));
                 org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(Duration.ofMillis(300), () -> {
+                    assertEquals(fence, session.expectedPrivatePeerFence());
                     assertFalse(session.readyLeaseLive());
                     assertFalse(session.registeredLeaseLive());
                     session.invalidateCatalogReadiness();
@@ -690,6 +692,35 @@ final class CoordinatorMembershipClientTlsTest {
                 executor.shutdownNow();
                 assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
             }
+        }
+    }
+
+    @Test
+    void lostRenewalKeepsOnlyThePeerIdentityAcrossCatalogInvalidation() throws Exception {
+        try (var fixture = new Fixture()) {
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            var fence = session.register(Optional.empty(), deadline()).getFence();
+            var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
+            session.markReady(session.readCatalogBaseline(limits, deadline()), deadline());
+            fixture.service.lostAck = true;
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
+                    () -> session.renew(deadline())).getStatus().getCode());
+            assertTrue(session.hasUnresolvedOperation());
+            assertEquals(fence, session.expectedPrivatePeerFence());
+            assertFalse(session.readyLeaseLive());
+            assertFalse(session.registeredLeaseLive());
+            session.invalidateCatalogReadiness();
+            assertEquals(fixture.service.current, session.maintainLease().orElseThrow());
+            assertFalse(session.hasUnresolvedOperation());
+            assertEquals(fence, session.expectedPrivatePeerFence());
+            assertTrue(session.registeredLeaseLive());
+            assertFalse(session.readyLeaseLive());
+            assertEquals(3, fixture.service.mutations);
+            assertEquals(1, fixture.service.statusCalls);
+            session.beginDrain(deadline());
+            assertEquals(fence, session.expectedPrivatePeerFence());
+            session.retire(deadline());
+            assertThrows(IllegalStateException.class, session::expectedPrivatePeerFence);
         }
     }
 
