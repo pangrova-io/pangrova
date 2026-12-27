@@ -547,7 +547,7 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
                     _ => None,
                 })
                 .unwrap();
-            tenant.max_concurrent_queries = limit;
+            tenant.query_limits.max_concurrent_queries = limit;
             rebuild_source_roster(&mut policy, &mut page);
         }
         // The old 16 MiB fixture rejected the very first real source provision.

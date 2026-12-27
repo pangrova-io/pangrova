@@ -161,7 +161,7 @@ pub(super) async fn read(
                     service.clock.clone(),
                 )
                 .await?;
-            let (tenant, max_concurrent_queries) = v.value.active.unzip();
+            let (tenant, limits) = v.value.active.unzip();
             let observation = wire::SourceTenantMembershipObservation {
                 route: Some(wire_route(v.route)),
                 applied: Some(crate::codec::wire_log(v.applied)),
@@ -170,7 +170,10 @@ pub(super) async fn read(
                 authorization_revision: v.value.authorization_revision,
                 principal: w.principal,
                 tenant,
-                max_concurrent_queries,
+                max_concurrent_queries: limits.map(|l| l.max_concurrent_queries),
+                max_queued_queries: limits.map(|l| l.max_queued_queries),
+                max_daily_query_count: limits.map(|l| l.max_daily_query_count),
+                max_daily_scan_bytes: limits.map(|l| l.max_daily_scan_bytes),
             };
             return publish(service, R::Membership(observation), v.publication);
         }

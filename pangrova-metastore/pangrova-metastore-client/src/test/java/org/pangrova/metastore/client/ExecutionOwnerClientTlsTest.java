@@ -129,6 +129,7 @@ final class ExecutionOwnerClientTlsTest {
         for (String id : List.of("", " tenant", "tenant\u00a0", "\u2007tenant", "tenant\u202f",
                 "x\ny", "x" + Character.MIN_HIGH_SURROGATE,
                 "x".repeat(129), "租".repeat(43))) {
+            assertThrows(IllegalArgumentException.class, () -> ExecutionOwnerClient.requireTenantId(id));
             assertThrows(IllegalArgumentException.class, () -> ExecutionOwnerIntentCodec.digest(request.clone()
                     .setAcquireFresh(acquire.clone().setTenantPermit(permit.clone().setTenantId(id))).build()));
         }
@@ -137,7 +138,9 @@ final class ExecutionOwnerClientTlsTest {
             assertThrows(IllegalArgumentException.class, () -> ExecutionOwnerIntentCodec.digest(request.clone()
                     .setAcquireFresh(acquire.clone().setTenantPermit(invalid)).build()));
         }
+        assertThrows(IllegalArgumentException.class, () -> ExecutionOwnerClient.requireTenantId(null));
         permit.setTenantId("租".repeat(42) + "xx").setMaxConcurrentQueries(Integer.MAX_VALUE);
+        ExecutionOwnerClient.requireTenantId(permit.getTenantId());
         assertEquals(32, ExecutionOwnerIntentCodec.digest(
                 request.setAcquireFresh(acquire.setTenantPermit(permit)).build()).size());
     }

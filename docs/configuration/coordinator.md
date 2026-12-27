@@ -47,8 +47,11 @@ query-serving Coordinators, with independent persistent process directories.
 In Meta mode the Rust service owns session state, tenant reservations and
 the acceptance and terminal events of authenticated HTTP queries, with
 or without an explicit SQL session.
-Provision a single membership for each SQL session user in the signed
-Meta tenant roster. Every `/v1/sql-sessions` request checks this roster.
+Provision a single active membership for each query and SQL session user
+in the signed Meta tenant roster. Query admission and each
+`/v1/sql-sessions` request resolve the authenticated principal through
+this roster. Generate a new signed roster and scope policy with all
+[four tenant limits](../architecture/metadata.md) before deployment.
 If the authenticator supplies a `tenant_id` identity attribute, it must
 match the selected tenant. The built-in OAuth2 and LDAP authenticators
 do not populate this attribute. The lookup uses the Ready Coordinator's
@@ -204,7 +207,7 @@ operator-provisioned enrolled Coordinator identity and catalog baseline on the
 selected MetaServer. The legacy JDBC SQL session store is not used in Meta mode:
 the Coordinator installs `MetaSqlSessionStore` as the sole SQL session authority
 for `/v1/sql-sessions` and requires authenticated tenancy, an active tenant
-resolver and quota owner, durable statement ownership and a durable query journal
+membership in Meta, durable statement ownership and a durable query journal
 owner. Explicit Meta mode also always requires the dedicated AuthenticationIssuer
 TLS channel (`meta.client.authentication-issuer.certificate-chain` and
 `meta.client.authentication-issuer.private-key`), the dedicated
@@ -219,6 +222,11 @@ For a tenant-limited query the Coordinator first requests a new execution
 grant with the resolved tenant and its concurrency ceiling. The selected
 tenant must be active. Meta applies the lower of the requested limit and
 the signed tenant limit. Zero in the signed policy prevents new grants.
+The Coordinator checks its local concurrency and queue counts before
+a new execution. A zero queue, daily query or daily scan limit also
+prevents a new execution. These limits leave SQL session management
+available to an active member. Positive daily limits do not provide
+daily usage accounting. The queue check covers this Coordinator only.
 An owner losing its lease does not release a slot. The original grant or
 its fenced successor must retire after the work has drained.
 

@@ -32,9 +32,9 @@ final class SourceBootstrapCodecTest {
     void rustManagedCatalogMatchesCompleteRosterAndRequiresTheQualifiedProvider() throws IOException {
         var rows = LiveManagedIcebergCatalog.rows();
         var summary = SourceBootstrapCodec.rosterSummary(rows);
-        assertEquals("8383522fbef8dac9bf565745350a85b32e17bee92f73799dece0b5dde3c2fb86", hex(summary.hash()));
+        assertEquals("aa5b8ed7e66ef4b9e0f08e31f081aabb327ce4aea786194f204525e3181c748f", hex(summary.hash()));
         assertEquals(9, summary.records());
-        assertEquals(2172, summary.bytes());
+        assertEquals(2192, summary.bytes());
         assertEquals(87, summary.maxKeyBytes());
         assertEquals(494, summary.maxValueBytes());
         var wrongPrefix = policy(rows, fill(13));
@@ -121,7 +121,7 @@ final class SourceBootstrapCodecTest {
                 new SourceBootstrapCodec.LogId(1, 0, 9), new SourceBootstrapCodec.LogId(1, 0, 1), input);
         var manifest = new SourceBootstrapCodec.ManifestRef(1, input, "private/source.pb", "v1", 1, input);
         var authority = new SourceBootstrapCodec.InitialAuthority(
-                manifest, input, input, 3, 435, 1, 87, 91, 16, 65536, 1);
+                manifest, input, input, 3, 455, 1, 87, 96, 16, 65536, 1);
         var frame = new SourceBootstrapCodec.FramePolicy(1, input, "private/frame", 15);
         var config = new SourceBootstrapCodec.CatalogConfigPolicy(1, input, "private/config");
         var policy = new SourceBootstrapCodec.SourcePolicy(64, 1048576, 128, 64, 262144, frame, config,
@@ -148,15 +148,27 @@ final class SourceBootstrapCodecTest {
 
     @Test
     void signedTenantLimitIsRequiredAndBoundedEvenForChecksummedRows() throws GeneralSecurityException {
-        var zero = SourceBootstrapCodec.aclTenant("tenant-a", true, List.of(), List.of(), 0);
-        var maximum = SourceBootstrapCodec.aclTenant("tenant-a", true, List.of(), List.of(), Integer.MAX_VALUE);
+        var zero = SourceBootstrapCodec.aclTenant("tenant-a", true, List.of(), List.of(),
+                        new TenantQueryLimits(0, 0, 0, 0));
+        var maximum = SourceBootstrapCodec.aclTenant("tenant-a", true, List.of(), List.of(),
+                        new TenantQueryLimits(Integer.MAX_VALUE, Integer.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE));
         assertArrayEquals(zero.relativeKey(), maximum.relativeKey());
         var first = SourceBootstrapCodec.rosterSummary(List.of(zero));
         var last = SourceBootstrapCodec.rosterSummary(List.of(maximum));
         assertFalse(Arrays.equals(first.hash(), last.hash()));
         assertThrows(IllegalArgumentException.class,
-                () -> SourceBootstrapCodec.aclTenant("tenant-a", true, List.of(), List.of(), -1));
-        reject(changed(zero, zero.value().length - 32 - Integer.BYTES, 0x80));
+                () -> SourceBootstrapCodec.aclTenant("tenant-a", true, List.of(), List.of(),
+                        new TenantQueryLimits(-1, 0, 0, 0)));
+        int start = zero.value().length - 32 - 24;
+        for (int offset : List.of(0, 4, 8, 16)) {
+            reject(changed(zero, start + offset, 0x80));
+        }
+        assertThrows(IllegalArgumentException.class, () -> new TenantQueryLimits(1, -1, 0, 0));
+        assertThrows(IllegalArgumentException.class, () -> new TenantQueryLimits(1, 1, -1, 0));
+        assertThrows(IllegalArgumentException.class, () -> new TenantQueryLimits(1, 1, 1, -1));
+        byte[] onlyConcurrent = HexFormat.of().parseHex(
+                "00270000000000000000010000000000000000010000001401000874656e616e742d61010000000000000020752e9de1d0932b0ca4b0d4b755f4d087f73bc2afe7883454664923ba3cf4b878");
+        reject(new Row(zero.relativeKey(), onlyConcurrent, zero.cellTag(), false));
         byte[] missingLimit = HexFormat.of().parseHex(
                 "00270000000000000000010000000000000000010000001001000874656e616e742d6101000000006c70503c3c0cf9fcfeb7fd08d041117650a7d32c91de3f841be4e9ae56f6e573");
         reject(new Row(zero.relativeKey(), missingLimit, zero.cellTag(), false));
@@ -165,22 +177,33 @@ final class SourceBootstrapCodecTest {
     @Test
     void tenantNameListsUseStrictUtf8OrderBeforeTheLimit() {
         var allowed = List.of("\ue000", "\ud800\udc00");
-        var row = SourceBootstrapCodec.aclTenant("tenant-a", true, allowed, List.of("raw"), 1);
+        var row = SourceBootstrapCodec.aclTenant("tenant-a", true, allowed, List.of("raw"),
+                        new TenantQueryLimits(1, 0, 0, 0));
         assertEquals(1, SourceBootstrapCodec.rosterSummary(List.of(row)).records());
         assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.aclTenant(
-                "tenant-a", true, List.of("lake", "lake"), List.of(), 0));
+                "tenant-a", true, List.of("lake", "lake"), List.of(),
+                        new TenantQueryLimits(0, 0, 0, 0)));
     }
 
     @Test
-    void tenantQueryLimitConsumesFourBytesOfTheAclPayloadBudget() {
+    void tenantQueryLimitsConsumeTwentyFourBytesOfTheAclPayloadBudget() {
         int maximumPayload = 1024 * 1024;
         int envelope = 56;
-        var empty = SourceBootstrapCodec.aclTenant("tenant-a", true, List.of(), List.of(), 0);
+        var empty = SourceBootstrapCodec.aclTenant("tenant-a", true, List.of(), List.of(),
+                        new TenantQueryLimits(0, 0, 0, 0));
         int room = maximumPayload - (empty.value().length - envelope);
-        var full = SourceBootstrapCodec.aclTenant("tenant-a", true, catalogs(room), List.of(), 1);
+        var full = SourceBootstrapCodec.aclTenant("tenant-a", true, catalogs(room), List.of(),
+                        new TenantQueryLimits(1, 0, 0, 0));
         assertEquals(maximumPayload + envelope, SourceBootstrapCodec.rosterSummary(List.of(full)).maxValueBytes());
         assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.aclTenant(
-                "tenant-a", true, catalogs(room + 1), List.of(), 1));
+                "tenant-a", true, catalogs(room + 1), List.of(),
+                        new TenantQueryLimits(1, 0, 0, 0)));
+    }
+
+    @Test
+    void emptyTenantSubsetRemainsCommittedByTheOriginalRoster() {
+        var summary = SourceBootstrapCodec.rosterSummary(List.of(SourceBootstrapCodec.aclAuthorizationRevision(1)));
+        assertEquals("1565ebf55e5681066060a203977d05b26b23df139cce569140ee3ab7c826396e", hex(summary.hash()));
     }
 
     @Test
@@ -193,21 +216,22 @@ final class SourceBootstrapCodecTest {
                 new SourceBootstrapCodec.LogId(1, 0, 9), new SourceBootstrapCodec.LogId(1, 0, 1), fill(10));
         List<SourceBootstrapCodec.Row> rows = List.of(
                 SourceBootstrapCodec.aclAuthorizationRevision(1),
-                SourceBootstrapCodec.aclTenant("tenant-a", true, List.of(), List.of(), 32),
+                SourceBootstrapCodec.aclTenant("tenant-a", true, List.of(), List.of(),
+                        new TenantQueryLimits(32, 64, 10_000, 1L << 40)),
                 SourceBootstrapCodec.sessionTenantRoster("tenant-a"));
         var summary = SourceBootstrapCodec.rosterSummary(rows);
-        assertEquals("213b6edc7e86265ffd3b3c020ed5cbcfea82d4ce079cc42c5d7ddd7749af35ff", hex(summary.hash()));
+        assertEquals("04b2f5bead25e7dce84ebff9e9570d092a03ab67bee47f020f77190df5d1c6bd", hex(summary.hash()));
         assertEquals(3, summary.records());
-        assertEquals(435, summary.bytes());
+        assertEquals(455, summary.bytes());
         assertEquals(87, summary.maxKeyBytes());
-        assertEquals(91, summary.maxValueBytes());
+        assertEquals(96, summary.maxValueBytes());
         var sortedKeys = new String[]{
                 "0100000000000000011e01002573797374656d2f73656375726974792d736f757263652d7075626c69636174696f6e2f7631000106",
                 "0100000000000000011e01002573797374656d2f73656375726974792d736f757263652d7075626c69636174696f6e2f7631000b01000874656e616e742d61",
                 "0100000000000000012401002573797374656d2f73656375726974792d736f757263652d7075626c69636174696f6e2f7631000104002084bbc17b03085be7e4c04321563a9ebf38430770cde2ad802d402fce766722d7"};
         var sortedRaw = new String[]{
                 "002700000000000000000100000000000000000100000009060000000000000001f4192ffb4842b5f9d24e0c82c0bbc2602cfcb91211921bf70694a0200f74ed3f",
-                "00270000000000000000010000000000000000010000001401000874656e616e742d61010000000000000020752e9de1d0932b0ca4b0d4b755f4d087f73bc2afe7883454664923ba3cf4b878",
+                "00270000000000000000010000000000000000010000002801000874656e616e742d610100000000000000200000004000000000000027100000010000000000c06d6dae2a64a1fbe47468e59ab3be25792e268464eac556180d4e9cea573d90",
                 "002e000000000000000001000000000000000001000000230484bbc17b03085be7e4c04321563a9ebf38430770cde2ad802d402fce766722d70000811c0fd7a366e5fd18bab542d88c9ac190e15d199f0c885a3d8cf6e0ea275a39"};
         for (int i = 0; i < 3; i++) {
             assertEquals(sortedKeys[i], "010000000000000001" + hex(summary.rows().get(i).relativeKey()));
@@ -216,12 +240,12 @@ final class SourceBootstrapCodecTest {
         var authority = new SourceBootstrapCodec.InitialAuthority(
                 new SourceBootstrapCodec.ManifestRef(1, fill(17), "private/import/fixture/source.pb",
                         "fixture-v1", 1, summary.hash()),
-                summary.hash(), fill(18), 3, 435, 1, 87, 91, 16, 65536, 1);
+                summary.hash(), fill(18), 3, 455, 1, 87, 96, 16, 65536, 1);
         var policy = new SourceBootstrapCodec.SourcePolicy(64, 1048576, 128, 64, 262144,
                 new SourceBootstrapCodec.FramePolicy(1, fill(11), "private/source-frame", 15),
                 new SourceBootstrapCodec.CatalogConfigPolicy(1, fill(12), "private/catalog-config"),
                 fill(13), fill(14), fill(15), fill(16), authority);
-        assertEquals("e2f03aea9fdc623a30423f2f0f8f49557ec62293862301f62aeb3de7ccb18bc9", hex(policy.commitment()));
+        assertEquals("b76a0d616be98cdfd560133c98d494db18d7f76e366145e2efc834b0ca7590f6", hex(policy.commitment()));
         assertEquals("f21213d03d0653b80c934945cbfed1e337ec8ff22f6e9aed887fedb4ba6229c6",
                 hex(policy.catalogConfig().commitment()));
         assertEquals("0035000000000000000000400000000000000009000000ac00156a6176612d727573742d696e7465726f702d7631370004726f6f74002573797374656d2f73656375726974792d736f757263652d7075626c69636174696f6e2f76310000000000000001000000000000000900000000000000010000000000000001000000000000000000000000000000090000000000000001000000000000000000000000000000010a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a3cd771894fc8bb054173a10a255a0a82be078c433513d8a45fa19ed4c556fc31",
@@ -230,19 +254,19 @@ final class SourceBootstrapCodecTest {
         var independent = new SourceBootstrapCodec.InitialAuthority(
                 new SourceBootstrapCodec.ManifestRef(1, fill(17), "private/import/fixture/source.pb",
                         "fixture-v1", 1, summary.hash()),
-                summary.hash(), fill(18), 3, 435, 1, 87, 91, 16, 65536, 1);
+                summary.hash(), fill(18), 3, 455, 1, 87, 96, 16, 65536, 1);
         assertArrayEquals(pageBody, SourceBootstrapCodec.pageSignedBody(pending, policy, independent, 0, rows));
         assertArrayEquals(SourceBootstrapCodec.evidenceSignedBody(pending, pending.created(), policy, authority),
                 SourceBootstrapCodec.evidenceSignedBody(pending, pending.created(), policy, independent));
         var changedOrigin = new SourceBootstrapCodec.InitialAuthority(
-                authority.manifest(), summary.hash(), fill(19), 3, 435, 1, 87, 91, 16, 65536, 1);
+                authority.manifest(), summary.hash(), fill(19), 3, 455, 1, 87, 96, 16, 65536, 1);
         assertThrows(IllegalArgumentException.class,
                 () -> SourceBootstrapCodec.pageSignedBody(pending, policy, changedOrigin, 0, rows));
         assertThrows(IllegalArgumentException.class,
                 () -> SourceBootstrapCodec.evidenceSignedBody(pending, pending.created(), policy, changedOrigin));
         assertEquals("50414e47524f56412d4d4554412d4f524947494e414c2d534f555243452d424f4f5453545241502d504147452d56313700",
                 hex(java.util.Arrays.copyOf(pageBody, 49)));
-        assertEquals("466c3b1017f2f979f36f3a9c8424b99428661139e8e5fcaeebedc47d34efca89",
+        assertEquals("3ef050a7842205887beb5e5f901433170cbd12a429eb9f765e7bba6cc0c83d82",
                 hex(SourceBootstrapCodec.pageOperationId(pending, policy, 0)));
         byte[] pageSignature = new byte[64];
         Arrays.fill(pageSignature, (byte) 0x42);
@@ -251,7 +275,7 @@ final class SourceBootstrapCodecTest {
         assertEquals(0xe4, page[1] & 0xff);
         var evidence = SourceBootstrapCodec.encodeEvidence(pending,
                 new SourceBootstrapCodec.LogId(1, 0, 9), policy, authority, fill(0x21), pageSignature);
-        assertEquals("31b7f23b47bde7d6903269acf77ee6ff6213516e9b65c2e439fff8ff3df54905",
+        assertEquals("6406f4358461c0bcc4347d4d128a69d21f318bdb164fe76407369992b337d9e5",
                 hex(SourceBootstrapCodec.evidenceOperationId(pending, policy)));
         assertEquals(0x00, evidence[0]);
         assertEquals(0xe4, evidence[1] & 0xff);
@@ -260,11 +284,11 @@ final class SourceBootstrapCodecTest {
         byte[] signature = new byte[64]; java.util.Arrays.fill(signature, (byte) 0x43);
         byte[] intent = SourceBootstrapCodec.catalogConfigIntentDigest(tree, bytes("catalog-config-qualification"),
                 Instant.ofEpochSecond(5000), policy, fill(0xA1), 5, fill(0x31), acceptance, signature);
-        assertEquals("93cbd5706f4acc2e6f1c0f933b487eeb70cc452725d1d4bb32c831191118b417", hex(intent));
-        assertEquals("864b03549be91ab072cbbc5b9fdfdfa0495cafb8c0f12caccb0956a117aacf6b",
+        assertEquals("87ed636c260796ffe413d04d24cbe270a130458468c695dd481362fb0b2cfb0b", hex(intent));
+        assertEquals("d90a755f199f076b472c7729fbc84160875ae1ae608ba771d3dc2ba17ddb74cf",
                 hex(SourceBootstrapCodec.bootstrapIntentDigest(fill(0xA1), 5,
                         Instant.ofEpochSecond(5000), tree, true, page)));
-        assertEquals("7c01375e9ae339e9c55cbb6d0c5e4ecbbc814f3b0ef049f97929f0cb77bc13d2",
+        assertEquals("6066d737f56eca6f0cca01ac0f019fe744e7d22c45e6129d1634152e41110187",
                 hex(SourceBootstrapCodec.bootstrapIntentDigest(fill(0xA1), 5,
                         Instant.ofEpochSecond(5000), tree, false, evidence)));
     }
@@ -414,8 +438,10 @@ final class SourceBootstrapCodecTest {
 
     private static List<SourceBootstrapCodec.Row> roster(int catalogBytes) {
         return List.of(SourceBootstrapCodec.aclAuthorizationRevision(1),
-                SourceBootstrapCodec.aclTenant("tenant-a", true, catalogs(catalogBytes / 2), List.of(), 32),
-                SourceBootstrapCodec.aclTenant("tenant-b", true, catalogs(catalogBytes - catalogBytes / 2), List.of(), 32),
+                SourceBootstrapCodec.aclTenant("tenant-a", true, catalogs(catalogBytes / 2), List.of(),
+                        new TenantQueryLimits(32, 64, 10_000, 1L << 40)),
+                SourceBootstrapCodec.aclTenant("tenant-b", true, catalogs(catalogBytes - catalogBytes / 2), List.of(),
+                        new TenantQueryLimits(32, 64, 10_000, 1L << 40)),
                 SourceBootstrapCodec.sessionTenantRoster("tenant-a"),
                 SourceBootstrapCodec.sessionTenantRoster("tenant-b"));
     }

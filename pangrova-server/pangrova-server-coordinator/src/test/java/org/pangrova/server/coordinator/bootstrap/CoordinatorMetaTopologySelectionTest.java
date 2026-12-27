@@ -57,8 +57,14 @@ final class CoordinatorMetaTopologySelectionTest {
         var config = CoordinatorBootstrapConfig.withDefaults("coordinator-meta", 0);
         var factory = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
                 config, null, null, null, null, null, null,
-                Optional.empty(), Optional.of(metaRegistry)));
+                Optional.empty(), Optional.of(metaRegistry), Optional.empty()));
         assertThat(factory.createWorkerRegistry()).isSameAs(metaRegistry);
+        org.assertj.core.api.Assertions.assertThatThrownBy(factory::tenantAdmission)
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("Meta SQL session membership");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> factory.createSqlSessionStore(null, true))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("QueryJournal");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> factory.configureTenantAdmission(null, null))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("Meta SQL session membership");
 
         SqlSessionStore metaStore = new StubSqlSessionStore();
         org.assertj.core.api.Assertions.assertThatThrownBy(() ->

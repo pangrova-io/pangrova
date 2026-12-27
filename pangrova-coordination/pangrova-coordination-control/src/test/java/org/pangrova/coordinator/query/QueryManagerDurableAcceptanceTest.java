@@ -43,12 +43,14 @@ import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 import org.pangrova.query.api.journal.QueryStateEvent;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.api.session.SqlSessionAdmission;
 import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.query.api.submission.AsyncSubmitConfig;
 import org.pangrova.query.api.submission.QuerySubmissionResult;
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.lifecycle.QueryTerminalCleanup;
+import org.pangrova.query.lifecycle.TenantAdmissionPort.VerifiedTenant;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.query.runtime.QueryManagerContext;
 import org.pangrova.security.api.authentication.ForegroundAuthenticationProof;
@@ -58,7 +60,11 @@ import org.pangrova.security.api.tenant.ResolvedTenantContext;
 import org.pangrova.security.api.tenant.ResourceQuota;
 import org.pangrova.security.api.tenant.Tenant;
 import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.persistence.security.memory.tenant.InMemoryTenantStore;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.exception.TenantQuotaExceededException;
+import org.pangrova.security.tenant.QuotaChecker;
+import org.pangrova.security.tenant.TenantResolver;
 import org.pangrova.testing.testkit.constants.TestObservability;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -132,7 +138,8 @@ class QueryManagerDurableAcceptanceTest {
                 new ResourceQuota(0, 10, 10, 0, 0, 0, 0, 0), List.of(), List.of(), null, Map.of(),
                 Instant.EPOCH, "fixture");
         var manager = new QueryManager(new QueryManagerContext(base.queryDispatcher(), base.tracingProvider(),
-                base.metricsProvider(), (actor, usage) -> new ResolvedTenantContext(tenant, TenantRole.MEMBER),
+                base.metricsProvider(), (actor, usage) -> VerifiedTenant.resolved(
+                        new ResolvedTenantContext(tenant, TenantRole.MEMBER), () -> {}),
                 base.admission(), base.audit(), base.journal(), base.eventDispatcher(), base.asyncSubmitConfig(),
                 base.asyncExecutor(), base.submitDeadlines(), base.traceContexts()));
         var caller = session("denied", "alice").withTenantId("tenant");
@@ -503,6 +510,222 @@ class QueryManagerDurableAcceptanceTest {
     }
 
     @Test
+    void localQuotaStillChecksTheAuthenticatedExplicitOriginalWithoutDispatch() throws Exception {
+        var journal = new SessionJournal(Projection.REMOTE);
+        var tenants = new InMemoryTenantStore();
+        tenants.createTenant(localLimitTenant(TenantStatus.ACTIVE));
+        tenants.addUserToTenant("tenant", "alice", TenantRole.MEMBER);
+        var manager = atLocalLimit(tenants, journal);
+        var request = acceptance("alice", FINGERPRINT);
+        var original = manager.submitAuthenticatedQueryAsync("retry", "SELECT 1", session("retry", "alice"),
+                request, Optional.empty()).toCompletableFuture().get(5, TimeUnit.SECONDS);
+        assertThat(original.queryId()).isEqualTo("q-remote");
+        assertThat(journal.ordinaryReads).isOne();
+        assertThat(journal.prepared).containsExactly("retry");
+        assertThat(journal.localReads).isZero();
+        assertThat(manager.getStateMachine("retry")).isNull();
+        assertThatThrownBy(() -> manager.submitAuthenticatedQueryAsync("implicit", "SELECT 1",
+                session("implicit", "alice"), new QueryAcceptanceRequest("alice", KEY_DIGEST, FINGERPRINT, null, false),
+                Optional.empty())).isInstanceOf(TenantQuotaExceededException.class);
+        assertThat(journal.ordinaryReads).isOne();
+        assertThat(secondDispatcher.calls).hasValue(0);
+    }
+
+    @Test
+    void localQuotaCannotDiscloseAnOriginalToARevokedOrMismatchedTenant() {
+        var journal = new SessionJournal(Projection.REMOTE);
+        var tenants = new InMemoryTenantStore();
+        tenants.createTenant(localLimitTenant(TenantStatus.SUSPENDED));
+        tenants.addUserToTenant("tenant", "alice", TenantRole.MEMBER);
+        var manager = atLocalLimit(tenants, journal);
+        var request = acceptance("alice", FINGERPRINT);
+        assertThatThrownBy(() -> manager.submitAuthenticatedQueryAsync("suspended", "SELECT 1",
+                session("suspended", "alice"), request, Optional.empty()))
+                .isInstanceOf(TenantQuotaExceededException.class).hasMessageContaining("SUSPENDED");
+        tenants.updateTenant(localLimitTenant(TenantStatus.ACTIVE));
+        assertThatThrownBy(() -> manager.submitAuthenticatedQueryAsync("moved", "SELECT 1",
+                session("moved", "alice").withTenantId("former"), request, Optional.empty()))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        var conflicting = new UserIdentity("alice", Set.of(), Map.of("tenant_id", "former"), Instant.EPOCH);
+        assertThatThrownBy(() -> manager.submitSessionQueryAsync("claimed", SESSION_SQL,
+                session("claimed", conflicting), request, SELECTION, Optional.empty()))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        tenants.removeUserFromTenant("tenant", "alice");
+        assertThatThrownBy(() -> manager.submitSessionQueryAsync("revoked", SESSION_SQL,
+                session("revoked", "alice"), request, SELECTION, Optional.empty()))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        assertThat(journal.prepared).isEmpty();
+        assertThat(journal.ordinaryReads).isZero();
+        assertThat(journal.authorityReads).isZero();
+        assertThat(journal.localReads).isZero();
+        assertThat(secondDispatcher.calls).hasValue(0);
+    }
+
+    @Test
+    void localQuotaAllowsOnlyAnExactSessionReceiptBeforeReadingTheCurrentHead() throws Exception {
+        var tenants = new InMemoryTenantStore();
+        tenants.createTenant(localLimitTenant(TenantStatus.ACTIVE));
+        tenants.addUserToTenant("tenant", "alice", TenantRole.MEMBER);
+        var request = acceptance("alice", FINGERPRINT);
+        var journal = new SessionJournal(Projection.RETAINED);
+        var manager = atLocalLimit(tenants, journal);
+        var original = manager.submitSessionQueryAsync("selected", SESSION_SQL, session("selected", "alice"),
+                request, SELECTION, Optional.empty()).toCompletableFuture().get(5, TimeUnit.SECONDS);
+        assertThat(original.queryId()).isEqualTo("q-remote");
+        assertThat(journal.authorityReads).isOne();
+        assertThat(journal.localReads).isZero();
+        var absent = new SessionJournal(Projection.STALE_LOCAL);
+        var full = atLocalLimit(tenants, absent);
+        assertThatThrownBy(() -> full.submitSessionQueryAsync("new", SESSION_SQL, session("new", "alice"),
+                request, SELECTION, Optional.empty())).isInstanceOf(TenantQuotaExceededException.class);
+        assertThat(absent.authorityReads).isOne();
+        assertThat(absent.localReads).isZero();
+        assertThatThrownBy(() -> full.submitAuthenticatedQueryAsync("new-ordinary", "SELECT 1",
+                session("new-ordinary", "alice"), request, Optional.empty()))
+                .isInstanceOf(TenantQuotaExceededException.class);
+        assertThat(absent.ordinaryReads).isOne();
+        assertThat(absent.localReads).isZero();
+        assertThat(secondDispatcher.calls).hasValue(0);
+    }
+
+    @Test
+    void durableCapacityAloneDoesNotAuthorizeUnscopedLocalReplay() {
+        var tenants = new InMemoryTenantStore();
+        tenants.createTenant(localLimitTenant(TenantStatus.ACTIVE));
+        tenants.addUserToTenant("tenant", "alice", TenantRole.MEMBER);
+        var journal = new SessionJournal(Projection.UNSCOPED);
+        var manager = atLocalLimit(tenants, journal);
+        assertThatThrownBy(() -> manager.submitAuthenticatedQueryAsync("retry", "SELECT 1",
+                session("retry", "alice"), acceptance("alice", FINGERPRINT), Optional.empty()))
+                .isInstanceOf(TenantQuotaExceededException.class);
+        assertThat(journal.ordinaryReads).isZero();
+        assertThat(journal.localReads).isZero();
+        assertThat(secondDispatcher.calls).hasValue(0);
+    }
+
+    private static Tenant localLimitTenant(TenantStatus status) {
+        return new Tenant("tenant", "Tenant", status, new ResourceQuota(1, 0, 5, 1, 1, 10, 10, 1),
+                List.of(), List.of(), null, Map.of(), Instant.EPOCH, "owner");
+    }
+
+    @Test
+    void observationExpiringDuringReceiptReadCannotDiscloseEitherOriginal() {
+        var journal = new SessionJournal(Projection.REMOTE);
+        var ordinary = expiringMembership(journal);
+        var request = acceptance("alice", FINGERPRINT);
+        assertThatThrownBy(() -> ordinary.submitAuthenticatedQueryAsync("retry", "SELECT 1",
+                session("retry", "alice"), request, Optional.empty()))
+                .isInstanceOf(AuthorizationDeniedException.class).hasMessageContaining("expired");
+        assertThat(journal.ordinaryReads).isOne();
+        var retained = new SessionJournal(Projection.RETAINED);
+        var sessionManager = expiringMembership(retained);
+        assertThatThrownBy(() -> sessionManager.submitSessionQueryAsync("selected", SESSION_SQL,
+                session("selected", "alice"), request, SELECTION, Optional.empty()))
+                .isInstanceOf(AuthorizationDeniedException.class).hasMessageContaining("expired");
+        assertThat(retained.authorityReads).isOne();
+        assertThat(secondDispatcher.calls).hasValue(0);
+    }
+
+    @Test
+    void expiryAfterAcquireReleasesOnlyTheOriginalGrantBeforeAnyJournalWrite() {
+        verifyReleaseOnExpiry(false);
+    }
+
+    @Test
+    void expiryInsideFinalJournalAdmissionReleasesOnlyTheOriginalGrant() {
+        verifyReleaseOnExpiry(true);
+    }
+
+    private void verifyReleaseOnExpiry(boolean insideJournal) {
+        var journal = new SessionJournal(Projection.NONE);
+        var issued = new AtomicInteger();
+        var released = new AtomicInteger();
+        var grant = new ExecutionAnchor("expired", "owner", "process", 1,
+                Instant.now(), Instant.now().plusSeconds(30));
+        var dispatcher = new QueryManagerAsyncSubmitTest.SlowQueryDispatcher(new CountDownLatch(1), releaseFirst) {
+            @Override public Ownership acquireLimitedQueryOwnership(String queryId, String tenant, int limit) {
+                assertThat(queryId).isEqualTo(grant.executionId());
+                assertThat(tenant).isEqualTo("tenant");
+                assertThat(limit).isOne();
+                issued.incrementAndGet();
+                return new Ownership(true, java.util.OptionalLong.empty(), grant);
+            }
+
+            @Override public boolean releaseIssuedQueryOwnership(ExecutionAnchor anchor,
+                    Optional<java.util.function.Predicate<ExecutionAnchor>> retire) {
+                assertThat(anchor).isSameAs(grant);
+                assertThat(retire).isEmpty();
+                released.incrementAndGet();
+                return true;
+            }
+        };
+        var manager = durableManager(journal, (user, usage) -> VerifiedTenant.durable("tenant", 1, () -> {
+            if (issued.get() != 0 && (!insideJournal || journal.ordinaryAdmissions != 0)) {
+                throw new AuthorizationDeniedException("Expired after acquire");
+            }
+        }, () -> {}), dispatcher);
+        assertThatThrownBy(() -> manager.submitAuthenticatedQueryAsync("expired", "SELECT 1",
+                session("expired", "alice"), acceptance("alice", FINGERPRINT), Optional.empty()))
+                .isInstanceOf(AuthorizationDeniedException.class).hasMessageContaining("Expired after acquire");
+        assertThat(issued).hasValue(1);
+        assertThat(released).hasValue(1);
+        assertThat(journal.ordinaryAdmissions).isEqualTo(insideJournal ? 1 : 0);
+        assertThat(journal.accepted).isNull();
+        assertThat(manager.getStateMachine("expired")).isNull();
+    }
+
+    @Test
+    void expiryDuringCleanupCannotPublishOrNotifyTheOriginalReceipt() {
+        var journal = new SessionJournal(Projection.REMOTE);
+        var releases = new AtomicInteger();
+        var dispatcher = new QueryManagerAsyncSubmitTest.SlowQueryDispatcher(new CountDownLatch(1), releaseFirst) {
+            @Override public void releaseQueryOwnership(String queryId) {
+                releases.incrementAndGet();
+            }
+        };
+        var manager = durableManager(journal, (user, usage) -> VerifiedTenant.durable("tenant", 0, () -> {
+            if (releases.get() != 0) throw new AuthorizationDeniedException("Expired during cleanup");
+        }, () -> { throw new TenantQuotaExceededException("tenant full"); }), dispatcher);
+        var retries = new AtomicInteger();
+        manager.bindOrdinaryRetryObserver(retry -> retries.incrementAndGet());
+        assertThatThrownBy(() -> manager.submitAuthenticatedQueryAsync("retry", "SELECT 1",
+                session("retry", "alice"), acceptance("alice", FINGERPRINT), Optional.empty()))
+                .isInstanceOf(AuthorizationDeniedException.class).hasMessageContaining("Expired during cleanup");
+        assertThat(journal.ordinaryReads).isOne();
+        assertThat(releases).hasValue(1);
+        assertThat(retries).hasValue(0);
+    }
+
+    private QueryManager expiringMembership(SessionJournal journal) {
+        return durableManager(journal, (actor, usage) -> VerifiedTenant.durable("tenant", 0, () -> {
+            if (journal.ordinaryReads > 0 || journal.authorityReads > 0) {
+                throw new AuthorizationDeniedException("Membership observation expired");
+            }
+        }, () -> { throw new TenantQuotaExceededException("tenant full"); }));
+    }
+
+    private QueryManager atLocalLimit(InMemoryTenantStore tenants, SessionJournal journal) {
+        return durableManager(journal, QueryManagerCollaborators.tenant(new TenantResolver(tenants), new QuotaChecker()));
+    }
+
+    private QueryManager durableManager(SessionJournal journal,
+            org.pangrova.query.lifecycle.TenantAdmissionPort tenant) {
+        return durableManager(journal, tenant, secondDispatcher);
+    }
+
+    private QueryManager durableManager(SessionJournal journal,
+            org.pangrova.query.lifecycle.TenantAdmissionPort tenant, QueryDispatcher dispatcher) {
+        var base = QueryManagerTestContexts.minimalAsync(dispatcher, TestObservability.TRACING,
+                AsyncSubmitConfig.defaultEnabled(), executor, new InMemoryQueryStateJournal());
+        var manager = new QueryManager(new QueryManagerContext(base.queryDispatcher(), base.tracingProvider(),
+                base.metricsProvider(), tenant, base.admission(), base.audit(), journal, base.eventDispatcher(),
+                base.asyncSubmitConfig(), base.asyncExecutor(), base.submitDeadlines(), base.traceContexts(),
+                (owner, selection) -> { throw new AssertionError("Unexpected session head read"); }));
+        manager.enableDurableTenantCapacity();
+        return manager;
+    }
+
+    @Test
     void ordinaryQuotaDenialCannotUseALocalProjectionOrAnImplicitKey() {
         var journal = new SessionJournal(Projection.STALE_LOCAL);
         var manager = sessionManager(journal);
@@ -631,7 +854,8 @@ class QueryManagerDurableAcceptanceTest {
                 new ResourceQuota(0, 10, 10, 0, 0, 0, 0, 0), List.of(), List.of(), null, Map.of(),
                 Instant.EPOCH, "fixture");
         return new QueryManager(new QueryManagerContext(base.queryDispatcher(), base.tracingProvider(),
-                base.metricsProvider(), (actor, usage) -> new ResolvedTenantContext(tenant, TenantRole.MEMBER),
+                base.metricsProvider(), (actor, usage) -> VerifiedTenant.resolved(
+                        new ResolvedTenantContext(tenant, TenantRole.MEMBER), () -> {}),
                 base.admission(), base.audit(), journal, base.eventDispatcher(), base.asyncSubmitConfig(),
                 base.asyncExecutor(), base.submitDeadlines(), base.traceContexts(), (owner, selected) ->
                         new SqlSessionState(owner, selected, Map.of("schema", "old"), Instant.now().plusSeconds(60))));
@@ -713,8 +937,11 @@ class QueryManagerDurableAcceptanceTest {
     }
 
     private static QuerySession session(String queryId, String principal) {
-        return new QuerySession(queryId, Map.of(),
-                new UserIdentity(principal, Set.of(), Map.of(), Instant.EPOCH), null,
+        return session(queryId, new UserIdentity(principal, Set.of(), Map.of(), Instant.EPOCH));
+    }
+
+    private static QuerySession session(String queryId, UserIdentity identity) {
+        return new QuerySession(queryId, Map.of(), identity, null,
                 Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
                 new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
                 java.util.Map.of(), false, java.util.OptionalLong.empty(),
@@ -722,7 +949,7 @@ class QueryManagerDurableAcceptanceTest {
     }
 
     /** Quota denial must check the selected authority even when a local projection disagrees. */
-    private enum Projection { NONE, REMOTE, STALE_LOCAL, UNSCOPED, FOREIGN }
+    private enum Projection { NONE, REMOTE, RETAINED, STALE_LOCAL, UNSCOPED, FOREIGN }
 
     private record OrdinaryProof(UserIdentity identity) implements ForegroundAuthenticationProof {
         @Override public void bindRequest(ForegroundQueryRequest request) { throw new AssertionError(); }
@@ -743,6 +970,7 @@ class QueryManagerDurableAcceptanceTest {
         private final List<String> prepared = new java.util.ArrayList<>();
         private Optional<ForegroundAuthenticationProof> proof = Optional.empty();
         private int ordinaryReads;
+        private int ordinaryAdmissions;
         private int recoverableReads;
 
         @Override
@@ -760,10 +988,14 @@ class QueryManagerDurableAcceptanceTest {
             return new OrdinaryAdmission() {
                 @Override public QueryAcceptanceRequest request() { return selected.request(); }
 
+                @Override public Optional<String> verifiedTenantId() {
+                    return projection == Projection.UNSCOPED ? Optional.empty() : Optional.of(session.tenantId());
+                }
+
                 @Override public Optional<QueryAcceptance> retained() {
                     ordinaryReads++;
                     return switch (projection) {
-                        case REMOTE -> receipt("q-remote");
+                        case RETAINED, REMOTE -> receipt("q-remote");
                         case UNSCOPED -> Optional.of(QueryAcceptance.pending(
                                 request, "q-unscoped", QueryAcceptance.DEFAULT_RETENTION_MS));
                         case FOREIGN -> Optional.of(QueryAcceptance.pending(
@@ -773,10 +1005,11 @@ class QueryManagerDurableAcceptanceTest {
                 }
 
                 @Override public QueryAcceptanceAdmission accept(QueryStateMachine state, ExecutionAnchor anchor,
-                        long retentionMs) {
+                        long retentionMs, Optional<VerifiedTenant> tenant) {
                     assertThat(state.getTenantId()).isEqualTo(session.tenantId());
                     assertThat(state.journalGrant()).isEqualTo(anchor);
-                    return selected.accept(state, anchor, retentionMs);
+                    ordinaryAdmissions++;
+                    return selected.accept(state, anchor, retentionMs, tenant);
                 }
             };
         }
@@ -794,8 +1027,10 @@ class QueryManagerDurableAcceptanceTest {
         }
 
         @Override
-        public Optional<QueryAcceptance> findAcceptance(QuerySession session, QueryAcceptanceRequest request,
-                String sql) {
+        public Optional<QueryAcceptance> findSessionAcceptance(SqlSessionAdmission.Request selected,
+                QuerySession session, QueryAcceptanceRequest request, String sql) {
+            assertThat(selected.selection()).isEqualTo(SELECTION);
+            assertThat(selected.scopedRequestFingerprint()).isEqualTo(request.requestFingerprint());
             authorityReads++;
             assertThat(sql).isEqualTo(SESSION_SQL);
             assertThat(session.tenantId()).isEqualTo("tenant");
@@ -804,7 +1039,7 @@ class QueryManagerDurableAcceptanceTest {
             if (authorityReads == 1) {
                 assertThat(session.sqlSessionAdmission()).isEmpty();
                 original = request;
-                return Optional.empty();
+                return projection == Projection.RETAINED ? receipt("q-remote") : Optional.empty();
             }
             var admission = session.sqlSessionAdmission().orElseThrow();
             assertThat(admission.state().selection()).isEqualTo(SELECTION);
@@ -827,12 +1062,12 @@ class QueryManagerDurableAcceptanceTest {
 
         @Override public QueryAcceptanceAdmission acceptSession(String queryId, String originalSql,
                 QuerySession session, QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs,
-                ExecutionAnchor anchor) {
+                ExecutionAnchor anchor, VerifiedTenant tenant) {
             assertThat(session.sqlSessionAdmission().orElseThrow().state().selection()).isEqualTo(SELECTION);
             assertThat(request).isEqualTo(original);
             sessionStatements.add(originalSql);
             return QueryJournalLifecyclePort.super.acceptSession(
-                    queryId, originalSql, session, state, request, retentionMs, anchor);
+                    queryId, originalSql, session, state, request, retentionMs, anchor, tenant);
         }
 
         @Override public QueryAcceptanceAdmission accept(String queryId, String sql, QuerySession session,

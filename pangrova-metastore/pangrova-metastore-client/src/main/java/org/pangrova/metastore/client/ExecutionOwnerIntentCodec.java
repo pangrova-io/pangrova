@@ -95,15 +95,20 @@ final class ExecutionOwnerIntentCodec {
         require(time.getNano() % NANOS_PER_MICRO == 0, "Noncanonical exact execution time");
     }
 
-    private static void tenantPermit(DataOutputStream out, ExecutionTenantPermit permit) throws IOException {
-        String tenant = permit.getTenantId();
-        require(!tenant.isEmpty() && tenant.length() <= MAX_TENANT_BYTES && tenant.equals(tenant.strip())
+    static byte[] tenantIdBytes(String tenant) {
+        require(tenant != null && !tenant.isEmpty() && tenant.length() <= MAX_TENANT_BYTES
+                && tenant.equals(tenant.strip())
                 && !Character.isSpaceChar(tenant.codePointAt(0))
                 && !Character.isSpaceChar(tenant.codePointBefore(tenant.length()))
                 && tenant.codePoints().noneMatch(Character::isISOControl)
                 && StandardCharsets.UTF_8.newEncoder().canEncode(tenant), "Invalid tenant identity");
         byte[] bytes = tenant.getBytes(StandardCharsets.UTF_8);
         require(bytes.length <= MAX_TENANT_BYTES, "Tenant identity exceeds UTF-8 limit");
+        return bytes;
+    }
+
+    private static void tenantPermit(DataOutputStream out, ExecutionTenantPermit permit) throws IOException {
+        byte[] bytes = tenantIdBytes(permit.getTenantId());
         require(permit.hasMaxConcurrentQueries() && permit.getMaxConcurrentQueries() > 0,
                 "Invalid tenant concurrency limit");
         frame(out, bytes);

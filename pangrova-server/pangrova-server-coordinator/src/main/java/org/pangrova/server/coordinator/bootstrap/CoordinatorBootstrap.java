@@ -496,8 +496,8 @@ public final class CoordinatorBootstrap {
             query.configureMetaCatalogAuthority(new CoordinatorMetaCatalogAuthority(metaRuntime));
             var anchors = java.util.Objects.requireNonNull(metaExecutionAnchors, "Meta execution authority");
             query.configureMetaSqlSessionStore(new MetaSqlSessionMembership(
-                    metaSqlSessionStore(metaRuntime, anchors::current), metaRuntime.sourceCatalogAuthority(),
-                    metaRuntime::requireLive));
+                    metaSqlSessionStore(metaRuntime, anchors::current),
+                    new MetaTenantMembership(metaRuntime.sourceCatalogAuthority(), metaRuntime::requireLive)));
             query.configureMetaQueryJournal(new MetaQueryJournalLifecycle.Authority(
                     metaQueryJournalPublisher(metaRuntime), anchors::current, security.authenticationManager(),
                     anchors::reserveCoordinatorStatement, anchors::recordCoordinatorExit));

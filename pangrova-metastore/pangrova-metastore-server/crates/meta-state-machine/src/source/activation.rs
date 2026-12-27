@@ -36,6 +36,7 @@ fn err(e: impl std::fmt::Display) -> io::Error {
 /// Finite admission bound selected by the original group capacity owner.
 /// A roster above this tranche's atomic comparison bound remains inactive.
 pub struct SourceActivationPlan {
+    initial_rows_sha256: meta_protocol::index::Hash,
     selected: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     receipt_raw: Option<Vec<u8>>,
 }
@@ -72,7 +73,7 @@ pub fn prepare_source_scope_activation(
         .as_deref()
         .ok_or_else(|| err("source bootstrap provenance absent"))?;
     verified
-        .require_selected(raw, pending, policy, previous)
+        .require_selected(raw, plan.initial_rows_sha256, pending, policy, previous)
         .map_err(err)?;
     Ok(plan)
 }
@@ -123,7 +124,10 @@ pub fn prepare_source_bootstrap_receipt(
         prepare_initial_roster(view, generation, previous, clock, policy, pending, provider)?;
     let (receipt, new_receipt) = if let Some(raw) = plan.receipt_raw.as_deref() {
         let current = SourceBootstrapReceipt::decode(raw).map_err(err)?;
-        if &current.evidence != evidence || !current.admitted.at_or_before(previous) {
+        if current.initial_rows_sha256 != plan.initial_rows_sha256
+            || &current.evidence != evidence
+            || !current.admitted.at_or_before(previous)
+        {
             return Err(err(
                 "different original source bootstrap proof already admitted",
             ));
@@ -131,6 +135,7 @@ pub fn prepare_source_bootstrap_receipt(
         (current, None)
     } else {
         let current = SourceBootstrapReceipt {
+            initial_rows_sha256: plan.initial_rows_sha256,
             evidence: evidence.clone(),
             admitted: applied,
         };
@@ -257,7 +262,7 @@ fn prepare_initial_roster(
         pending,
         provider,
     };
-    validate_initial_rows(
+    let initial_rows_sha256 = validate_initial_rows(
         import,
         catalog,
         previous,
@@ -268,6 +273,7 @@ fn prepare_initial_roster(
     )?;
     selected.extend(rows.into_iter().map(|(key, raw)| (key, Some(raw))));
     Ok(SourceActivationPlan {
+        initial_rows_sha256,
         selected,
         receipt_raw,
     })
@@ -322,7 +328,7 @@ pub(super) fn check_final_page(
         .map(|(key, raw)| (key.as_slice(), raw.as_slice()))
         .chain(std::iter::once(budget));
     match validate_initial_rows(import, catalog, applied, progress, &limits, rows, projected) {
-        Ok(()) => Ok(true),
+        Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(false),
         Err(e) => Err(e),
     }
@@ -404,7 +410,7 @@ fn validate_initial_rows<'a>(
     limits: &SourceActivationBounds,
     rows: impl Iterator<Item = (&'a [u8], &'a [u8])>,
     projected: &[InitialRow],
-) -> io::Result<()> {
+) -> io::Result<meta_protocol::index::Hash> {
     let SourceImportView {
         view,
         generation,
@@ -485,6 +491,7 @@ fn validate_initial_rows<'a>(
     if capacity != Some((policy.maximum_records, policy.maximum_bytes)) {
         return Err(invalid("source activation exact domain budget mismatch"));
     }
+    let initial_rows_sha256 = roster.initial_rows_sha256();
     let (hash, records, bytes) = roster.finish();
     let expected = &policy.initial_authority;
     if hash != expected.semantic_roster_sha256
@@ -497,7 +504,7 @@ fn validate_initial_rows<'a>(
             "source activation exact initial authority mismatch",
         ));
     }
-    Ok(())
+    Ok(initial_rows_sha256)
 }
 
 #[cfg(test)]

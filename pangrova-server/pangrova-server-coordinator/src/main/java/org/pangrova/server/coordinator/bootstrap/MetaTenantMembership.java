@@ -1,0 +1,72 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import io.grpc.StatusRuntimeException;
+import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.metastore.client.SourceCatalogAuthorityClient;
+import org.pangrova.metastore.client.SourceCatalogAuthorityClient.ActiveTenantMembership;
+import org.pangrova.metastore.client.SourceCatalogAuthorityClient.VerifiedTenantMembership;
+import org.pangrova.metastore.client.TenantQueryLimits;
+import org.pangrova.query.api.exception.QueryRejectedException;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
+import org.pangrova.security.api.identity.UserIdentity;
+
+import java.time.Duration;
+import java.util.Objects;
+import java.util.OptionalLong;
+
+/** One Ready Coordinator point read per authenticated query or SQL session request. */
+record MetaTenantMembership(SourceCatalogAuthorityClient client, Runnable requireReady) {
+    MetaTenantMembership {
+        Objects.requireNonNull(client, "client");
+        Objects.requireNonNull(requireReady, "requireReady");
+    }
+
+    Selection resolve(UserIdentity user, Duration timeout) {
+        if (user == null || user.principal() == null || user.principal().isBlank()) {
+            throw new AuthorizationDeniedException("Tenant membership requires an authenticated principal");
+        }
+        try {
+            var deadline = MetaCallDeadline.absoluteAfter(timeout);
+            var workflow = MetaCallDeadline.start(deadline, timeout);
+            requireReady.run();
+            var result = client.readTenantMembership(user.principal(), OptionalLong.empty(), deadline, workflow);
+            if (!(result instanceof VerifiedTenantMembership observed)) throw unavailable();
+            requireCurrent(observed, user);
+            if (!(observed instanceof ActiveTenantMembership active)) {
+                throw new AuthorizationDeniedException("Active tenant membership is required");
+            }
+            return new Selection(active, workflow, () -> requireCurrent(active, user));
+        } catch (StatusRuntimeException | IllegalStateException | IllegalArgumentException failure) {
+            throw unavailable();
+        }
+    }
+
+    private void requireCurrent(VerifiedTenantMembership observed, UserIdentity user) {
+        try {
+            requireReady.run();
+            observed.requireLive();
+        } catch (StatusRuntimeException | IllegalStateException failure) {
+            throw unavailable();
+        }
+        if (!observed.principal().equals(user.principal())) throw unavailable();
+        var claim = user.attributes().get("tenant_id");
+        if (claim != null && observed instanceof ActiveTenantMembership active && !claim.equals(active.tenant())) {
+            throw new AuthorizationDeniedException("Authenticated tenant differs from the active membership");
+        }
+    }
+
+    /** The issuer and admission checks inherit the selected observation's original monotonic budget. */
+    record Selection(ActiveTenantMembership active, MetaCallDeadline workflow, Runnable requireCurrent) {
+        TenantQueryLimits queryLimits() {
+            try {
+                return active.queryLimits();
+            } catch (StatusRuntimeException expired) {
+                throw unavailable();
+            }
+        }
+    }
+
+    private static QueryRejectedException unavailable() {
+        return new QueryRejectedException("Meta tenant membership authority is unavailable");
+    }
+}

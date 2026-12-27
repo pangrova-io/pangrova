@@ -121,7 +121,7 @@ final class MetaQueryJournalPublisher {
 
     /** Accepts or exactly replays one already-admitted SQL session query. */
     QueryAcceptanceAdmission accept(String queryId, String sql, QuerySession session,
-            QueryAcceptanceRequest request, long retentionMs, ExecutionAnchor anchor) {
+            QueryAcceptanceRequest request, long retentionMs, ExecutionAnchor anchor, Runnable requireCurrent) {
         Objects.requireNonNull(queryId, "queryId");
         Objects.requireNonNull(sql, "sql");
         Objects.requireNonNull(session, "session");
@@ -149,11 +149,12 @@ final class MetaQueryJournalPublisher {
             Optional<QueryAcceptanceAdmission> replay = replayAccepted(Optional.of(sql),
                     new SourceIssuerIntentCodec.Owner(owner.tenantId(), owner.principal()),
                     request, deadline, workflow);
+            requireCurrent.run();
             if (replay.isPresent()) {
                 return replay.orElseThrow();
             }
         }
-        return commitNew(queryId, sql, admitted, request, retentionMs, anchor, deadline, workflow);
+        return commitNew(queryId, sql, admitted, request, retentionMs, anchor, deadline, workflow, requireCurrent);
     }
 
     /**
@@ -183,14 +184,14 @@ final class MetaQueryJournalPublisher {
 
     private QueryAcceptanceAdmission commitNew(String queryId, String sql,
             SqlSessionAdmission admitted, QueryAcceptanceRequest request, long retentionMs,
-            ExecutionAnchor anchor, Instant deadline, MetaCallDeadline workflow) {
+            ExecutionAnchor anchor, Instant deadline, MetaCallDeadline workflow, Runnable requireCurrent) {
         try {
             workflow.requireLive();
             var issued = CoordinatorMetaSqlSessionAdmission.freeze(
-                    authorities.process(), authorities.issuer(), admitted, anchor, deadline);
+                    authorities.process(), authorities.issuer(), admitted, anchor, deadline, requireCurrent);
             var frozen = issued.admission();
             var fields = publishInitial(issued.ddlOwner(), frozen, request, retentionMs,
-                    assignmentStatementSha256(sql, frozen.admissionSha256()), deadline, workflow);
+                    assignmentStatementSha256(sql, frozen.admissionSha256()), deadline, workflow, requireCurrent);
             issued.bind(admitted, fields.acceptanceSha256(), fields.eventId());
             return new QueryAcceptanceAdmission(true,
                     QueryAcceptance.pending(request, queryId, retentionMs));
@@ -216,7 +217,7 @@ final class MetaQueryJournalPublisher {
     /** Both foreground origins use the same immutable initial event and physical writer. */
     private EventFields publishInitial(DdlOwner owner, SourceIssuerIntentCodec.FrozenAdmission frozen,
             QueryAcceptanceRequest request, long retentionMs, Optional<String> assignment,
-            Instant deadline, MetaCallDeadline workflow) throws IOException {
+            Instant deadline, MetaCallDeadline workflow, Runnable requireCurrent) throws IOException {
         var original = frozen.original();
         var subject = original.issuer().owner();
         if (!original.query().equals(owner.anchor().executionId())
@@ -230,7 +231,7 @@ final class MetaQueryJournalPublisher {
                 request.requestFingerprint(), frozen.admissionSha256(), assignment, request.explicitKey(),
                 retentionMs, eventId, frozen.admittedAt().toEpochMilli(),
                 QueryJournalIntentCodec.eventAcceptanceSha256(frozen.admissionSha256(), eventId));
-        transfer.publish(fields, journalDeadline, workflow, new ReservationAttempt());
+        transfer.publishInitial(fields, journalDeadline, workflow, requireCurrent);
         return fields;
     }
 
@@ -244,7 +245,7 @@ final class MetaQueryJournalPublisher {
     }
 
     InitialQueryEvent publishOrdinary(SourceIssuerIntentCodec.Owner subject, String rawFingerprint,
-            QueryAcceptanceRequest request, ExecutionAnchor anchor, long retentionMs) {
+            QueryAcceptanceRequest request, ExecutionAnchor anchor, long retentionMs, Runnable requireCurrent) {
         requireProcess(authorities.requireReady());
         var deadline = boundedDeadline(MetaCallDeadline.absoluteAfter(callTimeout), anchor.expiresAt());
         var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
@@ -255,6 +256,7 @@ final class MetaQueryJournalPublisher {
         var issuer = client.requireIssuerActor(subject, actor, workflow);
         var original = new SourceIssuerIntentCodec.FreezeQuery(issuer, anchor.executionId(),
                 new SourceIssuerIntentCodec.Ordinary(), rawFingerprint, List.of());
+        requireCurrent.run();
         var result = client.freeze(original, deadline, workflow);
         if (!(result instanceof SourceIssuerAuthorityClient.VerifiedAdmission frozen)) {
             throw new IllegalStateException("No current Meta admission for the foreground query");
@@ -265,7 +267,7 @@ final class MetaQueryJournalPublisher {
         }
         try {
             var fields = publishInitial(owner, frozen.admission(), request, retentionMs,
-                    Optional.empty(), deadline, workflow);
+                    Optional.empty(), deadline, workflow, requireCurrent);
             return new InitialQueryEvent(owner, fields.eventId(), fields.timestampMillis(),
                     fields.acceptanceSha256(), subject, frozen.admission().expiresAt());
         } catch (IOException failure) {
@@ -448,7 +450,7 @@ final class MetaQueryJournalPublisher {
         }
         var fields = new TerminalFields(original, state, eventId, timestampMillis, originalAcceptanceSha256);
         try {
-            transfer.publish(fields, deadline, workflow, attempt);
+            transfer.publishTerminal(fields, deadline, workflow, attempt);
         } catch (IOException failure) {
             throw new IllegalStateException("Meta query journal terminal provider I/O failed", failure);
         }

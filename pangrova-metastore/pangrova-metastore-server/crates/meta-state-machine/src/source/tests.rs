@@ -76,7 +76,12 @@ fn tenant_query_limit_compares_the_exact_committed_active_tenant() {
             active,
             allowed_catalogs: vec![],
             allowed_schemas: vec![],
-            max_concurrent_queries,
+            query_limits: meta_protocol::source::acl::TenantQueryLimits {
+                max_concurrent_queries,
+                max_queued_queries: 64,
+                max_daily_query_count: 10_000,
+                max_daily_scan_bytes: 1_099_511_627_776,
+            },
         })
         .encode(revision)
         .unwrap()
@@ -1362,7 +1367,12 @@ fn check_file_membership_selection(
             active: true,
             allowed_catalogs: vec!["lake".into()],
             allowed_schemas: vec!["raw".into()],
-            max_concurrent_queries: 32,
+            query_limits: meta_protocol::source::acl::TenantQueryLimits {
+                max_concurrent_queries: 32,
+                max_queued_queries: 64,
+                max_daily_query_count: 10_000,
+                max_daily_scan_bytes: 1_099_511_627_776,
+            },
         }),
         AclCell::DirectRoles(DirectRoleAssignments {
             principal: "alice".into(),

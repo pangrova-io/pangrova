@@ -148,12 +148,15 @@ impl SourceBootstrapEvidence {
 /// The private constructors do not provide an alternative grant.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceBootstrapReceipt {
+    /// Derived by the selected complete page scan, never supplied by the signer or RPC.
+    pub initial_rows_sha256: Hash,
     pub evidence: SourceBootstrapEvidence,
     pub admitted: PersistedLogId,
 }
 impl SourceBootstrapReceipt {
     pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
-        if self.admitted.index == 0
+        if self.initial_rows_sha256 == [0; 32]
+            || self.admitted.index == 0
             || !self.evidence.observed_cut.at_or_before(self.admitted)
             || self.evidence.observed_cut.index >= self.admitted.index
         {
@@ -162,6 +165,7 @@ impl SourceBootstrapReceipt {
         let mut p = vec![2];
         self.admitted.append_payload(&mut p);
         self.evidence.append(&mut p)?;
+        p.extend(self.initial_rows_sha256);
         storage::encode(
             Kind::SourceScopePolicy,
             self.admitted.index,
@@ -187,6 +191,7 @@ impl SourceBootstrapReceipt {
         let v = Self {
             admitted: log(&mut r)?,
             evidence: SourceBootstrapEvidence::read(&mut r)?,
+            initial_rows_sha256: hash(&mut r)?,
         };
         r.finish()?;
         if v.admitted.index != revision || v.encode()? != raw {
@@ -222,11 +227,15 @@ impl VerifiedSourceBootstrap {
     pub fn require_selected(
         &self,
         raw: &[u8],
+        initial_rows_sha256: Hash,
         pending: &ScopeRecoveryPending,
         policy: &SourceScopePolicy,
         previous: PersistedLogId,
     ) -> Result<(), CodecError> {
-        if self.receipt.encode()? != raw || !self.receipt.admitted.at_or_before(previous) {
+        if self.receipt.initial_rows_sha256 != initial_rows_sha256
+            || self.receipt.encode()? != raw
+            || !self.receipt.admitted.at_or_before(previous)
+        {
             return Err(CodecError::Inconsistent);
         }
         self.receipt
@@ -304,9 +313,16 @@ mod tests {
         changed.signer_key = [13; 32];
         assert!(changed.require_current(&pending, &policy, cut).is_err());
         let receipt = SourceBootstrapReceipt {
+            initial_rows_sha256: [9; 32],
             evidence,
             admitted: PersistedLogId { index: 13, ..cut },
         };
+        assert!(SourceBootstrapReceipt {
+            initial_rows_sha256: [0; 32],
+            ..receipt.clone()
+        }
+        .encode()
+        .is_err());
         let raw = receipt.encode().unwrap();
         assert_eq!(SourceBootstrapReceipt::decode(&raw).unwrap(), receipt);
         // Generation belongs only to local key selection. Both independently

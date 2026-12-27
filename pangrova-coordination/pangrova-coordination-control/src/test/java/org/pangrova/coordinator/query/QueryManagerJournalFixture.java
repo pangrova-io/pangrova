@@ -1,4 +1,5 @@
 package org.pangrova.coordinator.query;
+import org.pangrova.query.lifecycle.TenantAdmissionPort.VerifiedTenant;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.query.runtime.QueryManagerContext;
 
@@ -72,7 +73,7 @@ final class QueryManagerJournalFixture implements AutoCloseable {
         dispatcher = new QueryDispatcher(SourceFreeQueryFixture.withPolicies(context), null, null);
         dispatcher.setOwnershipTracking(authority, "journal-local");
         manager = new QueryManager(new QueryManagerContext(dispatcher, TestObservability.TRACING,
-                null, (user, active) -> resolved,
+                null, (user, active) -> VerifiedTenant.resolved(resolved, () -> {}),
                 org.pangrova.coordinator.query.QueryManagerCollaborators.admission(null, null),
                 org.pangrova.coordinator.query.QueryManagerCollaborators.audit(
                         null, null, null, dispatcher, null),

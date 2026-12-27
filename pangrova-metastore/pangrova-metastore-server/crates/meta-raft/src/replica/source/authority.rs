@@ -1212,7 +1212,7 @@ pub struct CoordinatorMetadataRead<T> {
 #[derive(Clone, Debug)]
 pub struct TenantMembershipObservation {
     pub authorization_revision: u64,
-    pub active: Option<(String, u32)>,
+    pub active: Option<(String, meta_protocol::source::acl::TenantQueryLimits)>,
 }
 
 pub type TenantMembershipRead = CoordinatorMetadataRead<TenantMembershipObservation>;
@@ -1451,13 +1451,13 @@ pub(crate) async fn read_tenant_membership(
     let (authorization_revision, valid_through, active) = match selected.value {
         SourceActiveTenantRead::Active {
             tenant_id,
-            max_concurrent_queries,
+            query_limits,
             authorization_revision,
             valid_through,
         } => (
             authorization_revision,
             valid_through,
-            Some((tenant_id, max_concurrent_queries)),
+            Some((tenant_id, query_limits)),
         ),
         SourceActiveTenantRead::Absent {
             authorization_revision,

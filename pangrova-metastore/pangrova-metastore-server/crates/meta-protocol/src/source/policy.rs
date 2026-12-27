@@ -148,12 +148,74 @@ fn hash(r: &mut Cursor<'_>) -> Result<Hash, CodecError> {
     r.take(32)?.try_into().map_err(|_| CodecError::Truncated)
 }
 
+/// The original semantic stream excludes storage generation, revision and
+/// checksum. Both sides of the signed commitment use this exact framing.
+fn append_roster_row(digest: &mut Sha256, relative: &[u8], raw: &[u8]) -> Result<(), CodecError> {
+    let end = raw
+        .len()
+        .checked_sub(32)
+        .filter(|&n| n >= 24)
+        .ok_or(CodecError::Bounds)?;
+    digest.update(
+        u32::try_from(relative.len())
+            .map_err(|_| CodecError::Bounds)?
+            .to_be_bytes(),
+    );
+    digest.update(relative);
+    digest.update(
+        u32::try_from(end - 8)
+            .map_err(|_| CodecError::Bounds)?
+            .to_be_bytes(),
+    );
+    digest.update(&raw[..12]);
+    digest.update(&raw[20..end]);
+    Ok(())
+}
+
+/// Tenant policy has no live writer. Bind even the empty ordered subset to
+/// the complete original roster so it can be rechecked after sessions change.
+pub struct ImmutableTenantRoster(Sha256);
+impl Default for ImmutableTenantRoster {
+    fn default() -> Self {
+        Self(Sha256::new_with_prefix(
+            b"PANGROVA-META-IMMUTABLE-TENANTS-V17\0",
+        ))
+    }
+}
+impl ImmutableTenantRoster {
+    /// The caller supplies the same already validated record and canonical
+    /// bytes in physical key order, from one selected generation.
+    pub fn observe(
+        &mut self,
+        record: &crate::source::publication::SourceRelativeRecord,
+        relative: &[u8],
+        raw: &[u8],
+    ) -> Result<(), CodecError> {
+        if matches!(
+            record.value,
+            crate::source::publication::SourceRelativeValue::Acl(
+                crate::source::acl::AclCell::Tenant(_)
+            )
+        ) {
+            append_roster_row(&mut self.0, relative, raw)?;
+        }
+        Ok(())
+    }
+    pub fn commitment(self, initial_rows_sha256: Hash) -> Hash {
+        let mut root = Sha256::new_with_prefix(b"PANGROVA-META-SOURCE-ROSTER-ROOT-V17\0");
+        root.update(initial_rows_sha256);
+        root.update(self.0.finalize());
+        root.finalize().into()
+    }
+}
+
 /// Shared canonical initial source roster writer for original offline
 /// exporter and same-view activation scanner. Only exact canonical typed
 /// source primary payloads are admitted; physical generation and delivery
 /// envelope revision/checksum never enter semantic commitment.
 pub struct InitialSourceRoster {
     digest: Sha256,
+    tenants: ImmutableTenantRoster,
     records: u64,
     bytes: u64,
     last_key: Option<Vec<u8>>,
@@ -164,6 +226,7 @@ impl InitialSourceRoster {
         digest.update(b"PANGROVA-META-INITIAL-SOURCE-AUTHORITY-ROSTER-V17\0");
         Self {
             digest,
+            tenants: ImmutableTenantRoster::default(),
             records: 0,
             bytes: 0,
             last_key: None,
@@ -182,24 +245,8 @@ impl InitialSourceRoster {
         {
             return Err(CodecError::Inconsistent);
         }
-        let end = raw.len().checked_sub(32).ok_or(CodecError::Bounds)?;
-        if end < 24 {
-            return Err(CodecError::Bounds);
-        }
-        let semantic_len = end.checked_sub(8).ok_or(CodecError::Bounds)?;
-        self.digest.update(
-            u32::try_from(relative.len())
-                .map_err(|_| CodecError::Bounds)?
-                .to_be_bytes(),
-        );
-        self.digest.update(relative);
-        self.digest.update(
-            u32::try_from(semantic_len)
-                .map_err(|_| CodecError::Bounds)?
-                .to_be_bytes(),
-        );
-        self.digest.update(&raw[..12]);
-        self.digest.update(&raw[20..end]);
+        append_roster_row(&mut self.digest, relative, raw)?;
+        self.tenants.observe(&record, relative, raw)?;
         self.records = self.records.checked_add(1).ok_or(CodecError::Bounds)?;
         let size = 9usize
             .checked_add(relative.len())
@@ -215,10 +262,17 @@ impl InitialSourceRoster {
         self.last_key = Some(relative.to_vec());
         Ok(())
     }
-    pub fn finish(mut self) -> (Hash, u64, u64) {
-        self.digest.update(self.records.to_be_bytes());
-        self.digest.update(self.bytes.to_be_bytes());
-        (self.digest.finalize().into(), self.records, self.bytes)
+    /// Witness of the entire original import, including rows that may
+    /// change later. It has no authority apart from the signed roster root.
+    pub fn initial_rows_sha256(&self) -> Hash {
+        let mut rows = self.digest.clone();
+        rows.update(self.records.to_be_bytes());
+        rows.update(self.bytes.to_be_bytes());
+        rows.finalize().into()
+    }
+    pub fn finish(self) -> (Hash, u64, u64) {
+        let rows = self.initial_rows_sha256();
+        (self.tenants.commitment(rows), self.records, self.bytes)
     }
 }
 impl Default for InitialSourceRoster {

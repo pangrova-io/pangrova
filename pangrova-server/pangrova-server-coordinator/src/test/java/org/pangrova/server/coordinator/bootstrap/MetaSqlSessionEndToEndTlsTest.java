@@ -46,6 +46,7 @@ import org.pangrova.metastore.client.QueryJournalIntentCodec;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.SourceIssuerAuthorityClient;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec;
+import org.pangrova.metastore.client.TenantQueryLimits;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CoordinatorMemberLifecycle;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
@@ -115,10 +116,12 @@ import org.pangrova.protocol.meta.v1.SourceSqlSessionOutcome;
 import org.pangrova.protocol.meta.v1.SourceSqlSessionRejected;
 import org.pangrova.protocol.meta.v1.SourceSqlSessionRejection;
 import org.pangrova.protocol.meta.v1.SourceTenantMembershipObservation;
+import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
 import org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import org.pangrova.query.api.exception.IdempotencyConflictException;
+import org.pangrova.query.api.exception.QueryRejectedException;
 import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.journal.QueryAcceptance;
 import org.pangrova.query.api.journal.QueryAcceptanceAdmission;
@@ -129,13 +132,18 @@ import org.pangrova.query.api.session.SqlSessionAdmission;
 import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.lifecycle.QueryTerminalCleanup;
+import org.pangrova.query.lifecycle.TenantAdmissionPort.LocalUsage;
+import org.pangrova.query.lifecycle.TenantAdmissionPort.VerifiedTenant;
 import org.pangrova.security.api.authentication.AuthenticationRequest;
 import org.pangrova.security.api.authentication.AuthenticationResult;
 import org.pangrova.security.api.authentication.Authenticator;
 import org.pangrova.security.api.authentication.ForegroundAuthenticationProof;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.auth.oauth2.OAuth2Authenticator;
 import org.pangrova.security.authentication.AuthenticationManager;
+import org.pangrova.security.exception.TenantQuotaExceededException;
+import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
 import org.pangrova.server.coordinator.http.request.QueryRequestFingerprint;
 import org.pangrova.server.coordinator.http.endpoint.SqlSessionHttp;
 import org.pangrova.server.coordinator.http.endpoint.SqlSessionResource;
@@ -219,7 +227,7 @@ final class MetaSqlSessionEndToEndTlsTest {
             String sql = "SET 'schema' = 'analytics'";
             var session = fixture.session(queryId, current, current.properties(), sql);
             fixture.provider.accept(queryId, sql, session, fixture.acceptanceRequest(session, "membership-set"),
-                    600_000L, fixture.registerAnchor(queryId));
+                    600_000L, fixture.registerAnchor(queryId), fixture::requireReady);
             var updated = fixture.store.set(session, new SqlSessionState.Mutation(
                     queryId, current.selection(), "schema", "analytics"));
             assertThat(http.delete(path).statusCode()).isEqualTo(204);
@@ -233,6 +241,121 @@ final class MetaSqlSessionEndToEndTlsTest {
             assertThat(receipt.headers().firstValue("Cache-Control")).contains("no-store");
             assertThat(fixture.state.membershipReads).hasValue(4);
             assertThat(fixture.state.closeWrites).hasValue(1);
+        }
+    }
+
+    @Test
+    void metaQueryAndSessionAdmissionUseOneAuthorityWithoutJdbcTenantModules() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)))) {
+            var factory = fixture.queryRuntime(issuer, UUID.randomUUID().toString());
+            var journal = new InMemoryQueryStateJournal();
+            assertThat(factory.createSqlSessionStore(journal, true)).isSameAs(fixture.store);
+            assertThatThrownBy(() -> factory.createSqlSessionStore(journal, false))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("durable statement");
+            assertThatThrownBy(() -> fixture.queryRuntime(issuer, null).createSqlSessionStore(journal, true))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("peer key");
+            assertThatThrownBy(() -> factory.buildQueryManager(null, journal, null, Optional.empty(), null))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("selected Meta SQL session");
+            var port = factory.tenantAdmission();
+            var state = fixture.state;
+            var lookups = new AtomicLong();
+            assertThatThrownBy(() -> port.resolveTenant(null, ignored -> {
+                throw new AssertionError("Anonymous query reached local quota");
+            })).isInstanceOf(AuthorizationDeniedException.class);
+            assertThat(state.membershipReads).hasValue(0);
+            var user = fixture.authenticatedUser(issuer);
+            state.queryLimits = new TenantQueryLimits(3, 2, 100, 10_000);
+            var verified = port.resolveTenant(user, tenant -> {
+                assertThat(tenant).isEqualTo(TENANT);
+                lookups.incrementAndGet();
+                return new LocalUsage(2, 1);
+            });
+            verified.requireCurrent();
+            assertThat(verified.tenantId()).isEqualTo(TENANT);
+            assertThat(verified.maxConcurrentQueries()).isEqualTo(3);
+            assertThatThrownBy(verified::requireClusterContext).isInstanceOf(IllegalStateException.class);
+            assertThat(lookups).hasValue(0);
+            verified.requireQuota();
+            assertThat(lookups).hasValue(1);
+            assertThat(state.membershipReads).hasValue(1);
+            state.membershipTenant = "moved-tenant";
+            state.queryLimits = new TenantQueryLimits(1, 1, 100, 10_000);
+            var moved = port.resolveTenant(user, ignored -> new LocalUsage(1, 0));
+            assertThat(moved.tenantId()).isEqualTo("moved-tenant");
+            assertThat(moved.maxConcurrentQueries()).isOne();
+            assertThatThrownBy(moved::requireQuota).isInstanceOf(TenantQuotaExceededException.class);
+            assertThat(state.membershipReads).hasValue(2);
+        }
+    }
+
+    @Test
+    void zeroCeilingsAndOccupiedLocalSlotsDenyOnlyNewQueryCapacity() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)))) {
+            var port = fixture.queryRuntime(issuer, UUID.randomUUID().toString()).tenantAdmission();
+            var user = fixture.authenticatedUser(issuer);
+            var state = fixture.state;
+            for (var limits : List.of(new TenantQueryLimits(0, 2, 1, 1), new TenantQueryLimits(3, 0, 1, 1),
+                    new TenantQueryLimits(3, 2, 0, 1), new TenantQueryLimits(3, 2, 1, 0))) {
+                state.queryLimits = limits;
+                var verified = port.resolveTenant(user, ignored -> new LocalUsage(0, 0));
+                verified.requireCurrent();
+                assertThat(verified.maxConcurrentQueries()).isEqualTo(limits.maxConcurrentQueries());
+                assertThatThrownBy(verified::requireQuota).isInstanceOf(TenantQuotaExceededException.class);
+            }
+            state.queryLimits = new TenantQueryLimits(3, 2, 1, 1);
+            for (var usage : List.of(new LocalUsage(3, 0), new LocalUsage(4, 0), new LocalUsage(2, 2))) {
+                var verified = port.resolveTenant(user, ignored -> usage);
+                assertThatThrownBy(verified::requireQuota).isInstanceOf(TenantQuotaExceededException.class);
+            }
+            for (var invalid : Arrays.asList(new LocalUsage(-1, 0), new LocalUsage(0, -1),
+                    new LocalUsage(1, 2), null)) {
+                var verified = port.resolveTenant(user, ignored -> invalid);
+                assertThatThrownBy(verified::requireQuota).isInstanceOf(QueryRejectedException.class);
+            }
+            assertThat(state.membershipReads).hasValue(11);
+            assertThat(state.anchors).isEmpty();
+            assertThat(state.freezeWrites).hasValue(0);
+        }
+    }
+
+    @Test
+    void queryMembershipRejectsUnverifiedOrExpiredLimitsAndLossOfReadiness() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)))) {
+            var port = fixture.queryRuntime(issuer, UUID.randomUUID().toString()).tenantAdmission();
+            var user = fixture.authenticatedUser(issuer);
+            var state = fixture.state;
+            Runnable read = () -> port.resolveTenant(user, ignored -> {
+                throw new AssertionError("Invalid membership reached local quota");
+            });
+            state.tenantActive = false;
+            assertThatThrownBy(read::run).isInstanceOf(AuthorizationDeniedException.class);
+            state.tenantActive = true;
+            state.coordinatorEnrolled = false;
+            assertThatThrownBy(read::run).isInstanceOf(QueryRejectedException.class);
+            state.coordinatorEnrolled = true;
+            state.expiredMembership = true;
+            assertThatThrownBy(read::run).isInstanceOf(QueryRejectedException.class);
+            state.expiredMembership = false;
+            state.omitScanLimit = true;
+            assertThatThrownBy(read::run).isInstanceOf(QueryRejectedException.class);
+            state.omitScanLimit = false;
+            state.membershipTenant = "租".repeat(43);
+            assertThatThrownBy(read::run).isInstanceOf(QueryRejectedException.class)
+                    .hasMessageContaining("execution ownership");
+            state.membershipTenant = "租".repeat(42) + "xx";
+            state.queryLimits = new TenantQueryLimits(3, 2, 1, 1);
+            var selected = port.resolveTenant(user, tenant -> {
+                assertThat(tenant).isEqualTo(state.membershipTenant);
+                state.membership = CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING;
+                return new LocalUsage(0, 0);
+            });
+            selected.requireCurrent();
+            assertThatThrownBy(selected::requireQuota).isInstanceOf(QueryRejectedException.class);
+            assertThatThrownBy(selected::requireCurrent).isInstanceOf(QueryRejectedException.class);
+            assertThatThrownBy(read::run).isInstanceOf(QueryRejectedException.class);
+            assertThat(state.membershipReads).hasValue(6);
+            assertThat(state.anchors).isEmpty();
+            assertThat(state.freezeWrites).hasValue(0);
         }
     }
 
@@ -329,7 +452,7 @@ final class MetaSqlSessionEndToEndTlsTest {
             String sql = "SET 'schema' = 'sales'";
             var session = fixture.session(queryId, opened, opened.properties(), sql);
             var request = fixture.acceptanceRequest(session, "same-value-set");
-            fixture.provider.accept(queryId, sql, session, request, 600_000L, anchor);
+            fixture.provider.accept(queryId, sql, session, request, 600_000L, anchor, fixture::requireReady);
 
             var original = new SqlSessionState.Mutation(queryId, opened.selection(), "schema", "sales");
             var other = new SqlSessionState.Mutation(queryId, opened.selection(), "catalog", "lake");
@@ -363,7 +486,8 @@ final class MetaSqlSessionEndToEndTlsTest {
             String sql = "SET 'schema' = 'analytics'";
             var lastSession = fixture.session(lastQuery, previous, previous.properties(), sql);
             fixture.provider.accept(lastQuery, sql, lastSession,
-                    fixture.acceptanceRequest(lastSession, "last-set"), 600_000L, lastAnchor);
+                    fixture.acceptanceRequest(lastSession, "last-set"), 600_000L, lastAnchor,
+                    fixture::requireReady);
             var last = new SqlSessionState.Mutation(lastQuery, previous.selection(), "schema", "analytics");
             var committed = fixture.store.set(lastSession, last);
             assertThat(committed.selection().revision()).isEqualTo(SqlSessionState.MAX_REVISION);
@@ -374,7 +498,8 @@ final class MetaSqlSessionEndToEndTlsTest {
             var anchor = fixture.registerAnchor(query);
             var session = fixture.session(query, committed, committed.properties(), sql);
             fixture.provider.accept(query, sql, session,
-                    fixture.acceptanceRequest(session, "full-session"), 600_000L, anchor);
+                    fixture.acceptanceRequest(session, "full-session"), 600_000L, anchor,
+                    fixture::requireReady);
             var next = new SqlSessionState.Mutation(query, committed.selection(), "schema", "analytics");
             assertSqlSessionFailure(() -> fixture.store.set(session, next), SqlSessionFailureReason.REVISION_LIMIT);
 
@@ -425,6 +550,78 @@ final class MetaSqlSessionEndToEndTlsTest {
     }
 
     @Test
+    void ordinaryAdmissionChecksMembershipAfterEachReadUntilTheOriginalReservation() throws Exception {
+        verifyMembershipUntilReservation(false);
+    }
+
+    @Test
+    void sqlSessionAdmissionChecksMembershipAfterEachReadUntilTheOriginalReservation() throws Exception {
+        verifyMembershipUntilReservation(true);
+    }
+
+    private void verifyMembershipUntilReservation(boolean selectedSession) throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)))) {
+            var journal = new InMemoryQueryStateJournal();
+            var lifecycle = fixture.lifecycle(journal);
+            var facts = fixture.state;
+            facts.queryLimits = new TenantQueryLimits(4, 4, 100, 10_000);
+            for (var cutoff : List.of(facts.acceptanceReads, facts.issuerReads,
+                    facts.providerReads, facts.initialReservations)) {
+                long memberships = facts.membershipReads.get();
+                long receipts = facts.acceptanceReads.get();
+                long freezes = facts.freezeWrites.get();
+                long providers = facts.providerReads.get();
+                String queryId = UUID.randomUUID().toString();
+                String sql = "SELECT 1";
+                var state = new QueryStateMachine();
+                state.bindSql(sql);
+                var anchor = fixture.registerAnchor(queryId);
+                state.bindJournalGrant(anchor);
+                java.util.function.Supplier<QueryAcceptanceAdmission> submit;
+                if (selectedSession) {
+                    var selection = fixture.openSession().selection();
+                    var selected = selectedRequest(issuer, fixture.authentication, queryId, selection, sql);
+                    var query = selected.query().withSqlSessionAdmission(selected.freeze(fixture.store));
+                    var request = fixture.acceptanceRequest(query, queryId);
+                    var tenant = fixture.tenantUntil(query.userIdentity(), cutoff);
+                    submit = () -> lifecycle.acceptSession(queryId, sql, query, state, request,
+                            QueryAcceptance.DEFAULT_RETENTION_MS, anchor, tenant);
+                } else {
+                    var request = ordinaryRequest(fixture, sql);
+                    var proof = proof(issuer, fixture.authentication, queryId, request.requestFingerprint());
+                    var prepared = lifecycle.prepareOrdinary(ordinarySession(queryId, proof), request,
+                            Optional.of(proof), false);
+                    var tenant = fixture.tenantUntil(proof.identity(), cutoff);
+                    submit = () -> prepared.accept(state, anchor, QueryAcceptance.DEFAULT_RETENTION_MS,
+                            Optional.of(tenant));
+                }
+
+                // Explicit-key receipt lookup reads both actors before the absence proof.
+                long issuers = facts.issuerReads.get();
+                if (cutoff == facts.initialReservations) {
+                    assertThat(submit.get().newExecution()).isTrue();
+                    assertThat(facts.initialReservations).hasValue(1);
+                    assertThat(facts.journals.get(queryId).accepted).isTrue();
+                    assertThat(fixture.objects.puts).hasValue(1);
+                } else {
+                    assertThatThrownBy(submit::get).isInstanceOf(QueryRejectedException.class)
+                            .hasMessageContaining("membership authority");
+                    assertThat(facts.initialReservations).hasValue(0);
+                    assertThat(facts.journals).isEmpty();
+                    assertThat(fixture.objects.puts).hasValue(0);
+                    assertThat(journal.latestQueryEvent(queryId)).isEmpty();
+                }
+                assertThat(facts.membershipReads).hasValue(memberships + 1);
+                assertThat(facts.acceptanceReads).hasValue(receipts + 1);
+                assertThat(facts.issuerReads).hasValue(issuers + (cutoff == facts.acceptanceReads ? 1 : 2));
+                boolean freeze = cutoff == facts.providerReads || cutoff == facts.initialReservations;
+                assertThat(facts.freezeWrites).hasValue(freezes + (freeze ? 1 : 0));
+                assertThat(facts.providerReads).hasValue(providers + (freeze ? 2 : 1));
+            }
+        }
+    }
+
+    @Test
     void ordinaryReservationDoesNotOutliveFrozenAdmission() throws Exception {
         try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)))) {
             var process = new ProcessIncarnationStore.Identity(UUID.randomUUID().toString(), INCARNATION);
@@ -447,7 +644,8 @@ final class MetaSqlSessionEndToEndTlsTest {
             state.bindSql(org.pangrova.parser.syntax.SqlDiagnostics.forReporting(sql));
             var anchor = fixture.registerAnchor(queryId);
             state.bindJournalGrant(anchor);
-            assertThat(prepared.accept(state, anchor, QueryAcceptance.DEFAULT_RETENTION_MS).newExecution()).isTrue();
+            assertThat(prepared.accept(state, anchor, QueryAcceptance.DEFAULT_RETENTION_MS,
+                    Optional.of(fixture.tenant(proof.identity()))).newExecution()).isTrue();
             var frozen = fixture.state.admissions.get(queryId);
             assertThat(anchor.expiresAt()).isAfter(frozen.expiresAt());
             assertThat(lifecycle.reserveCoordinatorStatement(state)).isTrue();
@@ -480,7 +678,8 @@ final class MetaSqlSessionEndToEndTlsTest {
             state.bindSql(org.pangrova.parser.syntax.SqlDiagnostics.forReporting(sql));
             var anchor = fixture.registerAnchor(queryId);
             state.bindJournalGrant(anchor);
-            var accepted = prepared.accept(state, anchor, QueryAcceptance.DEFAULT_RETENTION_MS);
+            var accepted = prepared.accept(state, anchor, QueryAcceptance.DEFAULT_RETENTION_MS,
+                    Optional.of(fixture.tenant(proof.identity())));
             assertThat(accepted.newExecution()).isTrue();
             assertThat(accepted.acceptance().receipt().queryId()).isEqualTo(queryId);
             assertThat(accepted.acceptance().requestFingerprint()).isEqualTo(scoped);
@@ -581,6 +780,55 @@ final class MetaSqlSessionEndToEndTlsTest {
         return proof;
     }
 
+    private static SqlSessionAdmission.Request selectedRequest(SignedOidcIssuer issuer, AuthenticationManager manager,
+            String queryId, SqlSessionState.Selection selection, String sql) throws Exception {
+        var result = manager.authenticateForeground(new AuthenticationRequest(null, null,
+                issuer.token("pangrova", true, PRINCIPAL), null, Map.of(), "127.0.0.1"));
+        var proof = result.proof().orElseThrow();
+        var selected = new ForegroundAuthenticationProof.ForegroundSessionRevision(
+                selection.sessionId(), selection.revision());
+        var raw = QueryRequestFingerprint.request(new SubmitQueryRequest(sql, Map.of()));
+        proof.bindRequest(new ForegroundAuthenticationProof.ForegroundQueryRequest(
+                queryId, PRINCIPAL, Optional.of(selected), raw));
+        return new SqlSessionAdmission.Request(ordinarySession(queryId, proof), selection, Optional.of(proof), raw);
+    }
+
+    @Test
+    void sessionReceiptRejectsMissingForeignExpiredAndMismatchedProofBeforeLookup() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)));
+                var foreign = new AuthenticationManager(List.of(oauth(issuer)))) {
+            var lifecycle = fixture.lifecycle(new InMemoryQueryStateJournal());
+            var selection = fixture.openSession().selection();
+            String sql = "SELECT 1";
+            String id = UUID.randomUUID().toString();
+            var valid = selectedRequest(issuer, fixture.authentication, id, selection, sql);
+            var request = new QueryAcceptanceRequest(PRINCIPAL, QueryRequestFingerprint.keyDigest("selected-key"),
+                    valid.scopedRequestFingerprint(), null, true);
+            var missing = new SqlSessionAdmission.Request(valid.query(), selection,
+                    Optional.empty(), valid.rawRequestFingerprint());
+            var otherIssuer = selectedRequest(issuer, foreign, id, selection, sql);
+            var changed = selectedRequest(issuer, fixture.authentication, id,
+                    new SqlSessionState.Selection(selection.sessionId(), selection.revision() + 1), sql);
+            var otherSession = selectedRequest(issuer, fixture.authentication, id,
+                    new SqlSessionState.Selection(UUID.randomUUID(), selection.revision()), sql);
+            var otherStatement = selectedRequest(issuer, fixture.authentication, id, selection, "SELECT 2");
+            for (var bad : List.of(missing, otherIssuer, changed, otherSession, otherStatement)) {
+                assertThatThrownBy(() -> lifecycle.findSessionAcceptance(bad, bad.query(), request, sql))
+                        .isInstanceOf(SecurityException.class);
+            }
+            assertThatThrownBy(() -> lifecycle.findSessionAcceptance(valid, valid.query().withTenantId("moved"),
+                    request, sql)).isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> lifecycle.findSessionAcceptance(valid, valid.query(), request, "SELECT 2"))
+                    .isInstanceOf(SecurityException.class);
+            fixture.authentication.close();
+            assertThatThrownBy(() -> lifecycle.findSessionAcceptance(valid, valid.query(), request, sql))
+                    .isInstanceOf(SecurityException.class);
+            assertThat(fixture.state.acceptanceReads).hasValue(0);
+            assertThat(fixture.state.freezeWrites).hasValue(0);
+            assertThat(fixture.objects.puts).hasValue(0);
+        }
+    }
+
     private static QuerySession ordinarySession(String queryId, ForegroundAuthenticationProof proof) {
         return new QuerySession(queryId, Map.of(), proof.identity(), TENANT, Optional.empty(),
                 new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
@@ -590,15 +838,16 @@ final class MetaSqlSessionEndToEndTlsTest {
 
     @Test
     void metaSqlSessionSetRequiresEnrollmentAnchorFreezeAndAcceptedJournalAndReplays() throws Exception {
-        try (var fixture = new Fixture()) {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)))) {
             var opened = fixture.store.openOrReplay(owner(),
                     new SqlSessionState.Open(Sha256Digests.sha256Hex("open-key-1"),
                             Map.of("catalog", "lake", "schema", "sales"), 300_000L));
             assertThat(opened.selection().revision()).isZero();
             var queryId = UUID.randomUUID().toString();
             var anchor = fixture.registerAnchor(queryId);
-            var session = fixture.session(queryId, opened, Map.of("catalog", "lake", "schema", "sales"),
+            var selected = selectedRequest(issuer, fixture.authentication, queryId, opened.selection(),
                     "SET 'schema' = 'analytics'");
+            var session = selected.query().withSqlSessionAdmission(selected.freeze(fixture.store));
             var request = fixture.acceptanceRequest(session, "session-key-1");
             String sql = "SET 'schema' = 'analytics'";
             var state = new QueryStateMachine();
@@ -617,7 +866,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                     }, fixture.exits::add).open(local);
             lifecycle.setOwner(COORDINATOR_ID);
             QueryAcceptanceAdmission accepted = lifecycle.acceptSession(queryId, sql, session, state,
-                    request, 600_000L, anchor);
+                    request, 600_000L, anchor, fixture.tenant(session.userIdentity()));
             assertThat(lifecycle.reserveCoordinatorStatement(state)).isTrue();
             assertThat(reservation.get()).isSameAs(anchor);
             assertThat(lifecycle.reserveCoordinatorStatement(state)).isFalse();
@@ -657,14 +906,21 @@ final class MetaSqlSessionEndToEndTlsTest {
 
             // Meta retained acceptance replays the original query identity without executing again.
             var replay = fixture.provider.accept(queryId,
-                    "SET 'schema' = 'analytics'", session, request, 600_000L, anchor);
+                    "SET 'schema' = 'analytics'", session, request, 600_000L, anchor, fixture::requireReady);
             assertThat(replay.newExecution()).isFalse();
             assertThat(replay.acceptance().receipt().queryId()).isEqualTo(queryId);
             assertThat(replay.acceptance().receipt().ownerEndpoint()).isEqualTo(fixture.state.readyQueryOwner());
             assertThat(replay.acceptance().requestFingerprint()).isEqualTo(request.requestFingerprint());
             assertThatThrownBy(() -> fixture.provider.accept(queryId,
-                    "SET 'schema' = 'other'", session, request, 600_000L, anchor))
+                    "SET 'schema' = 'other'", session, request, 600_000L, anchor, fixture::requireReady))
                     .isInstanceOf(IdempotencyConflictException.class);
+
+            var retry = selectedRequest(issuer, fixture.authentication, UUID.randomUUID().toString(),
+                    opened.selection(), sql);
+            var record = lifecycle.findSessionAcceptance(retry, retry.query(), request, sql).orElseThrow();
+            assertThat(record.receipt().queryId()).isEqualTo(queryId);
+            assertThat(fixture.objects.puts).hasValue(1);
+            assertThat(fixture.state.freezeWrites).hasValue(1);
 
             // The same registered process can lose its projection while the session head advances.
             var retained = fixture.provider.replayRetained(session, request, "SET 'schema' = 'analytics'");
@@ -733,19 +989,21 @@ final class MetaSqlSessionEndToEndTlsTest {
 
     @Test
     void drainCompletesOnlyTheOriginalAcceptedExecution() throws Exception {
-        try (var fixture = new Fixture()) {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)))) {
             var opened = fixture.openSession();
             String queryId = UUID.randomUUID().toString();
             String sql = "SELECT 1";
             var anchor = fixture.registerAnchor(queryId);
-            var session = fixture.session(queryId, opened, opened.properties(), sql);
+            var selected = selectedRequest(issuer, fixture.authentication, queryId, opened.selection(), sql);
+            var session = selected.query().withSqlSessionAdmission(selected.freeze(fixture.store));
             var request = fixture.acceptanceRequest(session, "draining-" + queryId);
             var journal = new InMemoryQueryStateJournal();
             var lifecycle = fixture.lifecycle(journal);
             var state = new QueryStateMachine();
             state.bindSql(org.pangrova.parser.syntax.SqlDiagnostics.forReporting(sql));
             state.bindJournalGrant(anchor);
-            assertThat(lifecycle.acceptSession(queryId, sql, session, state, request, 600_000L, anchor)
+            assertThat(lifecycle.acceptSession(queryId, sql, session, state, request, 600_000L, anchor,
+                    fixture.tenant(session.userIdentity()))
                     .newExecution()).isTrue();
             var original = fixture.state.journal(queryId);
             assertCommittedInOrder(original, 0);
@@ -804,12 +1062,13 @@ final class MetaSqlSessionEndToEndTlsTest {
 
     @Test
     void expiredGrantStillDrainsOriginalWorkWhileTerminalStaysPending() throws Exception {
-        try (var fixture = new Fixture()) {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)))) {
             var opened = fixture.openSession();
             String queryId = UUID.randomUUID().toString();
             String sql = "SET 'schema' = 'analytics'";
             var anchor = fixture.registerAnchor(queryId);
-            var session = fixture.session(queryId, opened, opened.properties(), sql);
+            var selected = selectedRequest(issuer, fixture.authentication, queryId, opened.selection(), sql);
+            var session = selected.query().withSqlSessionAdmission(selected.freeze(fixture.store));
             var request = fixture.acceptanceRequest(session, "expired-" + queryId);
             var journal = new InMemoryQueryStateJournal();
             var lifecycle = fixture.lifecycle(journal);
@@ -818,7 +1077,8 @@ final class MetaSqlSessionEndToEndTlsTest {
             state.bindJournalGrant(anchor);
             var tracker = new CoordinatorTaskTracker();
             var scope = state.bindConnectorAuthority(tracker.openQueryIssuance(queryId));
-            assertThat(lifecycle.acceptSession(queryId, sql, session, state, request, 600_000L, anchor)
+            assertThat(lifecycle.acceptSession(queryId, sql, session, state, request, 600_000L, anchor,
+                    fixture.tenant(session.userIdentity()))
                     .newExecution()).isTrue();
             assertThat(lifecycle.reserveCoordinatorStatement(state)).isTrue();
             var progress = new ArrayList<String>();
@@ -884,12 +1144,13 @@ final class MetaSqlSessionEndToEndTlsTest {
     }
 
     private void checkTerminalRecovery(TerminalFault fault, String expectedPhase) throws Exception {
-        try (var fixture = new Fixture()) {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)))) {
             var opened = fixture.openSession();
             var queryId = UUID.randomUUID().toString();
             var anchor = fixture.registerAnchor(queryId);
             String sql = "SET 'schema' = 'analytics'";
-            var session = fixture.session(queryId, opened, opened.properties(), sql);
+            var selected = selectedRequest(issuer, fixture.authentication, queryId, opened.selection(), sql);
+            var session = selected.query().withSqlSessionAdmission(selected.freeze(fixture.store));
             var request = fixture.acceptanceRequest(session, "session-" + queryId);
             var state = new QueryStateMachine();
             state.bindSql(org.pangrova.parser.syntax.SqlDiagnostics.forReporting(sql));
@@ -900,7 +1161,8 @@ final class MetaSqlSessionEndToEndTlsTest {
                     id -> Optional.of(anchor), fixture.authentication,
                     (grant, expiry) -> anchor.equals(grant), fixture.exits::add).open(local);
             lifecycle.setOwner(COORDINATOR_ID);
-            assertThat(lifecycle.acceptSession(queryId, sql, session, state, request, 600_000L, anchor)
+            assertThat(lifecycle.acceptSession(queryId, sql, session, state, request, 600_000L, anchor,
+                    fixture.tenant(session.userIdentity()))
                     .newExecution()).isTrue();
             state.toFinisher().run();
             var context = new QueryTerminalCleanup.Context(queryId, state, "finished");
@@ -943,7 +1205,8 @@ final class MetaSqlSessionEndToEndTlsTest {
             var session = fixture.session(queryId, opened, opened.properties(), sql);
             var mutation = new SqlSessionState.Mutation(queryId, opened.selection(), "schema", "analytics");
             fixture.provider.accept(queryId, sql, session,
-                    fixture.acceptanceRequest(session, "check-freeze"), 600_000L, anchor);
+                    fixture.acceptanceRequest(session, "check-freeze"), 600_000L, anchor,
+                    fixture::requireReady);
             assertThat(fixture.state.freezeWrites.get()).isEqualTo(1);
             var frozen = fixture.state.admissions.get(queryId);
 
@@ -966,7 +1229,8 @@ final class MetaSqlSessionEndToEndTlsTest {
             var session = fixture.session(queryId, opened, opened.properties(), sql);
             var mutation = new SqlSessionState.Mutation(queryId, opened.selection(), "schema", "analytics");
             fixture.provider.accept(queryId, sql, session,
-                    fixture.acceptanceRequest(session, "missing-freeze"), 600_000L, anchor);
+                    fixture.acceptanceRequest(session, "missing-freeze"), 600_000L, anchor,
+                    fixture::requireReady);
             long revision = fixture.state.issuerEnrollmentRevision;
             fixture.state.issuerEnrollmentRevision++;
             assertSqlSessionFailure(() -> fixture.store.set(session, mutation), SqlSessionFailureReason.UNAVAILABLE);
@@ -990,7 +1254,8 @@ final class MetaSqlSessionEndToEndTlsTest {
             var anchor = fixture.registerAnchor(id);
             var session = fixture.session(id, opened, opened.properties(), sql);
             var request = fixture.acceptanceRequest(session, "exact-owner");
-            assertThat(fixture.provider.accept(id, sql, session, request, 600_000L, anchor).newExecution()).isTrue();
+            assertThat(fixture.provider.accept(id, sql, session, request, 600_000L, anchor,
+                    fixture::requireReady).newExecution()).isTrue();
 
             var state = fixture.state;
             var original = state.currentFence;
@@ -1009,7 +1274,8 @@ final class MetaSqlSessionEndToEndTlsTest {
                     original.getIdentity().toBuilder().setIncarnation("restarted"))) {
                 state.currentFence = original.toBuilder().setIdentity(identity).build();
                 assertSqlSessionFailure(replay, SqlSessionFailureReason.UNAVAILABLE);
-                assertSqlSessionFailure(() -> fixture.provider.accept(id, sql, session, verified, 600_000L, anchor),
+                assertSqlSessionFailure(() -> fixture.provider.accept(id, sql, session, verified, 600_000L, anchor,
+                        fixture::requireReady),
                         SqlSessionFailureReason.UNAVAILABLE);
             }
             state.currentFence = original;
@@ -1043,7 +1309,8 @@ final class MetaSqlSessionEndToEndTlsTest {
             var session = fixture.session(queryId, opened, opened.properties(), sql);
             var request = fixture.acceptanceRequest(session, "readback-key");
             fixture.objects.failOpen = true;
-            assertThatThrownBy(() -> fixture.provider.accept(queryId, sql, session, request, 600_000L, anchor))
+            assertThatThrownBy(() -> fixture.provider.accept(queryId, sql, session, request, 600_000L, anchor,
+                    fixture::requireReady))
                     .isInstanceOf(IllegalStateException.class)
                     .hasRootCauseMessage("fixture readback failed");
             var journal = fixture.state.journal(queryId);
@@ -1053,7 +1320,8 @@ final class MetaSqlSessionEndToEndTlsTest {
             assertThat(journal.acknowledgedReads).isEqualTo(1);
             assertThat(fixture.objects.readBudget).isPositive();
             fixture.objects.failOpen = false;
-            assertSqlSessionFailure(() -> fixture.provider.accept(queryId, sql, session, request, 600_000L, anchor),
+            assertSqlSessionFailure(() -> fixture.provider.accept(queryId, sql, session, request, 600_000L, anchor,
+                    fixture::requireReady),
                     SqlSessionFailureReason.UNAVAILABLE);
             assertThat(fixture.objects.puts.get()).isEqualTo(1);
             assertThat(journal.phase).isEqualTo("ACKNOWLEDGED");
@@ -1071,7 +1339,8 @@ final class MetaSqlSessionEndToEndTlsTest {
             var request = fixture.acceptanceRequest(session, "drain-in-flight");
             fixture.objects.afterPut = () ->
                     fixture.state.membership = CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING;
-            assertThatThrownBy(() -> fixture.provider.accept(queryId, sql, session, request, 600_000L, anchor))
+            assertThatThrownBy(() -> fixture.provider.accept(queryId, sql, session, request, 600_000L, anchor,
+                    fixture::requireReady))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("Coordinator is not ready");
             var original = fixture.state.journal(queryId);
             assertThat(original.phase).isEqualTo("ACKNOWLEDGED");
@@ -1114,7 +1383,8 @@ final class MetaSqlSessionEndToEndTlsTest {
                 String sql = "SET 'schema' = 'analytics'";
                 var session = fixture.session(queryId, opened, opened.properties(), sql);
                 var request = fixture.acceptanceRequest(session, "different-" + queryId);
-                assertThatThrownBy(() -> fixture.provider.accept(queryId, sql, session, request, 600_000L, anchor))
+                assertThatThrownBy(() -> fixture.provider.accept(queryId, sql, session, request, 600_000L, anchor,
+                        fixture::requireReady))
                         .isInstanceOf(IllegalStateException.class)
                         .hasMessageContaining("ACK does not match");
                 var journal = fixture.state.journal(queryId);
@@ -1195,7 +1465,8 @@ final class MetaSqlSessionEndToEndTlsTest {
 
             // Missing QueryJournal accepted record: even an exact live FreezeQuery cannot authorize SET.
             fixture.provider.accept(queryId, sql, session,
-                    fixture.acceptanceRequest(session, "missing-journal"), 600_000L, anchor);
+                    fixture.acceptanceRequest(session, "missing-journal"), 600_000L, anchor,
+                    fixture::requireReady);
             assertThat(fixture.state.journals.remove(queryId).accepted).isTrue();
             assertSqlSessionFailure(() -> fixture.store.set(session, mutation), SqlSessionFailureReason.UNAVAILABLE);
             assertThat(fixture.state.admissions).containsKey(queryId);
@@ -1229,7 +1500,8 @@ final class MetaSqlSessionEndToEndTlsTest {
             fixture.state.policyScopeOverride = "99".repeat(32);
             var session = fixture.session(queryId, opened, opened.properties(), "SET 'schema' = 'analytics'");
             assertThatThrownBy(() -> fixture.provider.accept(queryId, "SET 'schema' = 'analytics'",
-                    session, fixture.acceptanceRequest(session, "policy-key"), 600_000L, anchor))
+                    session, fixture.acceptanceRequest(session, "policy-key"), 600_000L, anchor,
+                    fixture::requireReady))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("provider policy differs");
             assertThat(fixture.objects.puts.get()).isZero();
@@ -1252,7 +1524,8 @@ final class MetaSqlSessionEndToEndTlsTest {
             fixture.objects.failPut = true;
             var session = fixture.session(queryId, opened, opened.properties(), "SET 'schema' = 'analytics'");
             assertThatThrownBy(() -> fixture.provider.accept(queryId, "SET 'schema' = 'analytics'",
-                    session, fixture.acceptanceRequest(session, "io-key"), 600_000L, anchor))
+                    session, fixture.acceptanceRequest(session, "io-key"), 600_000L, anchor,
+                    fixture::requireReady))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("provider I/O");
             assertThat(fixture.state.journal(queryId).accepted).isFalse();
@@ -1265,7 +1538,8 @@ final class MetaSqlSessionEndToEndTlsTest {
     private static void assertAcceptedDenied(Fixture fixture, String queryId, QuerySession session,
             ExecutionAnchor anchor, String sql) {
         assertThatThrownBy(() -> fixture.provider.accept(queryId, sql, session,
-                fixture.acceptanceRequest(session, "key-" + queryId), 600_000L, anchor))
+                fixture.acceptanceRequest(session, "key-" + queryId), 600_000L, anchor,
+                fixture::requireReady))
                 .isInstanceOf(SqlSessionException.class)
                 .extracting(failure -> ((SqlSessionException) failure).reason())
                 .isEqualTo(SqlSessionFailureReason.UNAVAILABLE);
@@ -1407,9 +1681,58 @@ final class MetaSqlSessionEndToEndTlsTest {
             authentication = new AuthenticationManager(authenticators);
         }
 
+        UserIdentity authenticatedUser(SignedOidcIssuer issuer) throws Exception {
+            return authentication.authenticateForeground(new AuthenticationRequest(null, null,
+                    issuer.token("pangrova", true, PRINCIPAL), null, Map.of(), "127.0.0.1"))
+                    .proof().orElseThrow().identity();
+        }
+
+        // The original membership authority loses readiness exactly at the selected mTLS boundary.
+        // The journal and execution lease remain live to distinguish the two authorizations.
+        private VerifiedTenant tenantUntil(UserIdentity identity, AtomicLong cutoff) {
+            // The first actor proof is used to read the receipt. The second authorizes a fresh write.
+            long lastLive = cutoff.get() + (cutoff == state.issuerReads || cutoff == state.providerReads ? 1 : 0);
+            var source = coordinatorClient.sourceCatalogAuthority(sourceRoute);
+            var membership = new MetaTenantMembership(source, () -> {
+                requireReady();
+                if (cutoff.get() > lastLive) throw new IllegalStateException("Membership no longer current");
+            });
+            return new MetaTenantAdmission(membership, store.callTimeout())
+                    .resolveTenant(identity, ignored -> new LocalUsage(0, 0));
+        }
+
+        private VerifiedTenant tenant(UserIdentity identity) {
+            return new MetaTenantAdmission(sessionMembership().tenants(), store.callTimeout())
+                    .resolveTenant(identity, ignored -> new LocalUsage(0, 0));
+        }
+
+        private MetaSqlSessionMembership sessionMembership() {
+            var source = coordinatorClient.sourceCatalogAuthority(sourceRoute);
+            return new MetaSqlSessionMembership(store, new MetaTenantMembership(source, this::requireReady));
+        }
+
+        QueryRuntimeFactory queryRuntime(SignedOidcIssuer issuer, String peerKey) {
+            var core = new CoordinatorBootstrapConfig.CoreConfig(COORDINATOR_ID, 0,
+                    CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, CoordinatorDeploymentRole.QUERY,
+                    "127.0.0.1");
+            var defaults = CoordinatorBootstrapConfig.FeatureFlags.allDisabled();
+            var flags = new CoordinatorBootstrapConfig.FeatureFlags(false, true, true, false, false, false,
+                    true, false, false, false, false, false, false, defaults.shuffleMode(), List.of(),
+                    defaults.shuffleProvider(), Map.of());
+            var security = new CoordinatorBootstrapConfig.SecurityConfig(
+                    Optional.of(CoordinatorAuthenticatorFactories.select("OAUTH2")),
+                    "query-admission-test-internal-secret", Map.of("issuerUri", issuer.uri(), "audience", "pangrova"),
+                    peerKey);
+            var config = new CoordinatorBootstrapConfig(core, flags, CoordinatorBootstrapConfig.QueryConfig.defaults(),
+                    CoordinatorBootstrapConfig.TransportConfig.defaults(),
+                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, security, null);
+            return new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
+                    config, null, null, null, null, null, null, Optional.of(sessionMembership()),
+                    Optional.of(new InMemoryWorkerRegistry()), Optional.of(journalAuthority())));
+        }
+
         SqlSessionHttp http(SignedOidcIssuer issuer) throws Exception {
-            var membership = QueryBootstrap.sessionMembership(true, new MetaSqlSessionMembership(
-                    store, coordinatorClient.sourceCatalogAuthority(sourceRoute), this::requireReady), () -> {
+            var membership = QueryBootstrap.sessionMembership(true, sessionMembership(), () -> {
                 throw new AssertionError("SQL session touched the JDBC tenant resolver in Meta mode");
             });
             // An authenticator may assert tenant_id only after the actual signed token has been verified.
@@ -1439,11 +1762,15 @@ final class MetaSqlSessionEndToEndTlsTest {
             objects.requireLive();
         }
 
+        private MetaQueryJournalLifecycle.Authority journalAuthority() {
+            return new MetaQueryJournalLifecycle.Authority(provider,
+                    id -> Optional.ofNullable(state.anchors.get(id)), authentication,
+                    (grant, expiry) -> grant.equals(state.anchors.get(grant.executionId())), exits::add);
+        }
+
         MetaQueryJournalLifecycle lifecycle(InMemoryQueryStateJournal journal) {
             var local = org.pangrova.coordinator.query.QueryManagerCollaborators.journal(journal, null);
-            var lifecycle = new MetaQueryJournalLifecycle.Authority(provider,
-                    id -> Optional.ofNullable(state.anchors.get(id)), authentication,
-                    (grant, expiry) -> grant.equals(state.anchors.get(grant.executionId())), exits::add).open(local);
+            var lifecycle = journalAuthority().open(local);
             lifecycle.setOwner(COORDINATOR_ID);
             return lifecycle;
         }
@@ -1515,6 +1842,9 @@ final class MetaSqlSessionEndToEndTlsTest {
         final MetaRoute executionRoute;
         final AtomicLong applied = new AtomicLong(100);
         final AtomicLong revision = new AtomicLong(100);
+        final AtomicLong issuerReads = new AtomicLong();
+        final AtomicLong providerReads = new AtomicLong();
+        final AtomicLong initialReservations = new AtomicLong();
         final AtomicLong freezeWrites = new AtomicLong();
         final AtomicLong admissionReads = new AtomicLong();
         final AtomicLong setRequests = new AtomicLong();
@@ -1541,6 +1871,8 @@ final class MetaSqlSessionEndToEndTlsTest {
         final AtomicLong membershipReads = new AtomicLong();
         final AtomicLong sessionReads = new AtomicLong();
         volatile String membershipTenant = TENANT;
+        volatile TenantQueryLimits queryLimits = new TenantQueryLimits(0, 64, 10_000, 1L << 40);
+        volatile boolean omitScanLimit;
         volatile String tenantClaim;
         volatile boolean expiredMembership;
         volatile AnchorInstant membershipExpiry;
@@ -1841,7 +2173,11 @@ final class MetaSqlSessionEndToEndTlsTest {
                         .setObservationExpiresAt(state.membershipExpiry)
                         .setAuthorizationRevision(50).setPrincipal(PRINCIPAL);
                 if (state.tenantActive) {
-                    observed.setTenant(state.membershipTenant).setMaxConcurrentQueries(0);
+                    var limits = state.queryLimits;
+                    observed.setTenant(state.membershipTenant).setMaxConcurrentQueries(limits.maxConcurrentQueries())
+                            .setMaxQueuedQueries(limits.maxQueuedQueries())
+                            .setMaxDailyQueryCount(limits.maxDailyQueryCount());
+                    if (!state.omitScanLimit) observed.setMaxDailyScanBytes(limits.maxDailyScanBytes());
                 }
                 out.onNext(ReadSourceCatalogAclResponse.newBuilder().setMembership(observed).build());
             }
@@ -1857,6 +2193,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                 return;
             }
             state.issuerDeadline = request.getAbsoluteDeadline();
+            state.issuerReads.incrementAndGet();
             state.beforeIssuerReply.run();
             var actor = state.issuerActor(request.getRoute()).toBuilder();
             var deadline = request.getAbsoluteDeadline();
@@ -2327,6 +2664,7 @@ final class MetaSqlSessionEndToEndTlsTest {
         @Override public void readCurrentJournalProviderActor(ReadCurrentJournalProviderActorRequest request,
                 StreamObserver<ReadCurrentSourceActorResponse> out) {
             if (!providerCall()) { out.onNext(ReadCurrentSourceActorResponse.getDefaultInstance()); out.onCompleted(); return; }
+            state.providerReads.incrementAndGet();
             out.onNext(ReadCurrentSourceActorResponse.newBuilder()
                     .setObservation(state.providerActor(request.getExecutionRoute())).build());
             out.onCompleted();
@@ -2375,6 +2713,7 @@ final class MetaSqlSessionEndToEndTlsTest {
         }
 
         private QueryJournalMutationResponse reserve(QueryJournalMutationRequest request, byte[] body) {
+            state.initialReservations.incrementAndGet();
             if (body.length == 0 || body[0] != 2) throw new IllegalArgumentException("reserve body");
             var draft = decodeDraft(body);
             if (!state.coordinatorEnrolled || !state.ready() || !state.budgetProvisioned

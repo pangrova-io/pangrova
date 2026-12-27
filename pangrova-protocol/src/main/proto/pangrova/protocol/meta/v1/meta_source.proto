@@ -693,8 +693,8 @@ message SourceCatalogAclObservation {
   bool authorized = 16;
 }
 
-// A successful observation contains both tenant and signed query limit, or
-// neither if the selected principal has no active tenant. Zero is a real limit.
+// An active membership carries the tenant and all four signed query limits.
+// A proven absence carries none of them. Zero is an explicit limit.
 message SourceTenantMembershipObservation {
   ReadRoute route = 1;
   RaftLogId applied = 2;
@@ -704,6 +704,9 @@ message SourceTenantMembershipObservation {
   string principal = 6;
   optional string tenant = 7;
   optional uint32 max_concurrent_queries = 8;
+  optional uint32 max_queued_queries = 9;
+  optional uint64 max_daily_query_count = 10;
+  optional uint64 max_daily_scan_bytes = 11;
 }
 
 message ReadSourceCatalogAclResponse {

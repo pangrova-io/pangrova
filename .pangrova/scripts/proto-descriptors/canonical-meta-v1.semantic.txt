@@ -3256,8 +3256,14 @@ file {
     field { name: "principal" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "principal" }
     field { name: "tenant" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "tenant" proto3_optional: true }
     field { name: "max_concurrent_queries" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "maxConcurrentQueries" proto3_optional: true }
+    field { name: "max_queued_queries" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 2 json_name: "maxQueuedQueries" proto3_optional: true }
+    field { name: "max_daily_query_count" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "maxDailyQueryCount" proto3_optional: true }
+    field { name: "max_daily_scan_bytes" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 4 json_name: "maxDailyScanBytes" proto3_optional: true }
     oneof_decl { name: "_tenant" }
     oneof_decl { name: "_max_concurrent_queries" }
+    oneof_decl { name: "_max_queued_queries" }
+    oneof_decl { name: "_max_daily_query_count" }
+    oneof_decl { name: "_max_daily_scan_bytes" }
   }
   message_type {
     name: "ReadSourceCatalogAclResponse"

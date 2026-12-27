@@ -8,6 +8,9 @@ import org.pangrova.query.api.audit.QueryAuditSink;
 import org.pangrova.query.event.QueryEventDispatcher;
 import org.pangrova.query.lifecycle.QueryAdmissionPort;
 import org.pangrova.query.lifecycle.QueryAuditPort;
+import org.pangrova.query.lifecycle.TenantAdmissionPort;
+import org.pangrova.security.tenant.TenantQueryGuard;
+import org.pangrova.security.tenant.TenantUsage;
 import org.pangrova.query.profiling.OperatorStatsSource;
 import org.pangrova.security.audit.AuditEventEmitter;
 
@@ -47,17 +50,19 @@ public final class QueryManagerCollaborators {
     }
 
     /** Binds tenant resolution and its live concurrent-query quota. */
-    public static org.pangrova.query.lifecycle.TenantAdmissionPort tenant(
+    public static TenantAdmissionPort tenant(
             org.pangrova.security.tenant.TenantResolver resolver,
             org.pangrova.security.tenant.QuotaChecker checker) {
         if (resolver == null || checker == null) {
             return null;
         }
-        return (user, usageByTenant) -> new org.pangrova.security.tenant.TenantQueryGuard(
-                resolver, checker, tenantId -> {
-                    var usage = usageByTenant.apply(tenantId);
-                    return new org.pangrova.security.tenant.TenantUsage(
-                            usage.concurrentQueries(), usage.queuedQueries(), 0L, 0L);
-                }).checkAndResolve(user);
+        return (user, usageByTenant) -> {
+            var guard = new TenantQueryGuard(resolver, checker, tenantId -> {
+                var usage = usageByTenant.apply(tenantId);
+                return new TenantUsage(usage.concurrentQueries(), usage.queuedQueries(), 0L, 0L);
+            });
+            var tenant = guard.resolveActiveTenant(user);
+            return TenantAdmissionPort.VerifiedTenant.resolved(tenant, () -> guard.requireQuota(tenant));
+        };
     }
 }

@@ -656,7 +656,12 @@ mod tests {
                 active: true,
                 allowed_catalogs: vec!["lake".into()],
                 allowed_schemas: vec!["raw".into()],
-                max_concurrent_queries: 32,
+                query_limits: crate::source::acl::TenantQueryLimits {
+                    max_concurrent_queries: 32,
+                    max_queued_queries: 64,
+                    max_daily_query_count: 10_000,
+                    max_daily_scan_bytes: 1_099_511_627_776,
+                },
             })),
             // Controlled fixture starts with no original active sessions; the positive
             // empty roster is part of the original signed import, not synthesized at OPEN.
@@ -817,6 +822,23 @@ mod tests {
                 index: 10,
             };
             page.verify(&pending, &policy, prior, &provider).unwrap();
+            let mut substituted = page.clone();
+            let tenant = substituted
+                .rows
+                .iter_mut()
+                .find_map(|row| match row {
+                    SourceBootstrapCell::Acl(AclCell::Tenant(tenant)) => Some(tenant),
+                    _ => None,
+                })
+                .unwrap();
+            tenant.query_limits.max_queued_queries += 1;
+            assert_eq!(
+                substituted.encode().unwrap().len(),
+                page.encode().unwrap().len()
+            );
+            assert!(substituted
+                .verify(&pending, &policy, prior, &provider)
+                .is_err());
             complete
                 .verify(&pending, &policy, prior, &provider)
                 .unwrap();
@@ -1075,6 +1097,7 @@ impl PendingSourceImportProof {
         complete: Option<&crate::source::bootstrap::receipt::SourceBootstrapReceipt>,
     ) -> Result<bool, CodecError> {
         let budget = self.budget.ok_or(CodecError::Inconsistent)?;
+        let initial_rows_sha256 = self.roster.initial_rows_sha256();
         let (root, records, bytes) = self.roster.finish();
         if budget.max_records != policy.maximum_records
             || budget.max_bytes != policy.maximum_bytes
@@ -1118,6 +1141,7 @@ impl PendingSourceImportProof {
             return Ok(false);
         };
         if !all_rows
+            || receipt.initial_rows_sha256 != initial_rows_sha256
             || receipt.evidence.pending != *pending
             || receipt.evidence.policy_sha256 != policy.commitment()?
             || receipt.evidence.verified_original_authority != policy.initial_authority

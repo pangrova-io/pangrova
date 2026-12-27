@@ -12,6 +12,7 @@ import org.pangrova.query.api.submission.AsyncSubmitConfig;
 import org.pangrova.query.api.session.SqlSessionStore;
 import org.pangrova.persistence.query.postgresql.session.JdbcSqlSessionStore;
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort;
+import org.pangrova.query.lifecycle.TenantAdmissionPort;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.query.runtime.QueryManagerContext;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
@@ -86,32 +87,25 @@ final class QueryRuntimeFactory {
 
     SqlSessionStore createSqlSessionStore(QueryStateJournal journal, boolean durableStatementOwner) {
         var config = dependencies.config();
-        var modules = dependencies.moduleBootstrap();
-        boolean metaMode = dependencies.metaSqlSessionStore().isPresent()
-                || dependencies.metaWorkerRegistry().isPresent();
+        var meta = dependencies.selectedMetaMembership();
         boolean eligible = durableStatementOwner
                 && config.securityEnabled() && config.tenantEnabled() && config.securityConfig() != null
-                && config.securityConfig().authenticatesClients() && config.securityConfig().queryPeerKey() != null
-                && modules != null && modules.getTenantResolver() != null && modules.getQuotaChecker() != null;
-        if (metaMode) {
+                && config.securityConfig().authenticatesClients() && config.securityConfig().queryPeerKey() != null;
+        if (meta.isPresent()) {
             if (!eligible) {
                 throw new IllegalStateException(
                         "Meta SQL session endpoint requires durable statement ownership, authenticated "
-                                + "tenancy, an active tenant resolver/quota owner and the durable query journal");
+                                + "tenancy and a configured query peer key");
             }
-            if (dependencies.metaQueryJournal().isEmpty()
-                    || dependencies.metaSqlSessionStore().isEmpty()) {
-                throw new IllegalStateException(
-                        "Meta SQL session endpoint requires the Meta SQL session store and "
-                                + "QueryJournal accepted-assignment provider");
-            }
-            return selectSqlSessionStore(dependencies.metaSqlSessionStore(),
+            return selectSqlSessionStore(meta.map(MetaSqlSessionMembership::store),
                     dependencies.metaWorkerRegistry(), dependencies.metadataDataSource());
         }
-        if (!eligible || journal.durableRetirement().isEmpty()) {
+        var modules = dependencies.moduleBootstrap();
+        if (!eligible || modules == null || modules.getTenantResolver() == null || modules.getQuotaChecker() == null
+                || journal.durableRetirement().isEmpty()) {
             return null;
         }
-        return selectSqlSessionStore(dependencies.metaSqlSessionStore(), dependencies.metaWorkerRegistry(),
+        return selectSqlSessionStore(java.util.Optional.empty(), dependencies.metaWorkerRegistry(),
                 dependencies.metadataDataSource());
     }
 
@@ -159,6 +153,11 @@ final class QueryRuntimeFactory {
             java.util.Optional<org.pangrova.query.api.retention.ReaderPinLifecycle> readerPins,
             SqlSessionStore sqlSessions) {
         java.util.Objects.requireNonNull(stateJournal, "stateJournal must be selected explicitly");
+        var meta = dependencies.selectedMetaMembership();
+        if (meta.isPresent() && meta.orElseThrow().store() != sqlSessions) {
+            throw new IllegalStateException("Query admission requires the selected Meta SQL session store");
+        }
+        var tenant = tenantAdmission();
         AsyncSubmitConfig asyncConfig = AsyncSubmitConfig.defaultEnabled();
         ExecutorService asyncExecutor = createAsyncSubmitExecutor();
         ScheduledExecutorService submitDeadlines = ManagedExecutorFactory.newScheduledThreadPool(
@@ -181,10 +180,7 @@ final class QueryRuntimeFactory {
             }
             QueryManagerContext context = new QueryManagerContext(
                     queryDispatcher, dependencies.tracingProvider(), dependencies.metricsProvider(),
-                    org.pangrova.coordinator.query.QueryManagerCollaborators.tenant(
-                            dependencies.moduleBootstrap().getTenantResolver(),
-                            dependencies.moduleBootstrap().getQuotaChecker()),
-                    admission, audit, journal,
+                    tenant, admission, audit, journal,
                     null, asyncConfig, asyncExecutor, submitDeadlines,
                     new OtelExecutionTraceContextFactory(), sqlSessions);
             LOG.info("event=async_submit_wired enabled={} submitTimeoutMs={}",
@@ -199,13 +195,27 @@ final class QueryRuntimeFactory {
         return new QueryManagerResult(queryManager, auditEmitter, asyncExecutor, submitDeadlines);
     }
 
+    /** Both entry points must use the selected Meta membership client before any process-local resolver. */
+    TenantAdmissionPort tenantAdmission() {
+        var meta = dependencies.selectedMetaMembership();
+        if (meta.isPresent()) {
+            var sessions = meta.orElseThrow();
+            return new MetaTenantAdmission(sessions.tenants(), sessions.store().callTimeout());
+        }
+        var modules = dependencies.moduleBootstrap();
+        return org.pangrova.coordinator.query.QueryManagerCollaborators.tenant(
+                modules.getTenantResolver(), modules.getQuotaChecker());
+    }
+
     /** Configure tenant budget enforcement before accepting submissions. */
     void configureTenantAdmission(QueryManager manager, WorkerManager workers) {
+        if (dependencies.selectedMetaMembership().isPresent()) {
+            manager.enableDurableTenantCapacity();
+            return;
+        }
         var modules = dependencies.moduleBootstrap();
         if (modules == null || modules.getTenantResolver() == null || modules.getQuotaChecker() == null) return;
-        if (dependencies.metaQueryJournal().isPresent()) {
-            manager.enableDurableTenantCapacity();
-        } else if (dependencies.metadataDataSource() != null) {
+        if (dependencies.metadataDataSource() != null) {
             JdbcClusterConcurrencySlots.verifyAuthority(dependencies.metadataDataSource());
             manager.enableDurableTenantCapacity();
         } else {
@@ -226,28 +236,25 @@ final class QueryRuntimeFactory {
             DataSource metadataDataSource,
             QueryAuditService queryAuditService,
             OperatorStatsSource operatorStats,
-            java.util.Optional<SqlSessionStore> metaSqlSessionStore,
+            java.util.Optional<MetaSqlSessionMembership> metaSqlSessionMembership,
             java.util.Optional<WorkerRegistry> metaWorkerRegistry,
             java.util.Optional<MetaQueryJournalLifecycle.Authority> metaQueryJournal) {
         Dependencies {
-            java.util.Objects.requireNonNull(metaSqlSessionStore, "metaSqlSessionStore");
+            java.util.Objects.requireNonNull(metaSqlSessionMembership, "metaSqlSessionMembership");
             java.util.Objects.requireNonNull(metaWorkerRegistry, "metaWorkerRegistry");
             java.util.Objects.requireNonNull(metaQueryJournal, "metaQueryJournal");
         }
 
-        Dependencies(
-                CoordinatorBootstrapConfig config,
-                TracingProvider tracingProvider,
-                MetricsProvider metricsProvider,
-                ModuleIntegrationBootstrap moduleBootstrap,
-                DataSource metadataDataSource,
-                QueryAuditService queryAuditService,
-                OperatorStatsSource operatorStats,
-                java.util.Optional<SqlSessionStore> metaSqlSessionStore,
-                java.util.Optional<WorkerRegistry> metaWorkerRegistry) {
-            this(config, tracingProvider, metricsProvider, moduleBootstrap, metadataDataSource,
-                    queryAuditService, operatorStats, metaSqlSessionStore, metaWorkerRegistry,
-                    java.util.Optional.empty());
+        /** A partial Meta assembly must never select a JDBC or in-memory tenant resolver. */
+        java.util.Optional<MetaSqlSessionMembership> selectedMetaMembership() {
+            if (metaSqlSessionMembership.isEmpty() && metaWorkerRegistry.isEmpty() && metaQueryJournal.isEmpty()) {
+                return java.util.Optional.empty();
+            }
+            if (metaSqlSessionMembership.isEmpty() || metaWorkerRegistry.isEmpty() || metaQueryJournal.isEmpty()) {
+                throw new IllegalStateException(
+                        "Meta queries require Worker discovery, Meta SQL session membership and QueryJournal");
+            }
+            return metaSqlSessionMembership;
         }
 
         Dependencies(
@@ -259,20 +266,8 @@ final class QueryRuntimeFactory {
                 QueryAuditService queryAuditService,
                 OperatorStatsSource operatorStats) {
             this(config, tracingProvider, metricsProvider, moduleBootstrap, metadataDataSource,
-                    queryAuditService, operatorStats, java.util.Optional.empty(), java.util.Optional.empty());
-        }
-
-        Dependencies(
-                CoordinatorBootstrapConfig config,
-                TracingProvider tracingProvider,
-                MetricsProvider metricsProvider,
-                ModuleIntegrationBootstrap moduleBootstrap,
-                DataSource metadataDataSource,
-                QueryAuditService queryAuditService,
-                OperatorStatsSource operatorStats,
-                java.util.Optional<SqlSessionStore> metaSqlSessionStore) {
-            this(config, tracingProvider, metricsProvider, moduleBootstrap, metadataDataSource,
-                    queryAuditService, operatorStats, metaSqlSessionStore, java.util.Optional.empty());
+                    queryAuditService, operatorStats, java.util.Optional.empty(), java.util.Optional.empty(),
+                    java.util.Optional.empty());
         }
     }
 

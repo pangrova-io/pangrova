@@ -48,8 +48,8 @@ record LiveTenantMembership(long authorizationRevision) {
         active.requireLive();
         assertEquals(MEMBER, active.principal());
         assertEquals("tenant-a", active.tenant());
-        // The tenant-wide signed bound is independent of a request's lower execution permit.
-        assertEquals(32, active.maxConcurrentQueries());
+        // Re-read all four values from the signed bootstrap roster, even across restart and replacement.
+        assertEquals(new TenantQueryLimits(32, 64, 10_000, 1L << 40), active.queryLimits());
         return active;
     }
 

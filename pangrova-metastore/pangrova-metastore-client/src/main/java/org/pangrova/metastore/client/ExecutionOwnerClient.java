@@ -81,6 +81,11 @@ public final class ExecutionOwnerClient {
         return route.equals(expectedRoute) && owner.equals(expectedOwner) && maxAnchors == expectedCap;
     }
 
+    /** Validate the exact execution permit tenant before admitting work or looking up a replay. */
+    public static void requireTenantId(String tenantId) {
+        ExecutionOwnerIntentCodec.tenantIdBytes(tenantId);
+    }
+
     /** Recover an external-write reservation using this same selected authority and process. */
     public TaskWindowRecovery taskWindows() {
         return new TaskWindowRecovery(this, selected, MetaWireCodec.encodeRoute(route), owner);

@@ -113,20 +113,52 @@ final class TenantMembershipClientTlsTest {
         assertEquals("alice", active.principal());
         assertEquals(2, active.authorizationRevision());
         assertEquals("tenant-a", active.tenant());
-        assertEquals(0, active.maxConcurrentQueries());
+        assertEquals(new TenantQueryLimits(0, 0, 0, 0), active.queryLimits());
         assertEquals(ReadSourceCatalogAclRequest.newBuilder().setRoute(MetaWireCodec.encodeRoute(ROUTE))
                 .setPrincipal("alice").setResolveTenantFromPrincipal(true).setMembershipOnly(true)
                 .setExpectedAuthorizationRevision(2).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
                 .build(), service.request);
-        service.alter = value -> value.setMaxConcurrentQueries(Integer.MAX_VALUE);
+        service.alter = value -> value.setMaxConcurrentQueries(Integer.MAX_VALUE)
+                .setMaxQueuedQueries(Integer.MAX_VALUE).setMaxDailyQueryCount(Long.MAX_VALUE)
+                .setMaxDailyScanBytes(Long.MAX_VALUE);
         var next = source.readTenantMembership("alice", OptionalLong.empty(), deadline, workflow());
-        assertEquals(Integer.MAX_VALUE, assertInstanceOf(ActiveTenantMembership.class, next).maxConcurrentQueries());
+        assertEquals(new TenantQueryLimits(Integer.MAX_VALUE, Integer.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE),
+                assertInstanceOf(ActiveTenantMembership.class, next).queryLimits());
         assertFalse(service.request.hasExpectedAuthorizationRevision());
     }
 
     @Test
+    void signedCeilingsStayDistinctAndDailyValuesRetainAllBits() {
+        service.alter = value -> value.setMaxConcurrentQueries(7).setMaxQueuedQueries(11)
+                .setMaxDailyQueryCount((1L << 32) + 17).setMaxDailyScanBytes((1L << 48) + 23);
+        var active = assertInstanceOf(ActiveTenantMembership.class, read());
+        assertEquals(new TenantQueryLimits(7, 11, (1L << 32) + 17, (1L << 48) + 23), active.queryLimits());
+    }
+
+    @Test
+    void membershipRejectsEveryPartialCombinationIncludingOnlyAConcurrencyLimit() {
+        var clear = List.<UnaryOperator<SourceTenantMembershipObservation.Builder>>of(
+                SourceTenantMembershipObservation.Builder::clearTenant,
+                SourceTenantMembershipObservation.Builder::clearMaxConcurrentQueries,
+                SourceTenantMembershipObservation.Builder::clearMaxQueuedQueries,
+                SourceTenantMembershipObservation.Builder::clearMaxDailyQueryCount,
+                SourceTenantMembershipObservation.Builder::clearMaxDailyScanBytes);
+        int all = (1 << clear.size()) - 1;
+        for (int subset = 1; subset < all; subset++) {
+            int missing = subset;
+            service.alter = value -> {
+                for (int field = 0; field < clear.size(); field++) {
+                    if ((missing & (1 << field)) != 0) clear.get(field).apply(value);
+                }
+                return value;
+            };
+            assertMalformed();
+        }
+    }
+
+    @Test
     void authoritativeAbsenceIsDistinctFromUnavailableAndCannotStandInForFileAcl() {
-        service.alter = value -> value.clearTenant().clearMaxConcurrentQueries();
+        service.alter = TenantMembershipClientTlsTest::withoutMembership;
         var absent = assertInstanceOf(NoActiveTenantMembership.class, read());
         assertEquals("alice", absent.principal());
         assertEquals(2, absent.authorizationRevision());
@@ -162,7 +194,8 @@ final class TenantMembershipClientTlsTest {
                 v -> v.setObservationExpiresAt(MetaWireCodec.encodeInstant(Instant.now().plusSeconds(6))),
                 v -> v.setPrincipal("bob"), v -> v.setAuthorizationRevision(3),
                 v -> v.clearTenant(), v -> v.clearMaxConcurrentQueries(),
-                v -> v.setMaxConcurrentQueries(Integer.MIN_VALUE),
+                v -> v.setMaxConcurrentQueries(Integer.MIN_VALUE), v -> v.setMaxQueuedQueries(Integer.MIN_VALUE),
+                v -> v.setMaxDailyQueryCount(Long.MIN_VALUE), v -> v.setMaxDailyScanBytes(Long.MIN_VALUE),
                 v -> v.setTenant(" "), v -> v.setTenant("租".repeat(342)));
         for (var change : wrong) {
             service.alter = change;
@@ -222,13 +255,18 @@ final class TenantMembershipClientTlsTest {
             var elapsed = new AtomicLong();
             var now = Instant.now();
             var workflow = MetaCallDeadline.fromOriginalSample(deadline, CAP, now, 0, now, Instant::now, elapsed::get);
-            service.alter = v -> active ? v : v.clearTenant().clearMaxConcurrentQueries();
+            service.alter = v -> active ? v : withoutMembership(v);
             var result = source.readTenantMembership("alice", OptionalLong.empty(), deadline, workflow);
             var verified = assertInstanceOf(SourceCatalogAuthorityClient.VerifiedTenantMembership.class, result);
             verified.requireLive();
             elapsed.set(Duration.ofSeconds(5).toNanos());
             assertEquals(Status.Code.DEADLINE_EXCEEDED,
                     assertThrows(StatusRuntimeException.class, verified::requireLive).getStatus().getCode());
+            if (active) {
+                var membership = assertInstanceOf(ActiveTenantMembership.class, result);
+                assertEquals(Status.Code.DEADLINE_EXCEEDED,
+                        assertThrows(StatusRuntimeException.class, membership::queryLimits).getStatus().getCode());
+            }
         }
     }
 
@@ -241,6 +279,12 @@ final class TenantMembershipClientTlsTest {
         assertEquals(Status.Code.DEADLINE_EXCEEDED, assertThrows(StatusRuntimeException.class,
                 () -> source.readTenantMembership("alice", OptionalLong.empty(), deadline, workflow))
                 .getStatus().getCode());
+    }
+
+    private static SourceTenantMembershipObservation.Builder withoutMembership(
+            SourceTenantMembershipObservation.Builder value) {
+        return value.clearTenant().clearMaxConcurrentQueries().clearMaxQueuedQueries()
+                .clearMaxDailyQueryCount().clearMaxDailyScanBytes();
     }
 
     private MetaCallDeadline workflow() { return MetaCallDeadline.start(deadline, CAP); }
@@ -269,7 +313,8 @@ final class TenantMembershipClientTlsTest {
                     .setObservedAt(MetaWireCodec.encodeInstant(now))
                     .setObservationExpiresAt(MetaWireCodec.encodeInstant(now.plusSeconds(4)))
                     .setPrincipal(input.getPrincipal()).setAuthorizationRevision(2)
-                    .setTenant("tenant-a").setMaxConcurrentQueries(0);
+                    .setTenant("tenant-a").setMaxConcurrentQueries(0).setMaxQueuedQueries(0)
+                    .setMaxDailyQueryCount(0).setMaxDailyScanBytes(0);
             beforeReply.run();
             out.onNext(override != null ? override : ReadSourceCatalogAclResponse.newBuilder()
                     .setMembership(alter.apply(value)).build());

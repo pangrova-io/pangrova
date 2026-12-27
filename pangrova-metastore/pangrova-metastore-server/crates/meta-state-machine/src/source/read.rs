@@ -21,7 +21,9 @@ pub(crate) fn tenant_query_limit(
     let AclCell::Tenant(authority) = selection::checked_acl(&raw, id, applied.index)? else {
         return Err(err("expected tenant ACL record"));
     };
-    Ok(authority.active.then_some(authority.max_concurrent_queries))
+    Ok(authority
+        .active
+        .then_some(authority.query_limits.max_concurrent_queries))
 }
 
 /// Exact read-only original pending catalog transfer. The only late custody
@@ -693,7 +695,7 @@ fn selected_acl_reader(
 pub enum SourceActiveTenantRead {
     Active {
         tenant_id: String,
-        max_concurrent_queries: u32,
+        query_limits: meta_protocol::source::acl::TenantQueryLimits,
         authorization_revision: u64,
         valid_through: meta_protocol::command::InstantValue,
     },
@@ -761,7 +763,7 @@ pub fn read_source_active_tenant(
     }
     Ok(Active {
         tenant_id: tenant.tenant,
-        max_concurrent_queries: tenant.max_concurrent_queries,
+        query_limits: tenant.query_limits,
         authorization_revision,
         valid_through,
     })

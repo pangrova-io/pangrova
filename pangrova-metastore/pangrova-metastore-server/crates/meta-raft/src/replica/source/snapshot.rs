@@ -131,7 +131,10 @@ pub(in crate::replica) struct SourceGeneration<'a, 'b> {
     receipt: Option<SourceBootstrapReceipt>,
     full: Option<(SourceSnapshotContext<'a, 'b>, SourceSnapshotProof)>,
     prefix: Option<PendingImport>,
+    tenants: policy::ImmutableTenantRoster,
     baseline_through: u64,
+    catalog_qualified_at: u64,
+    imported_through: u64,
     allow_partial_reopen: bool,
 }
 impl<'a, 'b> SourceGeneration<'a, 'b> {
@@ -353,7 +356,10 @@ impl<'a, 'b> SourceGeneration<'a, 'b> {
             receipt,
             full,
             prefix,
+            tenants: policy::ImmutableTenantRoster::default(),
             baseline_through,
+            catalog_qualified_at: config_revision,
+            imported_through: domain_revision,
             allow_partial_reopen,
         }))
     }
@@ -364,8 +370,20 @@ impl<'a, 'b> SourceGeneration<'a, 'b> {
         raw: &[u8],
         watch: &mut WatchClosure,
     ) -> io::Result<()> {
+        // Tenant policy has no live writer. A later domain charge for a
+        // session or role cannot legitimize a rewritten tenant authority.
+        if matches!(
+            record.value,
+            SourceRelativeValue::Acl(meta_protocol::source::acl::AclCell::Tenant(_))
+        ) && (record.revision <= self.catalog_qualified_at
+            || record.revision > self.imported_through)
+        {
+            return Err(err("tenant authority revision outside signed import"));
+        }
         if let Some(prefix) = &mut self.prefix {
             prefix.observe(record, relative, raw)?;
+        } else {
+            self.tenants.observe(record, relative, raw).map_err(err)?;
         }
         if let Some((ctx, proof)) = &mut self.full {
             ctx.check(record)?;
@@ -400,6 +418,18 @@ impl<'a, 'b> SourceGeneration<'a, 'b> {
                 return Err(err(
                     "incomplete original source import cannot publish recoverable snapshot",
                 ));
+            }
+        } else {
+            // Never rebuild the initial import from live, mutable rows.
+            // The witness alone is untrusted. Only the independently verified
+            // original root can authenticate the selected tenant subset.
+            let receipt = self
+                .receipt
+                .ok_or_else(|| err("active source missing signed roster"))?;
+            if self.tenants.commitment(receipt.initial_rows_sha256)
+                != self.policy.initial_authority.semantic_roster_sha256
+            {
+                return Err(err("active tenant roster differs from signed import"));
             }
         }
         if let Some((_, proof)) = self.full {

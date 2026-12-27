@@ -1,6 +1,8 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.common.client.query.SubmitQueryRequest;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.server.coordinator.http.request.QueryRequestFingerprint;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient.ReservationAttempt;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.TerminalState;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec;
@@ -17,7 +19,9 @@ import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 import org.pangrova.query.api.journal.QueryStateEvent;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.api.session.SqlSessionAdmission;
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort;
+import org.pangrova.query.lifecycle.TenantAdmissionPort.VerifiedTenant;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.lifecycle.QueryTerminalCleanup;
 
@@ -128,32 +132,63 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
         }
 
         private void requireIssued() {
-            var authenticated = authentication.requireIssuedForegroundProof(proof, binding);
-            if (!authenticated.equals(session.userIdentity())) {
-                throw new SecurityException("Foreground identity differs from the authenticated request");
-            }
+            requireForeground(session, proof, binding);
         }
 
         @Override public QueryAcceptanceRequest request() {
             return scoped;
         }
 
+        @Override public Optional<String> verifiedTenantId() {
+            return Optional.of(binding.tenant());
+        }
+
         @Override public Optional<QueryAcceptance> retained() {
-            requireIssued();
-            return accepted.retainedOrdinary(subject, scoped);
+            return retained(this::requireIssued);
+        }
+
+        private Optional<QueryAcceptance> retained(Runnable current) {
+            current.run();
+            var retained = accepted.retainedOrdinary(subject, scoped);
+            current.run();
+            return retained;
         }
 
         @Override public QueryAcceptanceAdmission accept(QueryStateMachine state, ExecutionAnchor anchor,
-                long retentionMs) {
+                long retentionMs, Optional<VerifiedTenant> tenant) {
             String id = session.queryId();
             requireGrant(id, state, anchor);
-            var previous = retained();
+            var current = admissionGuard(session, proof, binding, tenant.orElseThrow(
+                    () -> new SecurityException("Missing foreground tenant admission")));
+            var previous = retained(current);
             if (previous.isPresent()) return new QueryAcceptanceAdmission(false, previous.orElseThrow());
-            requireIssued();
             var receipt = QueryAcceptance.pending(scoped, id, retentionMs);
-            var initial = accepted.publishOrdinary(subject, binding.request().rawSha256(), scoped, anchor, retentionMs);
+            var initial = accepted.publishOrdinary(subject, binding.request().rawSha256(), scoped, anchor,
+                    retentionMs, current);
             bind(state, initial, scoped, receipt);
             return new QueryAcceptanceAdmission(true, receipt);
+        }
+    }
+
+    private Runnable admissionGuard(QuerySession session, ForegroundAuthenticationProof proof,
+            ForegroundQueryAdmission binding, VerifiedTenant tenant) {
+        if (!tenant.tenantId().equals(binding.tenant())) {
+            throw new SecurityException("Foreground tenant differs from the original admission");
+        }
+        return () -> {
+            requireForeground(session, proof, binding);
+            tenant.requireCurrent();
+        };
+    }
+
+    private void requireForeground(QuerySession session, ForegroundAuthenticationProof proof,
+            ForegroundQueryAdmission binding) {
+        var authenticated = authentication.requireIssuedForegroundProof(proof, binding);
+        String claim = authenticated.attributes().get("tenant_id");
+        if (!authenticated.equals(session.userIdentity()) || !binding.tenant().equals(session.tenantId())
+                || !binding.request().queryId().equals(session.queryId())
+                || claim != null && !claim.equals(session.tenantId())) {
+            throw new SecurityException("Foreground identity differs from the authenticated request");
         }
     }
 
@@ -167,9 +202,14 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
     @Override
     public QueryAcceptanceAdmission acceptSession(String queryId, String originalSql, QuerySession session,
             QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs,
-            ExecutionAnchor anchor) {
+            ExecutionAnchor anchor, VerifiedTenant tenant) {
         requireGrant(queryId, state, anchor);
-        var meta = accepted.accept(queryId, originalSql, session, request, retentionMs, anchor);
+        var admission = session.sqlSessionAdmission().orElseThrow();
+        var current = admissionGuard(session, admission.foregroundProof().orElseThrow(
+                () -> new SecurityException("Missing SQL session foreground proof")),
+                admission.foregroundBinding(), tenant);
+        current.run();
+        var meta = accepted.accept(queryId, originalSql, session, request, retentionMs, anchor, current);
         if (!meta.newExecution()) {
             return meta;
         }
@@ -237,9 +277,23 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
         return local.findAcceptance(principal, idempotencyKeyDigest);
     }
 
-    @Override public Optional<QueryAcceptance> findAcceptance(QuerySession session,
-            QueryAcceptanceRequest request, String sql) {
-        return accepted.replayRetained(session, request, sql);
+    @Override public Optional<QueryAcceptance> findSessionAcceptance(SqlSessionAdmission.Request original,
+            QuerySession session, QueryAcceptanceRequest request, String sql) {
+        var proof = original.foregroundProof().orElseThrow(
+                () -> new SecurityException("Missing SQL session foreground proof"));
+        var binding = original.foregroundBinding();
+        requireForeground(session, proof, binding);
+        String raw = QueryRequestFingerprint.request(new SubmitQueryRequest(sql, original.query().sessionProperties()));
+        if (!raw.equals(binding.request().rawSha256())
+                || !binding.request().principal().equals(request.principal())
+                || !binding.scopedSha256().equals(request.requestFingerprint())
+                || session.sqlSessionAdmission().filter(frozen -> !frozen.foregroundBinding().equals(binding))
+                        .isPresent()) {
+            throw new SecurityException("Retained SQL session differs from its original foreground request");
+        }
+        var retained = accepted.replayRetained(session, request, sql);
+        requireForeground(session, proof, binding);
+        return retained;
     }
 
     @Override public void purgeExpiredAcceptances() {

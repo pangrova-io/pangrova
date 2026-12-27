@@ -8,10 +8,11 @@ use meta_protocol::{
     root::directory::CoverageRange,
     snapshot::SnapshotContent,
     source::{
+        acl::{AclCell, AclIdentity},
         bootstrap::{import::SourceBootstrapImportPage, receipt::SourceBootstrapEvidence},
         publication::validate_source_relative_record,
     },
-    storage::{PersistedMembership, PersistedStoredMembership},
+    storage::{CodecError, PersistedMembership, PersistedStoredMembership},
 };
 use meta_storage::{
     AtomicBatch, BatchLimits, CommitOutcome, GroupDb, GroupDirectory, StorageIdentity,
@@ -123,6 +124,30 @@ fn pending_reopen_checks_qualification_before_first_of_two_signed_pages() {
     exercise_pending_reopen(2);
 }
 
+// Recompute the storage checksum so these fail on the tenant codec itself.
+fn invalid_tenant_limits(original: &[u8]) -> [(Vec<u8>, CodecError); 2] {
+    use sha2::{Digest, Sha256};
+    const HEADER: usize = 24;
+    const CHECKSUM: usize = 32;
+    let seal = |mut raw: Vec<u8>| {
+        let length = u32::try_from(raw.len() - HEADER).unwrap();
+        raw[20..HEADER].copy_from_slice(&length.to_be_bytes());
+        let mut hash = Sha256::new();
+        hash.update(b"PANGROVA-META-STORAGE-V1\0");
+        hash.update(&raw);
+        raw.extend(hash.finalize());
+        raw
+    };
+    let end = original.len() - CHECKSUM;
+    let legacy = seal(original[..end - 20].to_vec());
+    let mut overflow = original[..end].to_vec();
+    overflow[end - 8] |= 0x80;
+    [
+        (legacy, CodecError::Truncated),
+        (seal(overflow), CodecError::Bounds),
+    ]
+}
+
 fn exercise_pending_reopen(page_count: u32) {
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     let (_, mut policy) = SourceScopePolicy::decode(&hex(POLICY)).unwrap();
@@ -130,8 +155,18 @@ fn exercise_pending_reopen(page_count: u32) {
     let (_, mut config) = InstallCatalogConfigQualification::decode(&hex(CONFIG)).unwrap();
     page.verify(&page.pending, &policy, APPLIED, &provider)
         .unwrap();
+    let mut roster = policy::InitialSourceRoster::new();
+    for cell in &page.rows {
+        let (key, raw) = cell.encode_selected(GENERATION, PAGE_REVISION).unwrap();
+        roster.observe(&key[9..], &raw).unwrap();
+    }
+    let initial_rows_sha256 = roster.initial_rows_sha256();
+    assert_eq!(
+        roster.finish().0,
+        policy.initial_authority.semantic_roster_sha256
+    );
     let first = if page_count == 2 {
-        use meta_protocol::source::{acl::AclCell, bootstrap::import::SourceBootstrapCell};
+        use meta_protocol::source::bootstrap::import::SourceBootstrapCell;
         policy.initial_authority.pages = page_count;
         config.scope_policy_sha256 = policy.commitment().unwrap();
         let mut first = page.clone();
@@ -223,7 +258,7 @@ fn exercise_pending_reopen(page_count: u32) {
         watch.finish_events().map_err(err)?;
         for key in keys.iter().chain([&budget_key]) {
             let raw = view.read(Family::State, key).unwrap().unwrap();
-            let record = validate_source_relative_record(false, &key[9..], &raw).unwrap();
+            let record = validate_source_relative_record(false, &key[9..], &raw).map_err(err)?;
             generation.observe(&record, &key[9..], &raw, &mut watch)?;
         }
         watch.finish().map_err(err)?;
@@ -272,6 +307,21 @@ fn exercise_pending_reopen(page_count: u32) {
         scan(&keys, false).is_err(),
         "missing receipt must prevent publication"
     );
+
+    let tenant_key = AclIdentity::Tenant("tenant-a".into()).key(g).unwrap();
+    let original = open().read(Family::State, &tenant_key).unwrap().unwrap();
+    let (revision, AclCell::Tenant(mut tenant)) = AclCell::decode(&original).unwrap() else {
+        panic!("signed tenant missing");
+    };
+    assert_eq!(revision, PAGE_REVISION);
+    // A valid same-sized row with the same revision still changes the signed roster.
+    tenant.query_limits.max_daily_scan_bytes += 1;
+    let changed = AclCell::Tenant(tenant).encode(revision).unwrap();
+    assert_eq!(changed.len(), original.len());
+    store(&tenant_key, &changed);
+    assert!(scan(&keys, true).is_err());
+    store(&tenant_key, &original);
+    assert_eq!(scan(&keys, true).unwrap(), bounds);
 
     if first.is_some() {
         // The latest progress is still greater than each of these revisions.
@@ -333,6 +383,7 @@ fn exercise_pending_reopen(page_count: u32) {
     let receipt_key = receipt::source_bootstrap_receipt_key(g).unwrap();
     let receipts = [PAGE_REVISION - 1, PAGE_REVISION, PAGE_REVISION + 1].map(|index| {
         let receipt = SourceBootstrapReceipt {
+            initial_rows_sha256,
             evidence: evidence.clone(),
             admitted: PersistedLogId { index, ..APPLIED },
         };
@@ -393,6 +444,65 @@ fn exercise_pending_reopen(page_count: u32) {
         .unwrap();
     assert_eq!(open().commit(batch).unwrap(), CommitOutcome::Applied);
     let active_budget = scan(&keys, true);
+    let reject_active_substitution = || {
+        for reopen in [true, false] {
+            let error = scan(&keys, reopen).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("active tenant roster differs from signed import"),
+                "{error}"
+            );
+        }
+    };
+    let signed = open().read(Family::State, &receipt_key).unwrap().unwrap();
+    let mut foreign = SourceBootstrapReceipt::decode(&signed).unwrap();
+    foreign.initial_rows_sha256[0] ^= 1;
+    store(&receipt_key, &foreign.encode().unwrap());
+    reject_active_substitution();
+    store(&receipt_key, &signed);
+    // Canonical, same size and revision, fresh storage checksum. Even
+    // recomputing the entire witness cannot replace the signed root.
+    store(&tenant_key, &changed);
+    reject_active_substitution();
+    let substituted = {
+        let db = open();
+        let view = db.read_view().unwrap();
+        let mut roster = policy::InitialSourceRoster::new();
+        for key in &keys {
+            let raw = view.read(Family::State, key).unwrap().unwrap();
+            roster.observe(&key[9..], &raw).unwrap();
+        }
+        roster.initial_rows_sha256()
+    };
+    assert_ne!(substituted, initial_rows_sha256);
+    foreign.initial_rows_sha256 = substituted;
+    store(&receipt_key, &foreign.encode().unwrap());
+    reject_active_substitution();
+    store(&receipt_key, &signed);
+    store(&tenant_key, &original);
+    assert_eq!(scan(&keys, true).unwrap(), bounds);
+    assert_eq!(scan(&keys, false).unwrap(), bounds);
+    let (_, cell) = AclCell::decode(&original).unwrap();
+    for revision in [3, PAGE_REVISION + 1, APPLIED.index] {
+        store(&tenant_key, &cell.encode(revision).unwrap());
+        let error = scan(&keys, false).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("tenant authority revision outside signed import"),
+            "{error}"
+        );
+    }
+    for (invalid, expected) in invalid_tenant_limits(&original) {
+        assert_eq!(AclCell::decode(&invalid), Err(expected));
+        store(&tenant_key, &invalid);
+        for reopen in [false, true] {
+            assert!(scan(&keys, reopen).is_err());
+        }
+    }
+    store(&tenant_key, &original);
+    assert_eq!(scan(&keys, false).unwrap(), bounds);
     let active_budgets = [
         PAGE_REVISION - 1,
         PAGE_REVISION,
@@ -407,6 +517,7 @@ fn exercise_pending_reopen(page_count: u32) {
     store(
         &receipt_key,
         &SourceBootstrapReceipt {
+            initial_rows_sha256,
             evidence,
             admitted: qualified.activated,
         }

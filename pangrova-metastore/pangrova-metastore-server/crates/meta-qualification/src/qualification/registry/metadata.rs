@@ -223,7 +223,12 @@ pub(super) fn extend_signed_memberships(rows: &mut Vec<super::SourceBootstrapCel
             active: true,
             allowed_catalogs: vec![],
             allowed_schemas: vec![],
-            max_concurrent_queries: 32,
+            query_limits: meta_protocol::source::acl::TenantQueryLimits {
+                max_concurrent_queries: 32,
+                max_queued_queries: 64,
+                max_daily_query_count: 10_000,
+                max_daily_scan_bytes: 1_099_511_627_776,
+            },
         })),
         Cell::Session(SqlSessionCell::TenantRoster(
             SqlTenantRoster::empty("tenant-b").unwrap(),
@@ -274,6 +279,12 @@ pub(super) async fn check_memberships(
         assert!(expires <= from_wire_time(member.expires_at.as_ref().unwrap()));
         assert_eq!(value.tenant.as_deref(), active.then_some("tenant-a"));
         assert_eq!(value.max_concurrent_queries, active.then_some(32));
+        assert_eq!(value.max_queued_queries, active.then_some(64));
+        assert_eq!(value.max_daily_query_count, active.then_some(10_000));
+        assert_eq!(
+            value.max_daily_scan_bytes,
+            active.then_some(1_099_511_627_776)
+        );
     }
     let mut stale = base.clone();
     stale.expected_authorization_revision = Some(2);

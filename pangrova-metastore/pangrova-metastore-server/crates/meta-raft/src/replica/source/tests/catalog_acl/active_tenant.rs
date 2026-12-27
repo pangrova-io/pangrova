@@ -77,7 +77,12 @@ async fn signed_tenant_resolution_requires_a_live_ready_coordinator_and_current_
     let valid_through = cell.member.expires_at.min(floor.effective_deadline());
     let active = Active {
         tenant_id: "tenant-a".into(),
-        max_concurrent_queries: 32,
+        query_limits: meta_protocol::source::acl::TenantQueryLimits {
+            max_concurrent_queries: 32,
+            max_queued_queries: 64,
+            max_daily_query_count: 10_000,
+            max_daily_scan_bytes: 1_099_511_627_776,
+        },
         authorization_revision: 5,
         valid_through,
     };
@@ -161,7 +166,12 @@ async fn membership_alone_resolves_even_a_zero_limit_but_unproven_absence_is_una
     else {
         panic!("missing signed tenant")
     };
-    tenant.max_concurrent_queries = 0;
+    tenant.query_limits = meta_protocol::source::acl::TenantQueryLimits {
+        max_concurrent_queries: 0,
+        max_queued_queries: 0,
+        max_daily_query_count: 0,
+        max_daily_scan_bytes: 0,
+    };
     put(AclCell::Tenant(tenant.clone()));
     put(member("tenant-a"));
     put(AclCell::AuthorizationRevision(7));
@@ -169,7 +179,7 @@ async fn membership_alone_resolves_even_a_zero_limit_but_unproven_absence_is_una
     let observed = reader.read(&pinned, "alice-guest").unwrap();
     let Active {
         ref tenant_id,
-        max_concurrent_queries,
+        query_limits,
         authorization_revision,
         valid_through,
     } = observed
@@ -177,7 +187,7 @@ async fn membership_alone_resolves_even_a_zero_limit_but_unproven_absence_is_una
         panic!("a direct role roster is not required for membership")
     };
     assert_eq!(tenant_id, "tenant-a");
-    assert_eq!(max_concurrent_queries, 0);
+    assert_eq!(query_limits, tenant.query_limits);
     assert_eq!(authorization_revision, 7);
 
     // Three routes and the shared group take nine rows. The enrolled process,

@@ -22,6 +22,7 @@ import org.pangrova.query.api.submission.AsyncSubmitConfig;
 import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.query.dispatch.StatementResult;
 import org.pangrova.query.lifecycle.QueryStateMachine;
+import org.pangrova.query.lifecycle.TenantAdmissionPort.VerifiedTenant;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.query.runtime.QueryManagerContext;
 import org.pangrova.security.api.enums.TenantRole;
@@ -109,7 +110,7 @@ class SqlSessionQueryAdmissionIntegrationTest extends ContainerTestBase {
                 baseline.tracingProvider(), baseline.metricsProvider(),
                 (actor, usage) -> {
                     assertThat(actor.principal()).isEqualTo(OWNER.principal());
-                    return new ResolvedTenantContext(tenant, TenantRole.MEMBER);
+                    return VerifiedTenant.resolved(new ResolvedTenantContext(tenant, TenantRole.MEMBER), () -> {});
                 }, baseline.admission(), baseline.audit(), baseline.journal(), baseline.eventDispatcher(),
                 baseline.asyncSubmitConfig(), baseline.asyncExecutor(), baseline.submitDeadlines(),
                 baseline.traceContexts(), store));

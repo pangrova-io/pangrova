@@ -50,9 +50,7 @@ public final class SqlSessionAdmission {
                 || scopedRequestFingerprint == null || !scopedRequestFingerprint.matches("[0-9a-f]{64}")) {
             throw new IllegalArgumentException("SQL admission requires exact request fingerprints");
         }
-        String expectedFingerprint = Sha256Digests.sha256Hex("pangrova-sql-session-v1\0"
-                + state.owner().tenantId() + "\0" + state.selection().sessionId() + "\0"
-                + state.selection().revision() + "\0" + rawRequestFingerprint);
+        String expectedFingerprint = scoped(state.owner(), state.selection(), rawRequestFingerprint);
         if (!expectedFingerprint.equals(scopedRequestFingerprint)) {
             throw new IllegalArgumentException(
                     "SQL admission fingerprint does not identify the exact session revision");
@@ -98,42 +96,67 @@ public final class SqlSessionAdmission {
         acceptedQuery = original;
     }
 
-    /** Resolve the owner from the authenticated, tenant-resolved query, never from request properties. */
-    public static SqlSessionAdmission freeze(SqlSessionRevisionReader store, QuerySession query,
-            SqlSessionState.Selection selection, Optional<ForegroundAuthenticationProof> foregroundProof,
-            String rawRequestFingerprint, String scopedRequestFingerprint) {
-        Objects.requireNonNull(store, "session authority");
-        Objects.requireNonNull(query, "query");
-        var owner = owner(query);
-        if (foregroundProof.isPresent()
-                && !foregroundProof.orElseThrow().identity().equals(query.userIdentity())) {
-            throw new SecurityException("Foreground authentication proof belongs to another query principal");
+    /** Bind the parsed request once, before a retained lookup or reading the current session head. */
+    public record Request(QuerySession query, SqlSessionState.Selection selection,
+            Optional<ForegroundAuthenticationProof> foregroundProof, String rawRequestFingerprint) {
+        public Request {
+            var owner = owner(query);
+            Objects.requireNonNull(selection, "session selection");
+            if (query.sqlSessionAdmission().isPresent() || query.queryAuthority().isPresent()
+                    || query.internalMaterializationExecution() || query.snapshotReadFence().isPresent()
+                    || query.stageImportWrite().isPresent() || !query.sourceSnapshots().isEmpty()
+                    || !query.sourceIncrementalRanges().isEmpty()) {
+                throw new IllegalArgumentException("SQL client session requires an ordinary unadmitted query");
+            }
+            if (!Sha256Digests.isSha256Hex(rawRequestFingerprint)) {
+                throw new IllegalArgumentException("SQL admission requires an original fingerprint");
+            }
+            foregroundProof.ifPresent(proof -> {
+                if (!proof.identity().equals(query.userIdentity())) {
+                    throw new SecurityException("Foreground proof belongs to another query principal");
+                }
+                proof.bindAdmission(binding(query.queryId(), owner, selection, rawRequestFingerprint));
+            });
         }
-        if (query.queryAuthority().isPresent() || query.internalMaterializationExecution()
-                || query.snapshotReadFence().isPresent() || query.stageImportWrite().isPresent()
-                || !query.sourceSnapshots().isEmpty() || !query.sourceIncrementalRanges().isEmpty()) {
-            throw new IllegalArgumentException("SQL client session requires an ordinary unadmitted query");
+
+        public String scopedRequestFingerprint() {
+            return scoped(owner(query), selection, rawRequestFingerprint);
         }
-        var state = store.current(owner, selection);
-        if (!state.owner().equals(owner) || !state.selection().equals(selection)) {
-            throw new IllegalStateException("SQL session authority returned another revision");
+
+        public ForegroundAuthenticationProof.ForegroundQueryAdmission foregroundBinding() {
+            return binding(query.queryId(), owner(query), selection, rawRequestFingerprint);
         }
-        Map<String, String> effective = new HashMap<>(state.properties());
-        effective.putAll(SqlSessionProperties.copy(query.sessionProperties()));
-        var admission = new SqlSessionAdmission(query.queryId(), state, effective, foregroundProof,
-                rawRequestFingerprint, scopedRequestFingerprint);
-        foregroundProof.ifPresent(proof -> proof.bindAdmission(admission.foregroundBinding()));
-        return admission;
+
+        /** Freezes the selected owner and revision after checking for a retained receipt. */
+        public SqlSessionAdmission freeze(SqlSessionRevisionReader store) {
+            var owner = owner(query);
+            var state = store.current(owner, selection);
+            if (!state.owner().equals(owner) || !state.selection().equals(selection)) {
+                throw new IllegalStateException("SQL session authority returned another revision");
+            }
+            Map<String, String> effective = new HashMap<>(state.properties());
+            effective.putAll(SqlSessionProperties.copy(query.sessionProperties()));
+            return new SqlSessionAdmission(query.queryId(), state, effective, foregroundProof,
+                    rawRequestFingerprint, scopedRequestFingerprint());
+        }
+    }
+
+    private static String scoped(SqlSessionState.Owner owner, SqlSessionState.Selection selection, String raw) {
+        return Sha256Digests.sha256Hex("pangrova-sql-session-v1\0" + owner.tenantId() + "\0"
+                + selection.sessionId() + "\0" + selection.revision() + "\0" + raw);
+    }
+
+    private static ForegroundAuthenticationProof.ForegroundQueryAdmission binding(String queryId,
+            SqlSessionState.Owner owner, SqlSessionState.Selection selection, String raw) {
+        var selected = new ForegroundSessionRevision(selection.sessionId(), selection.revision());
+        return new ForegroundAuthenticationProof.ForegroundQueryAdmission(
+                new ForegroundAuthenticationProof.ForegroundQueryRequest(queryId, owner.principal(),
+                        Optional.of(selected), raw), owner.tenantId(), scoped(owner, selection, raw));
     }
 
     /** Exact original request and resolved session identity; the configured issuer verifies provenance. */
     public ForegroundAuthenticationProof.ForegroundQueryAdmission foregroundBinding() {
-        var state = state();
-        var selected = new ForegroundSessionRevision(state.selection().sessionId(), state.selection().revision());
-        return new ForegroundAuthenticationProof.ForegroundQueryAdmission(
-                new ForegroundAuthenticationProof.ForegroundQueryRequest(queryId(), state.owner().principal(),
-                        Optional.of(selected), rawRequestFingerprint()),
-                state.owner().tenantId(), scopedRequestFingerprint());
+        return binding(queryId(), state().owner(), state().selection(), rawRequestFingerprint());
     }
 
     public void requireQuery(QuerySession query) {

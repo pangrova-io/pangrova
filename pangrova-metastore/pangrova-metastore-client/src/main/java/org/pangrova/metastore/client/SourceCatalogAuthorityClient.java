@@ -68,7 +68,7 @@ public final class SourceCatalogAuthorityClient {
             READ_CATALOG_ACL = MetaWireCodec.boundedResponse(
                     SourceAuthorityServiceGrpc.getReadSourceCatalogAclMethod(),
                     ReadSourceCatalogAclResponse.parser(), MAX_CATALOG_ACL_FRAME);
-    // This projection carries only one principal, tenant, signed limit and selected cut.
+    // This projection carries only one principal, tenant, signed query limits and selected cut.
     private static final MethodDescriptor<ReadSourceCatalogAclRequest, ReadSourceCatalogAclResponse>
             READ_TENANT_MEMBERSHIP = MetaWireCodec.boundedResponse(
                     SourceAuthorityServiceGrpc.getReadSourceCatalogAclMethod(),
@@ -125,10 +125,10 @@ public final class SourceCatalogAuthorityClient {
         public final void requireLive() { workflow.requireLive(); }
     }
 
-    /** One active membership. A zero limit bars new query slots without revoking membership. */
+    /** The selected tenant's signed ceilings do not establish current usage or remaining capacity. */
     public static final class ActiveTenantMembership extends VerifiedTenantMembership {
         private final String tenant;
-        private final int maxConcurrentQueries;
+        private final TenantQueryLimits queryLimits;
         private final Instant expiresAt;
 
         private ActiveTenantMembership(SourceTenantMembershipObservation observation, MetaCallDeadline workflow,
@@ -136,12 +136,24 @@ public final class SourceCatalogAuthorityClient {
             super(observation, workflow);
             this.expiresAt = expiresAt;
             this.tenant = observation.getTenant();
-            this.maxConcurrentQueries = observation.getMaxConcurrentQueries();
+            try {
+                SourceCatalogAclView.requireText(tenant, "tenant", 1024);
+                this.queryLimits = new TenantQueryLimits(observation.getMaxConcurrentQueries(),
+                        observation.getMaxQueuedQueries(), observation.getMaxDailyQueryCount(),
+                        observation.getMaxDailyScanBytes());
+            } catch (IllegalArgumentException malformed) {
+                throw Status.DATA_LOSS.withDescription("Malformed active tenant or query limits")
+                        .withCause(malformed).asRuntimeException();
+            }
         }
 
         public String tenant() { return tenant; }
-        public int maxConcurrentQueries() { return maxConcurrentQueries; }
         public Instant expiresAt() { return expiresAt; }
+
+        public TenantQueryLimits queryLimits() {
+            requireLive();
+            return queryLimits;
+        }
     }
 
     /** A complete authoritative read found no active tenant for this principal. */
@@ -330,9 +342,11 @@ public final class SourceCatalogAuthorityClient {
                 value.getApplied(), value.getObservedAt(), absoluteDeadline);
         Instant expires = ReadObservationChecks.requireExpiry(observed, value.getObservationExpiresAt(),
                 absoluteDeadline, "Invalid tenant membership observation lifetime");
-        workflow.limit(expires);
-        return value.hasTenant() ? new ActiveTenantMembership(value, workflow, expires)
+        VerifiedTenantMembership membership = value.hasTenant()
+                ? new ActiveTenantMembership(value, workflow, expires)
                 : new NoActiveTenantMembership(value, workflow);
+        workflow.limit(expires);
+        return membership;
     }
 
     private static void requireMembershipIdentity(SourceTenantMembershipObservation value,
@@ -340,16 +354,11 @@ public final class SourceCatalogAuthorityClient {
         if (!value.getPrincipal().equals(request.getPrincipal()) || value.getAuthorizationRevision() <= 0
                 || request.hasExpectedAuthorizationRevision()
                 && value.getAuthorizationRevision() != request.getExpectedAuthorizationRevision()
-                || value.hasTenant() != value.hasMaxConcurrentQueries() || value.getMaxConcurrentQueries() < 0) {
+                || value.hasTenant() != value.hasMaxConcurrentQueries()
+                || value.hasTenant() != value.hasMaxQueuedQueries()
+                || value.hasTenant() != value.hasMaxDailyQueryCount()
+                || value.hasTenant() != value.hasMaxDailyScanBytes()) {
             throw invalid("Inconsistent tenant membership observation");
-        }
-        if (value.hasTenant()) {
-            try {
-                SourceCatalogAclView.requireText(value.getTenant(), "tenant", 1024);
-            } catch (IllegalArgumentException malformed) {
-                throw Status.DATA_LOSS.withDescription("Malformed active tenant").withCause(malformed)
-                        .asRuntimeException();
-            }
         }
     }
 

@@ -32,7 +32,12 @@ fn complete_parent_rosters_preserve_unselected_grants_and_reject_missing_edges()
         active: true,
         allowed_catalogs: vec![],
         allowed_schemas: vec![],
-        max_concurrent_queries: 32,
+        query_limits: TenantQueryLimits {
+            max_concurrent_queries: 32,
+            max_queued_queries: 64,
+            max_daily_query_count: 10_000,
+            max_daily_scan_bytes: 1_099_511_627_776,
+        },
     };
     let membership = TenantMembership {
         tenant: table.tenant.clone(),
@@ -149,7 +154,12 @@ fn metadata_visibility_uses_exact_privilege_hierarchy_wildcards_and_tenant_scope
         active: true,
         allowed_catalogs: vec!["lake".into()],
         allowed_schemas: vec!["raw".into()],
-        max_concurrent_queries: 32,
+        query_limits: TenantQueryLimits {
+            max_concurrent_queries: 32,
+            max_queued_queries: 64,
+            max_daily_query_count: 10_000,
+            max_daily_scan_bytes: 1_099_511_627_776,
+        },
     };
     let membership = TenantMembership {
         tenant: "tenant-a".into(),

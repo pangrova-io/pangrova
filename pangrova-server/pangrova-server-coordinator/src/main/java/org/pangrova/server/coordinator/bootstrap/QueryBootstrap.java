@@ -621,13 +621,15 @@ final class QueryBootstrap {
     }
 
     void start(org.pangrova.common.lifecycle.ProcessIncarnationStore.Identity processIdentity) {
-        CoordinatorPreflightChecks.validateJdbcConnection(metadataDataSource);
-        var runtimeFactory = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
+        var dependencies = new QueryRuntimeFactory.Dependencies(
                 config, tracingProvider, metricsProvider, moduleBootstrap, metadataDataSource,
                 queryAuditServices.auditService(), queryAuditServices.operatorStatsRegistry(),
-                java.util.Optional.ofNullable(metaSqlSessionMembership).map(MetaSqlSessionMembership::store),
+                java.util.Optional.ofNullable(metaSqlSessionMembership),
                 java.util.Optional.ofNullable(metaWorkerRegistry),
-                java.util.Optional.ofNullable(metaQueryJournal)));
+                java.util.Optional.ofNullable(metaQueryJournal));
+        dependencies.selectedMetaMembership();
+        CoordinatorPreflightChecks.validateJdbcConnection(metadataDataSource);
+        var runtimeFactory = new QueryRuntimeFactory(dependencies);
         workerRegistry = runtimeFactory.createWorkerRegistry();
         workerManager = new WorkerManager(
                 config.workerSuspectThresholdMs(), config.workerDeadThresholdMs(), workerRegistry,

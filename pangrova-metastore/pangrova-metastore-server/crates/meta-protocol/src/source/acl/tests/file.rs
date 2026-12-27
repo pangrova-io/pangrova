@@ -69,7 +69,12 @@ fn file_acl_checks_match_original_namespace_and_space_scope_rules() {
         active: true,
         allowed_catalogs: vec!["lake".into()],
         allowed_schemas: vec!["raw".into()],
-        max_concurrent_queries: 32,
+        query_limits: TenantQueryLimits {
+            max_concurrent_queries: 32,
+            max_queued_queries: 64,
+            max_daily_query_count: 10_000,
+            max_daily_scan_bytes: 1_099_511_627_776,
+        },
     };
     let membership = TenantMembership {
         tenant: "tenant-a".into(),
@@ -438,7 +443,12 @@ fn storage_profile_acl_checks_match_original_exact_object_type_and_view_rule() {
         active: true,
         allowed_catalogs: vec![],
         allowed_schemas: vec![],
-        max_concurrent_queries: 32,
+        query_limits: TenantQueryLimits {
+            max_concurrent_queries: 32,
+            max_queued_queries: 64,
+            max_daily_query_count: 10_000,
+            max_daily_scan_bytes: 1_099_511_627_776,
+        },
     };
     let membership = TenantMembership {
         tenant: "tenant-a".into(),
@@ -737,28 +747,40 @@ fn membership_import_and_snapshot_reconcile_the_same_relative_key() {
     assert_eq!(read(1, 1), read(9, 11));
 }
 
+fn tenant_with_limits(query_limits: TenantQueryLimits) -> AclCell {
+    AclCell::Tenant(TenantAuthority {
+        tenant: "tenant-a".into(),
+        active: true,
+        allowed_catalogs: vec![],
+        allowed_schemas: vec![],
+        query_limits,
+    })
+}
+
 #[test]
-fn tenant_query_limit_is_required_and_committed_by_the_java_bootstrap_roster() {
-    use crate::source::{
-        bootstrap::import::SourceBootstrapCell,
-        policy::InitialSourceRoster,
-        session::{SqlSessionCell, SqlTenantRoster},
+fn tenant_query_limits_require_all_four_signed_java_ranges_in_order() {
+    let zero = TenantQueryLimits {
+        max_concurrent_queries: 0,
+        max_queued_queries: 0,
+        max_daily_query_count: 0,
+        max_daily_scan_bytes: 0,
     };
-    let tenant = |max_concurrent_queries| {
-        AclCell::Tenant(TenantAuthority {
-            tenant: "tenant-a".into(),
-            active: true,
-            allowed_catalogs: vec![],
-            allowed_schemas: vec![],
-            max_concurrent_queries,
-        })
+    let max = TenantQueryLimits {
+        max_concurrent_queries: i32::MAX as u32,
+        max_queued_queries: i32::MAX as u32,
+        max_daily_query_count: i64::MAX as u64,
+        max_daily_scan_bytes: i64::MAX as u64,
     };
-    for limit in [0, 32, i32::MAX as u32] {
-        let cell = tenant(limit);
+    let distinct = TenantQueryLimits {
+        max_concurrent_queries: 0x01020304,
+        max_queued_queries: 0x05060708,
+        max_daily_query_count: 0x090a0b0c0d0e0f10,
+        max_daily_scan_bytes: 0x1112131415161718,
+    };
+    for limits in [zero, max, distinct] {
+        let cell = tenant_with_limits(limits);
         assert_eq!(AclCell::decode(&cell.encode(1).unwrap()), Ok((1, cell)));
     }
-    let overflow = i32::MAX as u32 + 1;
-    assert_eq!(tenant(overflow).encode(1), Err(CodecError::Bounds));
     let envelope = |p: &[u8]| {
         storage::encode(
             Kind::SourceAcl,
@@ -769,23 +791,79 @@ fn tenant_query_limit_is_required_and_committed_by_the_java_bootstrap_roster() {
         )
         .unwrap()
     };
-    let mut payload = tenant(0).payload().unwrap();
-    payload.truncate(payload.len() - 4);
+    let payload = tenant_with_limits(distinct).payload().unwrap();
+    let prefix = payload.len() - 24;
+    assert_eq!(&payload[prefix..], (1u8..=24).collect::<Vec<_>>());
+    // Rebuild valid envelopes, including the former four-byte layout.
+    for length in 0..24 {
+        assert_eq!(
+            AclCell::decode(&envelope(&payload[..prefix + length])),
+            Err(CodecError::Truncated)
+        );
+    }
+    for (offset, invalid) in [
+        (
+            0,
+            TenantQueryLimits {
+                max_concurrent_queries: max.max_concurrent_queries + 1,
+                ..zero
+            },
+        ),
+        (
+            4,
+            TenantQueryLimits {
+                max_queued_queries: max.max_queued_queries + 1,
+                ..zero
+            },
+        ),
+        (
+            8,
+            TenantQueryLimits {
+                max_daily_query_count: max.max_daily_query_count + 1,
+                ..zero
+            },
+        ),
+        (
+            16,
+            TenantQueryLimits {
+                max_daily_scan_bytes: max.max_daily_scan_bytes + 1,
+                ..zero
+            },
+        ),
+    ] {
+        assert_eq!(
+            tenant_with_limits(invalid).encode(1),
+            Err(CodecError::Bounds)
+        );
+        let mut forged = payload.clone();
+        forged[prefix + offset] |= 0x80;
+        assert_eq!(AclCell::decode(&envelope(&forged)), Err(CodecError::Bounds));
+    }
+}
+
+#[test]
+fn tenant_query_limit_is_required_and_committed_by_the_java_bootstrap_roster() {
+    use crate::source::{
+        bootstrap::import::SourceBootstrapCell,
+        policy::InitialSourceRoster,
+        session::{SqlSessionCell, SqlTenantRoster},
+    };
+    let tenant = tenant_with_limits(TenantQueryLimits {
+        max_concurrent_queries: 32,
+        max_queued_queries: 64,
+        max_daily_query_count: 10_000,
+        max_daily_scan_bytes: 1_099_511_627_776,
+    });
     assert_eq!(
-        AclCell::decode(&envelope(&payload)),
-        Err(CodecError::Truncated)
-    );
-    payload.extend(overflow.to_be_bytes());
-    assert_eq!(
-        AclCell::decode(&envelope(&payload)),
-        Err(CodecError::Bounds)
+        AclCell::decode(&tenant.encode(1).unwrap()),
+        Ok((1, tenant.clone()))
     );
 
     // SourceBootstrapCodecTest.canonicalSourceBootstrapArtifactsMatchRustGolden
     let mut roster = InitialSourceRoster::new();
     for row in [
         SourceBootstrapCell::Acl(AclCell::AuthorizationRevision(1)),
-        SourceBootstrapCell::Acl(tenant(32)),
+        SourceBootstrapCell::Acl(tenant),
         SourceBootstrapCell::Session(SqlSessionCell::TenantRoster(
             SqlTenantRoster::empty("tenant-a").unwrap(),
         )),
@@ -794,9 +872,45 @@ fn tenant_query_limit_is_required_and_committed_by_the_java_bootstrap_roster() {
         roster.observe(&key[9..], &raw).unwrap();
     }
     let (hash, records, bytes) = roster.finish();
-    assert_eq!((records, bytes), (3, 435));
+    assert_eq!((records, bytes), (3, 455));
     assert_eq!(
         meta_common::hex::encode_lower(&hash),
-        "213b6edc7e86265ffd3b3c020ed5cbcfea82d4ce079cc42c5d7ddd7749af35ff"
+        "04b2f5bead25e7dce84ebff9e9570d092a03ab67bee47f020f77190df5d1c6bd"
     );
+}
+
+#[test]
+fn signed_empty_tenant_subset_cannot_be_replaced_by_a_live_tenant() {
+    use crate::source::{
+        policy::{ImmutableTenantRoster, InitialSourceRoster},
+        publication::validate_source_relative_record,
+    };
+    let auth = AclCell::AuthorizationRevision(1);
+    let mut roster = InitialSourceRoster::new();
+    roster
+        .observe(
+            &auth.identity().key(1).unwrap()[9..],
+            &auth.encode(1).unwrap(),
+        )
+        .unwrap();
+    let witness = roster.initial_rows_sha256();
+    let (root, _, _) = roster.finish();
+    assert_eq!(
+        meta_common::hex::encode_lower(&root),
+        "1565ebf55e5681066060a203977d05b26b23df139cce569140ee3ab7c826396e"
+    );
+    assert_eq!(ImmutableTenantRoster::default().commitment(witness), root);
+
+    let mut tenants = ImmutableTenantRoster::default();
+    let added = tenant_with_limits(TenantQueryLimits {
+        max_concurrent_queries: 1,
+        max_queued_queries: 0,
+        max_daily_query_count: 0,
+        max_daily_scan_bytes: 0,
+    });
+    let key = added.identity().key(7).unwrap();
+    let raw = added.encode(6).unwrap();
+    let record = validate_source_relative_record(false, &key[9..], &raw).unwrap();
+    tenants.observe(&record, &key[9..], &raw).unwrap();
+    assert_ne!(tenants.commitment(witness), root);
 }

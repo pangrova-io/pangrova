@@ -527,9 +527,29 @@ The execution owner records the tenant of a limited query on its anchor.
 A grant and its tenant reservation commit together. The state machine
 counts reservations in the selected tenant range and verifies each
 against its anchor. Both the requested ceiling and the active tenant's
-signed limit apply. The tenant limit is a required four-byte field of
-the canonical tenant record. Regenerate the signed bootstrap roster,
-scope policy and recovery evidence before provisioning this format.
+signed concurrency limit apply. Each canonical tenant record ends with
+four required big-endian integers in this order.
+
+| Signed limit | Width in bytes | Valid inclusive range |
+| --- | ---: | ---: |
+| Concurrent queries | 4 | 0 to 2,147,483,647 |
+| Queued queries | 4 | 0 to 2,147,483,647 |
+| Queries per day | 8 | 0 to 9,223,372,036,854,775,807 |
+| Scan bytes per day | 8 | 0 to 9,223,372,036,854,775,807 |
+
+All 24 bytes are part of the signed input. Generate a fresh bootstrap
+roster, scope policy and recovery evidence before provisioning this format.
+The reader rejects a short record and never supplies missing limits.
+
+The signed roster root binds the hash of all initial rows together with
+the hash of the immutable tenant rows, including an empty subset. Import
+completion verifies both inputs and retains the initial row digest in
+the completion receipt. During reopen or snapshot installation the reader
+hashes the tenant rows in the same scan, combines that result with the
+retained initial digest and checks the signed root. A replacement limit
+of the same size, a changed receipt digest or an unexpected tenant fails
+verification. Session updates after activation can change other rows
+without changing this proof.
 
 The source issuer freezes one authenticated request per query ID.
 The origin explicitly selects an ordinary request or a session revision.
@@ -1210,15 +1230,15 @@ membership grants no access. Other principals do not consume the request's
 Bootstrap and snapshot verification derive the same physical key from
 each membership record.
 
-For a SQL session operation, the Coordinator sets `membership_only` and
+For a query or SQL session operation, the Coordinator sets `membership_only` and
 `resolve_tenant_from_principal` on `SourceAuthorityService.ReadSourceCatalogAcl`.
 The request omits explicit tenants, catalog targets, privileges and FILE checks.
 Meta uses the same principal prefix and selects the authorization revision,
 current tenant status, Coordinator Ready lease and recovery floor in one
 read view. No catalog roster or role grants are loaded. A successful
-observation includes the principal and either both the active tenant and
-its signed concurrency ceiling, or neither for a missing membership or
-inactive tenant. Zero is a valid ceiling. An ambiguous principal, missing
+observation includes the principal. Active membership includes the tenant
+and all four signed limits. Missing membership or an inactive tenant omits
+all five fields. A partial response is invalid. Zero is a valid ceiling. An ambiguous principal, missing
 tenant record, incomplete read or expired authority prevents publication.
 An optional expected authorization revision must match.
 
@@ -1227,6 +1247,23 @@ principal, applied position and observation lifetime. The session operation
 uses the same deadline and monotonic budget on the issuer channel. Meta
 checks the owner and current active membership again for the session read
 or mutation. The observation grants no catalog access or execution slot.
+
+For a query, the Coordinator verifies the authenticated principal and
+tenant before consulting any retained acceptance. A matching explicit
+key can recover an original receipt even at capacity. A fresh execution
+must pass the local concurrent and queued query checks and acquire a
+durable slot. Both ordinary and session queries retain the original
+membership observation. The Coordinator checks the authenticated principal,
+tenant, observation lifetime and Ready lease after the final receipt lookup,
+before freezing a new admission and before sending the first journal
+reservation. It also checks membership before and after acquiring ownership.
+Once the reservation has been sent, custody, commit and terminal reconciliation
+use the original operation and execution grant. Expiration of the initial
+observation cannot authorize a second transfer or prevent reconciliation.
+A zero limit denies new work. A positive daily limit gives no evidence
+of remaining capacity. Enforcement across Coordinators currently covers
+concurrent reservations. Queue counts are local, and the membership
+observation supplies no daily usage counters.
 
 An ordinary catalog request without a target returns the complete
 tenant-visible serving roster in UTF-8 byte order after reconciling

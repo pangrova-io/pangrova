@@ -34,6 +34,8 @@ public final class SourceBootstrapCodec {
     public static final ByteString SOURCE_SCOPE = ByteString.copyFromUtf8("system/security-source-publication/v1");
     private static final byte[] STORAGE_DOMAIN = ascii("PANGROVA-META-STORAGE-V1\0");
     private static final byte[] ROSTER_DOMAIN = ascii("PANGROVA-META-INITIAL-SOURCE-AUTHORITY-ROSTER-V17\0");
+    private static final byte[] IMMUTABLE_TENANTS_DOMAIN = ascii("PANGROVA-META-IMMUTABLE-TENANTS-V17\0");
+    private static final byte[] ROSTER_ROOT_DOMAIN = ascii("PANGROVA-META-SOURCE-ROSTER-ROOT-V17\0");
     private static final byte[] TENANT_ROSTER_DOMAIN = ascii("PANGROVA-META-SQL-ROSTER-TENANT-V17\0");
     private static final byte[] POLICY_DOMAIN = ascii("PANGROVA-META-SECURITY-SOURCE-SCOPE-POLICY-V17\0");
     private static final byte[] FRAME_POLICY_DOMAIN =
@@ -380,18 +382,21 @@ public final class SourceBootstrapCodec {
         return new Row(key.toByteArray(), value, 1, false);
     }
 
-    /** The signed tenant limit bounds new query slots. Zero forbids new acquisitions. */
+    /** The signed query limits bind the admission policy to the tenant roster. */
     public static Row aclTenant(String tenant, boolean active, List<String> allowedCatalogs,
-            List<String> allowedSchemas, int maxConcurrentQueries) {
+            List<String> allowedSchemas, TenantQueryLimits limits) {
         requireText(tenant, "tenant", MAX_NAME_BYTES);
-        requireQueryLimit(maxConcurrentQueries);
+        Objects.requireNonNull(limits, "limits");
         var payload = new ByteArrayOutputStream();
         payload.write(ACL_TENANT_FIELD_TAG);
         frame(payload, utf8(tenant));
         payload.write(active ? 1 : 0);
         texts(payload, allowedCatalogs);
         texts(payload, allowedSchemas);
-        writeU32(payload, maxConcurrentQueries);
+        writeU32(payload, limits.maxConcurrentQueries());
+        writeU32(payload, limits.maxQueuedQueries());
+        writeU64(payload, limits.maxDailyQueryCount());
+        writeU64(payload, limits.maxDailyScanBytes());
         requireAclSize(payload.size());
         byte[] value = envelope(KIND_SOURCE_ACL, 1, FEATURE_SOURCE_PUBLICATION, payload.toByteArray());
         var identity = new ByteArrayOutputStream();
@@ -444,6 +449,8 @@ public final class SourceBootstrapCodec {
         }
         var digest = sha256Digest();
         digest.update(ROSTER_DOMAIN);
+        var tenants = sha256Digest();
+        tenants.update(IMMUTABLE_TENANTS_DOMAIN);
         long bytes = 0;
         long maxKey = 0;
         long maxValue = 0;
@@ -463,13 +470,10 @@ public final class SourceBootstrapCodec {
             } else {
                 checkReadableRow(row);
             }
-            digest.update(u32(relative.length));
-            digest.update(relative);
-            int end = raw.length - ROW_CHECKSUM_BYTES;
-            int semantic = end - ROW_TRAILING_RECORD_BYTES;
-            digest.update(u32(semantic));
-            digest.update(raw, 0, HEADER_FEATURES_END);
-            digest.update(raw, PAYLOAD_LENGTH_OFFSET, end - PAYLOAD_LENGTH_OFFSET);
+            appendRosterRow(digest, relative, raw);
+            if (relative[0] == ACL_TAG && raw[PAYLOAD_LENGTH_OFFSET + Integer.BYTES] == ACL_TENANT_FIELD_TAG) {
+                appendRosterRow(tenants, relative, raw);
+            }
             bytes += 9L + relative.length + raw.length;
             maxKey = Math.max(maxKey, 9L + relative.length);
             maxValue = Math.max(maxValue, raw.length);
@@ -484,8 +488,23 @@ public final class SourceBootstrapCodec {
         }
         digest.update(u64(rows.size()));
         digest.update(u64(bytes));
-        return new RosterSummary(digest.digest(), rows.size(), bytes, maxKey, maxValue, rows,
+        // Bind the complete original import and the immutable subset to a single
+        // signed root, including the case where that subset is empty.
+        var root = sha256Digest();
+        root.update(ROSTER_ROOT_DOMAIN);
+        root.update(digest.digest());
+        root.update(tenants.digest());
+        return new RosterSummary(root.digest(), rows.size(), bytes, maxKey, maxValue, rows,
                 rows.get(rows.size() - 1).relativeKey());
+    }
+
+    private static void appendRosterRow(MessageDigest digest, byte[] relative, byte[] raw) {
+        digest.update(u32(relative.length));
+        digest.update(relative);
+        int end = raw.length - ROW_CHECKSUM_BYTES;
+        digest.update(u32(end - ROW_TRAILING_RECORD_BYTES));
+        digest.update(raw, 0, HEADER_FEATURES_END);
+        digest.update(raw, PAYLOAD_LENGTH_OFFSET, end - PAYLOAD_LENGTH_OFFSET);
     }
 
     private static void requireProvider(CatalogCellVerifier.BootstrapCatalog descriptor, CatalogConfigPolicy policy) {
@@ -584,10 +603,6 @@ public final class SourceBootstrapCodec {
         }
     }
 
-    private static void requireQueryLimit(int limit) {
-        if (limit < 0) throw new IllegalArgumentException("Negative tenant query limit");
-    }
-
     private static void requireAclSize(int length) {
         if (length > MAX_ACL_PAYLOAD_BYTES) throw new IllegalArgumentException("Oversized ACL payload");
     }
@@ -596,8 +611,12 @@ public final class SourceBootstrapCodec {
         if (in.readUnsignedByte() > 1) throw new IllegalArgumentException("Invalid tenant active flag");
         requireTenantNames(in);
         requireTenantNames(in);
-        requireQueryLimit(in.readInt());
+        readQueryLimits(in);
         if (in.read() != -1) throw new IllegalArgumentException("Trailing tenant ACL bytes");
+    }
+
+    private static TenantQueryLimits readQueryLimits(DataInputStream in) throws IOException {
+        return new TenantQueryLimits(in.readInt(), in.readInt(), in.readLong(), in.readLong());
     }
 
     private static void requireTenantNames(DataInputStream in) throws IOException {

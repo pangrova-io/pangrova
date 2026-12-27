@@ -107,6 +107,49 @@ impl TableIdentity {
     }
 }
 
+/// One signed admission policy. Each field is present even when zero, and
+/// every value must fit its nonnegative Java int or long representation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TenantQueryLimits {
+    pub max_concurrent_queries: u32,
+    pub max_queued_queries: u32,
+    pub max_daily_query_count: u64,
+    pub max_daily_scan_bytes: u64,
+}
+
+impl TenantQueryLimits {
+    fn validate(self) -> Result<(), CodecError> {
+        if self.max_concurrent_queries > i32::MAX as u32
+            || self.max_queued_queries > i32::MAX as u32
+            || self.max_daily_query_count > i64::MAX as u64
+            || self.max_daily_scan_bytes > i64::MAX as u64
+        {
+            return Err(CodecError::Bounds);
+        }
+        Ok(())
+    }
+
+    fn append(self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.validate()?;
+        p.extend(self.max_concurrent_queries.to_be_bytes());
+        p.extend(self.max_queued_queries.to_be_bytes());
+        p.extend(self.max_daily_query_count.to_be_bytes());
+        p.extend(self.max_daily_scan_bytes.to_be_bytes());
+        Ok(())
+    }
+
+    fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        let limits = Self {
+            max_concurrent_queries: r.u32()?,
+            max_queued_queries: r.u32()?,
+            max_daily_query_count: r.u64()?,
+            max_daily_scan_bytes: r.u64()?,
+        };
+        limits.validate()?;
+        Ok(limits)
+    }
+}
+
 /// Tenant namespace and membership are separate authoritative cells; neither
 /// active tenant existence nor current membership alone implies a grant.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -115,8 +158,7 @@ pub struct TenantAuthority {
     pub active: bool,
     pub allowed_catalogs: Vec<String>,
     pub allowed_schemas: Vec<String>,
-    /// Zero blocks new tenant query slots without revoking existing ownership.
-    pub max_concurrent_queries: u32,
+    pub query_limits: TenantQueryLimits,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TenantMembership {
@@ -376,10 +418,7 @@ impl AclCell {
                 p.push(u8::from(t.active));
                 texts(&mut p, &t.allowed_catalogs, MAX_CATALOGS)?;
                 texts(&mut p, &t.allowed_schemas, MAX_CATALOGS)?;
-                if t.max_concurrent_queries > i32::MAX as u32 {
-                    return Err(CodecError::Bounds);
-                }
-                p.extend(t.max_concurrent_queries.to_be_bytes());
+                t.query_limits.append(&mut p)?;
             }
             Self::Membership(m) => {
                 p.push(2);
@@ -453,7 +492,7 @@ impl AclCell {
                 active: boolean(&mut r)?,
                 allowed_catalogs: read_texts(&mut r, MAX_CATALOGS)?,
                 allowed_schemas: read_texts(&mut r, MAX_CATALOGS)?,
-                max_concurrent_queries: r.u32()?,
+                query_limits: TenantQueryLimits::read(&mut r)?,
             }),
             2 => Self::Membership(TenantMembership {
                 tenant: read_string(&mut r)?,

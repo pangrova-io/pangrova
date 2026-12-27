@@ -16,9 +16,11 @@ import org.pangrova.metastore.client.QueryJournalAuthorityClient.VerifiedTransfe
 import org.pangrova.metastore.client.QueryJournalAuthorityClient.ReservationAttempt;
 import org.pangrova.metastore.client.QueryJournalIntentCodec;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.EncodedJournalIntent;
+import org.pangrova.metastore.client.QueryJournalIntentCodec.EventFields;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.ProviderActor;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.ProviderEvent;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.Selector;
+import org.pangrova.metastore.client.QueryJournalIntentCodec.TerminalFields;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.QueryJournalProviderPolicyObservation;
 import org.pangrova.protocol.meta.v1.QueryJournalTransferPhase;
@@ -80,9 +82,22 @@ final class MetaQueryJournalTransfer {
                 location.profile().type(), event.owner().anchor().executionId(), event.eventId(), content);
     }
 
-    /** The foreground budget is never restarted after a network or object-store operation. */
-    void publish(ProviderEvent event, Instant deadline, MetaCallDeadline workflow, ReservationAttempt attempt)
+    void publishInitial(EventFields event, Instant deadline, MetaCallDeadline workflow, Runnable requireCurrent)
             throws IOException {
+        publish(event, deadline, workflow, new ReservationAttempt(), () -> {
+            requireReady.run();
+            requireCurrent.run();
+        });
+    }
+
+    void publishTerminal(TerminalFields event, Instant deadline, MetaCallDeadline workflow,
+            ReservationAttempt attempt) throws IOException {
+        publish(event, deadline, workflow, attempt, requireExistingExecution);
+    }
+
+    /** The foreground budget is never restarted after a network or object-store operation. */
+    private void publish(ProviderEvent event, Instant deadline, MetaCallDeadline workflow,
+            ReservationAttempt attempt, Runnable requireReservation) throws IOException {
         workflow.limit(deadline);
         boolean terminal = event.terminal();
         Runnable requireLive = terminal ? requireExistingExecution : requireReady;
@@ -104,7 +119,9 @@ final class MetaQueryJournalTransfer {
         var selector = reservation.selector();
         var actorProof = provider.currentProviderActor(deadline, workflow);
         var actor = provider.requireProviderActor(actorProof, workflow);
-        requireLive.run();
+        // Only the first reservation requires a current foreground admission. Once submitted,
+        // completion and recovery are fenced by the original operation and execution lease.
+        requireReservation.run();
         long reserved = committed("reserve", coordinator.reserve(reservation, workflow, attempt), 0);
         var transfer = readTransfer(event, reservation, target, deadline, workflow);
         if (transfer.observation().getPhase() != QueryJournalTransferPhase.QUERY_JOURNAL_TRANSFER_RESERVED

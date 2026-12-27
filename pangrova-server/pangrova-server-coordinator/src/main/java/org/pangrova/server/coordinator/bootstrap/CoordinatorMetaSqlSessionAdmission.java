@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import io.grpc.StatusRuntimeException;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.server.coordinator.bootstrap.MetaQueryJournalPublisher.InitialQueryEvent;
 import org.pangrova.metastore.client.MetaCallDeadline;
@@ -184,17 +185,23 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
 
     /** Only a new journal acceptance can issue a FreezeQuery. */
     static Admitted freeze(MetaQueryOwner process, SourceIssuerAuthorityClient client,
-            SqlSessionAdmission admitted, ExecutionAnchor anchor, Instant deadline) {
+            SqlSessionAdmission admitted, ExecutionAnchor anchor, Instant deadline, Runnable requireCurrent) {
         var ddlOwner = process.requireOwner(anchor, admitted.queryId(), deadline);
         var owner = admitted.state().owner();
         var selection = admitted.state().selection();
         var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
+        FreezeQuery query;
         try {
             var actor = client.currentIssuerActor(deadline, workflow);
             var issuer = client.requireIssuerActor(new Owner(owner.tenantId(), owner.principal()), actor, workflow);
-            var query = new FreezeQuery(issuer, admitted.queryId(),
+            query = new FreezeQuery(issuer, admitted.queryId(),
                     new SourceIssuerIntentCodec.Session(selection.sessionId(), selection.revision()),
                     admitted.rawRequestFingerprint(), properties(admitted.effectiveProperties()));
+        } catch (StatusRuntimeException | IllegalStateException | IllegalArgumentException failure) {
+            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+        }
+        requireCurrent.run();
+        try {
             var frozen = live(client.freeze(query, deadline, workflow), workflow);
             if (!frozen.original().equals(query) || !frozen.expiresAt().isAfter(Instant.now())) {
                 throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);

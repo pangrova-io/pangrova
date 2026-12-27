@@ -6,6 +6,8 @@ import org.pangrova.query.api.journal.QueryAcceptance;
 import org.pangrova.query.api.journal.QueryAcceptanceAdmission;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.api.session.SqlSessionAdmission;
+import org.pangrova.query.lifecycle.TenantAdmissionPort.VerifiedTenant;
 import org.pangrova.security.api.authentication.ForegroundAuthenticationProof;
 
 import java.util.Optional;
@@ -41,9 +43,16 @@ public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
     interface OrdinaryAdmission {
         QueryAcceptanceRequest request();
 
+        /** Present only if the selected authority binds the receipt to this authenticated tenant. */
+        default Optional<String> verifiedTenantId() {
+            return Optional.empty();
+        }
+
         Optional<QueryAcceptance> retained();
 
-        QueryAcceptanceAdmission accept(QueryStateMachine state, ExecutionAnchor anchor, long retentionMs);
+        /** Recheck the original membership after any final receipt read and before a fresh write. */
+        QueryAcceptanceAdmission accept(QueryStateMachine state, ExecutionAnchor anchor,
+                long retentionMs, Optional<VerifiedTenant> tenant);
     }
 
     /** The selected journal owns the request scope and its authoritative receipt lookup. */
@@ -63,7 +72,9 @@ public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
             }
 
             @Override
-            public QueryAcceptanceAdmission accept(QueryStateMachine state, ExecutionAnchor anchor, long retentionMs) {
+            public QueryAcceptanceAdmission accept(QueryStateMachine state, ExecutionAnchor anchor,
+                    long retentionMs, Optional<VerifiedTenant> tenant) {
+                tenant.ifPresent(VerifiedTenant::requireCurrent);
                 return recoverable
                         ? acceptRecoverableRead(session.queryId(), state.getSql(), session, state, request,
                                 retentionMs, anchor)
@@ -78,7 +89,9 @@ public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
      * Journal storage and diagnostics only receive the reporting form held by the state machine.
      */
     default QueryAcceptanceAdmission acceptSession(String queryId, String originalSql, QuerySession session,
-            QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs, ExecutionAnchor anchor) {
+            QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs,
+            ExecutionAnchor anchor, VerifiedTenant tenant) {
+        tenant.requireCurrent();
         return accept(queryId, state.getSql(), session, state, request, retentionMs, anchor);
     }
 
@@ -95,8 +108,8 @@ public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
      * mode resolves it from the authoritative retained QueryJournal record;
      * local projections keep their existing lookup behavior.
      */
-    default Optional<QueryAcceptance> findAcceptance(QuerySession session, QueryAcceptanceRequest request,
-            String sql) {
+    default Optional<QueryAcceptance> findSessionAcceptance(SqlSessionAdmission.Request original,
+            QuerySession session, QueryAcceptanceRequest request, String sql) {
         if (!request.explicitKey()) {
             return Optional.empty();
         }
