@@ -120,6 +120,9 @@ message ReadQueryJournalAcceptanceRequest {
   bytes original_scoped_request_sha256 = 6;
   AnchorInstant absolute_deadline = 7;
   bytes expected_journal_provider_certificate_sha256 = 8; // actual selected dedicated role8 TLS leaf
+  // Exactly one selector. History uses a nonempty ordinary execution ID and omits both digests.
+  // Explicit receipt lookup requires both original SHA-256 values and omits query_id.
+  optional string query_id = 9;
 }
 
 enum QueryJournalRetainedCondition {

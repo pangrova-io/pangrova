@@ -80,7 +80,7 @@ impl SelectedSlots<'_, '_> {
                 max_concurrent_queries,
                 ..
             } => {
-                let Some(limit) = crate::source::read::tenant_query_limit(
+                let Some(limits) = crate::source::read::tenant_query_limits(
                     self.view,
                     g,
                     self.previous,
@@ -90,7 +90,14 @@ impl SelectedSlots<'_, '_> {
                 else {
                     return Ok(Err(Reject::PermissionDenied));
                 };
-                if !self.has_capacity(tenant_id, limit.min(*max_concurrent_queries))? {
+                // A signed zero forbids new grants even when the caller asks for more.
+                // Positive queue and daily ceilings cannot be measured by counting active slots.
+                let concurrent = limits.max_concurrent_queries.min(*max_concurrent_queries);
+                if limits.max_queued_queries == 0
+                    || limits.max_daily_query_count == 0
+                    || limits.max_daily_scan_bytes == 0
+                    || !self.has_capacity(tenant_id, concurrent)?
+                {
                     return Ok(Err(Reject::TenantCapacity));
                 }
                 let slot =

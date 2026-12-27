@@ -94,9 +94,9 @@ pub use execution::anchor::{AnchorOutcome, AnchorRequest};
 pub use query::journal::{
     JournalAcceptanceRead, JournalClaimIdentity, JournalReadCut, JournalTransferReadPurpose,
     QueryJournalAcceptanceObservation, QueryJournalAcceptanceReadIntent,
-    QueryJournalAcceptedFrameIdentity, QueryJournalAcceptedFrameObservation, QueryJournalOriginal,
-    QueryJournalTransferObservation, QueryJournalTransferReadIntent, SelectedJournalClaim,
-    SelectedQueryJournalAcceptance,
+    QueryJournalAcceptanceSelector, QueryJournalAcceptedFrameIdentity,
+    QueryJournalAcceptedFrameObservation, QueryJournalOriginal, QueryJournalTransferObservation,
+    QueryJournalTransferReadIntent, SelectedJournalClaim, SelectedQueryJournalAcceptance,
 };
 pub use read::deadline::{
     DeadlineFailure, ReadDeadline, RecoveryMaintenanceWindow, RECOVERY_MAINTENANCE_POLL_MILLIS,

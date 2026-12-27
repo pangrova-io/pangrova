@@ -500,7 +500,7 @@ pub(in crate::replica) enum SourceFixture {
     IncompletePage,
     FullQuota,
     ImportedAdmission(fn() -> meta_protocol::source::query::OriginalQueryAdmission),
-    TenantLimit(u32),
+    TenantLimits(meta_protocol::source::acl::TenantQueryLimits),
     ReceiptLimit(u32),
 }
 
@@ -535,7 +535,7 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
             page.rows.push(SourceBootstrapCell::Admission(row()));
             rebuild_source_roster(&mut policy, &mut page);
         }
-        if let SourceFixture::TenantLimit(limit) = source {
+        if let SourceFixture::TenantLimits(limits) = source {
             use meta_protocol::source::{acl::AclCell, bootstrap::import::SourceBootstrapCell};
             let tenant = page
                 .rows
@@ -547,7 +547,7 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
                     _ => None,
                 })
                 .unwrap();
-            tenant.query_limits.max_concurrent_queries = limit;
+            tenant.query_limits = limits;
             rebuild_source_roster(&mut policy, &mut page);
         }
         // The old 16 MiB fixture rejected the very first real source provision.
@@ -570,7 +570,7 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
             SourceFixture::Standard
             | SourceFixture::IncompletePage
             | SourceFixture::ImportedAdmission(_)
-            | SourceFixture::TenantLimit(_) => {}
+            | SourceFixture::TenantLimits(_) => {}
             SourceFixture::FullQuota => source_spec.receipt_budget.max_count = 160,
             SourceFixture::ReceiptLimit(max) => {
                 source_spec.receipt_budget.max_receipt_payload = max
@@ -2402,6 +2402,11 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             SqlSessionMutation,
         },
     };
+    use meta_state_machine::source::{
+        read_query_journal_acceptance, QueryJournalAcceptanceReadIntent,
+        QueryJournalAcceptanceSelector::{Original, QueryId},
+        SelectedQueryJournalAcceptance as Selection,
+    };
     use sha2::{Digest, Sha256};
     struct Clock(InstantValue);
     impl crate::replica::TrustedReadClock for Clock {
@@ -2779,6 +2784,32 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         TypedResponse::QueryJournal(_)
     ));
     assert_eq!(selected_budget().reserved_count, initial_reserved + 9);
+    let history = QueryJournalAcceptanceReadIntent {
+        source_route: source.clone(),
+        execution_route: execution_route.clone(),
+        owner: subject.clone(),
+        selector: QueryId(query.into()),
+    };
+    {
+        let view = db.read_view().unwrap();
+        let membership = meta_protocol::storage::PersistedStoredMembership::decode(
+            &value(&db, Family::HardState, state::APPLIED_MEMBERSHIP_KEY),
+            member,
+        )
+        .unwrap();
+        let issuer_actor = transport_for_fixture(
+            &db,
+            &f,
+            RootActorRole::AuthenticationIssuer,
+            &source,
+            issuer_cert,
+        );
+        // A reservation is not yet a committed QUEUED event.
+        assert!(matches!(read_query_journal_acceptance(
+            &view, g, id(f.root.next_index - 1), &history, &issuer_actor, time(&f.root, 4),
+            membership, apply_limits, &provider,
+        ).unwrap(), Selection::PendingHeld(end) if end > time(&f.root, 4)));
+    }
     // Same original START cannot authorize physical I/O past selected execution/member/admission/floor.
     let overlong = journal_fixture_command(
         &db,
@@ -3082,6 +3113,24 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             &source,
             issuer_cert,
         );
+        // A terminal START cannot replace the last committed QUEUED fact.
+        let Selection::Accepted(queued) = read_query_journal_acceptance(
+            &view,
+            g,
+            applied_log,
+            &history,
+            &issuer_actor,
+            time(&f.root, 7),
+            membership.clone(),
+            apply_limits,
+            &provider,
+        )
+        .unwrap() else {
+            panic!("queued history while terminal is in flight")
+        };
+        let queued = queued.frames(journal_cert, None).unwrap().unwrap();
+        assert!(queued.accepted.acceptance.terminal.is_none());
+        assert!(queued.terminal_frame.is_none());
         let transfer = |proof, purpose, limits, offset| {
             let request = QueryJournalTransferReadIntent {
                 route: execution_route.clone(),
@@ -3284,8 +3333,10 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         source_route: source,
         execution_route,
         owner: subject,
-        original_idempotency_key_sha256: [28; 32],
-        original_scoped_request_sha256: admission.scoped_request_fingerprint,
+        selector: Original {
+            idempotency_key_sha256: [28; 32],
+            scoped_request_sha256: admission.scoped_request_fingerprint,
+        },
     };
     let view = db.read_view().unwrap();
     {
@@ -3312,7 +3363,10 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             value
         };
         let missing = meta_state_machine::source::QueryJournalAcceptanceReadIntent {
-            original_idempotency_key_sha256: [113; 32],
+            selector: Original {
+                idempotency_key_sha256: [113; 32],
+                scoped_request_sha256: admission.scoped_request_fingerprint,
+            },
             ..intent.clone()
         };
         let absent = meta_state_machine::source::read_query_journal_acceptance(
@@ -3341,7 +3395,14 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             .unwrap()
             .unwrap();
         let mut conflict = intent.clone();
-        conflict.original_scoped_request_sha256[0] ^= 1;
+        let Original {
+            scoped_request_sha256,
+            ..
+        } = &mut conflict.selector
+        else {
+            unreachable!()
+        };
+        scoped_request_sha256[0] ^= 1;
         let conflict_at = |now| {
             meta_state_machine::source::read_query_journal_acceptance(
                 &view,
@@ -3377,6 +3438,80 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         assert_eq!(&actual.observation().acceptance, record.accepted().unwrap());
         let claim = actual.frames(journal_cert, None).unwrap().unwrap();
         assert_eq!(claim.issuer, actor);
+        let history_at = |now, limits| {
+            read_query_journal_acceptance(
+                &view,
+                g,
+                applied_log,
+                &history,
+                &actor,
+                now,
+                membership.clone(),
+                limits,
+                &provider,
+            )
+            .unwrap()
+        };
+        let Selection::Accepted(by_id) = history_at(observed, apply_limits) else {
+            panic!("missing retained query history");
+        };
+        assert_eq!(
+            by_id.frames(journal_cert, None).unwrap().as_ref(),
+            Some(&claim)
+        );
+        let Selection::Accepted(by_id) = history_at(observed, apply_limits) else {
+            panic!("missing retained query history");
+        };
+        assert!(by_id.frames(issuer_cert, None).unwrap().is_none());
+        assert!(matches!(history_at(replay_end, apply_limits),
+            Selection::ReceiptExpired(floor) if floor > replay_end));
+        let mut limited = apply_limits;
+        limited.scan_records = 1;
+        assert!(matches!(
+            history_at(observed, limited),
+            Selection::Unavailable
+        ));
+        let missing_history = QueryJournalAcceptanceReadIntent {
+            selector: QueryId("no-such-query".into()),
+            ..history.clone()
+        };
+        assert!(matches!(read_query_journal_acceptance(
+            &view, g, applied_log, &missing_history, &actor, observed, membership.clone(), apply_limits, &provider,
+        ).unwrap(), Selection::Absent(floor) if floor > observed));
+        let mut changed = history.clone();
+        changed.owner.principal = "not-a-member".into();
+        assert!(matches!(
+            read_query_journal_acceptance(
+                &view,
+                g,
+                applied_log,
+                &changed,
+                &actor,
+                observed,
+                membership.clone(),
+                apply_limits,
+                &provider,
+            )
+            .unwrap(),
+            Selection::Unavailable
+        ));
+        let mut foreign = actor.clone();
+        foreign.enrollment_revision += 1;
+        assert!(matches!(
+            read_query_journal_acceptance(
+                &view,
+                g,
+                applied_log,
+                &history,
+                &foreign,
+                observed,
+                membership.clone(),
+                apply_limits,
+                &provider,
+            )
+            .unwrap(),
+            Selection::Unavailable
+        ));
         let provider_actor = transport_for_fixture(
             &db,
             &f,
@@ -3427,6 +3562,50 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         let mut other = terminal.clone();
         other.reference_sha256[0] ^= 1;
         assert!(redeem(&provider_actor, accepted, Some(&other)).is_none());
+    }
+    // A valid primary alone cannot prove the retained pair. Use fresh physical
+    // views to check missing and mismatched reverse rows, then restore the original.
+    {
+        let key = journal::query_idempotency_key(g, &history.owner.principal, [28; 32]).unwrap();
+        let raw = value(&db, Family::Auxiliary, &key);
+        let (rev, mut index) = journal::QueryJournalIdempotency::decode(&raw).unwrap();
+        index.acceptance_sha256[0] ^= 1;
+        let changed = index.encode(rev).unwrap();
+        for (replacement, reason) in [
+            (None, "primary without idempotency"),
+            (Some(&changed), "retained primary/index mismatch"),
+        ] {
+            let mut write = meta_storage::AtomicBatch::new(batch);
+            match replacement {
+                Some(bytes) => write.put(Family::Auxiliary, &key, bytes).unwrap(),
+                None => write.delete(Family::Auxiliary, &key).unwrap(),
+            }
+            assert_eq!(
+                db.commit(write).unwrap(),
+                meta_storage::CommitOutcome::Applied
+            );
+            let changed_view = db.read_view().unwrap();
+            let error = read_query_journal_acceptance(
+                &changed_view,
+                g,
+                applied_log,
+                &history,
+                &actor,
+                time(&f.root, 8),
+                membership.clone(),
+                apply_limits,
+                &provider,
+            )
+            .err()
+            .expect("history without its exact reverse index");
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+        let mut restore = meta_storage::AtomicBatch::new(batch);
+        restore.put(Family::Auxiliary, &key, &raw).unwrap();
+        assert_eq!(
+            db.commit(restore).unwrap(),
+            meta_storage::CommitOutcome::Applied
+        );
     }
     // Closing the session keeps the receipt bound to the originally assigned key.
     // Both keys are present in the retained revision.

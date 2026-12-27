@@ -700,6 +700,12 @@ final class MetaSqlSessionEndToEndTlsTest {
             assertThat(frozen.admissionSha()).isEqualTo(initial.draft().admissionSha());
             assertThat(at(frozen.expiresAt())).isEqualTo(frozen.original().getAbsoluteDeadline());
             requireOrdinaryObservation(fixture, frozen);
+            assertThat(lifecycle.lookupForPrincipal(queryId, PRINCIPAL, TENANT)).contains(QueryState.QUEUED);
+            assertThat(lifecycle.lookupForPrincipal(UUID.randomUUID().toString(), PRINCIPAL, null)).isEmpty();
+            long before = fixture.state.acceptanceReads.get();
+            assertThatThrownBy(() -> lifecycle.lookupForPrincipal(queryId, PRINCIPAL, "foreign-tenant"))
+                    .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+            assertThat(fixture.state.acceptanceReads).hasValue(before);
             assertThat(journal.latestQueryEvent(queryId)).isEmpty();
             assertThat(journal.findAcceptance(PRINCIPAL, request.idempotencyKeyDigest())).isEmpty();
 
@@ -711,6 +717,10 @@ final class MetaSqlSessionEndToEndTlsTest {
             assertCommittedInOrder(initial.terminal, initial.committedRevision);
             assertThat(initial.terminal.event.terminalState()).isEqualTo(1);
             assertThat(fixture.state.terminalCommits).hasValue(1);
+
+            assertThat(lifecycle.latestQueryStateForPrincipal(queryId, PRINCIPAL)).contains("FINISHED");
+            assertThat(lifecycle.lookupForPrincipal(queryId, PRINCIPAL, TENANT)).contains(QueryState.FINISHED);
+            assertThat(journal.latestQueryEvent(queryId)).isEmpty();
 
             // A retry is a new authenticated HTTP request. Its candidate ID must never be admitted.
             String retryId = UUID.randomUUID().toString();
@@ -976,6 +986,16 @@ final class MetaSqlSessionEndToEndTlsTest {
             assertThat(fixture.objects.puts).hasValue(2);
             assertThat(journal.latestQueryEvent(queryId)).isEmpty();
         }
+    }
+
+    private static CurrentSourceActorObservation boundedActor(CurrentSourceActorObservation actor,
+            AnchorInstant deadline) {
+        var expires = actor.getExpiresAt();
+        if (Instant.ofEpochSecond(expires.getEpochSecond(), expires.getNano())
+                .isAfter(Instant.ofEpochSecond(deadline.getEpochSecond(), deadline.getNano()))) {
+            return actor.toBuilder().setExpiresAt(deadline).build();
+        }
+        return actor;
     }
 
     private static void assertCommittedInOrder(JournalState journal, long previous) {
@@ -1674,6 +1694,8 @@ final class MetaSqlSessionEndToEndTlsTest {
             provider = new MetaQueryJournalPublisher(
                     new MetaQueryJournalPublisher.Authorities(process, this::requireReady,
                             this::requireExistingExecution, state::readyQueryOwner, sourceRoute, issuer,
+                            new MetaTenantMembership(coordinatorClient.sourceCatalogAuthority(sourceRoute),
+                                    this::requireReady),
                             coordinatorClient.queryJournalAuthority(executionRoute),
                             issuerClient.queryJournalAuthority(executionRoute),
                             providerClient.queryJournalAuthority(executionRoute)),
@@ -2195,14 +2217,8 @@ final class MetaSqlSessionEndToEndTlsTest {
             state.issuerDeadline = request.getAbsoluteDeadline();
             state.issuerReads.incrementAndGet();
             state.beforeIssuerReply.run();
-            var actor = state.issuerActor(request.getRoute()).toBuilder();
-            var deadline = request.getAbsoluteDeadline();
-            var expires = actor.getExpiresAt();
-            if (Instant.ofEpochSecond(expires.getEpochSecond(), expires.getNano())
-                    .isAfter(Instant.ofEpochSecond(deadline.getEpochSecond(), deadline.getNano()))) {
-                actor.setExpiresAt(deadline);
-            }
-            out.onNext(ReadCurrentSourceActorResponse.newBuilder().setObservation(actor).build());
+            out.onNext(ReadCurrentSourceActorResponse.newBuilder().setObservation(
+                    boundedActor(state.issuerActor(request.getRoute()), request.getAbsoluteDeadline())).build());
             out.onCompleted();
         }
 
@@ -2666,7 +2682,8 @@ final class MetaSqlSessionEndToEndTlsTest {
             if (!providerCall()) { out.onNext(ReadCurrentSourceActorResponse.getDefaultInstance()); out.onCompleted(); return; }
             state.providerReads.incrementAndGet();
             out.onNext(ReadCurrentSourceActorResponse.newBuilder()
-                    .setObservation(state.providerActor(request.getExecutionRoute())).build());
+                    .setObservation(boundedActor(state.providerActor(request.getExecutionRoute()),
+                            request.getAbsoluteDeadline())).build());
             out.onCompleted();
         }
 
@@ -3102,16 +3119,18 @@ final class MetaSqlSessionEndToEndTlsTest {
                     return;
                 }
                 state.acceptanceReads.incrementAndGet();
-                String queryId = state.idempotency.get(request.getPrincipal() + ":"
+                String queryId = request.hasQueryId() ? request.getQueryId()
+                        : state.idempotency.get(request.getPrincipal() + ":"
                         + hex(request.getOriginalIdempotencyKeySha256().toByteArray()));
                 var journal = queryId == null ? null : state.journals.get(queryId);
-                if (journal == null) {
+                if (journal == null || !journal.draft().tenant().equals(request.getTenant())
+                        || !journal.draft().principal().equals(request.getPrincipal())) {
                     out.onNext(ReadQueryJournalAcceptanceResponse.newBuilder().setCondition(
                             QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_ABSENT).build());
                     out.onCompleted();
                     return;
                 }
-                if (!journal.draft().requestFingerprint()
+                if (!request.hasQueryId() && !journal.draft().requestFingerprint()
                         .equals(hex(request.getOriginalScopedRequestSha256().toByteArray()))) {
                     out.onNext(ReadQueryJournalAcceptanceResponse.newBuilder().setCondition(
                             QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_CONFLICT).build());

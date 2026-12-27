@@ -446,6 +446,31 @@ public final class QueryJournalAuthorityClient {
             QueryJournalAuthorityClient dedicatedProvider,
             SourceAuthorityActorClient.VerifiedCurrentActor intendedProvider,
             Instant deadline, MetaCallDeadline workflow) throws IOException {
+        var selector = ReadQueryJournalAcceptanceRequest.newBuilder()
+                .setOriginalIdempotencyKeySha256(digest(originalKeySha256))
+                .setOriginalScopedRequestSha256(digest(originalScopedRequestSha256));
+        return selectAcceptance(sourceRoute, subject, selector, issuer, dedicatedProvider, intendedProvider,
+                deadline, workflow);
+    }
+
+    /** Resolves one retained event pair by its exact ordinary query ID under the current tenant and principal. */
+    public AcceptanceRead readQueryHistory(MetaRoute sourceRoute, SourceIssuerIntentCodec.Owner subject,
+            String queryId, SourceAuthorityActorClient.VerifiedCurrentActor issuer,
+            QueryJournalAuthorityClient dedicatedProvider,
+            SourceAuthorityActorClient.VerifiedCurrentActor intendedProvider,
+            Instant deadline, MetaCallDeadline workflow) throws IOException {
+        AnchorIdentity.requireOrdinaryExecution(queryId);
+        var selector = ReadQueryJournalAcceptanceRequest.newBuilder().setQueryId(queryId);
+        return selectAcceptance(sourceRoute, subject, selector, issuer, dedicatedProvider, intendedProvider,
+                deadline, workflow);
+    }
+
+    private AcceptanceRead selectAcceptance(MetaRoute sourceRoute, SourceIssuerIntentCodec.Owner subject,
+            ReadQueryJournalAcceptanceRequest.Builder selector,
+            SourceAuthorityActorClient.VerifiedCurrentActor issuer,
+            QueryJournalAuthorityClient dedicatedProvider,
+            SourceAuthorityActorClient.VerifiedCurrentActor intendedProvider,
+            Instant deadline, MetaCallDeadline workflow) throws IOException {
         var source = MetaWireCodec.encodeRoute(sourceRoute);
         requireSameGroup(source);
         issuer.require(channel, source, ISSUER, workflow);
@@ -453,10 +478,8 @@ public final class QueryJournalAuthorityClient {
         var provider = dedicatedProvider.requireProviderActor(intendedProvider, workflow);
         workflow.limit(deadline);
         long started = System.nanoTime();
-        var request = ReadQueryJournalAcceptanceRequest.newBuilder().setSourceRoute(source).setExecutionRoute(route)
+        var request = selector.setSourceRoute(source).setExecutionRoute(route)
                 .setTenant(subject.tenant()).setPrincipal(subject.principal())
-                .setOriginalIdempotencyKeySha256(digest(originalKeySha256))
-                .setOriginalScopedRequestSha256(digest(originalScopedRequestSha256))
                 .setExpectedJournalProviderCertificateSha256(digest(provider.certificateSha256()))
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build();
         var response = MetaClient.unary(channel, ACCEPTANCE, request, MAX_FRAME, workflow);
@@ -477,6 +500,13 @@ public final class QueryJournalAuthorityClient {
         };
     }
 
+    private static boolean matchesSelector(ReadQueryJournalAcceptanceRequest request,
+            QueryJournalAcceptanceObservation value) {
+        if (request.hasQueryId()) return request.getQueryId().equals(value.getQueryId());
+        return value.getOriginalIdempotencyKeySha256().equals(request.getOriginalIdempotencyKeySha256())
+                && value.getOriginalScopedRequestSha256().equals(request.getOriginalScopedRequestSha256());
+    }
+
     private VerifiedAcceptance verifyAcceptance(ReadQueryJournalAcceptanceRequest request,
             SourceAuthorityActorClient.VerifiedCurrentActor issuer,
             SourceAuthorityActorClient.VerifiedCurrentActor intendedProvider,
@@ -488,8 +518,7 @@ public final class QueryJournalAuthorityClient {
                 || !value.getSourceRoute().equals(request.getSourceRoute())
                 || !value.getTenant().equals(request.getTenant())
                 || !value.getPrincipal().equals(request.getPrincipal())
-                || !value.getOriginalIdempotencyKeySha256().equals(request.getOriginalIdempotencyKeySha256())
-                || !value.getOriginalScopedRequestSha256().equals(request.getOriginalScopedRequestSha256())) {
+                || !matchesSelector(request, value)) {
             throw invalid();
         }
         var cap = readExpiry(value.getExecutionRoute(), value.getApplied(), value.hasPrimaryRevision(),

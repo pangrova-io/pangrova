@@ -3585,6 +3585,8 @@ file {
     field { name: "original_scoped_request_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalScopedRequestSha256" }
     field { name: "absolute_deadline" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
     field { name: "expected_journal_provider_certificate_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "expectedJournalProviderCertificateSha256" }
+    field { name: "query_id" number: 9 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "queryId" proto3_optional: true }
+    oneof_decl { name: "_query_id" }
   }
   message_type {
     name: "QueryJournalAcceptedEvent"

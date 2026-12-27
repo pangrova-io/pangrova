@@ -154,8 +154,11 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
                 tenant: w.tenant,
                 principal: w.principal,
             },
-            original_idempotency_key_sha256: hash(w.original_idempotency_key_sha256)?,
-            original_scoped_request_sha256: hash(w.original_scoped_request_sha256)?,
+            selector: codec::acceptance_selector(
+                w.query_id,
+                w.original_idempotency_key_sha256,
+                w.original_scoped_request_sha256,
+            )?,
         };
         let result = async {
             let d = ReadDeadline::for_request(self.clock.as_ref(), absolute)?;

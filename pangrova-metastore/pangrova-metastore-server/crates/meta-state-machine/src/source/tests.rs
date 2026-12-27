@@ -70,18 +70,19 @@ fn tenant_query_limit_compares_the_exact_committed_active_tenant() {
         index: 8,
     };
     let key = AclIdentity::Tenant("tenant-a".into()).key(2).unwrap();
-    let row = |tenant: &str, active, max_concurrent_queries, revision| {
+    let policy = |max_concurrent_queries| meta_protocol::source::acl::TenantQueryLimits {
+        max_concurrent_queries,
+        max_queued_queries: 64,
+        max_daily_query_count: 10_000,
+        max_daily_scan_bytes: 1_099_511_627_776,
+    };
+    let row = |tenant: &str, active, query_limits, revision| {
         AclCell::Tenant(TenantAuthority {
             tenant: tenant.into(),
             active,
             allowed_catalogs: vec![],
             allowed_schemas: vec![],
-            query_limits: meta_protocol::source::acl::TenantQueryLimits {
-                max_concurrent_queries,
-                max_queued_queries: 64,
-                max_daily_query_count: 10_000,
-                max_daily_scan_bytes: 1_099_511_627_776,
-            },
+            query_limits,
         })
         .encode(revision)
         .unwrap()
@@ -92,15 +93,18 @@ fn tenant_query_limit_compares_the_exact_committed_active_tenant() {
         assert_eq!(db.commit(update).unwrap(), CommitOutcome::Applied);
     };
     let read_limit = |view: &ReadView<'_>, batch: &mut AtomicBatch| {
-        read::tenant_query_limit(view, 2, applied, "tenant-a", batch)
+        read::tenant_query_limits(view, 2, applied, "tenant-a", batch)
     };
     // The read and the guarded mutation must lose together if absence,
     // activity or the signed maximum changes after the selected read.
+    let mut no_scan = policy(32);
+    no_scan.max_daily_scan_bytes = 0;
     for (expected, replacement) in [
-        (None, row("tenant-a", true, 32, 5)),
-        (Some(32), row("tenant-a", true, 0, 6)),
-        (Some(0), row("tenant-a", false, 12, 7)),
-        (None, row("tenant-a", true, 12, 8)),
+        (None, row("tenant-a", true, policy(32), 4)),
+        (Some(policy(32)), row("tenant-a", true, no_scan, 5)),
+        (Some(no_scan), row("tenant-a", true, policy(0), 6)),
+        (Some(policy(0)), row("tenant-a", false, policy(12), 7)),
+        (None, row("tenant-a", true, policy(12), 8)),
     ] {
         let pinned = db.read_view().unwrap();
         let mut guarded = AtomicBatch::new(limits);
@@ -114,10 +118,10 @@ fn tenant_query_limit_compares_the_exact_committed_active_tenant() {
         );
     }
     let current = || read_limit(&db.read_view().unwrap(), &mut AtomicBatch::new(limits));
-    assert_eq!(current().unwrap(), Some(12));
+    assert_eq!(current().unwrap(), Some(policy(12)));
     for invalid in [
-        row("tenant-b", false, 0, 8),
-        row("tenant-a", true, 32, 9),
+        row("tenant-b", false, policy(0), 8),
+        row("tenant-a", true, policy(32), 9),
         AclCell::AuthorizationRevision(1).encode(8).unwrap(),
     ] {
         write(&invalid);

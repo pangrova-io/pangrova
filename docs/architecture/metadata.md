@@ -230,6 +230,16 @@ API. The replica selects committed journal records behind its read barrier. The 
 view and its WAL manifest. A snapshot artifact is opened and verified
 separately from the group's active data.
 
+The `QueryJournalService.ReadQueryJournalAcceptance` RPC accepts exactly one selector.
+Replay supplies both the original idempotency key digest and the scoped
+request digest. Diagnostic history supplies only the ordinary query ID.
+The issuer must prove current enrollment and active membership in the
+selected tenant. From one pinned view the replica compares the primary
+and reverse index, including their revisions. A missing counterpart or
+exhausted read budget cannot establish absence. The response binds the
+original digests, subject, query ID and event references to the retained
+body and the provider claim. This read grants no execution ownership.
+
 Archive access is scoped to the operation. Peer listeners receive
 snapshot installation and recovery capabilities. Live groups receive
 recovery and cold receipt admission capabilities. These interfaces

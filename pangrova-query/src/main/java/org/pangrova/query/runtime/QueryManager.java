@@ -964,9 +964,9 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     }
 
     /** One scoped history lookup for the explicit journal diagnostic path. */
-    public Optional<QueryState> getHistoricalQueryState(String queryId, String principal) {
+    public Optional<QueryState> getHistoricalQueryState(String queryId, String principal, String tenantClaim) {
         if (principal == null || principal.isBlank()) return Optional.empty();
-        return journalLifecycle.lookupForPrincipal(queryId, principal);
+        return journalLifecycle.lookupForPrincipal(queryId, principal, tenantClaim);
     }
 
     /** Refreshes a formerly local observation after its original grant was handed off. */

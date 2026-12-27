@@ -122,7 +122,7 @@ public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
 
     Optional<QueryState> lookup(String queryId);
 
-    Optional<QueryState> lookupForPrincipal(String queryId, String principal);
+    Optional<QueryState> lookupForPrincipal(String queryId, String principal, String tenantClaim);
 
     void setOwner(String owner);
 

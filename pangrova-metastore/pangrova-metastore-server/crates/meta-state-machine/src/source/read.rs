@@ -2,13 +2,13 @@ use super::*;
 
 /// The caller pins the active source route and applied cut. Compare even a
 /// missing tenant so a concurrent import cannot race the admission decision.
-pub(crate) fn tenant_query_limit(
+pub(crate) fn tenant_query_limits(
     view: &ReadView<'_>,
     generation: u64,
     applied: meta_protocol::storage::PersistedLogId,
     tenant: &str,
     batch: &mut AtomicBatch,
-) -> io::Result<Option<u32>> {
+) -> io::Result<Option<meta_protocol::source::acl::TenantQueryLimits>> {
     let id = AclIdentity::Tenant(tenant.to_owned());
     let key = id.key(generation).map_err(err)?;
     let raw = view.read(Family::State, &key).map_err(err)?;
@@ -21,9 +21,7 @@ pub(crate) fn tenant_query_limit(
     let AclCell::Tenant(authority) = selection::checked_acl(&raw, id, applied.index)? else {
         return Err(err("expected tenant ACL record"));
     };
-    Ok(authority
-        .active
-        .then_some(authority.query_limits.max_concurrent_queries))
+    Ok(authority.active.then_some(authority.query_limits))
 }
 
 /// Exact read-only original pending catalog transfer. The only late custody

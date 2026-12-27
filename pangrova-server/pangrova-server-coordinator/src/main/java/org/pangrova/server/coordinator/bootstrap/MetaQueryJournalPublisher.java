@@ -70,6 +70,7 @@ final class MetaQueryJournalPublisher {
     /** Exact selected channels/roles; never an inferred or fallback authority. */
     record Authorities(MetaQueryOwner process, Runnable requireReady, Runnable requireExistingExecution,
             Supplier<QueryOwnerEndpoint> readyOwner, MetaRoute sourceRoute, SourceIssuerAuthorityClient issuer,
+            MetaTenantMembership tenants,
             QueryJournalAuthorityClient coordinatorJournal, QueryJournalAuthorityClient issuerJournal,
             QueryJournalAuthorityClient providerJournal) {
         Authorities {
@@ -79,6 +80,7 @@ final class MetaQueryJournalPublisher {
             Objects.requireNonNull(readyOwner, "readyOwner");
             Objects.requireNonNull(sourceRoute, "sourceRoute");
             Objects.requireNonNull(issuer, "issuer");
+            Objects.requireNonNull(tenants, "tenants");
             Objects.requireNonNull(coordinatorJournal, "coordinatorJournal");
             Objects.requireNonNull(issuerJournal, "issuerJournal");
             Objects.requireNonNull(providerJournal, "providerJournal");
@@ -115,6 +117,7 @@ final class MetaQueryJournalPublisher {
         return new Authorities(MetaQueryOwner.from(runtime),
                 runtime::requireLive, runtime::requireExistingExecutionLease, runtime::readyQueryOwner,
                 runtime.sourceRoute(), runtime.sourceIssuerAuthority(),
+                new MetaTenantMembership(runtime.sourceCatalogAuthority(), runtime::requireLive),
                 runtime.coordinatorQueryJournalAuthority(), runtime.issuerQueryJournalAuthority(),
                 runtime.queryJournalProviderAuthority());
     }
@@ -279,6 +282,41 @@ final class MetaQueryJournalPublisher {
             String acceptanceSha256, SourceIssuerIntentCodec.Owner subject, Instant admissionExpiry) {
         InitialQueryEvent {
             Objects.requireNonNull(admissionExpiry, "admissionExpiry");
+        }
+    }
+
+    /** A historical read needs current membership, never a lease on the original Coordinator. */
+    Optional<QueryState> history(String queryId, String principal, String claim) {
+        var selected = authorities.tenants().resolve(principal, claim, callTimeout);
+        var workflow = selected.workflow();
+        var deadline = selected.active().expiresAt();
+        var subject = new SourceIssuerIntentCodec.Owner(selected.active().tenant(), principal);
+        try {
+            var issuer = authorities.issuer().currentIssuerActor(deadline, workflow);
+            var provider = authorities.providerJournal();
+            var actor = provider.currentProviderActor(deadline, workflow);
+            selected.requireCurrent().run();
+            var result = authorities.issuerJournal().readQueryHistory(authorities.sourceRoute(), subject, queryId,
+                    issuer, provider, actor, deadline, workflow);
+            selected.requireCurrent().run();
+            if (result instanceof QueryJournalAuthorityClient.VerifiedAcceptance accepted) {
+                accepted.requireLive(workflow);
+                var terminal = accepted.record().terminal();
+                if (terminal.isEmpty()) return Optional.of(QueryState.QUEUED);
+                int tag = terminal.orElseThrow().state();
+                for (var state : TerminalState.values()) {
+                    if (state.tag() == tag) return Optional.of(QueryState.valueOf(state.name()));
+                }
+                throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+            }
+            if (result instanceof QueryJournalAuthorityClient.RetainedCondition condition
+                    && (condition.condition() == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_ABSENT
+                    || condition.condition() == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_RECEIPT_EXPIRED)) {
+                return Optional.empty();
+            }
+            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+        } catch (StatusRuntimeException | IOException failure) {
+            throw MetaQueryJournalTransfer.unavailable("history", SourceAuthorityUnavailable.Reason.UNAVAILABLE);
         }
     }
 

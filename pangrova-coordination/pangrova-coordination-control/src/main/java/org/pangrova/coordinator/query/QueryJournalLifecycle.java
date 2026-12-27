@@ -261,7 +261,7 @@ final class QueryJournalLifecycle
     }
 
     @Override
-    public Optional<QueryState> lookupForPrincipal(String queryId, String principal) {
+    public Optional<QueryState> lookupForPrincipal(String queryId, String principal, String tenantClaim) {
         return latestQueryStateForPrincipal(queryId, principal).flatMap(state -> readState(queryId, state));
     }
 

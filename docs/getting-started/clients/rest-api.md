@@ -742,6 +742,17 @@ cancellation requests are scoped to the submitting principal.
 `GET /v1/query/{queryId}/state?history=true` reads diagnostic history and returns
 only `query_id` and the recorded `state`.
 
+In Meta mode, use the submitting principal with an active membership in
+the original tenant. The serving Coordinator reads the retained journal
+by query ID, including when the original Coordinator is offline. An
+accepted query without a committed terminal event reports `QUEUED`.
+A terminal event reports `FINISHED`, `FAILED` or `CANCELLED`. A missing
+or expired record, or a record owned by a different subject, returns
+HTTP 404 to an authorized caller. A pending reservation or unavailable
+authority cannot establish the state. The request fails without consulting
+a local or PostgreSQL journal. Diagnostic history does not establish
+physical retirement or recover the result stream.
+
 The Java SDK exposes this exact diagnostic observation separately from the live
 query handle:
 

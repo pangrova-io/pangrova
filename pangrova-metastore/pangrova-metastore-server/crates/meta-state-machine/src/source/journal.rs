@@ -902,6 +902,30 @@ pub fn stage_pending_qualification(
     Ok(TypedResponse::QueryJournal(receipt))
 }
 
+/// Receipt replay supplies the original request. Diagnostic history selects the
+/// primary directly, but must prove that same request through the reverse index.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum QueryJournalAcceptanceSelector {
+    Original {
+        idempotency_key_sha256: [u8; 32],
+        scoped_request_sha256: [u8; 32],
+    },
+    QueryId(String),
+}
+
+impl QueryJournalAcceptanceSelector {
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Original {
+                idempotency_key_sha256,
+                scoped_request_sha256,
+            } => *idempotency_key_sha256 != [0; 32] && *scoped_request_sha256 != [0; 32],
+            Self::QueryId(query) => state::execution_owner_scope(query)
+                .is_ok_and(|scope| scope == EXECUTION_OWNER_SCOPE),
+        }
+    }
+}
+
 /// Original retained acceptance read, after actual current private
 /// AuthenticationIssuer admission. This observation is never an execution
 /// grant or proof of new admission. Pending/missing remain non-admitted.
@@ -910,8 +934,7 @@ pub struct QueryJournalAcceptanceReadIntent {
     pub source_route: MetaScopeRoute,
     pub execution_route: MetaScopeRoute,
     pub owner: sql::SqlOwner,
-    pub original_idempotency_key_sha256: [u8; 32],
-    pub original_scoped_request_sha256: [u8; 32],
+    pub selector: QueryJournalAcceptanceSelector,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QueryJournalAcceptanceObservation {
@@ -1049,9 +1072,7 @@ pub fn read_query_journal_acceptance<'view, 'db>(
     provider: &'view rustls::crypto::CryptoProvider,
 ) -> io::Result<SelectedQueryJournalAcceptance<'view, 'db>> {
     use SelectedQueryJournalAcceptance::*;
-    if intent.original_idempotency_key_sha256 == [0; 32]
-        || intent.original_scoped_request_sha256 == [0; 32]
-    {
+    if !intent.selector.is_valid() {
         return Ok(Unavailable);
     }
     let mut selected = selected_for_read(view, g, applied, membership, limits);
@@ -1086,28 +1107,69 @@ pub fn read_query_journal_acceptance<'view, 'db>(
         return Ok(Unavailable);
     };
     let max = authority.policy.maximum_event_bytes;
-    let Some((ir, index)) = selected_index(
-        &mut selected,
-        &intent.owner.principal,
-        intent.original_idempotency_key_sha256,
-    )?
-    else {
-        return Ok(if selected.exhausted {
-            Unavailable
-        } else {
-            Absent(floor)
-        });
+    // Both directions use at most one primary and one index point read. A missing
+    // counterpart is corruption, while exhaustion cannot establish an absence.
+    let (query, indexed, fingerprint) = match &intent.selector {
+        QueryJournalAcceptanceSelector::Original {
+            idempotency_key_sha256,
+            scoped_request_sha256,
+        } => {
+            let Some(pair) = selected_index(
+                &mut selected,
+                &intent.owner.principal,
+                *idempotency_key_sha256,
+            )?
+            else {
+                return Ok(if selected.exhausted {
+                    Unavailable
+                } else {
+                    Absent(floor)
+                });
+            };
+            (
+                pair.1.query_id.clone(),
+                Some(pair),
+                Some(*scoped_request_sha256),
+            )
+        }
+        QueryJournalAcceptanceSelector::QueryId(id) => (id.clone(), None, None),
     };
-    let Some((pr, record)) = selected_record(&mut selected, &index.query_id, max)? else {
+    let Some((pr, record)) = selected_record(&mut selected, &query, max)? else {
         if selected.exhausted {
             return Ok(Unavailable);
         }
-        return Err(err("query journal idempotency without primary"));
+        if indexed.is_some() {
+            return Err(err("query journal idempotency without primary"));
+        }
+        return Ok(Absent(floor));
     };
-    if ir != pr || index != QueryJournalIdempotency::for_record(&record, max).map_err(err)? {
+    // Do not disclose even a reservation or an expired receipt to another owner.
+    // Key-based replay retains its original fail-closed conflict semantics.
+    let (_, subject) = owner_and_subject(&record);
+    if indexed.is_none() && subject != &intent.owner {
+        return Ok(Absent(floor));
+    }
+    let expected = QueryJournalIdempotency::for_record(&record, max).map_err(err)?;
+    let (ir, index) = match indexed {
+        Some(pair) => pair,
+        None => {
+            let Some(pair) = selected_index(
+                &mut selected,
+                &expected.principal,
+                expected.idempotency_key_sha256,
+            )?
+            else {
+                if selected.exhausted {
+                    return Ok(Unavailable);
+                }
+                return Err(err("query journal primary without idempotency"));
+            };
+            pair
+        }
+    };
+    if ir != pr || index != expected {
         return Err(err("query journal retained primary/index mismatch"));
     }
-    let (_, subject) = owner_and_subject(&record);
     if subject != &intent.owner || selected.exhausted {
         return Ok(Unavailable);
     }
@@ -1116,7 +1178,7 @@ pub fn read_query_journal_acceptance<'view, 'db>(
             return Err(err("unrecognized retained journal phase"));
         };
         return Ok(
-            if pending.draft.request_fingerprint == intent.original_scoped_request_sha256 {
+            if fingerprint.is_none_or(|sha| sha == pending.draft.request_fingerprint) {
                 PendingHeld(floor)
             } else {
                 Conflict(floor)
@@ -1133,7 +1195,7 @@ pub fn read_query_journal_acceptance<'view, 'db>(
     }
     // Once retention ends the same key yields ReceiptExpired, even for a
     // different fingerprint. A queued conflict cannot outlive that boundary.
-    if acceptance.request_fingerprint != intent.original_scoped_request_sha256 {
+    if fingerprint.is_some_and(|sha| sha != acceptance.request_fingerprint) {
         return Ok(Conflict(valid_through));
     }
     // The provider selection has always had its own bounded read allowance.

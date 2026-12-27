@@ -201,6 +201,37 @@ final class QueryJournalAuthorityClientTlsTest {
     }
 
     @Test
+    void historyRequiresTheExactQueryAndOriginalDigestsInBothRecordAndClaim() throws Exception {
+        try (var f = new Fixture()) {
+            Instant deadline = Instant.now().plusSeconds(20);
+            var workflow = workflow(deadline);
+            var journal = f.issuerClient.queryJournalAuthority(ROUTE);
+            var provider = f.client.queryJournalAuthority(ROUTE);
+            var issuer = f.issuerClient.sourceIssuerAuthority(SOURCE_ROUTE).currentIssuerActor(deadline, workflow);
+            var actor = provider.currentProviderActor(deadline, workflow);
+            var draft = f.service.draft;
+            String queryId = draft.owner().anchor().executionId();
+            var selected = assertInstanceOf(QueryJournalAuthorityClient.VerifiedAcceptance.class,
+                    journal.readQueryHistory(SOURCE_ROUTE, draft.subject(), queryId, issuer, provider, actor,
+                            deadline, workflow));
+            assertEquals(draft.idempotencySha256(), selected.record().originalKeySha256());
+            assertEquals(draft.requestFingerprint(), selected.record().originalScopedRequestSha256());
+            selected.requireLive(workflow);
+            assertThrows(IllegalArgumentException.class, () -> journal.readQueryHistory(SOURCE_ROUTE,
+                    draft.subject(), AnchorIdentity.ROOT_RECOVERY_EXECUTION, issuer, provider, actor, deadline, workflow));
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, () ->
+                    journal.readQueryHistory(SOURCE_ROUTE, draft.subject(), "another-query", issuer, provider,
+                            actor, deadline, workflow)).getStatus().getCode());
+            for (int mode : new int[] {17, 18}) {
+                f.service.mode = mode;
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, () ->
+                        journal.readQueryHistory(SOURCE_ROUTE, draft.subject(), queryId, issuer, provider, actor,
+                                deadline, workflow)).getStatus().getCode());
+            }
+        }
+    }
+
+    @Test
     void retainedFrameRequiresBothActualRoleSpecificChannelsAndExactOriginalReceipt() throws Exception {
         try (var f = new Fixture()) {
             Instant deadline = Instant.now().plusSeconds(20);
@@ -364,12 +395,20 @@ final class QueryJournalAuthorityClientTlsTest {
             var expires = at(now.plusSeconds(4));
             var acceptance = acceptedEvent();
             ByteString body = acceptedBody();
+            if (request.hasQueryId() && (!request.getOriginalIdempotencyKeySha256().isEmpty()
+                    || !request.getOriginalScopedRequestSha256().isEmpty())) {
+                out.onError(Status.INVALID_ARGUMENT.asRuntimeException());
+                return;
+            }
+            var key = request.hasQueryId() ? bytes(draft.idempotencySha256()) : request.getOriginalIdempotencyKeySha256();
+            var fingerprint = request.hasQueryId()
+                    ? bytes(draft.requestFingerprint()) : request.getOriginalScopedRequestSha256();
             var claim = QueryJournalAcceptedFrameClaim.newBuilder().setSourceRoute(request.getSourceRoute())
                     .setExecutionRoute(request.getExecutionRoute()).setApplied(log()).setObservedAt(at(now))
                     .setExpiresAt(expires).setTenant(request.getTenant()).setPrincipal(request.getPrincipal())
                     .setQueryId(draft.owner().anchor().executionId()).setPrimaryRevision(8)
-                    .setOriginalIdempotencyKeySha256(request.getOriginalIdempotencyKeySha256())
-                    .setOriginalScopedRequestSha256(request.getOriginalScopedRequestSha256())
+                    .setOriginalIdempotencyKeySha256(key)
+                    .setOriginalScopedRequestSha256(fingerprint)
                     .setOriginalIssuer(actor(request.getSourceRoute(), issuerCertificate,
                             RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER, now))
                     .setIntendedProvider(actor(request.getExecutionRoute(), certificate,
@@ -381,10 +420,12 @@ final class QueryJournalAuthorityClientTlsTest {
                     .setExecutionRoute(request.getExecutionRoute()).setApplied(log()).setObservedAt(at(now))
                     .setObservationExpiresAt(expires).setPrimaryRevision(8).setTenant(request.getTenant())
                     .setPrincipal(request.getPrincipal()).setQueryId(draft.owner().anchor().executionId())
-                    .setOriginalIdempotencyKeySha256(request.getOriginalIdempotencyKeySha256())
-                    .setOriginalScopedRequestSha256(request.getOriginalScopedRequestSha256()).setMaximumEventBytes(65536)
+                    .setOriginalIdempotencyKeySha256(key)
+                    .setOriginalScopedRequestSha256(fingerprint).setMaximumEventBytes(65536)
                     .setOriginalRetentionMs(draft.retentionMillis()).setExplicitKey(draft.explicitKey())
                     .setCanonicalOriginalAcceptedBody(body).setAccepted(acceptance).setFrameClaim(claim);
+            if (mode == 17) selected.setOriginalIdempotencyKeySha256(bytes(draft.requestFingerprint()));
+            if (mode == 18) selected.setFrameClaim(claim.setOriginalScopedRequestSha256(key));
             out.onNext(ReadQueryJournalAcceptanceResponse.newBuilder().setObservation(selected).build());
             out.onCompleted();
         }

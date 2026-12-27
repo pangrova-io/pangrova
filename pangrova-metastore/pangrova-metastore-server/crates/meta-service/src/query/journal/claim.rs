@@ -13,8 +13,8 @@ use meta_protocol::{
 };
 use meta_raft::replica::{
     DeadlineFailure, JournalClaimIdentity, JournalReadCut, QueryJournalAcceptanceReadIntent,
-    QueryJournalAcceptedFrameIdentity, ReadDeadline, ReadFailure, SelectedJournalClaim,
-    TrustedReadClock,
+    QueryJournalAcceptanceSelector, QueryJournalAcceptedFrameIdentity, ReadDeadline, ReadFailure,
+    SelectedJournalClaim, TrustedReadClock,
 };
 use tonic::Status;
 
@@ -57,17 +57,18 @@ pub(super) fn make_claim(
 ) -> wire::QueryJournalAcceptedFrameClaim {
     let v = &cut.value;
     let identity = &v.accepted_frame.identity;
+    let original = &v.accepted.acceptance;
     wire::QueryJournalAcceptedFrameClaim {
         source_route: Some(wire_route(intent.source_route.clone())),
         execution_route: Some(wire_route(intent.execution_route.clone())),
         applied: Some(wire_log(cut.applied)),
         observed_at: Some(wire_time(cut.observed)),
         expires_at: Some(wire_time(cut.expires)),
-        tenant: intent.owner.tenant.clone(),
-        principal: intent.owner.principal.clone(),
+        tenant: original.subject.tenant.clone(),
+        principal: original.subject.principal.clone(),
         query_id: identity.query_id.clone(),
-        original_idempotency_key_sha256: intent.original_idempotency_key_sha256.to_vec(),
-        original_scoped_request_sha256: intent.original_scoped_request_sha256.to_vec(),
+        original_idempotency_key_sha256: original.idempotency_key_sha256.to_vec(),
+        original_scoped_request_sha256: original.request_fingerprint.to_vec(),
         primary_revision: Some(identity.primary_revision),
         original_issuer: Some(wire_actor(
             intent.source_route.clone(),
@@ -154,8 +155,10 @@ pub(super) fn decode_claim(
                 tenant: w.tenant,
                 principal: w.principal,
             },
-            original_idempotency_key_sha256: hash(w.original_idempotency_key_sha256)?,
-            original_scoped_request_sha256: hash(w.original_scoped_request_sha256)?,
+            selector: QueryJournalAcceptanceSelector::Original {
+                idempotency_key_sha256: hash(w.original_idempotency_key_sha256)?,
+                scoped_request_sha256: hash(w.original_scoped_request_sha256)?,
+            },
         },
         issuer,
         provider,

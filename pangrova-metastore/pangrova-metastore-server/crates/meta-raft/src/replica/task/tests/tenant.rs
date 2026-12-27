@@ -1,5 +1,6 @@
 //! A permit belongs to a durable query, not to a process or lease interval.
 use super::*;
+use meta_protocol::source::acl::TenantQueryLimits;
 use owner::{ExecutionOwnerRejection as Reject, ExpectedExecution};
 
 fn request(tenant: &str) -> ExecutionAction {
@@ -246,7 +247,15 @@ async fn signed_tenant_limit_bounds_an_overstated_caller_ceiling_including_zero(
     for limit in [0, 1] {
         let fixture = Fixture::new();
         let (db, sm, mut f) = fixture
-            .qualified_source(32, tests::SourceFixture::TenantLimit(limit))
+            .qualified_source(
+                32,
+                tests::SourceFixture::TenantLimits(TenantQueryLimits {
+                    max_concurrent_queries: limit,
+                    max_queued_queries: 64,
+                    max_daily_query_count: 10_000,
+                    max_daily_scan_bytes: 1_099_511_627_776,
+                }),
+            )
             .await;
         let action = ExecutionAction::AcquireTenant {
             tenant_id: "tenant-a".into(),
@@ -268,4 +277,137 @@ async fn signed_tenant_limit_bounds_an_overstated_caller_ceiling_including_zero(
         let key = state::authoritative_anchor_key(generation(&db), "query-b").unwrap();
         assert!(db.read(Family::State, &key).unwrap().is_none());
     }
+}
+
+const POSITIVE: TenantQueryLimits = TenantQueryLimits {
+    max_concurrent_queries: 2,
+    max_queued_queries: 1,
+    max_daily_query_count: 1,
+    max_daily_scan_bytes: 1,
+};
+
+async fn deny_zero_ceiling(limits: TenantQueryLimits) {
+    let fixture = Fixture::new();
+    let (db, sm, mut f) = fixture
+        .qualified_source(32, tests::SourceFixture::TenantLimits(limits))
+        .await;
+    let before = budget_from_db(&db);
+    let key = state::authoritative_anchor_key(generation(&db), "zero-query").unwrap();
+    let action = ExecutionAction::AcquireTenant {
+        tenant_id: "tenant-a".into(),
+        lease_millis: 50_000,
+        max_concurrent_queries: i32::MAX as u32,
+    };
+    let denied = f
+        .operation(&db, &sm, b"zero", "zero-query", action.clone(), 4, 90)
+        .await;
+    refusal(denied, Reject::TenantCapacity);
+    assert_eq!(budget_from_db(&db), before);
+    assert!(db.read(Family::State, &key).unwrap().is_none());
+    drop(sm);
+    drop(db);
+    let (db, sm) = fixture.reopen().await;
+    let sm = sm.unwrap();
+    refusal(
+        f.operation(&db, &sm, b"new", "zero-query", action, 5, 90)
+            .await,
+        Reject::TenantCapacity,
+    );
+    assert_eq!(budget_from_db(&db), before);
+    assert!(db.read(Family::State, &key).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn signed_zero_queue_denies_new_tenant_grant() {
+    deny_zero_ceiling(TenantQueryLimits {
+        max_queued_queries: 0,
+        ..POSITIVE
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn signed_zero_daily_count_denies_new_tenant_grant() {
+    deny_zero_ceiling(TenantQueryLimits {
+        max_daily_query_count: 0,
+        ..POSITIVE
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn signed_zero_daily_bytes_deny_new_tenant_grant() {
+    deny_zero_ceiling(TenantQueryLimits {
+        max_daily_scan_bytes: 0,
+        ..POSITIVE
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn positive_queue_and_daily_limits_are_not_concurrent_slot_counts() {
+    let fixture = Fixture::new();
+    let (db, sm, mut f) = fixture
+        .qualified_source(32, tests::SourceFixture::TenantLimits(POSITIVE))
+        .await;
+    let action = ExecutionAction::AcquireTenant {
+        tenant_id: "tenant-a".into(),
+        lease_millis: 50_000,
+        max_concurrent_queries: 2,
+    };
+    let first = f
+        .operation(&db, &sm, b"first", "query-a", action.clone(), 4, 90)
+        .await;
+    let (_, old, _) = granted(&first);
+    let second = f
+        .operation(&db, &sm, b"second", "query-b", action.clone(), 5, 90)
+        .await;
+    assert!(!granted(&second).2);
+    let replay = f
+        .operation(&db, &sm, b"first", "query-a", action, 6, 90)
+        .await;
+    assert_eq!(first, replay);
+    // Both concurrent slots are occupied. Replacing an expired owner preserves
+    // the original charge and must not try to acquire another permit.
+    let yielded = f
+        .operation(
+            &db,
+            &sm,
+            b"yield",
+            "query-a",
+            ExecutionAction::Yield { old },
+            7,
+            90,
+        )
+        .await;
+    let (_, predecessor, _) = granted(&yielded);
+    let replacement = f
+        .operation(
+            &db,
+            &sm,
+            b"replace",
+            "query-a",
+            ExecutionAction::ReplaceExpired {
+                old: predecessor.clone(),
+                lease_millis: 50_000,
+            },
+            8,
+            90,
+        )
+        .await;
+    let (_, successor, retired) = granted(&replacement);
+    assert!(!retired);
+    assert!(successor.token > predecessor.token);
+    let retired = f
+        .operation(
+            &db,
+            &sm,
+            b"retire",
+            "query-a",
+            ExecutionAction::Retire { old: successor },
+            9,
+            90,
+        )
+        .await;
+    assert!(granted(&retired).2);
 }

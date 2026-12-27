@@ -18,9 +18,9 @@ use meta_protocol::{
 pub use meta_state_machine::source::JournalTransferReadPurpose;
 pub use meta_state_machine::source::{
     QueryJournalAcceptanceObservation, QueryJournalAcceptanceReadIntent,
-    QueryJournalAcceptedFrameIdentity, QueryJournalAcceptedFrameObservation,
-    QueryJournalTransferObservation, QueryJournalTransferReadIntent, SelectedJournalClaim,
-    SelectedQueryJournalAcceptance,
+    QueryJournalAcceptanceSelector, QueryJournalAcceptedFrameIdentity,
+    QueryJournalAcceptedFrameObservation, QueryJournalTransferObservation,
+    QueryJournalTransferReadIntent, SelectedJournalClaim, SelectedQueryJournalAcceptance,
 };
 use std::sync::Arc;
 fn err(e: impl std::fmt::Display) -> std::io::Error {

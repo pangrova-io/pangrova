@@ -156,7 +156,7 @@ class SqlSessionDurableQueryIntegrationTest extends ContainerTestBase {
                     Map.of("catalog", "warehouse", "schema", "initial", "timezone", "UTC"));
             assertSingleAcceptance(source, principal, READ_KEY, accepted.queryId());
             assertSingleAcceptance(source, principal, SET_KEY, assignment.queryId());
-            assertThat(setOwner.manager.getHistoricalQueryState(accepted.queryId(), principal))
+            assertThat(setOwner.manager.getHistoricalQueryState(accepted.queryId(), principal, null))
                     .contains(QueryState.FINISHED);
             assertRecovered(setOwner, accepted);
 

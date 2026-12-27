@@ -179,8 +179,9 @@ public final class QueryResource {
         String principal = AuthenticationFilter.queryPrincipal(requestContext);
         QueryStateMachine owner = queryManager.getStateMachine(queryId);
         if (history) {
-            response.resume(owner != null && !owner.isOwnedBy(principal)
-                    ? queryNotFound(queryId) : historicalStatus(queryId, principal));
+            var identity = extractUserIdentity(requestContext);
+            response.resume(identity == null || owner != null && !owner.isOwnedBy(principal)
+                    ? queryNotFound(queryId) : historicalStatus(queryId, identity));
             return;
         }
         if (owner == null
@@ -262,8 +263,9 @@ public final class QueryResource {
                 operation, observation, response);
     }
 
-    private Response historicalStatus(String queryId, String principal) {
-        return queryManager.getHistoricalQueryState(queryId, principal)
+    private Response historicalStatus(String queryId, UserIdentity identity) {
+        return queryManager.getHistoricalQueryState(queryId, identity.principal(),
+                        identity.attributes().get("tenant_id"))
                 .map(state -> Response.ok(QueryStatusResponse.historical(queryId, state.name())).build())
                 .orElseGet(() -> queryNotFound(queryId));
     }

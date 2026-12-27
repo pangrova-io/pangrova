@@ -1092,8 +1092,8 @@ class QueryManagerDurableAcceptanceTest {
         @Override public void purgeExpiredAcceptances() { local.purgeExpiredAcceptances(); }
         @Override public void terminal(QueryTerminalCleanup.Context context) { local.terminal(context); }
         @Override public Optional<QueryState> lookup(String id) { return local.lookup(id); }
-        @Override public Optional<QueryState> lookupForPrincipal(String id, String principal) {
-            return local.lookupForPrincipal(id, principal);
+        @Override public Optional<QueryState> lookupForPrincipal(String id, String principal, String tenantClaim) {
+            return local.lookupForPrincipal(id, principal, tenantClaim);
         }
         @Override public void setOwner(String owner) { local.setOwner(owner); }
         @Override public Optional<Predicate<ExecutionAnchor>> durableRetirement() { return local.durableRetirement(); }

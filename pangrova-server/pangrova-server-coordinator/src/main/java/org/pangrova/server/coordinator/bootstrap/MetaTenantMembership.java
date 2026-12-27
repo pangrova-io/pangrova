@@ -22,34 +22,40 @@ record MetaTenantMembership(SourceCatalogAuthorityClient client, Runnable requir
     }
 
     Selection resolve(UserIdentity user, Duration timeout) {
-        if (user == null || user.principal() == null || user.principal().isBlank()) {
+        if (user == null) {
+            throw new AuthorizationDeniedException("Tenant membership requires an authenticated principal");
+        }
+        return resolve(user.principal(), user.attributes().get("tenant_id"), timeout);
+    }
+
+    Selection resolve(String principal, String claim, Duration timeout) {
+        if (principal == null || principal.isBlank()) {
             throw new AuthorizationDeniedException("Tenant membership requires an authenticated principal");
         }
         try {
             var deadline = MetaCallDeadline.absoluteAfter(timeout);
             var workflow = MetaCallDeadline.start(deadline, timeout);
             requireReady.run();
-            var result = client.readTenantMembership(user.principal(), OptionalLong.empty(), deadline, workflow);
+            var result = client.readTenantMembership(principal, OptionalLong.empty(), deadline, workflow);
             if (!(result instanceof VerifiedTenantMembership observed)) throw unavailable();
-            requireCurrent(observed, user);
+            requireCurrent(observed, principal, claim);
             if (!(observed instanceof ActiveTenantMembership active)) {
                 throw new AuthorizationDeniedException("Active tenant membership is required");
             }
-            return new Selection(active, workflow, () -> requireCurrent(active, user));
+            return new Selection(active, workflow, () -> requireCurrent(active, principal, claim));
         } catch (StatusRuntimeException | IllegalStateException | IllegalArgumentException failure) {
             throw unavailable();
         }
     }
 
-    private void requireCurrent(VerifiedTenantMembership observed, UserIdentity user) {
+    private void requireCurrent(VerifiedTenantMembership observed, String principal, String claim) {
         try {
             requireReady.run();
             observed.requireLive();
         } catch (StatusRuntimeException | IllegalStateException failure) {
             throw unavailable();
         }
-        if (!observed.principal().equals(user.principal())) throw unavailable();
-        var claim = user.attributes().get("tenant_id");
+        if (!observed.principal().equals(principal)) throw unavailable();
         if (claim != null && observed instanceof ActiveTenantMembership active && !claim.equals(active.tenant())) {
             throw new AuthorizationDeniedException("Authenticated tenant differs from the active membership");
         }

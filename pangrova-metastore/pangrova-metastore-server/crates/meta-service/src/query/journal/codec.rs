@@ -10,7 +10,9 @@ use meta_protocol::{
     source::transport::SourceTransportActor,
     storage::PersistedLogId,
 };
-use meta_raft::replica::{QueryJournalOriginal, ReadFailure, SelectedJournalClaim};
+use meta_raft::replica::{
+    QueryJournalAcceptanceSelector, QueryJournalOriginal, ReadFailure, SelectedJournalClaim,
+};
 use tonic::Status;
 pub(super) fn failure(f: ReadFailure) -> wire::SourceAuthorityUnavailable {
     crate::error::source_authority_unavailable(f)
@@ -21,6 +23,25 @@ pub(super) fn hash(v: Vec<u8>) -> Result<[u8; 32], Status> {
         return Err(invalid("zero journal SHA"));
     }
     Ok(h)
+}
+pub(super) fn acceptance_selector(
+    query_id: Option<String>,
+    key: Vec<u8>,
+    request: Vec<u8>,
+) -> Result<QueryJournalAcceptanceSelector, Status> {
+    match query_id {
+        Some(id) => {
+            let selector = QueryJournalAcceptanceSelector::QueryId(id);
+            if !key.is_empty() || !request.is_empty() || !selector.is_valid() {
+                return Err(invalid("query journal requires one exact selector"));
+            }
+            Ok(selector)
+        }
+        None => Ok(QueryJournalAcceptanceSelector::Original {
+            idempotency_key_sha256: hash(key)?,
+            scoped_request_sha256: hash(request)?,
+        }),
+    }
 }
 pub(super) fn event(v: Vec<u8>) -> Result<[u8; 16], Status> {
     let id: [u8; 16] = v
@@ -158,6 +179,50 @@ mod tests {
     };
     use sha2::{Digest, Sha256};
     use wire::query_journal_mutation_request::Action;
+
+    #[test]
+    fn journal_history_is_exclusive_with_the_original_request_selector() {
+        use QueryJournalAcceptanceSelector::{Original, QueryId};
+        assert_eq!(
+            acceptance_selector(Some("query-1".into()), vec![], vec![]).unwrap(),
+            QueryId("query-1".into())
+        );
+        assert_eq!(
+            acceptance_selector(None, vec![1; 32], vec![2; 32]).unwrap(),
+            Original {
+                idempotency_key_sha256: [1; 32],
+                scoped_request_sha256: [2; 32]
+            }
+        );
+        for bad in [
+            "",
+            " ",
+            "q\0id",
+            meta_protocol::root::anchor::ROOT_RECOVERY_EXECUTION_ID,
+            &"x".repeat(129),
+        ] {
+            assert!(acceptance_selector(Some(bad.into()), vec![], vec![]).is_err());
+        }
+        for (key, request) in [
+            (vec![1; 32], vec![2; 32]),
+            (vec![1; 32], vec![]),
+            (vec![], vec![2; 32]),
+            (vec![0; 32], vec![1; 31]),
+        ] {
+            assert!(acceptance_selector(Some("query-1".into()), key, request).is_err());
+        }
+        for (key, request) in [
+            (vec![], vec![]),
+            (vec![1; 32], vec![]),
+            (vec![], vec![2; 32]),
+            (vec![0; 32], vec![2; 32]),
+            (vec![1; 32], vec![0; 32]),
+            (vec![1; 31], vec![2; 32]),
+            (vec![1; 32], vec![2; 33]),
+        ] {
+            assert!(acceptance_selector(None, key, request).is_err());
+        }
+    }
 
     #[test]
     fn journal_envelope_is_checked_even_when_the_domain_digest_is_valid() {

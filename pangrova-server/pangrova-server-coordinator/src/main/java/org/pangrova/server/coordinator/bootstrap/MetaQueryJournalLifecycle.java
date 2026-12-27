@@ -308,8 +308,8 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
         return local.lookup(queryId);
     }
 
-    @Override public Optional<QueryState> lookupForPrincipal(String queryId, String principal) {
-        return local.lookupForPrincipal(queryId, principal);
+    @Override public Optional<QueryState> lookupForPrincipal(String queryId, String principal, String tenantClaim) {
+        return accepted.history(queryId, principal, tenantClaim);
     }
 
     @Override public void setOwner(String owner) {
@@ -361,7 +361,7 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
     }
 
     @Override public Optional<String> latestQueryStateForPrincipal(String queryId, String principal) {
-        return local.latestQueryStateForPrincipal(queryId, principal);
+        return lookupForPrincipal(queryId, principal, null).map(QueryState::name);
     }
 
     @Override public Optional<ReceiptRecovery> recoverReceipt(String queryId, String principal, String ticket) {

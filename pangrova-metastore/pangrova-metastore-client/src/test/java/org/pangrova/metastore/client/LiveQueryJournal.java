@@ -231,8 +231,32 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
             assertTrue(frame.remainingNanos(workflow) > 0);
             objects.requireOriginal(completed.terminal(), frame.record().terminal().orElseThrow().reference());
             frame.requireLive(workflow);
+            verifyHistory(issuer, reader, storage, completed);
         }
         objects.requireObjectCount(4);
+    }
+
+    private void verifyHistory(MetaClient issuer, QueryJournalAuthorityClient reader,
+            QueryJournalAuthorityClient storage, Completed completed) throws IOException {
+        var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
+        var workflow = MetaCallDeadline.start(deadline, LIMIT);
+        var issuerActor = issuer.sourceIssuerAuthority(source).currentIssuerActor(deadline, workflow);
+        var providerActor = storage.currentProviderActor(deadline, workflow);
+        String queryId = completed.expected().owner().queryId();
+        var missing = reader.readQueryHistory(source, SUBJECT, queryId + "-absent", issuerActor,
+                storage, providerActor, deadline, workflow);
+        assertEquals(QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_ABSENT,
+                assertInstanceOf(RetainedCondition.class, missing, missing::toString).condition());
+        var result = reader.readQueryHistory(source, SUBJECT, queryId, issuerActor,
+                storage, providerActor, deadline, workflow);
+        var selected = assertInstanceOf(VerifiedAcceptance.class, result, result::toString);
+        selected.requireLive(workflow);
+        assertEquals(completed.expected(), selected.record());
+        var redeemed = storage.redeemAcceptedFrame(selected, providerActor, deadline, workflow);
+        var frame = assertInstanceOf(VerifiedAcceptedFrame.class, redeemed, redeemed::toString);
+        assertEquals(completed.finished().revision(), frame.observation().getPrimaryRevision());
+        assertEquals(completed.expected(), frame.record());
+        frame.requireLive(workflow);
     }
 
     private record Completed(EventFields accepted, Published initial, TerminalFields terminal, Published finished,

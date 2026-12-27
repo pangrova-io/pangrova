@@ -262,11 +262,11 @@ the endpoint is never silently disabled or backed by PostgreSQL.
 For a tenant-limited query the Coordinator first requests a new execution
 grant with the resolved tenant and its concurrency ceiling. The selected
 tenant must be active. Meta applies the lower of the requested limit and
-the signed tenant limit. Zero in the signed policy prevents new grants.
-The Coordinator checks its local concurrency and queue counts before
-a new execution. A zero queue, daily query or daily scan limit also
-prevents a new execution. These limits leave SQL session management
-available to an active member. Positive daily limits do not provide
+the signed concurrency limit. The MetaServer refuses a new tenant grant
+when any signed limit is zero, including the queue, daily query count
+or daily scan limit. The Coordinator checks local concurrency and queue
+occupancy before requesting a slot. These limits leave exact receipt
+replay and SQL session management available to an active member. Positive daily limits do not provide
 daily usage accounting. The queue check covers this Coordinator only.
 An owner losing its lease does not release a slot. The original grant or
 its fenced successor must retire after the work has drained.
