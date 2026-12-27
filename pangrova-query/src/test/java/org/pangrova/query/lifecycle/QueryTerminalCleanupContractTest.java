@@ -34,6 +34,28 @@ class QueryTerminalCleanupContractTest {
     }
 
     @Test
+    void retirementFailureKeepsTheCompletedDrainAndDoesNotRepeatCancellation() {
+        var fixture = new Fixture();
+        fixture.rejectRelease = true;
+        var state = terminal(QueryState.FAILED);
+        fixture.cleanup.complete("conflict", state, "test");
+        assertThat(fixture.cleanup.isPending("conflict")).isTrue();
+        assertThat(state.physicalCleanupApplied()).isFalse();
+        assertThat(state.status().drained()).isFalse();
+        assertThat(fixture.events).containsExactly("journal", "observability", "cancel", "cleanup", "rejected");
+
+        fixture.rejectRelease = false;
+        fixture.clock.set(TimeUnit.MILLISECONDS.toNanos(101));
+        fixture.cleanup.retryPending();
+        fixture.cleanup.retryPending();
+        assertThat(fixture.events).containsExactly(
+                "journal", "observability", "cancel", "cleanup", "rejected", "release");
+        assertThat(fixture.cleanup.isPending("conflict")).isFalse();
+        assertThat(state.status().drained()).isTrue();
+        assertThat(fixture.localReleaseNanos).containsExactly(fixture.clock.get());
+    }
+
+    @Test
     void rejectedOwnershipUsesOnlyLocalCreationCleanup() {
         var fixture = new Fixture();
         var state = new QueryStateMachine(true);
@@ -178,10 +200,15 @@ class QueryTerminalCleanupContractTest {
         private final List<Long> localReleaseNanos = new ArrayList<>();
         private boolean retired = true;
         private boolean failObservation;
+        private boolean rejectRelease;
         private final Execution execution = new Execution(events);
         private final QueryTerminalCleanup cleanup = new QueryTerminalCleanup(
                 execution, ignored -> events.add("journal"), ignored -> events.add("observability"),
                 context -> {
+                    if (rejectRelease) {
+                        events.add("rejected");
+                        throw new IllegalStateException("Retirement conflict");
+                    }
                     assertThat(context.state().claimPhysicalCleanup(retired)).isTrue();
                     events.add("release");
                 }, clock::get, nanos -> {

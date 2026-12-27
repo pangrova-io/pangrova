@@ -11,6 +11,7 @@ import org.pangrova.metastore.client.CatalogCellVerifier.CatalogState;
 import org.pangrova.metastore.client.CatalogCellVerifier.CatalogStorageContract;
 import org.pangrova.metastore.client.CatalogCellVerifier.CatalogType;
 import org.pangrova.metastore.client.CatalogCellVerifier.CatalogUse;
+import org.pangrova.metastore.client.CatalogCellVerifier.NativeFormatOwner;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.IntentEnvelope;
 import org.pangrova.protocol.meta.v1.SourceIntentKind;
@@ -53,13 +54,18 @@ public final class SourceCatalogIntentCodec {
     /** Same original typed compact projection used by the current catalog verifier. */
     public record CatalogProjection(String name, String provider, String incarnation, CatalogType type,
             CatalogState state, CatalogUse use, long revision, List<String> tenants,
-            Optional<CatalogStorageContract> storage) {
+            Optional<CatalogStorageContract> storage, Optional<NativeFormatOwner> nativeFormatOwner) {
         public CatalogProjection {
             Objects.requireNonNull(type);
             Objects.requireNonNull(state);
             Objects.requireNonNull(use);
             tenants = List.copyOf(tenants);
             storage = Objects.requireNonNull(storage);
+            nativeFormatOwner = Objects.requireNonNull(nativeFormatOwner);
+            boolean nativeFormat = "iceberg".equals(provider) || "paimon".equals(provider);
+            if (nativeFormat != nativeFormatOwner.isPresent() || nativeFormat && type != CatalogType.CONNECTOR) {
+                throw invalid();
+            }
         }
     }
 
@@ -265,6 +271,12 @@ public final class SourceCatalogIntentCodec {
             out.writeByte(routing(storage.s3()));
             out.writeByte(routing(storage.oss()));
             out.writeByte(routing(storage.other()));
+        }
+        // The provider selects this suffix. Other formats have no presence byte.
+        if (value.nativeFormatOwner().isPresent()) {
+            var owner = value.nativeFormatOwner().orElseThrow();
+            out.writeByte(owner.internalMetaManaged() ? 1 : 2);
+            if (owner.internalMetaManaged()) frame(out, owner.namespaceId().toByteArray());
         }
     }
 

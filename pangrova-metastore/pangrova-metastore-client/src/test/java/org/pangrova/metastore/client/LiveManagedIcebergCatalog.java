@@ -76,11 +76,15 @@ final class LiveManagedIcebergCatalog {
     }
 
     static void requireBaseline(VerifiedCoordinatorCatalogBaseline baseline) {
+        requireBaseline(baseline, 1);
+    }
+
+    static void requireBaseline(VerifiedCoordinatorCatalogBaseline baseline, long revision) {
         assertEquals(1, baseline.records().size());
         var catalog = CatalogCellVerifier.verify(baseline.records().get(0));
         assertEquals(CATALOG, catalog.name());
         assertEquals(INCARNATION, catalog.incarnation());
-        assertEquals(1, catalog.descriptorRevision());
+        assertEquals(revision, catalog.descriptorRevision());
         assertEquals("iceberg", catalog.provider());
         assertEquals(CatalogCellVerifier.CatalogState.ACTIVE, catalog.state());
         assertEquals(List.of(TENANT), catalog.tenants());
@@ -96,7 +100,7 @@ final class LiveManagedIcebergCatalog {
             throws Exception {
         var client = coordinator.managedIcebergCatalogAuthority(route);
         requireNamespaces(client, List.of());
-        var intent = client.intent(TENANT, PRINCIPAL, CATALOG, INCARNATION, 1,
+        var intent = client.intent(TENANT, PRINCIPAL, CATALOG, INCARNATION, 2,
                 new ManagedIcebergCatalogIntentCodec.CreateNamespace(NAMESPACE, PROPERTIES));
         Instant deadline = Instant.now().plus(LIMIT);
         var operation = ByteString.copyFromUtf8("managed-namespace-operation-00001");
@@ -105,7 +109,7 @@ final class LiveManagedIcebergCatalog {
         var receipt = resolve(coordinator, route, intent, operation, deadline);
         assertEquals(operation, receipt.getOperationId());
         assertEquals(1, receipt.getManagedIcebergCatalog().getNamespaceRevision());
-        var changed = client.intent(TENANT, PRINCIPAL, CATALOG, INCARNATION, 1,
+        var changed = client.intent(TENANT, PRINCIPAL, CATALOG, INCARNATION, 2,
                 new ManagedIcebergCatalogIntentCodec.CreateNamespace("other", PROPERTIES));
         // Rebinding an existing operation fails identity checks before namespace CAS.
         var authority = coordinator.sourcePublicationAuthority(route);
@@ -120,7 +124,7 @@ final class LiveManagedIcebergCatalog {
         requireNamespaces(client, List.of(INITIAL));
         requireDenied(client, "ungranted");
         requireDenied(worker.managedIcebergCatalogAuthority(route), PRINCIPAL);
-        var next = client.intent(TENANT, PRINCIPAL, CATALOG, INCARNATION, 1,
+        var next = client.intent(TENANT, PRINCIPAL, CATALOG, INCARNATION, 2,
                 new ManagedIcebergCatalogIntentCodec.CreateNamespace("recovered", PROPERTIES));
         var lost = LostPublicationReply.verify(tls, route, next, "lost-namespace-reply", 1);
         requireNamespaces(client, List.of(RECOVERED, INITIAL));
@@ -137,14 +141,14 @@ final class LiveManagedIcebergCatalog {
         var observed = requireObservation(read(client, PRINCIPAL, new NamespaceName(NAMESPACE)));
         assertEquals(List.of(INITIAL), observed);
         var current = observed.get(0);
-        var intent = client.intent(TENANT, PRINCIPAL, CATALOG, INCARNATION, 1,
+        var intent = client.intent(TENANT, PRINCIPAL, CATALOG, INCARNATION, 2,
                 new ManagedIcebergCatalogIntentCodec.AlterNamespace(current.namespace(), current.revision(),
                         Map.of("next", "三"), List.of("owner")));
         var altered = LostPublicationReply.verify(tls, route, intent, "lost-namespace-alter-reply", 2);
         requireNamespaces(client, List.of(RECOVERED, ALTERED));
 
         // A different operation based on the old observation must fail the revision check.
-        var stale = client.intent(TENANT, PRINCIPAL, CATALOG, INCARNATION, 1,
+        var stale = client.intent(TENANT, PRINCIPAL, CATALOG, INCARNATION, 2,
                 new ManagedIcebergCatalogIntentCodec.AlterNamespace(current.namespace(), current.revision(),
                         Map.of("owner", "stale"), List.of("next")));
         requireConflict(client, authority, stale, ByteString.copyFromUtf8("stale-namespace-alter"),
@@ -222,7 +226,7 @@ final class LiveManagedIcebergCatalog {
 
     private static PendingWrite prepareWrite(ManagedIcebergCatalogAuthorityClient client,
             SourcePublicationAuthorityClient authority, String name, ManagedIcebergCatalogIntentCodec.Action action) {
-        var intent = client.intent(TENANT, PRINCIPAL, CATALOG, INCARNATION, 1, action);
+        var intent = client.intent(TENANT, PRINCIPAL, CATALOG, INCARNATION, 2, action);
         var operation = ByteString.copyFromUtf8("managed-namespace-" + name);
         Instant deadline = Instant.now().plus(LIMIT);
         var original = authority.originalManagedIceberg(intent, operation, deadline);
@@ -264,7 +268,7 @@ final class LiveManagedIcebergCatalog {
 
     private static ReadResult read(ManagedIcebergCatalogAuthorityClient client, String principal, Query query) {
         Instant deadline = Instant.now().plus(LIMIT);
-        return client.read(TENANT, principal, CATALOG, INCARNATION, 1, query,
+        return client.read(TENANT, principal, CATALOG, INCARNATION, 2, query,
                 deadline, MetaCallDeadline.start(deadline, LIMIT));
     }
 }

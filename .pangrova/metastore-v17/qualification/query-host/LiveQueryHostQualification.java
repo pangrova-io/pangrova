@@ -7,6 +7,7 @@ import org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost;
 import org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.JournalStorage;
 import org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.Routes;
 import org.pangrova.server.coordinator.bootstrap.LiveQueryJournalReadback;
+import org.pangrova.server.worker.bootstrap.LiveWorkerMembership;
 import org.pangrova.testing.testkit.ContainerTestBase;
 
 import java.nio.file.Path;
@@ -24,10 +25,13 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             var location = bucket.location();
             var storage = new JournalStorage(location, bucket::versions, bucket::readExact);
             var routes = new Routes(location, bucket::newProvider, VersionedTestBucket::unusedProvider);
+            var worker = new LiveWorkerMembership();
             var scenario = new LiveQueryHostScenario<LiveQueryJournalReadback.Journal>(
                     LiveMetaQueryHost.FRAMES.revisionScopeSha256(), LiveMetaQueryHost.CATALOG.revisionScopeSha256(),
-                    location.revisionScopeSha256(), location.baseKey(), deployment ->
-                            start(deployment, routes, storage, bucket));
+                    location.revisionScopeSha256(), location.baseKey(),
+                    fixture -> worker.register(fixture.directory(), fixture.root(), fixture.registry(), fixture.worker(),
+                            fixture.leafSha256(), fixture.fixtureInventory(), fixture.enroll()),
+                    deployment -> start(deployment, routes, storage, bucket, worker));
             RustMetaServerWorkerRegistryWatchInteropTest.qualify(Path.of(args[0]), Optional.of(scenario));
         }
         System.out.println("PASS original session, owner, journal and MinIO bytes verified before isolated version loss");
@@ -36,8 +40,8 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
 
     private static LiveQueryHostScenario.Publication<LiveQueryJournalReadback.Journal> start(
             LiveQueryHostScenario.Deployment deployment, Routes routes, JournalStorage storage,
-            VersionedTestBucket bucket) throws Exception {
-        var published = LiveMetaQueryHost.verify(configuration(deployment, routes), storage);
+            VersionedTestBucket bucket, LiveWorkerMembership worker) throws Exception {
+        var published = LiveMetaQueryHost.verify(configuration(deployment, routes), storage, worker.identity());
         return new LiveQueryHostScenario.Publication<>(published.identity(), observation -> {
             published.requireClosed(observation.issuer(), observation.source());
             return published.journal().verify(observation.source(), observation.execution(), observation.enrollment(),

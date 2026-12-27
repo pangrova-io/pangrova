@@ -392,6 +392,7 @@ impl CatalogDraft {
                     && old.revision.checked_add(1) == Some(n.revision)
                     && old.catalog_type == n.catalog_type
                     && old.provider == n.provider
+                    && old.native_format_owner == n.native_format_owner
                     && old.state == n.state
                     && old.deployment_use == n.deployment_use
                     && old.allowed_tenants == n.allowed_tenants
@@ -1387,9 +1388,8 @@ mod interop_current_catalog {
         changed.storage.as_mut().unwrap().revision = i32::MAX as u32 + 1;
         assert!(changed.commitment().is_err());
     }
-    #[test]
-    fn exact_managed_iceberg_catalog_java_fixture() {
-        let d = CatalogDescriptor {
+    fn managed_catalog() -> CatalogDescriptor {
+        CatalogDescriptor {
             native_format_owner: Some(
                 crate::managed::format::ManagedNativeAuthority::InternalMetaManaged {
                     namespace_id: b"native-ns".to_vec(),
@@ -1420,7 +1420,54 @@ mod interop_current_catalog {
             },
             configuration_fingerprint_sha256: [0x44; 32],
             verified_descriptor_receipt: [0x55; 32],
+        }
+    }
+
+    #[test]
+    fn same_incarnation_preserves_native_authority_and_namespace() {
+        use crate::managed::format::ManagedNativeAuthority::{
+            ExternalProvider, InternalMetaManaged,
         };
+        let original = managed_catalog();
+        let replacement = InternalMetaManaged {
+            namespace_id: b"different-ns".to_vec(),
+        };
+        for provider in ["iceberg", "paimon"] {
+            let mut prior = original.clone();
+            prior.provider = provider.into();
+            prior.storage.as_mut().unwrap().provider = provider.into();
+            let internal = prior.native_format_owner.clone().unwrap();
+            for owner in [internal.clone(), ExternalProvider] {
+                prior.native_format_owner = Some(owner.clone());
+                let expected = Some(prior.commitment().unwrap());
+                let mut draft = CatalogDraft {
+                    projection: prior.projection(),
+                    target: crate::object::ImmutableObjectTarget {
+                        provider: prior.content.provider,
+                        scope_sha256: prior.content.scope_sha256,
+                        object_key: "private/config/next".into(),
+                        size_bytes: 51,
+                        content_sha256: [0x66; 32],
+                    },
+                    configuration_fingerprint_sha256: [0x77; 32],
+                };
+                draft.projection.revision += 1;
+                for next in [internal.clone(), ExternalProvider, replacement.clone()] {
+                    draft.projection.native_format_owner = Some(next.clone());
+                    draft.commitment().unwrap();
+                    assert_eq!(
+                        draft.require_predecessor(Some(&prior), expected).is_ok(),
+                        owner == next,
+                        "{provider}: {owner:?} -> {next:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_managed_iceberg_catalog_java_fixture() {
+        let d = managed_catalog();
         let cell = CatalogCell::Current(d.clone());
         let raw = cell.encode(19).unwrap();
         let key = cell.key(1).unwrap();

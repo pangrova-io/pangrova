@@ -5,6 +5,7 @@ import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
 import org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment;
+import org.pangrova.protocol.meta.v1.WorkerProcessIdentity;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
 import java.nio.file.Path;
@@ -18,8 +19,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Inputs to a host qualification on the same authenticated Rust cluster as the registry test. */
 record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String journalScope,
-        String journalPrefix, Start<T> host) {
-    /** Only the designated host and its two service identities leave the client fixture. */
+        String journalPrefix, WorkerStart worker, Start<T> host) {
+    record WorkerDeployment(Path directory, MetaRoute root, MetaRoute registry, MetaClientConfig worker,
+            String leafSha256, ByteString fixtureInventory,
+            Consumer<WorkerProcessIdentity> enroll) {}
+
+    @FunctionalInterface
+    interface WorkerStart {
+        AutoCloseable start(WorkerDeployment deployment) throws Exception;
+    }
+
+    /** The Coordinator receives only its designated service identities. */
     record Deployment(Path directory, MetaRoute root, MetaClientConfig coordinator,
             TestTlsAuthority.Identity issuer, TestTlsAuthority.Identity provider,
             Consumer<CoordinatorProcessIdentity> enroll) {

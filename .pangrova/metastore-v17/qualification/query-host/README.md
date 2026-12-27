@@ -1,6 +1,6 @@
 # Query host qualification
 
-This standalone check starts the Rust MetaServer, an authenticated Java query Coordinator and a versioned MinIO bucket. It uses the registry interop fixture to sign and activate the tenant, its query limits, the session roster and the original four ACL records. The catalog is empty. The fixture registers a Worker through the real SDK for discovery. This local statement never dispatches a task to a Worker.
+This standalone check starts the Rust MetaServer, an authenticated Java query Coordinator and a versioned MinIO bucket. It uses the registry interop fixture to sign and activate the tenant, its query limits, the session roster and the original four ACL records. The catalog is empty. The fixture enrolls the exact Worker admission domain and incarnation from an exclusive local ledger. It starts the production `WorkerMetaMembership` against Rust over mTLS. A separate connection checks the original and automatically renewed Ready leases. A valid task seal bound to this Worker but never selected by the Coordinator must receive an explicit denial from Rust. The Coordinator must discover the same execution identity. After the Rust restart the Worker stops admitting tasks, drains and retires with the same fence. The registry inventory and service addresses are test fixtures. These local statements exercise membership without starting Native or dispatching Worker tasks.
 
 The writer must reach Ready without a JDBC data source or the legacy Coordinator registry. The check exercises authenticated SQL sessions and submits an ordinary `SHOW CATALOGS` with an explicit key. A synchronous submission observer attaches a state listener before the asynchronous dispatch starts. While planning is paused, the original HTTP receipt must resolve to status 503 and `QUERY_RECOVERY_PENDING`, history must show only `QUEUED`, and the single accepted object version must remain unchanged. After releasing the listener the check consumes the Flight result, observes terminal drain and replays the same key. Both sides of the Rust restart require a signed-in issuer and provider, an explicit conflict on a different SQL statement, the original journal acceptance and terminal record, and a byte-for-byte read of both exact version IDs. A second query issues a session-scoped `SET`. The writer consumes its Flight row, checks one revision advance, replays the same key and recovers the assignment after closing the session. The two queries create exactly four distinct immutable versions.
 
@@ -12,7 +12,7 @@ After the reader verifies the original receipts, the parent removes only the exa
 
 ## Run
 
-Use JDK 17, the workspace Rust toolchain, Python 3.11 or newer and Docker. Build the client, Coordinator, S3 provider and Rust executable at the same revision. Keep the dependency classpath and all class directories unchanged until the command finishes. Run from the repository root in a shell with `JAVA_HOME` and `PATH` set for JDK 17.
+Use JDK 17, the workspace Rust toolchain, Python 3.11 or newer and Docker. Build the client, Worker, Coordinator, S3 provider and Rust executable at the same revision. Keep the dependency classpath and all class directories unchanged until the command finishes. Run from the repository root in a shell with `JAVA_HOME` and `PATH` set for JDK 17.
 
 ```bash
 set -euo pipefail
@@ -20,8 +20,8 @@ store=pangrova-metastore/pangrova-metastore-server
 cargo build --locked --manifest-path "$store/Cargo.toml" -p meta-server --bin meta-server
 export META_SERVER_BIN="$PWD/$store/target/debug/meta-server"
 export PANGROVA_REQUIRE_META_INTEROP=1
-mvn -B -pl pangrova-server/pangrova-server-coordinator -am test \
-  -Dtest=RustMetaServerWorkerRegistryWatchInteropTest,CoordinatorMetaRuntimeTlsTest \
+mvn -B -pl pangrova-server/pangrova-server-coordinator,pangrova-server/pangrova-server-worker -am test \
+  -Dtest=RustMetaServerWorkerRegistryWatchInteropTest,CoordinatorMetaRuntimeTlsTest,WorkerMetaStartupTest \
   -Dsurefire.failIfNoSpecifiedTests=false -Dpangrova.meta.server.bin="$META_SERVER_BIN"
 
 export META_TEST_CLASSPATH_FILE="$(mktemp)"
@@ -42,11 +42,13 @@ def test_path(module, name):
 host = test_path("pangrova-server/pangrova-server-coordinator", "CoordinatorMetaRuntimeTlsTest")
 client = test_path("pangrova-metastore/pangrova-metastore-client", "RustMetaServerWorkerRegistryWatchInteropTest")
 provider = Path("pangrova-filesystem/pangrova-filesystem-s3/target/test-classes").resolve(strict=True)
-print(os.pathsep.join([str(provider), host, client]))
+worker = test_path("pangrova-server/pangrova-server-worker", "WorkerMetaStartupTest")
+worker_runtime = [item for item in worker.split(os.pathsep) if item and Path(item).name != "test-classes"]
+print(os.pathsep.join([str(provider), host, client, *worker_runtime]))
 PY
 bash .pangrova/metastore-v17/qualification/query-host/run.sh
 ```
 
 `query_classpath.py` selects a dedicated runtime from the reactor classpath. It removes the metastore PostgreSQL providers, JDBC API and support, migrations, PostgreSQL driver, HikariCP, Flyway and JDBC test containers. It then checks the remaining directories and archives for embedded database classes and the migration manifest. Both Coordinator processes use this same restricted classpath. The combined Coordinator build still includes database-backed services.
 
-The script compiles only the two qualification entry points, creates a private working directory and exits on any assertion failure. It does not edit reactor outputs. The original registry test keeps its full catalog, scope, watch, lease and recovery checks. The optional host qualification runs separately from that test.
+The script compiles only the three qualification sources, creates a private working directory and exits on any assertion failure. It does not edit reactor outputs. The original registry test keeps its full catalog, scope, watch, lease and recovery checks. The optional host qualification runs separately from that test.

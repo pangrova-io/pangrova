@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Use the client and Coordinator test outputs from the same reactor build as the supplied MetaServer.
+# Use the client, Worker and Coordinator outputs from the same reactor build as the supplied MetaServer.
 set -euo pipefail
 umask 077
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 : "${JAVA_HOME:?JDK 17 required}"
-: "${META_TEST_CLASSPATH_FILE:?combined client and Coordinator test classpath required}"
+: "${META_TEST_CLASSPATH_FILE:?combined client, Worker and Coordinator test classpath required}"
 : "${META_SERVER_BIN:?absolute path to the built Rust meta-server required}"
 [[ "$("$JAVA_HOME/bin/javac" -version)" == 'javac 17.'* ]]
 [[ "$META_SERVER_BIN" = /* && -x "$META_SERVER_BIN" && -s "$META_TEST_CLASSPATH_FILE" ]]
@@ -13,7 +13,7 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/pangrova-query-host.XXXXXXXX")"
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir "$tmp/classes" "$tmp/data"
 "$JAVA_HOME/bin/javac" -encoding UTF-8 -proc:none --release 17 -cp "$cp" \
-    -d "$tmp/classes" "$here/LiveQueryHostQualification.java" "$here/LiveHistoryProcess.java"
+    -d "$tmp/classes" "$here/LiveQueryHostQualification.java" "$here/LiveHistoryProcess.java" "$here/LiveWorkerMembership.java"
 export PANGROVA_REQUIRE_META_INTEROP=1
 "$JAVA_HOME/bin/java" --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED \
     -Djava.io.tmpdir="$tmp" -Dpangrova.meta.server.bin="$META_SERVER_BIN" \

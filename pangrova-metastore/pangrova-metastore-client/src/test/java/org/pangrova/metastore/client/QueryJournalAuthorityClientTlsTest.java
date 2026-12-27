@@ -86,6 +86,18 @@ final class QueryJournalAuthorityClientTlsTest {
     private static final String EVENT_ACCEPTANCE = "0c".repeat(32);
 
     @Test
+    void currentActorDistinguishesDenialFromUnavailableAndMalformedResponses() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.queryJournalAuthority(ROUTE);
+            ActorFailureAssertions.check(response -> {
+                f.service.actorFailure = response;
+                var deadline = Instant.now().plusSeconds(10);
+                client.currentProviderActor(deadline, workflow(deadline));
+            });
+        }
+    }
+
+    @Test
     void retainedTerminalDeadlineAcceptsTheLastExactMillisecondAndRejectsOverflow() throws IOException {
         var service = new FixtureService();
         long last = Long.MAX_VALUE - service.draft.retentionMillis();
@@ -413,9 +425,16 @@ final class QueryJournalAuthorityClientTlsTest {
         private String issuerCertificate;
         private int mode;
 
+        private volatile ReadCurrentSourceActorResponse actorFailure;
+
         @Override
         public void readCurrentJournalProviderActor(ReadCurrentJournalProviderActorRequest request,
                 StreamObserver<ReadCurrentSourceActorResponse> out) {
+            if (actorFailure != null) {
+                out.onNext(actorFailure);
+                out.onCompleted();
+                return;
+            }
             Instant now = Instant.now().minusMillis(5);
             var route = request.getExecutionRoute();
             var root = route.toBuilder().setScopeId(ByteString.copyFromUtf8("system/root-directory/v1"));

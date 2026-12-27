@@ -26,15 +26,19 @@ class PangrovaWorkerMainTest {
         ClassLoader loader = PangrovaWorkerMain.class.getClassLoader();
         for (String absent : java.util.List.of(
                 "org.pangrova.server.coordinator.recovery.RecoveryPlaybook",
-                "org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrap")) {
+                "org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrap",
+                "org.pangrova.persistence.jdbc.api.security.policy.AuthorizationPublicationLock",
+                "org.pangrova.persistence.jdbc.api.security.policy.CurrentPolicyReader")) {
             assertThatThrownBy(() -> Class.forName(absent, false, loader))
                     .as("Worker role must not carry Coordinator policy %s", absent)
                     .isInstanceOf(ClassNotFoundException.class);
         }
         String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
-        assertThat(classpath).isNotBlank().doesNotContain("pangrova-server-coordinator");
-        assertThat(java.util.Collections.list(loader.getResources(
-                "META-INF/maven/org.pangrova/pangrova-server-coordinator/pom.properties"))).isEmpty();
+        for (String artifact : java.util.List.of("pangrova-server-coordinator", "pangrova-metastore-jdbc-api")) {
+            assertThat(classpath).isNotBlank().doesNotContain(artifact);
+            assertThat(java.util.Collections.list(loader.getResources(
+                    "META-INF/maven/org.pangrova/" + artifact + "/pom.properties"))).isEmpty();
+        }
     }
 
     @Test

@@ -556,6 +556,11 @@ the operation did not commit. A missing receipt alone leaves it unresolved.
 Java clients validate generated reason enums with exhaustive switches and reject `UNRECOGNIZED` values instead of relying on
 numeric ranges.
 
+On the PostgreSQL execution path, the execution anchor store checks
+tenant reservation integrity at startup. A reservation must match its
+execution anchor. There is no separate capacity writer in the coordination
+provider.
+
 The execution owner records the tenant of a limited query on its anchor.
 A grant and its tenant reservation commit together. The state machine
 counts reservations in the selected tenant range and verifies each
@@ -953,6 +958,13 @@ allows up to 68 KiB for a source mutation or status response so that an
 admitted storage profile can be returned with its receipt. The self-actor
 and SQL session read methods retain their 16 KiB response limit.
 
+When the SDK selects the current issuer, catalog configuration provider
+or query journal provider, only an explicit permission denial is reported
+as `PERMISSION_DENIED`. An expired request reports `DEADLINE_EXCEEDED`,
+capacity reports `RESOURCE_EXHAUSTED`, and loss of quorum reports
+`UNAVAILABLE`. A missing result or unknown rejection code reports
+`DATA_LOSS`. None of these results can issue an actor proof.
+
 The issuer, catalog, publication and file registry clients can resolve an unconfirmed
 operation by sending its original request under a bounded status deadline.
 A matching receipt reports the original outcome. Only an explicit entry
@@ -1240,6 +1252,12 @@ definition. Point reads must match the requested object identity. Lists
 preserve server order by UTF-8 bytes. A foreign, duplicated or out-of-order
 entry invalidates the response.
 
+When issuing a catalog change, the Java SDK includes the native format
+owner in the signed projection for Iceberg and Paimon connectors. A
+Meta-managed owner carries its exact namespace bytes. An external owner
+carries no namespace. Other providers omit this field. Changing the
+owner changes the statement commitment and the transfer identity.
+
 The Coordinator reads the catalog configuration policy on the selected cut.
 It compares the committed provider, scope digest and canonical key prefix
 with the configured versioned object location. Each descriptor must have
@@ -1353,6 +1371,11 @@ baseline materialization rejects a mismatch between the descriptor owner and the
 configured selector. A descriptor with `ManagedNativeAuthority::ExternalProvider` ownership remains an
 external Iceberg catalog, keeps its configured JDBC/REST/Hadoop catalog as the
 sole commit authority, and never receives the managed authority port.
+
+For Iceberg and Paimon, a catalog revision must preserve the current
+incarnation's native owner and exact namespace. An update cannot transfer
+authority between Meta and an external provider or redirect a managed
+catalog to another namespace, even with a matching previous revision.
 
 For a managed catalog, `MetaIcebergCatalog` implements the official Apache
 Iceberg 1.12.0 `org.apache.iceberg.BaseMetastoreCatalog`/`org.apache.iceberg.catalog.SupportsNamespaces` and

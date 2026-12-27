@@ -99,7 +99,10 @@ public final class QueryTerminalCleanup {
         boolean succeeded = false;
         try {
             publishLogicalTerminal(context);
-            awaitingDrain = !owner.drained && !tryDrain(context);
+            // A rejected retirement leaves the joined execution sealed. Repeating its
+            // cancellation or connector cleanup cannot advance the ownership revision.
+            if (!owner.drained) owner.drained = tryDrain(context);
+            awaitingDrain = !owner.drained;
             if (!awaitingDrain) physicalRelease.accept(context);
             succeeded = !awaitingDrain;
             if (succeeded && context.state().physicalCleanupApplied()) {

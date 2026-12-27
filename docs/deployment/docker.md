@@ -127,7 +127,10 @@ Each packaged role requires its ordered `lib/<role>/classpath.list`. Staging che
 the process entry point and role-specific class and native library exclusions inside
 the JARs, including multi-release entries. The Coordinator
 classpath excludes Worker Core and its JNI bundle. The Worker classpath excludes
-the planner and Coordinator. The flat JAR inventory under `lib/` is the
+the planner, Coordinator and `pangrova-metastore-jdbc-api`. Workers use the
+log audit writer from `pangrova-security-access`. The Coordinator retains the
+JDBC contracts used for deferred authorization. Standalone starts an embedded
+Worker on its combined classpath. The flat JAR inventory under `lib/` is the
 Standalone closure used for frozen-artifact regression. Native loading
 remains classpath resource extraction followed by `System.load()`; no environment
 library path or host JNI fallback is used.

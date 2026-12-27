@@ -35,8 +35,8 @@ import java.util.Set;
 
 /**
  * Read-only Coordinator Worker discovery backed by the authoritative Meta
- * WorkerRegistry view. A complete fixed-cut List replaces the roster; failure
- * or expiry clears it immediately instead of serving stale topology.
+ * WorkerRegistry view. A fixed-cut List starts the projection. Watch can
+ * replace it only after the SDK has checked and acknowledged every page.
  */
 @org.pangrova.common.concurrency.ThreadSafe
 final class MetaWorkerRegistry implements WorkerManager.ExternalWorkerRegistry {
@@ -48,7 +48,7 @@ final class MetaWorkerRegistry implements WorkerManager.ExternalWorkerRegistry {
     @javax.annotation.concurrent.GuardedBy("this")
     private List<CachedWorker> active = List.of();
     @javax.annotation.concurrent.GuardedBy("this")
-    private Instant activeUntil;
+    private Snapshot activeView;
 
     /** Binds the installed shuffle policy before the selected Worker route is resolved after Ready. */
     MetaWorkerRegistry(WorkerShuffleDeployment shuffleDeployment) {
@@ -70,23 +70,30 @@ final class MetaWorkerRegistry implements WorkerManager.ExternalWorkerRegistry {
         discovery = selected;
     }
 
-    /** Replaces the cached roster only after a complete fixed-cut Meta List; failure clears it. */
+    /** After a failed or expired Watch the next scheduled refresh starts a new List. */
     void refresh(Instant deadline) {
         RegistryDiscovery selected;
+        Snapshot previous;
         synchronized (this) {
             selected = discovery;
+            previous = activeView;
         }
         if (selected == null) {
             throw new IllegalStateException("Coordinator Meta Worker discovery is not installed");
         }
         try {
-            Snapshot snapshot = selected.resync(Objects.requireNonNull(deadline, "deadline"));
+            Objects.requireNonNull(deadline, "deadline");
+            // An authenticated empty roster still has a cursor. A missing or
+            // expired view does not, even if the converted Worker list survives.
+            Snapshot snapshot = previous != null && selected.selected().orElse(null) == previous
+                    ? selected.follow(deadline) : selected.resync(deadline);
             Instant now = Instant.now();
             // Advisory telemetry reads use at most half of the remaining
             // selected view lifetime so a slow read cannot consume the
             // authoritative roster cut before publication.
-            Instant telemetryDeadline = deadline;
-            Duration remaining = Duration.between(now, deadline);
+            Instant expiry = snapshot.cut().expiresAt();
+            Instant telemetryDeadline = deadline.isBefore(expiry) ? deadline : expiry;
+            Duration remaining = Duration.between(now, telemetryDeadline);
             if (remaining.isNegative() || remaining.isZero() || remaining.dividedBy(2).isZero()) {
                 telemetryDeadline = now;
             } else if (remaining.dividedBy(2).compareTo(Duration.ofMillis(1)) < 0) {
@@ -100,14 +107,17 @@ final class MetaWorkerRegistry implements WorkerManager.ExternalWorkerRegistry {
                         converted.add(new CachedWorker(worker, member.lease().expiresAt())));
             }
             List<CachedWorker> published = List.copyOf(converted);
+            if (selected.selected().orElse(null) != snapshot) {
+                throw new IllegalStateException("Worker registry view expired before publication");
+            }
             synchronized (this) {
                 active = published;
-                activeUntil = snapshot.cut().expiresAt();
+                activeView = snapshot;
             }
         } catch (RuntimeException failure) {
             synchronized (this) {
                 active = List.of();
-                activeUntil = null;
+                activeView = null;
             }
             throw failure;
         }
@@ -119,9 +129,10 @@ final class MetaWorkerRegistry implements WorkerManager.ExternalWorkerRegistry {
     }
 
     synchronized List<WorkerInfo> activeWorkerInfos(Instant now) {
-        if (activeUntil == null || !activeUntil.isAfter(now)) {
+        if (activeView == null || !activeView.cut().expiresAt().isAfter(now)
+                || discovery.selected().orElse(null) != activeView) {
             active = List.of();
-            activeUntil = null;
+            activeView = null;
             return List.of();
         }
         List<WorkerInfo> result = new ArrayList<>(active.size());

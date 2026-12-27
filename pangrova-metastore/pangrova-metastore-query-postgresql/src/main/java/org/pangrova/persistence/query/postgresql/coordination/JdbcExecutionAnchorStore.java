@@ -168,6 +168,26 @@ public final class JdbcExecutionAnchorStore implements ExecutionAnchorStore {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource must not be null");
     }
 
+    /** Validates the persisted quota counters before enabling query admission. */
+    public static void verifyTenantReservations(DataSource dataSource) {
+        try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
+            try (var mismatch = statement.executeQuery("SELECT slots.tenant_id "
+                    + "FROM tenant_concurrency_slots slots LEFT JOIN (SELECT tenant_id, COUNT(*) owners "
+                    + "FROM tenant_concurrency_queries GROUP BY tenant_id) queries "
+                    + "ON slots.tenant_id = queries.tenant_id "
+                    + "WHERE slots.active_count <> COALESCE(queries.owners, 0) LIMIT 1")) {
+                if (mismatch.next()) {
+                    throw new IllegalStateException("cluster admission has an unidentified reservation; "
+                            + "physical drain/reconciliation is required before activation");
+                }
+            }
+        } catch (SQLException failure) {
+            throw new IllegalStateException(
+                "cannot validate cluster admission authority; initialize the canonical schema first",
+                failure);
+        }
+    }
+
     @Override
     public Optional<ExecutionAnchor> tryAcquire(
             String executionId,

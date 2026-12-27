@@ -1,5 +1,6 @@
 package org.pangrova.metastore.client;
 
+import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -13,6 +14,7 @@ import org.pangrova.metastore.client.CatalogCellVerifier.CatalogState;
 import org.pangrova.metastore.client.CatalogCellVerifier.CatalogStorageContract;
 import org.pangrova.metastore.client.CatalogCellVerifier.CatalogType;
 import org.pangrova.metastore.client.CatalogCellVerifier.CatalogUse;
+import org.pangrova.metastore.client.CatalogCellVerifier.NativeFormatOwner;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.Ack;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.CatalogAction;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.CatalogDraft;
@@ -131,11 +133,38 @@ class SourceCatalogIntentCodecTest {
         }
     }
 
+    @Test
+    void nativeOwnerIsMandatoryOnlyForFormatConnectorsAndBindsTheStatement() {
+        var managed = new NativeFormatOwner(true, ByteString.copyFromUtf8("managed"));
+        var external = new NativeFormatOwner(false, ByteString.EMPTY);
+        for (String provider : List.of("iceberg", "paimon")) {
+            assertThatThrownBy(() -> formatIntent(provider, CatalogType.CONNECTOR, Optional.empty()))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> formatIntent(provider, CatalogType.INTERNAL, Optional.of(managed)))
+                    .isInstanceOf(IllegalArgumentException.class);
+            var first = formatIntent(provider, CatalogType.CONNECTOR, Optional.of(managed));
+            var second = formatIntent(provider, CatalogType.CONNECTOR, Optional.of(external));
+            assertThat(SourceCatalogIntentCodec.statementSha256(first))
+                    .isNotEqualTo(SourceCatalogIntentCodec.statementSha256(second));
+        }
+        assertThatThrownBy(() -> formatIntent("lance", CatalogType.CONNECTOR, Optional.of(external)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static DraftIntent formatIntent(String provider, CatalogType type, Optional<NativeFormatOwner> owner) {
+        var base = original();
+        var projection = new CatalogProjection("lake", provider, "catalog-inc", type,
+                CatalogState.ACTIVE, CatalogUse.SERVING, 1, List.of("tenant"), Optional.empty(), owner);
+        return new DraftIntent(base.queryId(), base.tenant(), base.principal(), base.owner(),
+                base.expectedPrevious(), new CatalogDraft(projection, base.draft().target(),
+                base.draft().configurationFingerprint()));
+    }
+
     private static DraftIntent original() {
         var storage = new CatalogStorageContract("lance", 1, CatalogRouting.REQUIRE_STANDARD_BINDING,
                 CatalogRouting.REQUIRE_STANDARD_BINDING, CatalogRouting.REQUIRE_STANDARD_BINDING);
         var projection = new CatalogProjection("lake", "lance", "catalog-inc", CatalogType.CONNECTOR,
-                CatalogState.ACTIVE, CatalogUse.SERVING, 1, List.of("tenant"), Optional.of(storage));
+                CatalogState.ACTIVE, CatalogUse.SERVING, 1, List.of("tenant"), Optional.of(storage), Optional.empty());
         String key = "private/catalog-config/" + Sha256Digests.sha256Hex("lake".getBytes(StandardCharsets.UTF_8))
                 + "/" + Sha256Digests.sha256Hex("catalog-inc".getBytes(StandardCharsets.UTF_8))
                 + "/1/" + "15".repeat(32) + ".json";

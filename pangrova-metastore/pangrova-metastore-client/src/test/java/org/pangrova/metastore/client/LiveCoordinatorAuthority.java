@@ -13,6 +13,7 @@ import org.pangrova.protocol.meta.v1.CoordinatorMembershipServiceGrpc;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.CoordinatorRetire;
 import org.pangrova.protocol.meta.v1.ReadCoordinatorCatalogBaselineRequest;
+import org.pangrova.protocol.meta.v1.ReadCoordinatorCatalogConfigPolicyRequest;
 import org.pangrova.protocol.meta.v1.ReadCoordinatorCatalogInvalidationRequest;
 import org.pangrova.protocol.meta.v1.StartWorkerList;
 import org.pangrova.protocol.meta.v1.WorkerUnavailable;
@@ -115,6 +116,10 @@ final class LiveCoordinatorAuthority {
                 .setMaxResponseBytes(PAGE_BYTES).build());
         assertTrue(interval.hasUnavailable(), interval::toString);
         assertEquals(WorkerUnavailable.Reason.PERMISSION_DENIED, interval.getUnavailable().getReason());
+        var policy = stub.readCoordinatorCatalogConfigPolicy(ReadCoordinatorCatalogConfigPolicyRequest.newBuilder()
+                .setRegistryRoute(route).setExpected(previous).setAbsoluteDeadline(expiry).build());
+        assertTrue(policy.hasUnavailable(), policy::toString);
+        assertEquals(WorkerUnavailable.Reason.PERMISSION_DENIED, policy.getUnavailable().getReason());
     }
 
     private static Instant deadline() {

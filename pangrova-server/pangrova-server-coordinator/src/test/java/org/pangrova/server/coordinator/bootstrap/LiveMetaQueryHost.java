@@ -21,6 +21,7 @@ import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.MetaClient;
 import org.pangrova.metastore.client.SourceIssuerAuthorityClient;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
 import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
 import org.pangrova.server.coordinator.http.endpoint.LiveReceiptRecovery;
@@ -103,9 +104,12 @@ public final class LiveMetaQueryHost {
         T run(CoordinatorBootstrap host, CoordinatorProcessIdentity identity, SignedOidcIssuer issuer) throws Exception;
     }
 
-    public static Published verify(Configuration setup, JournalStorage storage) throws Exception {
+    public static Published verify(Configuration setup, JournalStorage storage,
+            WorkerExecutionIdentity expectedWorker) throws Exception {
         var receipts = new LiveReceiptRecovery(UUID.randomUUID().toString());
         return withHost(WRITER, setup, receipts, (host, identity, issuer) -> {
+            assertThat(host.getWorkerManager().getActiveWorkers()).extracting(WorkerInfo::workerExecutionIdentity)
+                    .containsExactly(expectedWorker);
             int port = host.getHttpPort();
             assertThat(storage.versions()).isEmpty();
             var journal = verifyShowCatalogs(issuer, port, storage, host);

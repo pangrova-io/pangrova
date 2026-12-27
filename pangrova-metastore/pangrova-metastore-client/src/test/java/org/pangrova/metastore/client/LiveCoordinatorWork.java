@@ -120,7 +120,7 @@ record LiveCoordinatorWork(ExecutionOwnerClient owners, Instant deadline) {
                 .setOperationId(ByteString.copyFromUtf8(id + "-" + stage));
     }
 
-    private static ExecutionOwnerMutationRequest.Builder retireRequest(PersistedExecutionOwnership current,
+    static ExecutionOwnerMutationRequest.Builder retireRequest(PersistedExecutionOwnership current,
             String stage) {
         return request(current, "retire-" + stage)
                 .setRetireOwner(ExecutionRetireOwner.newBuilder().setExpected(expected(current)));

@@ -18,6 +18,7 @@ final class ExecutionRosterGate {
     private static final Duration OPERATION_BUDGET = Duration.ofSeconds(8);
     private static final long CANCELLATION_CHECK_NANOS = TimeUnit.MILLISECONDS.toNanos(50);
     private final ReentrantReadWriteLock roster = new ReentrantReadWriteLock(true);
+    private final ReentrantReadWriteLock leases = new ReentrantReadWriteLock(true);
 
     <T> T shared(BiFunction<Instant, MetaCallDeadline, T> action) {
         return shared(Instant.MAX, action);
@@ -25,6 +26,16 @@ final class ExecutionRosterGate {
 
     <T> T shared(Instant horizon, BiFunction<Instant, MetaCallDeadline, T> action) {
         return run(roster.readLock(), horizon, action);
+    }
+
+    // The SDK can overlap a roster renewal with reads and work markers only. Independent
+    // acquisitions and releases share the lease gate. Both waits consume the original deadline.
+    <T> T changeLease(BiFunction<Instant, MetaCallDeadline, T> action) {
+        return shared((absolute, budget) -> enter(leases.readLock(), absolute, budget, action));
+    }
+
+    <T> T renewLeases(BiFunction<Instant, MetaCallDeadline, T> action) {
+        return shared((absolute, budget) -> enter(leases.writeLock(), absolute, budget, action));
     }
 
     <T> T exclusive(BiFunction<Instant, MetaCallDeadline, T> action) {
@@ -36,7 +47,11 @@ final class ExecutionRosterGate {
     private static <T> T run(Lock turn, Instant horizon, BiFunction<Instant, MetaCallDeadline, T> action) {
         Instant cap = Instant.now().plus(OPERATION_BUDGET);
         Instant absolute = (cap.isBefore(horizon) ? cap : horizon).truncatedTo(ChronoUnit.MICROS);
-        var budget = MetaCallDeadline.start(absolute, OPERATION_BUDGET);
+        return enter(turn, absolute, MetaCallDeadline.start(absolute, OPERATION_BUDGET), action);
+    }
+
+    private static <T> T enter(Lock turn, Instant absolute, MetaCallDeadline budget,
+            BiFunction<Instant, MetaCallDeadline, T> action) {
         var context = Context.current();
         try {
             // A cancelled gRPC context does not interrupt a waiting thread. Limit each wait

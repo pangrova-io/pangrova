@@ -285,7 +285,7 @@ final class SourceCatalogAuthorityClientTlsTest {
 
     private static DraftIntent original() {
         var projection = new CatalogProjection("lake", "lance", "inc", CatalogType.CONNECTOR,
-                CatalogState.ACTIVE, CatalogUse.SERVING, 1, List.of("tenant"), Optional.empty());
+                CatalogState.ACTIVE, CatalogUse.SERVING, 1, List.of("tenant"), Optional.empty(), Optional.empty());
         var target = new ObjectTarget(new ExactObjectRevision.Target(StorageType.S3, "44".repeat(32),
                 "private/config", 42), "15".repeat(32));
         var owner = new DdlOwner(new ExecutionAnchor("create-catalog", "coord", "inc", 3,

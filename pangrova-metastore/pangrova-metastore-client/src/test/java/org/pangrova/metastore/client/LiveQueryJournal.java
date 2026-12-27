@@ -322,7 +322,7 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
         }
     }
 
-    private static ExecutionOwnerMutationRequest tenantRequest(String id) {
+    static ExecutionOwnerMutationRequest tenantRequest(String id) {
         var permit = ExecutionTenantPermit.newBuilder().setTenantId(SUBJECT.tenant()).setMaxConcurrentQueries(1);
         return ExecutionOwnerMutationRequest.newBuilder().setExecutionId(id)
                 .setOperationId(ByteString.copyFromUtf8(id + "-acquire"))
@@ -330,7 +330,7 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
                 .build();
     }
 
-    private static ExecutionAnchor acquireTenant(ExecutionOwnerClient owners, String id, Instant deadline) {
+    static ExecutionAnchor acquireTenant(ExecutionOwnerClient owners, String id, Instant deadline) {
         var reply = owners.begin(tenantRequest(id), deadline).submit();
         assertTrue(reply.hasReceipt(), reply::toString);
         var anchor = reply.getReceipt().getAnchor().getAnchor();

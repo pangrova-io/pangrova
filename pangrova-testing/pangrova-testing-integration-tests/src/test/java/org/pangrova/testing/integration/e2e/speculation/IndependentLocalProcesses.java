@@ -26,7 +26,7 @@ import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.testing.integration.e2e.SharedTestContainers;
 import org.pangrova.testing.testkit.TestProjectPaths;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
-import org.pangrova.persistence.coordination.postgresql.admission.JdbcClusterConcurrencySlots;
+import org.pangrova.testing.testkit.coordination.admission.PostgresSlotFixture;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -2678,7 +2678,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     int activeTenantReservations() {
-        return new JdbcClusterConcurrencySlots(security.dataSource())
+        return new PostgresSlotFixture(security.dataSource())
                 .active(ProcessSecurityAuthority.TENANT);
     }
 

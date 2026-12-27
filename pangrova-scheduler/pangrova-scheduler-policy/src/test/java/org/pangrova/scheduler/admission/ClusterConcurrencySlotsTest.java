@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import org.pangrova.persistence.coordination.postgresql.admission.JdbcClusterConcurrencySlots;
+import org.pangrova.testing.testkit.coordination.admission.PostgresSlotFixture;
 
 /**
  * A-ADMISSION-01: verifies the atomic cluster-wide concurrency gate never oversubscribes a tenant's
@@ -38,7 +38,7 @@ class ClusterConcurrencySlotsTest extends ContainerTestBase {
 
     @Test
     void jdbcReserveRespectsLimit() {
-        ClusterConcurrencySlots slots = new JdbcClusterConcurrencySlots(
+        ClusterConcurrencySlots slots = new PostgresSlotFixture(
                 postgres("slots_limit"));
         assertThat(slots.tryReserve("t", "q1", 2)).isTrue();
         assertThat(slots.tryReserve("t", "q2", 2)).isTrue();
@@ -48,7 +48,7 @@ class ClusterConcurrencySlotsTest extends ContainerTestBase {
 
     @Test
     void jdbcReleaseFreesSlot() {
-        ClusterConcurrencySlots slots = new JdbcClusterConcurrencySlots(
+        ClusterConcurrencySlots slots = new PostgresSlotFixture(
                 postgres("slots_release"));
         assertThat(slots.tryReserve("t", "q1", 1)).isTrue();
         assertThat(slots.tryReserve("t", "q2", 1)).as("at limit").isFalse();
@@ -61,8 +61,8 @@ class ClusterConcurrencySlotsTest extends ContainerTestBase {
     void jdbcConcurrentReservesFromTwoCoordinatorsNeverOversell() throws InterruptedException {
         // Two coordinators sharing ONE store burst-admit; the atomic gate must cap total at the limit.
         DataSource shared = postgres("slots_concurrent");
-        ClusterConcurrencySlots coordA = new JdbcClusterConcurrencySlots(shared);
-        ClusterConcurrencySlots coordB = new JdbcClusterConcurrencySlots(shared);
+        ClusterConcurrencySlots coordA = new PostgresSlotFixture(shared);
+        ClusterConcurrencySlots coordB = new PostgresSlotFixture(shared);
         int limit = 5;
         int threads = 24;
         ExecutorService pool = Executors.newFixedThreadPool(threads);
@@ -139,10 +139,10 @@ class ClusterConcurrencySlotsTest extends ContainerTestBase {
     @Test
     void restartedJdbcOwnerCanReleaseOnlyTheExactReservation() {
         var source = postgres("restarted_owner");
-        var original = new JdbcClusterConcurrencySlots(source);
+        var original = new PostgresSlotFixture(source);
         assertThat(original.tryReserve("t", "q1", 2)).isTrue();
         assertThat(original.tryReserve("t", "q2", 2)).isTrue();
-        var restarted = new JdbcClusterConcurrencySlots(source);
+        var restarted = new PostgresSlotFixture(source);
 
         assertThat(restarted.tryReserve("t", "q1", 2)).isTrue();
         restarted.release("t", "unknown");
@@ -158,7 +158,7 @@ class ClusterConcurrencySlotsTest extends ContainerTestBase {
     @Test
     void queryIdentityCannotBeReservedForTwoTenants() {
         for (var slots : java.util.List.of(new InMemoryClusterConcurrencySlots(),
-                new JdbcClusterConcurrencySlots(postgres("identity_mismatch")))) {
+                new PostgresSlotFixture(postgres("identity_mismatch")))) {
             assertThat(slots.tryReserve("first", "query", 2)).isTrue();
             assertThat(slots.tryReserve("second", "query", 2)).isFalse();
             slots.release("second", "query");
@@ -170,7 +170,7 @@ class ClusterConcurrencySlotsTest extends ContainerTestBase {
     @Test
     void backendFailureIsNotZeroUsageOrSuccessfulRelease() {
         var source = (PGSimpleDataSource) postgres("backend_auth_failure");
-        var slots = new JdbcClusterConcurrencySlots(source);
+        var slots = new PostgresSlotFixture(source);
         assertThat(slots.tryReserve("t", "query", 1)).isTrue();
         var password = source.getPassword();
         source.setPassword("invalid-password");
@@ -190,7 +190,7 @@ class ClusterConcurrencySlotsTest extends ContainerTestBase {
     @Test
     void controllerKeepsTheExactOwnerWhenBackendReleaseFails() {
         var source = (PGSimpleDataSource) postgres("controller_release_retry");
-        var slots = new JdbcClusterConcurrencySlots(source);
+        var slots = new PostgresSlotFixture(source);
         var controller = controller(slots);
         assertThat(controller.admit(request("query")).isAdmitted()).isTrue();
         var password = source.getPassword();
@@ -211,10 +211,10 @@ class ClusterConcurrencySlotsTest extends ContainerTestBase {
     @Test
     void replacementControllerCanReturnOnlyThePersistedQueryReservation() {
         var source = postgres("controller_replacement");
-        var original = controller(new JdbcClusterConcurrencySlots(source));
+        var original = controller(new PostgresSlotFixture(source));
         assertThat(original.admit(request("first")).isAdmitted()).isTrue();
         assertThat(original.admit(request("second")).isAdmitted()).isTrue();
-        var replacement = controller(new JdbcClusterConcurrencySlots(source));
+        var replacement = controller(new PostgresSlotFixture(source));
 
         replacement.release("first", "wrong-tenant");
         replacement.release("unknown-query", "t");
@@ -226,23 +226,6 @@ class ClusterConcurrencySlotsTest extends ContainerTestBase {
         assertThat(replacement.admittedCount("t")).isEqualTo(1);
         replacement.release("second", "t");
         assertThat(original.admittedCount("t")).isZero();
-    }
-
-    @Test
-    void inconsistentReservationCountsCannotBeRelabeledOrReset() throws SQLException {
-        var source = postgres("unidentified_reservation_count");
-        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
-            statement.execute("INSERT INTO tenant_concurrency_slots VALUES ('t', 2)");
-        }
-
-        assertThatThrownBy(() -> new JdbcClusterConcurrencySlots(source))
-                .isInstanceOf(IllegalStateException.class).hasMessageContaining("unidentified reservation");
-
-        try (var connection = source.getConnection(); var statement = connection.createStatement();
-             var count = statement.executeQuery("SELECT active_count FROM tenant_concurrency_slots WHERE tenant_id='t'")) {
-            assertThat(count.next()).isTrue();
-            assertThat(count.getInt(1)).isEqualTo(2);
-        }
     }
 
     private static AdmissionRequest request(String queryId) {

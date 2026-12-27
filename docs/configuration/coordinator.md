@@ -226,11 +226,14 @@ PostgreSQL `iceberg_tables` lookup. External Iceberg JDBC/REST/Hadoop catalogs
 keep their existing catalog authority. Baseline materialization rejects a
 management-owner/config-type mismatch.
 
-Worker discovery in Meta mode reads the authoritative Meta WorkerRegistry fixed
-List projection on a bounded interval and replaces the Coordinator `WorkerManager`
-topology without any registry write. Only Workers with a live Ready lease,
-matching installed shuffle deployment and an un-fenced transport become active.
-An unavailable or expired Meta view yields an empty active roster. For each
+Worker discovery in Meta mode starts with a complete `ListWorkers` at one
+revision. The Coordinator follows the returned cursor with `WatchWorkers`
+and publishes each complete update to `WorkerManager`. A fresh observation
+with no changes can extend the view lifetime. It cannot renew a Worker lease.
+Only Workers with a live Ready lease, matching shuffle deployment and an
+unfenced transport become active. An expired view requires a fresh List.
+A failed Watch or invalid cursor clears the active roster until the next
+scheduled refresh obtains a complete List. For each
 active Ready Worker the Coordinator also reads the current bounded soft
 telemetry sample from Meta through the same selected channel and validates the
 exact identity, fence, static record digest, current lease, live read cut,
@@ -359,7 +362,10 @@ transition to Draining, the same enrolled Coordinator may finish an accepted
 query's terminal event while its hard lease and original grant remain live.
 An unconfirmed drain or a lost enrollment prevents new provider I/O.
 
-Cleanup uses the exact terminal event and the original grant. Local
+Cleanup uses the exact terminal event and the original grant. Once all
+local work has drained, a failed release keeps that drain result. The
+next release attempt skips cancellation and connector cleanup. The query
+reports `drained=true` only after durable retirement is confirmed. Local
 cancellation before RPC dispatch leaves the reservation available for the
 next cleanup attempt. After dispatch, cleanup can only confirm the
 retained terminal pair without repeating the upload. A pending or unconfirmed terminal

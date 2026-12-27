@@ -18,7 +18,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.persistence.coordination.postgresql.admission.JdbcClusterConcurrencySlots;
+import org.pangrova.testing.testkit.coordination.admission.PostgresSlotFixture;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskState;
 import org.pangrova.testing.testkit.ContainerTestBase;
@@ -86,7 +86,7 @@ class CoordinatorRestartChaosTest extends ContainerTestBase {
                      .withNetwork(network).withNetworkAliases("chaos-proxy");
              var cluster = new PangrovaClusterContainer(DockerImageName.parse(image), 1, network)) {
             security.start();
-            var slots = new JdbcClusterConcurrencySlots(security.dataSource());
+            var slots = new PostgresSlotFixture(security.dataSource());
             Testcontainers.exposeHostPorts(security.postgresPort(), reports.port());
             proxy.start();
             var link = new ToxiproxyClient(proxy.getHost(), proxy.getControlPort()).createProxy("worker-control",
@@ -423,7 +423,7 @@ class CoordinatorRestartChaosTest extends ContainerTestBase {
         }
     }
 
-    private static void awaitTenantSlots(JdbcClusterConcurrencySlots slots, int expected) {
+    private static void awaitTenantSlots(PostgresSlotFixture slots, int expected) {
         await("durable tenant reservation count reaches " + expected).atMost(TIMEOUT)
                 .untilAsserted(() -> assertThat(slots.active(ProcessSecurityAuthority.TENANT)).isEqualTo(expected));
     }

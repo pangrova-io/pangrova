@@ -1,4 +1,7 @@
-package org.pangrova.persistence.coordination.postgresql.admission;
+package org.pangrova.persistence.query.postgresql.coordination;
+
+import org.pangrova.testing.testkit.coordination.admission.PostgresSlotFixture;
+import java.sql.SQLException;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.testing.testkit.ContainerTestBase;
@@ -16,11 +19,33 @@ import javax.sql.DataSource;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-class JdbcClusterConcurrencySlotsInitializationTest extends ContainerTestBase {
+class TenantReservationIntegrityTest extends ContainerTestBase {
+    private static PostgresSlotFixture checked(DataSource source) {
+        JdbcExecutionAnchorStore.verifyTenantReservations(source);
+        return new PostgresSlotFixture(source);
+    }
+
+    @Test
+    void inconsistentReservationCountsCannotBeRelabeledOrReset() throws SQLException {
+        var source = MigratedPostgres.create();
+        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
+            statement.execute("INSERT INTO tenant_concurrency_slots VALUES ('t', 2)");
+        }
+
+        assertThatThrownBy(() -> JdbcExecutionAnchorStore.verifyTenantReservations(source))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("unidentified reservation");
+
+        try (var connection = source.getConnection(); var statement = connection.createStatement();
+             var count = statement.executeQuery("SELECT active_count FROM tenant_concurrency_slots WHERE tenant_id='t'")) {
+            assertThat(count.next()).isTrue();
+            assertThat(count.getInt(1)).isEqualTo(2);
+        }
+    }
+
     @Test
     void providerCannotCreateAnAlternativeSchemaWhenInitializationIsMissing() throws Exception {
         var source = SharedPostgres.isolatedDataSource();
-        assertThatThrownBy(() -> new JdbcClusterConcurrencySlots(source))
+        assertThatThrownBy(() -> checked(source))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("canonical schema");
         try (var connection = source.getConnection(); var statement = connection.createStatement();
              var rows = statement.executeQuery("SELECT COUNT(*) FROM information_schema.tables "
@@ -33,9 +58,9 @@ class JdbcClusterConcurrencySlotsInitializationTest extends ContainerTestBase {
     @Test
     void canonicalInitializationAndReopeningPreserveExactLiveReservations() throws Exception {
         var source = MigratedPostgres.create();
-        var first = new JdbcClusterConcurrencySlots(source);
+        var first = checked(source);
         assertThat(first.tryReserve("tenant", "query", 1)).isTrue();
-        var reopened = new JdbcClusterConcurrencySlots(source);
+        var reopened = checked(source);
         assertThat(reopened.active("tenant")).isEqualTo(1);
         assertThat(reopened.tryReserve("tenant", "query", 1)).isTrue();
         assertThat(reopened.tryReserve("tenant", "another-query", 1)).isFalse();
@@ -48,7 +73,7 @@ class JdbcClusterConcurrencySlotsInitializationTest extends ContainerTestBase {
     @Test
     void concurrentReservationsNearTheLimitKeepExactOwnersAndReleaseOnce() throws Exception {
         var source = MigratedPostgres.create();
-        var store = new JdbcClusterConcurrencySlots(source);
+        var store = checked(source);
         var requests = new ArrayList<Callable<Boolean>>();
         for (int sample = 0; sample < 32; sample++) {
             String id = "query-" + sample;
@@ -78,7 +103,7 @@ class JdbcClusterConcurrencySlotsInitializationTest extends ContainerTestBase {
     @Test
     void duplicateReservationAndForeignIdentityDoNotIncreaseEitherTenantCounter() throws Exception {
         var source = MigratedPostgres.create();
-        var store = new JdbcClusterConcurrencySlots(source);
+        var store = checked(source);
         Callable<Boolean> reserve = () -> store.tryReserve("tenant", "one-query", 2);
         var results = concurrently(java.util.Collections.nCopies(12, reserve));
         assertThat(results).hasSize(12).containsOnly(true);
@@ -95,7 +120,7 @@ class JdbcClusterConcurrencySlotsInitializationTest extends ContainerTestBase {
     @Test
     void counterMismatchRollsBackTheExactOwnerRemoval() throws Exception {
         var source = MigratedPostgres.create();
-        var store = new JdbcClusterConcurrencySlots(source);
+        var store = checked(source);
         assertThat(store.tryReserve("tenant", "query", 2)).isTrue();
         try (var connection = source.getConnection(); var statement = connection.createStatement()) {
             assertThat(statement.executeUpdate("UPDATE tenant_concurrency_slots SET active_count = 0")).isOne();

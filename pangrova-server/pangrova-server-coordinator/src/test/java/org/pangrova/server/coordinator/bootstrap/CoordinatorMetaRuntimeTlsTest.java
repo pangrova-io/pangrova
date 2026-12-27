@@ -189,6 +189,8 @@ import org.pangrova.protocol.meta.v1.ResolvedScopeRoute;
 import org.pangrova.protocol.meta.v1.RootDirectoryReadServiceGrpc;
 import org.pangrova.protocol.meta.v1.ResolveScopeRouteRequest;
 import org.pangrova.protocol.meta.v1.ResolveScopeRouteResponse;
+import org.pangrova.protocol.meta.v1.WatchWorkersRequest;
+import org.pangrova.protocol.meta.v1.WatchWorkersResponse;
 import org.pangrova.protocol.meta.v1.WorkerLease;
 import org.pangrova.protocol.meta.v1.WorkerLifecycle;
 import org.pangrova.protocol.meta.v1.WorkerListPage;
@@ -207,6 +209,8 @@ import org.pangrova.protocol.meta.v1.WorkerTenantUsage;
 import org.pangrova.protocol.meta.v1.WorkerRegistryServiceGrpc;
 import org.pangrova.protocol.meta.v1.WorkerUnavailable;
 import org.pangrova.protocol.meta.v1.WorkerWatchCursor;
+import org.pangrova.protocol.meta.v1.WorkerWatchEvent;
+import org.pangrova.protocol.meta.v1.WorkerWatchPage;
 import org.pangrova.protocol.meta.v1.WorkerWatchPosition;
 import org.pangrova.testing.testkit.function.ActualNativeCatalogue;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
@@ -534,6 +538,80 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     @Test
+    void workerWatchRefreshesTheCutButNeverExtendsTheOriginalWorkerLease() throws Exception {
+        try (var fixture = manualWorkerRefresh()) {
+            fixture.runtime.start(18080);
+            var registry = fixture.runtime.workerRegistry();
+            var service = fixture.workers;
+            var initial = service.initialDeadline;
+            var lease = service.listed.getLease().getCommittedExpiresAt();
+            registry.refresh(MetaCallDeadline.absoluteAfter(Duration.ofSeconds(40)));
+            assertThat(service.lists).hasValue(1);
+            assertThat(service.watches).hasValue(1);
+            assertThat(registry.activeWorkerInfos(initial)).hasSize(1);
+            assertThat(registry.activeWorkerInfos(Instant.ofEpochSecond(lease.getEpochSecond(), lease.getNano())))
+                    .isEmpty();
+            var end = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(5));
+            registry.refresh(end);
+            assertThat(service.watches).hasValue(2);
+            // An expired roster must List again even when the SDK still holds a cursor.
+            assertThat(registry.activeWorkerInfos(end)).isEmpty();
+            registry.refresh(MetaCallDeadline.absoluteAfter(Duration.ofSeconds(5)));
+            assertThat(service.lists).hasValue(2);
+        }
+    }
+
+    @Test
+    void workerWatchRemovesDrainingWorkersWithoutRelisting() throws Exception {
+        try (var fixture = manualWorkerRefresh()) {
+            fixture.runtime.start(18080);
+            var registry = fixture.runtime.workerRegistry();
+            var original = fixture.workers.listed.getLease();
+            fixture.workers.change = workerChange(original.toBuilder().setRevision(6)
+                    .setLifecycle(WorkerLifecycle.WORKER_DRAINING).build(), false);
+            registry.refresh(MetaCallDeadline.absoluteAfter(Duration.ofSeconds(5)));
+            assertThat(registry.activeWorkerInfos()).extracting(WorkerInfo::workerId).isEmpty();
+            registry.refresh(MetaCallDeadline.absoluteAfter(Duration.ofSeconds(5)));
+            assertThat(registry.activeWorkerInfos()).extracting(WorkerInfo::workerId).isEmpty();
+            assertThat(fixture.workers.lists).hasValue(1);
+            assertThat(fixture.workers.watches).hasValue(2);
+        }
+    }
+
+    @Test
+    void workerTransportFenceAndInvalidCursorRequireAFreshListBeforePlacement() throws Exception {
+        try (var fixture = manualWorkerRefresh()) {
+            fixture.runtime.start(18080);
+            var registry = fixture.runtime.workerRegistry();
+            var service = fixture.workers;
+            service.change = workerChange(service.listed.getLease(), true);
+            registry.refresh(MetaCallDeadline.absoluteAfter(Duration.ofSeconds(5)));
+            assertThat(registry.activeWorkerInfos()).extracting(WorkerInfo::workerId).isEmpty();
+            assertThat(service.lists).hasValue(1);
+            service.requireList = true;
+            assertThatThrownBy(() -> registry.refresh(MetaCallDeadline.absoluteAfter(Duration.ofSeconds(5))))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("resync");
+            assertThat(service.lists).hasValue(1);
+            assertThat(registry.activeWorkerInfos()).extracting(WorkerInfo::workerId).isEmpty();
+            registry.refresh(MetaCallDeadline.absoluteAfter(Duration.ofSeconds(5)));
+            assertThat(service.lists).hasValue(2);
+            assertThat(registry.activeWorkerInfos()).extracting(WorkerInfo::workerId).isEmpty();
+        }
+    }
+
+    private Fixture manualWorkerRefresh() throws Exception {
+        var tuning = new CoordinatorMetaRuntime.Tuning(TUNING.lease(), TUNING.renewal(), Duration.ofMinutes(1),
+                TUNING.callBudget(), TUNING.baselineBudget(), TUNING.workerListDeadline(), TUNING.baselineLimits());
+        return new Fixture(tuning);
+    }
+
+    private static WorkerWatchEvent workerChange(WorkerLease lease, boolean fenced) {
+        return WorkerWatchEvent.newBuilder().setPosition(WorkerWatchPosition.newBuilder()
+                .setSequence(1).setProducingLog(log(6))).setLease(lease)
+                .setRegistrationChanged(false).setTransportFenced(fenced).build();
+    }
+
+    @Test
     void unavailableWorkerViewFailsClosedAndRecoversOnlyFromFreshMetaView() throws Exception {
         try (var fixture = new Fixture()) {
             WorkerManager manager = new WorkerManager(20_000, 60_000, fixture.runtime.workerRegistry(), NATIVE);
@@ -541,6 +619,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             fixture.runtime.start(18080);
             await().atMost(Duration.ofSeconds(2)).until(() -> manager.getActiveWorkers().size() == 1);
 
+            await().atMost(Duration.ofSeconds(2)).until(() -> fixture.workers.watches.get() > 0);
             fixture.workers.unavailable = true;
             await().atMost(Duration.ofSeconds(2)).until(() -> fixture.workers.deniedLists.get() > 0
                     && manager.getActiveWorkers().isEmpty());
@@ -556,6 +635,7 @@ final class CoordinatorMetaRuntimeTlsTest {
 
             // The current List and its telemetry must physically exit before channel shutdown.
             fixture.workers.blockList = new java.util.concurrent.CountDownLatch(1);
+            fixture.workers.requireList = true;
             var closer = java.util.concurrent.Executors.newSingleThreadExecutor();
             try {
                 assertThat(fixture.workers.listEntered.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
@@ -3627,6 +3707,13 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     private static final class WorkerService extends WorkerRegistryServiceGrpc.WorkerRegistryServiceImplBase {
+        final AtomicInteger lists = new AtomicInteger();
+        final AtomicInteger watches = new AtomicInteger();
+        volatile WorkerWatchCursor cursor;
+        volatile WorkerMemberObservation listed;
+        volatile Instant initialDeadline;
+        volatile WorkerWatchEvent change;
+        volatile boolean requireList;
         final AtomicInteger deniedLists = new AtomicInteger();
         final AtomicInteger emptyLists = new AtomicInteger();
         final java.util.concurrent.CountDownLatch listEntered = new java.util.concurrent.CountDownLatch(1);
@@ -3681,15 +3768,51 @@ final class CoordinatorMetaRuntimeTlsTest {
                     .setActivationVersion(1).setApplied(log(5))
                     .setObservedAt(at(now.minusMillis(10))).setExpiresAt(request.getAbsoluteDeadline()).build();
             var page = WorkerListPage.newBuilder().setCut(cut);
-            if (includeWorker) {
-                page.addMembers(member(now));
+            if (!includeWorker) listed = null;
+            if (includeWorker && listed == null) listed = member(now);
+            if (listed != null) {
+                page.addMembers(listed);
             } else {
                 emptyLists.incrementAndGet();
             }
-            page.setCompleteWatchCursor(WorkerWatchCursor.newBuilder().setRoute(request.getRoute())
-                    .setGeneration(1).setActivationVersion(1).setApplied(log(5))
-                    .setSealedToken(ByteString.copyFromUtf8("fixture-seal")).build());
+            var end = request.getAbsoluteDeadline();
+            initialDeadline = Instant.ofEpochSecond(end.getEpochSecond(), end.getNano());
+            var next = cursor == null ? WorkerWatchCursor.newBuilder().setRoute(request.getRoute())
+                    .setGeneration(1).setActivationVersion(1).setApplied(log(5)) : cursor.toBuilder();
+            cursor = next.setSealedToken(ByteString.copyFromUtf8("list-" + lists.incrementAndGet())).build();
+            page.setCut(cut.toBuilder().setApplied(cursor.getApplied()));
+            page.setCompleteWatchCursor(cursor);
             out.onNext(ListWorkersResponse.newBuilder().setPage(page).build());
+            out.onCompleted();
+        }
+
+        @Override
+        public void watchWorkers(WatchWorkersRequest request, StreamObserver<WatchWorkersResponse> out) {
+            var response = WatchWorkersResponse.newBuilder();
+            if (unavailable) {
+                response.setUnavailable(WorkerUnavailable.newBuilder().setReason(WorkerUnavailable.Reason.NO_QUORUM));
+            } else if (requireList || includeWorker != (listed != null) || !request.getCursor().equals(cursor)) {
+                requireList = false;
+                response.setResyncRequired(org.pangrova.protocol.meta.v1.WorkerResyncRequired.getDefaultInstance());
+            } else {
+                var page = WorkerWatchPage.newBuilder().setHasMore(false);
+                var next = cursor.toBuilder()
+                        .setSealedToken(ByteString.copyFromUtf8("watch-" + watches.incrementAndGet()));
+                var event = change;
+                if (event != null) {
+                    page.addEvents(event);
+                    listed = listed.toBuilder().setLease(event.getLease())
+                            .setTransportFenced(event.getTransportFenced()).build();
+                    next.setAfter(event.getPosition()).setApplied(event.getPosition().getProducingLog());
+                    change = null;
+                }
+                cursor = next.build();
+                page.setNext(cursor).setCut(WorkerReadCut.newBuilder().setRoute(request.getRoute())
+                        .setGeneration(1).setActivationVersion(1).setApplied(cursor.getApplied())
+                        .setObservedAt(at(Instant.now().minusMillis(10))).setExpiresAt(request.getAbsoluteDeadline()));
+                response.setPage(page);
+            }
+            out.onNext(response.build());
             out.onCompleted();
         }
 

@@ -80,16 +80,30 @@ public final class SourceAuthorityActorClient {
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build();
         var response = ClientCalls.blockingUnaryCall(channel, READ,
                 CallOptions.DEFAULT.withDeadlineAfter(workflow.remainingNanos(), TimeUnit.NANOSECONDS), request);
-        workflow.requireLive();
-        if (!response.hasObservation()) {
-            throw Status.PERMISSION_DENIED.withDescription("Current source actor is not admitted")
-                    .asRuntimeException();
-        }
-        return verifyCurrentObservation(channel, route, role, response.getObservation(), deadline, workflow, started);
+        return verifyCurrentActor(channel, route, role, response, deadline, workflow, started);
     }
 
-    static VerifiedCurrentActor verifyCurrentObservation(Channel channel, ReadRoute route, RootEnrollmentRole role,
-            CurrentSourceActorObservation selected, Instant deadline, MetaCallDeadline workflow, long started) {
+    static VerifiedCurrentActor verifyCurrentActor(Channel channel, ReadRoute route, RootEnrollmentRole role,
+            ReadCurrentSourceActorResponse response, Instant deadline, MetaCallDeadline workflow, long started) {
+        workflow.requireLive();
+        if (response.hasUnavailable()) {
+            var reason = SourceAuthorityChecks.requireReason(response.getUnavailable());
+            var status = switch (reason) {
+                case PERMISSION_DENIED -> Status.PERMISSION_DENIED;
+                case DEADLINE -> Status.DEADLINE_EXCEEDED;
+                case CAPACITY -> Status.RESOURCE_EXHAUSTED;
+                case CONFLICT -> Status.ABORTED;
+                case UNSUPPORTED -> Status.UNIMPLEMENTED;
+                case CLOCK_REGRESSION, STALE_ROUTE -> Status.FAILED_PRECONDITION;
+                case NO_QUORUM, ARCHIVE_UNAVAILABLE, UNAVAILABLE -> Status.UNAVAILABLE;
+                case REASON_UNSPECIFIED, UNRECOGNIZED -> throw SourceAuthorityChecks.invalid("Unknown actor response");
+            };
+            throw status.withDescription("Current actor unavailable: " + reason).asRuntimeException();
+        }
+        if (!response.hasObservation()) {
+            throw SourceAuthorityChecks.invalid("Missing current actor result");
+        }
+        var selected = response.getObservation();
         if (!selected.hasRoute() || !selected.hasRootRoute() || !selected.hasRegistryRoute()
                 || !selected.hasApplied() || !selected.hasObservedAt() || !selected.hasExpiresAt()
                 || selected.getRole() != role || !selected.getRegistryRoute().equals(route)

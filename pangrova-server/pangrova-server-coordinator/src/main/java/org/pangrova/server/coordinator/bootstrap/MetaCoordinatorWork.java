@@ -51,6 +51,30 @@ final class MetaCoordinatorWork {
                         .isAfter(MetaWireCodec.decodeInstant(before.getAnchor().getExpiresAt()));
     }
 
+    enum ExitSuccessor { RENEWED, EXITED, UNPROVEN }
+
+    /** Only one transition from the original, exact pending marker can explain a rejected exit. */
+    ExitSuccessor exitSuccessor(ExecutionAnchor grant, ExecutionOwnershipObservation previous,
+            ExecutionOwnershipObservation current) {
+        var before = previous.getOwner();
+        var after = current.getOwner();
+        if (!previous.hasOwner() || !current.hasOwner() || !matches(grant, before) || !ownsMarker(before)
+                || before.getCoordinatorWork().getExited() || before.getVersion() == Long.MAX_VALUE
+                || !MetaWireCodec.later(previous.getApplied(), current.getApplied())
+                || !grant.expiresAt().equals(MetaWireCodec.decodeInstant(before.getAnchor().getExpiresAt()))) {
+            return ExitSuccessor.UNPROVEN;
+        }
+        var next = before.toBuilder().setVersion(before.getVersion() + 1);
+        if (after.getCoordinatorWork().getExited()) {
+            next.setCoordinatorWork(before.getCoordinatorWork().toBuilder().setExited(true));
+            return next.build().equals(after) ? ExitSuccessor.EXITED : ExitSuccessor.UNPROVEN;
+        }
+        var expiry = after.getAnchor().getExpiresAt();
+        next.setAnchor(before.getAnchor().toBuilder().setExpiresAt(expiry));
+        return next.build().equals(after) && MetaWireCodec.decodeInstant(expiry).isAfter(grant.expiresAt())
+                ? ExitSuccessor.RENEWED : ExitSuccessor.UNPROVEN;
+    }
+
     boolean ownsMarker(PersistedExecutionOwnership owner) {
         var work = owner.getCoordinatorWork();
         return owner.hasCoordinatorWork() && work.getToken() == owner.getAnchor().getFencingToken()

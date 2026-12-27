@@ -97,9 +97,8 @@ public final class QueryJournalAuthorityClient {
         var response = MetaClient.unary(channel, SELF, ReadCurrentJournalProviderActorRequest.newBuilder()
                 .setExecutionRoute(route)
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build(), MAX_FRAME, workflow);
-        if (!response.hasObservation()) throw Status.PERMISSION_DENIED.asRuntimeException();
-        return SourceAuthorityActorClient.verifyCurrentObservation(channel, route, ROLE, response.getObservation(),
-                deadline, workflow, started);
+        return SourceAuthorityActorClient.verifyCurrentActor(channel, route, ROLE,
+                response, deadline, workflow, started);
     }
 
     public ProviderActor requireProviderActor(SourceAuthorityActorClient.VerifiedCurrentActor selected,

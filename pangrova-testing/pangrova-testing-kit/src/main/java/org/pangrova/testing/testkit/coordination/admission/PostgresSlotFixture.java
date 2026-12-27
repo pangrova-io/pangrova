@@ -1,6 +1,4 @@
-package org.pangrova.persistence.coordination.postgresql.admission;
-
-import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
+package org.pangrova.testing.testkit.coordination.admission;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -8,39 +6,14 @@ import java.sql.SQLException;
 import java.util.Objects;
 import org.pangrova.persistence.coordination.api.admission.ClusterConcurrencySlots;
 
-/** PostgreSQL live query reservations, serialized by the tenant row in one transaction. */
-public final class JdbcClusterConcurrencySlots implements ClusterConcurrencySlots {
+/** Exercises the unbound reservation SQL functions in isolated PostgreSQL tests. */
+public final class PostgresSlotFixture implements ClusterConcurrencySlots {
 
     private final DataSource dataSource;
 
-    /**
-     * Creates the shared PostgreSQL concurrency-slot authority.
-     *
-     * @param dataSource shared PostgreSQL authority, whose failures never mean zero usage
-     */
-    public JdbcClusterConcurrencySlots(DataSource dataSource) {
+    /** Borrows a migrated test database. */
+    public PostgresSlotFixture(DataSource dataSource) {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource");
-        verifyAuthority(dataSource);
-    }
-
-    /** Validates the persisted quota counters before enabling query admission. */
-    public static void verifyAuthority(DataSource dataSource) {
-        try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
-            try (var mismatch = statement.executeQuery("SELECT slots.tenant_id "
-                    + "FROM tenant_concurrency_slots slots LEFT JOIN (SELECT tenant_id, COUNT(*) owners "
-                    + "FROM tenant_concurrency_queries GROUP BY tenant_id) queries "
-                    + "ON slots.tenant_id = queries.tenant_id "
-                    + "WHERE slots.active_count <> COALESCE(queries.owners, 0) LIMIT 1")) {
-                if (mismatch.next()) {
-                    throw new IllegalStateException("cluster admission has an unidentified reservation; "
-                            + "physical drain/reconciliation is required before activation");
-                }
-            }
-        } catch (SQLException failure) {
-            throw new IllegalStateException(
-                "cannot validate cluster admission authority; initialize the canonical schema first",
-                failure);
-        }
     }
 
     @Override
@@ -60,7 +33,7 @@ public final class JdbcClusterConcurrencySlots implements ClusterConcurrencySlot
                 connection.commit();
                 return true;
             } catch (SQLException | RuntimeException failure) {
-                rollbackAfterFailure(connection, failure);
+                rollback(connection, failure);
                 throw failure;
             }
         } catch (SQLException failure) {
@@ -78,7 +51,7 @@ public final class JdbcClusterConcurrencySlots implements ClusterConcurrencySlot
                 releaseOwner(connection, tenantId, queryId);
                 connection.commit();
             } catch (SQLException | RuntimeException failure) {
-                rollbackAfterFailure(connection, failure);
+                rollback(connection, failure);
                 throw failure;
             }
         } catch (SQLException failure) {
@@ -104,6 +77,14 @@ public final class JdbcClusterConcurrencySlots implements ClusterConcurrencySlot
             }
         } catch (SQLException failure) {
             throw new IllegalStateException("cluster admission usage unavailable tenantId=" + tenantId, failure);
+        }
+    }
+
+    private static void rollback(Connection connection, Throwable failure) {
+        try {
+            connection.rollback();
+        } catch (SQLException cleanup) {
+            failure.addSuppressed(cleanup);
         }
     }
 

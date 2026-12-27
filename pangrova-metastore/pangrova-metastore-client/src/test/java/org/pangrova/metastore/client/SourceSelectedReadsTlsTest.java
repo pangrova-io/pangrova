@@ -114,6 +114,18 @@ final class SourceSelectedReadsTlsTest {
 
     /** Actual mTLS transport and original selected observation codec, not an independent real Rust root ledger. */
     @Test
+    void currentActorDistinguishesDenialFromUnavailableAndMalformedResponses() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.sourceCatalogAuthority(ROUTE);
+            ActorFailureAssertions.check(response -> {
+                f.service.actorFailure = response;
+                var deadline = Instant.now().plusSeconds(10);
+                client.currentProviderActor(deadline, workflow(deadline));
+            });
+        }
+    }
+
+    @Test
     void currentIndependentVerifierAndLateOriginalCustodyCannotExchangeAuthority() throws Exception {
         try (var f = new Fixture()) {
             var original = original();
@@ -791,9 +803,16 @@ final class SourceSelectedReadsTlsTest {
         }
         String selfCertificate;
 
+        private volatile ReadCurrentSourceActorResponse actorFailure;
+
         @Override
         public void readCurrentSourceActor(ReadCurrentSourceActorRequest request,
                 StreamObserver<ReadCurrentSourceActorResponse> out) {
+            if (actorFailure != null) {
+                out.onNext(actorFailure);
+                out.onCompleted();
+                return;
+            }
             Instant now = Instant.now().minusMillis(10);
             var route = request.getRoute();
             var root = route.toBuilder().setScopeId(ByteString.copyFromUtf8("system/root-directory/v1"));
@@ -1016,7 +1035,7 @@ final class SourceSelectedReadsTlsTest {
 
     private static DraftIntent original() {
         var projection = new CatalogProjection("lake", "lance", "inc", CatalogType.CONNECTOR,
-                CatalogState.ACTIVE, CatalogUse.SERVING, 1, List.of("tenant"), Optional.empty());
+                CatalogState.ACTIVE, CatalogUse.SERVING, 1, List.of("tenant"), Optional.empty(), Optional.empty());
         var target = new ObjectTarget(new ExactObjectRevision.Target(StorageType.S3, "44".repeat(32),
                 "private/config", 42), "15".repeat(32));
         var owner = new DdlOwner(new ExecutionAnchor("create-catalog", "coord", "inc", 3,

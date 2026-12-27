@@ -17,7 +17,7 @@ import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.query.runtime.QueryManagerContext;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
 import org.pangrova.coordinator.worker.WorkerManager;
-import org.pangrova.persistence.coordination.postgresql.admission.JdbcClusterConcurrencySlots;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.scheduler.admission.TenantQuotaAdmissionController;
 import org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry;
 import org.pangrova.query.audit.QueryAuditService;
@@ -216,7 +216,7 @@ final class QueryRuntimeFactory {
         var modules = dependencies.moduleBootstrap();
         if (modules == null || modules.getTenantResolver() == null || modules.getQuotaChecker() == null) return;
         if (dependencies.metadataDataSource() != null) {
-            JdbcClusterConcurrencySlots.verifyAuthority(dependencies.metadataDataSource());
+            JdbcExecutionAnchorStore.verifyTenantReservations(dependencies.metadataDataSource());
             manager.enableDurableTenantCapacity();
         } else {
             manager.setClusterAdmissionController(new TenantQuotaAdmissionController(workers.tenantUsageView(), null));

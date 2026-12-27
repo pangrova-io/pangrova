@@ -87,7 +87,6 @@ import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WriteOutputBinding;
-import org.pangrova.protocol.meta.v1.WorkerShuffleDeployment;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
 import java.nio.charset.StandardCharsets;
@@ -546,8 +545,10 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             String deltaInc = "00000000-0000-0000-0000-000000000014";
             String foreignInc = "00000000-0000-0000-0000-000000000015";
             String epsilonInc = "00000000-0000-0000-0000-000000000016";
-            enroll(rootAdmin, actor(alphaLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER,
-                    "worker-alpha", alphaInc, DOMAIN, List.of(WORKER_SCOPE)), "enroll-worker-alpha", deadline(10));
+            if (host.isEmpty()) {
+                enroll(rootAdmin, actor(alphaLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER,
+                        "worker-alpha", alphaInc, DOMAIN, List.of(WORKER_SCOPE)), "enroll-worker-alpha", deadline(10));
+            }
             enroll(rootAdmin, actor(betaLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER,
                     "worker-beta", betaInc, DOMAIN, List.of(WORKER_SCOPE)), "enroll-worker-beta", deadline(10));
             enroll(rootAdmin, actor(gammaLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER,
@@ -562,46 +563,48 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     deadline(10));
 
             if (host.isPresent()) {
-                var alphaClient = client(clients, authority, alphaId, userPort, userLeafHex);
-                var alpha = workerRegistration("worker-alpha", DOMAIN, alphaInc, inventory)
-                        .setShuffle(WorkerShuffleDeployment.newBuilder()
-                                .setMode(WorkerShuffleDeployment.Mode.NATIVE))
-                        .build();
-                var member = alphaClient.workerMembership(workerRoute, alpha, Duration.ofSeconds(180));
-                member.register(Optional.empty(), deadline(10));
-                assertEquals(WorkerLifecycle.WORKER_READY, member.markReady(deadline(10)).getLifecycle());
-                var hostId = authority.issueForMappedEndpoint("query-host", "localhost", loopback);
-                var hostLeaf = HexFormat.of().parseHex(leafSha256Hex(hostId.certificateChain()));
-                var coordinator = new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
-                        hostId.certificateChain(), hostId.privateKey(), userLeafHex);
                 var enrolled = rootAdmin;
-                var deployment = new LiveQueryHostScenario.Deployment(work, rootRoute, coordinator, issuerId, journalId,
-                        identity -> enroll(enrolled, actor(hostLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
-                                identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
-                                "enroll-dedicated-host", deadline(10)));
-                var live = host.orElseThrow().host().start(deployment);
-                var original = live.observe(deployment, coordRoute, sourceRoute, execution, deadline(10));
-                assertArrayEquals(hostLeaf, original.certificate().toByteArray());
-                alphaClient.close();
-                adminFinal.close();
-                server.stopGracefully();
-                var restarted = LiveMetaServerProcess.start(binary, List.of("serve",
-                        configPath.toString(), hex(GROUP), hex(PROCESS)));
-                processes.add(restarted);
-                restarted.awaitListenerReady(Duration.ofSeconds(30));
-                assertEquals(original, live.observe(deployment, coordRoute, sourceRoute, execution, deadline(10)));
+                var workerTls = new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
+                        alphaId.certificateChain(), alphaId.privateKey(), userLeafHex);
+                var worker = new LiveQueryHostScenario.WorkerDeployment(work, rootRoute, workerRoute, workerTls,
+                        HexFormat.of().formatHex(alphaLeaf), ByteString.copyFrom(inventory),
+                        identity -> enroll(enrolled, actor(alphaLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER,
+                                "worker-alpha", identity.getIncarnationId(), identity.getAdmissionDomainId(),
+                                List.of(WORKER_SCOPE)), "enroll-worker-alpha", deadline(10)));
+                LiveMetaServerProcess restarted;
+                try (var running = host.orElseThrow().worker().start(worker)) {
+                    assertNotNull(running);
+                    var hostId = authority.issueForMappedEndpoint("query-host", "localhost", loopback);
+                    var hostLeaf = HexFormat.of().parseHex(leafSha256Hex(hostId.certificateChain()));
+                    var coordinator = new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
+                            hostId.certificateChain(), hostId.privateKey(), userLeafHex);
+                    var deployment = new LiveQueryHostScenario.Deployment(work, rootRoute, coordinator, issuerId, journalId,
+                            identity -> enroll(enrolled, actor(hostLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+                                    identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
+                                    "enroll-dedicated-host", deadline(10)));
+                    var live = host.orElseThrow().host().start(deployment);
+                    var original = live.observe(deployment, coordRoute, sourceRoute, execution, deadline(10));
+                    assertArrayEquals(hostLeaf, original.certificate().toByteArray());
+                    adminFinal.close();
+                    server.stopGracefully();
+                    restarted = LiveMetaServerProcess.start(binary, List.of("serve",
+                            configPath.toString(), hex(GROUP), hex(PROCESS)));
+                    processes.add(restarted);
+                    restarted.awaitListenerReady(Duration.ofSeconds(30));
+                    assertEquals(original, live.observe(deployment, coordRoute, sourceRoute, execution, deadline(10)));
 
-                var readerId = authority.issueForMappedEndpoint("query-reader", "localhost", loopback);
-                var readerLeaf = HexFormat.of().parseHex(leafSha256Hex(readerId.certificateChain()));
-                assertFalse(java.util.Arrays.equals(hostLeaf, readerLeaf));
-                var reader = new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
-                        readerId.certificateChain(), readerId.privateKey(), userLeafHex);
-                var admin = client(clients, authority, adminId, userPort, userLeafHex)
-                        .rootRecoveryAuthority(rootRoute, adminRev);
-                live.history().verify(new LiveQueryHostScenario.Deployment(work, rootRoute, reader, issuerId, journalId,
-                        identity -> enroll(admin, actor(readerLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
-                                identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
-                                "enroll-history-reader", deadline(10))), original.journal());
+                    var readerId = authority.issueForMappedEndpoint("query-reader", "localhost", loopback);
+                    var readerLeaf = HexFormat.of().parseHex(leafSha256Hex(readerId.certificateChain()));
+                    assertFalse(java.util.Arrays.equals(hostLeaf, readerLeaf));
+                    var reader = new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
+                            readerId.certificateChain(), readerId.privateKey(), userLeafHex);
+                    var admin = client(clients, authority, adminId, userPort, userLeafHex)
+                            .rootRecoveryAuthority(rootRoute, adminRev);
+                    live.history().verify(new LiveQueryHostScenario.Deployment(work, rootRoute, reader, issuerId, journalId,
+                            identity -> enroll(admin, actor(readerLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+                                    identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
+                                    "enroll-history-reader", deadline(10))), original.journal());
+                }
                 restarted.stopGracefully();
                 return;
             }
@@ -615,6 +618,11 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             MetaClient deltaClient = client(clients, authority, deltaId, userPort, userLeafHex);
             MetaClient foreignClient = client(clients, authority, foreignId, userPort, userLeafHex);
 
+            var catalogId = authority.issueForMappedEndpoint("catalog-config", "localhost", loopback);
+            var catalogLeaf = HexFormat.of().parseHex(leafSha256Hex(catalogId.certificateChain()));
+            enroll(rootAdmin, actor(catalogLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_CATALOG_CONFIG_PROVIDER,
+                    "config", "inc-config", null, List.of(SOURCE_SCOPE)), "enroll-config", deadline(10));
+            var configClient = client(clients, authority, catalogId, userPort, userLeafHex);
             var coordSessionA = readyCoordinator(coordAClient, coordRoute, "coordinator-a", "inc-one");
             var coordSessionB = readyCoordinator(coordBClient, coordRoute, "coordinator-b", "inc-two");
             LiveCoordinatorAuthority.verifyReady(alphaClient, coordRoute, coordSessionA);
@@ -628,6 +636,9 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             var journal = LiveQueryJournal.verify(work, executionSpec.getExecutionOwner().getJournalProvider(),
                     sourceRoute, execution, coordAClient, coordSessionA, issuerClient, journalClient);
             journalClient.close();
+            var change = LiveCatalogChange.publish(work, sourceRoute, execution, coordAClient, coordSessionA,
+                    issuerClient, configClient, coordBClient, coordSessionB);
+            configClient.close();
             // A successful retirement must release the only tenant-a slot to the next query.
             LiveTenantCapacity.verify(
                     coordAClient.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8),
@@ -858,6 +869,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             MetaClient coordAfter = client(clients, authority, coordAId, userPort, userLeafHex);
             assertTrue(continueList(coordAfter, pendingList).hasResyncRequired(),
                     "Restart must invalidate the unconsumed List token for its original Coordinator");
+            change.verifyRestart(coordAfter, coordRoute);
             tenantMembership.requirePersisted(coordAfter.sourceCatalogAuthority(sourceRoute));
             var issuerAfter = client(clients, authority, issuerId, userPort, userLeafHex);
             var journalAfter = client(clients, authority, journalId, userPort, userLeafHex);
@@ -1081,7 +1093,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
 
         var baseline = session.readCatalogBaseline(
                 new CoordinatorCatalogBaselineClient.Limits(128, 65_536, 128, 262_144), deadline(10));
-        LiveManagedIcebergCatalog.requireBaseline(baseline);
+        LiveManagedIcebergCatalog.requireBaseline(baseline, 2);
         var ready = session.markReady(baseline, deadline(10));
         assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY, ready.getLifecycle());
         assertEquals(registered.getFence(), ready.getFence());
@@ -1285,8 +1297,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
 
     private static RootSnapshotSlotObservation readWorkerRoles(RootRecoveryAuthorityClient admin, MetaRoute target,
             Instant deadline, MetaCallDeadline workflow) {
-        var observed = assertInstanceOf(SnapshotSlot.class,
-                admin.readRoleSlot(target, NoPending.EXPECTED, deadline, workflow)).observation();
+        var result = admin.readRoleSlot(target, NoPending.EXPECTED, deadline, workflow);
+        var observed = assertInstanceOf(SnapshotSlot.class, result, result::toString).observation();
         assertFalse(observed.hasScopedArchive() || observed.hasPolicyRecordSha256() || observed.hasPending());
         var install = observed.getCurrent();
         assertTrue(install.getActive() && install.hasQualified());
