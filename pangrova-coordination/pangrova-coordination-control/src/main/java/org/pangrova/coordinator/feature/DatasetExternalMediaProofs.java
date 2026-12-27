@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.feature;
 
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.file.access.FileSpaceAccessService;
 import org.pangrova.file.api.access.FileAccessGrant;
@@ -29,6 +30,11 @@ public final class DatasetExternalMediaProofs {
     /** Binds authorization and both narrow operations to the original Worker file client. */
     public DatasetExternalMediaProofs(FileSpaceAccessService fileAccess, WorkerFileClient workers) {
         this(fileAccess, workers, new DatasetMediaRangeCache());
+    }
+
+    /** Current per-member checks do not qualify a witness for reuse or terminal publication. */
+    void requirePublicationOrder(TrainingDatasetLifecycleStore lifecycle) {
+        fileAccess.requirePublicationOrder(lifecycle.authorizationPublication());
     }
 
     /** Explicit deployment replica type; local test/reference storage is not a deployment option. */

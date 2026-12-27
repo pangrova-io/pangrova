@@ -125,6 +125,15 @@ A policy denial is not a physical drain receipt, and a process restart can
 replay the recorded close. This is periodic revocation observation, not
 retroactive revocation of bytes delivered before cancellation.
 
+When the Coordinator selects Meta, the export planner reads the current
+storage profile from the same registry as SQL and the Files API. Each
+external Stage media check uses the selected FILE authority for tenant
+membership and permissions, the original Stage identifier and revision,
+and the original profile incarnation and revision. A recreated name does
+not restore the old identity. Missing access or an unavailable authority
+stops the check before it can issue a new Worker grant. Dataset lifecycle,
+generation publication and execution fences still use PostgreSQL.
+
 For external Stage media, the internal FILE retention proof binds the
 authenticated original Stage and profile revisions, exact S3 object version,
 extent, content SHA-256, and fixed retain-until horizon in one signed
@@ -1335,19 +1344,40 @@ The original owner retains declared/proved/discarded counts and the discard audi
 This is metadata-only reclamation; it does not authorize storage object deletion.
 
 
-The final paged publication witness also covers current original Stage authorization,
-not just the immutable media proof. The existing PostgreSQL authorization revision and
-shared/exclusive publication gate already order all local Stage/profile/ACL mutations.
+Inline publication captures the authorization revision before the first
+member check. It releases the transaction before Worker and object store
+calls. The publication transaction then holds the same shared authorization
+lock while it checks the original revision and commits the Dataset. A
+revocation followed by a new grant changes that revision and invalidates
+the earlier check. The same rule applies to derived inline publication.
+
+When PostgreSQL owns both FILE authorization and Dataset publication,
+the final paged publication witness covers current Stage authorization
+as well as the immutable media proof. Its authorization revision and
+shared/exclusive publication gate order local Stage, profile and ACL mutations.
 The original owner captures that actual revision and canonical authenticated
 principal/group/attribute claims. Every verified page advances independent current
 Stage metadata coverage. On a changed revision or subject, only authority coverage
-resets; previously verified physical bytes and their Merkle commitments remain
+resets. Previously verified physical bytes and their Merkle commitments remain
 untouched. A resumed PUBLISH checks at most one previously verified page's Stage
 and managed custody without retransferring media, until full current coverage is
 restored. The terminal original transaction verifies both the proof and current
 authorization coverage under the same shared gate and records the admission receipt.
-Published historical roots without this newer receipt are not retroactively qualified;
-their exact media reads still independently authorize the selected Stage.
+Published historical roots without this newer receipt are not retroactively qualified.
+Their exact media reads still independently authorize the selected Stage.
+
+The commitment requires one transaction order across all participants.
+In particular, the JDBC participants must use the same data source.
+A definition can remain in `DEFINED` and the owner can append declaration
+pages after current member checks. Saving a declaration grants no right
+to publish the generation or reuse its proof.
+
+When Meta owns FILE and PostgreSQL owns the Dataset lifecycle, a Meta
+revocation need not change the JDBC authorization revision. The Coordinator
+therefore rejects publication of external Stage media and derived reuse
+of the proof. This applies to inline and paged declarations even with the
+external media setting enabled. An individual current Stage authorization
+remains necessary for each existing media read.
 
 The progress DTO exposes bounded verified pages, authorization generation and checked
 pages. A newer authority generation may legitimately restart metadata coverage while

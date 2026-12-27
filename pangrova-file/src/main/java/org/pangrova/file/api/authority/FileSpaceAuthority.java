@@ -2,6 +2,7 @@ package org.pangrova.file.api.authority;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.file.api.space.FileSpace;
+import org.pangrova.security.api.authorization.AuthorizationPublication;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 
@@ -9,7 +10,7 @@ import java.util.function.Supplier;
 
 /** Current tenant projection and an authority read boundary covering complete ticket issuance. */
 @Internal
-public interface FileSpaceAuthority {
+public interface FileSpaceAuthority extends AuthorizationPublication.Participant {
     /** Holds the shared authorization gate until the supplied issuance operation has returned. */
     <T> T read(Supplier<T> operation);
 

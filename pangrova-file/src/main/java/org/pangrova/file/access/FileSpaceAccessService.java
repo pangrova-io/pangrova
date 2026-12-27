@@ -22,6 +22,7 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.FileAccessSignature;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.file.api.enums.FileOperation;
+import org.pangrova.security.api.authorization.AuthorizationPublication;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.authorization.FileSpaceAccessControl;
 import org.pangrova.security.api.authorization.StorageProfileAccessControl;
@@ -62,6 +63,14 @@ public final class FileSpaceAccessService {
         this.profiles = Objects.requireNonNull(profiles, "profiles must not be null");
         this.access = Objects.requireNonNull(access, "access must not be null");
         this.context = Objects.requireNonNull(context, "context must not be null");
+    }
+
+    /** Only publication and reusable coverage need a shared order with FILE mutations. */
+    public void requirePublicationOrder(AuthorizationPublication order) {
+        order.requireSameOrder(context.authority().authorizationPublication());
+        order.requireSameOrder(spaces.authorizationPublication());
+        order.requireSameOrder(profiles.authorizationPublication());
+        order.requireSameOrder(access.authorizationPublication());
     }
 
     /**

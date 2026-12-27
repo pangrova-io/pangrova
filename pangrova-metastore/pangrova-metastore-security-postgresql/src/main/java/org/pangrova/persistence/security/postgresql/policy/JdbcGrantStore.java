@@ -3,6 +3,8 @@ package org.pangrova.persistence.security.postgresql.policy;
 import org.pangrova.persistence.security.postgresql.store.JdbcPolicyStoreBase;
 
 import org.pangrova.persistence.security.api.policy.GrantStore;
+import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
+import org.pangrova.security.api.authorization.AuthorizationPublication;
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.policy.PrivilegeGrant;
 import org.slf4j.Logger;
@@ -37,6 +39,11 @@ public final class JdbcGrantStore extends JdbcPolicyStoreBase implements GrantSt
 
     public JdbcGrantStore(DataSource dataSource) {
         super(dataSource);
+    }
+
+    @Override
+    public AuthorizationPublication authorizationPublication() {
+        return AuthorizationTransactionGate.order(dataSource);
     }
 
     @Override

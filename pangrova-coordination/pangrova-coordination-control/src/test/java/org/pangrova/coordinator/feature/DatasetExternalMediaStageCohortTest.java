@@ -2,7 +2,10 @@ package org.pangrova.coordinator.feature;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.file.FileAuthorityTestFixture;
 import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.file.access.FileGrantAudit;
@@ -20,6 +23,7 @@ import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
 import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
 import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
 import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -134,6 +138,67 @@ class DatasetExternalMediaStageCohortTest {
         assertThatThrownBy(() -> proofs.requireCurrentStages(ALICE, TENANT,
                 java.util.Collections.nCopies(257, secondMember))).isInstanceOf(IllegalArgumentException.class);
         assertThat(boundaryCount).hasValue(4);
+
+        var direct = new FileSpaceAccessService(spaces, profiles, access,
+                new FileSpaceAccessService.FileSpaceAccessContext("media", Duration.ofMinutes(5),
+                        System::currentTimeMillis, () -> {
+                            throw new AssertionError("Authorization must not issue a Worker ticket");
+                        }, new FileGrantAudit(event -> {}), SECRET, authority));
+        var sameOrder = new DatasetExternalMediaProofs(direct,
+                new WorkerFileClient(HttpClient.newHttpClient(), SECRET));
+        verifyPublicationOrder(db, grants, sameOrder, proofs, firstMember, secondMember);
+    }
+
+    private static void verifyPublicationOrder(DataSource db, JdbcGrantStore grants,
+            DatasetExternalMediaProofs sameOrder, DatasetExternalMediaProofs observations,
+            DatasetExternalMediaManifest.DeclaredMember first, DatasetExternalMediaManifest.DeclaredMember second)
+            throws Exception {
+        var scope = DeferredAuthorizationScope.raw(new QualifiedTableName("media", "raw", "images"),
+                Set.of("path"), new QualifiedTableName("media", "ml", "training_images"));
+        var intent = new Intent(ALICE.principal(), scope);
+        var lifecycle = DatasetRetainedSourceAuthorityIntegrationTest.store(db, intent);
+        var another = DatasetRetainedSourceAuthorityIntegrationTest.store(
+                SharedPostgresContainer.isolatedDataSource("stage_other_publication"), intent);
+        sameOrder.requirePublicationOrder(lifecycle);
+        assertThatThrownBy(() -> sameOrder.requirePublicationOrder(another))
+                .isInstanceOf(AccessDeniedException.class).hasMessageContaining("separate orders");
+
+        var rows = java.util.stream.IntStream.range(0, DatasetExternalMediaManifest.MAX_PAGE_MEMBERS)
+                .mapToObj(i -> new DatasetExternalMediaManifest.DeclaredMember("a-" + i,
+                        first.stageId(), first.stageRevision(), first.profileName(), first.profileIncarnation(),
+                        first.profileRevision(), first.path(), first.object(), first.objectSha256(),
+                        first.offset(), first.length())).toList();
+        var a = new DatasetExternalMediaManifest.Declaration(rows);
+        var b = new DatasetExternalMediaManifest.Declaration(List.of(second));
+        var left = DatasetMediaPageDeclaration.leafSha256(0, rows.size(),
+                new DatasetMediaPageDeclaration.Page(0, a, List.of()).canonicalWire());
+        var right = DatasetMediaPageDeclaration.leafSha256(1, 1,
+                new DatasetMediaPageDeclaration.Page(1, b, List.of()).canonicalWire());
+        var header = new DatasetMediaPageDeclaration.Header(DatasetMediaPageDeclaration.FORMAT,
+                rows.size() + 1, DatasetMediaPageDeclaration.combine(left, right));
+        var firstPage = new DatasetMediaPageDeclaration.Page(0, a, List.of(right));
+        var secondPage = new DatasetMediaPageDeclaration.Page(1, b, List.of(left));
+        firstPage.require(header);
+        secondPage.require(header);
+        assertThat(first.stageId()).isNotEqualTo(second.stageId());
+
+        // Individual live checks can both succeed, although no single authority ever granted both pages.
+        assertThat(grants.revokeGrants(ROLE, Privilege.READ_STAGE, "media", "raw", "b")).isOne();
+        grants.addGrant(grant(Privilege.READ_STAGE, "a"));
+        observations.requireCurrentStages(ALICE, TENANT, firstPage.declaration().members());
+        assertThatThrownBy(() -> observations.requirePublicationOrder(lifecycle))
+                .isInstanceOf(AccessDeniedException.class).hasMessageContaining("No shared authorization order");
+        assertThat(grants.revokeGrants(ROLE, Privilege.READ_STAGE, "media", "raw", "a")).isOne();
+        grants.addGrant(grant(Privilege.READ_STAGE, "b"));
+        observations.requireCurrentStages(ALICE, TENANT, secondPage.declaration().members());
+        assertThatThrownBy(() -> observations.requireCurrentStages(ALICE, TENANT, firstPage.declaration().members()))
+                .isInstanceOf(AccessDeniedException.class).hasMessageContaining("READ_STAGE");
+        assertThatThrownBy(() -> observations.requirePublicationOrder(lifecycle))
+                .isInstanceOf(AccessDeniedException.class).hasMessageContaining("No shared authorization order");
+        // A shared transaction boundary never substitutes for the original participant checks.
+        sameOrder.requirePublicationOrder(lifecycle);
+        assertThatThrownBy(() -> sameOrder.requireCurrentStages(ALICE, TENANT, firstPage.declaration().members()))
+                .isInstanceOf(AccessDeniedException.class).hasMessageContaining("READ_STAGE");
     }
 
     private static PrivilegeGrant grant(Privilege privilege, String name) {

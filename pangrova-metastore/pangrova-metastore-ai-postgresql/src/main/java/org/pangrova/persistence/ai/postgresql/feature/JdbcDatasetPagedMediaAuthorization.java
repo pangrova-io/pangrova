@@ -22,7 +22,7 @@ final class JdbcDatasetPagedMediaAuthorization {
 
     static AuthorityCheck begin(Connection connection, Key key, String subject) throws SQLException {
         Sha256Digests.requireSha256(subject, "paged media authority subject");
-        long revision = revision(connection);
+        long revision = AuthorizationTransactionGate.requireRevision(connection);
         var old = find(connection, key);
         if (old == null || old.revision() != revision || !old.subjectSha256().equals(subject)) {
             mark(connection, "pangrova.paged_media_authority_begin", revision + ":" + subject);
@@ -41,7 +41,8 @@ final class JdbcDatasetPagedMediaAuthorization {
 
     static AuthorityCheck require(Connection connection, Key key, AuthorityCheck expected) throws SQLException {
         var current = find(connection, key);
-        if (expected == null || current == null || current.revision() != revision(connection)
+        if (expected == null || current == null
+                || current.revision() != AuthorizationTransactionGate.requireRevision(connection)
                 || expected.revision() != current.revision() || expected.generation() != current.generation()
                 || !expected.subjectSha256().equals(current.subjectSha256())) {
             throw new IllegalStateException("Original Stage authorization changed; resume bounded metadata checks");
@@ -114,14 +115,6 @@ final class JdbcDatasetPagedMediaAuthorization {
                 if (rows.wasNull()) return null;
                 return new AuthorityCheck(revision, rows.getString(2), rows.getLong(3), rows.getInt(4), rows.getInt(5));
             }
-        }
-    }
-
-    private static long revision(Connection connection) throws SQLException {
-        try (var query = connection.createStatement();
-                var row = query.executeQuery("SELECT revision FROM pangrova_authorization_revision WHERE singleton")) {
-            if (!row.next()) throw new IllegalStateException("Original publication authorization revision is missing");
-            return row.getLong(1);
         }
     }
 }

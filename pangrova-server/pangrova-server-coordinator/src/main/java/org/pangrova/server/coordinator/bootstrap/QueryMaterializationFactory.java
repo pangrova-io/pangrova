@@ -5,7 +5,6 @@ import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
-import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
 
 import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
@@ -21,10 +20,10 @@ import org.pangrova.coordinator.feature.DatasetPhysicalServingPolicy;
 import org.pangrova.coordinator.feature.DatasetExternalMediaProofs;
 import org.pangrova.file.access.FileGrantAudit;
 import org.pangrova.file.access.FileSpaceAccessService;
+import org.pangrova.file.api.authority.FileSpaceAuthority;
+import org.pangrova.file.api.profile.CurrentStorageProfile;
+import org.pangrova.file.api.space.FileSpaceLookup;
 import org.pangrova.file.worker.WorkerFileClient;
-import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceAuthority;
-import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry;
-import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.security.audit.AuditEventEmitter;
 import org.pangrova.coordinator.feature.FeatureViewStatementService;
 import org.pangrova.coordinator.feature.FeatureSourceCompiler;
@@ -40,6 +39,7 @@ import org.pangrova.security.api.authorization.AccessControl;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Objects;
 import java.util.function.Function;
 
 /** Creates durable generated-value build and read components and the feature-view service factory. */
@@ -190,13 +190,7 @@ final class QueryMaterializationFactory {
         var lifecycle = DataCatalogStores.trainingDatasets(database, artifactStores.builds(database),
                 artifactStores.authority(),
                 new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence());
-        var storage = new TrainingDatasetStatementService.ExportStorage(dependencies.config().baseIndexPath(),
-                new JdbcStorageProfileRegistry(database),
-                dependencies.releasePolicies().datasetPhysicalServing()
-                        .orElseGet(DatasetPhysicalServingPolicy::unavailable),
-                dependencies.config().trainingDatasetSourceReadBytesPerTask(), publicOssBlobRest,
-                externalMediaProofs(database, audit), publicOssTensor,
-                java.util.Optional.of(artifactStores.generatedPublications(database)));
+        var storage = trainingDatasetStorage(audit);
         return compiler -> new TrainingDatasetStatementService(dependencies.dataCatalogStores().features(),
                 lifecycle, dependencies.artifactBuildStore(), dependencies.accessControl(), compiler,
                 new SnapshotGenerationSplitPlanner(catalog), storage, catalog, dependencies.secretResolver(),
@@ -208,30 +202,26 @@ final class QueryMaterializationFactory {
                 workerSelector());
     }
 
-    private java.util.Optional<DatasetExternalMediaProofs> externalMediaProofs(
-            DataSource database, AuditEventEmitter audit) {
-        var config = dependencies.config();
-        if (!Boolean.getBoolean("pangrova.dataset.external-stage-media-qualification")) {
-            if (config.datasetMediaCache().externalReplica()) {
-                throw new IllegalStateException("External Dataset media replica requires original qualification");
-            }
+    TrainingDatasetStatementService.ExportStorage trainingDatasetStorage(AuditEventEmitter audit) {
+        var database = dependencies.metadataDataSource();
+        return new TrainingDatasetStatementService.ExportStorage(dependencies.config().baseIndexPath(),
+                dependencies.trainingFiles().profiles(),
+                dependencies.releasePolicies().datasetPhysicalServing()
+                        .orElseGet(DatasetPhysicalServingPolicy::unavailable),
+                dependencies.config().trainingDatasetSourceReadBytesPerTask(), publicOssBlobRest,
+                externalMediaProofs(audit), publicOssTensor,
+                java.util.Optional.of(artifactStores.generatedPublications(database)));
+    }
+
+    private java.util.Optional<DatasetExternalMediaProofs> externalMediaProofs(AuditEventEmitter audit) {
+        var selected = externalStageAccess(audit);
+        if (selected.isEmpty()) {
             return java.util.Optional.empty();
         }
-        config.requireAuthenticatedTenancy();
-        var secret = config.internalAuthSecret();
-        if (secret == null || secret.isBlank()) {
-            throw new IllegalStateException(
-                    "External Stage media qualification requires the original Worker FILE role");
-        }
-        var context = FileSpaceAccessService.FileSpaceAccessContext.of("",
-                () -> dependencies.workerManager().getActiveWorkers().stream()
-                        .map(worker -> "http://" + worker.host() + ":" + worker.httpPort()).toList(),
-                new FileGrantAudit(audit::emit), secret,
-                new JdbcFileSpaceAuthority(database, new JdbcTenantStore(database)));
-        var access = new FileSpaceAccessService(new JdbcFileSpaceRegistry(database),
-                new JdbcStorageProfileRegistry(database), dependencies.accessControl(), context);
+        var access = selected.orElseThrow();
+        var config = dependencies.config();
         try {
-            var workers = WorkerFileClient.create(secret);
+            var workers = WorkerFileClient.create(config.internalAuthSecret());
             var cache = config.datasetMediaCache();
             return java.util.Optional.of(switch (cache.mode()) {
                 case MEMORY -> new DatasetExternalMediaProofs(access, workers);
@@ -245,11 +235,43 @@ final class QueryMaterializationFactory {
         }
     }
 
+    java.util.Optional<FileSpaceAccessService> externalStageAccess(AuditEventEmitter audit) {
+        var config = dependencies.config();
+        if (!Boolean.getBoolean("pangrova.dataset.external-stage-media-qualification")) {
+            if (config.datasetMediaCache().externalReplica()) {
+                throw new IllegalStateException("External Dataset media replica requires original qualification");
+            }
+            return java.util.Optional.empty();
+        }
+        var files = dependencies.trainingFiles();
+        config.requireAuthenticatedTenancy();
+        var secret = config.internalAuthSecret();
+        if (secret == null || secret.isBlank()) {
+            throw new IllegalStateException(
+                    "External Stage media qualification requires the original Worker FILE role");
+        }
+        var context = FileSpaceAccessService.FileSpaceAccessContext.of("",
+                () -> dependencies.workerManager().getActiveWorkers().stream()
+                        .map(worker -> "http://" + worker.host() + ":" + worker.httpPort()).toList(),
+                new FileGrantAudit(audit::emit), secret, files.subjects());
+        return java.util.Optional.of(new FileSpaceAccessService(
+                files.spaces(), files.profiles(), dependencies.accessControl(), context));
+    }
+
     private DefaultWorkerSelector workerSelector() {
         return new DefaultWorkerSelector(
                 dependencies.workerManager(), dependencies.taskScheduler(),
                 dependencies.cacheAffinityAssigner(), dependencies.config().spillBudget(),
                 dependencies.embeddingModelRegistry(), dependencies.accessControl());
+    }
+
+    /** Read-only FILE ports for export planning and original Stage proof issuance. */
+    record TrainingFiles(FileSpaceLookup spaces, CurrentStorageProfile profiles, FileSpaceAuthority subjects) {
+        TrainingFiles {
+            Objects.requireNonNull(spaces, "spaces");
+            Objects.requireNonNull(profiles, "profiles");
+            Objects.requireNonNull(subjects, "subjects");
+        }
     }
 
     record Dependencies(
@@ -267,9 +289,13 @@ final class QueryMaterializationFactory {
             CurrentModelAuthority modelAuthority,
             org.pangrova.security.api.secret.SecretResolver secretResolver,
             java.util.Optional<TrainingDatasetStatementService.PaimonSourceAuthority> paimonSourceAuthority,
-            CoordinatorQueryReleasePolicies releasePolicies) {
+            CoordinatorQueryReleasePolicies releasePolicies,
+            TrainingFiles trainingFiles) {
         Dependencies {
-            java.util.Objects.requireNonNull(releasePolicies, "releasePolicies");
+            Objects.requireNonNull(releasePolicies, "releasePolicies");
+            if (metadataDataSource != null) {
+                Objects.requireNonNull(trainingFiles, "Durable Dataset exports require FILE services");
+            }
         }
 
         java.util.Optional<SynchronousGeneratedWritePolicy> synchronousGeneratedWrites() {

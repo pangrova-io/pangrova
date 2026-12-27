@@ -14,7 +14,7 @@ import org.pangrova.common.api.annotation.Experimental;
  * new namespace operation.</p>
  */
 @Experimental
-public interface FileSpaceAccessControl {
+public interface FileSpaceAccessControl extends AuthorizationPublication.Participant {
 
     /** Requires CREATE_VOLUME (managed) or CREATE_EXTERNAL_VOLUME (external). */
     default void checkCanCreateVolume(UserIdentity user, String catalog, String schema,

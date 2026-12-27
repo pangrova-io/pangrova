@@ -44,13 +44,9 @@ import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportJobStor
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportStore;
-import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
-import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceAuthority;
-import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
-import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.query.api.session.StageImportWritePermit;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.security.api.authorization.AccessControl;
@@ -97,21 +93,9 @@ final class StageImportRuntime implements AutoCloseable {
     record Dependencies(DataSource source, CatalogRegistry catalogs, AccessControl accessControl,
                         CoordinatorBootstrapConfig config, WorkerManager workers, AuditEventEmitter audit,
                         TenantResolver tenants, HighAvailabilityCoordinationService coordination,
-                        org.pangrova.file.api.space.FileSpaceLookup metaSpaces,
-                        org.pangrova.persistence.file.api.profile.StorageProfileRegistry metaProfiles,
-                        CoordinatorMetaFileAuthority metaAuthority) {
-        Dependencies(DataSource source, CatalogRegistry catalogs, AccessControl accessControl,
-                CoordinatorBootstrapConfig config, WorkerManager workers, AuditEventEmitter audit,
-                TenantResolver tenants, HighAvailabilityCoordinationService coordination) {
-            this(source, catalogs, accessControl, config, workers, audit, tenants, coordination,
-                    null, null, null);
-        }
-
-        Dependencies {
-            if ((metaSpaces == null) != (metaAuthority == null)
-                    || (metaProfiles == null) != (metaAuthority == null)) {
-                throw new IllegalArgumentException("Stage import requires one complete FILE authority");
-            }
+                        QueryFileServices files) {
+        CoordinatorMetaFileAuthority metaAuthority() {
+            return files.metaAuthority();
         }
     }
 
@@ -196,22 +180,16 @@ final class StageImportRuntime implements AutoCloseable {
         var source = Objects.requireNonNull(deps.source(), "Stage import requires PostgreSQL authority");
         var access = Objects.requireNonNull(deps.accessControl(), "Stage import requires authorization");
         var catalogs = Objects.requireNonNull(deps.catalogs(), "Stage import requires a catalog registry");
+        var files = Objects.requireNonNull(deps.files(), "Stage import requires FILE services");
         if (deps.metaAuthority() == null) {
             Objects.requireNonNull(deps.tenants(), "Stage import requires active tenant resolution");
         }
         Objects.requireNonNull(deps.coordination(), "Stage import requires durable execution ownership");
         String secret = deps.config().internalAuthSecret();
         if (secret == null || secret.isBlank()) throw new IllegalArgumentException("Stage import requires file grants");
-        org.pangrova.file.api.space.FileSpaceLookup spaces = deps.metaSpaces() != null
-                ? deps.metaSpaces() : new JdbcFileSpaceRegistry(source);
-        org.pangrova.persistence.file.api.profile.StorageProfileRegistry profiles =
-                deps.metaProfiles() != null ? deps.metaProfiles()
-                        : new JdbcStorageProfileRegistry(source);
-        var subjects = deps.metaAuthority() != null
-                ? deps.metaAuthority() : new JdbcFileSpaceAuthority(source, new JdbcTenantStore(source));
         var tables = catalogs.tableControl();
         var current = new StageImportCurrentAuthority.Dependencies(
-                spaces, profiles, subjects, access, access, tables::findById, access,
+                files.spaces(), files.profiles(), files.subjects(), access, access, tables::findById, access,
                 deps.metaAuthority() == null ? StageSubjectGuard.PUBLICATION_TRANSACTION
                         : StageSubjectGuard.FILE_AUTHORITY);
         var bases = new JdbcStageImportBaseReader(source);
@@ -228,8 +206,8 @@ final class StageImportRuntime implements AutoCloseable {
                 System.getProperty("pangrova.files.managed-storage-profile", ""),
                 () -> deps.workers().getActiveWorkers().stream()
                         .map(worker -> "http://" + worker.host() + ":" + worker.httpPort()).toList(),
-                new FileGrantAudit(Objects.requireNonNull(deps.audit())::emit), secret, subjects);
-        fileAccess = new FileSpaceAccessService(spaces, profiles, access, context);
+                new FileGrantAudit(Objects.requireNonNull(deps.audit())::emit), secret, files.subjects());
+        fileAccess = new FileSpaceAccessService(files.spaces(), files.profiles(), access, context);
         fileClient = WorkerFileClient.create(secret);
     }
 

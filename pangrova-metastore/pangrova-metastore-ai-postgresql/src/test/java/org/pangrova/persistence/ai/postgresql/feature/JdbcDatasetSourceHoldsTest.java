@@ -169,14 +169,15 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         var proof = new org.pangrova.ai.control.feature.DatasetExternalMediaManifest(logical.definitionSha256(),
                 definition.retentionUntil(), declared.stream().map(member -> member.prove(member.object(),
                         SHA, definition.retentionUntil())).toList());
-        assertThatThrownBy(() -> owner.markSnapshotPublishedWithExternalMedia(key, publication, intent,
-                proof, Optional.empty(), NOW)).hasMessageContaining("exact retained logical source");
+        assertThatThrownBy(() -> owner.beginInlineMediaPublication(key, publication, intent)
+                .publish(proof, Optional.empty(), Optional.empty(), NOW))
+                .hasMessageContaining("exact retained logical source");
         assertThat(owner.externalMedia(key)).isEmpty();
         owner.confirmSourceHold(key, intent, b, ignored -> {}, NOW);
         assertThatThrownBy(() -> owner.markSnapshotPublished(key, publication, intent, NOW))
                 .hasMessageContaining("declared external-media proof root");
-        var publicationResult = owner.markSnapshotPublishedWithExternalMedia(key, publication, intent,
-                proof, Optional.empty(), NOW);
+        var publicationResult = owner.beginInlineMediaPublication(key, publication, intent)
+                .publish(proof, Optional.empty(), Optional.empty(), NOW);
         assertThat(publicationResult.state()).isEqualTo(TrainingDatasetState.PUBLISHED);
         var reopened = store(db);
         assertThat(reopened.externalMedia(key)).contains(proof);

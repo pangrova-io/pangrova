@@ -38,6 +38,9 @@ import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.meta.v1.RegisterOriginalSourceTaskRequest;
+import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest;
+import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
 import org.pangrova.protocol.meta.v1.ReadSourceCatalogAclRequest;
@@ -101,6 +104,10 @@ import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
 import io.grpc.stub.StreamObserver;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
+import org.pangrova.file.access.FileSpaceAccessService.StageHeadScope;
+import org.pangrova.observability.noop.NoOpTracingProvider;
+import org.pangrova.security.audit.AuditEventEmitter;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.config.MetaDeploymentSettings;
 import org.pangrova.config.MetaSqlSessionSettings;
@@ -140,6 +147,7 @@ import org.pangrova.protocol.meta.v1.CoordinatorCatalogRecord;
 import org.pangrova.protocol.meta.v1.CoordinatorMemberLifecycle;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipMutationRequest;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipMutationResponse;
+import org.pangrova.protocol.meta.v1.CoordinatorMembershipOutcome;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipReceipt;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipServiceGrpc;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
@@ -421,8 +429,26 @@ final class CoordinatorMetaRuntimeTlsTest {
             fixture.runtime.start(18080);
             fixture.coordinator.denyRetirement = true;
             assertThatThrownBy(fixture.runtime::shutdown)
-                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("acknowledgement unavailable");
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("membership rejected: PERMISSION_DENIED");
             assertThat(fixture.coordinator.retirementLookups).hasValue(0);
+            assertThat(fixture.coordinator.events)
+                    .containsExactly("register", "markReady", "beginDrain", "retire");
+            assertThat(fixture.coordinator.current.getLifecycle())
+                    .isEqualTo(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING);
+        }
+    }
+
+    @Test
+    void shutdownChecksOriginalRetirementWhenPermissionStatusCannotProveRejection() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            fixture.coordinator.requireOriginalShutdownBudget = true;
+            fixture.coordinator.unavailableRetirement = true;
+            assertThatThrownBy(fixture.runtime::shutdown)
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("acknowledgement unavailable");
+            fixture.runtime.shutdown();
+            assertThat(fixture.coordinator.retirementLookups).hasValue(1);
             assertThat(fixture.coordinator.events)
                     .containsExactly("register", "markReady", "beginDrain", "retire");
             assertThat(fixture.coordinator.current.getLifecycle())
@@ -875,7 +901,13 @@ final class CoordinatorMetaRuntimeTlsTest {
         final AtomicInteger registrations = new AtomicInteger();
         final AtomicInteger fileCalls = new AtomicInteger();
         final AtomicReference<Runnable> beforeFileReply = new AtomicReference<>();
-        volatile boolean loseFileReceipt;
+        final AtomicInteger fileLookups = new AtomicInteger();
+        volatile SourceAuthorityMutationRequest lostFileMutation;
+        volatile ResolveSourceAuthorityRequest lastFileLookup;
+        volatile SourceAuthorityMutationReceipt lostFileReceipt;
+        volatile boolean loseProfileDropReply;
+        volatile boolean withholdFileReceipt;
+        volatile boolean denyFileMutation;
         volatile RegisterOriginalSourceTaskRequest last;
         volatile boolean denied;
         volatile boolean unavailable;
@@ -929,6 +961,7 @@ final class CoordinatorMetaRuntimeTlsTest {
         volatile Instant aclExpiresAt;
         volatile java.util.function.Consumer<Runnable> deliverAcl = Runnable::run;
         volatile boolean externalStage;
+        volatile boolean unavailableFileReads;
 
         @Override
         public void readSourceCatalogAcl(ReadSourceCatalogAclRequest request,
@@ -1010,8 +1043,16 @@ final class CoordinatorMetaRuntimeTlsTest {
         }
 
         @Override
-        public void mutateSourceAuthority(org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest request,
-                StreamObserver<org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse> out) {
+        public void mutateSourceAuthority(SourceAuthorityMutationRequest request,
+                StreamObserver<SourceAuthorityMutationResponse> out) {
+            if (denyFileMutation) {
+                enterFileReply();
+                out.onNext(SourceAuthorityMutationResponse.newBuilder().setUnavailable(
+                        SourceAuthorityUnavailable.newBuilder()
+                                .setReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED)).build());
+                out.onCompleted();
+                return;
+            }
             var receipt = SourceAuthorityMutationReceipt.newBuilder()
                     .setOperationId(request.getOperationId())
                     .setIntentSha256(request.getIntentSha256())
@@ -1021,11 +1062,13 @@ final class CoordinatorMetaRuntimeTlsTest {
                         .setAction(1).setChanged(true).setSpace(fileSpaceObservation()));
             } else if (request.hasStorageProfile()) {
                 receipt.setStorageProfile(org.pangrova.protocol.meta.v1.SourceStorageProfileOutcome.newBuilder()
-                        .setAction(1).setChanged(true).setProfile(profileObservation()));
+                        .setAction(loseProfileDropReply ? 2 : 1).setChanged(true).setProfile(profileObservation()));
             }
             if (request.hasFileSpace() || request.hasStorageProfile()) {
                 enterFileReply();
-                if (loseFileReceipt) {
+                if (loseProfileDropReply && request.hasStorageProfile()) {
+                    lostFileMutation = request;
+                    lostFileReceipt = receipt.build();
                     out.onError(io.grpc.Status.UNAVAILABLE.asRuntimeException());
                     return;
                 }
@@ -1036,8 +1079,29 @@ final class CoordinatorMetaRuntimeTlsTest {
         }
 
         @Override
+        public void resolveSourceAuthority(ResolveSourceAuthorityRequest request,
+                StreamObserver<ResolveSourceAuthorityResponse> out) {
+            fileLookups.incrementAndGet();
+            lastFileLookup = request;
+            var response = ResolveSourceAuthorityResponse.newBuilder();
+            if (!request.getOriginal().equals(lostFileMutation) || withholdFileReceipt) {
+                response.setUnavailable(SourceAuthorityUnavailable.newBuilder()
+                        .setReason(SourceAuthorityUnavailable.Reason.UNAVAILABLE));
+            } else {
+                response.setReceipt(lostFileReceipt);
+            }
+            out.onNext(response.build());
+            out.onCompleted();
+        }
+
+        @Override
         public void readFileRegistry(org.pangrova.protocol.meta.v1.ReadFileRegistryRequest request,
                 StreamObserver<org.pangrova.protocol.meta.v1.ReadFileRegistryResponse> out) {
+            if (unavailableFileReads) {
+                enterFileReply();
+                out.onError(io.grpc.Status.UNAVAILABLE.asRuntimeException());
+                return;
+            }
             var response = org.pangrova.protocol.meta.v1.ReadFileRegistryResponse.newBuilder()
                     .setRoute(request.getRoute());
             var cut = org.pangrova.protocol.meta.v1.FileRegistryCut.newBuilder()
@@ -1194,7 +1258,8 @@ final class CoordinatorMetaRuntimeTlsTest {
 
     @Test
     void metaCatalogAclAuthorityDrivesShowMetadataAndFailsClosedWithoutLocalFallback() throws Exception {
-        try (var fixture = new Fixture()) {
+        // A renewal suspends local readiness. Exercise the ACL decisions on the production lease cadence.
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
             try (var cache = new org.pangrova.metadata.cache.TieredMetadataCache()) {
                 var registry = inventoryRegistry();
                 registry.initialize();
@@ -1629,6 +1694,153 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     @Test
+    void trainingDatasetExportReadsSelectedMetaProfile() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var factory = trainingQuery(fixture).materializationFactory();
+            var storage = factory.trainingDatasetStorage(new AuditEventEmitter(event -> {}));
+            var current = storage.profiles().getCurrentRevision("media").orElseThrow();
+            assertThat(current.incarnationId()).isEqualTo("11111111-2222-3333-4444-555555555555");
+            assertThat(current.revision()).isEqualTo(1);
+            assertThat(current.profile().bucket()).isEqualTo("bucket");
+            assertThat(fixture.sourceAuthority.fileCalls).hasValue(1);
+
+            fixture.sourceAuthority.unavailableFileReads = true;
+            assertThatThrownBy(() -> storage.profiles().getCurrentRevision("media"))
+                    .isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class)
+                    .hasMessageContaining("read storage profile");
+            assertThat(fixture.sourceAuthority.fileCalls).hasValue(2);
+        }
+    }
+
+    @Test
+    @org.junit.jupiter.api.parallel.ResourceLock(org.junit.jupiter.api.parallel.Resources.SYSTEM_PROPERTIES)
+    void trainingExternalStageRechecksSelectedMetaAuthority() throws Exception {
+        String property = "pangrova.dataset.external-stage-media-qualification";
+        String previous = System.getProperty(property);
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var factory = trainingQuery(fixture).materializationFactory();
+            var audit = new AuditEventEmitter(event -> {});
+            System.clearProperty(property);
+            assertThat(factory.trainingDatasetStorage(audit).externalMediaProofs()).isEmpty();
+            System.setProperty(property, "true");
+            assertThat(factory.trainingDatasetStorage(audit).externalMediaProofs()).isPresent();
+            var source = fixture.sourceAuthority;
+            source.externalStage = true;
+            var stageOnly = source.catalogAclGrants;
+            var grants = new ArrayList<>(stageOnly);
+            grants.add(catalogGrant(3, "READ_STORAGE_PROFILE", "STORAGE_PROFILE", "media", null, null,
+                    Instant.now().truncatedTo(ChronoUnit.MICROS)));
+            source.catalogAclGrants = List.copyOf(grants);
+            var access = factory.externalStageAccess(audit).orElseThrow();
+            var alice = new UserIdentity("alice", java.util.Set.of(), Map.of("tenant_id", "tenant-a"), Instant.EPOCH);
+            var stage = new StageHeadScope(SOURCE_FILE_SPACE_ID, Instant.ofEpochSecond(1_700_000_000L),
+                    "media", "11111111-2222-3333-4444-555555555555", 1);
+            access.requireCurrentRetentionStage(alice, "tenant-a", stage);
+            assertThat(source.aclReads).hasValue(1);
+            assertThat(source.fileCalls).hasValue(2);
+
+            var replaced = new StageHeadScope(stage.stageId(), stage.stageRevision(), stage.profileName(),
+                    "11111111-2222-3333-4444-555555555556", stage.profileRevision());
+            assertThatThrownBy(() -> access.requireCurrentRetentionStage(alice, "tenant-a", replaced))
+                    .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class)
+                    .hasMessageContaining("storage source changed");
+            source.catalogAclRevision++;
+            source.catalogAclGrants = stageOnly;
+            assertThatThrownBy(() -> access.requireCurrentRetentionStage(alice, "tenant-a", stage))
+                    .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+            assertThat(source.aclReads).hasValue(3);
+        } finally {
+            if (previous == null) {
+                System.clearProperty(property);
+            } else {
+                System.setProperty(property, previous);
+            }
+        }
+    }
+
+    @Test
+    @org.junit.jupiter.api.parallel.ResourceLock(org.junit.jupiter.api.parallel.Resources.SYSTEM_PROPERTIES)
+    void postgresPublicationRevisionDoesNotOrderMetaStageRevocations() throws Exception {
+        var database = org.pangrova.coordinator.testinfra.SharedPostgresContainer
+                .migratedDataSource("training_meta_authority");
+        String property = "pangrova.dataset.external-stage-media-qualification";
+        String previous = System.getProperty(property);
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults());
+                var connection = database.getConnection()) {
+            fixture.runtime.start(18080);
+            var factory = trainingQuery(fixture, database).materializationFactory();
+            var source = fixture.sourceAuthority;
+            source.externalStage = true;
+            var stageOnly = source.catalogAclGrants;
+            var grants = new ArrayList<>(stageOnly);
+            grants.add(catalogGrant(3, "READ_STORAGE_PROFILE", "STORAGE_PROFILE", "media", null, null,
+                    Instant.now().truncatedTo(ChronoUnit.MICROS)));
+            source.catalogAclGrants = List.copyOf(grants);
+            System.setProperty(property, "true");
+            var audit = new AuditEventEmitter(event -> {});
+            var access = factory.externalStageAccess(audit).orElseThrow();
+            var alice = new UserIdentity("alice", java.util.Set.of(), Map.of("tenant_id", "tenant-a"), Instant.EPOCH);
+            var stage = new StageHeadScope(SOURCE_FILE_SPACE_ID, Instant.ofEpochSecond(1_700_000_000L),
+                    "media", "11111111-2222-3333-4444-555555555555", 1);
+            connection.setAutoCommit(false);
+            org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate
+                    .lockPublication(connection);
+            var publication = org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate
+                    .order(database);
+            long oldRevision = publicationRevision(connection);
+            access.requireCurrentRetentionStage(alice, "tenant-a", stage);
+            assertThatThrownBy(() -> access.requirePublicationOrder(publication))
+                    .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class)
+                    .hasMessageContaining("No shared authorization order");
+            source.catalogAclRevision++;
+            source.catalogAclGrants = stageOnly;
+            assertThatThrownBy(() -> access.requireCurrentRetentionStage(alice, "tenant-a", stage))
+                    .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+            assertThat(source.aclReads).hasValue(2);
+            assertThat(publicationRevision(connection)).isEqualTo(oldRevision);
+            assertThatThrownBy(() -> access.requirePublicationOrder(publication))
+                    .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class)
+                    .hasMessageContaining("No shared authorization order");
+            connection.rollback();
+        } finally {
+            if (previous == null) {
+                System.clearProperty(property);
+            } else {
+                System.setProperty(property, previous);
+            }
+        }
+    }
+
+    private static long publicationRevision(java.sql.Connection connection) throws java.sql.SQLException {
+        String sql = "SELECT revision FROM pangrova_authorization_revision WHERE singleton";
+        try (var statement = connection.createStatement(); var row = statement.executeQuery(sql)) {
+            assertThat(row.next()).isTrue();
+            return row.getLong(1);
+        }
+    }
+
+    private static QueryBootstrap trainingQuery(Fixture fixture) {
+        var database = stagePort(javax.sql.DataSource.class, (method, args) -> {
+            throw new AssertionError("Training FILE access reached JDBC " + method);
+        });
+        return trainingQuery(fixture, database);
+    }
+
+    private static QueryBootstrap trainingQuery(Fixture fixture, javax.sql.DataSource database) {
+        installStageGrants(fixture);
+        var access = stagePort(AccessControl.class, null);
+        var defaults = CoordinatorBootstrapConfig.withDefaults("training-read", 0);
+        var config = new CoordinatorBootstrapConfig(defaults.core(), defaults.featureFlags(), defaults.query(),
+                defaults.transport(), defaults.workerHealth(), null,
+                CoordinatorBootstrapConfig.SecurityConfig.internalRequestsOnly("training-read-internal-secret"), null);
+        return new QueryBootstrap(config, new NoOpTracingProvider(), null, access, null, null,
+                database, null, null, null, null, ModelAuthorityFixtures.models(), Optional.empty(),
+                CoordinatorQueryReleasePolicies.unavailable(), fixture.runtime);
+    }
+
+    @Test
     void fileRegistryAdaptersUseAuthenticatedCoordinatorEnrollmentAndExactSourceRoute() throws Exception {
         try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
             fixture.runtime.start(18080);
@@ -1701,13 +1913,46 @@ final class CoordinatorMetaRuntimeTlsTest {
             assertThat(fixture.sourceAuthority.fileCalls).hasValue(3);
 
             // A lost response does not become a refusal or authorize another submission.
-            fixture.sourceAuthority.loseFileReceipt = true;
+            fixture.sourceAuthority.loseProfileDropReply = true;
+            fixture.sourceAuthority.withholdFileReceipt = true;
             assertThatThrownBy(() -> profiles.unregister("media"))
                     .isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class)
                     .satisfies(error -> assertThat(io.grpc.Status.fromThrowable(error).getCode())
-                            .isEqualTo(io.grpc.Status.Code.UNAVAILABLE));
+                            .isEqualTo(io.grpc.Status.Code.UNKNOWN));
             assertThat(fixture.sourceAuthority.fileCalls).hasValue(4);
+            assertSingleFileLookup(fixture.sourceAuthority);
         }
+    }
+
+    @Test
+    void fileRegistryRefusalDoesNotResolveButLostDropUsesOnlyItsOriginalReceipt() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var profiles = new MetaStorageProfileRegistry(fixture.runtime);
+            var source = fixture.sourceAuthority;
+            source.denyFileMutation = true;
+            assertThatThrownBy(() -> profiles.unregister("media"))
+                    .isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class)
+                    .hasMessageContaining("was refused: PERMISSION_DENIED");
+            assertThat(source.fileCalls).hasValue(1);
+            assertThat(source.fileLookups).hasValue(0);
+
+            source.denyFileMutation = false;
+            source.loseProfileDropReply = true;
+            assertThat(profiles.unregister("media")).isTrue();
+            assertThat(source.fileCalls).hasValue(2);
+            assertSingleFileLookup(source);
+        }
+    }
+
+    private static void assertSingleFileLookup(SourceAuthorityTaskService source) {
+        assertThat(source.fileLookups).hasValue(1);
+        assertThat(source.lastFileLookup.getOriginal()).isEqualTo(source.lostFileMutation);
+        assertThat(source.lastFileLookup.hasStatusDeadline()).isTrue();
+        var cutoff = source.lastFileLookup.getStatusDeadline();
+        var original = source.lostFileMutation.getAbsoluteDeadline();
+        assertThat(Instant.ofEpochSecond(cutoff.getEpochSecond(), cutoff.getNano()))
+                .isBeforeOrEqualTo(Instant.ofEpochSecond(original.getEpochSecond(), original.getNano()));
     }
 
     @Test
@@ -1737,8 +1982,8 @@ final class CoordinatorMetaRuntimeTlsTest {
                     org.pangrova.file.api.enums.FileSpaceType.STAGE, "lake", "raw", "events",
                     false, "", "", true, "first", "writer"), false);
             assertThat(profiles.createIfAbsent(new org.pangrova.filesystem.api.profile.StorageProfile(
-                    "media", StorageType.S3, "bucket", "prefix", "https://s3.example", "us-east-1",
-                    Map.of(), Map.of()))).isTrue();
+                    "media", StorageType.S3, "bucket", "prefix", "https://s3.example", "us-east-1", Map.of(),
+                    Map.of("expected-bucket-owner", "123456789012", "path-style-access", "false")))).isTrue();
             var events = new ArrayList<org.pangrova.security.api.audit.AuditEvent>();
             var context = new org.pangrova.file.access.FileSpaceAccessService.FileSpaceAccessContext(
                     "media", Duration.ofMinutes(5), () -> 1_000_000L,
@@ -2223,6 +2468,11 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     private static CoordinatorMetaFileAuthority fileReader(Fixture fixture) {
+        installStageGrants(fixture);
+        return new CoordinatorMetaFileAuthority(fixture.runtime);
+    }
+
+    private static void installStageGrants(Fixture fixture) {
         var source = fixture.sourceAuthority;
         source.catalogAclCatalog = source.catalogAclCatalog.toBuilder()
                 .setDescriptorSha256(ByteString.copyFrom(HexFormat.of().parseHex("aa".repeat(32)))).build();
@@ -2230,7 +2480,6 @@ final class CoordinatorMetaRuntimeTlsTest {
         source.catalogAclGrants = List.of(
                 catalogGrant(1, "USAGE_STAGE", "STAGE", "lake", "raw", "events", now),
                 catalogGrant(2, "READ_STAGE", "STAGE", "lake", "raw", "events", now));
-        return new CoordinatorMetaFileAuthority(fixture.runtime);
     }
 
     private static final java.util.UUID SOURCE_FILE_SPACE_ID =
@@ -2376,6 +2625,7 @@ final class CoordinatorMetaRuntimeTlsTest {
         volatile boolean loseRetirementReply;
         volatile boolean withholdRetirement;
         volatile boolean denyRetirement;
+        volatile boolean unavailableRetirement;
         private CoordinatorMembershipMutationRequest lostRequest;
         final AtomicReference<Runnable> beforeRenewalReply = new AtomicReference<>();
         volatile boolean failRegister;
@@ -2481,6 +2731,12 @@ final class CoordinatorMetaRuntimeTlsTest {
                 case RETIRE -> {
                     events.add("retire");
                     if (denyRetirement) {
+                        response.setRejected(CoordinatorMembershipOutcome.newBuilder()
+                                .setReason(CoordinatorMembershipOutcome.Rejection.PERMISSION_DENIED));
+                        break;
+                    }
+                    if (unavailableRetirement) {
+                        lostRequest = request;
                         response.setUnavailable(WorkerUnavailable.newBuilder()
                                 .setReason(WorkerUnavailable.Reason.PERMISSION_DENIED));
                         break;

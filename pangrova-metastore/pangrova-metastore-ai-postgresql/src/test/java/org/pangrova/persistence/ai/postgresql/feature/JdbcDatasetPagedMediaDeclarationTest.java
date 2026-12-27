@@ -1594,8 +1594,9 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         var horizon = target.cohort().definition().retentionUntil();
         var proof = new DatasetExternalMediaManifest(target.logical().definitionSha256(), horizon,
                 List.of(output.prove(output.object(), output.objectSha256(), horizon)));
-        assertThatThrownBy(() -> store.markSnapshotPublishedWithExternalMedia(targetKey, target.publication(),
-                targetIntent, proof, Optional.empty(), now)).hasMessageContaining("current paged source authorities");
+        assertThatThrownBy(() -> store.beginInlineMediaPublication(targetKey, target.publication(), targetIntent)
+                .publish(proof, Optional.empty(), Optional.empty(), now))
+                .hasMessageContaining("current paged source authorities");
         var initial = store.beginDerivedMediaAuthority(targetKey, targetIntent, "a".repeat(64), now);
         assertThat(initial.inputPages()).isEqualTo(3);
         assertThat(initial.predecessorPages()).isZero();
@@ -1606,8 +1607,8 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         assertThat(checked.inputChecked()).isOne();
         assertThat(store.recordDerivedMediaAuthority(targetKey, targetIntent, initial, initial.next(), now))
                 .isEqualTo(checked);
-        assertThatThrownBy(() -> store.markSnapshotPublishedWithDerivedMedia(targetKey, target.publication(),
-                targetIntent, proof, Optional.empty(), checked, now))
+        assertThatThrownBy(() -> store.beginInlineMediaPublication(targetKey, target.publication(), targetIntent)
+                .publish(proof, Optional.empty(), Optional.of(checked), now))
                 .hasMessageContaining("current paged source authorities");
         assertThat(store.externalMedia(targetKey)).isEmpty();
         try (var c = db.getConnection(); var statement = c.createStatement()) {
@@ -1636,10 +1637,12 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         }
         var ready = current;
         assertThat(ready.complete()).isTrue();
-        assertThatThrownBy(() -> store.markSnapshotPublishedWithExternalMedia(targetKey, target.publication(),
-                targetIntent, proof, Optional.empty(), now)).hasMessageContaining("current paged source authorities");
-        assertThat(store.markSnapshotPublishedWithDerivedMedia(targetKey, target.publication(), targetIntent, proof,
-                Optional.empty(), ready, now).state()).isEqualTo(TrainingDatasetState.PUBLISHED);
+        assertThatThrownBy(() -> store.beginInlineMediaPublication(targetKey, target.publication(), targetIntent)
+                .publish(proof, Optional.empty(), Optional.empty(), now))
+                .hasMessageContaining("current paged source authorities");
+        assertThat(store.beginInlineMediaPublication(targetKey, target.publication(), targetIntent)
+                .publish(proof, Optional.empty(), Optional.of(ready), now).state())
+                .isEqualTo(TrainingDatasetState.PUBLISHED);
         assertThat(store.externalMedia(targetKey)).contains(proof);
         assertThat(store.externalMediaApprovalChainAvailable(targetKey, target.publication().manifestSha256(), now))
                 .isTrue();
@@ -1699,8 +1702,8 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         assertThat(store.reconcileSnapshotRead(newBound.request(), now)).isTrue();
         assertThat(store.externalMediaApprovalChainAvailable(targetKey, target.publication().manifestSha256(), now))
                 .isFalse();
-        assertThatThrownBy(() -> store.markSnapshotPublishedWithDerivedMedia(targetKey, target.publication(),
-                targetIntent, proof, Optional.empty(), refreshed, now))
+        assertThatThrownBy(() -> store.beginInlineMediaPublication(targetKey, target.publication(), targetIntent)
+                .publish(proof, Optional.empty(), Optional.of(refreshed), now))
                 .hasMessageContaining("cannot satisfy its retained media lineage");
     }
 
@@ -1739,8 +1742,15 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         var oldDerived = insertLegacyRead(db, store, anchors, derived, derivedManifest, derivedIntent, "legacy-derived", now);
         var oldOrdinary = insertLegacyRead(db, store, anchors, ordinary, ordinaryManifest, ordinaryIntent,
                 "legacy-ordinary", now);
+        var binding = org.flywaydb.core.Flyway.configure().dataSource(db)
+                .locations("classpath:db/migration").target("429").load();
+        var migration = binding.migrate();
+        assertThat(migration.migrationsExecuted).isOne();
+        assertThat(migration.migrations.get(0).version).isEqualTo("429");
+        binding.validate();
+        assertThat(binding.migrate().migrationsExecuted).isZero();
         var upgraded = org.flywaydb.core.Flyway.configure().dataSource(db).locations("classpath:db/migration").load();
-        assertThat(upgraded.migrate().migrationsExecuted).isOne();
+        upgraded.migrate();
         upgraded.validate();
         assertThat(upgraded.migrate().migrationsExecuted).isZero();
         assertThat(store.findReadByExecution(oldDerived.request().readId()).orElseThrow().request())

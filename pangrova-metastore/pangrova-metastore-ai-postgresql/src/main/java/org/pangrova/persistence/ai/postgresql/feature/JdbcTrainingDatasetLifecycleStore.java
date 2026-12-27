@@ -34,6 +34,8 @@ import org.pangrova.generation.api.publication.GenerationManifest;
 import org.pangrova.persistence.jdbc.api.generation.GenerationJobSubmissionTransactions;
 import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthority;
 import org.pangrova.persistence.ai.postgresql.enums.TrainingReadLock;
+import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
+import org.pangrova.security.api.authorization.AuthorizationPublication;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 
 import javax.sql.DataSource;
@@ -73,6 +75,7 @@ public final class JdbcTrainingDatasetLifecycleStore
             + " AS has_primary_hold FROM training_dataset_lifecycle d";
     private final AtomicInteger metadataReclaimTurn = new AtomicInteger();
     private final ConnectionSource connections;
+    private final AuthorizationPublication publicationOrder;
     private final GenerationJobSubmissionTransactions jobs;
     private final GenerationTransactionAuthority authority;
     private final JdbcTrainingReadLeases reads;
@@ -82,9 +85,15 @@ public final class JdbcTrainingDatasetLifecycleStore
             GenerationTransactionAuthority authority,
             org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence executionFence) {
         connections = Objects.requireNonNull(dataSource)::getConnection;
+        publicationOrder = AuthorizationTransactionGate.order(dataSource);
         this.jobs = Objects.requireNonNull(jobs);
         this.authority = Objects.requireNonNull(authority);
         reads = new JdbcTrainingReadLeases(dataSource, authority, Objects.requireNonNull(executionFence));
+    }
+
+    @Override
+    public AuthorizationPublication authorizationPublication() {
+        return publicationOrder;
     }
 
     @Override
@@ -1222,14 +1231,25 @@ public final class JdbcTrainingDatasetLifecycleStore
 
     @Override
     public Version markSnapshotPublished(Key key, SnapshotPublication publication, Intent intent, Instant now) {
-        return markSnapshotPublished(key, publication, intent, Optional.empty(), Optional.empty(), null, null, now);
+        return markSnapshotPublished(key, publication, intent, Optional.empty(), null, null, now);
+    }
+
+    private record InlineMedia(long revision, DatasetExternalMediaManifest manifest,
+            Optional<DatasetExternalMediaQualityDecision> quality) {
+        InlineMedia {
+            Objects.requireNonNull(manifest);
+            Objects.requireNonNull(quality);
+        }
     }
 
     @Override
-    public Version markSnapshotPublishedWithExternalMedia(Key key, SnapshotPublication publication, Intent intent,
-            DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality,
-            Instant now) {
-        return markSnapshotPublished(key, publication, intent, Optional.of(manifest), quality, null, null, now);
+    public InlineMediaPublication beginInlineMediaPublication(Key key, SnapshotPublication publication, Intent intent) {
+        long revision = transaction(connection -> {
+            AuthorizationTransactionGate.lockPublication(connection);
+            return AuthorizationTransactionGate.requireRevision(connection);
+        });
+        return (manifest, quality, derived, now) -> markSnapshotPublished(key, publication, intent,
+                Optional.of(new InlineMedia(revision, manifest, quality)), null, derived.orElse(null), now);
     }
 
     private Version requireDerivedAuthorityOwner(Connection connection, Key key, Intent intent, Instant now)
@@ -1303,14 +1323,6 @@ public final class JdbcTrainingDatasetLifecycleStore
             }
             return null;
         });
-    }
-
-    @Override
-    public Version markSnapshotPublishedWithDerivedMedia(Key key, SnapshotPublication publication, Intent intent,
-            DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality,
-            DatasetDerivedMediaAuthority derivedWitness, Instant now) {
-        return markSnapshotPublished(key, publication, intent, Optional.of(manifest), quality, null,
-                java.util.Objects.requireNonNull(derivedWitness), now);
     }
 
     @Override
@@ -1431,7 +1443,7 @@ public final class JdbcTrainingDatasetLifecycleStore
     @Override
     public Version markPagedSnapshotPublished(Key key, SnapshotPublication publication, Intent intent,
             DatasetMediaPageDeclaration.AuthorityCheck expected, Instant now) {
-        return markSnapshotPublished(key, publication, intent, Optional.empty(), Optional.empty(),
+        return markSnapshotPublished(key, publication, intent, Optional.empty(),
                 Objects.requireNonNull(expected), null, now);
     }
 
@@ -1439,17 +1451,24 @@ public final class JdbcTrainingDatasetLifecycleStore
     public Version markPagedDerivedSnapshotPublished(Key key, SnapshotPublication publication, Intent intent,
             DatasetMediaPageDeclaration.AuthorityCheck outputAuthority, DatasetDerivedMediaAuthority sourceAuthority,
             Instant now) {
-        return markSnapshotPublished(key, publication, intent, Optional.empty(), Optional.empty(),
+        return markSnapshotPublished(key, publication, intent, Optional.empty(),
                 Objects.requireNonNull(outputAuthority), sourceAuthority, now);
     }
 
     private Version markSnapshotPublished(Key key, SnapshotPublication publication, Intent intent,
-            Optional<DatasetExternalMediaManifest> media, Optional<DatasetExternalMediaQualityDecision> quality,
-            DatasetMediaPageDeclaration.AuthorityCheck mediaAuthority, DatasetDerivedMediaAuthority derivedAuthority,
-            Instant now) {
+            Optional<InlineMedia> inline, DatasetMediaPageDeclaration.AuthorityCheck mediaAuthority,
+            DatasetDerivedMediaAuthority derivedAuthority, Instant now) {
         boolean paged = mediaAuthority != null;
+        var media = inline.map(InlineMedia::manifest);
+        var quality = inline.flatMap(InlineMedia::quality);
         return transaction(connection -> {
-            if (paged || derivedAuthority != null) JdbcDatasetPagedMediaAuthorization.lock(connection);
+            if (paged || inline.isPresent()) {
+                AuthorizationTransactionGate.lockPublication(connection);
+            }
+            if (inline.isPresent()
+                    && inline.orElseThrow().revision() != AuthorizationTransactionGate.requireRevision(connection)) {
+                throw new IllegalStateException("Stage authorization changed during inline media publication");
+            }
             authorize(connection, key, intent);
             var version = require(connection, key, true);
             requireIntent(version, intent);

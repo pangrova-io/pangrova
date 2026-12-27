@@ -2,6 +2,8 @@ package org.pangrova.persistence.security.postgresql.tenant;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
 
+import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
+import org.pangrova.security.api.authorization.AuthorizationPublication;
 import org.pangrova.security.api.enums.TenantMembershipOperation;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -130,6 +132,11 @@ public final class JdbcTenantStore implements TenantStore {
 
     public JdbcTenantStore(DataSource dataSource) {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource must not be null");
+    }
+
+    @Override
+    public AuthorizationPublication authorizationPublication() {
+        return AuthorizationTransactionGate.order(dataSource);
     }
 
     /** Validates the exact current tenant membership and namespace on the publication connection. */

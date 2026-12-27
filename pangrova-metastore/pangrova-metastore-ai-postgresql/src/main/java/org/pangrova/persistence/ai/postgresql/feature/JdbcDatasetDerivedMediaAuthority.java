@@ -16,6 +16,7 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
+import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
 
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -551,11 +552,8 @@ final class JdbcDatasetDerivedMediaAuthority {
     }
 
     private static long revision(Connection connection) throws SQLException {
-        try (var query = connection.createStatement();
-                var rows = query.executeQuery("SELECT revision FROM pangrova_authorization_revision WHERE singleton")) {
-            if (!rows.next()) throw unavailable();
-            return rows.getLong(1);
-        }
+        return AuthorizationTransactionGate.revision(connection)
+                .orElseThrow(JdbcDatasetDerivedMediaAuthority::unavailable);
     }
 
     private static void mark(Connection connection, String name, String value) throws SQLException {

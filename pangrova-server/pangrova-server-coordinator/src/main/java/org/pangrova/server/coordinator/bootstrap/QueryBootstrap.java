@@ -135,9 +135,7 @@ final class QueryBootstrap {
 
     private org.pangrova.protocol.catalog.LanceOssTensorReadQualification ossTensorRole;
     private SqlSessionStore metaSqlSessionStore;
-    private org.pangrova.persistence.file.api.space.FileSpaceRegistry metaFileSpaceRegistry;
-    private org.pangrova.persistence.file.api.profile.StorageProfileRegistry metaStorageProfileRegistry;
-    private CoordinatorMetaFileAuthority metaFileAuthority;
+    private final QueryFileServices fileServices;
     private CoordinatorMetaQueryJournalAcceptedAssignments metaQueryJournal;
     private WorkerRegistry metaWorkerRegistry;
     private java.util.function.LongSupplier metaControlEpoch;
@@ -156,23 +154,8 @@ final class QueryBootstrap {
         return metaCatalogAuthority;
     }
 
-    /** Selects the authoritative Meta FILE/Stage namespace and storage-profile registry before query startup. */
-    void configureMetaFileRegistry(
-            org.pangrova.persistence.file.api.space.FileSpaceRegistry spaces,
-            org.pangrova.persistence.file.api.profile.StorageProfileRegistry profiles) {
-        if (metaFileSpaceRegistry != null || queryManager != null) {
-            throw new IllegalStateException("Meta FILE registry must be bound before query startup");
-        }
-        metaFileSpaceRegistry = java.util.Objects.requireNonNull(spaces, "metaFileSpaceRegistry");
-        metaStorageProfileRegistry = java.util.Objects.requireNonNull(profiles, "metaStorageProfileRegistry");
-    }
-
-    /** Binds the authoritative Meta FILE/Stage subject/ACL authority before query startup. */
-    void configureMetaFileAuthority(CoordinatorMetaFileAuthority authority) {
-        if (metaFileAuthority != null || queryManager != null) {
-            throw new IllegalStateException("Meta FILE authority must be bound before query startup");
-        }
-        metaFileAuthority = java.util.Objects.requireNonNull(authority, "metaFileAuthority");
+    QueryFileServices fileServices() {
+        return fileServices;
     }
 
     void configureMetaSqlSessionStore(SqlSessionStore store) {
@@ -592,23 +575,7 @@ final class QueryBootstrap {
                    javax.sql.DataSource metadataDataSource, CurrentModelAuthority modelAuthority) {
         this(config, tracingProvider, metricsProvider, accessControl,
                 metadataBootstrap, moduleBootstrap, metadataDataSource, null, null, null, null, modelAuthority,
-                java.util.Optional.empty());
-    }
-
-    // The bootstrap assembles these lifecycle owners exactly once at process startup.
-    @SuppressWarnings("checkstyle:ParameterNumber")
-    QueryBootstrap(CoordinatorBootstrapConfig config, TracingProvider tracingProvider,
-                   MetricsProvider metricsProvider, AccessControl accessControl,
-                   MetadataBootstrap metadataBootstrap, ModuleIntegrationBootstrap moduleBootstrap,
-                   javax.sql.DataSource metadataDataSource, StreamingBootstrap streamingBootstrap,
-                   HighAvailabilityCoordinationService coordinationService,
-                   org.pangrova.security.api.secret.SecretResolver secretResolver,
-                   org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores dataCatalogStores,
-                   CurrentModelAuthority modelAuthority,
-                   java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority) {
-        this(config, tracingProvider, metricsProvider, accessControl, metadataBootstrap, moduleBootstrap,
-                metadataDataSource, streamingBootstrap, coordinationService, secretResolver, dataCatalogStores,
-                modelAuthority, paimonSourceAuthority, CoordinatorQueryReleasePolicies.unavailable());
+                java.util.Optional.empty(), CoordinatorQueryReleasePolicies.unavailable(), null);
     }
 
     // Original immutable startup owner; no late enrollment through SQL or Worker traffic.
@@ -622,11 +589,12 @@ final class QueryBootstrap {
                    org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores dataCatalogStores,
                    CurrentModelAuthority modelAuthority,
                    java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority,
-                   CoordinatorQueryReleasePolicies releasePolicies) {
+                   CoordinatorQueryReleasePolicies releasePolicies, CoordinatorMetaRuntime metaRuntime) {
         this.config = config;
         this.tracingProvider = tracingProvider;
         this.metricsProvider = metricsProvider;
-        this.accessControl = accessControl;
+        fileServices = QueryFileServices.select(metaRuntime, metadataDataSource);
+        this.accessControl = fileServices == null ? accessControl : fileServices.accessControl(accessControl);
         this.metadataBootstrap = metadataBootstrap;
         this.moduleBootstrap = moduleBootstrap;
         this.metadataDataSource = metadataDataSource;
@@ -700,7 +668,7 @@ final class QueryBootstrap {
         stageImports = StageImportRuntime.create(new StageImportRuntime.Dependencies(
                 metadataDataSource, catalog, accessControl, config, workerManager, auditEmitter,
                 moduleBootstrap == null ? null : moduleBootstrap.getTenantResolver(), coordinationService,
-                metaFileSpaceRegistry, metaStorageProfileRegistry, metaFileAuthority),
+                fileServices),
                 releasePolicies.exactStage(), secretResolver);
         wireExecutionContext(compiler, createIndexedReads(moduleBootstrap, catalog, skipRatios), catalog);
         var queryManagerResult = runtimeFactory.buildQueryManager(
@@ -787,15 +755,15 @@ final class QueryBootstrap {
                         && metadataBootstrap != null);
     }
 
-    /** Builds the execution wiring, dispatcher, and speculative dependencies. */
-    private void wireExecutionContext(SqlCompiler compiler,
-            IndexAwareSplitFetcher indexedReads, CatalogRegistry catalog) {
+    QueryMaterializationFactory materializationFactory() {
         var materializationFactory = new QueryMaterializationFactory(
                 new QueryMaterializationFactory.Dependencies(
                         config, moduleBootstrap, metadataDataSource, artifactBuildStore,
                         workerManager, taskScheduler, cacheAffinityAssigner,
                         dataCatalogStores, accessControl, embeddingModelRegistry, modelAuthority, secretResolver,
-                        paimonSourceAuthority, releasePolicies),
+                        paimonSourceAuthority, releasePolicies,
+                        fileServices == null ? null : new QueryMaterializationFactory.TrainingFiles(
+                                fileServices.spaces(), fileServices.profiles(), fileServices.subjects())),
                 java.util.Optional.ofNullable(ossBlobRestRole), java.util.Optional.ofNullable(ossTensorRole));
         if (generatedValuesOutput != null) {
             materializationFactory.configureGeneratedValuesOutput(generatedValuesOutput.enrollment());
@@ -804,6 +772,13 @@ final class QueryBootstrap {
         if (icebergOssGeneratedSource != null) {
             materializationFactory.configureIcebergOssGeneratedSource(icebergOssGeneratedSource);
         }
+        return materializationFactory;
+    }
+
+    /** Builds the execution wiring, dispatcher, and speculative dependencies. */
+    private void wireExecutionContext(SqlCompiler compiler,
+            IndexAwareSplitFetcher indexedReads, CatalogRegistry catalog) {
+        var materializationFactory = materializationFactory();
         generatedValueMaterialization = materializationFactory.createGeneratedValue(catalog);
         var generatedValueReads = materializationFactory.createGeneratedValueReads(
                 this::validateArtifactSnapshot, catalog);
@@ -825,17 +800,11 @@ final class QueryBootstrap {
                 featureViewService, materializationFactory.createTrainingDataset(
                         catalog, auditEmitter(), this::validateArtifactSnapshot),
                 embeddingModelRegistry,
-                durableRecovery::resolveShuffleOwner, metadataDataSource, auditEmitter, modelAuthority, sqlSessions);
+                durableRecovery::resolveShuffleOwner, metadataDataSource, auditEmitter, modelAuthority, sqlSessions,
+                fileServices);
         queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (metaCatalogAuthority != null) {
             queryExecutionBootstrap.configureMetaCatalogAuthority(metaCatalogAuthority);
-        }
-        if (metaFileSpaceRegistry != null) {
-            queryExecutionBootstrap.configureMetaFileRegistry(metaFileSpaceRegistry,
-                    metaStorageProfileRegistry);
-        }
-        if (metaFileAuthority != null) {
-            queryExecutionBootstrap.configureMetaFileAuthority(metaFileAuthority);
         }
         if (metaControlEpoch != null) {
             queryExecutionBootstrap.configureMetaTaskAuthority(metaControlEpoch, metaTaskSelectionEmitter);

@@ -372,7 +372,7 @@ public final class TrainingDatasetStatementService {
         if (read.derivedAuthority().isPresent()) {
             var expected = read.derivedAuthority().orElseThrow();
             requireOwner.run();
-            lifecycle.requireCurrentPublishedDerivedMediaAuthority(read.version().definition().key(),
+            mediaPublication().requireCurrentPublishedDerivedMediaAuthority(read.version().definition().key(),
                     session.userIdentity(), expected, clock.instant());
             requireOwner.run();
             return Optional.of(expected);
@@ -887,6 +887,10 @@ public final class TrainingDatasetStatementService {
                 candidate.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
         Version version = requireVersion(key);
         var stored = authorizePublicSources(version, candidate, session);
+        if (document.has("external_media")) {
+            // Reject before starting publication work, including replay of a previously sealed root.
+            mediaPublication();
+        }
         if (version.definition().publicMaterializedVector(stored.size())
                 || typedMaterialized(candidate.schemaJson(), version.definition().strategy())
                 || isPublicOssBlobPublication(version, stored) || document.has("external_media")) {
@@ -1028,6 +1032,7 @@ public final class TrainingDatasetStatementService {
         }
         var externalMedia = TrainingDatasetDefinitionValidator.externalMedia(definition);
         if (externalMedia.isPresent()) {
+            var inline = mediaPublication().beginInlineMediaPublication(key, publicationIdentity, intent);
             requireNativeGeneratedReceipt(key, session, definition, compiled, publication.contexts(), checkOwner);
             var recipe = TrainingDatasetDefinitionValidator.externalMediaDerivation(definition);
             var derivedAuthority = recipe.flatMap(input -> advanceDerivedMediaInput(
@@ -1058,12 +1063,7 @@ public final class TrainingDatasetStatementService {
             requireSourceDeployment(version);
             validateRetainedSource(version);
             checkOwner.run();
-            if (derivedAuthority.isPresent()) {
-                return lifecycle.markSnapshotPublishedWithDerivedMedia(key, publicationIdentity, intent,
-                        proof, decision, derivedAuthority.orElseThrow(), clock.instant());
-            }
-            return lifecycle.markSnapshotPublishedWithExternalMedia(key, publicationIdentity, intent,
-                    proof, decision, clock.instant());
+            return inline.publish(proof, decision, derivedAuthority, clock.instant());
         }
         return lifecycle.markSnapshotPublished(key, publicationIdentity, intent, clock.instant());
     }
@@ -1086,7 +1086,8 @@ public final class TrainingDatasetStatementService {
                 CanonicalJsonMapper.readValueUnchecked(
                         candidate.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class)
                         .get("external_media_quality"));
-        var witness = lifecycle.beginPagedMediaAuthority(key, intent, mediaAuthoritySubject(subject), clock.instant());
+        var witness = mediaPublication().beginPagedMediaAuthority(
+                key, intent, mediaAuthoritySubject(subject), clock.instant());
         if (quality && witness.checkedPages() == witness.provedPages()) {
             var nextQuality = lifecycle.nextPagedQualityProof(key, intent, witness, clock.instant());
             if (nextQuality.isPresent()) {
@@ -1151,10 +1152,10 @@ public final class TrainingDatasetStatementService {
         if (recipe.isPresent()) {
             inspectDerivedMediaInput(key, session, definition.retentionUntil(), recipe.orElseThrow());
             requireOwner.run();
-            return lifecycle.markPagedDerivedSnapshotPublished(key, publication, intent, witness,
+            return mediaPublication().markPagedDerivedSnapshotPublished(key, publication, intent, witness,
                     sourceAuthority.orElse(null), clock.instant());
         }
-        return lifecycle.markPagedSnapshotPublished(key, publication, intent, witness, clock.instant());
+        return mediaPublication().markPagedSnapshotPublished(key, publication, intent, witness, clock.instant());
     }
 
     private static void requirePagedSourceAssociation(TrainingDatasetDefinitionValidator.Definition definition,
@@ -1292,7 +1293,7 @@ public final class TrainingDatasetStatementService {
             if (!witness.orElseThrow().complete()) {
                 throw invalid("Original derived media authority recheck is incomplete; retry the same PUBLISH");
             }
-            lifecycle.requirePublishedDerivedMediaAuthority(
+            mediaPublication().requirePublishedDerivedMediaAuthority(
                     target, mediaAuthoritySubject(session.userIdentity()), clock.instant());
         }
     }
@@ -1420,7 +1421,7 @@ public final class TrainingDatasetStatementService {
                 throw invalid("Original derived read Stage authority recheck is incomplete; retry the same read");
             }
             current.run();
-            lifecycle.requireCurrentPublishedDerivedMediaAuthority(key, caller.userIdentity(), witness,
+            mediaPublication().requireCurrentPublishedDerivedMediaAuthority(key, caller.userIdentity(), witness,
                     clock.instant());
             current.run();
             return Optional.of(witness);
@@ -1475,7 +1476,7 @@ public final class TrainingDatasetStatementService {
         var inputs = inspectDerivedMediaInput(target, session, outputHorizon, recipe);
         if (!inputs.paged()) return Optional.empty();
         requireOwner.run();
-        var witness = lifecycle.beginDerivedMediaAuthority(
+        var witness = mediaPublication().beginDerivedMediaAuthority(
                 target, intent, mediaAuthoritySubject(session.userIdentity()), clock.instant());
         if (witness.complete()) return Optional.of(witness);
         var cursor = witness.next();
@@ -1551,8 +1552,8 @@ public final class TrainingDatasetStatementService {
         if (known.isPresent()) {
             var logical = requireOwner(key, caller);
             requireOrdinaryPagedDerivation(key, caller, validator.validatePublic(logical.definitionJson(), false));
-            lifecycle.requireCurrentPublishedDerivedMediaAuthority(key, caller.userIdentity(), known.orElseThrow(),
-                    clock.instant());
+            mediaPublication().requireCurrentPublishedDerivedMediaAuthority(
+                    key, caller.userIdentity(), known.orElseThrow(), clock.instant());
         }
         var read = snapshotRead(key, caller, manifestSha256, false, false, deliveringData);
         requireUntransformedExternalMedia(read.relation().requireReadPermissions());
@@ -1569,8 +1570,8 @@ public final class TrainingDatasetStatementService {
                 TrainingDatasetDefinitionValidator.multiExternalMedia(definition), association,
                 read.validateOwner());
         if (known.isPresent()) {
-            lifecycle.requireCurrentPublishedDerivedMediaAuthority(key, caller.userIdentity(), known.orElseThrow(),
-                    clock.instant());
+            mediaPublication().requireCurrentPublishedDerivedMediaAuthority(
+                    key, caller.userIdentity(), known.orElseThrow(), clock.instant());
         }
         return new ExternalMediaAuthority(read.logical().definitionSha256(), through, declaration, paged,
                 association, owners, known.isPresent() ? known : read.derivedAuthority());
@@ -2000,7 +2001,7 @@ public final class TrainingDatasetStatementService {
         decision.requirePolicy(definition.get("external_media_quality"));
         var subject = caller.userIdentity();
         requireRead.run();
-        var checked = lifecycle.beginPublishedQualityAuthority(key, root, principal(caller),
+        var checked = mediaPublication().beginPublishedQualityAuthority(key, root, principal(caller),
                 mediaAuthoritySubject(subject), clock.instant());
         if (checked.checkedPages() < checked.provedPages()) {
             int ordinal = checked.checkedPages();
@@ -2017,11 +2018,17 @@ public final class TrainingDatasetStatementService {
             throw invalid("Original Dataset quality receipt is no longer available");
         }
         // Recheck original revision/subject as the last metadata operation. Mutation causes a reset, never a grant.
-        checked = lifecycle.beginPublishedQualityAuthority(key, root, principal(caller),
+        checked = mediaPublication().beginPublishedQualityAuthority(key, root, principal(caller),
                 mediaAuthoritySubject(subject), clock.instant());
         return new TrainingDatasetReadService.QualityAccess(
                 checked.checkedPages() == authority.paged().pageCount() ? stored : Optional.empty(),
                 checked.generation(), checked.checkedPages(), authority.paged().pageCount());
+    }
+
+    /** A live Stage observation alone cannot authorize a later transaction or a retained page. */
+    private TrainingDatasetLifecycleStore mediaPublication() {
+        requireExternalMediaRole().requirePublicationOrder(lifecycle);
+        return lifecycle;
     }
 
     private DatasetExternalMediaProofs requireExternalMediaRole() {
@@ -3321,8 +3328,8 @@ public final class TrainingDatasetStatementService {
         if (expected.isEmpty()) {
             requireDerivedReadAvailable(key, manifest, logical);
         } else {
-            lifecycle.requireCurrentPublishedDerivedMediaAuthority(key, caller.userIdentity(), expected.orElseThrow(),
-                    clock.instant());
+            mediaPublication().requireCurrentPublishedDerivedMediaAuthority(
+                    key, caller.userIdentity(), expected.orElseThrow(), clock.instant());
         }
     }
 

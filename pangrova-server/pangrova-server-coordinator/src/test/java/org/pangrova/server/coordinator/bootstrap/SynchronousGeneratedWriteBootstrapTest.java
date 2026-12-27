@@ -39,6 +39,6 @@ class SynchronousGeneratedWriteBootstrapTest {
             Optional<SynchronousGeneratedWritePolicy> policy) {
         return new QueryMaterializationFactory.Dependencies(config, null, null, null, null, null, null,
                 null, null, null, ModelAuthorityFixtures.models(), null, Optional.empty(),
-                new CoordinatorQueryReleasePolicies(policy, Optional.empty()));
+                new CoordinatorQueryReleasePolicies(policy, Optional.empty()), null);
     }
 }

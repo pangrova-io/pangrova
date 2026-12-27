@@ -4,6 +4,8 @@ import org.pangrova.persistence.security.postgresql.store.JdbcPolicyStoreBase;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
 
+import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
+import org.pangrova.security.api.authorization.AuthorizationPublication;
 import org.pangrova.security.api.authorization.ReadAuthorizationSubjectSource;
 import org.pangrova.security.api.policy.GroupRoleMapping;
 import org.pangrova.security.api.policy.PrivilegeGrant;
@@ -107,6 +109,11 @@ public final class JdbcRoleStore extends JdbcPolicyStoreBase implements RoleStor
 
     public JdbcRoleStore(DataSource dataSource) {
         super(dataSource);
+    }
+
+    @Override
+    public AuthorizationPublication authorizationPublication() {
+        return AuthorizationTransactionGate.order(dataSource);
     }
 
     /** Validates the catalog projections and database privileges without scanning any authority rows. */

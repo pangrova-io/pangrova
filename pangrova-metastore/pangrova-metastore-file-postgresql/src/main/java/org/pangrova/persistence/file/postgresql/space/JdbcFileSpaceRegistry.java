@@ -25,6 +25,7 @@ import org.pangrova.file.api.space.FileSpaceLayout;
 import org.pangrova.file.api.space.FileSpaceMutation;
 import org.pangrova.persistence.file.api.space.FileSpaceRegistry;
 import org.pangrova.file.api.enums.FileSpaceType;
+import org.pangrova.security.api.authorization.AuthorizationPublication;
 
 /** PostgreSQL authority for Volume and Stage namespace definitions. */
 public final class JdbcFileSpaceRegistry implements FileSpaceRegistry {
@@ -37,6 +38,11 @@ public final class JdbcFileSpaceRegistry implements FileSpaceRegistry {
 
     public JdbcFileSpaceRegistry(DataSource dataSource) {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource must not be null");
+    }
+
+    @Override
+    public AuthorizationPublication authorizationPublication() {
+        return AuthorizationTransactionGate.order(dataSource);
     }
 
     @Override

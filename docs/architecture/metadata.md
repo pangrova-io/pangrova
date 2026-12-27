@@ -778,11 +778,13 @@ method within the remaining caller deadline. It never resubmits the mutation.
 A matching receipt establishes the outcome. An unavailable or inconclusive
 lookup leaves the outcome unknown.
 
-In Coordinator Meta mode,
-`MetaFileSpaceRegistry` and `MetaStorageProfileRegistry` replace the JDBC
-Volume/Stage and storage-profile lookups used by SQL DDL tasks,
-`FileSpaceAccessService`, `FileSpaceFilesResource` and
-`StageImportCurrentAuthority`.
+At startup the Coordinator selects the FILE namespace, storage profiles and
+subject authority together. In Meta mode, SQL DDL, the Files API, Stage
+import and training Dataset export planning share `MetaFileSpaceRegistry`
+and `MetaStorageProfileRegistry`. Export planning resolves the current
+declared storage profile through this selection. External Stage media
+checks use the same subject authority and profile revisions. Failure or
+denial by Meta ends the check without a JDBC lookup.
 
 `SourceAuthorityService.ReadSourceCatalogAcl` additionally accepts an optional exact
 `SourceFileAclCheck` target (Volume/Stage/storage-profile privilege, object
@@ -810,6 +812,14 @@ checks. A nested lookup cannot replace that subject with a different tenant
 or a newer ACL. Descriptor issuance verifies the subject again before token
 signing and checks the lease and ACL expiry before returning. A subsequent
 request obtains a fresh observation.
+
+For training Datasets, PostgreSQL still owns publication and read leases.
+Publishing external Stage media requires the same authorization order
+for Stage access, profile changes, role and tenant changes, and Dataset
+publication. The Coordinator rejects inline or paged publication and
+reuse of a publication proof when these participants cannot share a
+transaction order. A current Meta check covers the selected member only.
+See the [Dataset authorization boundary](training-dataset-read-adr.md#large-original-external-media-declarations).
 
 Directory index and refresh, durable Stage import jobs, multipart `FILE`
 ingress, physical grants and receipts, retention and cleanup still need

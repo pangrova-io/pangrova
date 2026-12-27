@@ -1,5 +1,6 @@
 package org.pangrova.security.policy.authorization;
 
+import org.pangrova.security.api.authorization.AuthorizationPublication;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.api.authorization.ReadAuthorizationSubjectSource;
@@ -41,6 +42,13 @@ public final class DynamicRbacAccessControl implements AccessControl {
     private final RoleStore roleStore;
     private final TableReadPolicySource policySource;
     private final ReadAuthorizationSubjectSource readSubjects;
+
+    @Override
+    public AuthorizationPublication authorizationPublication() {
+        var order = grantStore.authorizationPublication();
+        order.requireSameOrder(roleStore.authorizationPublication());
+        return order;
+    }
 
     /** Creates the sole RBAC path with a mandatory role authority. */
     public DynamicRbacAccessControl(GrantStore grantStore, RoleStore roleStore,

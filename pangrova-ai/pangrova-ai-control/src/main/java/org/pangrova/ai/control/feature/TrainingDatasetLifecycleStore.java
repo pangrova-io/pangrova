@@ -18,6 +18,7 @@ import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.generation.api.publication.GenerationManifest;
+import org.pangrova.security.api.authorization.AuthorizationPublication;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 
 import java.time.Instant;
@@ -31,7 +32,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
 
 /** The independent durable Training Dataset lifecycle, not a second export engine. */
 @Internal
-public interface TrainingDatasetLifecycleStore {
+public interface TrainingDatasetLifecycleStore extends AuthorizationPublication.Participant {
     String ORDER_VERSION = "artifact-manifest-order-v1";
     int MAX_INDEX_PAGE_OBJECTS = 256;
 
@@ -699,16 +700,18 @@ public interface TrainingDatasetLifecycleStore {
         throw new UnsupportedOperationException("Derived media authority is unavailable");
     }
 
-    /** Publish bounded output only after every paged original input was checked at the same authorization epoch. */
-    default Version markSnapshotPublishedWithDerivedMedia(Key key, SnapshotPublication publication, Intent intent,
-            DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality,
-            DatasetDerivedMediaAuthority authority, Instant now) {
-        throw new UnsupportedOperationException("Derived media authority is unavailable");
-    }
+    /**
+     * Captures the current authorization revision before any inline Stage checks or physical proofs.
+     * The returned action holds no transaction or lock while the Coordinator performs external I/O.
+     */
+    InlineMediaPublication beginInlineMediaPublication(Key key, SnapshotPublication publication, Intent intent);
 
-    /** Freezes the trusted media proof root and existing SNAPSHOT publication in one original owner transaction. */
-    Version markSnapshotPublishedWithExternalMedia(Key key, SnapshotPublication publication, Intent intent,
-            DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality, Instant now);
+    /** Publishes the exact retained snapshot only if its original authorization revision still holds. */
+    @FunctionalInterface
+    interface InlineMediaPublication {
+        Version publish(DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality,
+                Optional<DatasetDerivedMediaAuthority> derivedAuthority, Instant now);
+    }
 
     /** Records one idempotent human review against the original retained media release. */
     DatasetExternalMediaAnnotation.Event appendExternalMediaAnnotation(Key key,

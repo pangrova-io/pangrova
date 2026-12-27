@@ -2,6 +2,7 @@ package org.pangrova.persistence.security.api.policy;
 
 import org.pangrova.common.api.annotation.Experimental;
 
+import org.pangrova.security.api.authorization.AuthorizationPublication;
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.policy.PrivilegeGrant;
 
@@ -13,7 +14,7 @@ import java.util.Set;
  * (in-memory, config-based) or persistent (JDBC-backed with dynamic GRANT/REVOKE support).
  */
 @Experimental
-public interface GrantStore {
+public interface GrantStore extends AuthorizationPublication.Participant {
 
     /**
      * Returns all grants currently stored. Implementations should return an unmodifiable snapshot.

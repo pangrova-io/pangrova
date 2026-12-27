@@ -1,5 +1,4 @@
 package org.pangrova.server.coordinator.bootstrap;
-import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
 import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
 import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
 import org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority;
@@ -127,26 +126,7 @@ final class QueryExecutionBootstrap {
     private org.pangrova.coordinator.materialization.MaterializationKernelFactory
             materializationKernels;
 
-    private org.pangrova.persistence.file.api.space.FileSpaceRegistry metaFileSpaceRegistry;
-    private org.pangrova.persistence.file.api.profile.StorageProfileRegistry metaStorageProfileRegistry;
-    private org.pangrova.file.api.authority.FileSpaceAuthority metaFileAuthority;
-
-    void configureMetaFileRegistry(
-            org.pangrova.persistence.file.api.space.FileSpaceRegistry spaces,
-            org.pangrova.persistence.file.api.profile.StorageProfileRegistry profiles) {
-        if (metaFileSpaceRegistry != null) {
-            throw new IllegalStateException("Meta FILE registry already configured");
-        }
-        metaFileSpaceRegistry = java.util.Objects.requireNonNull(spaces, "spaces");
-        metaStorageProfileRegistry = java.util.Objects.requireNonNull(profiles, "profiles");
-    }
-
-    void configureMetaFileAuthority(org.pangrova.file.api.authority.FileSpaceAuthority authority) {
-        if (metaFileAuthority != null) {
-            throw new IllegalStateException("Meta FILE authority already configured");
-        }
-        metaFileAuthority = java.util.Objects.requireNonNull(authority, "authority");
-    }
+    private final QueryFileServices fileServices;
 
     // This internal composition root binds the exact optional execution owners.
     @SuppressWarnings("checkstyle:ParameterNumber")
@@ -170,7 +150,8 @@ final class QueryExecutionBootstrap {
                          javax.sql.DataSource metadataDataSource,
                          org.pangrova.security.audit.AuditEventEmitter auditEmitter,
                          CurrentModelAuthority modelAuthority,
-                         org.pangrova.query.api.session.SqlSessionStore sqlSessions) {
+                         org.pangrova.query.api.session.SqlSessionStore sqlSessions,
+                         QueryFileServices fileServices) {
         this.config = config;
         this.tracingProvider = tracingProvider;
         this.accessControl = accessControl;
@@ -181,6 +162,7 @@ final class QueryExecutionBootstrap {
         this.shuffleOwnerResolver = shuffleOwnerResolver;
         this.metadataDataSource = metadataDataSource;
         this.sqlSessions = sqlSessions;
+        this.fileServices = fileServices;
         this.writeCommitTracker = writeCommitTracker;
         this.generatedValueMaterialization = generatedValueMaterialization;
         var catalogs = metadataBootstrap == null ? null : metadataBootstrap.catalogRegistry();
@@ -385,7 +367,7 @@ final class QueryExecutionBootstrap {
         registerOptionalMetadataTasks(indexing, ctas, queryDispatcherRef);
         registerBranchTasks(metadataFactory, catalog, accessControl);
         SecurityAdministrationBootstrap.register(metadataFactory, config, metadataDataSource);
-        registerStorageProfileTasks(metadataFactory, accessControl, metadataDataSource);
+        registerStorageProfileTasks(metadataFactory, accessControl);
         registerFileSpaceTasks(metadataFactory, accessControl, metadataDataSource, auditEmitter);
         if (moduleBootstrap != null && moduleBootstrap.getGovernanceContext() != null) {
             org.pangrova.server.coordinator.governance.CoordinatorQualityStatements.register(
@@ -664,13 +646,11 @@ final class QueryExecutionBootstrap {
 
     private void registerStorageProfileTasks(
             org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory factory,
-            AccessControl authorization, javax.sql.DataSource source) {
-        org.pangrova.persistence.file.api.profile.StorageProfileRegistry registry =
-                metaStorageProfileRegistry != null ? metaStorageProfileRegistry
-                        : source == null ? null : new JdbcStorageProfileRegistry(source);
-        if (registry == null) {
+            AccessControl authorization) {
+        if (fileServices == null) {
             return;
         }
+        var registry = fileServices.profiles();
         factory.registerTask(org.pangrova.parser.api.ast.statement.CreateStorageProfileStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.storage.CreateStorageProfileTask(registry));
         factory.registerTask(org.pangrova.parser.api.ast.statement.DropStorageProfileStatement.class,
@@ -684,15 +664,14 @@ final class QueryExecutionBootstrap {
             org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory factory,
             AccessControl authorization, javax.sql.DataSource source,
             org.pangrova.security.audit.AuditEventEmitter auditOutput) {
-        if (metaFileSpaceRegistry == null && source == null) {
+        if (fileServices == null) {
             return;
         }
-        var registry = metaFileSpaceRegistry != null ? metaFileSpaceRegistry
-                : new org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry(source);
+        var registry = fileServices.spaces();
         var audit = new org.pangrova.coordinator.query.audit.FileSpaceAuditEmitter(auditOutput::emit);
         org.pangrova.coordinator.query.execution.dispatch.task.file.VolumeTasks.register(
                 factory, registry, authorization, audit);
-        var access = fileSpaceAccessService(registry, authorization, source, auditOutput);
+        var access = fileSpaceAccessService(authorization, auditOutput);
         var client = access == null ? null
                 : org.pangrova.file.worker.WorkerFileClient
                         .create(config.internalAuthSecret());
@@ -711,17 +690,10 @@ final class QueryExecutionBootstrap {
     }
 
     private org.pangrova.file.access.FileSpaceAccessService fileSpaceAccessService(
-            org.pangrova.persistence.file.api.space.FileSpaceRegistry registry, AccessControl authorization,
-            javax.sql.DataSource source,
-            org.pangrova.security.audit.AuditEventEmitter auditOutput) {
-        if (authorization == null || (source == null && metaFileAuthority == null)
-                || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+            AccessControl authorization, org.pangrova.security.audit.AuditEventEmitter auditOutput) {
+        if (authorization == null || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
             return null;
         }
-        org.pangrova.file.api.authority.FileSpaceAuthority subjectAuthority = metaFileAuthority != null
-                ? metaFileAuthority
-                : new org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceAuthority(source,
-                        new org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore(source));
         var context = org.pangrova.file.access.FileSpaceAccessService.FileSpaceAccessContext
                 .of(System.getProperty("pangrova.files.managed-storage-profile", ""),
                         () -> workerManager == null ? java.util.List.of()
@@ -730,15 +702,9 @@ final class QueryExecutionBootstrap {
                                                 + worker.httpPort())
                                         .toList(),
                         new org.pangrova.file.access.FileGrantAudit(auditOutput::emit),
-                        config.internalAuthSecret(), subjectAuthority);
-        org.pangrova.file.api.profile.CurrentStorageProfile profiles = metaStorageProfileRegistry != null
-                ? metaStorageProfileRegistry
-                : source == null ? null : new JdbcStorageProfileRegistry(source);
-        if (profiles == null) {
-            return null;
-        }
-        return new org.pangrova.file.access.FileSpaceAccessService(registry,
-                profiles, authorization, context);
+                        config.internalAuthSecret(), fileServices.subjects());
+        return new org.pangrova.file.access.FileSpaceAccessService(fileServices.spaces(),
+                fileServices.profiles(), authorization, context);
     }
 
     Consumer<String> buildWriteCompleteCallback(MaintenanceScheduler ms) {

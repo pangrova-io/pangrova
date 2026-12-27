@@ -11,6 +11,7 @@ import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.persistence.file.api.profile.StorageProfileRegistry;
 import org.pangrova.file.api.profile.StorageProfileRevision;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.security.api.authorization.AuthorizationPublication;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -39,6 +40,11 @@ public final class JdbcStorageProfileRegistry implements StorageProfileRegistry 
 
     public JdbcStorageProfileRegistry(DataSource dataSource) {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource must not be null");
+    }
+
+    @Override
+    public AuthorizationPublication authorizationPublication() {
+        return AuthorizationTransactionGate.order(dataSource);
     }
 
     @Override

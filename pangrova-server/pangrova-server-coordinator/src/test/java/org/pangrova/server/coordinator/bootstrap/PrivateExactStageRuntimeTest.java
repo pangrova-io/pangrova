@@ -87,7 +87,8 @@ class PrivateExactStageRuntimeTest {
                 var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 50, 24, 1000));
                 var runtime = StageImportRuntime.createPrivateExact(new StageImportRuntime.Dependencies(db, catalog,
                         access, config, new WorkerManager(new InMemoryWorkerRegistry()), new AuditEventEmitter(e -> {}),
-                        new TenantResolver(new JdbcTenantStore(db)), owner), file, keys, new FileSecretProvider(directory))) {
+                        new TenantResolver(new JdbcTenantStore(db)), owner, QueryFileServices.select(null, db)),
+                        file, keys, new FileSecretProvider(directory))) {
             runtime.start(null, journal, null, remote);
             assertThat(runtime.publicResource()).isNull();
             assertThat(runtime.writeAdmission()).isNull();

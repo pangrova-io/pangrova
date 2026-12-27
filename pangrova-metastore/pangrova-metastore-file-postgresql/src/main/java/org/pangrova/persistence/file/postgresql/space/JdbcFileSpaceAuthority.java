@@ -4,6 +4,7 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.file.api.space.FileSpace;
 import org.pangrova.file.api.authority.FileSpaceAuthority;
+import org.pangrova.security.api.authorization.AuthorizationPublication;
 import org.pangrova.security.api.enums.TenantStatus;
 import org.pangrova.persistence.security.api.tenant.TenantStore;
 import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
@@ -25,6 +26,13 @@ public final class JdbcFileSpaceAuthority implements FileSpaceAuthority {
     public JdbcFileSpaceAuthority(DataSource source, TenantStore tenants) {
         this.source = Objects.requireNonNull(source, "source");
         this.tenants = Objects.requireNonNull(tenants, "tenants");
+    }
+
+    @Override
+    public AuthorizationPublication authorizationPublication() {
+        var order = AuthorizationTransactionGate.order(source);
+        order.requireSameOrder(tenants.authorizationPublication());
+        return order;
     }
 
     @Override
