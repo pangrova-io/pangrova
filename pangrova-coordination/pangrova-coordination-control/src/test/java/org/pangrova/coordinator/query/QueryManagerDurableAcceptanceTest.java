@@ -51,6 +51,7 @@ import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.lifecycle.QueryTerminalCleanup;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.query.runtime.QueryManagerContext;
+import org.pangrova.security.api.authentication.ForegroundAuthenticationProof;
 import org.pangrova.security.api.enums.TenantRole;
 import org.pangrova.security.api.enums.TenantStatus;
 import org.pangrova.security.api.tenant.ResolvedTenantContext;
@@ -66,6 +67,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class QueryManagerDurableAcceptanceTest {
     private static final String KEY_DIGEST = "a".repeat(64);
     private static final String FINGERPRINT = "b".repeat(64);
+    private static final String ORDINARY_SCOPE = "d".repeat(64);
     private static final String SESSION_SQL = "SET 'schema' = 'sales'";
     private static final SqlSessionState.Selection SELECTION =
             new SqlSessionState.Selection(new UUID(1, 2), 7);
@@ -417,7 +419,7 @@ class QueryManagerDurableAcceptanceTest {
         var second = manager(secondDispatcher, journal);
         var key = acceptance("alice", FINGERPRINT);
         var original = first.submitAuthenticatedQueryAsync("q-original", "SELECT 1",
-                session("q-original", "alice"), key).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                session("q-original", "alice"), key, Optional.empty()).toCompletableFuture().get(5, TimeUnit.SECONDS);
         var observed = new java.util.concurrent.CopyOnWriteArrayList<QueryManager.OrdinaryQueryRetry>();
         second.bindOrdinaryRetryObserver(replay -> {
             assertThat(second.getStateMachine("q-http-retry")).isNull();
@@ -427,7 +429,7 @@ class QueryManagerDurableAcceptanceTest {
                 .toCompletableFuture().get(5, TimeUnit.SECONDS)).isEqualTo(original);
         assertThat(observed).isEmpty();
         assertThat(second.submitAuthenticatedQueryAsync("q-http-retry", "SELECT 1",
-                session("q-http-retry", "alice"), key).toCompletableFuture().get(5, TimeUnit.SECONDS))
+                session("q-http-retry", "alice"), key, Optional.empty()).toCompletableFuture().get(5, TimeUnit.SECONDS))
                 .isEqualTo(original);
         assertThat(observed).hasSize(1);
         assertThat(observed.get(0).original().receipt()).isEqualTo(original);
@@ -438,11 +440,99 @@ class QueryManagerDurableAcceptanceTest {
 
         var atCapacity = manager(secondDispatcher, journal, new CountingAdmission(true));
         atCapacity.bindOrdinaryRetryObserver(observed::add);
-        assertThat(atCapacity.submitAuthenticatedQueryAsync("q-full", "SELECT 1", session("q-full", "alice"), key)
+        assertThat(atCapacity.submitAuthenticatedQueryAsync("q-full", "SELECT 1", session("q-full", "alice"),
+                key, Optional.empty())
                 .toCompletableFuture().get(5, TimeUnit.SECONDS)).isEqualTo(original);
         assertThat(observed).hasSize(2);
         assertThat(atCapacity.getStateMachine("q-full")).isNull();
         assertThat(secondDispatcher.calls).hasValue(0);
+    }
+
+    @Test
+    void authenticatedOrdinaryBindsTheResolvedTenantAndProofOnceForAdmissionAndRetry() throws Exception {
+        var journal = new SessionJournal(Projection.NONE);
+        var manager = sessionManager(journal);
+        var observed = new java.util.ArrayList<QueryManager.OrdinaryQueryRetry>();
+        manager.bindOrdinaryRetryObserver(observed::add);
+        var raw = acceptance("alice", FINGERPRINT);
+        var initial = session("unassigned", "alice");
+        var proof = new OrdinaryProof(initial.userIdentity());
+
+        var original = manager.submitAuthenticatedQueryAsync("q-first", "SELECT 1", initial, raw, Optional.of(proof))
+                .toCompletableFuture().get(5, TimeUnit.SECONDS);
+        assertThat(original.queryId()).isEqualTo("q-first");
+        assertThat(journal.proof.orElseThrow()).isSameAs(proof);
+        assertThat(journal.accepted.acceptance().requestFingerprint()).isEqualTo(ORDINARY_SCOPE);
+        assertThat(journal.prepared).containsExactly("q-first");
+        assertThat(secondDispatcher.started.await(5, TimeUnit.SECONDS)).isTrue();
+
+        var fresh = new OrdinaryProof(initial.userIdentity());
+        var replay = manager.submitAuthenticatedQueryAsync("q-retry", "SELECT 1", initial, raw, Optional.of(fresh))
+                .toCompletableFuture().get(5, TimeUnit.SECONDS);
+        assertThat(replay).isEqualTo(original);
+        assertThat(journal.proof.orElseThrow()).isSameAs(fresh);
+        assertThat(journal.prepared).containsExactly("q-first", "q-retry");
+        assertThat(journal.recoverableReads).isEqualTo(2);
+        assertThat(journal.ordinaryReads).isZero();
+        assertThat(observed).singleElement().satisfies(retry -> {
+            assertThat(retry.request().requestFingerprint()).isEqualTo(ORDINARY_SCOPE);
+            assertThat(retry.session().queryId()).isEqualTo(original.queryId());
+            assertThat(retry.session().tenantId()).isEqualTo("tenant");
+        });
+        assertThat(manager.getStateMachine("q-retry")).isNull();
+        assertThat(secondDispatcher.calls).hasValue(1);
+    }
+
+    @Test
+    void ordinaryQuotaReplayUsesThePreparedAuthorityAndScopedFingerprint() throws Exception {
+        var journal = new SessionJournal(Projection.REMOTE);
+        var manager = sessionManager(journal);
+        var observed = new java.util.ArrayList<QueryManager.OrdinaryQueryRetry>();
+        manager.bindOrdinaryRetryObserver(observed::add);
+        var replay = manager.submitAuthenticatedQueryAsync("q-full", "SELECT 1", session("q-full", "alice"),
+                acceptance("alice", FINGERPRINT), Optional.empty()).toCompletableFuture().get(5, TimeUnit.SECONDS);
+        assertThat(replay.queryId()).isEqualTo("q-remote");
+        assertThat(journal.prepared).containsExactly("q-full");
+        assertThat(journal.ordinaryReads).isOne();
+        assertThat(journal.localReads).isZero();
+        assertThat(journal.recoverableReads).isZero();
+        assertThat(observed).singleElement().satisfies(retry ->
+                assertThat(retry.request().requestFingerprint()).isEqualTo(ORDINARY_SCOPE));
+        assertThat(manager.getStateMachine("q-full")).isNull();
+        assertThat(secondDispatcher.calls).hasValue(0);
+    }
+
+    @Test
+    void ordinaryQuotaDenialCannotUseALocalProjectionOrAnImplicitKey() {
+        var journal = new SessionJournal(Projection.STALE_LOCAL);
+        var manager = sessionManager(journal);
+        for (boolean explicit : List.of(true, false)) {
+            String queryId = "q-denied-" + explicit;
+            var request = new QueryAcceptanceRequest("alice", KEY_DIGEST, FINGERPRINT, null, explicit);
+            assertThatThrownBy(() -> manager.submitAuthenticatedQueryAsync(queryId, "SELECT 1",
+                    session(queryId, "alice"), request, Optional.empty()))
+                    .isInstanceOf(TenantQuotaExceededException.class);
+            assertThat(manager.getStateMachine(queryId)).isNull();
+        }
+        assertThat(journal.prepared).containsExactly("q-denied-true", "q-denied-false");
+        assertThat(journal.ordinaryReads).isOne();
+        assertThat(journal.localReads).isZero();
+        assertThat(secondDispatcher.calls).hasValue(0);
+    }
+
+    @Test
+    void ordinaryQuotaReplayRejectsAReceiptFromAnotherScopeOrPrincipal() {
+        for (var projection : List.of(Projection.UNSCOPED, Projection.FOREIGN)) {
+            var journal = new SessionJournal(projection);
+            var manager = sessionManager(journal);
+            assertThatThrownBy(() -> manager.submitAuthenticatedQueryAsync("q-denied", "SELECT 1",
+                    session("q-denied", "alice"), acceptance("alice", FINGERPRINT), Optional.empty()))
+                    .isInstanceOf(IdempotencyConflictException.class);
+            assertThat(journal.ordinaryReads).isOne();
+            assertThat(journal.localReads).isZero();
+            assertThat(manager.getStateMachine("q-denied")).isNull();
+            assertThat(secondDispatcher.calls).hasValue(0);
+        }
     }
 
     @Test
@@ -509,6 +599,7 @@ class QueryManagerDurableAcceptanceTest {
 
         assertThat(accepted.queryId()).isEqualTo("q-session");
         assertThat(journal.sessionStatements).containsExactly(SESSION_SQL);
+        assertThat(journal.prepared).isEmpty();
         assertThat(journal.stateSql).isEqualTo("SET [redacted]");
         assertThat(journal.accepted.sql()).isEqualTo("SET [redacted]");
         assertThat(journal.accepted.sessionJson()).doesNotContain("sales");
@@ -520,11 +611,12 @@ class QueryManagerDurableAcceptanceTest {
         var journal = new SessionJournal(Projection.NONE);
         var manager = sessionManager(journal);
         var accepted = manager.submitAuthenticatedQueryAsync("q-ordinary", SESSION_SQL,
-                session("q-ordinary", "alice"), acceptance("alice", FINGERPRINT))
+                session("q-ordinary", "alice"), acceptance("alice", FINGERPRINT), Optional.empty())
                 .toCompletableFuture().get(5, TimeUnit.SECONDS);
 
         assertThat(accepted.queryId()).isEqualTo("q-ordinary");
         assertThat(journal.sessionStatements).isEmpty();
+        assertThat(journal.recoverableReads).isZero();
         assertThat(journal.authorityReads).isZero();
         assertThat(journal.stateSql).isEqualTo("SET [redacted]");
         assertThat(journal.accepted.sql()).isEqualTo("SET [redacted]");
@@ -629,8 +721,14 @@ class QueryManagerDurableAcceptanceTest {
                 java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
-    /** The quota cases make the local projection and session authority disagree after the first lookup. */
-    private enum Projection { NONE, REMOTE, STALE_LOCAL }
+    /** Quota denial must check the selected authority even when a local projection disagrees. */
+    private enum Projection { NONE, REMOTE, STALE_LOCAL, UNSCOPED, FOREIGN }
+
+    private record OrdinaryProof(UserIdentity identity) implements ForegroundAuthenticationProof {
+        @Override public void bindRequest(ForegroundQueryRequest request) { throw new AssertionError(); }
+        @Override public void bindAdmission(ForegroundQueryAdmission admission) { throw new AssertionError(); }
+        @Override public void bindSessionRequest(ForegroundSqlSessionRequest request) { throw new AssertionError(); }
+    }
 
     private static final class SessionJournal implements QueryJournalLifecyclePort {
         private final QueryJournalLifecycle local = new QueryJournalLifecycle(new InMemoryQueryStateJournal());
@@ -641,6 +739,55 @@ class QueryManagerDurableAcceptanceTest {
         private String stateSql;
         private int authorityReads;
         private int localReads;
+
+        private final List<String> prepared = new java.util.ArrayList<>();
+        private Optional<ForegroundAuthenticationProof> proof = Optional.empty();
+        private int ordinaryReads;
+        private int recoverableReads;
+
+        @Override
+        public OrdinaryAdmission prepareOrdinary(QuerySession session, QueryAcceptanceRequest request,
+                Optional<ForegroundAuthenticationProof> foreground, boolean recoverable) {
+            assertThat(session.tenantId()).isEqualTo("tenant");
+            assertThat(session.sqlSessionAdmission()).isEmpty();
+            assertThat(request.requestFingerprint()).isEqualTo(FINGERPRINT);
+            prepared.add(session.queryId());
+            proof = foreground;
+            var scoped = new QueryAcceptanceRequest(request.principal(), request.idempotencyKeyDigest(),
+                    ORDINARY_SCOPE, request.ownerEndpoint(), request.explicitKey());
+            original = scoped;
+            var selected = QueryJournalLifecyclePort.super.prepareOrdinary(session, scoped, foreground, recoverable);
+            return new OrdinaryAdmission() {
+                @Override public QueryAcceptanceRequest request() { return selected.request(); }
+
+                @Override public Optional<QueryAcceptance> retained() {
+                    ordinaryReads++;
+                    return switch (projection) {
+                        case REMOTE -> receipt("q-remote");
+                        case UNSCOPED -> Optional.of(QueryAcceptance.pending(
+                                request, "q-unscoped", QueryAcceptance.DEFAULT_RETENTION_MS));
+                        case FOREIGN -> Optional.of(QueryAcceptance.pending(
+                                acceptance("bob", ORDINARY_SCOPE), "q-foreign", QueryAcceptance.DEFAULT_RETENTION_MS));
+                        case STALE_LOCAL, NONE -> Optional.empty();
+                    };
+                }
+
+                @Override public QueryAcceptanceAdmission accept(QueryStateMachine state, ExecutionAnchor anchor,
+                        long retentionMs) {
+                    assertThat(state.getTenantId()).isEqualTo(session.tenantId());
+                    assertThat(state.journalGrant()).isEqualTo(anchor);
+                    return selected.accept(state, anchor, retentionMs);
+                }
+            };
+        }
+
+        @Override
+        public QueryAcceptanceAdmission acceptRecoverableRead(String queryId, String sql, QuerySession session,
+                QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs, ExecutionAnchor anchor) {
+            recoverableReads++;
+            return QueryJournalLifecyclePort.super.acceptRecoverableRead(queryId, sql, session, state, request,
+                    retentionMs, anchor);
+        }
 
         private SessionJournal(Projection projection) {
             this.projection = projection;
@@ -695,7 +842,7 @@ class QueryManagerDurableAcceptanceTest {
             }
             stateSql = state.getSql();
             var result = local.accept(queryId, sql, session, state, request, retentionMs, anchor);
-            accepted = local.latestQueryEvent(queryId).orElseThrow();
+            if (result.newExecution()) accepted = local.latestQueryEvent(queryId).orElseThrow();
             return result;
         }
 

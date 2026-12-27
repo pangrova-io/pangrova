@@ -486,8 +486,25 @@ signed limit apply. The tenant limit is a required four-byte field of
 the canonical tenant record. Regenerate the signed bootstrap roster,
 scope policy and recovery evidence before provisioning this format.
 
-The query journal accepts an original session admission only under a
-grant for the same tenant. A lease yield or expiry keeps the reservation.
+The source issuer freezes one authenticated request per query ID.
+The origin explicitly selects an ordinary request or a session revision.
+An ordinary request carries no session properties and expires at its
+original freeze deadline. A selected session keeps its original expiry.
+Both use the same operation key so a retry cannot change the origin.
+The scope digest binds the tenant and raw fingerprint. For sessions
+it also binds the UUID and revision. Only a selected session can supply
+session assignment evidence. A reader checks the origin and the matching
+presence of the session fields before accepting the observation.
+It also selects the freeze receipt and admission on the same read
+view. Their revisions must match. The receipt binds the exact operation,
+issuer, intent and original deadline. A status deadline cannot replace
+the original deadline. An imported admission without the corresponding
+receipt cannot establish a new foreground authorization.
+
+For the initial journal event, reservation, start, verification and commit
+each read the admission and its original freeze receipt from one view.
+The receipt must identify the same revision, admission digest and time
+interval. The execution grant must belong to the same tenant. A lease yield or expiry keeps the reservation.
 An ownership observation can report readiness to retire. The mutation
 checks the current owner, token, version, coordinator work, read windows,
 task windows and journal again in the selected generation. Unfinished

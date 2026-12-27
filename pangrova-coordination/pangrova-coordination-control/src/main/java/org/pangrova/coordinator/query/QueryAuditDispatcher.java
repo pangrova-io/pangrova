@@ -93,7 +93,7 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
         String principal = session.userIdentity() == null ? "anonymous" : session.userIdentity().principal();
         QueryLineageFact fact = prepareSubmittedLineage(queryId, sql, session, state);
         if (fact != null) {
-            if (journalCommitsLineage && state.hasJournalOwnership() && !state.hasSessionJournal()) {
+            if (journalCommitsLineage && state.hasJournalOwnership() && !state.hasJournalPublisher()) {
                 lineageEmitter.committedFactAvailable();
             } else {
                 lineageEmitter.record(fact);
@@ -180,7 +180,7 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
         QueryLineageMetadata lineage = terminalLineage(queryId, state);
         // Cleanup already published both facts for unjournaled work. The durable journal publishes owned facts.
         if (fact != null && state.hasJournalOwnership()) {
-            if (journalCommitsLineage && !state.hasSessionJournal()) {
+            if (journalCommitsLineage && !state.hasJournalPublisher()) {
                 lineageEmitter.committedFactAvailable();
             } else {
                 lineageEmitter.record(fact);

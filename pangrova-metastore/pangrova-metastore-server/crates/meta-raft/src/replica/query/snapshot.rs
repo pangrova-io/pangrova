@@ -16,7 +16,7 @@ use meta_protocol::{
     },
     source::input::FrameTransferPhase,
     source::publication::DdlExecutionOwner,
-    source::session::{self, OriginalQueryAdmission},
+    source::query::{self, OriginalQueryAdmission},
     state::{self, ReceiptBudget},
     storage::PersistedLogId,
 };
@@ -51,14 +51,6 @@ fn prior(revision: u64, applied: PersistedLogId) -> io::Result<()> {
         return Err(err("journal row outside applied boundary"));
     }
     Ok(())
-}
-fn millis(v: meta_protocol::command::InstantValue) -> io::Result<u64> {
-    v.validate().map_err(err)?;
-    u64::try_from(v.epoch_second)
-        .ok()
-        .and_then(|s| s.checked_mul(1000))
-        .and_then(|s| s.checked_add(u64::from(v.nano / 1_000_000)))
-        .ok_or_else(|| err("journal original timestamp overflow"))
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct QueryJournalReservedReceipts {
@@ -456,15 +448,10 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
         Ok(())
     }
     fn require_original(&mut self, record: &QueryJournalRecord, revision: u64) -> io::Result<()> {
-        let (owner, subject, admission_sha, fingerprint, accepted_ms, reserved) = match record {
-            QueryJournalRecord::Pending(v) => (
-                &v.draft.owner,
-                &v.draft.subject,
-                v.draft.sql_admission_sha256,
-                v.draft.request_fingerprint,
-                v.draft.timestamp_ms,
-                v.transfer.reserved_at,
-            ),
+        let (owner, subject, reserved) = match record {
+            QueryJournalRecord::Pending(v) => {
+                (&v.draft.owner, &v.draft.subject, v.transfer.reserved_at)
+            }
             QueryJournalRecord::Accepted {
                 value,
                 accepted_transfer,
@@ -472,9 +459,6 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
             } => (
                 &value.original_owner,
                 &value.subject,
-                value.sql_admission_sha256,
-                value.request_fingerprint,
-                value.accepted.timestamp_ms,
                 accepted_transfer.reserved_at,
             ),
         };
@@ -489,8 +473,7 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
         {
             return Err(err("journal and tenant execution grant disagree"));
         }
-        let key =
-            session::sql_query_admission_key(self.g, record.query_id().as_bytes()).map_err(err)?;
+        let key = query::admission_key(self.g, record.query_id().as_bytes()).map_err(err)?;
         let (ar, original) =
             OriginalQueryAdmission::decode(&self.need(Family::State, &key)?).map_err(err)?;
         prior(ar, self.applied)?;
@@ -498,15 +481,10 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
             || owner.coordinator_enrollment_revision >= reserved.index
             || !reserved.at_or_before(self.applied)
             || ar > revision
-            || original.owner != *subject
-            || original.query_operation_id != record.query_id().as_bytes()
-            || original.commitment().map_err(err)? != admission_sha
-            || original.scoped_request_fingerprint != fingerprint
-            || accepted_ms < millis(original.admitted_at)?
-            || accepted_ms > millis(original.expires_at)?
         {
             return Err(err("journal historical original query admission mismatch"));
         }
+        record.require_original_admission(&original).map_err(err)?;
         let owner_at = |s: &mut Self, cut: Option<PersistedLogId>, revision: u64| {
             s.original_actor(
                 owner.coordinator_certificate_sha256,

@@ -504,28 +504,33 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 }
             },
             SourceRelativeValue::Admission(a) => {
-                let SqlSessionCell::Head(h) =
-                    self.session(sql::sql_head_key(self.generation, a.session_id).map_err(err)?)?
-                else {
-                    return Err(err("query admission missing session head"));
-                };
-                self.session(
-                    sql::sql_revision_key(self.generation, a.session_id, a.session_revision)
-                        .map_err(err)?,
-                )?;
-                if h.owner != a.owner
-                    || a.session_revision > h.current_revision
-                    || a.admitted_at < h.opened_at
-                    || a.expires_at > h.expires_at
-                    || h.closed_at.is_some_and(|closed| closed < a.admitted_at)
+                if let meta_protocol::source::query::QueryOrigin::Session { id, revision } =
+                    a.origin
                 {
-                    return Err(err("query admission original selected session mismatch"));
+                    let SqlSessionCell::Head(h) =
+                        self.session(sql::sql_head_key(self.generation, id).map_err(err)?)?
+                    else {
+                        return Err(err("query admission missing session head"));
+                    };
+                    self.session(
+                        sql::sql_revision_key(self.generation, id, revision).map_err(err)?,
+                    )?;
+                    if h.owner != a.owner
+                        || revision > h.current_revision
+                        || a.admitted_at < h.opened_at
+                        || a.expires_at > h.expires_at
+                        || h.closed_at.is_some_and(|closed| closed < a.admitted_at)
+                    {
+                        return Err(err("query admission original selected session mismatch"));
+                    }
                 }
             }
             SourceRelativeValue::Subject(s) => {
-                let admission_key =
-                    sql::sql_query_admission_key(self.generation, &s.query_operation_id)
-                        .map_err(err)?;
+                let admission_key = meta_protocol::source::query::admission_key(
+                    self.generation,
+                    &s.query_operation_id,
+                )
+                .map_err(err)?;
                 let admission_raw = self.raw(&admission_key)?;
                 let admission = source::validate_source_relative_record(
                     false,
@@ -749,8 +754,11 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     return Err(err("managed format journal revision/head mismatch"));
                 }
                 let SourceRelativeValue::Admission(a) = self.related(
-                    sql::sql_query_admission_key(self.generation, w.owner.execution_id.as_bytes())
-                        .map_err(err)?,
+                    meta_protocol::source::query::admission_key(
+                        self.generation,
+                        w.owner.execution_id.as_bytes(),
+                    )
+                    .map_err(err)?,
                 )?
                 else {
                     return Err(err(
@@ -979,8 +987,11 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     return Err(err("original task plan differs from selected source"));
                 }
                 let SourceRelativeValue::Admission(admission) = self.related(
-                    sql::sql_query_admission_key(self.generation, plan.execution.as_bytes())
-                        .map_err(err)?,
+                    meta_protocol::source::query::admission_key(
+                        self.generation,
+                        plan.execution.as_bytes(),
+                    )
+                    .map_err(err)?,
                 )?
                 else {
                     return Err(err("original task plan lacks source query admission"));
@@ -1118,8 +1129,11 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     return Err(err("original task frame differs from source history"));
                 }
                 let SourceRelativeValue::Admission(admission) = self.related(
-                    sql::sql_query_admission_key(self.generation, frame.owner.execution.as_bytes())
-                        .map_err(err)?,
+                    meta_protocol::source::query::admission_key(
+                        self.generation,
+                        frame.owner.execution.as_bytes(),
+                    )
+                    .map_err(err)?,
                 )?
                 else {
                     return Err(err("original task frame lacks source query admission"));

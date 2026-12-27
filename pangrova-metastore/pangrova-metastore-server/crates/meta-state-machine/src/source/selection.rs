@@ -694,8 +694,9 @@ impl<'a, 'b> Selected<'a, 'b> {
         &mut self,
         query: &[u8],
     ) -> io::Result<Option<(u64, OriginalQueryAdmission)>> {
-        let Some(raw) =
-            self.get(sql::sql_query_admission_key(self.generation, query).map_err(err)?)?
+        let Some(raw) = self.get(
+            meta_protocol::source::query::admission_key(self.generation, query).map_err(err)?,
+        )?
         else {
             return Ok(None);
         };

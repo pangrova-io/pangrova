@@ -3,6 +3,7 @@ use super::codec::{decode, digest, failure, wire_properties};
 use super::SourceAuthorityService;
 use crate::codec::{invalid, required, route, time, wire_route, wire_time};
 use meta_protocol::rpc as wire;
+use meta_protocol::source::query::QueryOrigin;
 use meta_protocol::source::session::SqlProperty;
 use meta_raft::replica::ReadDeadline;
 use meta_raft::replica::ReadFailure;
@@ -32,7 +33,16 @@ pub(super) async fn read_admission(
             .commitment()
             .map_err(|_| ReadFailure::Unavailable)?
             .to_vec();
+        let (origin, session_id, session_revision) = match a.origin {
+            QueryOrigin::Session { id, revision } => (
+                wire::SourceQueryOrigin::Session,
+                id.to_vec(),
+                Some(revision),
+            ),
+            QueryOrigin::Ordinary => (wire::SourceQueryOrigin::Ordinary, Vec::new(), None),
+        };
         let result = R::Observation(wire::SourceQueryAdmissionObservation {
+            origin: origin as i32,
             route: Some(wire_route(v.route)),
             applied: Some(crate::codec::wire_log(v.applied)),
             observed_at: Some(wire_time(v.observed)),
@@ -40,8 +50,8 @@ pub(super) async fn read_admission(
             tenant: a.owner.tenant,
             principal: a.owner.principal,
             query_operation_id: a.query_operation_id,
-            session_id: a.session_id.to_vec(),
-            session_revision: Some(a.session_revision),
+            session_id,
+            session_revision,
             admitted_at: Some(wire_time(a.admitted_at)),
             expires_at: Some(wire_time(a.expires_at)),
             raw_request_fingerprint: a.raw_request_fingerprint.to_vec(),

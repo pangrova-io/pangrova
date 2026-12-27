@@ -311,8 +311,17 @@ The protocol is canonical and must be
 `grpc` or `grpc+tls`. Consume a readable `RUNNING`
 or `FINISHING` stream before waiting for `FINISHED`; bounded output can require an
 active reader to finish. The `session_properties` field is optional and defaults
-to an empty map. For each authenticated submission, the
-Coordinator atomically records the principal, journal key digest, canonical request
+to an empty map.
+
+In Meta mode, both ordinary and session submissions use a tenant-scoped
+request fingerprint. An ordinary submission requires authentication by
+the configured issuer. The Coordinator commits the initial event to
+MetaServer after verifying its immutable object version. It publishes a
+distinct terminal event under the same execution grant. Selecting a
+session or changing its revision changes the request identity. An
+ordinary request cannot issue a session assignment.
+
+With a PostgreSQL query journal the Coordinator atomically records the principal, journal key digest, canonical request
 fingerprint, lineage, and a deterministic `QUEUED`/`PENDING` acceptance receipt in
 the initial journal row. A normal new acceptance performs one journal INSERT and no
 readback. A request without `Idempotency-Key` creates a fresh query identity.
@@ -336,7 +345,8 @@ recovery. Use its table and branch to set the corresponding
 `branch.routing.<catalog>.<schema>.<table>` session property on later requests.
 A null branch clears the property.
 
-Acceptance facts remain until ten minutes after the later of acceptance or terminal
+With the PostgreSQL journal, acceptance facts remain until ten minutes
+after the later of acceptance or terminal
 completion. Once that window elapses, a new candidate may reuse the key with either
 an identical or a different request, even before the periodic sweep removes its old
 terminal acceptance. Active queries never expire. Conflict and uncertain-commit paths read the authoritative row and
@@ -676,7 +686,7 @@ For queries returning large result sets, the REST API returns a `result_endpoint
 The Java SDK uses `beginQuery(sql, sessionProperties)` for a query execution
 handle. The submit receipt contains `owner_endpoint` with `coordinator_id`,
 `incarnation`, `host`, and the bound HTTP `port`. An idempotent replay returns
-the original receipt and owner. For a selected Meta SQL session, the
+the original receipt and owner. For a Meta foreground query, the
 Coordinator can return an owner address only while the original process
 can prove its current registration. A different process returns an
 unavailable result. Retain the original key and query ID. A new key

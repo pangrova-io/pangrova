@@ -27,9 +27,12 @@ import org.pangrova.metastore.client.SourceCatalogIntentCodec.ProviderActor;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.Start;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.FreezeQuery;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Issuer;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec.Ordinary;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Owner;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Property;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.PropertyName;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec.Session;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CatalogConfigTransferObservation;
 import org.pangrova.protocol.meta.v1.CatalogConfigTransferReadPurpose;
@@ -62,6 +65,7 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
 import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
 import org.pangrova.protocol.meta.v1.SourceQueryAdmissionObservation;
+import org.pangrova.protocol.meta.v1.SourceQueryOrigin;
 import org.pangrova.protocol.meta.v1.SourceQueryFrozenOutcome;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
@@ -80,6 +84,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -102,8 +107,10 @@ final class SourceSelectedReadsTlsTest {
             CatalogConfigTransferReadPurpose.CATALOG_CONFIG_TRANSFER_READ_PURPOSE_ORIGINAL_STARTED_CUSTODY;
     private static final Issuer ISSUER = new Issuer(new Owner("tenant", "writer"), "13".repeat(32), 1);
     private static final UUID SESSION = UUID.fromString("01010101-0101-0101-0101-010101010101");
-    private static final FreezeQuery QUERY = new FreezeQuery(ISSUER, "create-catalog", SESSION, 0, "08".repeat(32),
-            List.of(new Property(PropertyName.CATALOG, "lake")));
+    private static final FreezeQuery QUERY = new FreezeQuery(ISSUER, "create-catalog", new Session(SESSION, 0),
+            "08".repeat(32), List.of(new Property(PropertyName.CATALOG, "lake")));
+    private static final FreezeQuery ORDINARY = new FreezeQuery(ISSUER, "select", new Ordinary(),
+            "09".repeat(32), List.of());
 
     /** Actual mTLS transport and original selected observation codec, not an independent real Rust root ledger. */
     @Test
@@ -184,6 +191,81 @@ final class SourceSelectedReadsTlsTest {
                     () -> client.freeze(QUERY, live, workflow(live))).getStatus().getCode());
             assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
                     () -> client.readAdmission(QUERY, live, live, workflow(live))).getStatus().getCode());
+        }
+    }
+
+    @Test
+    void ordinaryAdmissionAndReadBindOriginalDeadlineAndCannotIssueSessionSubject() throws Exception {
+        try (var f = new Fixture()) {
+            var service = f.service;
+            service.selectedQuery = ORDINARY;
+            var client = f.client.sourceIssuerAuthority(ROUTE);
+            Instant original = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(30));
+            Instant status = original.plusSeconds(5);
+            var workflow = workflow(original);
+            var frozen = assertInstanceOf(SourceIssuerAuthorityClient.VerifiedAdmission.class,
+                    client.freeze(ORDINARY, original, workflow));
+            assertEquals(original, frozen.admission().expiresAt());
+            assertEquals(ORDINARY, frozen.admission().original());
+            var encoded = SourceIssuerIntentCodec.freeze(ORDINARY, original);
+            assertEquals(encoded.operationId(), service.lastFreeze.getOperationId());
+            assertEquals(encoded.intentSha256(), service.lastFreeze.getIntentSha256());
+            IntentEnvelopeAssertions.assertEnvelope(service.lastFreeze.getFreezeQuery(), encoded.discriminator(),
+                    encoded.canonicalOriginalBody(), encoded.intentSha256());
+            var read = assertInstanceOf(SourceIssuerAuthorityClient.VerifiedAdmission.class,
+                    client.readAdmission(ORDINARY, original, status, workflow(status)));
+            assertEquals(frozen.admission(), read.admission());
+            assertEquals(service.lastFreeze, service.lastRead.getOriginal());
+            assertEquals(at(status), service.lastRead.getStatusDeadline());
+            assertThrows(IllegalArgumentException.class, () -> client.issueSubject(ISSUER, frozen,
+                    frozen.admission().admittedAt(), original, SUBJECT, original, workflow));
+            assertEquals(1, service.freezeWrites);
+            assertEquals(0, service.subjectWrites);
+            // Even a self-consistent commitment to a different expiry must fail.
+            for (int offset : List.of(-1, 1)) {
+                service.ordinaryExpiryOffsetNanos = offset;
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> client.freeze(ORDINARY, original, workflow(original))).getStatus().getCode());
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> client.readAdmission(ORDINARY, original, status, workflow(status)))
+                        .getStatus().getCode());
+            }
+        }
+    }
+
+    @Test
+    void observationsMustDeclareOneExactOriginWithoutInferringFromOptionalFields() throws Exception {
+        try (var f = new Fixture()) {
+            rejectChanges(f, QUERY, List.of(
+                    value -> value.clearOrigin(),
+                    value -> value.setOriginValue(255),
+                    value -> value.setOrigin(SourceQueryOrigin.SOURCE_QUERY_ORIGIN_ORDINARY),
+                    value -> value.clearSessionId(),
+                    value -> value.clearSessionRevision(),
+                    value -> value.setSessionRevision(1),
+                    value -> value.setSessionId(ByteString.copyFrom(new byte[16]))));
+            rejectChanges(f, ORDINARY, List.of(
+                    value -> value.clearOrigin(),
+                    value -> value.setOriginValue(255),
+                    value -> value.setOrigin(SourceQueryOrigin.SOURCE_QUERY_ORIGIN_SESSION),
+                    value -> value.setSessionId(SourceIssuerIntentCodec.sessionId(SESSION)),
+                    value -> value.setSessionRevision(0),
+                    value -> value.setScopedRequestFingerprint(bytes(SourceIssuerIntentCodec.scopedRequestCommitment(
+                            ISSUER.owner(), new Session(SESSION, 0), ORDINARY.rawRequestSha256()))),
+                    value -> value.setEffectivePropertiesSha256(bytes(SourceIssuerIntentCodec.propertiesCommitment(
+                            QUERY.effectiveProperties())))));
+        }
+    }
+
+    private static void rejectChanges(Fixture fixture, FreezeQuery query,
+            List<Consumer<SourceQueryAdmissionObservation.Builder>> changes) {
+        var client = fixture.client.sourceIssuerAuthority(ROUTE);
+        var deadline = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(30));
+        fixture.service.selectedQuery = query;
+        for (var alter : changes) {
+            fixture.service.alterObservation = alter;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.readAdmission(query, deadline, deadline, workflow(deadline))).getStatus().getCode());
         }
     }
 
@@ -545,7 +627,11 @@ final class SourceSelectedReadsTlsTest {
         volatile int mode;
         volatile int subjectMode, subjectWrites, subjectReads;
         volatile String subjectExpected;
-        volatile SourceAuthorityMutationRequest lastSubject;
+        volatile SourceAuthorityMutationRequest lastSubject, lastFreeze;
+        volatile FreezeQuery selectedQuery = QUERY;
+        volatile ReadSourceQueryAdmissionRequest lastRead;
+        volatile int freezeWrites, ordinaryExpiryOffsetNanos;
+        volatile Consumer<SourceQueryAdmissionObservation.Builder> alterObservation = value -> {};
         volatile ReadSourceCatalogAclRequest lastCatalogAcl;
 
         @Override
@@ -689,7 +775,11 @@ final class SourceSelectedReadsTlsTest {
 
         final Instant admitted = Instant.now().minusSeconds(1);
         final Instant expires = admitted.plusSeconds(60);
-        final String admission = SourceIssuerIntentCodec.admissionCommitment(QUERY, admitted, expires);
+        private Instant admissionExpiry(SourceAuthorityMutationRequest original) {
+            return selectedQuery.origin() instanceof Ordinary
+                    ? MetaWireCodec.decodeInstant(original.getAbsoluteDeadline()).plusNanos(ordinaryExpiryOffsetNanos)
+                    : expires;
+        }
 
         @Override
         public void readSourceSqlSession(ReadSourceSqlSessionRequest request,
@@ -804,11 +894,13 @@ final class SourceSelectedReadsTlsTest {
                 out.onCompleted();
                 return;
             }
+            lastFreeze = request;
+            freezeWrites++;
             Instant start = mode == 6 ? admitted.minusSeconds(1) : mode == 7 ? admitted.plusSeconds(30)
                     : mode == 8 ? admitted.minusSeconds(60) : admitted;
-            Instant end = mode == 8 ? admitted.minusSeconds(30) : expires;
-            String sha = mode == 7 || mode == 8 ? SourceIssuerIntentCodec.admissionCommitment(QUERY, start, end)
-                    : admission;
+            Instant end = mode == 8 ? admitted.minusSeconds(30) : admissionExpiry(request);
+            String sha = SourceIssuerIntentCodec.admissionCommitment(selectedQuery,
+                    mode == 6 ? admitted : start, end);
             var receipt = SourceAuthorityMutationReceipt.newBuilder().setOperationId(request.getOperationId())
                     .setIntentSha256(request.getIntentSha256()).setOriginalDeadline(request.getAbsoluteDeadline())
                     .setAppliedRevision(7).setQueryFrozen(SourceQueryFrozenOutcome.newBuilder()
@@ -822,17 +914,28 @@ final class SourceSelectedReadsTlsTest {
         @Override
         public void readSourceQueryAdmission(ReadSourceQueryAdmissionRequest request,
                 StreamObserver<ReadSourceQueryAdmissionResponse> out) {
+            lastRead = request;
             var original = request.getOriginal();
+            var query = selectedQuery;
+            var expiry = admissionExpiry(original);
             var value = SourceQueryAdmissionObservation.newBuilder().setRoute(original.getRoute()).setApplied(log())
                     .setCellRevision(7).setObservedAt(at(Instant.now())).setTenant(ISSUER.owner().tenant())
-                    .setPrincipal(ISSUER.owner().principal()).setQueryOperationId(ByteString.copyFromUtf8(QUERY.query()))
-                    .setSessionId(ByteString.copyFrom(ByteBuffer.allocate(16).putLong(SESSION.getMostSignificantBits())
-                            .putLong(SESSION.getLeastSignificantBits()).array()))
-                    .setSessionRevision(QUERY.revision()).setAdmittedAt(at(admitted)).setExpiresAt(at(expires))
-                    .setRawRequestFingerprint(bytes(mode == 5 ? "30".repeat(32) : QUERY.rawRequestSha256()))
-                    .setScopedRequestFingerprint(bytes(SourceIssuerIntentCodec.scopedRequestCommitment(QUERY)))
+                    .setPrincipal(ISSUER.owner().principal())
+                    .setQueryOperationId(ByteString.copyFromUtf8(query.query()))
+                    .setAdmittedAt(at(admitted)).setExpiresAt(at(expiry))
+                    .setRawRequestFingerprint(bytes(mode == 5 ? "30".repeat(32) : query.rawRequestSha256()))
+                    .setScopedRequestFingerprint(bytes(SourceIssuerIntentCodec.scopedRequestCommitment(query)))
                     .setEffectivePropertiesSha256(bytes(SourceIssuerIntentCodec.propertiesCommitment(
-                            QUERY.effectiveProperties()))).setAdmissionSha256(bytes(admission));
+                            query.effectiveProperties())))
+                    .setAdmissionSha256(bytes(SourceIssuerIntentCodec.admissionCommitment(query, admitted, expiry)));
+            if (query.origin() instanceof Session session) {
+                value.setOrigin(SourceQueryOrigin.SOURCE_QUERY_ORIGIN_SESSION)
+                        .setSessionId(SourceIssuerIntentCodec.sessionId(session.session()))
+                        .setSessionRevision(session.revision());
+            } else {
+                value.setOrigin(SourceQueryOrigin.SOURCE_QUERY_ORIGIN_ORDINARY);
+            }
+            alterObservation.accept(value);
             if (mode == 37) value.setExpiresAt(at(expires).toBuilder().setEpochSecond(Long.MAX_VALUE));
             out.onNext(ReadSourceQueryAdmissionResponse.newBuilder().setObservation(value).build());
             out.onCompleted();

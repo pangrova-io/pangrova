@@ -9,9 +9,11 @@ import org.pangrova.metastore.client.SourceIssuerIntentCodec.FreezeQuery;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.FrozenAdmission;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Issuer;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.OpenSession;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec.Ordinary;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Owner;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Property;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.PropertyName;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec.Session;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.SetProperty;
 
 import java.time.Instant;
@@ -31,7 +33,9 @@ final class SourceIssuerIntentCodecTest {
     private static final Instant DEADLINE = Instant.ofEpochSecond(100);
     private static final Instant ADMITTED = Instant.ofEpochSecond(10);
     private static final Instant EXPIRED = Instant.ofEpochSecond(11);
-    private static final String ADMISSION_SHA = "7eea382912f4530f7211a78ac9056a36bc85968f901d39c259f8ba93fce0208c";
+    private static final String ADMISSION_SHA = "f58f79d1eb3df0335182c2178c038b3e54e4ea13cff29b4558492dffd04fa210";
+    private static final String ORDINARY_ADMISSION =
+            "d0d25ae96b2afd2a6fa4b59a63c9a3f6f4a4b52ff7645d1c1d9d37de9531bfab";
     private static final String STATEMENT = "dfc1586a2097ed538e744a166a663d473f60a313b5238ce8df14459fc3a777c4";
     private static final String PROPERTIES_SHA = "c08f770182604aec09522573f75ce82dcd1bc2ba2cead0497d3a99d6bcac4ef2";
 
@@ -64,14 +68,14 @@ final class SourceIssuerIntentCodecTest {
                         "153c972254bd4aca52afa79adf7f1ee0ec677dfcf0af23dcc1a6efa3686a14d3",
                         "cbd1670946ba79fa382957fad38896ef368c5bf5211852e2eca39561bf676f1b",
                         "d7fe84c498ef90b0d34ed00fa85db269f5bbc3ac001e16ee170657f3cf253582"),
-                new Golden("FREEZE", 133,
-                        "9993451c8907f5514ee23731103accd7e9c73d8970ad19d7443c636844b75801",
+                new Golden("FREEZE", 134,
+                        "4186dce1665ba35e1f3c7ca5a1b4da0a07d05a54a734ff8db81468dc93eab3cf",
                         "9507d7b21336de17b259ede53752e4a2dd1df08b21aea67e1fb659a8bc339863",
-                        "5b4a71af6abdaa9d2d0c8fd89a48834a66652739d9d6b1c62db75561540c02f5"),
+                        "784b918a61a9a50164e2dd919d559fd417376f0080b523135ca265a9f62de40e"),
                 new Golden("SUBJECT", 193,
-                        "16a709c0b4ff2ab8cc7966fe11b9fb761634c8f59a0b74a58b72d37067cb605a",
+                        "7a92eddb829ffd4e5e0176bdbcf5c81d6dc03da3fff0c01f0be608c3922ae845",
                         "ef62c600145b1a948a264106e01b3d791f1fce4931812acffdd87007e4c319eb",
-                        "da1cc6029092a5cfd26af56f3b64c783b2bc4005aa307be55143456f21464ed0"));
+                        "61254655a6ecc839cb8d4ba2774b791fb3c78fcafb5973d45648e12f275642b7"));
         for (int i = 0; i < actions.size(); i++) {
             EncodedIssuerIntent actual = actions.get(i);
             Golden expected = goldens.get(i);
@@ -82,9 +86,53 @@ final class SourceIssuerIntentCodecTest {
             assertThat(hex(actual.intentSha256().toByteArray())).isEqualTo(expected.intentSha());
         }
         assertThat(SourceIssuerIntentCodec.propertiesCommitment(PROPERTIES)).isEqualTo(PROPERTIES_SHA);
+        assertThat(SourceIssuerIntentCodec.scopedRequestCommitment(query))
+                .isEqualTo("4ee27ec1c438a7abbb0a58b9baebbcfdcf1d0db5aeea97d42deebdf2396e55d8");
         assertThat(SourceIssuerIntentCodec.admissionCommitment(query, ADMITTED, EXPIRED)).isEqualTo(ADMISSION_SHA);
         assertThat(SourceIssuerIntentCodec.subjectCommitment(ISSUER, admission, Instant.ofEpochSecond(1), EXPIRED,
-                STATEMENT)).isEqualTo("c3a8336d88964efcb4501688cf1516d7c3e588fa0978299b4bb9abe562844fc2");
+                STATEMENT)).isEqualTo("80220558ff07c1165d8600c33c539abec4b4394959eece09d17ca0ab08338d57");
+    }
+
+    @Test
+    void ordinaryFreezeHasDistinctScopeAndAdmissionUnderTheOriginalQueryOperation() {
+        var ordinary = new FreezeQuery(ISSUER, "revoke", new Ordinary(), "08".repeat(32), List.of());
+        var intent = SourceIssuerIntentCodec.freeze(ordinary, DEADLINE);
+        var session = SourceIssuerIntentCodec.freeze(query(), DEADLINE);
+        assertThat(intent.operationId()).isEqualTo(session.operationId());
+        assertThat(intent.canonicalOriginalBody().size()).isEqualTo(103);
+        assertThat(Sha256Digests.sha256Hex(intent.canonicalOriginalBody().toByteArray()))
+                .isEqualTo("97d869e9150632a96e035bdb3e7a9269d8c6ad9e53d8f0bcb5c9fd1f43c55900");
+        assertThat(hex(intent.intentSha256().toByteArray()))
+                .isEqualTo("8147a12e1c94922b14c36a2e5aceabab922f0a539ec18902f4e903883671e7be");
+        assertThat(SourceIssuerIntentCodec.scopedRequestCommitment(ordinary))
+                .isEqualTo("e1cbea488e73856a15f468af9ce694999853f469ee0987d74c10ebcc4f594d9c");
+        assertThat(SourceIssuerIntentCodec.admissionCommitment(ordinary, ADMITTED, DEADLINE))
+                .isEqualTo(ORDINARY_ADMISSION);
+        var selected = new FrozenAdmission(ordinary, ADMITTED, DEADLINE, ORDINARY_ADMISSION);
+        assertThatThrownBy(() -> SourceIssuerIntentCodec.subject(ISSUER, selected, ADMITTED, EXPIRED,
+                STATEMENT, EXPIRED)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> SourceIssuerIntentCodec.subjectCommitment(ISSUER, selected, ADMITTED,
+                EXPIRED, STATEMENT)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void noImplicitSessionAndNoOrdinaryPropertyOrIdentityOverride() {
+        var ordinary = new Ordinary();
+        var raw = "08".repeat(32);
+        assertThatThrownBy(() -> new Session(new UUID(0, 0), 0)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new Session(SESSION, -1)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new Session(SESSION, 4097)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new FreezeQuery(ISSUER, "revoke", ordinary, raw, PROPERTIES))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> SourceIssuerIntentCodec.admissionCommitment(ISSUER.owner(), "revoke",
+                ordinary, raw, PROPERTIES, ADMITTED, DEADLINE)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> SourceIssuerIntentCodec.scopedRequestCommitment(ISSUER.owner(), ordinary,
+                "AA".repeat(32))).isInstanceOf(IllegalArgumentException.class);
+        var selected = new FreezeQuery(ISSUER, "revoke", new Session(SESSION, 0), raw, List.of());
+        assertThatThrownBy(() -> new FrozenAdmission(selected, ADMITTED, DEADLINE, ORDINARY_ADMISSION))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(SourceIssuerIntentCodec.scopedRequestCommitment(new Owner("other", "grant-owner"), ordinary, raw))
+                .isNotEqualTo(SourceIssuerIntentCodec.scopedRequestCommitment(ISSUER.owner(), ordinary, raw));
     }
 
     @Test
@@ -107,7 +155,7 @@ final class SourceIssuerIntentCodecTest {
         assertThatThrownBy(() -> SourceIssuerIntentCodec.subject(new Issuer(new Owner("tenant", "foreign"),
                 ISSUER.certificateSha256(), 1), admission, Instant.ofEpochSecond(1), EXPIRED, STATEMENT, EXPIRED))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new FrozenAdmission(new FreezeQuery(ISSUER, "revoke", OTHER_SESSION, 0,
+        assertThatThrownBy(() -> new FrozenAdmission(new FreezeQuery(ISSUER, "revoke", new Session(OTHER_SESSION, 0),
                 "08".repeat(32), PROPERTIES), ADMITTED, EXPIRED, ADMISSION_SHA))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> SourceIssuerIntentCodec.subject(ISSUER, admission, ADMITTED.plusNanos(1),
@@ -118,7 +166,7 @@ final class SourceIssuerIntentCodecTest {
     }
 
     private static FreezeQuery query() {
-        return new FreezeQuery(ISSUER, "revoke", SESSION, 0, "08".repeat(32), PROPERTIES);
+        return new FreezeQuery(ISSUER, "revoke", new Session(SESSION, 0), "08".repeat(32), PROPERTIES);
     }
 
     private static String hex(byte[] bytes) { return HexFormat.of().formatHex(bytes); }

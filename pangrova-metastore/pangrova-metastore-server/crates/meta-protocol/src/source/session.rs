@@ -9,14 +9,12 @@ use crate::{
         RootActorEnrollment, RootActorRole, ROOT_DIRECTORY_SCOPE, SECURITY_SOURCE_PUBLICATION_SCOPE,
     },
     source::acl::FEATURE_SOURCE_PUBLICATION,
-    source::subject::OriginalSqlAdmissionEvidence,
     storage::{self, CodecError, Cursor, Kind},
 };
 use meta_common::digest::sha256 as digest;
-use meta_common::hex::encode_lower;
 
-const MAX_RECORD: usize = 8192;
-const MAX_REVISION: u64 = 4096;
+pub(super) const MAX_RECORD: usize = 8192;
+pub(super) const MAX_REVISION: u64 = 4096;
 const MAX_LIFETIME_MS: u64 = 86_400_000;
 fn str_field(p: &mut Vec<u8>, s: &str) -> Result<(), CodecError> {
     text(s)?;
@@ -30,10 +28,10 @@ fn read_string(r: &mut Cursor<'_>) -> Result<String, CodecError> {
     str_field(&mut Vec::new(), &v)?;
     Ok(v)
 }
-fn hash(r: &mut Cursor<'_>) -> Result<Hash, CodecError> {
+pub(super) fn hash(r: &mut Cursor<'_>) -> Result<Hash, CodecError> {
     r.take(32)?.try_into().map_err(|_| CodecError::Truncated)
 }
-fn id(r: &mut Cursor<'_>) -> Result<[u8; 16], CodecError> {
+pub(super) fn id(r: &mut Cursor<'_>) -> Result<[u8; 16], CodecError> {
     let v = r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?;
     if v == [0; 16] {
         return Err(CodecError::Bounds);
@@ -41,23 +39,12 @@ fn id(r: &mut Cursor<'_>) -> Result<[u8; 16], CodecError> {
     Ok(v)
 }
 
-fn require_hash(h: &Hash) -> Result<(), CodecError> {
+pub(super) fn require_hash(h: &Hash) -> Result<(), CodecError> {
     if h == &[0; 32] {
         Err(CodecError::Inconsistent)
     } else {
         Ok(())
     }
-}
-fn uuid_text(id: [u8; 16]) -> String {
-    let h = encode_lower(&id);
-    format!(
-        "{}-{}-{}-{}-{}",
-        &h[..8],
-        &h[8..12],
-        &h[12..16],
-        &h[16..20],
-        &h[20..]
-    )
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SqlOwner {
@@ -684,7 +671,7 @@ impl SqlSessionRevision {
         }
         Ok((operation, property))
     }
-    fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+    pub(super) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         if self.session_id == [0; 16]
             || self.revision > MAX_REVISION
             || (self.revision == 0) != self.assigned_operation.is_none()
@@ -796,7 +783,7 @@ impl SqlSessionCell {
         }
     }
 }
-fn key(generation: u64, tag: u8, fields: &[&[u8]]) -> Result<Vec<u8>, CodecError> {
+pub(super) fn key(generation: u64, tag: u8, fields: &[&[u8]]) -> Result<Vec<u8>, CodecError> {
     let mut p = crate::state::generation_prefix(generation)?;
     p.extend([tag, 1]);
     framed(&mut p, SECURITY_SOURCE_PUBLICATION_SCOPE)?;
@@ -817,11 +804,6 @@ pub fn sql_revision_key(g: u64, id: [u8; 16], revision: u64) -> Result<Vec<u8>, 
     }
     key(g, 36, &[&[2], &id, &revision.to_be_bytes()])
 }
-pub fn sql_query_admission_key(g: u64, query: &[u8]) -> Result<Vec<u8>, CodecError> {
-    opaque(query)?;
-    key(g, 37, &[query])
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SqlOpenIndex {
     pub owner: SqlOwner,
@@ -1026,160 +1008,6 @@ pub fn max_sql_session_cell_bytes() -> Result<usize, CodecError> {
     storage::max_encoded_envelope_bytes(MAX_RECORD)
 }
 
-/// Original freeze immutable query acceptance identity. The exact selected
-/// current session revision is checked once; later SET/close does not mutate
-/// this positively admitted query, and a new query cannot reuse this record.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OriginalQueryAdmission {
-    pub owner: SqlOwner,
-    pub query_operation_id: Vec<u8>,
-    pub session_id: [u8; 16],
-    pub session_revision: u64,
-    pub admitted_at: InstantValue,
-    pub expires_at: InstantValue,
-    pub raw_request_fingerprint: Hash,
-    pub scoped_request_fingerprint: Hash,
-    pub effective_properties_sha256: Hash,
-}
-impl OriginalQueryAdmission {
-    pub fn scoped_fingerprint(
-        owner: &SqlOwner,
-        session: [u8; 16],
-        revision: u64,
-        raw: Hash,
-    ) -> Hash {
-        digest(
-            format!(
-                "pangrova-sql-session-v1\0{}\0{}\0{}\0{}",
-                owner.tenant,
-                uuid_text(session),
-                revision,
-                encode_lower(&raw)
-            )
-            .as_bytes(),
-        )
-    }
-    fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
-        self.owner.append(p)?;
-        opaque(&self.query_operation_id)?;
-        self.admitted_at.validate()?;
-        self.expires_at.validate()?;
-        for h in [
-            &self.raw_request_fingerprint,
-            &self.scoped_request_fingerprint,
-            &self.effective_properties_sha256,
-        ] {
-            require_hash(h)?;
-        }
-        if self.session_id == [0; 16]
-            || self.session_revision > MAX_REVISION
-            || self.admitted_at >= self.expires_at
-            || self.scoped_request_fingerprint
-                != Self::scoped_fingerprint(
-                    &self.owner,
-                    self.session_id,
-                    self.session_revision,
-                    self.raw_request_fingerprint,
-                )
-        {
-            return Err(CodecError::Inconsistent);
-        }
-        framed(p, &self.query_operation_id)?;
-        p.extend(self.session_id);
-        p.extend(self.session_revision.to_be_bytes());
-        self.admitted_at.append(p);
-        self.expires_at.append(p);
-        p.extend(self.raw_request_fingerprint);
-        p.extend(self.scoped_request_fingerprint);
-        p.extend(self.effective_properties_sha256);
-        Ok(())
-    }
-    pub fn commitment(&self) -> Result<Hash, CodecError> {
-        let mut p = b"original-query-sql-admission-v17\0".to_vec();
-        self.append(&mut p)?;
-        Ok(digest(&p))
-    }
-    pub fn encode(&self, revision: u64) -> Result<Vec<u8>, CodecError> {
-        if revision == 0 {
-            return Err(CodecError::Bounds);
-        }
-        let mut p = Vec::new();
-        self.append(&mut p)?;
-        storage::encode(
-            Kind::SourceSqlQueryAdmission,
-            revision,
-            FEATURE_SOURCE_PUBLICATION,
-            &p,
-            MAX_RECORD,
-        )
-    }
-    pub fn decode(bytes: &[u8]) -> Result<(u64, Self), CodecError> {
-        let (rev, f, p) = storage::decode(
-            Kind::SourceSqlQueryAdmission,
-            bytes,
-            FEATURE_SOURCE_PUBLICATION,
-            MAX_RECORD,
-        )?;
-        if f != FEATURE_SOURCE_PUBLICATION {
-            return Err(CodecError::Feature);
-        }
-        let mut r = Cursor::new(p);
-        let v = Self {
-            owner: SqlOwner::read(&mut r)?,
-            query_operation_id: read_frame(&mut r, 128)?,
-            session_id: id(&mut r)?,
-            session_revision: r.u64()?,
-            admitted_at: InstantValue::read(&mut r)?,
-            expires_at: InstantValue::read(&mut r)?,
-            raw_request_fingerprint: hash(&mut r)?,
-            scoped_request_fingerprint: hash(&mut r)?,
-            effective_properties_sha256: hash(&mut r)?,
-        };
-        r.finish()?;
-        if v.encode(rev)? != bytes {
-            return Err(CodecError::NonCanonical);
-        }
-        Ok((rev, v))
-    }
-    pub fn require_intent(&self, intent: &FreezeQueryIntent) -> Result<(), CodecError> {
-        self.append(&mut Vec::new())?;
-        if self.owner != intent.actor.owner
-            || self.query_operation_id != intent.query_operation_id
-            || self.session_id != intent.session_id
-            || self.session_revision != intent.expected_revision
-            || self.raw_request_fingerprint != intent.raw_request_fingerprint
-            || self.effective_properties_sha256 != intent.effective_properties.commitment()?
-        {
-            return Err(CodecError::Inconsistent);
-        }
-        Ok(())
-    }
-    pub fn require_live_intent(
-        &self,
-        intent: &FreezeQueryIntent,
-        now: InstantValue,
-    ) -> Result<(), CodecError> {
-        self.require_intent(intent)?;
-        now.validate()?;
-        if now < self.admitted_at || now >= self.expires_at {
-            return Err(CodecError::Inconsistent);
-        }
-        Ok(())
-    }
-    pub fn evidence(&self) -> Result<OriginalSqlAdmissionEvidence<'_>, CodecError> {
-        Ok(OriginalSqlAdmissionEvidence {
-            query_operation_id: &self.query_operation_id,
-            tenant: &self.owner.tenant,
-            principal: &self.owner.principal,
-            session_id: self.session_id,
-            session_revision: self.session_revision,
-            admitted_at: self.admitted_at,
-            expires_at: self.expires_at,
-            original_query_admission_sha256: self.commitment()?,
-        })
-    }
-}
-
 /// Original dedicated authenticated issuer, never an ordinary Coordinator.
 /// Root enrollment is selected with the same current scope/authority and the
 /// original actual Java AuthenticationManager authenticates the foreground user.
@@ -1302,55 +1130,6 @@ pub fn plan_close(
     }
     Ok(h)
 }
-pub fn plan_freeze(
-    head: &SqlSessionHead,
-    revision: &SqlSessionRevision,
-    owner: &SqlOwner,
-    session: [u8; 16],
-    expected: u64,
-    query: &[u8],
-    raw_fingerprint: Hash,
-    effective_properties: SqlProperties,
-    now: InstantValue,
-) -> Result<OriginalQueryAdmission, CodecError> {
-    head.require_active(owner, session, expected, now)?;
-    revision.append(&mut Vec::new())?;
-    if revision.session_id != session || revision.revision != expected {
-        return Err(CodecError::Inconsistent);
-    }
-    // Effective query properties may explicitly override the four durable
-    // defaults. The trusted original issuer validates original query receipt
-    // fingerprint and exact properties; require all current defaults remain
-    // present in the effective projection, not equal if explicitly overridden.
-    effective_properties.append(&mut Vec::new())?;
-    if revision.properties.0.iter().any(|p| {
-        effective_properties
-            .0
-            .binary_search_by_key(&p.rank(), SqlProperty::rank)
-            .is_err()
-    }) {
-        return Err(CodecError::Inconsistent);
-    }
-    let v = OriginalQueryAdmission {
-        owner: owner.clone(),
-        query_operation_id: query.to_vec(),
-        session_id: session,
-        session_revision: expected,
-        admitted_at: now,
-        expires_at: head.expires_at,
-        raw_request_fingerprint: raw_fingerprint,
-        scoped_request_fingerprint: OriginalQueryAdmission::scoped_fingerprint(
-            owner,
-            session,
-            expected,
-            raw_fingerprint,
-        ),
-        effective_properties_sha256: effective_properties.commitment()?,
-    };
-    v.append(&mut Vec::new())?;
-    Ok(v)
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionActor {
     pub owner: SqlOwner,
@@ -1540,49 +1319,6 @@ impl SqlSessionIntent {
         Ok(v)
     }
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FreezeQueryIntent {
-    pub actor: SessionActor,
-    pub query_operation_id: Vec<u8>,
-    pub session_id: [u8; 16],
-    pub expected_revision: u64,
-    pub raw_request_fingerprint: Hash,
-    pub effective_properties: SqlProperties,
-}
-impl FreezeQueryIntent {
-    pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
-        self.actor.append(p)?;
-        opaque(&self.query_operation_id)?;
-        require_hash(&self.raw_request_fingerprint)?;
-        if self.session_id == [0; 16] || self.expected_revision > MAX_REVISION {
-            return Err(CodecError::Bounds);
-        }
-        framed(p, &self.query_operation_id)?;
-        p.extend(self.session_id);
-        p.extend(self.expected_revision.to_be_bytes());
-        p.extend(self.raw_request_fingerprint);
-        self.effective_properties.append(p)
-    }
-    pub fn shared_operation_id(&self) -> Result<Vec<u8>, CodecError> {
-        opaque(&self.query_operation_id)?;
-        let mut p = b"PANGROVA-META-SQL-QUERY-FREEZE-V17\0".to_vec();
-        framed(&mut p, &self.query_operation_id)?;
-        Ok(digest(&p).to_vec())
-    }
-    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
-        let v = Self {
-            actor: SessionActor::read(r)?,
-            query_operation_id: read_frame(r, 128)?,
-            session_id: id(r)?,
-            expected_revision: r.u64()?,
-            raw_request_fingerprint: hash(r)?,
-            effective_properties: SqlProperties::read(r)?,
-        };
-        v.append(&mut Vec::new())?;
-        Ok(v)
-    }
-}
-
 #[cfg(test)]
 mod selected_session_read_tests {
     use super::*;

@@ -19,11 +19,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.client.query.SqlSessionProperties;
+import org.pangrova.common.client.query.SubmitQueryRequest;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.coordinator.testinfra.SignedOidcIssuer;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.filesystem.api.object.ExactObjectReadStream;
 import org.pangrova.filesystem.api.object.FileStat;
@@ -38,6 +40,7 @@ import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient;
 import org.pangrova.metastore.client.QueryJournalIntentCodec;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
+import org.pangrova.metastore.client.SourceIssuerAuthorityClient;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
@@ -84,6 +87,7 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.protocol.meta.v1.SourceQueryAdmissionObservation;
 import org.pangrova.protocol.meta.v1.SourceQueryFrozenOutcome;
+import org.pangrova.protocol.meta.v1.SourceQueryOrigin;
 import org.pangrova.protocol.meta.v1.SourceSqlProperty;
 import org.pangrova.protocol.meta.v1.SourceSqlSessionActiveHead;
 import org.pangrova.protocol.meta.v1.SourceSqlSessionAssignmentReceipt;
@@ -92,6 +96,7 @@ import org.pangrova.protocol.meta.v1.SourceSqlSessionOpenReceipt;
 import org.pangrova.protocol.meta.v1.SourceSqlSessionOutcome;
 import org.pangrova.protocol.meta.v1.SourceSqlSessionRejected;
 import org.pangrova.protocol.meta.v1.SourceSqlSessionRejection;
+import org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import org.pangrova.query.api.exception.IdempotencyConflictException;
@@ -104,7 +109,13 @@ import org.pangrova.query.api.session.SqlSessionAdmission;
 import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.lifecycle.QueryTerminalCleanup;
+import org.pangrova.security.api.authentication.AuthenticationRequest;
+import org.pangrova.security.api.authentication.Authenticator;
+import org.pangrova.security.api.authentication.ForegroundAuthenticationProof;
 import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.security.auth.oauth2.OAuth2Authenticator;
+import org.pangrova.security.authentication.AuthenticationManager;
+import org.pangrova.server.coordinator.http.request.QueryRequestFingerprint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
 import javax.net.ssl.SSLSession;
@@ -265,6 +276,168 @@ final class MetaSqlSessionEndToEndTlsTest {
     }
 
     @Test
+    void ordinaryPreparationRejectsMissingChangedAndForeignForegroundProofBeforeMeta() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)));
+                var foreign = new AuthenticationManager(List.of(oauth(issuer)))) {
+            var journal = new InMemoryQueryStateJournal();
+            var lifecycle = fixture.lifecycle(journal);
+            String queryId = UUID.randomUUID().toString();
+            var request = ordinaryRequest(fixture, "SELECT 1");
+            String raw = request.requestFingerprint();
+            var changed = proof(issuer, fixture.authentication, queryId, ordinaryRequest(fixture, "SELECT 2")
+                    .requestFingerprint());
+            var moved = proof(issuer, fixture.authentication, UUID.randomUUID().toString(), raw);
+            var wrongIssuer = proof(issuer, foreign, queryId, raw);
+            assertThatThrownBy(() -> lifecycle.prepareOrdinary(ordinarySession(queryId, changed), request,
+                    Optional.empty(), false)).isInstanceOf(SecurityException.class);
+            for (var invalid : List.of(changed, moved, wrongIssuer)) {
+                var session = ordinarySession(queryId, invalid);
+                assertThatThrownBy(() -> lifecycle.prepareOrdinary(session, request, Optional.of(invalid), false))
+                        .isInstanceOf(SecurityException.class);
+            }
+            assertThat(fixture.state.acceptanceReads).hasValue(0);
+            assertThat(fixture.state.freezeWrites).hasValue(0);
+            assertThat(fixture.state.journals).isEmpty();
+            assertThat(fixture.state.anchors).isEmpty();
+            assertThat(fixture.objects.puts).hasValue(0);
+            assertThat(journal.latestQueryEvent(queryId)).isEmpty();
+        }
+    }
+
+    @Test
+    void signedOrdinaryQueryPublishesOneOriginalPairAndReplaysWithoutASession() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)))) {
+            var journal = new InMemoryQueryStateJournal();
+            var lifecycle = fixture.lifecycle(journal);
+            String sql = "SELECT 1";
+            String queryId = UUID.randomUUID().toString();
+            var request = ordinaryRequest(fixture, sql);
+            String raw = request.requestFingerprint();
+            String scoped = SourceIssuerIntentCodec.scopedRequestCommitment(
+                    new SourceIssuerIntentCodec.Owner(TENANT, PRINCIPAL), new SourceIssuerIntentCodec.Ordinary(), raw);
+            assertThat(scoped).isNotEqualTo(raw);
+            var proof = proof(issuer, fixture.authentication, queryId, raw);
+            var session = ordinarySession(queryId, proof);
+            var prepared = lifecycle.prepareOrdinary(session, request, Optional.of(proof), false);
+            assertThat(prepared.request()).isEqualTo(new QueryAcceptanceRequest(PRINCIPAL,
+                    request.idempotencyKeyDigest(), scoped, request.ownerEndpoint(), true));
+            assertThat(prepared.retained()).isEmpty();
+            assertThat(fixture.state.anchors).isEmpty();
+            assertThat(fixture.state.freezeWrites).hasValue(0);
+
+            var state = new QueryStateMachine();
+            state.bindSql(org.pangrova.parser.syntax.SqlDiagnostics.forReporting(sql));
+            var anchor = fixture.registerAnchor(queryId);
+            state.bindJournalGrant(anchor);
+            var accepted = prepared.accept(state, anchor, QueryAcceptance.DEFAULT_RETENTION_MS);
+            assertThat(accepted.newExecution()).isTrue();
+            assertThat(accepted.acceptance().receipt().queryId()).isEqualTo(queryId);
+            assertThat(accepted.acceptance().requestFingerprint()).isEqualTo(scoped);
+            assertThat(state.hasJournalOwnership()).isTrue();
+            var admission = state.journalEvent(QueryState.QUEUED, () -> {
+                throw new AssertionError("Missing ordinary acceptance fact");
+            });
+            var initial = fixture.state.journal(queryId);
+            assertThat(admission.acceptance()).isEqualTo(accepted.acceptance());
+            assertThat(admission.context().eventId()).isEqualTo(initial.event.eventId());
+            assertThat(initial.draft().assignmentStatementSha()).isEmpty();
+            assertThat(initial.draft().requestFingerprint()).isEqualTo(scoped);
+            var frozen = fixture.state.admissions.get(queryId);
+            assertThat(frozen.origin()).isEqualTo(new SourceIssuerIntentCodec.Ordinary());
+            assertThat(frozen.properties()).isEmpty();
+            assertThat(frozen.rawFingerprint()).isEqualTo(raw);
+            assertThat(frozen.scopedFingerprint()).isEqualTo(scoped);
+            assertThat(frozen.admissionSha()).isEqualTo(initial.draft().admissionSha());
+            assertThat(at(frozen.expiresAt())).isEqualTo(frozen.original().getAbsoluteDeadline());
+            requireOrdinaryObservation(fixture, frozen);
+            assertThat(journal.latestQueryEvent(queryId)).isEmpty();
+            assertThat(journal.findAcceptance(PRINCIPAL, request.idempotencyKeyDigest())).isEmpty();
+
+            state.toFinisher().run();
+            var context = new QueryTerminalCleanup.Context(queryId, state, "finished");
+            lifecycle.terminal(context);
+            lifecycle.terminal(context);
+            assertCommittedInOrder(initial, 0);
+            assertCommittedInOrder(initial.terminal, initial.committedRevision);
+            assertThat(initial.terminal.event.terminalState()).isEqualTo(1);
+            assertThat(fixture.state.terminalCommits).hasValue(1);
+
+            // A retry is a new authenticated HTTP request. Its candidate ID must never be admitted.
+            String retryId = UUID.randomUUID().toString();
+            var replayProof = proof(issuer, fixture.authentication, retryId, raw);
+            var retry = lifecycle.prepareOrdinary(ordinarySession(retryId, replayProof), request,
+                    Optional.of(replayProof), false);
+            var retained = retry.retained().orElseThrow();
+            assertThat(retained).isEqualTo(accepted.acceptance());
+            assertThat(retained.receipt().queryId()).isEqualTo(queryId).isNotEqualTo(retryId);
+
+            var changed = ordinaryRequest(fixture, "SELECT 2");
+            String changedId = UUID.randomUUID().toString();
+            var changedProof = proof(issuer, fixture.authentication, changedId, changed.requestFingerprint());
+            var conflict = lifecycle.prepareOrdinary(ordinarySession(changedId, changedProof), changed,
+                    Optional.of(changedProof), false);
+            assertThatThrownBy(conflict::retained).isInstanceOf(IdempotencyConflictException.class);
+            assertThat(fixture.state.freezeWrites).hasValue(1);
+            assertThat(fixture.state.admissions).containsOnlyKeys(queryId);
+            assertThat(fixture.state.journals).containsOnlyKeys(queryId);
+            assertThat(fixture.state.anchors).containsOnlyKeys(queryId);
+            assertThat(fixture.objects.puts).hasValue(2);
+            assertThat(fixture.state.sessions).isEmpty();
+            assertThat(fixture.state.assignmentReceipts).isEmpty();
+            assertThat(fixture.state.setRequests).hasValue(0);
+            assertThat(journal.latestQueryEvent(queryId)).isEmpty();
+            assertThat(journal.findAcceptance(PRINCIPAL, request.idempotencyKeyDigest())).isEmpty();
+        }
+    }
+
+    private static void requireOrdinaryObservation(Fixture fixture, FreezeRecord frozen) {
+        var authority = fixture.issuerClient.sourceIssuerAuthority(fixture.sourceRoute);
+        var deadline = frozen.expiresAt();
+        var workflow = MetaCallDeadline.start(deadline, Duration.ofSeconds(5));
+        var actor = authority.currentIssuerActor(deadline, workflow);
+        var subject = new SourceIssuerIntentCodec.Owner(TENANT, PRINCIPAL);
+        var issuer = authority.requireIssuerActor(subject, actor, workflow);
+        var original = new SourceIssuerIntentCodec.FreezeQuery(issuer, frozen.query(),
+                new SourceIssuerIntentCodec.Ordinary(), frozen.rawFingerprint(), List.of());
+        var read = authority.readAdmission(original, deadline, deadline, workflow);
+        assertThat(read).isInstanceOfSatisfying(SourceIssuerAuthorityClient.VerifiedAdmission.class, selected -> {
+            selected.requireLive(workflow);
+            assertThat(selected.admission().original()).isEqualTo(original);
+            assertThat(selected.admission().admissionSha256()).isEqualTo(frozen.admissionSha());
+            assertThat(selected.admission().expiresAt()).isEqualTo(deadline);
+        });
+    }
+
+    private static OAuth2Authenticator oauth(SignedOidcIssuer issuer) {
+        var authenticator = new OAuth2Authenticator();
+        authenticator.init(Map.of("issuerUri", issuer.uri(), "audience", "pangrova"));
+        return authenticator;
+    }
+
+    private static QueryAcceptanceRequest ordinaryRequest(Fixture fixture, String sql) {
+        return new QueryAcceptanceRequest(PRINCIPAL, QueryRequestFingerprint.keyDigest("ordinary-key"),
+                QueryRequestFingerprint.request(new SubmitQueryRequest(sql, Map.of())), fixture.state.readyQueryOwner(),
+                true);
+    }
+
+    private static ForegroundAuthenticationProof proof(SignedOidcIssuer issuer, AuthenticationManager manager,
+            String queryId, String raw) throws Exception {
+        var result = manager.authenticateForeground(new AuthenticationRequest(null, null,
+                issuer.token("pangrova", true, PRINCIPAL), null, Map.of(), "127.0.0.1"));
+        var proof = result.proof().orElseThrow();
+        proof.bindRequest(new ForegroundAuthenticationProof.ForegroundQueryRequest(
+                queryId, PRINCIPAL, Optional.empty(), raw));
+        return proof;
+    }
+
+    private static QuerySession ordinarySession(String queryId, ForegroundAuthenticationProof proof) {
+        return new QuerySession(queryId, Map.of(), proof.identity(), TENANT, Optional.empty(),
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(Map.of(), Map.of(), Map.of()), Map.of(), false,
+                OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+    }
+
+    @Test
     void metaSqlSessionSetRequiresEnrollmentAnchorFreezeAndAcceptedJournalAndReplays() throws Exception {
         try (var fixture = new Fixture()) {
             var opened = fixture.store.openOrReplay(owner(),
@@ -283,7 +456,7 @@ final class MetaSqlSessionEndToEndTlsTest {
             var journal = new org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal();
             var local = org.pangrova.coordinator.query.QueryManagerCollaborators.journal(journal, null);
             var lifecycle = new MetaQueryJournalLifecycle(local, fixture.provider,
-                    id -> Optional.ofNullable(fixture.state.anchors.get(id)));
+                    id -> Optional.ofNullable(fixture.state.anchors.get(id)), fixture.authentication);
             lifecycle.setOwner(COORDINATOR_ID);
             QueryAcceptanceAdmission accepted = lifecycle.acceptSession(queryId, sql, session, state,
                     request, 600_000L, anchor);
@@ -425,7 +598,8 @@ final class MetaSqlSessionEndToEndTlsTest {
             state.bindJournalGrant(anchor);
             var journal = new org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal();
             var local = org.pangrova.coordinator.query.QueryManagerCollaborators.journal(journal, null);
-            var lifecycle = new MetaQueryJournalLifecycle(local, fixture.provider, id -> Optional.of(anchor));
+            var lifecycle = new MetaQueryJournalLifecycle(local, fixture.provider,
+                    id -> Optional.of(anchor), fixture.authentication);
             lifecycle.setOwner(COORDINATOR_ID);
             assertThat(lifecycle.acceptSession(queryId, sql, session, state, request, 600_000L, anchor)
                     .newExecution()).isTrue();
@@ -831,9 +1005,14 @@ final class MetaSqlSessionEndToEndTlsTest {
         final MetaRoute executionRoute;
         final CoordinatorMetaSqlSessionAdmission admission;
         final MetaSqlSessionStore store;
-        final CoordinatorMetaQueryJournalAcceptedAssignments provider;
+        final MetaQueryJournalPublisher provider;
+        final AuthenticationManager authentication;
 
         Fixture() throws Exception {
+            this(List.of());
+        }
+
+        Fixture(List<Authenticator> authenticators) throws Exception {
             authority = new TestTlsAuthority(temporary);
             var serverIdentity = authority.issue("meta", "localhost", false);
             var coordinator = authority.issue("coordinator", "localhost", false);
@@ -869,7 +1048,7 @@ final class MetaSqlSessionEndToEndTlsTest {
             providerClient = new MetaClient(new MetaClientConfig("localhost", server.getPort(), CLUSTER,
                     GROUP, authority.root(), providerIdentity.certificateChain(), providerIdentity.privateKey(),
                     serverPin));
-            var process = new CoordinatorMetaSqlSessionAdmission.ProcessAuthority() {
+            var process = new MetaQueryOwner() {
                 @Override public CoordinatorProcessFence currentProcessFence() {
                     return state.currentFence;
                 }
@@ -893,13 +1072,22 @@ final class MetaSqlSessionEndToEndTlsTest {
                     id -> Optional.ofNullable(state.anchors.get(id)),
                     CoordinatorMetaSqlSessionAdmission.issuerClient(issuer));
             store = new MetaSqlSessionStore(issuer, ignored -> Optional.empty(), admission);
-            provider = new CoordinatorMetaQueryJournalAcceptedAssignments(
-                    new CoordinatorMetaQueryJournalAcceptedAssignments.Authorities(process, objects::requireLive,
+            provider = new MetaQueryJournalPublisher(
+                    new MetaQueryJournalPublisher.Authorities(process, objects::requireLive,
                             state::readyQueryOwner, sourceRoute, issuer,
                             coordinatorClient.queryJournalAuthority(executionRoute),
                             issuerClient.queryJournalAuthority(executionRoute),
                             providerClient.queryJournalAuthority(executionRoute)),
                     location, objects, Duration.ofSeconds(5));
+            authentication = new AuthenticationManager(authenticators);
+        }
+
+        MetaQueryJournalLifecycle lifecycle(InMemoryQueryStateJournal journal) {
+            var local = org.pangrova.coordinator.query.QueryManagerCollaborators.journal(journal, null);
+            var lifecycle = new MetaQueryJournalLifecycle.Authority(provider,
+                    id -> Optional.ofNullable(state.anchors.get(id)), authentication).open(local);
+            lifecycle.setOwner(COORDINATOR_ID);
+            return lifecycle;
         }
 
         SqlSessionState openSession() {
@@ -935,6 +1123,7 @@ final class MetaSqlSessionEndToEndTlsTest {
         }
 
         @Override public void close() throws Exception {
+            authentication.close();
             coordinatorClient.close();
             issuerClient.close();
             providerClient.close();
@@ -1086,8 +1275,9 @@ final class MetaSqlSessionEndToEndTlsTest {
         }
     }
 
-    private record FreezeRecord(String query, String tenant, String principal, UUID session, long revision,
-            String rawFingerprint, String scopedFingerprint, String admissionSha, Instant admittedAt,
+    private record FreezeRecord(String query, String tenant, String principal,
+            SourceIssuerIntentCodec.QueryOrigin origin, String rawFingerprint, String scopedFingerprint,
+            String admissionSha, Instant admittedAt,
             Instant expiresAt, List<SourceIssuerIntentCodec.Property> properties,
             SourceAuthorityMutationRequest original, long cellRevision) {}
 
@@ -1288,8 +1478,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                 }
                 var freeze = state.admissions.get(executionId);
                 if (freeze == null || !freeze.tenant().equals(tenant) || !freeze.principal().equals(principal)
-                        || !freeze.session().equals(sessionId)
-                        || freeze.revision() != expectedRevision
+                        || !freeze.origin().equals(new SourceIssuerIntentCodec.Session(sessionId, expectedRevision))
                         || now.isBefore(freeze.admittedAt()) || !now.isBefore(freeze.expiresAt())) {
                     return unavailableReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
                 }
@@ -1351,8 +1540,11 @@ final class MetaSqlSessionEndToEndTlsTest {
             byte[] cert = reader.bytes(32);
             long certRevision = reader.i64();
             String query = reader.text();
-            UUID sessionId = uuid(reader.bytes(16));
-            long revision = reader.i64();
+            SourceIssuerIntentCodec.QueryOrigin origin = switch (reader.u8()) {
+                case 1 -> new SourceIssuerIntentCodec.Session(uuid(reader.bytes(16)), reader.i64());
+                case 2 -> new SourceIssuerIntentCodec.Ordinary();
+                default -> throw new IllegalArgumentException("unknown query origin");
+            };
             String rawFingerprint = hex(reader.bytes(32));
             List<SourceSqlProperty> wireProperties = readProperties(reader);
             if (reader.remaining() != 0) throw new IllegalArgumentException("trailing freeze body");
@@ -1360,11 +1552,10 @@ final class MetaSqlSessionEndToEndTlsTest {
                     || certRevision != state.issuerEnrollmentRevision) {
                 return unavailableReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
             }
-            var current = state.sessions.get(sessionId);
             Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
-            if (current == null || !current.tenant().equals(tenant) || !current.principal().equals(principal)) {
-                return unavailableReason(SourceAuthorityUnavailable.Reason.CONFLICT);
-            }
+            var deadline = request.getAbsoluteDeadline();
+            var absolute = Instant.ofEpochSecond(deadline.getEpochSecond(), deadline.getNano());
+            if (!now.isBefore(absolute)) return unavailableReason(SourceAuthorityUnavailable.Reason.DEADLINE);
             List<SourceIssuerIntentCodec.Property> properties = javaProperties(wireProperties);
             var existing = state.admissions.get(query);
             FreezeRecord admission;
@@ -1374,25 +1565,35 @@ final class MetaSqlSessionEndToEndTlsTest {
                     return unavailableReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
                 }
                 if (!existing.tenant().equals(tenant) || !existing.principal().equals(principal)
-                        || !existing.session().equals(sessionId) || existing.revision() != revision
+                        || !existing.origin().equals(origin)
                         || !existing.rawFingerprint().equals(rawFingerprint)
                         || !existing.properties().equals(properties)) {
                     return unavailableReason(SourceAuthorityUnavailable.Reason.CONFLICT);
                 }
                 admission = existing;
             } else {
-                if (current.closed() || current.revision() != revision
-                        || !sameProperties(current.properties(), wireProperties)) {
-                    return unavailableReason(SourceAuthorityUnavailable.Reason.CONFLICT);
+                Instant expiresAt;
+                if (origin instanceof SourceIssuerIntentCodec.Session session) {
+                    var current = state.sessions.get(session.session());
+                    if (current == null || !current.tenant().equals(tenant) || !current.principal().equals(principal)
+                            || current.closed() || current.revision() != session.revision()
+                            || !now.isBefore(current.expiresAt())
+                            || !sameProperties(current.properties(), wireProperties)) {
+                        return unavailableReason(SourceAuthorityUnavailable.Reason.CONFLICT);
+                    }
+                    expiresAt = current.expiresAt();
+                } else {
+                    if (!TENANT.equals(tenant) || !PRINCIPAL.equals(principal) || !properties.isEmpty()) {
+                        return unavailableReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+                    }
+                    expiresAt = absolute;
                 }
                 Instant admittedAt = now.minusMillis(1).truncatedTo(ChronoUnit.MICROS);
-                Instant expiresAt = admittedAt.plusSeconds(60);
-                String scoped = Sha256Digests.sha256Hex("pangrova-sql-session-v1\0" + tenant + "\0"
-                        + sessionId + "\0" + revision + "\0" + rawFingerprint);
-                String sha = SourceIssuerIntentCodec.admissionCommitment(
-                        new SourceIssuerIntentCodec.Owner(tenant, principal), query, sessionId, revision,
+                var subject = new SourceIssuerIntentCodec.Owner(tenant, principal);
+                String scoped = SourceIssuerIntentCodec.scopedRequestCommitment(subject, origin, rawFingerprint);
+                String sha = SourceIssuerIntentCodec.admissionCommitment(subject, query, origin,
                         rawFingerprint, properties, admittedAt, expiresAt);
-                admission = new FreezeRecord(query, tenant, principal, sessionId, revision, rawFingerprint,
+                admission = new FreezeRecord(query, tenant, principal, origin, rawFingerprint,
                         scoped, sha, admittedAt, expiresAt, properties, request, state.nextRevision());
                 state.admissions.put(query, admission);
             }
@@ -1450,13 +1651,18 @@ final class MetaSqlSessionEndToEndTlsTest {
                         .setCellRevision(frozen.cellRevision()).setObservedAt(at(now))
                         .setTenant(frozen.tenant()).setPrincipal(frozen.principal())
                         .setQueryOperationId(ByteString.copyFromUtf8(frozen.query()))
-                        .setSessionId(bytes(uuidBytes(frozen.session()))).setSessionRevision(frozen.revision())
                         .setAdmittedAt(at(frozen.admittedAt())).setExpiresAt(at(frozen.expiresAt()))
                         .setRawRequestFingerprint(hexBytes(frozen.rawFingerprint()))
                         .setScopedRequestFingerprint(hexBytes(frozen.scopedFingerprint()))
                         .setEffectivePropertiesSha256(hexBytes(
                                 SourceIssuerIntentCodec.propertiesCommitment(frozen.properties())))
                         .setAdmissionSha256(hexBytes(frozen.admissionSha()));
+                if (frozen.origin() instanceof SourceIssuerIntentCodec.Session session) {
+                    observation.setOrigin(SourceQueryOrigin.SOURCE_QUERY_ORIGIN_SESSION)
+                            .setSessionId(bytes(uuidBytes(session.session()))).setSessionRevision(session.revision());
+                } else {
+                    observation.setOrigin(SourceQueryOrigin.SOURCE_QUERY_ORIGIN_ORDINARY);
+                }
                 out.onNext(ReadSourceQueryAdmissionResponse.newBuilder().setObservation(observation).build());
             }
             out.onCompleted();
@@ -1709,6 +1915,8 @@ final class MetaSqlSessionEndToEndTlsTest {
                     || !admission.principal().equals(draft.principal())
                     || !admission.admissionSha().equals(draft.admissionSha())
                     || !admission.scopedFingerprint().equals(draft.requestFingerprint())
+                    || (admission.origin() instanceof SourceIssuerIntentCodec.Ordinary
+                            && draft.assignmentStatementSha().isPresent())
                     || now.isBefore(admission.admittedAt()) || !now.isBefore(admission.expiresAt())) {
                 return unavailable(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
             }

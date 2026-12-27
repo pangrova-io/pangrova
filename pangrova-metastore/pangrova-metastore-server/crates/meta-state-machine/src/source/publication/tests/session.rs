@@ -2,10 +2,8 @@ use super::*;
 
 #[test]
 fn actual_original_session_open_replay_set_close_freeze_and_subject_issuer() {
-    use sessions::{
-        FreezeQueryIntent, SessionActor, SqlOwner, SqlProperty, SqlSessionIntent,
-        SqlSessionMutation,
-    };
+    use meta_protocol::source::query::{FreezeQueryIntent, QueryOrigin};
+    use sessions::{SessionActor, SqlOwner, SqlProperty, SqlSessionIntent, SqlSessionMutation};
     let owner = SqlOwner {
         tenant: "tenant".into(),
         principal: "grant-owner".into(),
@@ -110,8 +108,10 @@ fn actual_original_session_open_replay_set_close_freeze_and_subject_issuer() {
     let freeze = FreezeQueryIntent {
         actor: actor.clone(),
         query_operation_id: b"revoke".to_vec(),
-        session_id: head.session_id,
-        expected_revision: 0,
+        origin: QueryOrigin::Session {
+            id: head.session_id,
+            revision: 0,
+        },
         raw_request_fingerprint: [8; 32],
         effective_properties: SqlProperties(vec![SqlProperty::Catalog("lake".into())]),
     };
@@ -123,8 +123,7 @@ fn actual_original_session_open_replay_set_close_freeze_and_subject_issuer() {
     let freeze_current = CurrentQueryFreeze {
         issuer: verified(),
         activation_version: 1,
-        head: &head,
-        selected_revision: &zero,
+        session: Some((&head, &zero)),
         existing_admission: None,
     };
     let (admission, freeze_receipt) =
@@ -144,14 +143,15 @@ fn actual_original_session_open_replay_set_close_freeze_and_subject_issuer() {
             expires_at: at(11)
         }
     );
-    assert!(admission.require_live_intent(&freeze, at(10)).is_ok());
-    assert!(admission.require_live_intent(&freeze, at(11)).is_err());
+    admission.require_intent(&freeze).unwrap();
+    admission.require_live(at(10)).unwrap();
+    assert!(admission.require_live(at(11)).is_err());
     let mut foreign = freeze.clone();
     foreign.actor.owner.principal = "foreign".into();
-    assert!(admission.require_live_intent(&foreign, at(10)).is_err());
+    assert!(admission.require_intent(&foreign).is_err());
     let mut wrong = freeze.clone();
     wrong.raw_request_fingerprint = [99; 32];
-    assert!(admission.require_live_intent(&wrong, at(10)).is_err());
+    assert!(admission.require_intent(&wrong).is_err());
     println!(
         "ISSUER_ADMISSION_SHA={}\nISSUER_PROPERTIES_SHA={}",
         hex(&admission.commitment().unwrap()),
@@ -289,8 +289,7 @@ fn actual_original_session_open_replay_set_close_freeze_and_subject_issuer() {
     let replay = CurrentQueryFreeze {
         issuer: verified(),
         activation_version: 1,
-        head: &head,
-        selected_revision: &zero,
+        session: Some((&head, &zero)),
         existing_admission: Some(&admission),
     };
     assert_eq!(
@@ -303,6 +302,22 @@ fn actual_original_session_open_replay_set_close_freeze_and_subject_issuer() {
     )
     .unwrap();
     assert_eq!(restored, freeze_receipt);
+    require_original_freeze(&freeze_cmd, &admission, &freeze_receipt).unwrap();
+    for mutate in 0..3 {
+        let mut different = freeze_cmd.clone();
+        match mutate {
+            0 => different.absolute_deadline = at(99),
+            1 => different.operation_id = b"another-operation".to_vec(),
+            _ => {
+                let SourceIntent::FreezeQuery(intent) = &mut different.intent else {
+                    unreachable!()
+                };
+                intent.actor.enrollment_revision += 1;
+            }
+        }
+        different.intent_sha256 = different.digest().unwrap();
+        assert!(require_original_freeze(&different, &admission, &freeze_receipt).is_err());
+    }
     let mut changed = restored.clone();
     changed.outcome = SourceOutcome::QueryFrozen {
         admission_sha256: admission.commitment().unwrap(),
@@ -313,14 +328,13 @@ fn actual_original_session_open_replay_set_close_freeze_and_subject_issuer() {
     let new = CurrentQueryFreeze {
         issuer: verified(),
         activation_version: 1,
-        head: &head,
-        selected_revision: &zero,
+        session: Some((&head, &zero)),
         existing_admission: None,
     };
     assert!(plan_freeze_query(&freeze_cmd, &new, None, 5).is_err());
     let mut subject = subject();
-    subject.session_id = admission.session_id;
-    subject.session_revision = admission.session_revision;
+    subject.session_id = head.session_id;
+    subject.session_revision = 0;
     subject.admitted_at = admission.admitted_at;
     subject.expires_at = admission.expires_at;
     subject.original_query_admission_sha256 = admission.commitment().unwrap();
@@ -376,4 +390,83 @@ fn actual_original_session_open_replay_set_close_freeze_and_subject_issuer() {
         ..current
     };
     assert!(plan_attest(&issuance, &wrong, None, None, 6, 1).is_err());
+}
+
+#[test]
+fn ordinary_query_freeze_has_one_identity_and_cannot_attest_a_session() {
+    use meta_protocol::source::query::{FreezeQueryIntent, QueryOrigin};
+    let owner = sessions::SqlOwner {
+        tenant: "tenant".into(),
+        principal: "grant-owner".into(),
+    };
+    let enrolled = issuer_enrollment();
+    let root = issuer_root_route();
+    let route = route();
+    let intent = FreezeQueryIntent {
+        actor: sessions::SessionActor {
+            owner: owner.clone(),
+            issuer_certificate_sha256: enrolled.certificate_sha256,
+            enrollment_revision: 1,
+        },
+        query_operation_id: b"revoke".to_vec(),
+        origin: QueryOrigin::Ordinary,
+        raw_request_fingerprint: [8; 32],
+        effective_properties: SqlProperties(vec![]),
+    };
+    let mut current = CurrentQueryFreeze {
+        issuer: CurrentSessionIssuer {
+            root: &root,
+            route: &route,
+            enrollment: &enrolled,
+            enrollment_revision: 1,
+            certificate_sha256: enrolled.certificate_sha256,
+            authenticated_owner: &owner,
+            effective_at: at(10),
+        },
+        activation_version: 1,
+        session: None,
+        existing_admission: None,
+    };
+    let operation = intent.shared_operation_id().unwrap();
+    let cmd = command(SourceIntent::FreezeQuery(intent.clone()), &operation);
+    let (new, receipt) = plan_freeze_query(&cmd, &current, None, 2).unwrap();
+    let frozen = new.unwrap();
+    assert_eq!(frozen.expires_at, cmd.absolute_deadline);
+    assert_eq!(
+        hex(&cmd.intent_sha256),
+        "8147a12e1c94922b14c36a2e5aceabab922f0a539ec18902f4e903883671e7be"
+    );
+    assert_eq!(
+        hex(&frozen.scoped_request_fingerprint),
+        "e1cbea488e73856a15f468af9ce694999853f469ee0987d74c10ebcc4f594d9c"
+    );
+    assert_eq!(
+        hex(&frozen.commitment().unwrap()),
+        "d0d25ae96b2afd2a6fa4b59a63c9a3f6f4a4b52ff7645d1c1d9d37de9531bfab"
+    );
+    let (_, restored) = OriginalQueryAdmission::decode(&frozen.encode(2).unwrap()).unwrap();
+    assert_eq!(restored, frozen);
+    assert!(restored.evidence().is_err());
+    restored.require_intent(&intent).unwrap();
+    restored.require_live(at(99)).unwrap();
+    assert!(restored.require_live(at(100)).is_err());
+    let mut forged = intent.clone();
+    forged.effective_properties =
+        SqlProperties(vec![sessions::SqlProperty::Catalog("lake".into())]);
+    assert!(SourceIntent::FreezeQuery(forged).encode_body().is_err());
+    let mut session = intent.clone();
+    session.origin = QueryOrigin::Session {
+        id: [1; 16],
+        revision: 0,
+    };
+    assert_eq!(operation, session.shared_operation_id().unwrap());
+    assert!(restored.require_intent(&session).is_err());
+    let different = command(SourceIntent::FreezeQuery(session), &operation);
+    assert!(plan_freeze_query(&different, &current, None, 2).is_err());
+    current.existing_admission = Some(&restored);
+    assert_eq!(
+        plan_freeze_query(&cmd, &current, Some(&receipt), 3).unwrap(),
+        (None, receipt.clone())
+    );
+    assert!(plan_freeze_query(&different, &current, Some(&receipt), 3).is_err());
 }

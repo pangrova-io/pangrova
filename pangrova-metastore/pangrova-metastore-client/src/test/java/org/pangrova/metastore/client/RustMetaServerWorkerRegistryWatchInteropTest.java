@@ -554,7 +554,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             // A successful retirement must release the only tenant-a slot to the next query.
             LiveTenantCapacity.verify(
                     coordAClient.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8),
-                    coordBClient.executionOwner(execution, coordSessionB.expectedPrivatePeerFence(), 8));
+                    coordBClient.executionOwner(execution, coordSessionB.expectedPrivatePeerFence(), 8),
+                    coordinatorTls, execution);
             LiveTaskWindowRecovery.verify(execution, coordAClient, alphaClient, coordSessionA.expectedPrivatePeerFence(),
                     coordinatorTls);
             Duration hardLease = Duration.ofSeconds(180);

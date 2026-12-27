@@ -10,9 +10,10 @@ use meta_protocol::{
         OriginalWriteJournal, SourceAcceptIntent, SourceAuthorityCommand, SourceAuthorityReceipt,
         SourceCell, SourceHead, SourceIntent, SourceOutcome, WriteState, MAX_SOURCE_CELL_BYTES,
     },
+    source::query::OriginalQueryAdmission,
     source::session::{
-        self as sessions, CurrentSessionIssuer, OriginalQueryAdmission, SqlOpenIndex,
-        SqlSessionCell, SqlSessionHead, SqlSessionMutation, SqlSessionRevision, SqlTenantRoster,
+        self as sessions, CurrentSessionIssuer, SqlOpenIndex, SqlSessionCell, SqlSessionHead,
+        SqlSessionMutation, SqlSessionRevision, SqlTenantRoster,
     },
     source::subject::{CurrentSubjectIssuer, SourceSubjectAttestation},
     state::AnchorState,
@@ -64,8 +65,7 @@ pub(super) struct CurrentSqlMutation<'a> {
 pub(super) struct CurrentQueryFreeze<'a> {
     pub issuer: CurrentSessionIssuer<'a>,
     pub activation_version: u64,
-    pub head: &'a SqlSessionHead,
-    pub selected_revision: &'a SqlSessionRevision,
+    pub session: Option<(&'a SqlSessionHead, &'a SqlSessionRevision)>,
     pub existing_admission: Option<&'a OriginalQueryAdmission>,
 }
 pub(super) struct SqlMutationPlan {
@@ -634,6 +634,40 @@ pub(super) fn plan_sql_session(
         receipt,
     })
 }
+/// A live lookup and an original replay must identify the same issuer,
+/// stable operation, deadline, admission, and receipt outcome.
+pub(super) fn require_original_freeze(
+    cmd: &SourceAuthorityCommand,
+    admission: &OriginalQueryAdmission,
+    receipt: &SourceAuthorityReceipt,
+) -> Result<(), CodecError> {
+    let SourceIntent::FreezeQuery(intent) = &cmd.intent else {
+        return Err(CodecError::Kind);
+    };
+    if cmd.operation_id != intent.shared_operation_id()? || cmd.intent_sha256 != cmd.digest()? {
+        return Err(CodecError::Inconsistent);
+    }
+    receipt_matches(cmd, receipt)?;
+    admission.require_intent(intent)?;
+    require_freeze_outcome(admission, receipt)
+}
+
+pub(super) fn require_freeze_outcome(
+    admission: &OriginalQueryAdmission,
+    receipt: &SourceAuthorityReceipt,
+) -> Result<(), CodecError> {
+    if receipt.outcome
+        != (SourceOutcome::QueryFrozen {
+            admission_sha256: admission.commitment()?,
+            admitted_at: admission.admitted_at,
+            expires_at: admission.expires_at,
+        })
+    {
+        return Err(CodecError::Inconsistent);
+    }
+    Ok(())
+}
+
 pub(super) fn plan_freeze_query(
     cmd: &SourceAuthorityCommand,
     current: &CurrentQueryFreeze<'_>,
@@ -660,17 +694,7 @@ pub(super) fn plan_freeze_query(
     }
     match (current.existing_admission, existing) {
         (Some(old), Some(receipt)) => {
-            receipt_matches(cmd, receipt)?;
-            old.require_intent(i)?;
-            if receipt.outcome
-                != (SourceOutcome::QueryFrozen {
-                    admission_sha256: old.commitment()?,
-                    admitted_at: old.admitted_at,
-                    expires_at: old.expires_at,
-                })
-            {
-                return Err(CodecError::Inconsistent);
-            }
+            require_original_freeze(cmd, old, receipt)?;
             return Ok((None, receipt.clone()));
         }
         (None, None) => {}
@@ -679,16 +703,11 @@ pub(super) fn plan_freeze_query(
     if current.issuer.effective_at >= cmd.absolute_deadline {
         return Err(CodecError::Inconsistent);
     }
-    let admission = sessions::plan_freeze(
-        current.head,
-        current.selected_revision,
-        &i.actor.owner,
-        i.session_id,
-        i.expected_revision,
-        &i.query_operation_id,
-        i.raw_request_fingerprint,
-        i.effective_properties.clone(),
+    let admission = meta_protocol::source::query::plan_freeze(
+        i,
+        current.session,
         current.issuer.effective_at,
+        cmd.absolute_deadline,
     )?;
     let receipt = SourceAuthorityReceipt {
         operation_id: cmd.operation_id.clone(),

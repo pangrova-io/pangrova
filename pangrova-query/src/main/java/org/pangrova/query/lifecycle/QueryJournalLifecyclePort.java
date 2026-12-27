@@ -1,14 +1,15 @@
 package org.pangrova.query.lifecycle;
 
-import java.util.function.Predicate;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.journal.QueryAcceptance;
 import org.pangrova.query.api.journal.QueryAcceptanceAdmission;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.security.api.authentication.ForegroundAuthenticationProof;
 
 import java.util.Optional;
+import java.util.function.Predicate;
 
 /** Query lifecycle facts recorded into the sole configured state journal. */
 public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
@@ -36,6 +37,42 @@ public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
     QueryAcceptanceAdmission accept(String queryId, String sql, QuerySession session,
             QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs, ExecutionAnchor anchor);
 
+    /** One tenant-scoped ordinary HTTP request, bound before admission and used through replay. */
+    interface OrdinaryAdmission {
+        QueryAcceptanceRequest request();
+
+        Optional<QueryAcceptance> retained();
+
+        QueryAcceptanceAdmission accept(QueryStateMachine state, ExecutionAnchor anchor, long retentionMs);
+    }
+
+    /** The selected journal owns the request scope and its authoritative receipt lookup. */
+    default OrdinaryAdmission prepareOrdinary(QuerySession session, QueryAcceptanceRequest request,
+            Optional<ForegroundAuthenticationProof> proof, boolean recoverable) {
+        return new OrdinaryAdmission() {
+            @Override
+            public QueryAcceptanceRequest request() {
+                return request;
+            }
+
+            @Override
+            public Optional<QueryAcceptance> retained() {
+                return request.explicitKey()
+                        ? findAcceptance(request.principal(), request.idempotencyKeyDigest())
+                        : Optional.empty();
+            }
+
+            @Override
+            public QueryAcceptanceAdmission accept(QueryStateMachine state, ExecutionAnchor anchor, long retentionMs) {
+                return recoverable
+                        ? acceptRecoverableRead(session.queryId(), state.getSql(), session, state, request,
+                                retentionMs, anchor)
+                        : QueryJournalLifecyclePort.this.accept(session.queryId(), state.getSql(), session, state,
+                                request, retentionMs, anchor);
+            }
+        };
+    }
+
     /**
      * A selected SQL session may need the original statement for the assignment commitment.
      * Journal storage and diagnostics only receive the reporting form held by the state machine.
@@ -50,7 +87,6 @@ public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
             QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs, ExecutionAnchor anchor) {
         return accept(queryId, sql, session, state, request, retentionMs, anchor);
     }
-
 
     Optional<QueryAcceptance> findAcceptance(String principal, String idempotencyKeyDigest);
 

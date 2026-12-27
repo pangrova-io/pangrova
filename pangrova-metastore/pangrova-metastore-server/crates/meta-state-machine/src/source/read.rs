@@ -115,7 +115,7 @@ pub fn read_catalog_config_transfer(
 }
 pub(super) fn live_query_issuer(
     selected: &mut Selected<'_, '_>,
-    i: &sql::FreezeQueryIntent,
+    i: &meta_protocol::source::query::FreezeQueryIntent,
     target: &MetaScopeRoute,
     now: meta_protocol::command::InstantValue,
 ) -> io::Result<bool> {
@@ -163,6 +163,32 @@ pub(super) fn selected_floor_deadline(
     Ok(permitted.then_some(floor.effective_deadline()))
 }
 
+/// Live admissions retain their original hot receipt. A bootstrap row alone
+/// cannot authorize either a foreground lookup or a new journal transition.
+pub(super) fn live_freeze(
+    selected: &mut Selected<'_, '_>,
+    target: &MetaScopeRoute,
+    query: &[u8],
+    now: meta_protocol::command::InstantValue,
+) -> io::Result<Option<(u64, OriginalQueryAdmission, SourceAuthorityReceipt)>> {
+    let Some((rev, admission)) = selected.admission_record(query)? else {
+        return Ok(None);
+    };
+    if admission.require_live(now).is_err() {
+        return Ok(None);
+    }
+    let operation = meta_protocol::source::query::freeze_operation_id(query).map_err(err)?;
+    let SqlReceiptLookup::Found(receipt) =
+        original_sql_receipt(selected, target, &operation, None)?
+    else {
+        return Ok(None);
+    };
+    if rev != receipt.applied_revision || selected.exhausted {
+        return Ok(None);
+    }
+    Ok(Some((rev, admission, receipt)))
+}
+
 /// Exact original admitted query under selected current AuthenticationIssuer and
 /// owner. May survive later session SET/close, but never the original admission
 /// expiry, tenant membership removal or current recovery authority cutoff.
@@ -170,9 +196,7 @@ pub fn read_source_query_admission(
     view: &ReadView<'_>,
     g: u64,
     applied: meta_protocol::storage::PersistedLogId,
-    target: &MetaScopeRoute,
-    intent: &SourceIntent,
-    transport: &meta_protocol::source::transport::SourceTransportActor,
+    command: &SourceAuthorityCommand,
     now: meta_protocol::command::InstantValue,
     membership: meta_protocol::storage::PersistedStoredMembership,
     limits: crate::ApplyLimits,
@@ -184,6 +208,9 @@ pub fn read_source_query_admission(
         meta_protocol::command::InstantValue,
     )>,
 > {
+    let target = &command.route;
+    let intent = &command.intent;
+    let transport = &command.transport_actor;
     let SourceIntent::FreezeQuery(i) = intent else {
         return Ok(None);
     };
@@ -204,10 +231,12 @@ pub fn read_source_query_admission(
     {
         return Ok(None);
     }
-    let Some((rev, admission)) = selected.admission_record(&i.query_operation_id)? else {
+    let Some((rev, admission, receipt)) =
+        live_freeze(&mut selected, target, &i.query_operation_id, now)?
+    else {
         return Ok(None);
     };
-    if admission.require_live_intent(i, now).is_err() {
+    if publication::require_original_freeze(command, &admission, &receipt).is_err() {
         return Ok(None);
     }
     let Some(floor) = selected_floor_deadline(&mut selected, target, now, applied)? else {

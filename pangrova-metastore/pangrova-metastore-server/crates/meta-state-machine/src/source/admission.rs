@@ -434,7 +434,10 @@ pub fn qualify_source_transport(
                 root_route: &root,
                 enrollment: &enrollment,
                 enrollment_revision,
-                original_admission: admission.evidence().map_err(err)?,
+                original_admission: match admission.evidence() {
+                    Ok(v) => v,
+                    Err(_) => no!(),
+                },
                 current_at: now,
             };
             let Some(authorization) =

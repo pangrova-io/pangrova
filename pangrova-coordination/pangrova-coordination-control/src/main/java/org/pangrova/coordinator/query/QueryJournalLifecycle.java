@@ -219,8 +219,8 @@ final class QueryJournalLifecycle
                         context.queryId(), null, null, terminal.name(), audit == null ? null
                                 : audit.terminalFact(context.queryId(), state, terminal),
                         null, grant == null ? null : terminalOutcome(state.status())));
-        if (state.hasSessionJournal()) {
-            state.commitSessionTerminal(fact);
+        if (state.hasJournalPublisher()) {
+            state.publishJournalTerminal(fact);
         } else if (grant == null) {
             journal.appendQueryEventSync(fact);
         } else {

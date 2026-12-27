@@ -3045,6 +3045,7 @@ file {
     field { name: "scoped_request_fingerprint" number: 13 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopedRequestFingerprint" }
     field { name: "effective_properties_sha256" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "effectivePropertiesSha256" }
     field { name: "admission_sha256" number: 15 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "admissionSha256" }
+    field { name: "origin" number: 16 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.SourceQueryOrigin" json_name: "origin" }
     oneof_decl { name: "_cell_revision" }
     oneof_decl { name: "_session_revision" }
   }
@@ -3404,6 +3405,12 @@ file {
     value { name: "CATALOG_CONFIG_TRANSFER_READ_PURPOSE_UNSPECIFIED" number: 0 }
     value { name: "CATALOG_CONFIG_TRANSFER_READ_PURPOSE_LIVE_ORIGINAL_DDL" number: 1 }
     value { name: "CATALOG_CONFIG_TRANSFER_READ_PURPOSE_ORIGINAL_STARTED_CUSTODY" number: 2 }
+  }
+  enum_type {
+    name: "SourceQueryOrigin"
+    value { name: "SOURCE_QUERY_ORIGIN_UNSPECIFIED" number: 0 }
+    value { name: "SOURCE_QUERY_ORIGIN_SESSION" number: 1 }
+    value { name: "SOURCE_QUERY_ORIGIN_ORDINARY" number: 2 }
   }
   enum_type {
     name: "SourceSqlSessionRejection"

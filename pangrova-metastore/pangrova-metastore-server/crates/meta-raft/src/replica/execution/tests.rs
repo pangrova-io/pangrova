@@ -499,6 +499,7 @@ pub(in crate::replica) enum SourceFixture {
     Standard,
     IncompletePage,
     FullQuota,
+    ImportedAdmission(fn() -> meta_protocol::source::query::OriginalQueryAdmission),
     TenantLimit(u32),
     ReceiptLimit(u32),
 }
@@ -528,6 +529,11 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
         let mut page = SourceBootstrapImportPage::decode(&hex(source_vectors::PAGE)).unwrap();
         if matches!(source, SourceFixture::FullQuota) {
             full_sql_quota_fixture(&mut policy, &mut page);
+        }
+        if let SourceFixture::ImportedAdmission(row) = source {
+            use meta_protocol::source::bootstrap::import::SourceBootstrapCell;
+            page.rows.push(SourceBootstrapCell::Admission(row()));
+            rebuild_source_roster(&mut policy, &mut page);
         }
         if let SourceFixture::TenantLimit(limit) = source {
             use meta_protocol::source::{acl::AclCell, bootstrap::import::SourceBootstrapCell};
@@ -563,6 +569,7 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
         match source {
             SourceFixture::Standard
             | SourceFixture::IncompletePage
+            | SourceFixture::ImportedAdmission(_)
             | SourceFixture::TenantLimit(_) => {}
             SourceFixture::FullQuota => source_spec.receipt_budget.max_count = 160,
             SourceFixture::ReceiptLimit(max) => {
@@ -1461,7 +1468,7 @@ async fn source_fixture_command(
     cmd.intent_sha256 = cmd.digest().unwrap();
     apply(sm, &mut f.root, TypedCommand::SourceAuthority(cmd)).await
 }
-fn journal_fixture_command(
+pub(in crate::replica) fn journal_fixture_command(
     db: &GroupDb,
     f: &QualifiedExecutionFixture,
     intent: QueryJournalIntent,
@@ -1822,8 +1829,8 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
         source::input::FrameTransferPhase,
         source::publication::DdlExecutionOwner,
         source::session::{
-            self as sql, FreezeQueryIntent, OriginalQueryAdmission, SessionActor, SqlOwner,
-            SqlProperties, SqlProperty, SqlSessionIntent, SqlSessionMutation,
+            self as sql, SessionActor, SqlOwner, SqlProperties, SqlProperty, SqlSessionIntent,
+            SqlSessionMutation,
         },
     };
     use sha2::{Digest, Sha256};
@@ -2015,11 +2022,14 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
     };
     selected.active[0].require_head(&selected_head).unwrap();
     let query = "actual-set";
+    use meta_protocol::source::query::{FreezeQueryIntent, OriginalQueryAdmission, QueryOrigin};
     let freeze = FreezeQueryIntent {
         actor: issuer.clone(),
         query_operation_id: query.as_bytes().to_vec(),
-        session_id: session,
-        expected_revision: 0,
+        origin: QueryOrigin::Session {
+            id: session,
+            revision: 0,
+        },
         raw_request_fingerprint: [25; 32],
         effective_properties: props,
     };
@@ -2040,7 +2050,7 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
     let (_, admission) = OriginalQueryAdmission::decode(&value(
         &db,
         Family::State,
-        &sql::sql_query_admission_key(g, query.as_bytes()).unwrap(),
+        &meta_protocol::source::query::admission_key(g, query.as_bytes()).unwrap(),
     ))
     .unwrap();
     // This controlled current fixture acquires the actual original execution

@@ -399,7 +399,7 @@ impl RunningGroup {
         clock: Arc<dyn TrustedReadClock>,
     ) -> Result<
         (
-            SourceSelectedObservation<meta_protocol::source::session::OriginalQueryAdmission>,
+            SourceSelectedObservation<meta_protocol::source::query::OriginalQueryAdmission>,
             crate::replica::ReadPublication,
         ),
         ReadFailure,

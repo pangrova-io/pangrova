@@ -10,7 +10,8 @@ use crate::{
     root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
     source::acl::{TableIdentity, FEATURE_SOURCE_PUBLICATION},
     source::catalog::{CatalogMutation, CatalogMutationIntent},
-    source::session::{FreezeQueryIntent, SqlProperties, SqlSessionIntent},
+    source::query::FreezeQueryIntent,
+    source::session::{SqlProperties, SqlSessionIntent},
     source::subject::SourceSubjectAttestation,
     state::AnchorState,
     storage::{self, CodecError, Cursor, Kind},
@@ -2587,7 +2588,7 @@ pub enum SourceRelativeValue {
     Source(SourceCell),
     Subject(crate::source::subject::SourceSubjectAttestation),
     Session(crate::source::session::SqlSessionCell),
-    Admission(crate::source::session::OriginalQueryAdmission),
+    Admission(crate::source::query::OriginalQueryAdmission),
     Catalog(crate::source::catalog::CatalogCell),
 }
 #[derive(Debug)]
@@ -2604,7 +2605,8 @@ pub fn validate_source_relative_record(
     use crate::{
         source::acl::AclCell,
         source::catalog::CatalogCell,
-        source::session::{sql_query_admission_key, OriginalQueryAdmission, SqlSessionCell},
+        source::query::{admission_key, OriginalQueryAdmission},
+        source::session::SqlSessionCell,
         source::subject::{source_subject_key, SourceSubjectAttestation},
     };
     if auxiliary {
@@ -2635,7 +2637,7 @@ pub fn validate_source_relative_record(
             let (r, v) = OriginalQueryAdmission::decode(raw)?;
             (
                 r,
-                sql_query_admission_key(1, &v.query_operation_id)?,
+                admission_key(1, &v.query_operation_id)?,
                 SourceRelativeValue::Admission(v),
             )
         }

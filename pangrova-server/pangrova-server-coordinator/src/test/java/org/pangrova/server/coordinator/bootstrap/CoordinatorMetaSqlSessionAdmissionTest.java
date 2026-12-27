@@ -62,7 +62,7 @@ final class CoordinatorMetaSqlSessionAdmissionTest {
                 now.minusSeconds(1), now.plusSeconds(60));
         var owner = new SourceCatalogIntentCodec.DdlOwner(anchor, "ab".repeat(32), 4);
         var issuer = new Issuer(new Owner(TENANT, PRINCIPAL), "cd".repeat(32), 9);
-        var request = new FreezeQuery(issuer, QUERY_ID, SESSION_ID, 2, RAW,
+        var request = new FreezeQuery(issuer, QUERY_ID, new SourceIssuerIntentCodec.Session(SESSION_ID, 2), RAW,
                 List.of(new Property(PropertyName.SCHEMA, "analytics")));
         var committed = frozen(request, now.minusSeconds(1), now.plusSeconds(60));
         var issued = new CoordinatorMetaSqlSessionAdmission.Admitted(owner, committed, now, admitted);
@@ -94,7 +94,7 @@ final class CoordinatorMetaSqlSessionAdmissionTest {
         var session = session(2, Map.of("catalog", "lake", "schema", "analytics"));
         var selected = session.sqlSessionAdmission().orElseThrow();
         var issuer = new Issuer(new Owner(TENANT, PRINCIPAL), "cd".repeat(32), 9);
-        var request = new FreezeQuery(issuer, QUERY_ID, SESSION_ID, 2, RAW,
+        var request = new FreezeQuery(issuer, QUERY_ID, new SourceIssuerIntentCodec.Session(SESSION_ID, 2), RAW,
                 List.of(new Property(PropertyName.CATALOG, "lake"), new Property(PropertyName.SCHEMA, "analytics")));
         Instant originalDeadline = now.minusSeconds(1);
         var committed = frozen(request, now.minusSeconds(2), now.plusSeconds(60));
@@ -157,7 +157,7 @@ final class CoordinatorMetaSqlSessionAdmissionTest {
                 session, mutation);
         assertRejected(new CoordinatorMetaSqlSessionAdmission(process(), id -> Optional.of(foreign), issuer),
                 session, mutation);
-        assertRejected(new CoordinatorMetaSqlSessionAdmission(new CoordinatorMetaSqlSessionAdmission.ProcessAuthority() {
+        assertRejected(new CoordinatorMetaSqlSessionAdmission(new MetaQueryOwner() {
             @Override public CoordinatorProcessFence currentProcessFence() {
                 return process().currentProcessFence();
             }
@@ -188,8 +188,8 @@ final class CoordinatorMetaSqlSessionAdmissionTest {
                 .isEqualTo(SqlSessionFailureReason.UNAVAILABLE);
     }
 
-    private static CoordinatorMetaSqlSessionAdmission.ProcessAuthority process() {
-        return new CoordinatorMetaSqlSessionAdmission.ProcessAuthority() {
+    private static MetaQueryOwner process() {
+        return new MetaQueryOwner() {
             @Override public CoordinatorProcessFence currentProcessFence() {
                 return CoordinatorProcessFence.newBuilder().setIdentity(CoordinatorProcessIdentity.newBuilder()
                         .setCoordinatorId("coordinator-a").setIncarnation("incarnation-a")).build();

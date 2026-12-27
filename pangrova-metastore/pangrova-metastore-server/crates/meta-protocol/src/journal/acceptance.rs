@@ -11,7 +11,8 @@ use crate::{
     root::directory::EXECUTION_OWNER_SCOPE,
     source::input::FrameTransferPhase,
     source::publication::{CurrentDdlOwner, DdlExecutionOwner},
-    source::session::{OriginalQueryAdmission, SqlOwner, SqlProperty},
+    source::query::{OriginalQueryAdmission, QueryOrigin},
+    source::session::{SqlOwner, SqlProperty},
     state::generation_prefix,
     storage::{self, CodecError, Cursor, Kind, PersistedLogId},
 };
@@ -416,6 +417,40 @@ impl QueryJournalDraft {
         self.append(&mut p, max)?;
         Ok(Sha256::digest(&p).into())
     }
+    /// The draft and its original admission are immutable through every journal phase.
+    /// A persisted START, if present, must fit the same interval as its live counterpart.
+    fn require_admission(
+        &self,
+        admission: &OriginalQueryAdmission,
+        started_deadline: Option<InstantValue>,
+    ) -> Result<(), CodecError> {
+        self.owner.require_query(&admission.query_operation_id)?;
+        // Event timestamps are truncated to milliseconds. Compare their lower bound
+        // to the exclusive upper limit without rounding away a sub-millisecond lease.
+        let event = InstantValue {
+            epoch_second: 0,
+            nano: 0,
+        }
+        .checked_add_millis(self.timestamp_ms)?;
+        if self.subject != admission.owner
+            || self.sql_admission_sha256 != admission.commitment()?
+            || self.request_fingerprint != admission.scoped_request_fingerprint
+            || (admission.origin == QueryOrigin::Ordinary
+                && self.assignment_statement_sha256.is_some())
+            || self.timestamp_ms < event_millis(admission.admitted_at)?
+            || event >= admission.expires_at
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        if let Some(deadline) = started_deadline {
+            require_start_deadline(
+                event.max(admission.admitted_at),
+                deadline,
+                admission.expires_at,
+            )?;
+        }
+        Ok(())
+    }
     pub fn require_current(
         &self,
         policy: &QueryJournalProviderPolicy,
@@ -425,13 +460,9 @@ impl QueryJournalDraft {
         clock: InstantValue,
     ) -> Result<(), CodecError> {
         self.append(&mut Vec::new(), policy.maximum_event_bytes)?;
-        self.owner.require_query(&admission.query_operation_id)?;
-        if self.subject != admission.owner
-            || self.sql_admission_sha256 != admission.commitment()?
-            || self.request_fingerprint != admission.scoped_request_fingerprint
-            || clock < admission.admitted_at
+        self.require_admission(admission, None)?;
+        if clock < admission.admitted_at
             || clock >= admission.expires_at
-            || self.timestamp_ms < event_millis(admission.admitted_at)?
             || self.timestamp_ms > event_millis(clock)?
         {
             return Err(CodecError::Inconsistent);
@@ -918,6 +949,25 @@ pub enum QueryJournalRecord {
     },
 }
 impl QueryJournalRecord {
+    /// Recheck the initial event against the immutable admission selected at recovery.
+    /// Terminal publication is independently authorized and can outlive that admission.
+    pub fn require_original_admission(
+        &self,
+        admission: &OriginalQueryAdmission,
+    ) -> Result<(), CodecError> {
+        match self {
+            Self::Pending(v) => v
+                .draft
+                .require_admission(admission, v.transfer.started_deadline),
+            Self::Accepted {
+                value,
+                accepted_transfer,
+                ..
+            } => value
+                .accepted_draft()
+                .require_admission(admission, Some(accepted_transfer.started_deadline)),
+        }
+    }
     pub fn query_id(&self) -> &str {
         match self {
             Self::Pending(v) => &v.draft.owner.execution_id,
@@ -1811,8 +1861,11 @@ pub fn require_accepted_session_assignment(
         || index != &QueryJournalIdempotency::for_acceptance(accepted, max_event_bytes)?
         || admission.owner != *subject
         || admission.query_operation_id != assignment_operation
-        || admission.session_id != session
-        || admission.session_revision != revision
+        || admission.origin
+            != (QueryOrigin::Session {
+                id: session,
+                revision,
+            })
         || accepted.sql_admission_sha256 != admission.commitment()?
         || accepted.request_fingerprint != admission.scoped_request_fingerprint
         || accepted.assignment_statement_sha256
@@ -1836,7 +1889,7 @@ pub fn session_assignment_statement_sha256(
     property: &SqlProperty,
 ) -> Result<Hash, CodecError> {
     let mut p = b"PANGROVA-QUERY-JOURNAL-SET-STATEMENT-V17\0".to_vec();
-    p.extend(admission.commitment()?);
+    p.extend(admission.evidence()?.original_query_admission_sha256);
     property.append(&mut p)?;
     Ok(Sha256::digest(&p).into())
 }
@@ -1956,14 +2009,18 @@ mod tests {
         let admission = OriginalQueryAdmission {
             owner: subject.clone(),
             query_operation_id: b"query".to_vec(),
-            session_id: [1; 16],
-            session_revision: 7,
+            origin: QueryOrigin::Session {
+                id: [1; 16],
+                revision: 7,
+            },
             admitted_at: at(10),
             expires_at: at(100),
             raw_request_fingerprint: [2; 32],
-            scoped_request_fingerprint: OriginalQueryAdmission::scoped_fingerprint(
-                &subject, [1; 16], 7, [2; 32],
-            ),
+            scoped_request_fingerprint: QueryOrigin::Session {
+                id: [1; 16],
+                revision: 7,
+            }
+            .scoped_fingerprint(&subject, [2; 32]),
             effective_properties_sha256: [3; 32],
         };
         let owner = DdlExecutionOwner {
@@ -2033,6 +2090,92 @@ mod tests {
         };
         (accepted, admission, route, anchor)
     }
+
+    fn restored_initial_records(value: &QueryJournalAcceptance) -> [QueryJournalRecord; 2] {
+        let pending = QueryJournalRecord::Pending(PendingJournalAcceptance {
+            draft: value.accepted_draft(),
+            transfer: JournalTransfer::reserved(PersistedLogId {
+                term: 1,
+                node_id: 1,
+                index: 12,
+            }),
+        });
+        [pending, fixture_committed_record(value, 1024).unwrap()].map(|record| {
+            let bytes = record.encode(12, 1024).unwrap();
+            QueryJournalRecord::decode(&bytes, 1024).unwrap().1
+        })
+    }
+
+    fn ordinary() -> (QueryJournalAcceptance, OriginalQueryAdmission) {
+        let (mut value, mut admission, _, _) = fixture();
+        admission.origin = QueryOrigin::Ordinary;
+        admission.scoped_request_fingerprint = admission
+            .origin
+            .scoped_fingerprint(&admission.owner, admission.raw_request_fingerprint);
+        admission.effective_properties_sha256 = crate::source::session::SqlProperties(vec![])
+            .commitment()
+            .unwrap();
+        let bytes = admission.encode(1).unwrap();
+        let (_, admission) = OriginalQueryAdmission::decode(&bytes).unwrap();
+        value.request_fingerprint = admission.scoped_request_fingerprint;
+        value.sql_admission_sha256 = admission.commitment().unwrap();
+        value.assignment_statement_sha256 = None;
+        (value, admission)
+    }
+
+    #[test]
+    fn ordinary_query_cannot_commit_an_assignment_statement() {
+        let (_, admission) = ordinary();
+        let property = SqlProperty::Catalog("lake".into());
+        assert!(session_assignment_statement_sha256(&admission, &property).is_err());
+    }
+
+    #[test]
+    fn restored_journal_cannot_carry_a_session_assignment_for_an_ordinary_query() {
+        let (session, selected, _, _) = fixture();
+        let (mut value, admission) = ordinary();
+        for record in restored_initial_records(&session) {
+            record.require_original_admission(&selected).unwrap();
+        }
+        for record in restored_initial_records(&value) {
+            record.require_original_admission(&admission).unwrap();
+        }
+        // Rebuild the whole pair of event proofs after transplanting a real SET digest.
+        value.assignment_statement_sha256 = session.assignment_statement_sha256;
+        let rejected = restored_initial_records(&value)
+            .map(|record| record.require_original_admission(&admission).is_err());
+        assert_eq!(rejected, [true, true]);
+    }
+
+    #[test]
+    fn restored_journal_initial_start_deadline_cannot_outlive_admission() {
+        let (mut value, mut admission) = ordinary();
+        // The committed fixture started with a deadline at 30. Reservation has no START yet.
+        admission.expires_at = at(30);
+        value.sql_admission_sha256 = admission.commitment().unwrap();
+        for record in restored_initial_records(&value) {
+            record.require_original_admission(&admission).unwrap();
+        }
+        admission.expires_at = at(29);
+        value.sql_admission_sha256 = admission.commitment().unwrap();
+        let [pending, accepted] = restored_initial_records(&value);
+        pending.require_original_admission(&admission).unwrap();
+        assert!(accepted.require_original_admission(&admission).is_err());
+    }
+
+    #[test]
+    fn restored_journal_timestamp_respects_exclusive_expiry_at_millisecond_precision() {
+        let (mut value, mut admission) = ordinary();
+        admission.expires_at = at(11);
+        value.sql_admission_sha256 = admission.commitment().unwrap();
+        let [pending, _] = restored_initial_records(&value);
+        assert!(pending.require_original_admission(&admission).is_err());
+        admission.expires_at.nano = 1_000;
+        value.sql_admission_sha256 = admission.commitment().unwrap();
+        let [pending, _] = restored_initial_records(&value);
+        pending.require_original_admission(&admission).unwrap();
+    }
+
     #[test]
     fn accepted_primary_index_and_session_assignment_are_exact() {
         let (a, q, route, anchor) = fixture();

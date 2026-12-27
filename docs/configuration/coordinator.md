@@ -45,7 +45,8 @@ and an active exclusive `coordinator.admission.state-directory` process owner.
 Use the same authoritative metadata database and signed peer key across
 query-serving Coordinators, with independent persistent process directories.
 In Meta mode the Rust service owns session state, tenant reservations and
-the acceptance and terminal events of explicitly selected sessions.
+the acceptance and terminal events of authenticated HTTP queries, with
+or without an explicit SQL session.
 The Coordinator still needs PostgreSQL for other work. Missing
 required Meta credentials or durable admission prerequisites prevent startup.
 Outside Meta mode the lifecycle endpoint is absent without its prerequisites.
@@ -178,7 +179,14 @@ the signed tenant limit. Zero in the signed policy prevents new grants.
 An owner losing its lease does not release a slot. The original grant or
 its fenced successor must retire after the work has drained.
 
-For a selected SQL session, the Coordinator next commits an
+An ordinary HTTP submission needs a proof from the configured authentication
+manager. The Coordinator binds it to the parsed query ID, principal and
+request fingerprint and then to the resolved tenant. An accepted retry
+keeps the original query ID. An explicit key can retrieve that acceptance
+when the tenant is already at capacity. A request admitted without a
+session cannot be used for a session assignment.
+
+For both foreground origins the Coordinator commits an
 `OriginalQueryAdmission` through the dedicated AuthenticationIssuer channel and
 then drives the original `QueryJournalService` reserve/START/ACK/VERIFY/commit
 sequence. The Coordinator channel handles reserve and commit. The

@@ -7,6 +7,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.security.api.authentication.ForegroundAuthenticationProof;
+import org.pangrova.security.api.authentication.ForegroundAuthenticationProof.ForegroundSessionRevision;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -128,9 +129,10 @@ public final class SqlSessionAdmission {
     /** Exact original request and resolved session identity; the configured issuer verifies provenance. */
     public ForegroundAuthenticationProof.ForegroundQueryAdmission foregroundBinding() {
         var state = state();
+        var selected = new ForegroundSessionRevision(state.selection().sessionId(), state.selection().revision());
         return new ForegroundAuthenticationProof.ForegroundQueryAdmission(
                 new ForegroundAuthenticationProof.ForegroundQueryRequest(queryId(), state.owner().principal(),
-                        state.selection().sessionId(), state.selection().revision(), rawRequestFingerprint()),
+                        Optional.of(selected), rawRequestFingerprint()),
                 state.owner().tenantId(), scopedRequestFingerprint());
     }
 

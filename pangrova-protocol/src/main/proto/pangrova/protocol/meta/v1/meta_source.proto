@@ -458,6 +458,12 @@ message ReadSourceQueryAdmissionRequest {
   AnchorInstant status_deadline = 2;
 }
 
+enum SourceQueryOrigin {
+  SOURCE_QUERY_ORIGIN_UNSPECIFIED = 0;
+  SOURCE_QUERY_ORIGIN_SESSION = 1;
+  SOURCE_QUERY_ORIGIN_ORDINARY = 2;
+}
+
 message SourceQueryAdmissionObservation {
   ReadRoute route = 1;
   RaftLogId applied = 2;
@@ -474,6 +480,8 @@ message SourceQueryAdmissionObservation {
   bytes scoped_request_fingerprint = 13;
   bytes effective_properties_sha256 = 14;
   bytes admission_sha256 = 15;
+  // Session requires both fields 8 and 9. Ordinary has neither.
+  SourceQueryOrigin origin = 16;
 }
 
 message ReadSourceQueryAdmissionResponse {

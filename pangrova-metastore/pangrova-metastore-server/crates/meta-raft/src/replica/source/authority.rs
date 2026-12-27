@@ -1043,7 +1043,7 @@ pub(crate) async fn read_source_query_admission(
     clock: Arc<dyn TrustedReadClock>,
 ) -> Result<
     (
-        SourceSelectedObservation<meta_protocol::source::session::OriginalQueryAdmission>,
+        SourceSelectedObservation<meta_protocol::source::query::OriginalQueryAdmission>,
         crate::replica::ReadPublication,
     ),
     ReadFailure,
@@ -1073,9 +1073,7 @@ pub(crate) async fn read_source_query_admission(
                     view,
                     selected.generation,
                     applied,
-                    &command.route,
-                    &command.intent,
-                    &command.transport_actor,
+                    &command,
                     observed,
                     membership,
                     inner.apply_limits,

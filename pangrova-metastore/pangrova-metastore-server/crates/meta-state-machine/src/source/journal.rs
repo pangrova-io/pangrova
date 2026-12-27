@@ -44,10 +44,14 @@ fn current_admission(
     {
         return Ok(None);
     }
-    let Some(admission) = selected.admission(query.as_bytes())? else {
+    let Some((_, admission, receipt)) =
+        read::live_freeze(selected, &source_route, query.as_bytes(), now)?
+    else {
         return Ok(None);
     };
-    if &admission.owner != owner || now < admission.admitted_at || now >= admission.expires_at {
+    if &admission.owner != owner
+        || publication::require_freeze_outcome(&admission, &receipt).is_err()
+    {
         return Ok(None);
     }
     Ok(Some(admission))

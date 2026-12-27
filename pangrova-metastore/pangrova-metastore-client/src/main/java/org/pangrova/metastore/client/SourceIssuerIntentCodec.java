@@ -104,15 +104,42 @@ public final class SourceIssuerIntentCodec {
         @Override public int tag() { return 3; }
     }
 
-    /** Original immutable request identity; effective properties are validated by the original Java SQL owner. */
-    public record FreezeQuery(Issuer issuer, String query, UUID session, long revision,
+    /** The origin describes one authenticated request. It does not grant authority to issue it. */
+    public sealed interface QueryOrigin permits Session, Ordinary {}
+
+    public record Session(UUID session, long revision) implements QueryOrigin {
+        public Session {
+            requireSession(session);
+            requireRevision(revision);
+        }
+    }
+
+    /** An authenticated foreground query without a selected SQL session. */
+    public record Ordinary() implements QueryOrigin {}
+
+    public record FreezeQuery(Issuer issuer, String query, QueryOrigin origin,
             String rawRequestSha256, List<Property> effectiveProperties) {
         public FreezeQuery {
             Objects.requireNonNull(issuer);
-            requireSession(session);
-            requireRevision(revision);
             digestBytes(rawRequestSha256);
             effectiveProperties = List.copyOf(effectiveProperties);
+            requireProperties(origin, effectiveProperties);
+        }
+    }
+
+    private static void requireProperties(QueryOrigin origin, List<Property> properties) {
+        if (Objects.requireNonNull(origin) instanceof Ordinary && !properties.isEmpty()) throw invalid();
+    }
+
+    private static void writeOrigin(DataOutputStream out, QueryOrigin origin) throws IOException {
+        if (origin instanceof Session selected) {
+            out.writeByte(1);
+            writeUuid(out, selected.session());
+            out.writeLong(selected.revision());
+        } else if (origin instanceof Ordinary) {
+            out.writeByte(2);
+        } else {
+            throw invalid();
         }
     }
 
@@ -176,13 +203,12 @@ public final class SourceIssuerIntentCodec {
         return intent(SourceIntentKind.SOURCE_INTENT_KIND_SESSION_VALUE, op, body, stable, deadline);
     }
 
-    /** Freeze one original already authenticated query and its exact immutable selected session revision. */
+    /** Freeze one authenticated foreground query with its original origin and properties. */
     public static EncodedIssuerIntent freeze(FreezeQuery query, Instant deadline) {
         byte[] body = encode(out -> {
             writeActor(out, query.issuer());
             frame(out, utf8(query.query(), MAX_ID_BYTES));
-            writeUuid(out, query.session());
-            out.writeLong(query.revision());
+            writeOrigin(out, query.origin());
             out.write(digestBytes(query.rawRequestSha256()));
             writeProperties(out, query.effectiveProperties());
         });
@@ -212,7 +238,8 @@ public final class SourceIssuerIntentCodec {
     private static byte[] subjectBody(Issuer issuer, FrozenAdmission admission, Instant authenticatedAt,
             Instant subjectExpiresAt, String statementSha256) {
         var query = admission.original();
-        if (!issuer.owner().equals(query.issuer().owner()) || authenticatedAt.isAfter(admission.admittedAt())
+        if (!(query.origin() instanceof Session selected) || !issuer.owner().equals(query.issuer().owner())
+                || authenticatedAt.isAfter(admission.admittedAt())
                 || !admission.admittedAt().isBefore(subjectExpiresAt)
                 || subjectExpiresAt.isAfter(admission.expiresAt())) {
             throw invalid();
@@ -220,8 +247,8 @@ public final class SourceIssuerIntentCodec {
         return encode(out -> {
             writeActor(out, issuer);
             frame(out, utf8(query.query(), MAX_ID_BYTES));
-            writeUuid(out, query.session());
-            out.writeLong(query.revision());
+            writeUuid(out, selected.session());
+            out.writeLong(selected.revision());
             out.write(digestBytes(admission.admissionSha256()));
             writeInstant(out, authenticatedAt);
             writeInstant(out, admission.admittedAt());
@@ -232,22 +259,20 @@ public final class SourceIssuerIntentCodec {
 
     /** Verify real selected admission fields against the same original canonical query and properties. */
     public static String admissionCommitment(FreezeQuery query, Instant admittedAt, Instant expiresAt) {
-        return admissionCommitment(query.issuer().owner(), query.query(), query.session(), query.revision(),
+        return admissionCommitment(query.issuer().owner(), query.query(), query.origin(),
                 query.rawRequestSha256(), query.effectiveProperties(), admittedAt, expiresAt);
     }
 
     /** The original durable semantic value is independent of the issuing TLS leaf. */
-    public static String admissionCommitment(Owner owner, String query, UUID session, long revision,
+    public static String admissionCommitment(Owner owner, String query, QueryOrigin origin,
             String rawRequestSha256, List<Property> effectiveProperties, Instant admittedAt, Instant expiresAt) {
-        requireSession(session);
-        if (revision < 0 || revision > MAX_REVISION || !admittedAt.isBefore(expiresAt)) throw invalid();
-        String scoped = Sha256Digests.sha256Hex(("pangrova-sql-session-v1\0" + owner.tenant() + "\0"
-                + session + "\0" + revision + "\0" + rawRequestSha256).getBytes(StandardCharsets.UTF_8));
+        requireProperties(origin, effectiveProperties);
+        if (!admittedAt.isBefore(expiresAt)) throw invalid();
+        String scoped = scopedRequestCommitment(owner, origin, rawRequestSha256);
         return hex(hash(ADMISSION_DOMAIN, encode(out -> {
             writeOwner(out, owner);
             frame(out, utf8(query, MAX_ID_BYTES));
-            writeUuid(out, session);
-            out.writeLong(revision);
+            writeOrigin(out, origin);
             writeInstant(out, admittedAt);
             writeInstant(out, expiresAt);
             out.write(digestBytes(rawRequestSha256));
@@ -256,11 +281,24 @@ public final class SourceIssuerIntentCodec {
         })));
     }
 
-    /** Exact original SQL session request fingerprint, not a new credential. */
     public static String scopedRequestCommitment(FreezeQuery query) {
-        return Sha256Digests.sha256Hex(("pangrova-sql-session-v1\0" + query.issuer().owner().tenant() + "\0"
-                + query.session() + "\0" + query.revision() + "\0" + query.rawRequestSha256())
-                .getBytes(StandardCharsets.UTF_8));
+        return scopedRequestCommitment(query.issuer().owner(), query.origin(), query.rawRequestSha256());
+    }
+
+    /** Compute the exact original request scope before the issuer performs a retained acceptance read. */
+    public static String scopedRequestCommitment(Owner owner, QueryOrigin origin, String rawRequestSha256) {
+        requireOwner(owner);
+        digestBytes(rawRequestSha256);
+        String prefix;
+        if (origin instanceof Session selected) {
+            prefix = "pangrova-sql-session-v1\0" + owner.tenant() + "\0"
+                    + selected.session() + "\0" + selected.revision() + "\0";
+        } else if (origin instanceof Ordinary) {
+            prefix = "pangrova-ordinary-query-v1\0" + owner.tenant() + "\0";
+        } else {
+            throw invalid();
+        }
+        return Sha256Digests.sha256Hex((prefix + rawRequestSha256).getBytes(StandardCharsets.UTF_8));
     }
 
     /** Exact original four durable property values in their canonical wire order. */

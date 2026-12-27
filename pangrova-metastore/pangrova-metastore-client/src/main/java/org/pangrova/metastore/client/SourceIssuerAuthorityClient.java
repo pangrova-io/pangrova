@@ -11,8 +11,10 @@ import org.pangrova.metastore.client.SourceIssuerIntentCodec.EncodedIssuerIntent
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.FreezeQuery;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.FrozenAdmission;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Issuer;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec.Ordinary;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Property;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.PropertyName;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec.Session;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.SessionAction;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
@@ -24,6 +26,8 @@ import org.pangrova.protocol.meta.v1.ReadSourceQueryAdmissionRequest;
 import org.pangrova.protocol.meta.v1.ReadSourceQueryAdmissionResponse;
 import org.pangrova.protocol.meta.v1.ReadSourceSqlSessionRequest;
 import org.pangrova.protocol.meta.v1.ReadSourceSqlSessionResponse;
+import org.pangrova.protocol.meta.v1.SourceQueryAdmissionObservation;
+import org.pangrova.protocol.meta.v1.SourceQueryOrigin;
 import org.pangrova.protocol.meta.v1.SourceSqlSessionActiveHead;
 import org.pangrova.protocol.meta.v1.SourceSqlSessionClosedHead;
 import org.pangrova.protocol.meta.v1.SourceSqlSessionAssignmentReceipt;
@@ -401,7 +405,7 @@ public final class SourceIssuerAuthorityClient {
         };
     }
 
-    /** Freeze original current session admission using the exact server-committed admitted time and expiry. */
+    /** Freeze an authenticated request using the exact committed admission time and expiry. */
     public AdmissionResult freeze(FreezeQuery query, Instant deadline, MetaCallDeadline workflow) {
         var request = request(SourceIssuerIntentCodec.freeze(query, deadline));
         var response = mutate(request, deadline, workflow);
@@ -411,8 +415,8 @@ public final class SourceIssuerAuthorityClient {
         if (!receipt.hasQueryFrozen() || !value.hasAdmittedAt() || !value.hasExpiresAt()) {
             throw invalid("Missing original committed query admission times");
         }
-        var selected = admission(query, value.getAdmittedAt(), value.getExpiresAt(), value.getAdmissionSha256(),
-                workflow);
+        var selected = admission(query, deadline, value.getAdmittedAt(), value.getExpiresAt(),
+                value.getAdmissionSha256(), workflow);
         Instant now = Instant.now();
         if (selected.admission().admittedAt().isAfter(now)) throw invalid("Future original query admission");
         if (!now.isBefore(selected.admission().expiresAt())) {
@@ -433,13 +437,12 @@ public final class SourceIssuerAuthorityClient {
         if (!response.hasObservation()) throw invalid("Missing selected original query admission");
         var value = response.getObservation();
         if (!value.hasObservedAt() || !value.hasAdmittedAt() || !value.hasExpiresAt()
-                || !value.hasSessionRevision()) throw invalid("Missing original query admission identity");
+                || !matchesOrigin(query, value)) throw invalid("Invalid original query admission identity");
         Instant observed = ReadObservationChecks.requireCut(route, value.getRoute(), value.getApplied(),
                 value.hasCellRevision(), value.getCellRevision(), value.getObservedAt(), statusDeadline);
         if (!value.getTenant().equals(query.issuer().owner().tenant())
                 || !value.getPrincipal().equals(query.issuer().owner().principal())
                 || !value.getQueryOperationId().equals(ByteString.copyFromUtf8(query.query()))
-                || !uuid(value.getSessionId()).equals(query.session()) || value.getSessionRevision() != query.revision()
                 || !SourceAuthorityChecks.digestMatches(query.rawRequestSha256(), value.getRawRequestFingerprint())
                 || !SourceAuthorityChecks.digestMatches(SourceIssuerIntentCodec.scopedRequestCommitment(query),
                     value.getScopedRequestFingerprint())
@@ -447,8 +450,8 @@ public final class SourceIssuerAuthorityClient {
                     query.effectiveProperties()), value.getEffectivePropertiesSha256())) {
             throw invalid("Changed original query admission");
         }
-        var selected = admission(query, value.getAdmittedAt(), value.getExpiresAt(), value.getAdmissionSha256(),
-                workflow);
+        var selected = admission(query, originalDeadline, value.getAdmittedAt(), value.getExpiresAt(),
+                value.getAdmissionSha256(), workflow);
         if (observed.isBefore(selected.admission().admittedAt())
                 || !observed.isBefore(selected.admission().expiresAt())) {
             throw invalid("Original selected query is not live");
@@ -524,11 +527,26 @@ public final class SourceIssuerAuthorityClient {
         return new SubjectCommitted(expected, receipt);
     }
 
-    private static VerifiedAdmission admission(FreezeQuery query, AnchorInstant admittedAt, AnchorInstant expiresAt,
-            ByteString sha256, MetaCallDeadline workflow) {
+    private static boolean matchesOrigin(FreezeQuery query, SourceQueryAdmissionObservation value) {
+        if (query.origin() instanceof Session session) {
+            return value.getOrigin() == SourceQueryOrigin.SOURCE_QUERY_ORIGIN_SESSION
+                    && SourceIssuerIntentCodec.sessionId(session.session()).equals(value.getSessionId())
+                    && value.hasSessionRevision() && value.getSessionRevision() == session.revision();
+        }
+        return query.origin() instanceof Ordinary
+                && value.getOrigin() == SourceQueryOrigin.SOURCE_QUERY_ORIGIN_ORDINARY
+                && value.getSessionId().isEmpty() && !value.hasSessionRevision();
+    }
+
+    private static VerifiedAdmission admission(FreezeQuery query, Instant originalDeadline, AnchorInstant admittedAt,
+            AnchorInstant expiresAt, ByteString sha256, MetaCallDeadline workflow) {
         try {
+            var expiry = MetaWireCodec.decodeInstant(expiresAt);
+            if (query.origin() instanceof Ordinary && !expiry.equals(originalDeadline)) {
+                throw invalid("Ordinary admission changed the original freeze deadline");
+            }
             return new VerifiedAdmission(new FrozenAdmission(query, MetaWireCodec.decodeInstant(admittedAt),
-                    MetaWireCodec.decodeInstant(expiresAt), SourceAuthorityChecks.digest(sha256)), workflow);
+                    expiry, SourceAuthorityChecks.digest(sha256)), workflow);
         } catch (IllegalArgumentException | DateTimeException malformed) {
             throw invalid("Invalid exact original committed query admission");
         }

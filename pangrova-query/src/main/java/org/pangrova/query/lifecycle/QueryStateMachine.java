@@ -312,35 +312,35 @@ public class QueryStateMachine {
     private final List<QueryStateChangeListener> listeners = new CopyOnWriteArrayList<>();
     private volatile Runnable beforeTerminalTransition = () -> { };
     private volatile java.util.function.Supplier<QueryOperation> transitionOperations;
-    private volatile java.util.function.Consumer<QueryStateEvent> sessionTerminal;
+    private volatile java.util.function.Consumer<QueryStateEvent> terminalPublisher;
 
-    /** Bind the authority that already committed this session admission. The
+    /** Bind the authority that already committed this query admission. The
      * terminal event and execution release must use that same authority. */
-    public synchronized void bindSessionJournal(QueryStateEvent accepted,
+    public synchronized void bindJournalPublisher(QueryStateEvent accepted,
             java.util.function.Consumer<QueryStateEvent> terminal) {
         java.util.Objects.requireNonNull(terminal, "terminal");
         if (journalGrant == null || !journalGrant.executionId().equals(accepted.queryId())
                 || !QueryState.QUEUED.name().equals(accepted.state()) || accepted.acceptance() == null
                 || !accepted.queryId().equals(accepted.acceptance().receipt().queryId())
                 || admissionJournalFact != null || terminalJournalFact != null || hasJournalOwnership()) {
-            throw new IllegalStateException("Session journal requires a new admission on the exact grant");
+            throw new IllegalStateException("Journal publisher requires a new admission on the exact grant");
         }
         admissionJournalFact = accepted;
-        sessionTerminal = terminal;
+        terminalPublisher = terminal;
         retainJournalOwnership();
     }
 
-    public boolean hasSessionJournal() {
-        return sessionTerminal != null;
+    public boolean hasJournalPublisher() {
+        return terminalPublisher != null;
     }
 
     /** The original terminal event is frozen before invoking external IO. */
-    public void commitSessionTerminal(QueryStateEvent terminal) {
-        var writer = sessionTerminal;
+    public void publishJournalTerminal(QueryStateEvent terminal) {
+        var writer = terminalPublisher;
         if (writer == null || terminal == null || terminalJournalFact != terminal
                 || !admissionJournalFact.queryId().equals(terminal.queryId())
                 || !isTerminal() || !getState().name().equals(terminal.state())) {
-            throw new IllegalStateException("Terminal event does not belong to the accepted session query");
+            throw new IllegalStateException("Terminal event does not belong to the accepted query");
         }
         writer.accept(terminal);
     }

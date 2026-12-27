@@ -142,7 +142,7 @@ impl Transition<'_> {
                 root_route: &root,
                 enrollment: &enrollment,
                 enrollment_revision,
-                original_admission: admission.evidence().map_err(err)?,
+                original_admission: admission.evidence().map_err(|_| PlanError::Denied)?,
                 current_at: clock,
             };
             if current.require(route, subject).is_err() {
@@ -452,7 +452,7 @@ impl Transition<'_> {
     pub(super) fn freeze_query(
         &mut self,
         selected: &mut Selected<'_, '_>,
-        i: &sql::FreezeQueryIntent,
+        i: &meta_protocol::source::query::FreezeQueryIntent,
     ) -> Result<Mutation, PlanError> {
         let cmd = self.cmd;
         let route = &self.cmd.route;
@@ -489,16 +489,22 @@ impl Transition<'_> {
             {
                 return Err(PlanError::Denied);
             }
-            let Some(SqlSessionCell::Head(head)) =
-                selected.session(sql::sql_head_key(g, i.session_id).map_err(err)?)?
-            else {
-                return Err(PlanError::Denied);
-            };
-            let Some(SqlSessionCell::Revision(selected_revision)) = selected.session(
-                sql::sql_revision_key(g, i.session_id, i.expected_revision).map_err(err)?,
-            )?
-            else {
-                return Err(PlanError::Denied);
+            use meta_protocol::source::query::QueryOrigin;
+            let session = match i.origin {
+                QueryOrigin::Ordinary => None,
+                QueryOrigin::Session { id, revision } => {
+                    let Some(SqlSessionCell::Head(head)) =
+                        selected.session(sql::sql_head_key(g, id).map_err(err)?)?
+                    else {
+                        return Err(PlanError::Denied);
+                    };
+                    let Some(SqlSessionCell::Revision(cell)) =
+                        selected.session(sql::sql_revision_key(g, id, revision).map_err(err)?)?
+                    else {
+                        return Err(PlanError::Denied);
+                    };
+                    Some((head, cell))
+                }
             };
             let existing_admission = selected.admission(&i.query_operation_id)?;
             let replay = self.admit(selected)?;
@@ -506,8 +512,7 @@ impl Transition<'_> {
             let current = CurrentQueryFreeze {
                 issuer,
                 activation_version: activation,
-                head: &head,
-                selected_revision: &selected_revision,
+                session: session.as_ref().map(|(head, cell)| (head, cell)),
                 existing_admission: existing_admission.as_ref(),
             };
             let Ok((new, receipt)) = publication::plan_freeze_query(cmd, &current, old, revision)
@@ -517,7 +522,8 @@ impl Transition<'_> {
             let mut changes = Vec::new();
             if let Some(v) = new {
                 changes.push(Change::Put(
-                    sql::sql_query_admission_key(g, &v.query_operation_id).map_err(err)?,
+                    meta_protocol::source::query::admission_key(g, &v.query_operation_id)
+                        .map_err(err)?,
                     v.encode(revision).map_err(err)?,
                 ));
             }

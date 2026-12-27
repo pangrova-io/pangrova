@@ -242,8 +242,11 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     /** Production HTTP submit may offer an authenticated original retry, never a SQL session or a server child. */
     @org.pangrova.common.api.annotation.Internal
     public CompletionStage<QuerySubmissionResult> submitAuthenticatedQueryAsync(String queryId, String sql,
-            QuerySession session, QueryAcceptanceRequest acceptance) {
-        return startSubmission(queryId, sql, session, acceptance, null, null, true)
+            QuerySession session, QueryAcceptanceRequest acceptance,
+            Optional<ForegroundAuthenticationProof> foregroundProof) {
+        checkNotNull(acceptance, "Authenticated query requires durable query acceptance");
+        checkNotNull(foregroundProof, "foregroundProof must not be null");
+        return startSubmission(queryId, sql, session, acceptance, null, null, true, null, null, foregroundProof)
                 .receipt().minimalCompletionStage();
     }
 
@@ -336,14 +339,8 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
 
     private QueryAsyncSubmission.Pending startSubmission(String queryId, String sql, QuerySession session,
             QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedOperation admittedOperation) {
-        return startSubmission(queryId, sql, session, acceptance, admittedOperation, null, false);
-    }
-
-    private QueryAsyncSubmission.Pending startSubmission(String queryId, String sql, QuerySession session,
-            QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedOperation admittedOperation,
-            SqlSessionState.Selection sqlSession, boolean authenticatedOrdinary) {
-        return startSubmission(queryId, sql, session, acceptance, admittedOperation, sqlSession,
-                authenticatedOrdinary, null, null, Optional.empty());
+        return startSubmission(queryId, sql, session, acceptance, admittedOperation, null,
+                false, null, null, Optional.empty());
     }
 
     private QueryAsyncSubmission.Pending startSubmission(String queryId, String sql, QuerySession session,
@@ -507,6 +504,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             }
             sm.setTenantId(tenantId);
             enriched = session.withTenantId(tenantId);
+            QueryJournalLifecyclePort.OrdinaryAdmission ordinary = null;
             if (sqlSession != null) {
                 if (tenant == null) throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
                 var admitted = sqlSessionAdmission.admit(enriched, acceptanceRequest, sqlSession, foregroundProof,
@@ -517,6 +515,17 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                 acceptanceRequest = admitted.acceptance();
                 enriched = admitted.session();
                 auditBridge.prepareSubmittedLineage(queryId, sm.getSql(), enriched, sm);
+            } else if (authenticatedOrdinary) {
+                ordinary = journalLifecycle.prepareOrdinary(enriched, acceptanceRequest, foregroundProof,
+                        ordinaryRetry.installed());
+                var scoped = ordinary.request();
+                if (!scoped.principal().equals(acceptanceRequest.principal())
+                        || !scoped.idempotencyKeyDigest().equals(acceptanceRequest.idempotencyKeyDigest())
+                        || scoped.explicitKey() != acceptanceRequest.explicitKey()
+                        || !java.util.Objects.equals(scoped.ownerEndpoint(), acceptanceRequest.ownerEndpoint())) {
+                    throw new IllegalStateException("Ordinary admission changed the original request identity");
+                }
+                acceptanceRequest = scoped;
             }
             try {
                 admission.checkThrottle(queryId, enriched);
@@ -532,10 +541,15 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                         || acceptanceRequest == null || !acceptanceRequest.explicitKey()) {
                     throw denied;
                 }
-                var retained = sqlSession != null
-                        ? journalLifecycle.findAcceptance(enriched, acceptanceRequest, sql)
-                        : journalLifecycle.findAcceptance(
-                                acceptanceRequest.principal(), acceptanceRequest.idempotencyKeyDigest());
+                Optional<QueryAcceptance> retained;
+                if (ordinary != null) {
+                    retained = ordinary.retained();
+                } else if (sqlSession != null) {
+                    retained = journalLifecycle.findAcceptance(enriched, acceptanceRequest, sql);
+                } else {
+                    retained = journalLifecycle.findAcceptance(
+                            acceptanceRequest.principal(), acceptanceRequest.idempotencyKeyDigest());
+                }
                 var previous = retained.orElseThrow(() -> denied);
                 if (!previous.requestFingerprint().equals(acceptanceRequest.requestFingerprint())) {
                     throw new IdempotencyConflictException();
@@ -557,9 +571,8 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                 if (sqlSession != null) {
                     acceptanceAdmission = journalLifecycle.acceptSession(queryId, sql, enriched, sm,
                             acceptanceRequest, QueryAcceptance.DEFAULT_RETENTION_MS, ownership.anchor());
-                } else if (authenticatedOrdinary && ordinaryRetry.installed()) {
-                    acceptanceAdmission = journalLifecycle.acceptRecoverableRead(queryId, sm.getSql(), enriched, sm,
-                            acceptanceRequest, QueryAcceptance.DEFAULT_RETENTION_MS, ownership.anchor());
+                } else if (ordinary != null) {
+                    acceptanceAdmission = ordinary.accept(sm, ownership.anchor(), QueryAcceptance.DEFAULT_RETENTION_MS);
                 } else {
                     acceptanceAdmission = journalLifecycle.accept(queryId, sm.getSql(), enriched, sm,
                             acceptanceRequest, QueryAcceptance.DEFAULT_RETENTION_MS, ownership.anchor());
@@ -650,6 +663,12 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     private StartedSubmission replayWithFreshIdentity(String candidate, QueryStateMachine state,
             QueryAcceptance previous, QueryAcceptanceRequest request, QuerySession session,
             boolean authenticatedOrdinary) {
+        if (authenticatedOrdinary && (!request.explicitKey()
+                || !previous.principal().equals(request.principal())
+                || !previous.idempotencyKeyDigest().equals(request.idempotencyKeyDigest())
+                || !previous.requestFingerprint().equals(request.requestFingerprint()))) {
+            throw new IdempotencyConflictException();
+        }
         var replayed = replayAcceptance(candidate, state, previous);
         ordinaryRetry.offer(authenticatedOrdinary, previous, request, state.getSql(), session);
         return replayed;
@@ -1186,11 +1205,11 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
         readerPinLifecycle.ifPresent(lifecycle -> lifecycle.release(context.queryId()));
         var state = context.state();
         var grant = state.journalGrant();
-        // A session journal is retired by the execution authority itself. The
+        // A bound journal is retired by the execution authority itself. The
         // separate durable journal predicate is only for admissions it owns.
-        var retireJournal = grant != null && state.hasJournalOwnership() && !state.hasSessionJournal()
+        var retireJournal = grant != null && state.hasJournalOwnership() && !state.hasJournalPublisher()
                 ? durableRetirement : Optional.<Predicate<ExecutionAnchor>>empty();
-        if (retireJournal.isEmpty() && !state.hasSessionJournal()) {
+        if (retireJournal.isEmpty() && !state.hasJournalPublisher()) {
             journalLifecycle.purgeLocal(context.queryId(), state);
         }
         state.releaseAdmission();

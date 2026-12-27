@@ -1591,6 +1591,172 @@ async fn incomplete_signed_page_preserves_import_and_accepts_corrected_original(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn imported_admission_without_freeze_receipt_cannot_reserve_journal() {
+    use crate::replica::execution::tests::journal_fixture_command;
+    use meta_protocol::{
+        execution::owner::{budget_key, ExecutionAction, ExecutionOwnerOutcome},
+        journal::acceptance::{query_acceptance_key, query_idempotency_key, QueryJournalDraft},
+        journal::command::QueryJournalIntent,
+        journal::provider::{query_journal_provider_key, QueryJournalProviderAuthority},
+        root::directory::EXECUTION_OWNER_SCOPE,
+        source::publication::DdlExecutionOwner,
+        source::query::{
+            admission_key, plan_freeze, FreezeQueryIntent, OriginalQueryAdmission, QueryOrigin,
+        },
+    };
+
+    const QUERY: &str = "imported-ordinary-query";
+    fn original() -> FreezeQueryIntent {
+        FreezeQueryIntent {
+            actor: SessionActor {
+                owner: SqlOwner {
+                    tenant: "tenant-a".into(),
+                    principal: "alice".into(),
+                },
+                issuer_certificate_sha256: [61; 32],
+                enrollment_revision: 1,
+            },
+            query_operation_id: QUERY.as_bytes().to_vec(),
+            origin: QueryOrigin::Ordinary,
+            raw_request_fingerprint: [25; 32],
+            effective_properties: SqlProperties(Vec::new()),
+        }
+    }
+    fn imported() -> OriginalQueryAdmission {
+        plan_freeze(&original(), None, t(3), t(60)).unwrap()
+    }
+
+    // A genuine signed bootstrap imports the row, but never issues a FreezeQuery receipt.
+    let fixture = Fixture::new();
+    let (db, sm, mut execution) = fixture
+        .qualified(SourceFixture::ImportedAdmission(imported))
+        .await;
+    let g = generation(&db);
+    let key = admission_key(g, QUERY.as_bytes()).unwrap();
+    let raw = value(&db, Family::State, &key);
+    let (_, admission) = OriginalQueryAdmission::decode(&raw).unwrap();
+    assert_eq!(admission, imported());
+    admission.require_live(t(4)).unwrap();
+    let freeze_key = state::receipt_key(
+        g,
+        SECURITY_SOURCE_PUBLICATION_SCOPE,
+        &original().shared_operation_id().unwrap(),
+    )
+    .unwrap();
+    assert!(db.read(Family::Auxiliary, &freeze_key).unwrap().is_none());
+
+    let acquired = execution
+        .operation(
+            &db,
+            &sm,
+            b"acquire-imported",
+            QUERY,
+            ExecutionAction::AcquireTenant {
+                tenant_id: admission.owner.tenant.clone(),
+                max_concurrent_queries: 32,
+                lease_millis: 20_000,
+            },
+            4,
+            30,
+        )
+        .await;
+    let TypedResponse::ExecutionOwner(receipt) = acquired else {
+        panic!("expected an actual tenant grant: {acquired:?}")
+    };
+    let ExecutionOwnerOutcome::Anchor { anchor, .. } = receipt.outcome else {
+        panic!("missing original grant")
+    };
+    let (_, authority) = QueryJournalProviderAuthority::decode(&value(
+        &db,
+        Family::State,
+        &query_journal_provider_key(g).unwrap(),
+    ))
+    .unwrap();
+    let policy = authority.policy;
+    let event = [26; 16];
+    let content = [27; 32];
+    let hex = |raw: &[u8]| raw.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let target = ImmutableObjectTarget {
+        provider: policy.provider,
+        scope_sha256: policy.scope_sha256,
+        object_key: format!(
+            "{}/{}/{}/{}.json",
+            policy.key_prefix,
+            hex(&sha(QUERY.as_bytes())),
+            hex(&event),
+            hex(&content)
+        ),
+        size_bytes: 42,
+        content_sha256: content,
+    };
+    policy.require_target(QUERY, event, &target).unwrap();
+    let draft = QueryJournalDraft {
+        owner: DdlExecutionOwner {
+            execution_id: anchor.execution_id,
+            owner_id: anchor.owner_id,
+            owner_incarnation: anchor.owner_incarnation,
+            fence: anchor.fencing_token,
+            coordinator_certificate_sha256: execution.certificate,
+            coordinator_enrollment_revision: execution.enrollment_revision,
+        },
+        subject: admission.owner.clone(),
+        idempotency_key_sha256: [28; 32],
+        request_fingerprint: admission.scoped_request_fingerprint,
+        sql_admission_sha256: admission.commitment().unwrap(),
+        assignment_statement_sha256: None,
+        explicit_key: true,
+        retention_ms: 3000,
+        event_id: event,
+        timestamp_ms: 4000,
+        acceptance_sha256: [29; 32],
+        target,
+    };
+    let cmd = journal_fixture_command(&db, &execution, QueryJournalIntent::Reserve(draft), 4, 10);
+    cmd.validate().unwrap();
+    let selected = meta_state_machine::source::qualify_query_journal_transport(
+        &db.read_view().unwrap(),
+        g,
+        PersistedLogId::decode(&value(&db, Family::HardState, state::LAST_APPLIED_KEY)).unwrap(),
+        &cmd,
+        meta_protocol::storage::PersistedStoredMembership::decode(
+            &value(&db, Family::HardState, state::APPLIED_MEMBERSHIP_KEY),
+            fixture.entry.membership,
+        )
+        .unwrap(),
+        fixture.apply,
+        &fixture.crypto,
+        cmd.absolute_deadline,
+    )
+    .unwrap();
+    let journal_receipt = state::receipt_key(g, EXECUTION_OWNER_SCOPE, &cmd.operation_id).unwrap();
+    let budgets = || {
+        (
+            value(&db, Family::State, &budget_key(g).unwrap()),
+            value(
+                &db,
+                Family::State,
+                &state::receipt_budget_key(g, EXECUTION_OWNER_SCOPE).unwrap(),
+            ),
+        )
+    };
+    let before = budgets();
+    let response = apply_cmd(&sm, &mut execution, TypedCommand::QueryJournal(cmd)).await;
+    assert!(
+        matches!(response, TypedResponse::ArchiveUnavailable { .. }),
+        "{response:?}"
+    );
+    assert_eq!(selected, None);
+    assert_eq!(budgets(), before);
+    assert_eq!(value(&db, Family::State, &key), raw);
+    let primary = query_acceptance_key(g, QUERY).unwrap();
+    assert!(db.read(Family::State, &primary).unwrap().is_none());
+    let index = query_idempotency_key(g, "alice", [28; 32]).unwrap();
+    for k in [freeze_key, journal_receipt, index] {
+        assert!(db.read(Family::Auxiliary, &k).unwrap().is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_receipt_limit_rejects_atomically_and_allows_next_entry() {
     use meta_protocol::source::{
         budget::source_domain_budget_key, publication::SourceAuthorityRejection,

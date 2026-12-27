@@ -53,22 +53,22 @@ import java.util.UUID;
 import java.util.function.Supplier;
 
 /**
- * Meta-backed accepted-assignment authority for explicitly admitted SQL
- * session queries. It freezes the exact queried session revision through the
+ * Publishes ordinary foreground queries and selected SQL session queries.
+ * It freezes the exact request and any selected session revision through the
  * dedicated AuthenticationIssuer source channel, drives the original
  * QueryJournal reserve/START/ACK/VERIFY/commit chronology through the
  * dedicated QueryJournalProvider channel and the configured immutable object
  * route, and returns the exact durable acceptance. Missing or unavailable
  * prerequisites fail closed; no local or JDBC acceptance is substituted.
  */
-final class CoordinatorMetaQueryJournalAcceptedAssignments {
+final class MetaQueryJournalPublisher {
     private static final Logger LOG = LoggerFactory.getLogger(
-            CoordinatorMetaQueryJournalAcceptedAssignments.class);
+            MetaQueryJournalPublisher.class);
     private static final Duration DEFAULT_CALL_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration MAX_CALL_TIMEOUT = Duration.ofSeconds(10);
 
     /** Exact selected channels/roles; never an inferred or fallback authority. */
-    record Authorities(CoordinatorMetaSqlSessionAdmission.ProcessAuthority process, Runnable requireLive,
+    record Authorities(MetaQueryOwner process, Runnable requireLive,
             Supplier<QueryOwnerEndpoint> readyOwner, MetaRoute sourceRoute, SourceIssuerAuthorityClient issuer,
             QueryJournalAuthorityClient coordinatorJournal, QueryJournalAuthorityClient issuerJournal,
             QueryJournalAuthorityClient providerJournal) {
@@ -88,13 +88,13 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
     private final MetaQueryJournalTransfer transfer;
     private final Duration callTimeout;
 
-    CoordinatorMetaQueryJournalAcceptedAssignments(CoordinatorMetaRuntime runtime,
+    MetaQueryJournalPublisher(CoordinatorMetaRuntime runtime,
             ObjectLocation location, ObjectStoreAccessorProvider accessorProvider) {
         this(forRuntime(runtime, location, accessorProvider), location, accessorProvider,
                 DEFAULT_CALL_TIMEOUT);
     }
 
-    CoordinatorMetaQueryJournalAcceptedAssignments(Authorities authorities,
+    MetaQueryJournalPublisher(Authorities authorities,
             ObjectLocation location, ObjectStoreAccessorProvider accessorProvider, Duration callTimeout) {
         this.authorities = Objects.requireNonNull(authorities, "authorities");
         this.callTimeout = Objects.requireNonNull(callTimeout, "callTimeout");
@@ -110,7 +110,7 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
         Objects.requireNonNull(runtime, "runtime");
         Objects.requireNonNull(location, "location");
         Objects.requireNonNull(accessorProvider, "accessorProvider");
-        return new Authorities(CoordinatorMetaSqlSessionAdmission.processAuthority(runtime),
+        return new Authorities(MetaQueryOwner.from(runtime),
                 runtime::requireLive, runtime::readyQueryOwner, runtime.sourceRoute(), runtime.sourceIssuerAuthority(),
                 runtime.coordinatorQueryJournalAuthority(), runtime.issuerQueryJournalAuthority(),
                 runtime.queryJournalProviderAuthority());
@@ -143,7 +143,7 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
         Instant deadline = MetaCallDeadline.absoluteAfter(callTimeout);
         var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
         if (request.explicitKey()) {
-            Optional<QueryAcceptanceAdmission> replay = replayAccepted(sql,
+            Optional<QueryAcceptanceAdmission> replay = replayAccepted(Optional.of(sql),
                     new SourceIssuerIntentCodec.Owner(owner.tenantId(), owner.principal()),
                     request, deadline, workflow);
             if (replay.isPresent()) {
@@ -172,7 +172,7 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
         }
         requireReadyProcess();
         Instant deadline = MetaCallDeadline.absoluteAfter(callTimeout);
-        return replayAccepted(sql,
+        return replayAccepted(Optional.of(sql),
                 new SourceIssuerIntentCodec.Owner(session.tenantId(), request.principal()),
                 request, deadline, MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT))
                 .map(QueryAcceptanceAdmission::acceptance);
@@ -186,16 +186,9 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
             var issued = CoordinatorMetaSqlSessionAdmission.freeze(
                     authorities.process(), authorities.issuer(), admitted, anchor, deadline);
             var frozen = issued.admission();
-            Instant journalDeadline = boundedDeadline(deadline, anchor.expiresAt(), frozen.expiresAt());
-            UUID eventId = UUID.randomUUID();
-            var fields = new EventFields(issued.ddlOwner(), new SourceIssuerIntentCodec.Owner(
-                    admitted.state().owner().tenantId(), admitted.state().owner().principal()),
-                    request.idempotencyKeyDigest(), admitted.scopedRequestFingerprint(),
-                    frozen.admissionSha256(), assignmentStatementSha256(sql, frozen.admissionSha256()),
-                    request.explicitKey(), retentionMs, eventId, frozen.admittedAt().toEpochMilli(),
-                    QueryJournalIntentCodec.eventAcceptanceSha256(frozen.admissionSha256(), eventId));
-            transfer.publish(fields, journalDeadline, workflow, new ReservationAttempt());
-            issued.bind(admitted, fields.acceptanceSha256(), eventId);
+            var fields = publishInitial(issued.ddlOwner(), frozen, request, retentionMs,
+                    assignmentStatementSha256(sql, frozen.admissionSha256()), deadline, workflow);
+            issued.bind(admitted, fields.acceptanceSha256(), fields.eventId());
             return new QueryAcceptanceAdmission(true,
                     QueryAcceptance.pending(request, queryId, retentionMs));
         } catch (IOException failure) {
@@ -217,7 +210,70 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
         }
     }
 
-    private Optional<QueryAcceptanceAdmission> replayAccepted(String sql,
+    /** Both foreground origins use the same immutable initial event and physical writer. */
+    private EventFields publishInitial(DdlOwner owner, SourceIssuerIntentCodec.FrozenAdmission frozen,
+            QueryAcceptanceRequest request, long retentionMs, Optional<String> assignment,
+            Instant deadline, MetaCallDeadline workflow) throws IOException {
+        var original = frozen.original();
+        var subject = original.issuer().owner();
+        if (!original.query().equals(owner.anchor().executionId())
+                || !subject.principal().equals(request.principal())
+                || !SourceIssuerIntentCodec.scopedRequestCommitment(original).equals(request.requestFingerprint())) {
+            throw new IllegalStateException("Journal request differs from its frozen identity");
+        }
+        Instant journalDeadline = boundedDeadline(deadline, owner.anchor().expiresAt(), frozen.expiresAt());
+        UUID eventId = UUID.randomUUID();
+        var fields = new EventFields(owner, subject, request.idempotencyKeyDigest(),
+                request.requestFingerprint(), frozen.admissionSha256(), assignment, request.explicitKey(),
+                retentionMs, eventId, frozen.admittedAt().toEpochMilli(),
+                QueryJournalIntentCodec.eventAcceptanceSha256(frozen.admissionSha256(), eventId));
+        transfer.publish(fields, journalDeadline, workflow, new ReservationAttempt());
+        return fields;
+    }
+
+    Optional<QueryAcceptance> retainedOrdinary(SourceIssuerIntentCodec.Owner subject, QueryAcceptanceRequest request) {
+        if (!request.explicitKey()) return Optional.empty();
+        requireReadyProcess();
+        var deadline = MetaCallDeadline.absoluteAfter(callTimeout);
+        var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
+        return replayAccepted(Optional.empty(), subject, request, deadline, workflow)
+                .map(QueryAcceptanceAdmission::acceptance);
+    }
+
+    InitialQueryEvent publishOrdinary(SourceIssuerIntentCodec.Owner subject, String rawFingerprint,
+            QueryAcceptanceRequest request, ExecutionAnchor anchor, long retentionMs) {
+        requireReadyProcess();
+        var deadline = boundedDeadline(MetaCallDeadline.absoluteAfter(callTimeout), anchor.expiresAt());
+        var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
+        var owner = authorities.process().requireOwner(
+                anchor, anchor.executionId(), deadline);
+        var client = authorities.issuer();
+        var actor = client.currentIssuerActor(deadline, workflow);
+        var issuer = client.requireIssuerActor(subject, actor, workflow);
+        var original = new SourceIssuerIntentCodec.FreezeQuery(issuer, anchor.executionId(),
+                new SourceIssuerIntentCodec.Ordinary(), rawFingerprint, List.of());
+        var result = client.freeze(original, deadline, workflow);
+        if (!(result instanceof SourceIssuerAuthorityClient.VerifiedAdmission frozen)) {
+            throw new IllegalStateException("No current Meta admission for the foreground query");
+        }
+        frozen.requireLive(workflow);
+        if (!original.equals(frozen.admission().original())) {
+            throw new IllegalStateException("Meta issued a different foreground query");
+        }
+        try {
+            var fields = publishInitial(owner, frozen.admission(), request, retentionMs,
+                    Optional.empty(), deadline, workflow);
+            return new InitialQueryEvent(owner, fields.eventId(), fields.timestampMillis(),
+                    fields.acceptanceSha256(), subject);
+        } catch (IOException failure) {
+            throw new IllegalStateException("Meta query journal event provider I/O failed", failure);
+        }
+    }
+
+    record InitialQueryEvent(DdlOwner owner, UUID eventId, long timestampMillis,
+            String acceptanceSha256, SourceIssuerIntentCodec.Owner subject) {}
+
+    private Optional<QueryAcceptanceAdmission> replayAccepted(Optional<String> sessionSql,
             SourceIssuerIntentCodec.Owner subject, QueryAcceptanceRequest request, Instant deadline,
             MetaCallDeadline workflow) {
         try {
@@ -225,9 +281,10 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
             if (result instanceof QueryJournalAuthorityClient.VerifiedAcceptance accepted) {
                 accepted.requireLive(workflow);
                 var record = accepted.record();
+                var assignment = sessionSql.flatMap(sql ->
+                        assignmentStatementSha256(sql, record.sqlAdmissionSha256()));
                 if (!matchesRequest(record, subject, request)
-                        || !record.assignmentStatementSha256().equals(
-                                assignmentStatementSha256(sql, record.sqlAdmissionSha256()))) {
+                        || !record.assignmentStatementSha256().equals(assignment)) {
                     throw new IdempotencyConflictException();
                 }
                 var endpoint = replayOwner(record.owner(), deadline, workflow);
@@ -374,8 +431,8 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
         requireReadyProcess();
         var deadline = boundedDeadline(MetaCallDeadline.absoluteAfter(callTimeout), current.expiresAt());
         var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
-        var selected = CoordinatorMetaSqlSessionAdmission.requireOwner(
-                authorities.process(), current, current.executionId(), deadline);
+        var selected = authorities.process().requireOwner(
+                current, current.executionId(), deadline);
         if (!historicalOwner(original).equals(historicalOwner(selected))
                 || !original.anchor().acquiredAt().equals(current.acquiredAt())) {
             throw new IllegalStateException("Meta query journal terminal owner differs from the original execution");
@@ -395,7 +452,7 @@ final class CoordinatorMetaQueryJournalAcceptedAssignments {
     }
 
     /** After an uncertain result only the retained original pair can confirm publication. */
-    void confirmTerminal(CoordinatorMetaSqlSessionAdmission.JournalBinding binding, QueryAcceptanceRequest request,
+    void confirmTerminal(InitialQueryEvent binding, QueryAcceptanceRequest request,
             TerminalState state, UUID eventId, long timestampMillis) {
         try {
             var deadline = MetaCallDeadline.absoluteAfter(callTimeout);

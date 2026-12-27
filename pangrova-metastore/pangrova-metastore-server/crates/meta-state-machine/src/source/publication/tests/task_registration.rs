@@ -1,4 +1,5 @@
 use super::*;
+use meta_protocol::source::query::QueryOrigin;
 
 #[test]
 fn original_task_registration_plan_is_exact_idempotent_and_rejects_conflicts() {
@@ -33,14 +34,18 @@ fn original_task_registration_plan_is_exact_idempotent_and_rejects_conflicts() {
     let admission = OriginalQueryAdmission {
         owner: owner.clone(),
         query_operation_id: b"write".to_vec(),
-        session_id: [22; 16],
-        session_revision: 0,
+        origin: QueryOrigin::Session {
+            id: [22; 16],
+            revision: 0,
+        },
         admitted_at: at(2),
         expires_at: at(100),
         raw_request_fingerprint: [21; 32],
-        scoped_request_fingerprint: OriginalQueryAdmission::scoped_fingerprint(
-            &owner, [22; 16], 0, [21; 32],
-        ),
+        scoped_request_fingerprint: QueryOrigin::Session {
+            id: [22; 16],
+            revision: 0,
+        }
+        .scoped_fingerprint(&owner, [21; 32]),
         effective_properties_sha256: [23; 32],
     };
     let frame_ref = |content: Hash, role: u8, task: &str| ImmutableObjectRef {

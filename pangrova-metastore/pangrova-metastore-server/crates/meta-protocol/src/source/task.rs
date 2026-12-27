@@ -573,7 +573,7 @@ pub struct CurrentSourceTask<'a> {
     pub acl: crate::source::acl::CurrentAcl<'a>,
     pub catalog: &'a crate::source::catalog::CatalogDescriptor,
     pub anchor: &'a crate::state::AnchorState,
-    pub admission: &'a crate::source::session::OriginalQueryAdmission,
+    pub admission: &'a crate::source::query::OriginalQueryAdmission,
     pub current_at: InstantValue,
     pub coordinator_certificate_sha256: Hash,
     pub coordinator_enrollment_revision: u64,

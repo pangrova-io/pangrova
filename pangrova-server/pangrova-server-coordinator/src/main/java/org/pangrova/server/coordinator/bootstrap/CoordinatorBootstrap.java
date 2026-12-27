@@ -468,7 +468,7 @@ public final class CoordinatorBootstrap {
                     executionAuthority.backend().current(executionId);
             query.configureMetaSqlSessionStore(metaSqlSessionStore(metaRuntime, anchors));
             query.configureMetaQueryJournal(new MetaQueryJournalLifecycle.Authority(
-                    metaQueryJournalAccepted(metaRuntime), anchors));
+                    metaQueryJournalPublisher(metaRuntime), anchors, security.authenticationManager()));
             query.configureMetaTaskAuthority(metaRuntime::executionAuthorityEpoch,
                     metaTaskSelectionEmitter(() -> metaRuntime, metaSourceFrameLocation, metaSourceFrameAccessor,
                             query.taskTracker(), query.writeCommitTracker()));
@@ -1149,14 +1149,14 @@ public final class CoordinatorBootstrap {
                     java.util.Optional<org.pangrova.execution.api.ownership.ExecutionAnchor>> anchors) {
         var issuer = runtime.sourceIssuerAuthority();
         var admission = new CoordinatorMetaSqlSessionAdmission(
-                CoordinatorMetaSqlSessionAdmission.processAuthority(runtime), anchors,
+                MetaQueryOwner.from(runtime), anchors,
                 CoordinatorMetaSqlSessionAdmission.issuerClient(issuer));
         return new MetaSqlSessionStore(issuer, ignored -> java.util.Optional.empty(), admission);
     }
 
-    private CoordinatorMetaQueryJournalAcceptedAssignments metaQueryJournalAccepted(
+    private MetaQueryJournalPublisher metaQueryJournalPublisher(
             CoordinatorMetaRuntime runtime) {
-        return new CoordinatorMetaQueryJournalAcceptedAssignments(runtime,
+        return new MetaQueryJournalPublisher(runtime,
                 metaQueryJournalLocation, metaQueryJournalAccessor);
     }
 

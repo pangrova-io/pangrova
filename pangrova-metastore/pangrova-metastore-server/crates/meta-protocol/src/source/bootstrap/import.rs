@@ -13,7 +13,8 @@ use crate::{
         max_source_key_bytes, max_source_value_bytes, InitialSourceAuthority, SourceScopePolicy,
     },
     source::publication::{validate_source_relative_record, SourceCell},
-    source::session::{OriginalQueryAdmission, SqlSessionCell},
+    source::query::OriginalQueryAdmission,
+    source::session::SqlSessionCell,
     source::subject::SourceSubjectAttestation,
     storage::{self, CodecError, Cursor, Kind, PersistedLogId},
 };
@@ -116,7 +117,7 @@ impl SourceBootstrapCell {
             ),
             Self::Session(v) => (v.key(generation)?, v.encode(revision)?),
             Self::Admission(v) => (
-                crate::source::session::sql_query_admission_key(generation, &v.query_operation_id)?,
+                crate::source::query::admission_key(generation, &v.query_operation_id)?,
                 v.encode(revision)?,
             ),
             Self::Catalog(v) => (v.key(generation)?, v.encode(revision)?),

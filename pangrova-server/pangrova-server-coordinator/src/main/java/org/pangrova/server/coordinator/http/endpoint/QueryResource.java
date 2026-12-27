@@ -115,7 +115,8 @@ public final class QueryResource {
                 java.util.Map.of(), false, java.util.OptionalLong.empty(),
                 java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var submission = sqlSession == null
-                ? queryManager.submitAuthenticatedQueryAsync(queryId, request.query(), session, acceptance)
+                ? queryManager.submitAuthenticatedQueryAsync(queryId, request.query(), session, acceptance,
+                        foregroundProof(requestContext, queryId, acceptance, null))
                 : queryManager.submitSessionQueryAsync(queryId, request.query(), session, acceptance, sqlSession,
                         foregroundProof(requestContext, queryId, acceptance, sqlSession));
         submission.thenApply(result -> QueryResponseMapper.submission(
@@ -143,8 +144,10 @@ public final class QueryResource {
         if (!(proof instanceof ForegroundAuthenticationProof issued)) {
             return Optional.empty();
         }
+        var revision = Optional.ofNullable(selection).map(value ->
+                new ForegroundAuthenticationProof.ForegroundSessionRevision(value.sessionId(), value.revision()));
         issued.bindRequest(new ForegroundAuthenticationProof.ForegroundQueryRequest(queryId, acceptance.principal(),
-                selection.sessionId(), selection.revision(), acceptance.requestFingerprint()));
+                revision, acceptance.requestFingerprint()));
         return Optional.of(issued);
     }
 

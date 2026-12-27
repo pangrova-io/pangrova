@@ -65,10 +65,8 @@ use meta_protocol::{
         SourceAuthorityRejection, SourceCell, SourceIntent, SourceOutcome,
     },
     source::qualification::CurrentSourceQualification,
-    source::session::{
-        self as sql, CurrentSessionIssuer, OriginalQueryAdmission, SqlSessionCell,
-        SqlSessionMutation,
-    },
+    source::query::OriginalQueryAdmission,
+    source::session::{self as sql, CurrentSessionIssuer, SqlSessionCell, SqlSessionMutation},
     source::stage::{
         state::SourceStageAction,
         transition::{CurrentSourceFrame, CurrentSourceStage},

@@ -17,7 +17,7 @@ import java.util.ArrayList;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-class SessionJournalLifecycleTest {
+class QueryJournalPublisherTest {
     private static QueryStateEvent admitted(String id) {
         var request = new QueryAcceptanceRequest("alice", "a".repeat(64), "b".repeat(64));
         var accepted = QueryAcceptance.pending(request, id, QueryAcceptance.DEFAULT_RETENTION_MS);
@@ -32,18 +32,18 @@ class SessionJournalLifecycleTest {
         var state = new QueryStateMachine();
         var sent = new ArrayList<QueryStateEvent>();
         var initial = admitted("q");
-        assertThatThrownBy(() -> state.bindSessionJournal(initial, sent::add))
+        assertThatThrownBy(() -> state.bindJournalPublisher(initial, sent::add))
                 .isInstanceOf(IllegalStateException.class);
         state.bindJournalGrant(new ExecutionAnchor("q", "c", "inc", 1, Instant.EPOCH, Instant.EPOCH.plusSeconds(30)));
-        assertThatThrownBy(() -> state.bindSessionJournal(admitted("other"), sent::add))
+        assertThatThrownBy(() -> state.bindJournalPublisher(admitted("other"), sent::add))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(state.hasJournalOwnership()).isFalse();
-        state.bindSessionJournal(initial, event -> {
+        state.bindJournalPublisher(initial, event -> {
             sent.add(event);
             if (sent.size() == 1) throw new IllegalStateException("Unconfirmed terminal event");
         });
         assertThat(state.hasJournalOwnership()).isTrue();
-        assertThatThrownBy(() -> state.bindSessionJournal(initial, sent::add))
+        assertThatThrownBy(() -> state.bindJournalPublisher(initial, sent::add))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(state.tryTransition(QueryState.CANCELLED)).isTrue();
         var context = new QueryTerminalCleanup.Context("q", state, "cancelled");
@@ -53,7 +53,7 @@ class SessionJournalLifecycleTest {
         assertThat(sent.get(1)).isSameAs(sent.get(0));
         assertThat(sent.get(0).state()).isEqualTo("CANCELLED");
         assertThat(local.latestQueryEvent("q")).isEmpty();
-        assertThatThrownBy(() -> state.commitSessionTerminal(initial)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> state.publishJournalTerminal(initial)).isInstanceOf(IllegalStateException.class);
         journal.close();
     }
 }
