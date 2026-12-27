@@ -24,6 +24,14 @@ class GeneratedInputWitnessReadContractTest {
             "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002");
 
     @Test
+    void publicOutputSchemaIsDetachedFromTheAdmissionTemplate() {
+        var detail = GeneratedInputWitnessReadContract.detail("private-witness", artifact());
+        var schema = GeneratedInputWitnessReadContract.outputSchema();
+        assertThat(schema).isEqualTo(detail.getOutputSchema()).isNotSameAs(detail.getOutputSchema());
+        assertThat(GeneratedInputWitnessReadContract.outputSchema()).isEqualTo(schema).isNotSameAs(schema);
+    }
+
+    @Test
     void exactPrivateTaskAndCompleteArtifactRosterRoundTrip() {
         var original = artifact();
         var detail = GeneratedInputWitnessReadContract.detail("private-witness", original);

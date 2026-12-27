@@ -38,7 +38,7 @@ public final class GeneratedInputWitnessReadContract {
     private GeneratedInputWitnessReadContract() {}
 
     public static NamedStruct outputSchema() {
-        return OUTPUT;
+        return OUTPUT.toBuilder().build();
     }
 
     /** Construct the fixed complete leaf from the original materialized publication. */
