@@ -26,7 +26,7 @@ fn target_readiness_requires_activation_and_stays_closed_after_stop() {
 
 #[test]
 fn requested_group_can_be_any_exact_local_placement() {
-    let mut raw = crate::config::input::tests::fixture();
+    let mut raw = crate::config_fixture::fixture();
     let mut second = raw["groups"][0].clone();
     second["group_id_hex"] = "6768".into();
     second["directory_component"] = "group-one".into();
@@ -256,23 +256,6 @@ async fn unconfirmed_manual_recovery_never_reports_clean_shutdown() {
     };
     let error = serving.shutdown().await.unwrap_err();
     assert!(error.to_string().contains("shutdown not confirmed"));
-}
-
-impl RunningUserHost {
-    pub(crate) fn provider_budget(&self) -> Arc<Semaphore> {
-        self.host.provider_budget.clone().unwrap()
-    }
-
-    // Use the same owner without replacing the configured administrator.
-    pub(crate) async fn qualify_recovery_credential(
-        &self,
-        credential: [u8; 32],
-        deadline: ReadDeadline,
-    ) -> io::Result<RootBackupRunResult> {
-        let (supervisor, admin) = self.host.recovery.as_ref().unwrap();
-        assert_ne!(*admin, credential);
-        supervisor.run(credential, deadline).await
-    }
 }
 
 #[tokio::test]

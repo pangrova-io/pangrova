@@ -715,6 +715,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "meta-capability"
+version = "0.0.0"
+dependencies = [
+ "prost",
+ "prost-build",
+ "prost-types",
+ "sha2",
+]
+
+
+[[package]]
 name = "meta-common"
 version = "0.0.0"
 dependencies = [
@@ -726,15 +737,35 @@ name = "meta-protocol"
 version = "0.0.0"
 dependencies = [
  "aws-lc-rs",
+ "meta-capability",
  "meta-common",
  "prost",
- "prost-build",
- "prost-types",
  "rustls",
  "serde",
  "sha2",
  "tonic",
  "tonic-prost-build",
+]
+
+[[package]]
+name = "meta-qualification"
+version = "0.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "meta-common",
+ "meta-protocol",
+ "meta-raft",
+ "meta-server",
+ "meta-service",
+ "meta-state-machine",
+ "meta-storage",
+ "openraft",
+ "rustls",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-stream",
+ "tonic",
 ]
 
 [[package]]
@@ -793,6 +824,7 @@ dependencies = [
 name = "meta-state-machine"
 version = "0.0.0"
 dependencies = [
+ "meta-capability",
  "meta-common",
  "meta-protocol",
  "meta-storage",

@@ -9,6 +9,7 @@ import org.pangrova.metastore.client.SourcePublicationIntentCodec.EncodedIntent;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.SourceIdentity;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.StageWorker;
 import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.Partition;
+import org.pangrova.protocol.meta.v1.SourceIntentKind;
 
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -26,7 +27,6 @@ import static org.pangrova.metastore.client.SourceCatalogIntentCodec.text;
 @Internal
 public final class SourceTaskIntentCodec {
     private static final byte[] PLAN_DOMAIN = ascii("PANGROVA-META-ORIGINAL-SOURCE-TASK-PLAN-V17\0");
-    private static final int COMMAND = 30;
     private static final int MAX_TEXT = 4096;
     private static final int MAX_ROWS = 4096;
     private static final int MAX_WINNER_OBJECTS = 256;
@@ -181,7 +181,8 @@ public final class SourceTaskIntentCodec {
                 out.write(digestBytes(elect.fingerprint()));
             }
         });
-        return SourcePublicationIntentCodec.command(COMMAND, operation, body, deadline);
+        return SourcePublicationIntentCodec.command(
+                SourceIntentKind.SOURCE_INTENT_KIND_TASK_VALUE, operation, body, deadline);
     }
 
     /** Same original owner and private role-specific target; never an arbitrary URI. */
@@ -206,7 +207,8 @@ public final class SourceTaskIntentCodec {
                 writeFrameRevision(out, role, verify.originalStartSha256(), verify.revision());
             }
         });
-        return SourcePublicationIntentCodec.command(COMMAND, operation, body, deadline);
+        return SourcePublicationIntentCodec.command(
+                SourceIntentKind.SOURCE_INTENT_KIND_TASK_VALUE, operation, body, deadline);
     }
 
     private static void writeOwner(DataOutputStream out, Owner owner) throws IOException {

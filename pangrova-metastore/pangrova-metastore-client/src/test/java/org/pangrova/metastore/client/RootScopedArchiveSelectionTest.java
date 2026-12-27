@@ -86,9 +86,9 @@ final class RootScopedArchiveSelectionTest {
         // Use canonical Prost field order for the interleaved scoped role
         // and slot version. The mutation endpoint rejects a different order.
         int limit = RegistryClient.MAX_CHANNEL_MESSAGE_BYTES;
-        var read = MetaWireCodec.strict(RootRecoveryControlServiceGrpc.getReadRootSnapshotSlotMethod(),
+        var read = MetaWireCodec.boundedResponse(RootRecoveryControlServiceGrpc.getReadRootSnapshotSlotMethod(),
                 ReadRootSnapshotSlotResponse.parser(), limit);
-        var write = MetaWireCodec.strictIncoming(RootRecoveryControlServiceGrpc.getMutateRootRecoveryMethod(),
+        var write = MetaWireCodec.boundedRequest(RootRecoveryControlServiceGrpc.getMutateRootRecoveryMethod(),
                 RootRecoveryMutationRequest.parser(), limit);
         var service = ServerServiceDefinition.builder(RootRecoveryControlServiceGrpc.SERVICE_NAME)
                 .addMethod(read, ServerCalls.asyncUnaryCall((input, observer) -> {

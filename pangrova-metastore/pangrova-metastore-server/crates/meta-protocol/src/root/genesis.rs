@@ -41,6 +41,22 @@ pub struct RootGenesisReadyMark {
     pub ready_at: PersistedLogId,
 }
 impl RootGenesisCommitment {
+    fn check_positions(&self, applied: PersistedLogId) -> Result<(), CodecError> {
+        if self.committed_at.is_none_or(|v| !v.at_or_before(applied))
+            || self
+                .ready
+                .as_ref()
+                .is_some_and(|v| !v.ready_at.at_or_before(applied))
+            || self
+                .retention_released
+                .as_ref()
+                .is_some_and(|v| !v.released_at.at_or_before(applied))
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        Ok(())
+    }
+
     pub fn max_encoded_bytes() -> Result<usize, CodecError> {
         crate::storage::max_encoded_envelope_bytes(283)
     }
@@ -533,6 +549,16 @@ impl RootGenesisReadyProof {
         previous: PersistedLogId,
     ) -> Result<(), CodecError> {
         self.canonical_bytes()?;
+        self.require_decoded(marker, initial, previous)
+    }
+
+    // Private for history, which just checked the canonical proof bytes.
+    fn require_decoded(
+        &self,
+        marker: &RootGenesisCommitment,
+        initial: &GroupDescriptor,
+        previous: PersistedLogId,
+    ) -> Result<(), CodecError> {
         initial.validate()?;
         if initial.voter_configs.len() != 1
             || initial.replica_nodes.len() != self.acks.len()
@@ -760,6 +786,16 @@ impl RootGenesisRetentionProof {
         previous: PersistedLogId,
     ) -> Result<(), CodecError> {
         self.canonical_bytes()?;
+        self.require_decoded(marker, group, previous)
+    }
+
+    // Private for history, which just checked the canonical proof bytes.
+    fn require_decoded(
+        &self,
+        marker: &RootGenesisCommitment,
+        group: &GroupDescriptor,
+        previous: PersistedLogId,
+    ) -> Result<(), CodecError> {
         group.validate()?;
         let ready = marker.ready.as_ref().ok_or(CodecError::Inconsistent)?;
         if group.voter_configs.len() != 1
@@ -865,6 +901,31 @@ pub struct RootGenesisHistory {
     pub canonical_ready: Option<Vec<u8>>,
     pub canonical_release: Option<Vec<u8>>,
 }
+/// A verifier retains one exact, canonical input and its authenticated marker.
+/// Reuse never certifies a log position, membership, route or selected view.
+#[derive(Default)]
+pub struct RootHistoryVerifier {
+    verified: Option<(Vec<u8>, RootGenesisCommitment)>,
+}
+
+impl RootHistoryVerifier {
+    pub fn verify(
+        &mut self,
+        bytes: Vec<u8>,
+        applied: PersistedLogId,
+    ) -> Result<RootGenesisCommitment, CodecError> {
+        if let Some((original, marker)) = &self.verified {
+            if *original == bytes {
+                marker.check_positions(applied)?;
+                return Ok(marker.clone());
+            }
+        }
+        let (history, _) = RootGenesisHistory::decode_applied(&bytes, applied)?;
+        self.verified = Some((bytes, history.marker.clone()));
+        Ok(history.marker)
+    }
+}
+
 pub fn root_genesis_history_key(generation: u64) -> Result<Vec<u8>, CodecError> {
     let mut k = crate::state::generation_prefix(generation)?;
     k.extend([40, 1]);
@@ -873,10 +934,15 @@ pub fn root_genesis_history_key(generation: u64) -> Result<Vec<u8>, CodecError> 
 }
 impl RootGenesisHistory {
     pub fn validate(&self) -> Result<(), CodecError> {
+        self.validated_body().map(|_| ())
+    }
+
+    fn validated_body(&self) -> Result<RootGenesisBody, CodecError> {
         let b = RootGenesisBody::decode(&self.canonical_genesis)?;
         self.marker.encode()?;
         if self.marker.operator_signer_sha256 != b.operator_signer_sha256
-            || self.marker.root_genesis_sha256 != b.digest()?
+            || self.marker.root_genesis_sha256
+                != <[u8; 32]>::from(Sha256::digest(&self.canonical_genesis))
             || self.marker.unreleased_max_log_entries != b.unreleased_max_log_entries
             || self.marker.unreleased_max_log_bytes != b.unreleased_max_log_bytes
             || self.marker.committed_at.is_none()
@@ -888,7 +954,7 @@ impl RootGenesisHistory {
             (None, None) => (),
             (Some(ready), Some(raw)) => {
                 let proof = RootGenesisReadyProof::decode(raw)?;
-                if proof.digest() != Ok(ready.proof_sha256)
+                if <[u8; 32]>::from(Sha256::digest(raw)) != ready.proof_sha256
                     || proof
                         .acks
                         .iter()
@@ -896,7 +962,7 @@ impl RootGenesisHistory {
                 {
                     return Err(CodecError::Inconsistent);
                 }
-                proof.require(m, &b.group, ready.ready_at)?;
+                proof.require_decoded(m, &b.group, ready.ready_at)?;
             }
             _ => return Err(CodecError::Inconsistent),
         }
@@ -904,7 +970,7 @@ impl RootGenesisHistory {
             (None, None) => Ok(()),
             (Some(released), Some(raw)) => {
                 let proof = RootGenesisRetentionProof::decode(raw)?;
-                if proof.digest() != Ok(released.proof_sha256)
+                if <[u8; 32]>::from(Sha256::digest(raw)) != released.proof_sha256
                     || proof
                         .acks
                         .iter()
@@ -912,13 +978,18 @@ impl RootGenesisHistory {
                 {
                     return Err(CodecError::Inconsistent);
                 }
-                proof.require(m, &b.group, released.released_at)
+                proof.require_decoded(m, &b.group, released.released_at)
             }
             _ => Err(CodecError::Inconsistent),
-        }
+        }?;
+        Ok(b)
     }
     pub fn revision(&self) -> Result<u64, CodecError> {
         self.validate()?;
+        self.marker_revision()
+    }
+
+    fn marker_revision(&self) -> Result<u64, CodecError> {
         Ok(self.marker.retention_released.as_ref().map_or(
             self.marker.ready.as_ref().map_or(
                 self.marker
@@ -931,7 +1002,10 @@ impl RootGenesisHistory {
         ))
     }
     pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
-        let rev = self.revision()?;
+        self.encode_at(self.revision()?)
+    }
+
+    fn encode_at(&self, rev: u64) -> Result<Vec<u8>, CodecError> {
         let mut p = Vec::new();
         frame32(&mut p, &self.marker.encode()?)?;
         frame32(&mut p, &self.canonical_genesis)?;
@@ -958,6 +1032,12 @@ impl RootGenesisHistory {
         )
     }
     pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        Self::decode_with_body(bytes).map(|(history, _)| history)
+    }
+
+    /// Return the already validated body so selected readers do not repeat
+    /// validation of the same signed history within one read or apply.
+    pub fn decode_with_body(bytes: &[u8]) -> Result<(Self, RootGenesisBody), CodecError> {
         let (rev, features, p) = decode(
             Kind::RootGenesisHistory,
             bytes,
@@ -986,10 +1066,21 @@ impl RootGenesisHistory {
             },
         };
         c.finish()?;
-        if v.revision()? != rev || v.encode()? != bytes {
+        let body = v.validated_body()?;
+        if v.marker_revision()? != rev || v.encode_at(rev)? != bytes {
             return Err(CodecError::NonCanonical);
         }
-        Ok(v)
+        Ok((v, body))
+    }
+
+    /// Check the complete log identity against the same decoded history.
+    pub fn decode_applied(
+        bytes: &[u8],
+        applied: PersistedLogId,
+    ) -> Result<(Self, RootGenesisBody), CodecError> {
+        let (history, body) = Self::decode_with_body(bytes)?;
+        history.marker.check_positions(applied)?;
+        Ok((history, body))
     }
     pub fn max_encoded_bytes(&self) -> Result<usize, CodecError> {
         // Exact fixed signed body plus maximum canonical marker and all-voter
@@ -1007,25 +1098,9 @@ impl RootGenesisHistory {
     }
     pub fn require_applied(&self, applied: PersistedLogId) -> Result<(), CodecError> {
         self.validate()?;
-        if self
-            .marker
-            .committed_at
-            .is_none_or(|v| !v.at_or_before(applied))
-            || self
-                .marker
-                .ready
-                .as_ref()
-                .is_some_and(|v| !v.ready_at.at_or_before(applied))
-            || self
-                .marker
-                .retention_released
-                .as_ref()
-                .is_some_and(|v| !v.released_at.at_or_before(applied))
-        {
-            return Err(CodecError::Inconsistent);
-        }
-        Ok(())
+        self.marker.check_positions(applied)
     }
+
     /// Only called by actual authenticated selected-generation switch. Local
     /// signed physical marker must already have committed the exact Genesis.
     pub fn recover_local_marker(
@@ -1260,6 +1335,63 @@ mod tests {
         proof.require(&committed, &b.group, applied).unwrap();
         let canonical = proof.canonical_bytes().unwrap();
         assert_eq!(RootGenesisReadyProof::decode(&canonical).unwrap(), proof);
+        let mut ready = committed.clone();
+        ready.ready = Some(RootGenesisReadyMark {
+            proof_sha256: proof.digest().unwrap(),
+            ready_at: applied,
+        });
+        let history = RootGenesisHistory {
+            marker: ready,
+            canonical_genesis: b.canonical_bytes().unwrap(),
+            canonical_ready: Some(canonical),
+            canonical_release: None,
+        };
+        let raw = history.encode().unwrap();
+        let (decoded, original) = RootGenesisHistory::decode_applied(&raw, applied).unwrap();
+        assert_eq!(decoded, history);
+        assert_eq!(
+            original.canonical_bytes().unwrap(),
+            history.canonical_genesis
+        );
+        assert!(RootGenesisHistory::decode_applied(&raw, ack.local_applied).is_err());
+        let mut other = applied;
+        other.node_id += 1;
+        assert!(RootGenesisHistory::decode_applied(&raw, other).is_err());
+        // An outer envelope with a valid checksum cannot authorize a
+        // different inner revision or proof commitment.
+        assert!(
+            RootGenesisHistory::decode(&history.encode_at(applied.index + 1).unwrap()).is_err()
+        );
+        // Transport reads may reuse only an identical signed record. Even
+        // with identical bytes, the caller's complete log id is authoritative.
+        let mut verifier = RootHistoryVerifier::default();
+        let first = raw.clone();
+        let allocation = first.as_ptr();
+        assert_eq!(verifier.verify(first, applied).unwrap(), history.marker);
+        assert_eq!(
+            verifier.verify(raw.clone(), applied).unwrap(),
+            history.marker
+        );
+        assert_eq!(verifier.verified.as_ref().unwrap().0.as_ptr(), allocation);
+        assert!(verifier.verify(raw.clone(), other).is_err());
+        assert!(verifier.verify(raw.clone(), ack.local_applied).is_err());
+        let mut altered = history.clone();
+        altered.marker.ready.as_mut().unwrap().proof_sha256[0] ^= 1;
+        assert!(RootGenesisHistory::decode(&altered.encode_at(applied.index).unwrap()).is_err());
+        assert!(altered.encode().is_err());
+        assert!(verifier
+            .verify(altered.encode_at(applied.index).unwrap(), applied)
+            .is_err());
+        assert_eq!(verifier.verify(raw, applied).unwrap(), history.marker);
+        let mut earlier = history;
+        earlier.marker.ready = None;
+        earlier.canonical_ready = None;
+        assert_eq!(
+            verifier
+                .verify(earlier.encode().unwrap(), ack.local_applied)
+                .unwrap(),
+            earlier.marker
+        );
         assert!(RootGenesisReadyProof { acks: vec![] }
             .require(&committed, &b.group, applied)
             .is_err());

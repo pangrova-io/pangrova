@@ -8,6 +8,7 @@ import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.EncodedIntent;
 import org.pangrova.protocol.meta.v1.RaftLogId;
+import org.pangrova.protocol.meta.v1.SourceIntentKind;
 
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -27,8 +28,6 @@ import static org.pangrova.metastore.client.SourceCatalogIntentCodec.text;
 /** Exact original managed format intent. Encoding is not SDK I/O authority. */
 @Internal
 public final class ManagedFormatIntentCodec {
-    private static final int MANAGED_FORMAT = 37;
-    private static final int NATIVE_POLICY = 31;
     private static final int QUALIFY_NATIVE_POLICY = 3;
     private static final int ABORT_NEVER_DISPATCHED = 3;
     private static final int PROVIDER_ADMIT = 6;
@@ -231,39 +230,41 @@ public final class ManagedFormatIntentCodec {
 
     /** Wrap the exact original signed policy and selected action in the existing source command. */
     public static EncodedIntent originalPolicy(PolicyInstall policy, ByteString operation, Instant deadline) {
-        return SourcePublicationIntentCodec.command(NATIVE_POLICY, operation, encode(out -> {
-            out.writeByte(QUALIFY_NATIVE_POLICY);
-            out.write(digestBytes(policy.administratorCertificateSha256()));
-            out.writeLong(policy.administratorEnrollmentRevision());
-            out.write(policy.originalPolicy().signedBody(POLICY_PREFIX, MAX_NATIVE_POLICY));
-            ImmutableRootRefCodec.writeObject(out, policy.originalPolicy().original());
-            if (policy.action() instanceof InitialPolicy initial) {
-                out.writeByte(1);
-                out.write(initial.originalOrigin().signedBody(ORIGIN_PREFIX, MAX_NATIVE_ORIGIN));
-                ImmutableRootRefCodec.writeObject(out, initial.originalOrigin().original());
-            } else if (policy.action() instanceof RefreshPolicy refresh) {
-                out.writeByte(2);
-                out.write(digestBytes(refresh.expectedPolicySha256()));
-                out.write(digestBytes(refresh.expectedGlobalCustodySha256()));
-            } else {
-                throw invalid();
-            }
-        }), deadline);
+        return SourcePublicationIntentCodec.command(
+                SourceIntentKind.SOURCE_INTENT_KIND_QUALIFY_VALUE, operation, encode(out -> {
+                    out.writeByte(QUALIFY_NATIVE_POLICY);
+                    out.write(digestBytes(policy.administratorCertificateSha256()));
+                    out.writeLong(policy.administratorEnrollmentRevision());
+                    out.write(policy.originalPolicy().signedBody(POLICY_PREFIX, MAX_NATIVE_POLICY));
+                    ImmutableRootRefCodec.writeObject(out, policy.originalPolicy().original());
+                    if (policy.action() instanceof InitialPolicy initial) {
+                        out.writeByte(1);
+                        out.write(initial.originalOrigin().signedBody(ORIGIN_PREFIX, MAX_NATIVE_ORIGIN));
+                        ImmutableRootRefCodec.writeObject(out, initial.originalOrigin().original());
+                    } else if (policy.action() instanceof RefreshPolicy refresh) {
+                        out.writeByte(2);
+                        out.write(digestBytes(refresh.expectedPolicySha256()));
+                        out.write(digestBytes(refresh.expectedGlobalCustodySha256()));
+                    } else {
+                        throw invalid();
+                    }
+                }), deadline);
     }
 
     /** Encode one exact original managed native action, not an I/O grant. */
     public static EncodedIntent original(Write write, Action action, ByteString operation, Instant deadline) {
-        return SourcePublicationIntentCodec.command(MANAGED_FORMAT, operation, encode(out -> {
-            write(out, write);
-            out.writeByte(action.tag());
-            if (action instanceof Publish publish) {
-                out.write(digestBytes(publish.expectedPreparationSha256()));
-            } else if (action instanceof AbortNeverDispatched abort) {
-                out.write(digestBytes(abort.expectedJournalSha256()));
-            } else if (action instanceof SlotEffect slot) {
-                writeEffect(out, slot);
-            }
-        }), deadline);
+        return SourcePublicationIntentCodec.command(
+                SourceIntentKind.SOURCE_INTENT_KIND_MANAGED_FORMAT_VALUE, operation, encode(out -> {
+                    write(out, write);
+                    out.writeByte(action.tag());
+                    if (action instanceof Publish publish) {
+                        out.write(digestBytes(publish.expectedPreparationSha256()));
+                    } else if (action instanceof AbortNeverDispatched abort) {
+                        out.write(digestBytes(abort.expectedJournalSha256()));
+                    } else if (action instanceof SlotEffect slot) {
+                        writeEffect(out, slot);
+                    }
+                }), deadline);
     }
 
     private static void write(DataOutputStream out, Write write) throws IOException {

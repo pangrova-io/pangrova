@@ -3,7 +3,7 @@
 //! lookup. No synthetic archive root, precomputed receipt bytes or alternate
 //! state owner.
 use crate::replica::execution::tests::{
-    empty_evidence, qualify_execution_domain, QualifiedExecutionFixture,
+    empty_evidence, qualify_execution_domain_fixture, QualifiedExecutionFixture, SourceFixture,
 };
 use crate::replica::root::recovery::tests as root;
 use crate::replica::{ApplyLimits, RaftReplica, SnapshotRuntimeLimits};
@@ -185,6 +185,7 @@ impl Fixture {
     #[inline(never)]
     fn qualified(
         &self,
+        source: SourceFixture,
     ) -> ::std::pin::Pin<
         Box<
             dyn ::std::future::Future<Output = (GroupDb, RaftReplica, QualifiedExecutionFixture)>
@@ -219,15 +220,19 @@ impl Fixture {
                 1,
             )
             .await;
-            let execution = qualify_execution_domain(
+            let execution = qualify_execution_domain_fixture(
                 &db,
                 &mut sm,
                 &self.place,
+                &mut [],
+                &mut Vec::new(),
                 root,
                 self.entry.membership,
                 self.snapshot,
                 self.apply,
                 &self.crypto,
+                32,
+                source,
             )
             .await;
             (db, sm, execution)
@@ -749,7 +754,7 @@ fn session_open(
 fn body() -> ::std::pin::Pin<Box<dyn ::std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
         let f = Fixture::new();
-        let (db, mut sm, mut e) = f.qualified().await;
+        let (db, mut sm, mut e) = f.qualified(SourceFixture::Standard).await;
         let g = generation(&db);
         let (source, activation) = source_route(&db);
         assert_eq!(source.scope_id, SECURITY_SOURCE_PUBLICATION_SCOPE);
@@ -1568,4 +1573,121 @@ async fn actual_source_receipt_archive_retirement_and_exact_historical_lookup() 
     let future = body();
     assert!(std::mem::size_of_val(&future) <= 64);
     future.await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incomplete_signed_page_preserves_import_and_accepts_corrected_original() {
+    let fixture = Fixture::new();
+    // The fixture submits an incomplete signed page, checks rejection and
+    // reuses its operation id for the complete page before sealing the scope.
+    let (db, _sm, _execution) = fixture.qualified(SourceFixture::IncompletePage).await;
+    assert_eq!(
+        source_route(&db).0.scope_id,
+        SECURITY_SOURCE_PUBLICATION_SCOPE
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_receipt_limit_rejects_atomically_and_allows_next_entry() {
+    use meta_protocol::source::{
+        budget::source_domain_budget_key, publication::SourceAuthorityRejection,
+    };
+    let fixture = Fixture::new();
+    let (db, sm, mut execution) = fixture.qualified(SourceFixture::ReceiptLimit(256)).await;
+    let g = generation(&db);
+    let (scope, activation) = source_route(&db);
+    let cert = [61; 32];
+    let issuer = enroll_fixture_role(
+        &sm,
+        &mut execution,
+        &scope,
+        RootActorRole::AuthenticationIssuer,
+        cert,
+        "source-limited-issuer",
+    )
+    .await;
+    let owner = SqlOwner {
+        tenant: "tenant-a".into(),
+        principal: "alice".into(),
+    };
+    let session = [31; 16];
+    let key = [32; 32];
+    let open = session_open(&owner, cert, issuer, session, key, 1000);
+    let mut large = open.clone();
+    let SqlSessionMutation::Open { properties, .. } = &mut large.mutation else {
+        panic!("open intent")
+    };
+    *properties = SqlProperties(vec![sql::SqlProperty::Catalog("x".repeat(200))]);
+    let op = large.shared_operation_id().unwrap();
+    let command = |execution: &QualifiedExecutionFixture, intent: SqlSessionIntent| {
+        source_command(
+            &db,
+            execution,
+            &scope,
+            activation,
+            cert,
+            SourceIntent::SqlSession(intent),
+            op.clone(),
+            4,
+            20,
+            Some(empty_evidence(&db, SECURITY_SOURCE_PUBLICATION_SCOPE)),
+        )
+    };
+    let tracked = [
+        (Family::State, state::clock_key(g, &scope.scope_id).unwrap()),
+        (Family::State, source_domain_budget_key(g).unwrap()),
+        (
+            Family::State,
+            state::receipt_budget_key(g, &scope.scope_id).unwrap(),
+        ),
+        (Family::State, sql::sql_head_key(g, session).unwrap()),
+        (Family::State, sql::sql_revision_key(g, session, 0).unwrap()),
+        (
+            Family::State,
+            sql::sql_open_index_key(g, &owner, &key).unwrap(),
+        ),
+        (
+            Family::State,
+            sql::sql_tenant_roster_key(g, &owner.tenant).unwrap(),
+        ),
+        (
+            Family::Auxiliary,
+            state::receipt_key(g, &scope.scope_id, &op).unwrap(),
+        ),
+    ];
+    let rows = || {
+        let view = db.read_view().unwrap();
+        tracked
+            .iter()
+            .map(|(family, key)| view.read(*family, key).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let before = rows();
+    let revision = execution.root.next_index;
+    let over = command(&execution, large);
+    let response = apply_cmd(&sm, &mut execution, over).await;
+    assert!(
+        matches!(response, TypedResponse::SourceAuthorityRejected {
+        applied_revision, reason: SourceAuthorityRejection::Capacity, ref operation_id, ..
+    } if applied_revision == revision && operation_id == &op),
+        "{response:?}"
+    );
+    assert_eq!(before, rows());
+    assert_eq!(
+        PersistedLogId::decode(&value(&db, Family::HardState, state::LAST_APPLIED_KEY))
+            .unwrap()
+            .index,
+        revision
+    );
+    assert_eq!(budget(&db).max_receipt_payload, 256);
+    let within = command(&execution, open);
+    let result = apply_cmd(&sm, &mut execution, within.clone()).await;
+    assert!(
+        matches!(result, TypedResponse::SourceAuthority(_)),
+        "{result:?}"
+    );
+    let admitted = rows();
+    assert_ne!(before, admitted);
+    assert_eq!(apply_cmd(&sm, &mut execution, within).await, result);
+    assert_eq!(rows(), admitted);
 }

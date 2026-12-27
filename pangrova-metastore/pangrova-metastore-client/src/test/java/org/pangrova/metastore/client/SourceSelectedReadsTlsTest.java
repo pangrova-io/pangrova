@@ -200,6 +200,8 @@ final class SourceSelectedReadsTlsTest {
             String expected = SourceIssuerIntentCodec.subjectCommitment(ISSUER, selected.admission(), start,
                     expires, SUBJECT);
             f.service.subjectExpected = expected;
+            var encoded = SourceIssuerIntentCodec.subject(ISSUER, selected.admission(), start, expires,
+                    SUBJECT, deadline);
             for (int mode : List.of(21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33)) {
                 f.service.subjectMode = mode;
                 int writes = f.service.subjectWrites, reads = f.service.subjectReads;
@@ -218,6 +220,9 @@ final class SourceSelectedReadsTlsTest {
                             : Status.Code.DATA_LOSS, failure.getStatus().getCode());
                 }
                 assertEquals(writes + 1, f.service.subjectWrites);
+                assertEquals(encoded.intentSha256(), f.service.lastSubject.getIntentSha256());
+                IntentEnvelopeAssertions.assertEnvelope(f.service.lastSubject.getSubject(), 24,
+                        encoded.canonicalOriginalBody(), encoded.intentSha256());
                 assertEquals(reads + (mode == 25 || mode == 28 ? 0 : 1), f.service.subjectReads);
             }
         }

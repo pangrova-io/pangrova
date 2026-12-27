@@ -18,6 +18,9 @@ pub(super) async fn mutate(
     let original = decode(request)?;
     let result = async {
         let d = ReadDeadline::for_request(service.clock.as_ref(), original.absolute_deadline)?;
+        if let Err(reason) = original.intent.require_ordinary_authority() {
+            return Ok(R::Unavailable(rejected(reason)));
+        }
         let (outcome, publication, clock) = service
             .root
             .mutate_source_authority(original, certificate, d, service.clock.clone())
@@ -86,6 +89,9 @@ pub(super) async fn resolve(
     let intent_sha256 = original.intent_sha256.to_vec();
     let result = async {
         let d = ReadDeadline::for_request(service.clock.as_ref(), absolute)?;
+        if let Err(reason) = original.intent.require_ordinary_authority() {
+            return Ok(R::Unavailable(rejected(reason)));
+        }
         let (outcome, publication, clock) = service
             .root
             .resolve_source_authority(original, certificate, d, service.clock.clone())

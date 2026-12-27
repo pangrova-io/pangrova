@@ -17,6 +17,7 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.HexFormat;
+import java.util.concurrent.TimeUnit;
 
 /** Shared generated source-authority methods, original identity and response checks. */
 final class SourceAuthorityChecks {
@@ -26,14 +27,31 @@ final class SourceAuthorityChecks {
 
     static MethodDescriptor<SourceAuthorityMutationRequest, SourceAuthorityMutationResponse> mutationMethod(
             int maxResponseBytes) {
-        return MetaWireCodec.strict(SourceAuthorityServiceGrpc.getMutateSourceAuthorityMethod(),
+        return MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getMutateSourceAuthorityMethod(),
                 SourceAuthorityMutationResponse.parser(), maxResponseBytes);
     }
 
     static MethodDescriptor<ResolveSourceAuthorityRequest, ResolveSourceAuthorityResponse> resolutionMethod(
             int maxResponseBytes) {
-        return MetaWireCodec.strict(SourceAuthorityServiceGrpc.getResolveSourceAuthorityMethod(),
+        return MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getResolveSourceAuthorityMethod(),
                 ResolveSourceAuthorityResponse.parser(), maxResponseBytes);
+    }
+
+    static boolean unknownAck(Status.Code code) {
+        return switch (code) {
+            // RESOURCE_EXHAUSTED can also come from the client's inbound frame
+            // limit after the mutation has reached the authority.
+            case UNKNOWN, DEADLINE_EXCEEDED, UNAVAILABLE, ABORTED, CANCELLED, INTERNAL, RESOURCE_EXHAUSTED -> true;
+            default -> false;
+        };
+    }
+
+    /** A status read within a mutation may only spend the remaining caller budget. */
+    static Instant statusDeadline(Instant originalDeadline, MetaCallDeadline workflow) {
+        var now = Instant.now();
+        long nanos = Math.min(TimeUnit.SECONDS.toNanos(2), workflow.remainingNanos());
+        var deadline = now.plusNanos(nanos);
+        return deadline.isAfter(originalDeadline) ? originalDeadline : deadline;
     }
 
     static SourceAuthorityMutationRequest.Builder original(ReadRoute route, ByteString operationId,

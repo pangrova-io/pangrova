@@ -200,7 +200,6 @@ pub struct RunningHost {
     recovery: Option<(Arc<meta_service::backup::RootBackupSupervisor>, [u8; 32])>,
     witness_spool: Option<Arc<meta_service::backup::WitnessSpoolPool>>,
     recovery_operation: Duration,
-    #[cfg(test)]
     provider_budget: Option<Arc<Semaphore>>,
     activation_config: Option<GroupActivationConfig>,
     activation_task: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
@@ -221,7 +220,6 @@ impl RunningHost {
             recovery: None,
             witness_spool: None,
             recovery_operation,
-            #[cfg(test)]
             provider_budget: None,
             activation_config: None,
             activation_task: None,

@@ -1,12 +1,10 @@
 //! One original member's single START, immutable acknowledgement and verification.
-#[cfg(feature = "capability-ingress")]
 use super::{
     digest_field, encode_original_receipt, CurrentStageWorker, OriginalPublicationAllocation,
     OriginalStageIssue,
 };
 use super::{nonzero, OriginalStageSlot, SlotState, MAX_OBJECT_BYTES};
 use crate::{index::Hash, object::ImmutableObjectRef, storage::CodecError};
-#[cfg(feature = "capability-ingress")]
 use prost::Message;
 impl OriginalStageSlot {
     pub fn start(&self, original_start_sha256: Hash) -> Result<Self, CodecError> {
@@ -51,7 +49,6 @@ impl OriginalStageSlot {
         }
     }
 
-    #[cfg(feature = "capability-ingress")]
     pub fn original_member_result(
         &self,
         issue: &OriginalStageIssue,
@@ -61,7 +58,7 @@ impl OriginalStageSlot {
         verify: bool,
         raw: &[u8],
     ) -> Result<Self, CodecError> {
-        use crate::original_v2::pangrova::protocol::v2::LanceBlobStageMemberResult;
+        use meta_capability::original_v2::pangrova::protocol::v2::LanceBlobStageMemberResult;
         current.require(&issue.producer, a, false)?;
         if current.selected_signed_source_release.acceptance_sha256 != issue.signed_release_sha256
             || raw.is_empty()
@@ -108,7 +105,6 @@ impl OriginalStageSlot {
     /// The actual original provider transfer owner must independently verify
     /// canonical receipt bytes against this exact ACK and positive readback.
     /// This pure predicate cannot mint a provider VERIFY.
-    #[cfg(feature = "capability-ingress")]
     pub fn verify(
         &self,
         original_start_sha256: Hash,

@@ -12,6 +12,7 @@ import org.pangrova.protocol.v2.LanceBlobCandidateSelection;
 import org.pangrova.protocol.v2.LanceBlobStageControlResult;
 import org.pangrova.protocol.v2.LanceBlobStageInventory;
 import org.pangrova.protocol.v2.LanceBlobStageMemberResult;
+import org.pangrova.protocol.meta.v1.SourceIntentKind;
 
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -38,9 +39,6 @@ public final class SourcePublicationIntentCodec {
     private static final byte[] INTENT_DOMAIN = ascii("PANGROVA-META-ORIGINAL-SOURCE-PUBLICATION-V17\0");
     private static final byte[] PREPARE_OP = ascii("PANGROVA-META-ORIGINAL-SOURCE-PREPARATION-OP-V17\0");
     private static final byte[] STAGE_START = ascii("PANGROVA-META-ORIGINAL-STAGE-START-V17\0");
-    private static final int SOURCE_ACCEPT = 22;
-    private static final int SOURCE_PREPARE = 28;
-    private static final int SOURCE_STAGE = 29;
     private static final int MAX_PREFIX = 258;
     private static final long MAX_STAGE = 256L * 1024 * 1024;
     private static final long MAX_METADATA = 8L * 1024 * 1024;
@@ -234,7 +232,8 @@ public final class SourcePublicationIntentCodec {
             out.write(digestBytes(write.fingerprint()));
             out.writeByte(action.tag());
         }));
-        return command(SOURCE_PREPARE, ByteString.copyFrom(operation), body, deadline);
+        return command(
+                SourceIntentKind.SOURCE_INTENT_KIND_PREPARE_VALUE, ByteString.copyFrom(operation), body, deadline);
     }
 
     /** The original accepted publication CAS, with the original caller-owned stable operation identity. */
@@ -252,7 +251,7 @@ public final class SourcePublicationIntentCodec {
             out.writeLong(write.baseHeadRevision());
             out.writeLong(write.baseVersion());
         });
-        return command(SOURCE_ACCEPT, operation, body, deadline);
+        return command(SourceIntentKind.SOURCE_INTENT_KIND_ACCEPT_VALUE, operation, body, deadline);
     }
 
     /** Command29 canonical encoding of the original stage response/action. The actual mTLS-selected actor still
@@ -267,7 +266,7 @@ public final class SourcePublicationIntentCodec {
             out.writeByte(action.tag());
             writeStage(out, write, action, operation);
         });
-        return command(SOURCE_STAGE, operation, body, deadline);
+        return command(SourceIntentKind.SOURCE_INTENT_KIND_STAGE_VALUE, operation, body, deadline);
     }
 
     static byte[] stageStart(Write write, int ordinal, ByteString operation) {

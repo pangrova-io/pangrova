@@ -203,6 +203,22 @@ pub(in crate::replica) fn group_record(
     }
     Ok(Some((descriptor, raw)))
 }
+
+/// Only immutable validation of the bytes is shared. Each caller reads
+/// both rows from its own pinned view and checks its own applied position.
+fn verify_root_history(
+    inner: &Inner,
+    raw: Vec<u8>,
+    applied: PersistedLogId,
+) -> io::Result<meta_protocol::root::genesis::RootGenesisCommitment> {
+    inner
+        .root_history
+        .lock()
+        .map_err(|_| err("root history verifier poisoned"))?
+        .verify(raw, applied)
+        .map_err(err)
+}
+
 pub(in crate::replica) fn require_ready_root(
     inner: &Inner,
     view: &ReadView<'_>,
@@ -240,11 +256,11 @@ pub(in crate::replica) fn require_ready_root(
     else {
         return inner.corrupt("ready signed root lacks exact original history");
     };
-    let history = meta_protocol::root::genesis::RootGenesisHistory::decode(&raw).map_err(|e| {
+    let verified = verify_root_history(inner, raw, applied).map_err(|e| {
         inner.db.quarantine();
         err(e)
     })?;
-    if history.marker != marker || history.require_applied(applied).is_err() {
+    if verified != marker {
         return inner.corrupt("root current history and committed physical marker differ");
     }
     Ok(Ok(marker))
@@ -344,6 +360,19 @@ pub(in crate::replica) struct CoordinatorLease {
     member_revision: u64,
     credential_revision: u64,
     pub(in crate::replica) expires_at: InstantValue,
+}
+
+impl CoordinatorLease {
+    pub(in crate::replica) fn into_receipt_cut(
+        self,
+    ) -> meta_protocol::receipt::admission::ReceiptCoordinatorCut {
+        meta_protocol::receipt::admission::ReceiptCoordinatorCut {
+            fence: self.fence,
+            member_revision: self.member_revision,
+            credential_revision: self.credential_revision,
+            expires_at: self.expires_at,
+        }
+    }
 }
 
 /// The caller has checked the exact registry route, clock and applied boundary.
@@ -659,10 +688,7 @@ pub(in crate::replica) fn local_root_selected_cut(
         )
         .map_err(err)?
         .ok_or_else(|| err("root selected portable genesis history absent"))?;
-    let history =
-        meta_protocol::root::genesis::RootGenesisHistory::decode(&history_raw).map_err(err)?;
-    history.require_applied(applied).map_err(err)?;
-    if history.marker != marker {
+    if verify_root_history(inner, history_raw, applied)? != marker {
         return inner.corrupt("root transport selected history differs from exact local marker");
     }
 

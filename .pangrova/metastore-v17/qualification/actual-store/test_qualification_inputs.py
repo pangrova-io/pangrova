@@ -6,12 +6,16 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 
 HERE=Path(__file__).resolve().parent
 spec=importlib.util.spec_from_file_location("lock_subset",HERE/"verify-r0-lock-subset.py")
 lock_subset=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lock_subset)
+spec=importlib.util.spec_from_file_location("provenance", HERE/"verify-build-provenance.py")
+provenance=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(provenance)
 MANDATORY=(
     "group::tests::independent_group_open_reopen_identity_and_no_fallback",
     "group::tests::sync_atomic_cas_snapshot_and_failed_prefix",
@@ -246,7 +250,7 @@ def verify_test_log(text):
     if len(dispatch)!=1 or not (0<int(dispatch[0])<=16384):
         problems.append("missing/oversize actual explicit fixture dispatcher")
     summaries=[line for line in lines if line.startswith("test result:")]
-    if len(summaries)!=7:
+    if len(summaries)!=len(provenance.CRATES):
         problems.append("missing/duplicate actual Cargo test crate summaries")
     for line in summaries:
         if not re.fullmatch(r"test result: ok\. \d+ passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in .+",line):
@@ -276,10 +280,17 @@ class QualificationInputs(unittest.TestCase):
         good+="\nexplicit fixture dispatcher future: 1272 bytes"
         good+="\n"+"\n".join(f"explicit fixture begin {name}\nexplicit fixture case {name}: ok ({count} exact setup steps)" for name,count in EXPLICIT_FIXTURE_CASES)
         one=f"\ntest result: ok. {len(MANDATORY)+1} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s"
-        summary=one*7
+        workspace=HERE.parents[3]/"pangrova-metastore"/"pangrova-metastore-server"
+        members=tomllib.loads((workspace/"Cargo.toml").read_text())["workspace"]["members"]
+        self.assertTrue(all((workspace/member/"src/lib.rs").is_file() for member in members))
+        self.assertEqual([f"crates/{name}" for name in provenance.CRATES], members)
+        for invalid in (provenance.CRATES[:-1], (*provenance.CRATES, provenance.CRATES[0])):
+            with self.assertRaisesRegex(ValueError, "exact MetaServer workspace"):
+                provenance.verify_build("", workspace, workspace, invalid)
+        summary=one*len(members)
         verify_test_log(good+summary)
         # Every library in the locked workspace must run exactly once.
-        for count in (6, 8):
+        for count in (len(members)-1, len(members)+1):
             with self.assertRaisesRegex(ValueError, "missing/duplicate actual Cargo test crate summaries"):
                 verify_test_log(good + one * count)
         for bad in (good.replace(MANDATORY[0], "unrelated"),

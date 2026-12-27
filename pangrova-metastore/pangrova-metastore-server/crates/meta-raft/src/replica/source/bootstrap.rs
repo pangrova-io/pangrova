@@ -377,8 +377,17 @@ pub(crate) async fn prepare(
                 }
                 let valid = match &intent.action {
                     SourceBootstrapAction::ImportPage(page) => {
-                        page.ordinal == progress.as_ref().map_or(0, |(_, p)| p.next_ordinal)
-                            && page.verify(&pending, &policy, applied, provider).is_ok()
+                        meta_state_machine::source::SourceImportView {
+                            view,
+                            generation: g,
+                            previous: applied,
+                            clock: observed,
+                            policy: &policy,
+                            pending: &pending,
+                            provider,
+                        }
+                        .check_page(page)?
+                        .is_ok()
                     }
                     SourceBootstrapAction::VerifyComplete(evidence) => {
                         progress

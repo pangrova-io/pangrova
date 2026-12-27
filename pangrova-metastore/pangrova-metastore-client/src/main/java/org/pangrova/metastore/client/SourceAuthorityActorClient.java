@@ -24,7 +24,7 @@ public final class SourceAuthorityActorClient {
     private static final ByteString ROOT_SCOPE = ByteString.copyFromUtf8("system/root-directory/v1");
     private static final int MAX_FRAME = 16 * 1024;
     private static final MethodDescriptor<ReadCurrentSourceActorRequest, ReadCurrentSourceActorResponse> READ =
-            MetaWireCodec.strict(SourceAuthorityServiceGrpc.getReadCurrentSourceActorMethod(),
+            MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadCurrentSourceActorMethod(),
                     ReadCurrentSourceActorResponse.parser(), MAX_FRAME);
 
     private SourceAuthorityActorClient() {}

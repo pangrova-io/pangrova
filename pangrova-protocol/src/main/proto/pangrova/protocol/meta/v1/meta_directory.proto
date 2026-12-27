@@ -1,0 +1,212 @@
+syntax = "proto3";
+
+package pangrova.protocol.meta.v1;
+option java_package = "org.pangrova.protocol.meta.v1";
+option java_multiple_files = true;
+
+import "pangrova/protocol/meta/v1/meta_types.proto";
+import "pangrova/protocol/meta/v1/meta_backup.proto";
+import "pangrova/protocol/meta/v1/meta_rpc_common.proto";
+
+// Authenticated root directory observation. Scope activation is explicit;
+// this does not authorize dispatch, mutation or following an arbitrary peer.
+message ResolveScopeRouteRequest {
+  ReadRoute root_route = 1;
+  bytes scope_id = 2;
+  AnchorInstant absolute_deadline = 3;
+}
+
+message ResolvedScopeRoute {
+  ReadRoute route = 1;
+  RaftLogId root_applied = 2;
+  RaftLogId group_membership = 3;
+  AnchorInstant observed_at = 4;
+  AnchorInstant expires_at = 5;
+}
+
+message ResolveScopeRouteResponse {
+  oneof result {
+    ResolvedScopeRoute route = 1;
+    WorkerUnavailable unavailable = 2;
+  }
+}
+
+service RootDirectoryReadService {
+  rpc ResolveScopeRoute(ResolveScopeRouteRequest) returns (ResolveScopeRouteResponse);
+}
+
+// Explicit typed initial scope capacity, never a raw key/value write.
+// Root admin creates a Provisioning scope; this receipt does not authorize
+// ordinary use. Separate recovered group proof activates the exact route.
+message RootCoordinatorScopePolicy {
+  optional int64 max_lease_millis = 1;
+  optional uint64 max_members = 2;
+  optional uint64 max_retired = 3;
+  optional uint64 max_credentials = 4;
+  optional uint64 max_bytes = 5;
+}
+
+message RootWorkerScopePolicy {
+  optional int64 max_lease_millis = 1;
+  optional uint64 max_members = 2;
+  optional uint64 max_retired_identities = 3;
+  optional uint64 max_bytes = 4;
+  optional uint64 max_watch_events = 5;
+}
+
+message RootExecutionOwnerScopePolicy {
+  optional uint64 max_anchors = 1;
+  optional uint64 max_protections = 2;
+  optional uint64 max_windows = 3;
+  optional uint32 max_windows_per_execution = 4;
+  optional uint64 max_bytes = 5;
+  optional int64 max_lease_millis = 6;
+  optional uint64 max_journal_records = 7;
+  optional uint64 max_journal_bytes = 8;
+  RootQueryJournalProviderPolicy journal_provider = 9;
+  optional uint64 max_task_windows = 10;
+  optional uint64 max_task_window_slots = 11;
+  optional uint64 max_task_window_credits = 12;
+}
+
+message RootQueryJournalProviderPolicy {
+  RootScopeArchivePolicy.Provider provider = 1;
+  bytes provider_scope_sha256 = 2;
+  string exact_key_prefix = 3;
+  bytes signer_sha256 = 4;
+  optional uint64 maximum_event_bytes = 5; // one authoritative cap shared with execution budget
+}
+
+message RootSourceFramePolicy {
+  RootScopeArchivePolicy.Provider provider = 1;
+  bytes provider_scope_sha256 = 2;
+  string exact_key_prefix = 3;
+  optional uint32 purpose_mask = 4;
+}
+
+message RootCatalogConfigProviderPolicy {
+  RootScopeArchivePolicy.Provider provider = 1;
+  bytes provider_scope_sha256 = 2;
+  string exact_key_prefix = 3;
+}
+
+message RootSourceAuthorityCheckpoint {
+  MetaBackupObjectRevision exact_manifest = 1;
+  bytes semantic_roster_sha256 = 2;
+  bytes origin_authority_sha256 = 3;
+  optional uint64 records = 4;
+  optional uint64 bytes = 5;
+  optional uint64 authorization_revision = 6;
+  optional uint64 max_key_bytes = 7;
+  optional uint64 max_value_bytes = 8;
+  optional uint64 reference_records = 9;
+  optional uint64 reference_bytes = 10;
+  optional uint32 pages = 11;
+}
+
+message RootSecuritySourceScopePolicy {
+  optional uint64 max_records = 1;
+  optional uint64 max_bytes = 2;
+  optional uint64 max_watch_events = 3;
+  optional uint64 catalog_baseline_max_records = 4;
+  optional uint64 catalog_baseline_max_bytes = 5;
+  RootSourceFramePolicy frame_provider = 6;
+  bytes native_release_signer_sha256 = 7;
+  bytes frame_provider_signer_sha256 = 8;
+  bytes bootstrap_authority_signer_sha256 = 9;
+  RootSourceAuthorityCheckpoint initial_authority = 10;
+  RootCatalogConfigProviderPolicy catalog_config_provider = 11;
+  bytes catalog_config_signer_sha256 = 12;
+}
+
+message RootScopeReceiptPolicy {
+  optional uint32 max_roster_anchors = 1;
+  optional uint32 max_receipt_payload = 2;
+  optional uint64 max_count = 3;
+  optional uint64 max_bytes = 4;
+}
+
+message RootScopeArchivePolicy {
+  enum Provider {
+    PROVIDER_UNSPECIFIED = 0;
+    S3 = 1;
+    OSS = 2;
+  }
+  Provider provider = 1;
+  bytes provider_scope_sha256 = 2;
+  string exact_key_prefix = 3;
+  optional uint64 min_hot_replay_millis = 4;
+  optional uint64 min_archive_protection_millis = 5;
+  optional uint64 max_object_bytes = 6;
+  optional uint32 max_leaf_bytes = 7;
+}
+
+message ProvisionRootScope {
+  RootScopeReceiptPolicy receipt = 1;
+  RootScopeArchivePolicy archive = 2;
+  oneof policy {
+    RootCoordinatorScopePolicy coordinator = 3;
+    RootWorkerScopePolicy worker = 4;
+    RootExecutionOwnerScopePolicy execution_owner = 5;
+    RootSecuritySourceScopePolicy security_source_publication = 6;
+  }
+}
+
+message RootScopeProvisionReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  optional uint64 applied_revision = 3;
+  AnchorInstant original_deadline = 4;
+  ReadRoute provisioned_route = 5;
+}
+
+message ReadRootScopeStatusRequest {
+  ReadRoute root_route = 1;
+  bytes scope_id = 2;
+  AnchorInstant absolute_deadline = 3;
+}
+
+message RootScopePendingRecovery {
+  ReadRoute route = 1;
+  RaftLogId created = 2;
+  RaftLogId membership = 3;
+  bytes group_descriptor_sha256 = 4;
+}
+
+message RootScopeActiveRecovery {
+  ReadRoute route = 1;
+  RaftLogId created = 2;
+  RaftLogId activated = 3;
+  RaftLogId recoverable_floor = 4;
+  bytes proof_sha256 = 5;
+  AnchorInstant retained_through = 6;
+}
+
+message RootScopeStatus {
+  RaftLogId applied = 1;
+  AnchorInstant observed_at = 2;
+  oneof state {
+    RootScopePendingRecovery pending = 3;
+    RootScopeActiveRecovery active = 4;
+  }
+}
+
+message ReadRootScopeStatusResponse {
+  oneof result {
+    RootScopeStatus status = 1;
+    RootRecoveryUnavailable unavailable = 2;
+  }
+}
+
+message RootScopeRecoveryAttempt {
+  bytes pending_scope_id = 1;
+  RaftLogId created = 2;
+}
+
+// Explicit ordinary scoped archive authority is distinct from the protected
+// current and pending floor INSTALL witnesses; never a scope wildcard.
+message RootScopedArchiveAuthority {
+  RaftLogId activated = 1;
+  bytes qualification_sha256 = 2;
+  bytes policy_config_sha256 = 3;
+}

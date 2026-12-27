@@ -4,7 +4,6 @@ use super::{
     nonzero, u32_len, uuid_text, CurrentStageWorker, OriginalStageIssue, MAX_DELTA_DATA_OBJECTS,
     MAX_OBJECT_BYTES, MAX_PACK_BYTES, MAX_PREFIX, MAX_ROWS,
 };
-#[cfg(feature = "capability-ingress")]
 use crate::source::publication as source;
 use crate::{
     index::Hash,
@@ -12,18 +11,16 @@ use crate::{
     source::prepare::OriginalPublicationAllocation,
     storage::CodecError,
 };
-#[cfg(feature = "capability-ingress")]
 use prost::Message;
 use sha2::{Digest, Sha256};
 
 /// Use the sole actual original generated v2 descriptor; no handwritten
 /// secondary protobuf parser/encoder or raw caller receipt bytes.
-#[cfg(feature = "capability-ingress")]
 pub(super) fn encode_original_receipt(
     member: &OriginalStageMember,
     revision: &ImmutableObjectRef,
 ) -> Result<Vec<u8>, CodecError> {
-    use crate::original_v2::pangrova::protocol::v2::{
+    use meta_capability::original_v2::pangrova::protocol::v2::{
         Checksum, ExactObjectRevisionRef, LanceReadObjectReceipt,
     };
     revision.validate(MAX_OBJECT_BYTES)?;
@@ -134,12 +131,12 @@ pub struct VerifiedInitial {
     pub count: u16,
 }
 
-#[cfg(feature = "capability-ingress")]
 fn exact_inventory(
     raw: &[u8],
     maximum: usize,
-) -> Result<crate::original_v2::pangrova::protocol::v2::LanceBlobStageInventory, CodecError> {
-    use crate::original_v2::pangrova::protocol::v2::LanceBlobStageInventory;
+) -> Result<meta_capability::original_v2::pangrova::protocol::v2::LanceBlobStageInventory, CodecError>
+{
+    use meta_capability::original_v2::pangrova::protocol::v2::LanceBlobStageInventory;
     if raw.is_empty() || raw.len() > maximum {
         return Err(CodecError::Bounds);
     }
@@ -150,14 +147,12 @@ fn exact_inventory(
     Ok(v)
 }
 
-#[cfg(feature = "capability-ingress")]
 fn digest_field(bytes: &[u8]) -> Result<Hash, CodecError> {
     bytes.try_into().map_err(|_| CodecError::Bounds)
 }
 
-#[cfg(feature = "capability-ingress")]
 fn original_member(
-    v: &crate::original_v2::pangrova::protocol::v2::lance_blob_stage_inventory::Member,
+    v: &meta_capability::original_v2::pangrova::protocol::v2::lance_blob_stage_inventory::Member,
 ) -> Result<OriginalStageMember, CodecError> {
     let role = match v.role {
         1 => MemberRole::Manifest,
@@ -175,9 +170,8 @@ fn original_member(
     })
 }
 
-#[cfg(feature = "capability-ingress")]
 fn exact_original_inventory_identity(
-    v: &crate::original_v2::pangrova::protocol::v2::LanceBlobStageInventory,
+    v: &meta_capability::original_v2::pangrova::protocol::v2::LanceBlobStageInventory,
     a: &OriginalPublicationAllocation,
     issue: &OriginalStageIssue,
 ) -> Result<(), CodecError> {
@@ -199,7 +193,6 @@ fn exact_original_inventory_identity(
 }
 
 impl OriginalStageInitial {
-    #[cfg(feature = "capability-ingress")]
     pub fn from_original_inventory(
         a: &OriginalPublicationAllocation,
         issue: &OriginalStageIssue,
@@ -366,7 +359,6 @@ pub struct OriginalStageSlot {
 /// Require all exact selected verified prefix slots, not a count or a cache.
 /// Canonical original receipt protobuf bytes were validated by the selected
 /// provider owner against ACK during VERIFY, not by a second parser here.
-#[cfg(feature = "capability-ingress")]
 pub fn verified_prefix_digest(
     a: &OriginalPublicationAllocation,
     initial: &VerifiedInitial,
@@ -425,7 +417,6 @@ pub struct OriginalStageTerminal {
 }
 
 impl OriginalStageTerminal {
-    #[cfg(feature = "capability-ingress")]
     pub fn from_original_inventory(
         a: &OriginalPublicationAllocation,
         issue: &OriginalStageIssue,
@@ -493,7 +484,6 @@ impl OriginalStageTerminal {
         })
     }
 
-    #[cfg(feature = "capability-ingress")]
     pub fn verify(
         &self,
         a: &OriginalPublicationAllocation,

@@ -75,6 +75,7 @@ fn managed_iceberg_cancel_requires_new_location_and_nonzero_uuid() {
 fn managed_iceberg_source_intent_and_receipt_roundtrip() {
     let (intent, outcome) = catalog_case(1);
     let source_intent = SourceIntent::ManagedIcebergCatalog(intent);
+    assert_eq!(source_intent.require_ordinary_authority(), Ok(()));
     let body = source_intent.encode_body().unwrap();
     assert_eq!(
         SourceIntent::decode_body(MANAGED_ICEBERG_INTENT_TAG, &body).unwrap(),

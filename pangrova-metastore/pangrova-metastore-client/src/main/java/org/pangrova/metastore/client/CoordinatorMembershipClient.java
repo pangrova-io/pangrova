@@ -33,16 +33,18 @@ import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.require;
 @Internal
 public final class CoordinatorMembershipClient {
     private static final ByteString SCOPE = ByteString.copyFromUtf8("system/coordinator-registry/v1");
-    private static final Duration CAP = Duration.ofSeconds(10);
+    static final Duration HARD_OPERATION_BUDGET = Duration.ofSeconds(10);
     private static final int MAX_FRAME = 32 * 1024;
     private static final MethodDescriptor<ReadCoordinatorEnrollmentRequest, ReadCoordinatorEnrollmentResponse> READ =
-            MetaWireCodec.strict(CoordinatorMembershipServiceGrpc.getReadCoordinatorEnrollmentMethod(),
+            MetaWireCodec.boundedResponse(CoordinatorMembershipServiceGrpc.getReadCoordinatorEnrollmentMethod(),
                     ReadCoordinatorEnrollmentResponse.parser(), MAX_FRAME);
     private static final MethodDescriptor<CoordinatorMembershipMutationRequest, CoordinatorMembershipMutationResponse>
-            MUTATE = MetaWireCodec.strict(CoordinatorMembershipServiceGrpc.getMutateCoordinatorMembershipMethod(),
+            MUTATE = MetaWireCodec.boundedResponse(
+                    CoordinatorMembershipServiceGrpc.getMutateCoordinatorMembershipMethod(),
                     CoordinatorMembershipMutationResponse.parser(), MAX_FRAME);
     private static final MethodDescriptor<ResolveCoordinatorMembershipRequest, ResolveCoordinatorMembershipResponse>
-            RESOLVE = MetaWireCodec.strict(CoordinatorMembershipServiceGrpc.getResolveCoordinatorMembershipMethod(),
+            RESOLVE = MetaWireCodec.boundedResponse(
+                    CoordinatorMembershipServiceGrpc.getResolveCoordinatorMembershipMethod(),
                     ResolveCoordinatorMembershipResponse.parser(), MAX_FRAME);
 
     private final Channel channel;
@@ -68,10 +70,15 @@ public final class CoordinatorMembershipClient {
 
     /** Reopen the current exact self-enrollment on this selected TLS channel. */
     public ReadCoordinatorEnrollmentResponse readEnrollment(Instant deadline) {
+        return readEnrollment(deadline, MetaCallDeadline.start(deadline, HARD_OPERATION_BUDGET));
+    }
+
+    ReadCoordinatorEnrollmentResponse readEnrollment(Instant deadline, MetaCallDeadline workflow) {
+        workflow.limit(deadline);
         var request = ReadCoordinatorEnrollmentRequest.newBuilder()
                 .setRoute(MetaWireCodec.encodeRoute(route))
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build();
-        return unary(READ, request, deadline, response -> {
+        return unary(READ, request, workflow, () -> {}, response -> {
             switch (response.getResultCase()) {
                 case ENROLLMENT -> requireEnrollment(response.getEnrollment(), deadline);
                 case UNAVAILABLE -> requireUnavailable(response.getUnavailable());
@@ -101,7 +108,19 @@ public final class CoordinatorMembershipClient {
     public CoordinatorMembershipMutationResponse mutate(CoordinatorMembershipMutationRequest original) {
         requireOriginal(original);
         Instant deadline = MetaWireCodec.decodeInstant(original.getAbsoluteDeadline());
-        return unary(MUTATE, original, deadline, response -> {
+        return sendMutation(original, MetaCallDeadline.start(deadline, HARD_OPERATION_BUDGET), () -> {});
+    }
+
+    CoordinatorMembershipMutationResponse mutate(CoordinatorMembershipMutationRequest original,
+            MetaCallDeadline workflow, Runnable onDispatch) {
+        requireOriginal(original);
+        workflow.limit(MetaWireCodec.decodeInstant(original.getAbsoluteDeadline()));
+        return sendMutation(original, workflow, onDispatch);
+    }
+
+    private CoordinatorMembershipMutationResponse sendMutation(CoordinatorMembershipMutationRequest original,
+            MetaCallDeadline workflow, Runnable onDispatch) {
+        return unary(MUTATE, original, workflow, onDispatch, response -> {
             switch (response.getResultCase()) {
                 case RECEIPT -> requireReceipt(original, response.getReceipt());
                 case REJECTED -> MetaReasonChecks.coordinatorMembershipRejection(response.getRejected(),
@@ -118,7 +137,8 @@ public final class CoordinatorMembershipClient {
         requireOriginal(original);
         var request = ResolveCoordinatorMembershipRequest.newBuilder().setOriginal(original)
                 .setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).build();
-        return unary(RESOLVE, request, statusDeadline, response -> {
+        var workflow = MetaCallDeadline.start(statusDeadline, HARD_OPERATION_BUDGET);
+        return unary(RESOLVE, request, workflow, () -> {}, response -> {
             switch (response.getResultCase()) {
                 case RECEIPT -> requireReceipt(original, response.getReceipt());
                 case MISSING -> {
@@ -274,9 +294,9 @@ public final class CoordinatorMembershipClient {
     }
 
     private <Q extends Message, S extends Message> S unary(MethodDescriptor<Q, S> method, Q request,
-            Instant absoluteDeadline, Consumer<S> validate) {
+            MetaCallDeadline workflow, Runnable onDispatch, Consumer<S> validate) {
         require(request.getSerializedSize() <= MAX_FRAME, "Coordinator request exceeds bounded message");
-        return MetaUnaryInvoker.invoke(channel, method, request, absoluteDeadline, CAP,
+        return MetaUnaryInvoker.invoke(channel, method, request, workflow, onDispatch,
                 "Invalid exact Coordinator membership response", validate);
     }
 }

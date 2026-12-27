@@ -17,15 +17,12 @@ import org.pangrova.metastore.client.SourcePublicationIntentCodec.StageAction;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.Write;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.Partition;
-import org.pangrova.protocol.meta.v1.ManagedFormatOperationIntent;
-import org.pangrova.protocol.meta.v1.ManagedIcebergOperationIntent;
 import org.pangrova.protocol.meta.v1.OriginalTaskFrameReference;
 import org.pangrova.protocol.meta.v1.OriginalTaskPartition;
 import org.pangrova.protocol.meta.v1.ReadRoute;
 import org.pangrova.protocol.meta.v1.RegisterOriginalSourceTaskRequest;
 import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest;
 import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse;
-import org.pangrova.protocol.meta.v1.SourceAcceptOperationIntent;
 import org.pangrova.protocol.meta.v1.SourceAuthorityEntered;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMissing;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
@@ -33,10 +30,6 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
 import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
-import org.pangrova.protocol.meta.v1.SourcePrepareOperationIntent;
-import org.pangrova.protocol.meta.v1.SourceQualificationOperationIntent;
-import org.pangrova.protocol.meta.v1.SourceStageOperationIntent;
-import org.pangrova.protocol.meta.v1.SourceTaskOperationIntent;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -74,7 +67,7 @@ public final class SourcePublicationAuthorityClient {
     private static final MethodDescriptor<
                     RegisterOriginalSourceTaskRequest, SourceAuthorityMutationResponse>
             REGISTER_ORIGINAL_TASK =
-                    MetaWireCodec.strict(
+                    MetaWireCodec.boundedResponse(
                             SourceAuthorityServiceGrpc.getRegisterOriginalSourceTaskMethod(),
                             SourceAuthorityMutationResponse.parser(),
                             MAX_RESPONSE);
@@ -161,12 +154,7 @@ public final class SourcePublicationAuthorityClient {
     public OriginalCall originalPreparation(
             Write original, Preparation action, Instant absoluteDeadline) {
         var encoded = SourcePublicationIntentCodec.prepare(original, action, absoluteDeadline);
-        var request =
-                request(encoded)
-                        .setPrepare(
-                                SourcePrepareOperationIntent.newBuilder()
-                                        .setCanonicalOriginalBody(encoded.canonicalOriginalBody()))
-                        .build();
+        var request = request(encoded).setPrepare(IntentEnvelopeCodec.source(encoded)).build();
         return new OriginalCall(
                 this, encoded, request, original, action, null, null, null, null, null);
     }
@@ -181,12 +169,7 @@ public final class SourcePublicationAuthorityClient {
         SourceCatalogIntentCodec.digestBytes(exactManifestSha256);
         var encoded =
                 SourcePublicationIntentCodec.accept(original, action, operation, absoluteDeadline);
-        var request =
-                request(encoded)
-                        .setAccept(
-                                SourceAcceptOperationIntent.newBuilder()
-                                        .setCanonicalOriginalBody(encoded.canonicalOriginalBody()))
-                        .build();
+        var request = request(encoded).setAccept(IntentEnvelopeCodec.source(encoded)).build();
         return new OriginalCall(
                 this,
                 encoded,
@@ -214,12 +197,7 @@ public final class SourcePublicationAuthorityClient {
                         action,
                         operation,
                         absoluteDeadline);
-        var request =
-                request(encoded)
-                        .setStage(
-                                SourceStageOperationIntent.newBuilder()
-                                        .setCanonicalOriginalBody(encoded.canonicalOriginalBody()))
-                        .build();
+        var request = request(encoded).setStage(IntentEnvelopeCodec.source(encoded)).build();
         return new OriginalCall(
                 this, encoded, request, original, null, null, null, action, null, null);
     }
@@ -252,12 +230,7 @@ public final class SourcePublicationAuthorityClient {
     }
 
     private OriginalCall taskCall(EncodedIntent encoded, TaskReceipt task) {
-        var request =
-                request(encoded)
-                        .setTask(
-                                SourceTaskOperationIntent.newBuilder()
-                                        .setCanonicalOriginalBody(encoded.canonicalOriginalBody()))
-                        .build();
+        var request = request(encoded).setTask(IntentEnvelopeCodec.source(encoded)).build();
         return new OriginalCall(this, encoded, request, null, null, null, null, null, task, null);
     }
 
@@ -271,12 +244,7 @@ public final class SourcePublicationAuthorityClient {
             ByteString operation,
             Instant absoluteDeadline) {
         var encoded = ManagedFormatIntentCodec.original(write, action, operation, absoluteDeadline);
-        var request =
-                request(encoded)
-                        .setManagedFormat(
-                                ManagedFormatOperationIntent.newBuilder()
-                                        .setCanonicalOriginalBody(encoded.canonicalOriginalBody()))
-                        .build();
+        var request = request(encoded).setManagedFormat(IntentEnvelopeCodec.source(encoded)).build();
         return new OriginalCall(
                 this,
                 encoded,
@@ -300,12 +268,7 @@ public final class SourcePublicationAuthorityClient {
             Instant absoluteDeadline) {
         Objects.requireNonNull(intent, "managed Iceberg intent");
         var encoded = ManagedIcebergCatalogIntentCodec.original(intent, operation, absoluteDeadline);
-        var request =
-                request(encoded)
-                        .setManagedIceberg(
-                                ManagedIcebergOperationIntent.newBuilder()
-                                        .setCanonicalOriginalBody(encoded.canonicalOriginalBody()))
-                        .build();
+        var request = request(encoded).setManagedIceberg(IntentEnvelopeCodec.source(encoded)).build();
         return new OriginalCall(
                 this, encoded, request, null, null, null, null, null, null, null, intent);
     }
@@ -319,12 +282,7 @@ public final class SourcePublicationAuthorityClient {
             ByteString operation,
             Instant absoluteDeadline) {
         var encoded = ManagedFormatIntentCodec.originalPolicy(policy, operation, absoluteDeadline);
-        var request =
-                request(encoded)
-                        .setQualify(
-                                SourceQualificationOperationIntent.newBuilder()
-                                        .setCanonicalOriginalBody(encoded.canonicalOriginalBody()))
-                        .build();
+        var request = request(encoded).setQualify(IntentEnvelopeCodec.source(encoded)).build();
         return new OriginalCall(
                 this,
                 encoded,

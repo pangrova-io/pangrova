@@ -1,13 +1,14 @@
 //! Canonical task-selection frames from the original v2 descriptor.
 use super::sha;
 use crate::{
-    index::Hash,
-    object::ImmutableObjectRef,
-    original_v2::pangrova::protocol::v2::{
-        OriginalArrowInputAllocation, TaskAdmissionSealRequest, TaskRequest, WriteOutputBinding,
-    },
-    source::input::MAX_INPUT_FRAME_BYTES,
+    index::Hash, object::ImmutableObjectRef, source::input::MAX_INPUT_FRAME_BYTES,
     storage::CodecError,
+};
+/// Generated original v2 frame message types exposed through this domain
+/// module so callers need not reach into the capability crate's raw bindings.
+pub use meta_capability::original_v2::pangrova::protocol::v2::{
+    write_output_binding, OriginalArrowInputAllocation, TaskAdmissionSealRequest, TaskAttemptId,
+    TaskRequest, WriteOutputBinding,
 };
 use prost::Message;
 

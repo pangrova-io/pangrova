@@ -23,7 +23,7 @@ final class CurrentAnchorClient {
     private static final Duration CALL_CAP = Duration.ofSeconds(5);
     private static final MethodDescriptor<ReadCurrentExecutionAnchorRequest, ReadCurrentExecutionAnchorResponse>
             METHOD =
-            MetaWireCodec.strict(ExecutionOwnerServiceGrpc.getReadCurrentExecutionAnchorMethod(),
+            MetaWireCodec.boundedResponse(ExecutionOwnerServiceGrpc.getReadCurrentExecutionAnchorMethod(),
                     ReadCurrentExecutionAnchorResponse.parser(), CurrentAnchorReplyCodec.MAX_WIRE_BYTES);
     private final Channel channel;
 

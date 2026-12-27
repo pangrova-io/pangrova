@@ -109,6 +109,11 @@ final class SourceCatalogAuthorityClientTlsTest {
             var resolved = assertInstanceOf(SourceCatalogAuthorityClient.Committed.class,
                     client.resolve(original, SUBJECT, START, deadline, status, workflow(status)));
             assertEquals(first.receipt(), resolved.receipt());
+            var encoded = SourceCatalogIntentCodec.encodeIntent(original, SUBJECT, START, deadline);
+            var sent = f.service.lastStatus.getOriginal();
+            assertEquals(encoded.intentSha256(), sent.getIntentSha256());
+            IntentEnvelopeAssertions.assertEnvelope(sent.getCatalog(), 27,
+                    encoded.canonicalOriginalBody(), encoded.intentSha256());
             f.service.mode = 1;
             var missing = assertInstanceOf(SourceCatalogAuthorityClient.Missing.class,
                     client.resolve(original, SUBJECT, START, deadline, status, workflow(status)));

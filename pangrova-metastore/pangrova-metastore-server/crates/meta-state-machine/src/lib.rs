@@ -7,6 +7,8 @@ pub mod catalog;
 pub mod coordinator;
 mod error;
 mod execution;
+pub mod log_budget;
+mod plan;
 mod preimage;
 pub mod recovery;
 pub mod root;
@@ -17,10 +19,15 @@ pub mod task;
 mod watch;
 pub mod worker;
 
-pub use apply::{stage, validate_command, ApplyLimits};
+pub use apply::{validate_command, ApplyLimits};
 pub use capacity::{
     protocol_max_key_bytes, protocol_max_value_bytes, CommittedCapacity,
     PROTOCOL_MEMBERSHIP_LIMITS, PROTOCOL_SELECTED_BYTES, PROTOCOL_SELECTED_RECORDS,
     PROTOCOL_SUPPORTED_FEATURES,
 };
 pub use error::ApplyError;
+pub use plan::{
+    plan, selected_hard_state, ApplyInput, NewGroupMarker, PlanContext, PlanOutput, Planned,
+    SelectedHardState, SnapshotGrantInput, SnapshotPlanContext, SnapshotPlanOutcome,
+    SnapshotSelectAuthorization, SnapshotSelectInput, SnapshotStageBatch,
+};

@@ -425,6 +425,10 @@ mod tests {
                 action: crate::managed::format::ManagedFormatAction::SlotEffect(effect.clone()),
             },
         );
+        assert_eq!(
+            body.require_ordinary_authority(),
+            Err(crate::source::publication::SourceAuthorityRejection::Unsupported)
+        );
         let wire = body.encode_body().unwrap();
         assert_eq!(
             crate::source::publication::SourceIntent::decode_body(37, &wire).unwrap(),

@@ -80,7 +80,9 @@ pub fn stored_from_library(m: &LibraryStoredMembership) -> PersistedStoredMember
         membership: membership_from_library(m.membership()),
     }
 }
-fn stored_to_library(m: PersistedStoredMembership) -> Result<LibraryStoredMembership, CodecError> {
+pub(crate) fn stored_to_library(
+    m: PersistedStoredMembership,
+) -> Result<LibraryStoredMembership, CodecError> {
     Ok(openraft::StoredMembership::new(
         m.log_id.map(log_to_library),
         membership_to_library(m.membership)?,
@@ -243,7 +245,7 @@ fn exact_hard_state_format_keys_distinct_from_storage_identity() {
     assert!(!STORAGE_FORMAT.is_empty());
 }
 
-fn entry_from_library(e: &EntryOf<MetaConfig>) -> PersistedEntry {
+pub(crate) fn entry_from_library(e: &EntryOf<MetaConfig>) -> PersistedEntry {
     let body = match &e.payload {
         EntryPayload::Blank => EntryBody::Blank,
         EntryPayload::Membership(m) => EntryBody::Membership(membership_from_library(m)),

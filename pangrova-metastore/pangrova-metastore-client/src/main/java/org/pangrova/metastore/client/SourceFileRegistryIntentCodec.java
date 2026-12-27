@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.EncodedIntent;
+import org.pangrova.protocol.meta.v1.SourceIntentKind;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -28,8 +29,6 @@ import java.util.UUID;
  */
 @Internal
 public final class SourceFileRegistryIntentCodec {
-    private static final int FILE_SPACE = 41;
-    private static final int STORAGE_PROFILE = 42;
     private static final int MAX_NAME_CHARS = 255;
     private static final int MAX_NAME_BYTES = 1020;
     private static final int MAX_OWNER_CHARS = 255;
@@ -212,7 +211,8 @@ public final class SourceFileRegistryIntentCodec {
             out.writeByte(action.tag());
             writeFileSpace(action, out);
         });
-        return SourcePublicationIntentCodec.command(FILE_SPACE, operation, body, deadline);
+        return SourcePublicationIntentCodec.command(
+                SourceIntentKind.SOURCE_INTENT_KIND_FILE_SPACE_VALUE, operation, body, deadline);
     }
 
     /** Encode one original storage-profile action with the caller's stable operation identity. */
@@ -229,7 +229,8 @@ public final class SourceFileRegistryIntentCodec {
                 writeText(out, ((Unregister) action).name(), MAX_NAME_BYTES, false);
             }
         });
-        return SourcePublicationIntentCodec.command(STORAGE_PROFILE, operation, body, deadline);
+        return SourcePublicationIntentCodec.command(
+                SourceIntentKind.SOURCE_INTENT_KIND_STORAGE_PROFILE_VALUE, operation, body, deadline);
     }
 
     /** Stable UUID bytes for one new original request; tests may supply an exact replay value. */

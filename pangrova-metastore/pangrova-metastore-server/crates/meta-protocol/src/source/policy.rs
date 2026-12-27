@@ -245,6 +245,91 @@ pub struct InitialSourceAuthority {
     pub reference_bytes: u64,
 }
 impl InitialSourceAuthority {
+    /// An ordered page cannot repair a missing or incorrect authorization
+    /// revision once its cursor passes the revision key. Use the same check
+    /// for an entire selected prefix on restart.
+    pub fn require_authorization_span(
+        &self,
+        previous: Option<&[u8]>,
+        last: &[u8],
+        observed: Option<u64>,
+    ) -> Result<(), CodecError> {
+        let key = crate::source::acl::AclIdentity::AuthorizationRevision.key(1)?;
+        let relative = key.get(9..).ok_or(CodecError::Bounds)?;
+        let included = previous.is_none_or(|start| start < relative) && relative <= last;
+        if observed != included.then_some(self.authorization_revision) {
+            return Err(CodecError::Inconsistent);
+        }
+        Ok(())
+    }
+
+    /// Check the signed physical totals for a whole import or its unconsumed
+    /// suffix. Row ordering, signatures and roster closure are separate checks.
+    pub fn require_remaining(
+        &self,
+        pages: u32,
+        records: u64,
+        bytes: u64,
+    ) -> Result<(), CodecError> {
+        use crate::source::{
+            acl::AclIdentity,
+            bootstrap::import::{MAX_SOURCE_BOOTSTRAP_PAGE_BYTES, MAX_SOURCE_BOOTSTRAP_PAGE_ROWS},
+        };
+        if pages == 0 {
+            return match (records, bytes) {
+                (0, 0) => Ok(()),
+                _ => Err(CodecError::Bounds),
+            };
+        }
+        if pages > self.pages || records > self.records || bytes > self.bytes {
+            return Err(CodecError::Bounds);
+        }
+        let pages = u64::from(pages);
+        let slots = pages
+            .checked_mul(MAX_SOURCE_BOOTSTRAP_PAGE_ROWS as u64)
+            .ok_or(CodecError::Bounds)?;
+        if records < pages || records > slots.min(MAX_BOOTSTRAP_ROWS) {
+            return Err(CodecError::Bounds);
+        }
+
+        // The mandatory authorization revision has the shortest ACL key and
+        // a tag plus u64 payload. An empty role list with a one-byte name
+        // saves three value bytes but adds three key bytes. Both attain the
+        // minimum complete physical row, including generation and checksum.
+        let key = AclIdentity::AuthorizationRevision.key(1)?.len() as u64;
+        let value = storage::max_encoded_envelope_bytes(1 + std::mem::size_of::<u64>())? as u64;
+        if self.max_key_bytes < key || self.max_value_bytes < value {
+            return Err(CodecError::Bounds);
+        }
+        let minimum = key
+            .checked_add(value)
+            .and_then(|row| row.checked_mul(records))
+            .ok_or(CodecError::Bounds)?;
+        let row_limit = self
+            .max_key_bytes
+            .checked_add(self.max_value_bytes)
+            .ok_or(CodecError::Bounds)?;
+        // Distributing the rows evenly maximizes the sum of page capacities.
+        // With three rows on two pages, one page can only charge one row.
+        let page_limit = MAX_SOURCE_BOOTSTRAP_PAGE_BYTES as u64;
+        let base = row_limit
+            .checked_mul(records / pages)
+            .ok_or(CodecError::Bounds)?
+            .min(page_limit);
+        let headroom = page_limit.checked_sub(base).ok_or(CodecError::Bounds)?;
+        let extra = (records % pages)
+            .checked_mul(row_limit.min(headroom))
+            .ok_or(CodecError::Bounds)?;
+        let maximum = base
+            .checked_mul(pages)
+            .and_then(|n| n.checked_add(extra))
+            .ok_or(CodecError::Bounds)?;
+        if bytes < minimum || bytes > maximum.min(MAX_BOOTSTRAP_PRIMARY_BYTES) {
+            return Err(CodecError::Bounds);
+        }
+        Ok(())
+    }
+
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         self.exact_manifest
             .append(p, MAX_BOOTSTRAP_MANIFEST_BYTES)?;
@@ -252,20 +337,10 @@ impl InitialSourceAuthority {
             nz(h)?;
             p.extend(h);
         }
+        self.require_remaining(self.pages, self.records, self.bytes)?;
         if self.records == 0
-            || self.records > MAX_BOOTSTRAP_ROWS
-            || self.pages == 0
-            || u64::from(self.pages) > self.records
-            || u64::from(self.pages)
-                < self.records.div_ceil(
-                    crate::source::bootstrap::import::MAX_SOURCE_BOOTSTRAP_PAGE_ROWS as u64,
-                )
-            || self.bytes == 0
-            || self.bytes > MAX_BOOTSTRAP_PRIMARY_BYTES
             || self.authorization_revision == 0
             || self.authorization_revision > i64::MAX as u64
-            || self.max_key_bytes == 0
-            || self.max_value_bytes == 0
             || self.max_key_bytes > self.bytes
             || self.max_value_bytes > self.bytes
             || self.max_key_bytes > max_source_key_bytes() as u64
@@ -697,6 +772,95 @@ pub(crate) mod tests {
             },
         }
     }
+    #[test]
+    fn remaining_import_requires_exact_exhaustion_and_real_minimum_rows() {
+        use crate::source::{
+            acl::{AclCell, DirectRoleAssignments},
+            bootstrap::import::SourceBootstrapCell,
+        };
+        let mut authority = policy().initial_authority;
+        let (key, value) = SourceBootstrapCell::Acl(AclCell::AuthorizationRevision(1))
+            .encode_selected(7, 19)
+            .unwrap();
+        let minimum = (key.len() + value.len()) as u64;
+        let (other_key, other_value) =
+            SourceBootstrapCell::Acl(AclCell::DirectRoles(DirectRoleAssignments {
+                principal: "a".into(),
+                roles: Vec::new(),
+            }))
+            .encode_selected(9, 31)
+            .unwrap();
+        assert_eq!(minimum, (other_key.len() + other_value.len()) as u64);
+        authority.require_remaining(0, 0, 0).unwrap();
+        authority.require_remaining(1, 1, minimum).unwrap();
+        for (pages, records, bytes) in [
+            (0, 0, 1),
+            (0, 1, 0),
+            (1, 0, 0),
+            (1, 1, 1),
+            (1, 1, minimum - 1),
+            (1, 2, 2 * minimum - 1),
+            (
+                1,
+                1,
+                authority.max_key_bytes + authority.max_value_bytes + 1,
+            ),
+        ] {
+            assert_eq!(
+                authority.require_remaining(pages, records, bytes),
+                Err(CodecError::Bounds)
+            );
+        }
+        authority.records = 1;
+        authority.bytes = minimum;
+        authority.max_key_bytes = key.len() as u64;
+        authority.max_value_bytes = value.len() as u64;
+        authority.append(&mut Vec::new()).unwrap();
+        authority.bytes -= 1;
+        assert_eq!(authority.append(&mut Vec::new()), Err(CodecError::Bounds));
+    }
+
+    #[test]
+    fn remaining_import_caps_each_nonempty_page_and_the_signed_totals() {
+        use crate::source::bootstrap::import::{
+            MAX_SOURCE_BOOTSTRAP_PAGE_BYTES, MAX_SOURCE_BOOTSTRAP_PAGE_ROWS,
+        };
+        let mut authority = policy().initial_authority;
+        let page = MAX_SOURCE_BOOTSTRAP_PAGE_BYTES as u64;
+        let rows = MAX_SOURCE_BOOTSTRAP_PAGE_ROWS as u64;
+        authority.pages = 2;
+        authority.records = 2 * rows;
+        authority.bytes = 2 * page;
+        authority.max_key_bytes = max_source_key_bytes() as u64;
+        authority.max_value_bytes = max_source_value_bytes().unwrap() as u64;
+        let row = authority.max_key_bytes + authority.max_value_bytes;
+        authority.append(&mut Vec::new()).unwrap();
+        authority.require_remaining(1, rows, page).unwrap();
+        authority.require_remaining(2, 3, page + row).unwrap();
+        for (pages, records, bytes) in [
+            (2, 1, row),
+            (1, rows + 1, page),
+            (1, rows, page + 1),
+            (2, 3, page + row + 1),
+            (3, 3, page),
+            (2, u64::MAX, page),
+            (1, 1, u64::MAX),
+        ] {
+            assert_eq!(
+                authority.require_remaining(pages, records, bytes),
+                Err(CodecError::Bounds)
+            );
+        }
+        authority.records = 3;
+        authority.bytes = page + row + 1;
+        assert_eq!(authority.append(&mut Vec::new()), Err(CodecError::Bounds));
+        authority.max_key_bytes = u64::MAX;
+        assert_eq!(
+            authority.require_remaining(1, 1, 512),
+            Err(CodecError::Bounds)
+        );
+    }
+
     #[test]
     fn selected_sql_roster_preflight_covers_full_128_heads_before_provisioning() {
         let (records, bytes) = sql_roster_required_scan_bounds().unwrap();

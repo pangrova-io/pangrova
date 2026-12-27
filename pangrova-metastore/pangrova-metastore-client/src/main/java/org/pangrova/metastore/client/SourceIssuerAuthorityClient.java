@@ -35,9 +35,7 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
 import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
-import org.pangrova.protocol.meta.v1.SourceQueryFreezeOperationIntent;
-import org.pangrova.protocol.meta.v1.SourceSessionOperationIntent;
-import org.pangrova.protocol.meta.v1.SourceSubjectOperationIntent;
+import org.pangrova.protocol.meta.v1.SourceIntentKind;
 
 import java.nio.ByteBuffer;
 import java.time.DateTimeException;
@@ -56,16 +54,13 @@ public final class SourceIssuerAuthorityClient {
     private static final ByteString SOURCE_SCOPE = ByteString.copyFromUtf8("system/security-source-publication/v1");
     private static final int MAX_FRAME = 16 * 1024;
     private static final int MAX_SESSION_REVISION = 4096;
-    private static final int SUBJECT_DISCRIMINATOR = 24;
-    private static final int SESSION_DISCRIMINATOR = 25;
-    private static final int FREEZE_DISCRIMINATOR = 26;
     private static final MethodDescriptor<SourceAuthorityMutationRequest, SourceAuthorityMutationResponse> MUTATE =
             SourceAuthorityChecks.mutationMethod(MAX_FRAME);
     private static final MethodDescriptor<ReadSourceQueryAdmissionRequest, ReadSourceQueryAdmissionResponse> READ =
-            MetaWireCodec.strict(SourceAuthorityServiceGrpc.getReadSourceQueryAdmissionMethod(),
+            MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadSourceQueryAdmissionMethod(),
                     ReadSourceQueryAdmissionResponse.parser(), MAX_FRAME);
     private static final MethodDescriptor<ReadSourceSqlSessionRequest, ReadSourceSqlSessionResponse> SESSION_READ =
-            MetaWireCodec.strict(SourceAuthorityServiceGrpc.getReadSourceSqlSessionMethod(),
+            MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadSourceSqlSessionMethod(),
                     ReadSourceSqlSessionResponse.parser(), MAX_FRAME);
     private static final MethodDescriptor<ResolveSourceAuthorityRequest,
             ResolveSourceAuthorityResponse> RESOLVE_SUBJECT =
@@ -505,13 +500,11 @@ public final class SourceIssuerAuthorityClient {
     private SourceAuthorityMutationRequest request(EncodedIssuerIntent original) {
         var request = SourceAuthorityChecks.original(route, original.operationId(), original.intentSha256(),
                 original.originalDeadline());
+        var envelope = IntentEnvelopeCodec.source(original.discriminator(), original.canonicalOriginalBody());
         switch (original.discriminator()) {
-            case SUBJECT_DISCRIMINATOR -> request.setSubject(SourceSubjectOperationIntent.newBuilder()
-                    .setCanonicalOriginalBody(original.canonicalOriginalBody()));
-            case SESSION_DISCRIMINATOR -> request.setSession(SourceSessionOperationIntent.newBuilder()
-                    .setCanonicalOriginalBody(original.canonicalOriginalBody()));
-            case FREEZE_DISCRIMINATOR -> request.setFreezeQuery(SourceQueryFreezeOperationIntent.newBuilder()
-                    .setCanonicalOriginalBody(original.canonicalOriginalBody()));
+            case SourceIntentKind.SOURCE_INTENT_KIND_SUBJECT_VALUE -> request.setSubject(envelope);
+            case SourceIntentKind.SOURCE_INTENT_KIND_SESSION_VALUE -> request.setSession(envelope);
+            case SourceIntentKind.SOURCE_INTENT_KIND_FREEZE_QUERY_VALUE -> request.setFreezeQuery(envelope);
             default -> throw new IllegalArgumentException("Unsupported source issuer discriminator");
         }
         return request.build();

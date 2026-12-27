@@ -28,7 +28,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-#[path = "support/denied.rs"]
+#[path = "../../testing/process_denied.rs"]
 mod denied;
 #[path = "../../testing/pki.rs"]
 mod pki;
@@ -1137,7 +1137,7 @@ async fn gate_1_2_3_single_voter_os_process_readiness_durability_restart_and_s1(
     restarted.stop_gracefully(Duration::from_secs(20));
 }
 
-#[path = "support/voters.rs"]
+#[path = "../../testing/process_voters.rs"]
 mod voters;
 
 async fn find_leader_index(

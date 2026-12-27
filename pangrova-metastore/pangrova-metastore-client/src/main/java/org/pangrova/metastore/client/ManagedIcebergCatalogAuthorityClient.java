@@ -49,7 +49,7 @@ public final class ManagedIcebergCatalogAuthorityClient {
     private static final long BYTE_MASK_LONG = 0xffL;
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final MethodDescriptor<ReadManagedIcebergCatalogRequest, ReadManagedIcebergCatalogResponse> READ =
-            MetaWireCodec.strict(SourceAuthorityServiceGrpc.getReadManagedIcebergCatalogMethod(),
+            MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadManagedIcebergCatalogMethod(),
                     ReadManagedIcebergCatalogResponse.parser(), MAX_READ_FRAME);
 
     private final Channel channel;
@@ -261,7 +261,7 @@ public final class ManagedIcebergCatalogAuthorityClient {
         try {
             result = publication.mutate(original, workflow);
         } catch (StatusRuntimeException failure) {
-            if (unknownAck(failure.getStatus().getCode())) {
+            if (SourceAuthorityChecks.unknownAck(failure.getStatus().getCode())) {
                 return reconcileUnknown(original, workflow);
             }
             throw failure;
@@ -284,10 +284,7 @@ public final class ManagedIcebergCatalogAuthorityClient {
         // Preserve both the original clock sample and any narrower caller cap.
         SourcePublicationAuthorityClient.Resolution result;
         try {
-            var now = Instant.now();
-            long nanos = Math.min(TimeUnit.SECONDS.toNanos(2), workflow.remainingNanos());
-            var statusDeadline = now.plusNanos(nanos);
-            if (statusDeadline.isAfter(original.originalDeadline())) statusDeadline = original.originalDeadline();
+            var statusDeadline = SourceAuthorityChecks.statusDeadline(original.originalDeadline(), workflow);
             result = publication.resolve(original, statusDeadline, workflow);
         } catch (StatusRuntimeException failure) {
             var code = failure.getStatus().getCode();
@@ -336,15 +333,6 @@ public final class ManagedIcebergCatalogAuthorityClient {
             throw invalid("Unknown managed Iceberg catalog read rejection");
         }
         return new ReadUnavailable(reason);
-    }
-
-    private static boolean unknownAck(Status.Code code) {
-        return switch (code) {
-            // RESOURCE_EXHAUSTED can also come from the client's inbound frame
-            // limit after the mutation has reached the authority.
-            case UNKNOWN, DEADLINE_EXCEEDED, UNAVAILABLE, ABORTED, CANCELLED, INTERNAL, RESOURCE_EXHAUSTED -> true;
-            default -> false;
-        };
     }
 
     private static boolean shapeMatches(Query query, ManagedIcebergCatalogObservation value) {

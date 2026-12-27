@@ -9,13 +9,13 @@ pub mod observability;
 pub mod operator;
 pub mod runtime;
 
+#[doc(hidden)]
+pub mod qualification_support;
+
 #[cfg(test)]
 #[path = "../../testing/pki.rs"]
 mod pki;
 
 #[cfg(test)]
-#[path = "../../testing/backup_observation.rs"]
-mod backup_observation;
-
-#[cfg(test)]
-mod qualification;
+#[path = "../../testing/config_fixture.rs"]
+mod config_fixture;

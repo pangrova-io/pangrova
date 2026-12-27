@@ -107,16 +107,16 @@ fn actor_registry(
     Ok(select(scope)?.map(|(route, _)| route))
 }
 
-enum ActorTarget<'a> {
+pub(in crate::replica) enum ActorTarget<'a> {
     Expected(&'a MetaScopeRoute),
     WorkerExecution,
 }
 
-struct EnrolledActor {
+pub(in crate::replica) struct EnrolledActor {
     target: MetaScopeRoute,
-    activation: u64,
-    transport: SourceTransportActor,
-    enrollment: RootActorEnrollment,
+    pub(in crate::replica) activation: u64,
+    pub(in crate::replica) transport: SourceTransportActor,
+    pub(in crate::replica) enrollment: RootActorEnrollment,
     execution: Option<MetaScopeRoute>,
 }
 
@@ -148,7 +148,7 @@ pub(in crate::replica) fn select_actor(
     )?
     .map(|v| (v.target, v.activation, v.transport)))
 }
-fn select_enrolled_actor(
+pub(in crate::replica) fn select_enrolled_actor(
     inner: &Inner,
     view: &ReadView<'_>,
     selected: &Selected,

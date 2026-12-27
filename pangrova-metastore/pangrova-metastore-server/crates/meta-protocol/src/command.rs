@@ -99,552 +99,507 @@ impl MetaScopeRoute {
     }
 }
 
-#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
-pub enum TypedCommand {
-    QueryJournal(crate::journal::command::QueryJournalCommand),
-    FloorAdvance(crate::group::floor::advance::FloorAdvanceCommand),
-    Worker(crate::worker::WorkerCommand),
-    ArchiveControl(crate::receipt::archive::control::ArchiveControlCommand),
-    RootActor(crate::root::actor::RootActorCommand),
-    RootGenesis(crate::root::genesis::RootGenesisCommand),
-    RootGenesisReady(crate::root::genesis::RootGenesisReadyCommand),
-    RootGenesisRetention(crate::root::genesis::RootGenesisRetentionCommand),
-    SnapshotInstallGrant(crate::snapshot::role::GrantSnapshotInstallCommand),
-    SnapshotArchiveAdminRole(crate::snapshot::role::ScopedAdminRoleCommand),
-    RootScope(crate::root::scope::RootScopeCommand),
-    CoordinatorMembership(crate::coordinator::CoordinatorMembershipCommand),
-    RootRecoveryAnchor(crate::root::anchor::RootRecoveryAnchorCommand),
-    ExecutionOwner(crate::execution::owner::ExecutionOwnerCommand),
-    ScopeRecoveryRelease(crate::scope::recovery::release::ScopeRecoveryReleaseCommand),
-    RootEmergency(crate::root::emergency::RootEmergencyCommand),
-    SourceAuthority(crate::source::publication::SourceAuthorityCommand),
-    SourceBootstrap(crate::source::bootstrap::command::SourceBootstrapCommand),
-    RootGroup(crate::group::provision::RootGroupCommand),
-    TaskWindow(crate::task::window::TaskWindowCommand),
+mod metadata;
+pub use metadata::{PersistedCommand, RecoveryPhase, ReservedClass, RootBootstrapPhase};
+
+macro_rules! typed_tag_value {
+    ($lit:literal, $v:expr) => {
+        ($lit as u16)
+    };
+    (dynamic, $v:expr) => {
+        $v.discriminator()
+    };
 }
-impl fmt::Debug for TypedCommand {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::QueryJournal(_) => "TypedCommand::QueryJournal",
-            Self::FloorAdvance(_) => "TypedCommand::FloorAdvance",
-            Self::ScopeRecoveryRelease(_) => "TypedCommand::ScopeRecoveryRelease",
-            Self::RootEmergency(_) => "TypedCommand::RootEmergency",
-            Self::SourceAuthority(_) => "TypedCommand::SourceAuthority",
-            Self::SourceBootstrap(_) => "TypedCommand::SourceBootstrap",
-            Self::RootGroup(_) => "TypedCommand::RootGroup",
-            Self::Worker(_) => "TypedCommand::Worker",
-            Self::ArchiveControl(_) => "TypedCommand::ArchiveControl",
-            Self::RootActor(_) => "TypedCommand::RootActor",
-            Self::RootGenesis(_) => "TypedCommand::RootGenesis",
-            Self::RootGenesisReady(_) => "TypedCommand::RootGenesisReady",
-            Self::RootGenesisRetention(_) => "TypedCommand::RootGenesisRetention",
-            Self::RootScope(_) => "TypedCommand::RootScope",
-            Self::CoordinatorMembership(_) => "TypedCommand::CoordinatorMembership",
-            Self::RootRecoveryAnchor(_) => "TypedCommand::RootRecoveryAnchor",
-            Self::ExecutionOwner(_) => "TypedCommand::ExecutionOwner",
-            Self::SnapshotInstallGrant(_) => "TypedCommand::SnapshotInstallGrant",
-            Self::SnapshotArchiveAdminRole(_) => "TypedCommand::SnapshotArchiveAdminRole",
-            Self::TaskWindow(_) => "TypedCommand::TaskWindow",
-        })
-    }
+macro_rules! typed_tag_pattern {
+    ($lit:literal) => {
+        $lit
+    };
+    (dynamic) => {
+        22..=31 | 37 | 40 | 41 | 42
+    };
 }
-impl fmt::Display for TypedCommand {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::QueryJournal(_) => "QueryJournal",
-            Self::FloorAdvance(_) => "FloorAdvance",
-            Self::ScopeRecoveryRelease(_) => "ScopeRecoveryRelease",
-            Self::RootEmergency(_) => "RootEmergency",
-            Self::SourceAuthority(_) => "SourceAuthority",
-            Self::SourceBootstrap(_) => "SourceBootstrap",
-            Self::RootGroup(_) => "RootGroup",
-            Self::Worker(_) => "Worker",
-            Self::ArchiveControl(_) => "ArchiveControl",
-            Self::RootActor(_) => "RootActor",
-            Self::RootGenesis(_) => "RootGenesis",
-            Self::RootGenesisReady(_) => "RootGenesisReady",
-            Self::RootGenesisRetention(_) => "RootGenesisRetention",
-            Self::RootScope(_) => "RootScope",
-            Self::CoordinatorMembership(_) => "CoordinatorMembership",
-            Self::RootRecoveryAnchor(_) => "RootRecoveryAnchor",
-            Self::ExecutionOwner(_) => "ExecutionOwner",
-            Self::SnapshotInstallGrant(_) => "SnapshotInstallGrant",
-            Self::SnapshotArchiveAdminRole(_) => "SnapshotArchiveAdminRole",
-            Self::TaskWindow(_) => "TaskWindow",
-        })
-    }
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CommandTagSpec {
+    Fixed(u16),
+    Dynamic,
 }
-impl TypedCommand {
-    pub fn required_features(&self) -> u64 {
-        match self {
-            Self::QueryJournal(_) => {
-                crate::journal::command::QueryJournalCommand::REQUIRED_FEATURES
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CommandMetadataSpec {
+    pub variant: &'static str,
+    pub tag: CommandTagSpec,
+    pub features_check: bool,
+    pub required_features: Option<u64>,
+}
+#[cfg(test)]
+macro_rules! typed_tag_spec {
+    ($lit:literal) => {
+        CommandTagSpec::Fixed($lit)
+    };
+    (dynamic) => {
+        CommandTagSpec::Dynamic
+    };
+}
+
+// Single declarative variant table: wire tag, feature requirement, activation
+// version, decoding body, reservation class, dispatch timestamp, recovery phase
+// and root bootstrap phase are declared once per variant.
+macro_rules! typed_command_table {
+    (
+        ($bind:ident, $max:ident, $raw:ident, $act:ident, $feat:ident, $tag_var:ident, $max_sub:ident),
+        $(
+            $variant:ident($ty:path) {
+                tag: $tag_spec:tt,
+                features_check: $features_check:literal,
+                features: $features:expr,
+                activation: $activation:expr,
+                decode: $decode:expr,
+                reserved: $reserved:expr,
+                dispatch: $dispatch:expr,
+                recovery: $recovery:expr,
+                bootstrap: $bootstrap:expr,
             }
-            Self::FloorAdvance(_) => {
-                crate::group::floor::advance::FloorAdvanceCommand::REQUIRED_FEATURES
-            }
-            Self::ScopeRecoveryRelease(_) => {
-                crate::root::directory::FEATURE_ROOT_DIRECTORY
-                    | crate::receipt::archive::retention::FEATURE_ARCHIVE
-                    | crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT
-            }
-            Self::RootEmergency(_) => {
-                crate::root::anchor::RootRecoveryAnchorCommand::REQUIRED_FEATURES
-            }
-            Self::SourceAuthority(_) => crate::source::publication::REQUIRED_FEATURES,
-            Self::SourceBootstrap(_) => {
-                crate::source::bootstrap::command::SourceBootstrapCommand::REQUIRED_FEATURES
-            }
-            Self::RootGroup(_) => crate::group::provision::RootGroupCommand::REQUIRED_FEATURES,
-            Self::Worker(_) => {
-                crate::worker::FEATURE_WORKER_REGISTRY
-                    | crate::receipt::archive::retention::FEATURE_ARCHIVE
-                    | crate::watch::FEATURE_WATCH_JOURNAL
-                    | crate::root::directory::FEATURE_ROOT_DIRECTORY
-            }
-            Self::ArchiveControl(_) => {
-                crate::receipt::archive::retention::FEATURE_ARCHIVE
-                    | crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT
-                    | crate::root::directory::FEATURE_ROOT_DIRECTORY
-            }
-            Self::SnapshotInstallGrant(_) | Self::SnapshotArchiveAdminRole(_) => {
-                crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT
-                    | crate::root::directory::FEATURE_ROOT_DIRECTORY
-            }
-            Self::RootGenesisRetention(_) => {
-                crate::root::directory::FEATURE_ROOT_DIRECTORY
-                    | crate::receipt::archive::retention::FEATURE_ARCHIVE
-                    | crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT
-                    | FEATURE_RENEW_OWNED
-            }
-            Self::RootActor(_) | Self::RootGenesis(_) | Self::RootGenesisReady(_) => {
-                crate::root::directory::FEATURE_ROOT_DIRECTORY
-                    | crate::receipt::archive::retention::FEATURE_ARCHIVE
-            }
-            Self::RootScope(v) => v.required_features(),
-            Self::CoordinatorMembership(_) => {
-                crate::coordinator::CoordinatorMembershipCommand::REQUIRED_FEATURES
-            }
-            Self::RootRecoveryAnchor(_) => {
-                crate::root::anchor::RootRecoveryAnchorCommand::REQUIRED_FEATURES
-            }
-            Self::ExecutionOwner(_) => {
-                crate::execution::owner::ExecutionOwnerCommand::REQUIRED_FEATURES
-            }
-            Self::TaskWindow(_) => crate::task::window::TaskWindowCommand::REQUIRED_FEATURES,
+        ),+ $(,)?
+    ) => {
+        #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+        pub enum TypedCommand {
+            $( $variant($ty), )+
         }
-    }
-    pub fn activation_version(&self) -> u64 {
-        match self {
-            Self::QueryJournal(v) => v.activation_version,
-            Self::FloorAdvance(v) => v.activation_version,
-            Self::ScopeRecoveryRelease(_) => {
-                crate::root::genesis::RootGenesisCommand::ACTIVATION_VERSION
-            }
-            Self::RootEmergency(_) => crate::root::genesis::RootGenesisCommand::ACTIVATION_VERSION,
-            Self::SourceAuthority(v) => v.activation_version,
-            Self::SourceBootstrap(v) => v.activation_version,
-            Self::RootGroup(v) => v.activation_version(),
-            Self::Worker(v) => v.activation_version,
-            Self::ArchiveControl(v) => v.activation_version,
-            Self::RootActor(v) => v.activation_version,
-            Self::RootGenesis(_) | Self::RootGenesisReady(_) | Self::RootGenesisRetention(_) => {
-                crate::root::genesis::RootGenesisCommand::ACTIVATION_VERSION
-            }
-            Self::RootScope(v) => v.activation_version,
-            Self::CoordinatorMembership(v) => v.activation_version,
-            Self::RootRecoveryAnchor(v) => v.activation_version,
-            Self::ExecutionOwner(v) => v.activation_version,
-            Self::SnapshotInstallGrant(v) => v.activation_version,
-            Self::SnapshotArchiveAdminRole(v) => v.activation_version,
-            Self::TaskWindow(v) => v.activation_version,
-        }
-    }
-    pub fn encode_payload(&self, max: usize) -> Result<Vec<u8>, CodecError> {
-        let mut p = Vec::new();
-        match self {
-            Self::QueryJournal(v) => {
-                p.extend(36u16.to_be_bytes());
-                p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);
-            }
-            Self::FloorAdvance(v) => {
-                p.extend(35u16.to_be_bytes());
-                p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);
-            }
-            Self::ScopeRecoveryRelease(v) => {
-                p.extend(16u16.to_be_bytes());
-                p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);
-            }
-            Self::RootEmergency(v) => {
-                p.extend(18u16.to_be_bytes());
-                p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);
-            }
-            Self::SourceAuthority(v) => {
-                p.extend(v.discriminator().to_be_bytes());
-                p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);
-            }
-            Self::SourceBootstrap(v) => {
-                p.extend(32u16.to_be_bytes());
-                p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);
-            }
-            Self::RootGroup(v) => {
-                p.extend(33u16.to_be_bytes());
-                p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);
-            }
-            Self::Worker(v) => {
-                p.extend(2u16.to_be_bytes());
-                p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);
-            }
-            Self::ArchiveControl(v) => {
-                p.extend(3u16.to_be_bytes());
-                p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);
-            }
-            Self::RootActor(v) => {
-                p.extend(10u16.to_be_bytes());
-                p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);
-            }
-            Self::RootGenesis(v) => {
-                p.extend(11u16.to_be_bytes());
-                p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);
-            }
-            Self::RootGenesisRetention(v) => {
-                p.extend(14u16.to_be_bytes());
-                p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);
-            }
-            Self::RootGenesisReady(v) => {
-                p.extend(13u16.to_be_bytes());
-                p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);
-            }
-            Self::ExecutionOwner(v) => {
-                p.extend(19u16.to_be_bytes());
-                p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);
-            }
-            Self::RootRecoveryAnchor(v) => {
-                p.extend(17u16.to_be_bytes());
-                p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);
-            }
-            Self::CoordinatorMembership(v) => {
-                p.extend(15u16.to_be_bytes());
-                p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);
-            }
-            Self::RootScope(v) => {
-                p.extend(12u16.to_be_bytes());
-                p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);
-            }
-            Self::SnapshotInstallGrant(v) => {
-                p.extend(20u16.to_be_bytes());
-                p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);
-            }
-            Self::SnapshotArchiveAdminRole(v) => {
-                p.extend(21u16.to_be_bytes());
-                p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);
-            }
-            Self::TaskWindow(v) => {
-                p.extend(38u16.to_be_bytes());
-                p.extend(v.encode_payload(max.checked_sub(2).ok_or(CodecError::Bounds)?)?);
+        impl fmt::Debug for TypedCommand {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(match self {
+                    $( Self::$variant(_) => concat!("TypedCommand::", stringify!($variant)), )+
+                })
             }
         }
-        if p.len() > max {
-            return Err(CodecError::Bounds);
+        impl fmt::Display for TypedCommand {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(match self {
+                    $( Self::$variant(_) => stringify!($variant), )+
+                })
+            }
         }
-        Ok(p)
-    }
-    pub fn decode_payload(
-        p: &[u8],
-        features: u64,
-        activation_version: u64,
-        max: usize,
-    ) -> Result<Self, CodecError> {
-        if p.len() > max {
-            return Err(CodecError::Bounds);
+        #[allow(unused_variables)]
+        impl TypedCommand {
+            pub fn command_tag(&self) -> u16 {
+                match self {
+                    $(
+                        Self::$variant(__v) => {
+                            let $bind = __v;
+                            typed_tag_value!($tag_spec, $bind)
+                        }
+                    )+
+                }
+            }
+            pub fn required_features(&self) -> u64 {
+                match self {
+                    $(
+                        Self::$variant(__v) => {
+                            let $bind: Option<&$ty> = Some(__v);
+                            $features
+                        }
+                    )+
+                }
+            }
+            pub fn activation_version(&self) -> u64 {
+                match self {
+                    $(
+                        Self::$variant(__v) => {
+                            let $bind = __v;
+                            $activation
+                        }
+                    )+
+                }
+            }
+            pub fn reserved_class(
+                &self,
+                $max: usize,
+            ) -> Result<ReservedClass, CodecError> {
+                match self {
+                    $(
+                        Self::$variant(__v) => {
+                            let $bind = __v;
+                            $reserved
+                        }
+                    )+
+                }
+            }
+            pub fn dispatch_time_mut(&mut self) -> Option<&mut InstantValue> {
+                match self {
+                    $(
+                        Self::$variant(__v) => {
+                            let $bind = __v;
+                            $dispatch
+                        }
+                    )+
+                }
+            }
+            pub fn recovery_phase(&self) -> Result<Option<RecoveryPhase>, CodecError> {
+                match self {
+                    $(
+                        Self::$variant(__v) => {
+                            let $bind = __v;
+                            $recovery
+                        }
+                    )+
+                }
+            }
+            pub fn root_bootstrap_phase(&self) -> Option<RootBootstrapPhase> {
+                match self {
+                    $(
+                        Self::$variant(__v) => {
+                            let $bind = __v;
+                            $bootstrap
+                        }
+                    )+
+                }
+            }
+            pub fn encode_payload(&self, $max: usize) -> Result<Vec<u8>, CodecError> {
+                let mut p = Vec::new();
+                match self {
+                    $(
+                        Self::$variant(__v) => {
+                            let $bind = __v;
+                            let tag = typed_tag_value!($tag_spec, $bind);
+                            p.extend(tag.to_be_bytes());
+                            p.extend($bind.encode_payload(
+                                $max.checked_sub(2).ok_or(CodecError::Bounds)?,
+                            )?);
+                        }
+                    )+
+                }
+                if p.len() > $max {
+                    return Err(CodecError::Bounds);
+                }
+                Ok(p)
+            }
+            pub fn decode_payload(
+                p: &[u8],
+                $feat: u64,
+                $act: u64,
+                $max: usize,
+            ) -> Result<Self, CodecError> {
+                if p.len() > $max {
+                    return Err(CodecError::Bounds);
+                }
+                let mut r = Cursor::new(p);
+                let $tag_var = r.u16()?;
+                let variant = match $tag_var {
+                    $(
+                        typed_tag_pattern!($tag_spec) => {
+                            let $bind: Option<&$ty> = None;
+                            if $features_check && $feat != $features {
+                                return Err(CodecError::Feature);
+                            }
+                            let $max_sub = $max.checked_sub(2).ok_or(CodecError::Bounds)?;
+                            let len = r.rest.len();
+                            let $raw = r.take(len)?;
+                            $decode
+                        }
+                    )+
+                    _ => return Err(CodecError::Kind),
+                };
+                r.finish()?;
+                Ok(variant)
+            }
         }
-        let mut r = Cursor::new(p);
-        let v = match r.u16()? {
-            36 => {
-                if features != crate::journal::command::QueryJournalCommand::REQUIRED_FEATURES {
-                    return Err(CodecError::Feature);
-                }
-                let len = r.rest.len();
-                Self::QueryJournal(
-                    crate::journal::command::QueryJournalCommand::decode_payload(
-                        r.take(len)?,
-                        activation_version,
-                        max.checked_sub(2).ok_or(CodecError::Bounds)?,
-                    )?,
-                )
+        impl PersistedCommand for TypedCommand {
+            fn command_tag(&self) -> u16 {
+                TypedCommand::command_tag(self)
             }
-            35 => {
-                if features != crate::group::floor::advance::FloorAdvanceCommand::REQUIRED_FEATURES
+            fn command_features(&self) -> u64 {
+                TypedCommand::required_features(self)
+            }
+            fn command_activation_version(&self) -> u64 {
+                TypedCommand::activation_version(self)
+            }
+            fn reserved_class(
+                &self,
+                $max: usize,
+            ) -> Result<ReservedClass, CodecError> {
+                TypedCommand::reserved_class(self, $max)
+            }
+            fn dispatch_time_mut(&mut self) -> Option<&mut InstantValue> {
+                TypedCommand::dispatch_time_mut(self)
+            }
+            fn recovery_phase(&self) -> Result<Option<RecoveryPhase>, CodecError> {
+                TypedCommand::recovery_phase(self)
+            }
+            fn root_bootstrap_phase(&self) -> Option<RootBootstrapPhase> {
+                TypedCommand::root_bootstrap_phase(self)
+            }
+        }
+        #[cfg(test)]
+        #[allow(unused_variables)]
+        pub(crate) fn metadata_catalog() -> Vec<CommandMetadataSpec> {
+            let mut entries = Vec::new();
+            $(
                 {
-                    return Err(CodecError::Feature);
+                    let $bind: Option<&$ty> = None;
+                    let required_features = if $features_check { Some({ $features }) } else { None };
+                    entries.push(CommandMetadataSpec {
+                        variant: stringify!($variant),
+                        tag: typed_tag_spec!($tag_spec),
+                        features_check: $features_check,
+                        required_features,
+                    });
                 }
-                let len = r.rest.len();
-                Self::FloorAdvance(
-                    crate::group::floor::advance::FloorAdvanceCommand::decode_payload(
-                        r.take(len)?,
-                        activation_version,
-                        max.checked_sub(2).ok_or(CodecError::Bounds)?,
-                    )?,
-                )
+            )+
+            entries
+        }
+    };
+}
+
+typed_command_table! {
+    (command, max_command_bytes, raw, activation_version, features, tag, max_sub),
+
+    QueryJournal(crate::journal::command::QueryJournalCommand) {
+        tag: 36,
+        features_check: true,
+        features: crate::journal::command::QueryJournalCommand::REQUIRED_FEATURES,
+        activation: command.activation_version,
+        decode: Self::QueryJournal(<crate::journal::command::QueryJournalCommand>::decode_payload(raw, activation_version, max_sub)?),
+        reserved: Ok(ReservedClass::Ordinary),
+        dispatch: Some(&mut command.observed_at),
+        recovery: Ok(None),
+        bootstrap: None,
+    },
+    FloorAdvance(crate::group::floor::advance::FloorAdvanceCommand) {
+        tag: 35,
+        features_check: true,
+        features: crate::group::floor::advance::FloorAdvanceCommand::REQUIRED_FEATURES,
+        activation: command.activation_version,
+        decode: Self::FloorAdvance(<crate::group::floor::advance::FloorAdvanceCommand>::decode_payload(raw, activation_version, max_sub)?),
+        reserved: Ok(ReservedClass::Ordinary),
+        dispatch: None,
+        recovery: metadata::floor_recovery_phase(command),
+        bootstrap: None,
+    },
+    Worker(crate::worker::WorkerCommand) {
+        tag: 2,
+        features_check: true,
+        features: crate::worker::FEATURE_WORKER_REGISTRY
+            | crate::receipt::archive::retention::FEATURE_ARCHIVE
+            | crate::watch::FEATURE_WATCH_JOURNAL
+            | crate::root::directory::FEATURE_ROOT_DIRECTORY,
+        activation: command.activation_version,
+        decode: Self::Worker(<crate::worker::WorkerCommand>::decode_payload(raw, activation_version, max_sub)?),
+        reserved: Ok(ReservedClass::Ordinary),
+        dispatch: None,
+        recovery: Ok(None),
+        bootstrap: None,
+    },
+    ArchiveControl(crate::receipt::archive::control::ArchiveControlCommand) {
+        tag: 3,
+        features_check: true,
+        features: crate::receipt::archive::retention::FEATURE_ARCHIVE
+            | crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT
+            | crate::root::directory::FEATURE_ROOT_DIRECTORY,
+        activation: command.activation_version,
+        decode: Self::ArchiveControl(<crate::receipt::archive::control::ArchiveControlCommand>::decode_payload(raw, activation_version, max_sub)?),
+        reserved: metadata::reserved_archive_control(command, max_command_bytes),
+        dispatch: None,
+        recovery: Ok(None),
+        bootstrap: None,
+    },
+    RootActor(crate::root::actor::RootActorCommand) {
+        tag: 10,
+        features_check: true,
+        features: crate::root::directory::FEATURE_ROOT_DIRECTORY
+            | crate::receipt::archive::retention::FEATURE_ARCHIVE,
+        activation: command.activation_version,
+        decode: Self::RootActor(<crate::root::actor::RootActorCommand>::decode_payload(raw, activation_version, max_sub)?),
+        reserved: metadata::reserved_root_actor(&command.route.scope_id, &command.intent),
+        dispatch: None,
+        recovery: Ok(None),
+        bootstrap: None,
+    },
+    RootGenesis(crate::root::genesis::RootGenesisCommand) {
+        tag: 11,
+        features_check: true,
+        features: crate::root::directory::FEATURE_ROOT_DIRECTORY
+            | crate::receipt::archive::retention::FEATURE_ARCHIVE,
+        activation: crate::root::genesis::RootGenesisCommand::ACTIVATION_VERSION,
+        decode: Self::RootGenesis(<crate::root::genesis::RootGenesisCommand>::decode_payload(raw, activation_version, max_sub)?),
+        reserved: Ok(ReservedClass::Reserved),
+        dispatch: None,
+        recovery: Ok(None),
+        bootstrap: Some(RootBootstrapPhase::Genesis),
+    },
+    RootGenesisReady(crate::root::genesis::RootGenesisReadyCommand) {
+        tag: 13,
+        features_check: true,
+        features: crate::root::directory::FEATURE_ROOT_DIRECTORY
+            | crate::receipt::archive::retention::FEATURE_ARCHIVE,
+        activation: crate::root::genesis::RootGenesisCommand::ACTIVATION_VERSION,
+        decode: Self::RootGenesisReady(<crate::root::genesis::RootGenesisReadyCommand>::decode_payload(raw, activation_version, max_sub)?),
+        reserved: Ok(ReservedClass::Reserved),
+        dispatch: None,
+        recovery: Ok(None),
+        bootstrap: Some(RootBootstrapPhase::Ready),
+    },
+    RootGenesisRetention(crate::root::genesis::RootGenesisRetentionCommand) {
+        tag: 14,
+        features_check: true,
+        features: crate::root::directory::FEATURE_ROOT_DIRECTORY
+            | crate::receipt::archive::retention::FEATURE_ARCHIVE
+            | crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT
+            | FEATURE_RENEW_OWNED,
+        activation: crate::root::genesis::RootGenesisCommand::ACTIVATION_VERSION,
+        decode: Self::RootGenesisRetention(<crate::root::genesis::RootGenesisRetentionCommand>::decode_payload(raw, activation_version, max_sub)?),
+        reserved: Ok(ReservedClass::Reserved),
+        dispatch: None,
+        recovery: Ok(None),
+        bootstrap: Some(RootBootstrapPhase::Retention),
+    },
+    SnapshotInstallGrant(crate::snapshot::role::GrantSnapshotInstallCommand) {
+        tag: 20,
+        features_check: true,
+        features: crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT
+            | crate::root::directory::FEATURE_ROOT_DIRECTORY,
+        activation: command.activation_version,
+        decode: Self::SnapshotInstallGrant(<crate::snapshot::role::GrantSnapshotInstallCommand>::decode_payload(raw, activation_version, max_sub)?),
+        reserved: Ok(metadata::reserved_route(&command.details()?.0.route.scope_id)),
+        dispatch: None,
+        recovery: metadata::grant_recovery_phase(command),
+        bootstrap: None,
+    },
+    SnapshotArchiveAdminRole(crate::snapshot::role::ScopedAdminRoleCommand) {
+        tag: 21,
+        features_check: true,
+        features: crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT
+            | crate::root::directory::FEATURE_ROOT_DIRECTORY,
+        activation: command.activation_version,
+        decode: Self::SnapshotArchiveAdminRole(<crate::snapshot::role::ScopedAdminRoleCommand>::decode_payload(raw, activation_version, max_sub)?),
+        reserved: Ok(metadata::reserved_route(&command.details()?.0.route.scope_id)),
+        dispatch: None,
+        recovery: metadata::role_recovery_phase(command),
+        bootstrap: None,
+    },
+    RootScope(crate::root::scope::RootScopeCommand) {
+        tag: 12,
+        features_check: false,
+        features: command.expect("RootScope command").required_features(),
+        activation: command.activation_version,
+        decode: Self::RootScope(crate::root::scope::RootScopeCommand::decode_payload(
+            raw, activation_version, features, max_sub,
+        )?),
+        reserved: Ok(ReservedClass::Ordinary),
+        dispatch: None,
+        recovery: Ok(None),
+        bootstrap: None,
+    },
+    CoordinatorMembership(crate::coordinator::CoordinatorMembershipCommand) {
+        tag: 15,
+        features_check: true,
+        features: crate::coordinator::CoordinatorMembershipCommand::REQUIRED_FEATURES,
+        activation: command.activation_version,
+        decode: Self::CoordinatorMembership(<crate::coordinator::CoordinatorMembershipCommand>::decode_payload(raw, activation_version, max_sub)?),
+        reserved: Ok(ReservedClass::Ordinary),
+        dispatch: None,
+        recovery: Ok(None),
+        bootstrap: None,
+    },
+    RootRecoveryAnchor(crate::root::anchor::RootRecoveryAnchorCommand) {
+        tag: 17,
+        features_check: true,
+        features: crate::root::anchor::RootRecoveryAnchorCommand::REQUIRED_FEATURES,
+        activation: command.activation_version,
+        decode: Self::RootRecoveryAnchor(<crate::root::anchor::RootRecoveryAnchorCommand>::decode_payload(raw, activation_version, max_sub)?),
+        reserved: Ok(metadata::reserved_route(&command.route.scope_id)),
+        dispatch: None,
+        recovery: metadata::anchor_recovery_phase(command),
+        bootstrap: None,
+    },
+    ExecutionOwner(crate::execution::owner::ExecutionOwnerCommand) {
+        tag: 19,
+        features_check: true,
+        features: crate::execution::owner::ExecutionOwnerCommand::REQUIRED_FEATURES,
+        activation: command.activation_version,
+        decode: Self::ExecutionOwner(<crate::execution::owner::ExecutionOwnerCommand>::decode_payload(raw, activation_version, max_sub)?),
+        reserved: Ok(ReservedClass::Ordinary),
+        dispatch: Some(&mut command.observed_at),
+        recovery: Ok(None),
+        bootstrap: None,
+    },
+    ScopeRecoveryRelease(crate::scope::recovery::release::ScopeRecoveryReleaseCommand) {
+        tag: 16,
+        features_check: true,
+        features: crate::root::directory::FEATURE_ROOT_DIRECTORY
+            | crate::receipt::archive::retention::FEATURE_ARCHIVE
+            | crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT,
+        activation: crate::root::genesis::RootGenesisCommand::ACTIVATION_VERSION,
+        decode: Self::ScopeRecoveryRelease(<crate::scope::recovery::release::ScopeRecoveryReleaseCommand>::decode_payload(raw, activation_version, max_sub)?),
+        reserved: Ok(ReservedClass::Ordinary),
+        dispatch: None,
+        recovery: metadata::scope_release_recovery_phase(command),
+        bootstrap: None,
+    },
+    RootEmergency(crate::root::emergency::RootEmergencyCommand) {
+        tag: 18,
+        features_check: true,
+        features: metadata::ROOT_EMERGENCY_REQUIRED_FEATURES,
+        activation: crate::root::genesis::RootGenesisCommand::ACTIVATION_VERSION,
+        decode: Self::RootEmergency(<crate::root::emergency::RootEmergencyCommand>::decode_payload(raw, activation_version, max_sub)?),
+        reserved: Ok(metadata::reserved_route(&command.intent()?.route.scope_id)),
+        dispatch: None,
+        recovery: metadata::emergency_recovery_phase(command),
+        bootstrap: None,
+    },
+    SourceAuthority(crate::source::publication::SourceAuthorityCommand) {
+        tag: dynamic,
+        features_check: true,
+        features: crate::source::publication::REQUIRED_FEATURES,
+        activation: command.activation_version,
+        decode: {
+            let v = crate::source::publication::SourceAuthorityCommand::decode_payload(
+                raw, activation_version, max_sub,
+            )?;
+            if v.discriminator() != tag {
+                return Err(CodecError::Kind);
             }
-            16 => {
-                if features
-                    != (crate::root::directory::FEATURE_ROOT_DIRECTORY
-                        | crate::receipt::archive::retention::FEATURE_ARCHIVE
-                        | crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT)
-                {
-                    return Err(CodecError::Feature);
-                }
-                let len = r.rest.len();
-                Self::ScopeRecoveryRelease(
-                    crate::scope::recovery::release::ScopeRecoveryReleaseCommand::decode_payload(
-                        r.take(len)?,
-                        activation_version,
-                        max.checked_sub(2).ok_or(CodecError::Bounds)?,
-                    )?,
-                )
-            }
-            18 => {
-                if features != (crate::root::anchor::RootRecoveryAnchorCommand::REQUIRED_FEATURES) {
-                    return Err(CodecError::Feature);
-                }
-                let len = r.rest.len();
-                Self::RootEmergency(
-                    crate::root::emergency::RootEmergencyCommand::decode_payload(
-                        r.take(len)?,
-                        activation_version,
-                        max.checked_sub(2).ok_or(CodecError::Bounds)?,
-                    )?,
-                )
-            }
-            tag @ (22..=31 | 37 | 40 | 41 | 42) => {
-                if features != crate::source::publication::REQUIRED_FEATURES {
-                    return Err(CodecError::Feature);
-                }
-                let len = r.rest.len();
-                let v = crate::source::publication::SourceAuthorityCommand::decode_payload(
-                    r.take(len)?,
-                    activation_version,
-                    max.checked_sub(2).ok_or(CodecError::Bounds)?,
-                )?;
-                if v.discriminator() != tag {
-                    return Err(CodecError::Kind);
-                }
-                Self::SourceAuthority(v)
-            }
-            32 => {
-                if features!=(crate::source::bootstrap::command::SourceBootstrapCommand::REQUIRED_FEATURES){return Err(CodecError::Feature)}
-                let len = r.rest.len();
-                Self::SourceBootstrap(
-                    crate::source::bootstrap::command::SourceBootstrapCommand::decode_payload(
-                        r.take(len)?,
-                        activation_version,
-                        max.checked_sub(2).ok_or(CodecError::Bounds)?,
-                    )?,
-                )
-            }
-            33 => {
-                if features != (crate::group::provision::RootGroupCommand::REQUIRED_FEATURES) {
-                    return Err(CodecError::Feature);
-                }
-                let len = r.rest.len();
-                Self::RootGroup(crate::group::provision::RootGroupCommand::decode_payload(
-                    r.take(len)?,
-                    activation_version,
-                    max.checked_sub(2).ok_or(CodecError::Bounds)?,
-                )?)
-            }
-            2 => {
-                if features
-                    != (crate::worker::FEATURE_WORKER_REGISTRY
-                        | crate::receipt::archive::retention::FEATURE_ARCHIVE
-                        | crate::watch::FEATURE_WATCH_JOURNAL
-                        | crate::root::directory::FEATURE_ROOT_DIRECTORY)
-                {
-                    return Err(CodecError::Feature);
-                }
-                let len = r.rest.len();
-                Self::Worker(crate::worker::WorkerCommand::decode_payload(
-                    r.take(len)?,
-                    activation_version,
-                    max.checked_sub(2).ok_or(CodecError::Bounds)?,
-                )?)
-            }
-            3 => {
-                if features
-                    != (crate::receipt::archive::retention::FEATURE_ARCHIVE
-                        | crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT
-                        | crate::root::directory::FEATURE_ROOT_DIRECTORY)
-                {
-                    return Err(CodecError::Feature);
-                }
-                let len = r.rest.len();
-                Self::ArchiveControl(
-                    crate::receipt::archive::control::ArchiveControlCommand::decode_payload(
-                        r.take(len)?,
-                        activation_version,
-                        max.checked_sub(2).ok_or(CodecError::Bounds)?,
-                    )?,
-                )
-            }
-            10 => {
-                if features
-                    != (crate::root::directory::FEATURE_ROOT_DIRECTORY
-                        | crate::receipt::archive::retention::FEATURE_ARCHIVE)
-                {
-                    return Err(CodecError::Feature);
-                }
-                let len = r.rest.len();
-                Self::RootActor(crate::root::actor::RootActorCommand::decode_payload(
-                    r.take(len)?,
-                    activation_version,
-                    max.checked_sub(2).ok_or(CodecError::Bounds)?,
-                )?)
-            }
-            11 => {
-                if features
-                    != (crate::root::directory::FEATURE_ROOT_DIRECTORY
-                        | crate::receipt::archive::retention::FEATURE_ARCHIVE)
-                {
-                    return Err(CodecError::Feature);
-                }
-                let len = r.rest.len();
-                Self::RootGenesis(crate::root::genesis::RootGenesisCommand::decode_payload(
-                    r.take(len)?,
-                    activation_version,
-                    max.checked_sub(2).ok_or(CodecError::Bounds)?,
-                )?)
-            }
-            14 => {
-                if features
-                    != (crate::root::directory::FEATURE_ROOT_DIRECTORY
-                        | crate::receipt::archive::retention::FEATURE_ARCHIVE
-                        | crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT
-                        | FEATURE_RENEW_OWNED)
-                {
-                    return Err(CodecError::Feature);
-                }
-                let len = r.rest.len();
-                Self::RootGenesisRetention(
-                    crate::root::genesis::RootGenesisRetentionCommand::decode_payload(
-                        r.take(len)?,
-                        activation_version,
-                        max.checked_sub(2).ok_or(CodecError::Bounds)?,
-                    )?,
-                )
-            }
-            13 => {
-                if features
-                    != (crate::root::directory::FEATURE_ROOT_DIRECTORY
-                        | crate::receipt::archive::retention::FEATURE_ARCHIVE)
-                {
-                    return Err(CodecError::Feature);
-                }
-                let len = r.rest.len();
-                Self::RootGenesisReady(
-                    crate::root::genesis::RootGenesisReadyCommand::decode_payload(
-                        r.take(len)?,
-                        activation_version,
-                        max.checked_sub(2).ok_or(CodecError::Bounds)?,
-                    )?,
-                )
-            }
-            20 => {
-                if features
-                    != (crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT
-                        | crate::root::directory::FEATURE_ROOT_DIRECTORY)
-                {
-                    return Err(CodecError::Feature);
-                }
-                let len = r.rest.len();
-                Self::SnapshotInstallGrant(
-                    crate::snapshot::role::GrantSnapshotInstallCommand::decode_payload(
-                        r.take(len)?,
-                        activation_version,
-                        max.checked_sub(2).ok_or(CodecError::Bounds)?,
-                    )?,
-                )
-            }
-            21 => {
-                if features
-                    != (crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT
-                        | crate::root::directory::FEATURE_ROOT_DIRECTORY)
-                {
-                    return Err(CodecError::Feature);
-                }
-                let len = r.rest.len();
-                Self::SnapshotArchiveAdminRole(
-                    crate::snapshot::role::ScopedAdminRoleCommand::decode_payload(
-                        r.take(len)?,
-                        activation_version,
-                        max.checked_sub(2).ok_or(CodecError::Bounds)?,
-                    )?,
-                )
-            }
-            19 => {
-                if features != crate::execution::owner::ExecutionOwnerCommand::REQUIRED_FEATURES {
-                    return Err(CodecError::Feature);
-                }
-                let len = r.rest.len();
-                Self::ExecutionOwner(
-                    crate::execution::owner::ExecutionOwnerCommand::decode_payload(
-                        r.take(len)?,
-                        activation_version,
-                        max.checked_sub(2).ok_or(CodecError::Bounds)?,
-                    )?,
-                )
-            }
-            17 => {
-                if features != crate::root::anchor::RootRecoveryAnchorCommand::REQUIRED_FEATURES {
-                    return Err(CodecError::Feature);
-                }
-                let len = r.rest.len();
-                Self::RootRecoveryAnchor(
-                    crate::root::anchor::RootRecoveryAnchorCommand::decode_payload(
-                        r.take(len)?,
-                        activation_version,
-                        max.checked_sub(2).ok_or(CodecError::Bounds)?,
-                    )?,
-                )
-            }
-            15 => {
-                if features != crate::coordinator::CoordinatorMembershipCommand::REQUIRED_FEATURES {
-                    return Err(CodecError::Feature);
-                }
-                let len = r.rest.len();
-                Self::CoordinatorMembership(
-                    crate::coordinator::CoordinatorMembershipCommand::decode_payload(
-                        r.take(len)?,
-                        activation_version,
-                        max.checked_sub(2).ok_or(CodecError::Bounds)?,
-                    )?,
-                )
-            }
-            12 => {
-                let len = r.rest.len();
-                Self::RootScope(crate::root::scope::RootScopeCommand::decode_payload(
-                    r.take(len)?,
-                    activation_version,
-                    features,
-                    max.checked_sub(2).ok_or(CodecError::Bounds)?,
-                )?)
-            }
-            38 => {
-                if features != crate::task::window::TaskWindowCommand::REQUIRED_FEATURES {
-                    return Err(CodecError::Feature);
-                }
-                let len = r.rest.len();
-                Self::TaskWindow(crate::task::window::TaskWindowCommand::decode_payload(
-                    r.take(len)?,
-                    activation_version,
-                    max.checked_sub(2).ok_or(CodecError::Bounds)?,
-                )?)
-            }
-            _ => return Err(CodecError::Kind),
-        };
-        r.finish()?;
-        Ok(v)
-    }
+            Self::SourceAuthority(v)
+        },
+        reserved: Ok(ReservedClass::Ordinary),
+        dispatch: metadata::source_dispatch_time_mut(command),
+        recovery: Ok(None),
+        bootstrap: None,
+    },
+    SourceBootstrap(crate::source::bootstrap::command::SourceBootstrapCommand) {
+        tag: 32,
+        features_check: true,
+        features: crate::source::bootstrap::command::SourceBootstrapCommand::REQUIRED_FEATURES,
+        activation: command.activation_version,
+        decode: Self::SourceBootstrap(<crate::source::bootstrap::command::SourceBootstrapCommand>::decode_payload(raw, activation_version, max_sub)?),
+        reserved: Ok(ReservedClass::Ordinary),
+        dispatch: None,
+        recovery: Ok(None),
+        bootstrap: None,
+    },
+    RootGroup(crate::group::provision::RootGroupCommand) {
+        tag: 33,
+        features_check: true,
+        features: crate::group::provision::RootGroupCommand::REQUIRED_FEATURES,
+        activation: command.activation_version(),
+        decode: Self::RootGroup(<crate::group::provision::RootGroupCommand>::decode_payload(raw, activation_version, max_sub)?),
+        reserved: Ok(metadata::reserved_root_group(command)),
+        dispatch: None,
+        recovery: Ok(None),
+        bootstrap: metadata::root_group_bootstrap_phase(command),
+    },
+    TaskWindow(crate::task::window::TaskWindowCommand) {
+        tag: 38,
+        features_check: true,
+        features: crate::task::window::TaskWindowCommand::REQUIRED_FEATURES,
+        activation: command.activation_version,
+        decode: Self::TaskWindow(<crate::task::window::TaskWindowCommand>::decode_payload(raw, activation_version, max_sub)?),
+        reserved: Ok(ReservedClass::Ordinary),
+        dispatch: Some(&mut command.observed_at),
+        recovery: Ok(None),
+        bootstrap: None,
+    },
 }
 
 /// Immutable anchor facts returned by an operation. Replaying this receipt must
@@ -876,6 +831,68 @@ mod tests {
         assert_eq!(
             TypedCommand::decode_payload(&obsolete, typed.required_features(), 1, 32768),
             Err(CodecError::Kind)
+        );
+    }
+    #[test]
+    fn every_variant_has_unique_tag_and_declared_feature_mapping() {
+        use std::collections::BTreeSet;
+        let catalog = metadata_catalog();
+        assert_eq!(catalog.len(), 20);
+        let names: BTreeSet<_> = catalog.iter().map(|entry| entry.variant).collect();
+        assert_eq!(names.len(), catalog.len());
+        let mut fixed = BTreeSet::new();
+        for entry in &catalog {
+            if let CommandTagSpec::Fixed(tag) = entry.tag {
+                assert!(
+                    fixed.insert(tag),
+                    "duplicate tag {tag} for {}",
+                    entry.variant
+                );
+            }
+        }
+        let dynamic_range = |tag: u16| matches!(tag, 22..=31 | 37 | 40 | 41 | 42);
+        for tag in &fixed {
+            assert!(
+                !dynamic_range(*tag),
+                "fixed tag {tag} overlaps the dynamic SourceAuthority range"
+            );
+        }
+        let mut feature_variants = 0;
+        for entry in &catalog {
+            if entry.features_check {
+                let features = entry
+                    .required_features
+                    .expect("checked variant declares mask");
+                let tag = match entry.tag {
+                    CommandTagSpec::Fixed(tag) => tag,
+                    CommandTagSpec::Dynamic => 22,
+                };
+                assert_eq!(
+                    TypedCommand::decode_payload(&tag.to_be_bytes(), features ^ 1, 0, 4096),
+                    Err(CodecError::Feature),
+                    "feature gate for {}",
+                    entry.variant
+                );
+                feature_variants += 1;
+            } else {
+                assert_eq!(entry.variant, "RootScope");
+                assert!(entry.required_features.is_none());
+            }
+        }
+        assert_eq!(feature_variants, 19);
+        assert!(catalog.iter().any(
+            |entry| entry.variant == "SourceAuthority" && entry.tag == CommandTagSpec::Dynamic
+        ));
+    }
+    #[test]
+    fn reserved_route_classifies_only_the_root_directory_scope() {
+        assert_eq!(
+            metadata::reserved_route(crate::root::directory::ROOT_DIRECTORY_SCOPE),
+            ReservedClass::Reserved
+        );
+        assert_eq!(
+            metadata::reserved_route(b"ordinary-scope"),
+            ReservedClass::Ordinary
         );
     }
 }

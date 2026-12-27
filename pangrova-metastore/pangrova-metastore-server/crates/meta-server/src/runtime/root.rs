@@ -46,7 +46,6 @@ impl BootstrappingHost {
     /// Actual membership and exact committed genesis marker remain queryable
     /// even when a prior write reply was unknown; the consumed handle is
     /// never implicitly replaced or replayed.
-    #[cfg(test)]
     pub(crate) fn weak_owner_for_test(&self) -> std::sync::Weak<RunningGroup> {
         Arc::downgrade(&self.root)
     }
@@ -120,7 +119,6 @@ impl BootstrappingHost {
             }
         }
     }
-    #[cfg(test)]
     pub(crate) async fn propose_genesis(
         &mut self,
     ) -> io::Result<meta_protocol::command::TypedResponse> {

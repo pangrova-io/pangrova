@@ -1,0 +1,121 @@
+syntax = "proto3";
+
+package pangrova.protocol.meta.v1;
+option java_package = "org.pangrova.protocol.meta.v1";
+option java_multiple_files = true;
+
+import "pangrova/protocol/meta/v1/meta_types.proto";
+import "pangrova/protocol/meta/v1/meta_root.proto";
+import "pangrova/protocol/meta/v1/meta_rpc_common.proto";
+
+// Current root admin group provisioning only. Activation is deliberately
+// absent: the real authenticated all-voter collector is the sole producer.
+service RootGroupProvisionService {
+  rpc MutateRootGroup(RootGroupMutationRequest) returns (RootGroupMutationResponse);
+  rpc ResolveRootGroup(ResolveRootGroupRequest) returns (ResolveRootGroupResponse);
+  rpc ReadRootGroupStatus(ReadRootGroupStatusRequest) returns (ReadRootGroupStatusResponse);
+}
+
+message RootGroupProvision {
+  bytes signed_canonical_manifest = 1;
+}
+
+message RootGroupRefresh {
+  bytes group_id = 1;
+  bytes signed_canonical_refresh = 2;
+}
+
+message RootGroupMutationRequest {
+  ReadRoute root_route = 1;
+  bytes operation_id = 2;
+  bytes original_admin_certificate_sha256 = 3;
+  optional uint64 original_admin_enrollment_revision = 4;
+  AnchorInstant absolute_deadline = 5;
+  bytes intent_sha256 = 6;
+  oneof action {
+    RootGroupProvision provision = 7;
+    RootGroupRefresh refresh = 8;
+  }
+}
+
+message RootGroupMutationReceipt {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    PROVISIONED = 1;
+    REFRESHED = 2;
+    ACTIVATED = 3;
+  }
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  AnchorInstant original_deadline = 3;
+  bytes group_id = 4;
+  RaftLogId created = 5;
+  RaftLogId changed = 6;
+  bytes commitment_sha256 = 7;
+  Outcome outcome = 8;
+}
+
+message RootGroupMutationResponse {
+  oneof result {
+    RootGroupMutationReceipt receipt = 1;
+    RootRecoveryUnavailable unavailable = 2;
+  }
+}
+
+message ResolveRootGroupRequest {
+  RootGroupMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+
+message ResolveRootGroupResponse {
+  oneof result {
+    RootGroupMutationReceipt receipt = 1;
+    RootRecoveryOperationMissing missing = 2;
+    RootRecoveryUnavailable unavailable = 3;
+  }
+}
+
+message ReadRootGroupStatusRequest {
+  ReadRoute root_route = 1;
+  bytes group_id = 2;
+  AnchorInstant absolute_deadline = 3;
+}
+
+message RootGroupKnownAbsent {}
+
+message RootGroupPending {
+  RaftLogId created = 1;
+  RaftLogId changed = 2;
+  bytes manifest_sha256 = 3;
+  bytes authorization_sha256 = 4;
+  AnchorInstant expires_at = 5;
+}
+
+message RootGroupQualified {
+  RaftLogId created = 1;
+  RaftLogId activated = 2;
+  RaftLogId initial_membership = 3;
+  RaftLogId bootstrap_committed = 4;
+  bytes manifest_sha256 = 5;
+  bytes body_sha256 = 6;
+  bytes descriptor_sha256 = 7;
+  bytes proof_sha256 = 8;
+}
+
+message RootGroupObservation {
+  bytes group_id = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  oneof state {
+    RootGroupKnownAbsent absent = 4;
+    RootGroupPending pending = 5;
+    RootGroupQualified qualified = 6;
+  }
+}
+
+message ReadRootGroupStatusResponse {
+  oneof result {
+    RootGroupObservation observation = 1;
+    RootRecoveryUnavailable unavailable = 2;
+  }
+}

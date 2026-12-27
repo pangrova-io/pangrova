@@ -3,7 +3,7 @@
 mod local;
 mod remote;
 
-pub(crate) use local::transition::RootPeerTransition;
+pub use local::transition::RootPeerTransition;
 pub use local::LocalRootAuthority;
 pub(crate) use remote::RemoteHostAuthority;
 pub use remote::{RemotePendingRootAuthority, RemoteRootAuthority};

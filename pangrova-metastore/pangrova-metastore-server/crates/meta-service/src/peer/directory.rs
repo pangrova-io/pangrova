@@ -83,7 +83,7 @@ pub fn max_directory_response_bytes() -> io::Result<usize> {
         .checked_add(group.max(scope).checked_add(pending).ok_or_else(denied)?)
         .and_then(|v| v.checked_add(4096))
         .ok_or_else(denied)?;
-    if bound > wire::canonical_codec::MAX_WIRE_BYTES {
+    if bound > wire::protobuf::MAX_WIRE_BYTES {
         return Err(denied());
     }
     Ok(bound)

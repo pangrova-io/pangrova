@@ -67,42 +67,10 @@ impl RunningGroup {
         meta_protocol::storage::PersistedLogId,
         meta_protocol::command::TypedResponse,
     )> {
-        use meta_protocol::{
-            command::TypedCommand,
-            root::actor::RootActorChange,
-            root::directory::{RootActorRole, ROOT_DIRECTORY_SCOPE},
-        };
-        // These commands use the host sample for business expiry
-        // independently of the signed intent and immutable archive proof.
-        fn dispatch_time(command: &mut TypedCommand) -> Option<&mut InstantValue> {
-            use meta_protocol::source::publication::SourceIntent;
-            match command {
-                TypedCommand::ExecutionOwner(c) => Some(&mut c.observed_at),
-                TypedCommand::TaskWindow(c) => Some(&mut c.observed_at),
-                TypedCommand::QueryJournal(c) => Some(&mut c.observed_at),
-                TypedCommand::SourceAuthority(c)
-                    if matches!(
-                        c.intent,
-                        SourceIntent::AttestSubject(_)
-                            | SourceIntent::Accept(_)
-                            | SourceIntent::Prepare(_)
-                            | SourceIntent::Stage(_)
-                            | SourceIntent::Task(_)
-                            | SourceIntent::TaskFrame(_)
-                            | SourceIntent::RevokeInsertRestrict(_)
-                            | SourceIntent::ManagedIcebergCatalog(_)
-                            | SourceIntent::FileSpace(_)
-                            | SourceIntent::StorageProfile(_)
-                    ) =>
-                {
-                    Some(&mut c.observed_at)
-                }
-                _ => None,
-            }
-        }
+        use meta_protocol::command::{ReservedClass, TypedCommand};
         meta_state_machine::validate_command(&command)
             .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
-        let mut latest = dispatch_time(&mut command).copied();
+        let mut latest = command.dispatch_time_mut().copied();
         fn require_deadline(
             timing: &Option<(
                 crate::replica::ReadDeadline,
@@ -143,46 +111,24 @@ impl RunningGroup {
             None => lock.await,
         };
         require_deadline(&deadline, &mut latest)?;
-        let reserved = match &command {
-            TypedCommand::RootGenesis(_)
-            | TypedCommand::RootGenesisReady(_)
-            | TypedCommand::RootGenesisRetention(_)
-            | TypedCommand::RootGroup(
-                meta_protocol::group::provision::RootGroupCommand::TargetBootstrap { .. },
-            ) => true,
-            TypedCommand::RootRecoveryAnchor(c) => c.route.scope_id == ROOT_DIRECTORY_SCOPE,
-            TypedCommand::RootEmergency(c) => {
-                c.intent().map_err(err)?.route.scope_id == ROOT_DIRECTORY_SCOPE
-            }
-            TypedCommand::RootActor(c) if c.route.scope_id == ROOT_DIRECTORY_SCOPE => {
-                match &c.intent.change {
-                    RootActorChange::Enroll(enrollment) => {
-                        enrollment.role == RootActorRole::BackupProvider
-                    }
-                    RootActorChange::Revoke {
+        let reserved = match command
+            .reserved_class(self.limits.entry.max_command_bytes)
+            .map_err(err)?
+        {
+            ReservedClass::Ordinary => false,
+            ReservedClass::Reserved => true,
+            ReservedClass::RootActorRevoke {
+                certificate,
+                expected_revision,
+            } => {
+                self.state
+                    .qualified_backup_provider_for_revoke(
+                        self.receiver.db_for_startup(),
                         certificate,
                         expected_revision,
-                    } => {
-                        self.state
-                            .qualified_backup_provider_for_revoke(
-                                self.receiver.db_for_startup(),
-                                *certificate,
-                                *expected_revision,
-                            )
-                            .await?
-                    }
-                }
+                    )
+                    .await?
             }
-            TypedCommand::SnapshotArchiveAdminRole(c) => {
-                c.details().map_err(err)?.0.route.scope_id == ROOT_DIRECTORY_SCOPE
-            }
-            TypedCommand::SnapshotInstallGrant(c) => {
-                c.details().map_err(err)?.0.route.scope_id == ROOT_DIRECTORY_SCOPE
-            }
-            TypedCommand::ArchiveControl(c) => c
-                .is_root_backup_control(self.limits.entry.max_command_bytes)
-                .map_err(err)?,
-            _ => false,
         };
         let ordinary = meta_state_machine::recovery::requires_live_ordinary_floor(
             &command,
@@ -241,7 +187,7 @@ impl RunningGroup {
             // An anchor or window may have expired in the queue even
             // while the Coordinator and request are still live. Replicate
             // the last checked dispatch sample so all voters apply it alike.
-            if let (Some(at), Some(now)) = (dispatch_time(&mut command), latest) {
+            if let (Some(at), Some(now)) = (command.dispatch_time_mut(), latest) {
                 *at = now;
             }
             let (id, response) = if let Some((vote, tail)) = receipt_fence {

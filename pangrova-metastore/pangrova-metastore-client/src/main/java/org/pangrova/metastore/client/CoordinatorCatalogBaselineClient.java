@@ -41,7 +41,8 @@ public final class CoordinatorCatalogBaselineClient {
     private static final int MAX_CELL_BYTES = 64 * 1024 + 24 + 32;
     private static final int GENERATION_PREFIX_BYTES = 9;
     private static final MethodDescriptor<ReadCoordinatorCatalogBaselineRequest, ReadCoordinatorCatalogBaselineResponse>
-            READ = MetaWireCodec.strict(CoordinatorMembershipServiceGrpc.getReadCoordinatorCatalogBaselineMethod(),
+            READ = MetaWireCodec.boundedResponse(
+                    CoordinatorMembershipServiceGrpc.getReadCoordinatorCatalogBaselineMethod(),
                     ReadCoordinatorCatalogBaselineResponse.parser(), RegistryClient.MAX_CHANNEL_MESSAGE_BYTES);
     private final Channel channel;
     private final MetaRoute registry;

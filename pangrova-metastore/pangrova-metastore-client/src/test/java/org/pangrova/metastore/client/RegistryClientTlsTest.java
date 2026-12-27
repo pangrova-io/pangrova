@@ -1607,17 +1607,17 @@ final class RegistryClientTlsTest {
         WorkerSoftTelemetryCodec.requireSample(sample);
         // Standard protobuf evolution: duplicate singular fields last-win and unknown fields are tolerated.
         byte[] duplicate = new byte[]{0x38, 1, 0x38, 2};
-        assertEquals(2, MetaWireCodec.parseCanonical(duplicate, WorkerSoftTelemetry.parser(), 1024)
+        assertEquals(2, MetaWireCodec.parseBounded(duplicate, WorkerSoftTelemetry.parser(), 1024)
                 .getSampleSequence());
         byte[] unknown = new byte[]{0x78, 1};
-        var evolved = MetaWireCodec.parseCanonical(unknown, WorkerSoftTelemetry.parser(), 1024);
+        var evolved = MetaWireCodec.parseBounded(unknown, WorkerSoftTelemetry.parser(), 1024);
         assertEquals(0, evolved.getSampleSequence());
         assertThrows(IllegalArgumentException.class, () -> MetaWireCodec.requireKnown(evolved));
         // Malformed or oversized frames still fail the bounded transport.
         assertThrows(IllegalArgumentException.class,
-                () -> MetaWireCodec.parseCanonical(new byte[]{0x08}, WorkerSoftTelemetry.parser(), 1024));
+                () -> MetaWireCodec.parseBounded(new byte[]{0x08}, WorkerSoftTelemetry.parser(), 1024));
         assertThrows(IllegalArgumentException.class,
-                () -> MetaWireCodec.parseCanonical(new byte[1025], WorkerSoftTelemetry.parser(), 1024));
+                () -> MetaWireCodec.parseBounded(new byte[1025], WorkerSoftTelemetry.parser(), 1024));
         for (WorkerSoftTelemetry bad : java.util.List.of(
                 sample.toBuilder().setSampleSequence(0).build(),
                 sample.toBuilder().setCpuUtilization(Double.NaN).build(),

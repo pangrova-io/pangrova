@@ -47,22 +47,23 @@ public final class MetaBackupAuthorityClient {
     public static final long MAX_CAPTURED_WITNESS_BYTES = 269_485_865L;
     private static final int WITNESS_CHUNK_BYTES = 64 * 1024;
     private static final MethodDescriptor<MetaBackupAuthorityRequest, MetaBackupAuthorityObservation> READ =
-            MetaWireCodec.strict(MetaBackupOperationAuthorityServiceGrpc.getReadCurrentBackupAuthorityMethod(),
+            MetaWireCodec.boundedResponse(MetaBackupOperationAuthorityServiceGrpc.getReadCurrentBackupAuthorityMethod(),
                     MetaBackupAuthorityObservation.parser(), MAX_FRAME);
     private static final MethodDescriptor<MetaBackupCapturedAuthorityFrame, MetaBackupCapturedAuthorityObservation>
             READ_CAPTURED =
-            MetaWireCodec.strict(MetaBackupOperationAuthorityServiceGrpc.getReadCurrentCapturedBackupAuthorityMethod(),
+            MetaWireCodec.boundedResponse(
+                    MetaBackupOperationAuthorityServiceGrpc.getReadCurrentCapturedBackupAuthorityMethod(),
                     MetaBackupCapturedAuthorityObservation.parser(), MAX_FRAME);
     private static final MethodDescriptor<MetaBackupAdmitPutRequest, MetaBackupAdmitPutResponse> ADMIT =
-            MetaWireCodec.strict(MetaBackupOperationAuthorityServiceGrpc.getAdmitBackupPutMethod(),
+            MetaWireCodec.boundedResponse(MetaBackupOperationAuthorityServiceGrpc.getAdmitBackupPutMethod(),
                     MetaBackupAdmitPutResponse.parser(), MAX_FRAME);
     /** Reverse authority endpoints must emit the selected observer before the provider identity. */
     public static final MethodDescriptor<MetaCoverageExtensionAuthorityRequest,
-            MetaCoverageExtensionAuthorityObservation> COVERAGE_READ = MetaWireCodec.strict(
+            MetaCoverageExtensionAuthorityObservation> COVERAGE_READ = MetaWireCodec.boundedResponse(
                     MetaBackupOperationAuthorityServiceGrpc.getReadCurrentCoverageExtensionMethod(),
                     MetaCoverageExtensionAuthorityObservation.parser(), MAX_FRAME);
     private static final MethodDescriptor<MetaCoverageExtensionAdmitRequest, MetaCoverageExtensionAdmitResponse>
-            COVERAGE_ADMIT = MetaWireCodec.strict(
+            COVERAGE_ADMIT = MetaWireCodec.boundedResponse(
                     MetaBackupOperationAuthorityServiceGrpc.getAdmitCoverageExtensionMethod(),
                     MetaCoverageExtensionAdmitResponse.parser(), MAX_FRAME);
     private final Channel channel;

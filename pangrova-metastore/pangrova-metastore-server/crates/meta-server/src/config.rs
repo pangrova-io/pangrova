@@ -284,7 +284,7 @@ impl OperatorConfig {
         let peer_bytes = meta_service::transport::payload_charge(
             peer_connections,
             host.max_per_connection,
-            meta_protocol::rpc::canonical_codec::MAX_WIRE_BYTES,
+            meta_protocol::rpc::protobuf::MAX_WIRE_BYTES,
         )?
         .checked_add(
             host.provider_io_workers
@@ -720,7 +720,7 @@ mod tests {
         }
         dir.create(&root).unwrap();
         let root = fs::canonicalize(root).unwrap();
-        let mut fixture = crate::config::input::tests::fixture();
+        let mut fixture = crate::config_fixture::fixture();
         fixture["storage_root"] = serde_json::json!(root);
         crate::pki::write_ca(&root);
         for (name, key) in [

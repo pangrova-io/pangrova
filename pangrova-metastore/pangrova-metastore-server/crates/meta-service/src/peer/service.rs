@@ -177,7 +177,7 @@ impl<R: CommittedPeerResolver> PeerGroupRegistration<R> {
             self.archive_authority.clone(),
         );
         let limits = ingress.transport_limits()?;
-        if limits.grpc_message_bytes > wire::canonical_codec::MAX_WIRE_BYTES {
+        if limits.grpc_message_bytes > wire::protobuf::MAX_WIRE_BYTES {
             return Err(io::Error::other(
                 "peer configured message bound exceeds canonical wire hard cap",
             ));
@@ -256,7 +256,7 @@ impl<R: CommittedPeerResolver> PeerService<R> {
         payload_charge(
             max_connections,
             max_per_connection,
-            wire::canonical_codec::MAX_WIRE_BYTES,
+            wire::protobuf::MAX_WIRE_BYTES,
         )?;
         let cluster = groups[0].placement().cluster_incarnation.clone();
         let index = Arc::new(RwLock::new(BTreeMap::new()));
@@ -279,7 +279,7 @@ impl<R: CommittedPeerResolver> PeerService<R> {
                 local_recovery,
                 clock,
                 groups: index,
-                wire_max: wire::canonical_codec::MAX_WIRE_BYTES,
+                wire_max: wire::protobuf::MAX_WIRE_BYTES,
                 timeout,
                 recovery_timeout,
                 admission,

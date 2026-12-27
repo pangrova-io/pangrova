@@ -553,16 +553,24 @@ pub fn operation_receipt_storage_bytes(
     receipt: &OperationReceipt,
     max: usize,
 ) -> Result<u64, CodecError> {
+    Ok(encode_scoped_receipt(scope, receipt, max)?.0)
+}
+
+fn encode_scoped_receipt(
+    scope: &[u8],
+    receipt: &OperationReceipt,
+    max: usize,
+) -> Result<(u64, Vec<u8>), CodecError> {
     crate::receipt::archive::ReceiptKind::of(receipt).require_scope(scope)?;
     let key = receipt_key(1, scope, receipt.operation_id()?)?;
     let value = receipt.encode(max)?;
-    u64::try_from(
-        key.len()
-            .checked_add(value.len())
-            .ok_or(CodecError::Bounds)?,
-    )
-    .map_err(|_| CodecError::Bounds)
+    let bytes = key
+        .len()
+        .checked_add(value.len())
+        .ok_or(CodecError::Bounds)?;
+    Ok((u64::try_from(bytes).map_err(|_| CodecError::Bounds)?, value))
 }
+
 /// Durable effective policy and exact occupancy, not local memory limits.
 /// Physical admission must guarantee enough capacity for these committed bounds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -637,6 +645,34 @@ impl ReceiptBudget {
         }
         Ok((rev, v))
     }
+    /// Encode once under the wire format's u32 length bound. The typed
+    /// encoder validates every field before we compare the actual payload
+    /// with the committed limit. Only a well-formed oversized receipt
+    /// returns None. Invalid state, scope and codec failures remain errors.
+    pub fn prepare_receipt(
+        self,
+        scope: &[u8],
+        receipt: &OperationReceipt,
+    ) -> Result<Option<(u64, Vec<u8>)>, CodecError> {
+        self.validate()?;
+        let (amount, value) = encode_scoped_receipt(scope, receipt, u32::MAX as usize)?;
+        let limit = crate::storage::max_encoded_envelope_bytes(self.max_receipt_payload as usize)?;
+        Ok((value.len() <= limit).then_some((amount, value)))
+    }
+
+    /// Ordinary operations with a single capacity refusal share the same
+    /// payload, retained byte and count checks. Persist the returned bytes.
+    pub fn admit_receipt(
+        self,
+        scope: &[u8],
+        receipt: &OperationReceipt,
+    ) -> Result<Option<(Self, Vec<u8>)>, CodecError> {
+        let Some((amount, value)) = self.prepare_receipt(scope, receipt)? else {
+            return Ok(None);
+        };
+        Ok(self.admit_encoded_bytes(amount)?.map(|next| (next, value)))
+    }
+
     /// Ordinary receipts cannot spend future mandatory custody capacity.
     pub fn admit_encoded_bytes(self, bytes: u64) -> Result<Option<Self>, CodecError> {
         self.reserve_and_admit_encoded_bytes(bytes, 0, 0)
@@ -752,6 +788,875 @@ pub struct ValidatedRelativeRecord {
     pub required_features: u64,
     pub value: RelativeValue,
 }
+
+/// Every distinct `RelativeValue` variant, used by the accounting table test.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RelativeValueVariant {
+    QueryJournal,
+    Route,
+    Anchor,
+    OwnerIndex,
+    Receipt,
+    Clock,
+    ReceiptBudget,
+    Worker,
+    Watch,
+    SnapshotInstallGrant,
+    SnapshotArchiveAdminRole,
+    Coordinator,
+    Directory,
+    SourceAuthority,
+    SourceScope,
+    ExecutionOwner,
+    RootBackup,
+    ArchiveRoot,
+    ArchiveRetention,
+    ArchiveTransfer,
+    ArchiveSafety,
+    TaskWindow,
+}
+
+impl RelativeValueVariant {
+    pub const ALL: [Self; 22] = [
+        Self::QueryJournal,
+        Self::Route,
+        Self::Anchor,
+        Self::OwnerIndex,
+        Self::Receipt,
+        Self::Clock,
+        Self::ReceiptBudget,
+        Self::Worker,
+        Self::Watch,
+        Self::SnapshotInstallGrant,
+        Self::SnapshotArchiveAdminRole,
+        Self::Coordinator,
+        Self::Directory,
+        Self::SourceAuthority,
+        Self::SourceScope,
+        Self::ExecutionOwner,
+        Self::RootBackup,
+        Self::ArchiveRoot,
+        Self::ArchiveRetention,
+        Self::ArchiveTransfer,
+        Self::ArchiveSafety,
+        Self::TaskWindow,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::QueryJournal => "QueryJournal",
+            Self::Route => "Route",
+            Self::Anchor => "Anchor",
+            Self::OwnerIndex => "OwnerIndex",
+            Self::Receipt => "Receipt",
+            Self::Clock => "Clock",
+            Self::ReceiptBudget => "ReceiptBudget",
+            Self::Worker => "Worker",
+            Self::Watch => "Watch",
+            Self::SnapshotInstallGrant => "SnapshotInstallGrant",
+            Self::SnapshotArchiveAdminRole => "SnapshotArchiveAdminRole",
+            Self::Coordinator => "Coordinator",
+            Self::Directory => "Directory",
+            Self::SourceAuthority => "SourceAuthority",
+            Self::SourceScope => "SourceScope",
+            Self::ExecutionOwner => "ExecutionOwner",
+            Self::RootBackup => "RootBackup",
+            Self::ArchiveRoot => "ArchiveRoot",
+            Self::ArchiveRetention => "ArchiveRetention",
+            Self::ArchiveTransfer => "ArchiveTransfer",
+            Self::ArchiveSafety => "ArchiveSafety",
+            Self::TaskWindow => "TaskWindow",
+        }
+    }
+}
+
+/// Storage/cross-check class for one snapshot relative record. Sub-variants
+/// that have different accounting behavior (journal primary vs provider,
+/// worker budget vs member, directory history vs recovery floor, etc.) are
+/// separate classes so consumers never re-classify a record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotRecordClass {
+    QueryJournalDedicated,
+    QueryJournalMetadata,
+    Route,
+    Anchor,
+    OwnerIndex,
+    Receipt,
+    Clock,
+    ReceiptBudget,
+    WorkerBudget,
+    WorkerRegistration,
+    WorkerLease,
+    WorkerRetired,
+    WatchEvent,
+    WatchWatermark,
+    SnapshotInstallGrant,
+    SnapshotArchiveAdminRole,
+    Coordinator,
+    DirectoryQualified,
+    DirectoryGenesisHistory,
+    DirectoryRecoveryFloor,
+    DirectoryOther,
+    SourceAuthorityBudget,
+    SourceAuthorityRecord,
+    SourceScopePolicy,
+    SourceScopeRecord,
+    ExecutionOwned,
+    ExecutionBudget,
+    RootBackup,
+    ArchiveRoot,
+    ArchiveRetention,
+    ArchiveTransfer,
+    ArchiveSafety,
+    TaskWindow,
+}
+
+/// How the generic future-record reservation bounds one row's value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotFutureBound {
+    Actual,
+    GenesisHistory,
+    GroupRecoveryFloor,
+    JournalProviderPolicy,
+    RootBackup,
+    ArchiveRoot,
+    ArchiveRetention,
+    ArchiveTransfer,
+    ArchiveSafety,
+    WatchWatermark,
+}
+
+/// Specialized accounting action performed by the generation scan.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotScanRole {
+    None,
+    Anchor,
+    QueryJournal,
+    SourceAuthority,
+    SourceScope,
+    ReceiptBudget,
+    Receipt,
+    WorkerRegistration,
+    WorkerLease,
+    WorkerRetired,
+    SnapshotInstallGrant,
+    WatchEvent,
+    WatchWatermark,
+}
+
+/// Full-generation cross-record closure required for one record class.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotCrossCheck {
+    None,
+    RouteArchive,
+    SnapshotArchiveAdminRole,
+    SnapshotInstallGrant,
+    Anchor,
+    OwnerIndex,
+    Worker,
+}
+
+/// Boundary validation performed while decoding a record against a manifest.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotTypedCheck {
+    None,
+    Watch,
+    SnapshotInstallGrant,
+    DirectoryGenesisHistory,
+    SnapshotArchiveAdminRole,
+    Route,
+}
+
+/// Feature requirement represented by the single snapshot accounting table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotFeatureRequirement {
+    None,
+    QueryJournal,
+    ManagedSource,
+    ExecutionOwner,
+    ExecutionOwnerBudget,
+    TaskWindow,
+    SnapshotInstallGrant,
+    Coordinator,
+    RootDirectory,
+    DirectoryRecoveryFloor,
+    WatchRecord,
+    WorkerRegistry,
+    ReceiptRecord,
+    Archive,
+    ArchiveTransfer,
+    RenewOwned,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SnapshotRecordPolicy {
+    pub class: SnapshotRecordClass,
+    pub variant: RelativeValueVariant,
+    pub execution_owned: bool,
+    pub source_owned: bool,
+    pub generic_future_excluded: bool,
+    pub future_bound: SnapshotFutureBound,
+    pub scan_role: SnapshotScanRole,
+    pub cross_check: SnapshotCrossCheck,
+    pub typed_check: SnapshotTypedCheck,
+    pub feature_requirement: SnapshotFeatureRequirement,
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn snapshot_policy(
+    class: SnapshotRecordClass,
+    variant: RelativeValueVariant,
+    execution_owned: bool,
+    source_owned: bool,
+    generic_future_excluded: bool,
+    future_bound: SnapshotFutureBound,
+    scan_role: SnapshotScanRole,
+    cross_check: SnapshotCrossCheck,
+    typed_check: SnapshotTypedCheck,
+    feature_requirement: SnapshotFeatureRequirement,
+) -> SnapshotRecordPolicy {
+    SnapshotRecordPolicy {
+        class,
+        variant,
+        execution_owned,
+        source_owned,
+        generic_future_excluded,
+        future_bound,
+        scan_role,
+        cross_check,
+        typed_check,
+        feature_requirement,
+    }
+}
+
+/// Single declarative registration for every `RelativeValue` snapshot class.
+/// The array order must match `SnapshotRecordClass` discriminants; the table
+/// test verifies coverage and ordering.
+pub const SNAPSHOT_RECORD_POLICIES: &[SnapshotRecordPolicy] = &[
+    snapshot_policy(
+        SnapshotRecordClass::QueryJournalDedicated,
+        RelativeValueVariant::QueryJournal,
+        false,
+        false,
+        true,
+        SnapshotFutureBound::JournalProviderPolicy,
+        SnapshotScanRole::QueryJournal,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::QueryJournal,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::QueryJournalMetadata,
+        RelativeValueVariant::QueryJournal,
+        false,
+        false,
+        false,
+        SnapshotFutureBound::JournalProviderPolicy,
+        SnapshotScanRole::QueryJournal,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::QueryJournal,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::Route,
+        RelativeValueVariant::Route,
+        false,
+        false,
+        false,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::None,
+        SnapshotCrossCheck::RouteArchive,
+        SnapshotTypedCheck::Route,
+        SnapshotFeatureRequirement::None,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::Anchor,
+        RelativeValueVariant::Anchor,
+        true,
+        false,
+        false,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::Anchor,
+        SnapshotCrossCheck::Anchor,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::RenewOwned,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::OwnerIndex,
+        RelativeValueVariant::OwnerIndex,
+        true,
+        false,
+        false,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::None,
+        SnapshotCrossCheck::OwnerIndex,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::RenewOwned,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::Receipt,
+        RelativeValueVariant::Receipt,
+        false,
+        false,
+        true,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::Receipt,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::ReceiptRecord,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::Clock,
+        RelativeValueVariant::Clock,
+        false,
+        false,
+        false,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::None,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::None,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::ReceiptBudget,
+        RelativeValueVariant::ReceiptBudget,
+        false,
+        false,
+        false,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::ReceiptBudget,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::None,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::WorkerBudget,
+        RelativeValueVariant::Worker,
+        false,
+        false,
+        false,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::None,
+        SnapshotCrossCheck::Worker,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::WorkerRegistry,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::WorkerRegistration,
+        RelativeValueVariant::Worker,
+        false,
+        false,
+        true,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::WorkerRegistration,
+        SnapshotCrossCheck::Worker,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::WorkerRegistry,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::WorkerLease,
+        RelativeValueVariant::Worker,
+        false,
+        false,
+        true,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::WorkerLease,
+        SnapshotCrossCheck::Worker,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::WorkerRegistry,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::WorkerRetired,
+        RelativeValueVariant::Worker,
+        false,
+        false,
+        true,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::WorkerRetired,
+        SnapshotCrossCheck::Worker,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::WorkerRegistry,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::WatchEvent,
+        RelativeValueVariant::Watch,
+        false,
+        false,
+        true,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::WatchEvent,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::Watch,
+        SnapshotFeatureRequirement::WatchRecord,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::WatchWatermark,
+        RelativeValueVariant::Watch,
+        false,
+        false,
+        false,
+        SnapshotFutureBound::WatchWatermark,
+        SnapshotScanRole::WatchWatermark,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::Watch,
+        SnapshotFeatureRequirement::WatchRecord,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::SnapshotInstallGrant,
+        RelativeValueVariant::SnapshotInstallGrant,
+        false,
+        false,
+        true,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::SnapshotInstallGrant,
+        SnapshotCrossCheck::SnapshotInstallGrant,
+        SnapshotTypedCheck::SnapshotInstallGrant,
+        SnapshotFeatureRequirement::SnapshotInstallGrant,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::SnapshotArchiveAdminRole,
+        RelativeValueVariant::SnapshotArchiveAdminRole,
+        false,
+        false,
+        true,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::None,
+        SnapshotCrossCheck::SnapshotArchiveAdminRole,
+        SnapshotTypedCheck::SnapshotArchiveAdminRole,
+        SnapshotFeatureRequirement::SnapshotInstallGrant,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::Coordinator,
+        RelativeValueVariant::Coordinator,
+        false,
+        false,
+        false,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::None,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::Coordinator,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::DirectoryQualified,
+        RelativeValueVariant::Directory,
+        false,
+        false,
+        true,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::None,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::RootDirectory,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::DirectoryGenesisHistory,
+        RelativeValueVariant::Directory,
+        false,
+        false,
+        false,
+        SnapshotFutureBound::GenesisHistory,
+        SnapshotScanRole::None,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::DirectoryGenesisHistory,
+        SnapshotFeatureRequirement::RootDirectory,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::DirectoryRecoveryFloor,
+        RelativeValueVariant::Directory,
+        false,
+        false,
+        false,
+        SnapshotFutureBound::GroupRecoveryFloor,
+        SnapshotScanRole::None,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::DirectoryRecoveryFloor,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::DirectoryOther,
+        RelativeValueVariant::Directory,
+        false,
+        false,
+        false,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::None,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::RootDirectory,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::SourceAuthorityBudget,
+        RelativeValueVariant::SourceAuthority,
+        false,
+        false,
+        false,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::SourceAuthority,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::ManagedSource,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::SourceAuthorityRecord,
+        RelativeValueVariant::SourceAuthority,
+        false,
+        true,
+        false,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::SourceAuthority,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::ManagedSource,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::SourceScopePolicy,
+        RelativeValueVariant::SourceScope,
+        false,
+        false,
+        false,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::SourceScope,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::ManagedSource,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::SourceScopeRecord,
+        RelativeValueVariant::SourceScope,
+        false,
+        true,
+        false,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::SourceScope,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::ManagedSource,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::ExecutionOwned,
+        RelativeValueVariant::ExecutionOwner,
+        true,
+        false,
+        false,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::None,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::ExecutionOwner,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::ExecutionBudget,
+        RelativeValueVariant::ExecutionOwner,
+        false,
+        false,
+        false,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::None,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::ExecutionOwnerBudget,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::RootBackup,
+        RelativeValueVariant::RootBackup,
+        false,
+        false,
+        false,
+        SnapshotFutureBound::RootBackup,
+        SnapshotScanRole::None,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::SnapshotInstallGrant,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::ArchiveRoot,
+        RelativeValueVariant::ArchiveRoot,
+        false,
+        false,
+        false,
+        SnapshotFutureBound::ArchiveRoot,
+        SnapshotScanRole::None,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::Archive,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::ArchiveRetention,
+        RelativeValueVariant::ArchiveRetention,
+        false,
+        false,
+        false,
+        SnapshotFutureBound::ArchiveRetention,
+        SnapshotScanRole::None,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::Archive,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::ArchiveTransfer,
+        RelativeValueVariant::ArchiveTransfer,
+        false,
+        false,
+        false,
+        SnapshotFutureBound::ArchiveTransfer,
+        SnapshotScanRole::None,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::ArchiveTransfer,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::ArchiveSafety,
+        RelativeValueVariant::ArchiveSafety,
+        false,
+        false,
+        false,
+        SnapshotFutureBound::ArchiveSafety,
+        SnapshotScanRole::None,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::Archive,
+    ),
+    snapshot_policy(
+        SnapshotRecordClass::TaskWindow,
+        RelativeValueVariant::TaskWindow,
+        true,
+        false,
+        false,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::None,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::TaskWindow,
+    ),
+];
+
+impl SnapshotRecordClass {
+    pub const ALL: [Self; 33] = [
+        Self::QueryJournalDedicated,
+        Self::QueryJournalMetadata,
+        Self::Route,
+        Self::Anchor,
+        Self::OwnerIndex,
+        Self::Receipt,
+        Self::Clock,
+        Self::ReceiptBudget,
+        Self::WorkerBudget,
+        Self::WorkerRegistration,
+        Self::WorkerLease,
+        Self::WorkerRetired,
+        Self::WatchEvent,
+        Self::WatchWatermark,
+        Self::SnapshotInstallGrant,
+        Self::SnapshotArchiveAdminRole,
+        Self::Coordinator,
+        Self::DirectoryQualified,
+        Self::DirectoryGenesisHistory,
+        Self::DirectoryRecoveryFloor,
+        Self::DirectoryOther,
+        Self::SourceAuthorityBudget,
+        Self::SourceAuthorityRecord,
+        Self::SourceScopePolicy,
+        Self::SourceScopeRecord,
+        Self::ExecutionOwned,
+        Self::ExecutionBudget,
+        Self::RootBackup,
+        Self::ArchiveRoot,
+        Self::ArchiveRetention,
+        Self::ArchiveTransfer,
+        Self::ArchiveSafety,
+        Self::TaskWindow,
+    ];
+
+    pub fn policy(self) -> &'static SnapshotRecordPolicy {
+        &SNAPSHOT_RECORD_POLICIES[self as usize]
+    }
+}
+
+impl SnapshotRecordPolicy {
+    pub fn required_features(&self, value: &RelativeValue) -> Result<u64, CodecError> {
+        use crate::command::FEATURE_RENEW_OWNED;
+        use SnapshotFeatureRequirement::{
+            Archive, ArchiveTransfer, Coordinator, DirectoryRecoveryFloor, ExecutionOwner,
+            ExecutionOwnerBudget, ManagedSource, None, QueryJournal, ReceiptRecord, RenewOwned,
+            RootDirectory, SnapshotInstallGrant, TaskWindow, WatchRecord, WorkerRegistry,
+        };
+        Ok(match self.feature_requirement {
+            None => 0,
+            QueryJournal => crate::journal::acceptance::FEATURE_QUERY_JOURNAL,
+            ManagedSource => crate::managed::format::MANAGED_SOURCE_FEATURES,
+            ExecutionOwner => match value {
+                RelativeValue::ExecutionOwner(r) => {
+                    if matches!(
+                        r.value,
+                        crate::execution::owner::ExecutionRelativeValue::Budget(_)
+                    ) {
+                        return Err(CodecError::Inconsistent);
+                    }
+                    crate::execution::owner::EXECUTION_OWNER_FEATURE
+                }
+                _ => return Err(CodecError::Inconsistent),
+            },
+            ExecutionOwnerBudget => match value {
+                RelativeValue::ExecutionOwner(r) => match &r.value {
+                    crate::execution::owner::ExecutionRelativeValue::Budget(b) => {
+                        crate::execution::owner::EXECUTION_OWNER_FEATURE
+                            | crate::journal::acceptance::FEATURE_QUERY_JOURNAL
+                            | if b.uses_task_window() {
+                                crate::task::window::FEATURE_TASK_WINDOW
+                            } else {
+                                0
+                            }
+                    }
+                    _ => return Err(CodecError::Inconsistent),
+                },
+                _ => return Err(CodecError::Inconsistent),
+            },
+            TaskWindow => crate::task::window::TASK_WINDOW_FEATURES,
+            SnapshotInstallGrant => crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT,
+            Coordinator => crate::coordinator::FEATURE_COORDINATOR,
+            RootDirectory => crate::root::directory::FEATURE_ROOT_DIRECTORY,
+            DirectoryRecoveryFloor => {
+                crate::root::directory::FEATURE_ROOT_DIRECTORY
+                    | crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT
+            }
+            WatchRecord => match value {
+                RelativeValue::Watch(r) => r.required_features,
+                _ => return Err(CodecError::Inconsistent),
+            },
+            WorkerRegistry => crate::worker::FEATURE_WORKER_REGISTRY,
+            ReceiptRecord => match value {
+                RelativeValue::Receipt(r) => r.required_features(),
+                _ => return Err(CodecError::Inconsistent),
+            },
+            Archive => crate::receipt::archive::retention::FEATURE_ARCHIVE,
+            ArchiveTransfer => match value {
+                RelativeValue::ArchiveTransfer(v) => v.required_features(),
+                _ => return Err(CodecError::Inconsistent),
+            },
+            RenewOwned => FEATURE_RENEW_OWNED,
+        })
+    }
+
+    pub fn future_value_bound(
+        &self,
+        value: &RelativeValue,
+        actual_bytes: usize,
+        supported_features: u64,
+    ) -> Result<usize, CodecError> {
+        use crate::storage::max_encoded_envelope_bytes;
+        match self.future_bound {
+            SnapshotFutureBound::Actual => Ok(actual_bytes),
+            SnapshotFutureBound::GenesisHistory => match value {
+                RelativeValue::Directory(d) => match &d.value {
+                    crate::root::directory::DirectoryRelativeValue::GenesisHistory(h) => {
+                        h.max_encoded_bytes()
+                    }
+                    _ => Err(CodecError::Inconsistent),
+                },
+                _ => Err(CodecError::Inconsistent),
+            },
+            SnapshotFutureBound::GroupRecoveryFloor => {
+                crate::group::floor::GroupRecoveryFloor::max_encoded_bytes()
+            }
+            SnapshotFutureBound::JournalProviderPolicy => max_encoded_envelope_bytes(
+                crate::journal::provider::MAX_JOURNAL_PROVIDER_POLICY_BYTES,
+            ),
+            SnapshotFutureBound::RootBackup => crate::receipt::archive::backup::max_encoded_bytes(),
+            SnapshotFutureBound::ArchiveRoot => {
+                max_encoded_envelope_bytes(crate::object::MAX_ROOT_REF_BYTES + 256)
+            }
+            SnapshotFutureBound::ArchiveRetention => max_encoded_envelope_bytes(512),
+            SnapshotFutureBound::ArchiveTransfer => max_encoded_envelope_bytes(64 * 1024),
+            SnapshotFutureBound::ArchiveSafety => max_encoded_envelope_bytes(
+                if supported_features & crate::root::directory::FEATURE_ROOT_DIRECTORY != 0 {
+                    crate::receipt::archive::safety::MAX_BARRIER_BYTES
+                } else {
+                    32 * 1024
+                },
+            ),
+            SnapshotFutureBound::WatchWatermark => max_encoded_envelope_bytes(128),
+        }
+    }
+}
+
+impl RelativeValue {
+    /// Exhaustive classification into the single snapshot accounting table.
+    pub fn snapshot_class(&self) -> SnapshotRecordClass {
+        use crate::execution::owner::ExecutionRelativeValue;
+        use crate::journal::acceptance::JournalRelativeValue;
+        use crate::root::directory::DirectoryRelativeValue;
+        use crate::source::policy::SourceScopeRelativeValue;
+        use crate::source::publication::SourceRelativeValue;
+        use crate::watch::WatchRelativeValue;
+        use crate::worker::WorkerRelativeValue;
+        use SnapshotRecordClass as C;
+        match self {
+            Self::QueryJournal(r) => match &r.value {
+                JournalRelativeValue::Primary(_) | JournalRelativeValue::Idempotency(_) => {
+                    C::QueryJournalDedicated
+                }
+                JournalRelativeValue::Provider(_) => C::QueryJournalMetadata,
+            },
+            Self::Route { .. } => C::Route,
+            Self::Anchor(_) => C::Anchor,
+            Self::OwnerIndex { .. } => C::OwnerIndex,
+            Self::Receipt(_) => C::Receipt,
+            Self::Clock(_) => C::Clock,
+            Self::ReceiptBudget(_) => C::ReceiptBudget,
+            Self::Worker(r) => match &r.value {
+                WorkerRelativeValue::Budget(_) => C::WorkerBudget,
+                WorkerRelativeValue::Registration(_) => C::WorkerRegistration,
+                WorkerRelativeValue::Lease(_) => C::WorkerLease,
+                WorkerRelativeValue::Retired(_) => C::WorkerRetired,
+            },
+            Self::Watch(r) => match &r.value {
+                WatchRelativeValue::Event(_) => C::WatchEvent,
+                WatchRelativeValue::Watermark(_) => C::WatchWatermark,
+            },
+            Self::SnapshotInstallGrant(_) => C::SnapshotInstallGrant,
+            Self::SnapshotArchiveAdminRole(_) => C::SnapshotArchiveAdminRole,
+            Self::Coordinator(_) => C::Coordinator,
+            Self::Directory(r) => match &r.value {
+                DirectoryRelativeValue::ScopeRecoveryQualified(_) => C::DirectoryQualified,
+                DirectoryRelativeValue::GenesisHistory(_) => C::DirectoryGenesisHistory,
+                DirectoryRelativeValue::GroupRecoveryFloor(_) => C::DirectoryRecoveryFloor,
+                _ => C::DirectoryOther,
+            },
+            Self::SourceAuthority(r) => match &r.value {
+                SourceRelativeValue::Budget(_) => C::SourceAuthorityBudget,
+                _ => C::SourceAuthorityRecord,
+            },
+            Self::SourceScope(r) => match &r.value {
+                SourceScopeRelativeValue::Policy(_) => C::SourceScopePolicy,
+                _ => C::SourceScopeRecord,
+            },
+            Self::ExecutionOwner(r) => match &r.value {
+                ExecutionRelativeValue::Budget(_) => C::ExecutionBudget,
+                _ => C::ExecutionOwned,
+            },
+            Self::RootBackup(_) => C::RootBackup,
+            Self::ArchiveRoot(_) => C::ArchiveRoot,
+            Self::ArchiveRetention(_) => C::ArchiveRetention,
+            Self::ArchiveTransfer(_) => C::ArchiveTransfer,
+            Self::ArchiveSafety(_) => C::ArchiveSafety,
+            Self::TaskWindow(_) => C::TaskWindow,
+        }
+    }
+
+    pub fn snapshot_policy(&self) -> &'static SnapshotRecordPolicy {
+        self.snapshot_class().policy()
+    }
+
+    pub fn snapshot_required_features(&self) -> Result<u64, CodecError> {
+        self.snapshot_policy().required_features(self)
+    }
+}
+
+pub fn snapshot_record_policy(value: &RelativeValue) -> &'static SnapshotRecordPolicy {
+    value.snapshot_policy()
+}
+
 pub fn validate_relative_record(
     auxiliary: bool,
     k: &[u8],
@@ -761,116 +1666,136 @@ pub fn validate_relative_record(
 ) -> Result<ValidatedRelativeRecord, CodecError> {
     if matches!(k.first(), Some(58..=60)) {
         let record = crate::journal::acceptance::validate_relative_record(auxiliary, k, value)?;
+        let revision = record.revision;
+        let value = RelativeValue::QueryJournal(record);
+        let required_features = value.snapshot_required_features()?;
         return Ok(ValidatedRelativeRecord {
             scope_id: crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec(),
-            revision: record.revision,
-            required_features: crate::journal::acceptance::FEATURE_QUERY_JOURNAL,
-            value: RelativeValue::QueryJournal(record),
+            revision,
+            required_features,
+            value,
         });
     }
     if matches!(k.first(), Some(30..=33 | 35..=38 | 41)) {
         let record =
             crate::source::publication::validate_source_relative_record(auxiliary, k, value)?;
+        let scope_id = record.scope_id.clone();
+        let revision = record.revision;
+        let value = RelativeValue::SourceAuthority(record);
+        let required_features = value.snapshot_required_features()?;
         return Ok(ValidatedRelativeRecord {
-            scope_id: record.scope_id.clone(),
-            revision: record.revision,
-            required_features: crate::managed::format::MANAGED_SOURCE_FEATURES,
-            value: RelativeValue::SourceAuthority(record),
+            scope_id,
+            revision,
+            required_features,
+            value,
         });
     }
     if k.first() == Some(&51) {
         let record =
             crate::source::policy::validate_source_scope_relative_record(auxiliary, k, value)?;
+        let revision = record.revision;
+        let value = RelativeValue::SourceScope(record);
+        let required_features = value.snapshot_required_features()?;
         return Ok(ValidatedRelativeRecord {
             scope_id: crate::root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),
-            revision: record.revision,
-            required_features: crate::managed::format::MANAGED_SOURCE_FEATURES,
-            value: RelativeValue::SourceScope(record),
+            revision,
+            required_features,
+            value,
         });
     }
     if matches!(k.first(), Some(45..=49 | 53)) {
         let record = crate::execution::owner::validate_relative_record(auxiliary, k, value)?;
-        let features = crate::execution::owner::EXECUTION_OWNER_FEATURE
-            | match &record.value {
-                crate::execution::owner::ExecutionRelativeValue::Budget(b) => {
-                    crate::journal::acceptance::FEATURE_QUERY_JOURNAL
-                        | if b.uses_task_window() {
-                            crate::task::window::FEATURE_TASK_WINDOW
-                        } else {
-                            0
-                        }
-                }
-                _ => 0,
-            };
+        let scope_id = record.scope_id.clone();
+        let revision = record.revision;
+        let value = RelativeValue::ExecutionOwner(record);
+        let required_features = value.snapshot_required_features()?;
         return Ok(ValidatedRelativeRecord {
-            scope_id: record.scope_id.clone(),
-            revision: record.revision,
-            required_features: features,
-            value: RelativeValue::ExecutionOwner(record),
+            scope_id,
+            revision,
+            required_features,
+            value,
         });
     }
     if matches!(k.first(), Some(61..=62)) {
         let record = crate::task::window::validate_relative_record(auxiliary, k, value)?;
+        let scope_id = record.scope_id.clone();
+        let revision = record.revision;
+        let value = RelativeValue::TaskWindow(record);
+        let required_features = value.snapshot_required_features()?;
         return Ok(ValidatedRelativeRecord {
-            scope_id: record.scope_id.clone(),
-            revision: record.revision,
-            required_features: crate::task::window::TASK_WINDOW_FEATURES,
-            value: RelativeValue::TaskWindow(record),
+            scope_id,
+            revision,
+            required_features,
+            value,
         });
     }
     if k.first() == Some(&43) {
-        let (revision, value) =
+        let (revision, backup) =
             crate::receipt::archive::backup::validate_relative(auxiliary, k, value)?;
+        let value = RelativeValue::RootBackup(backup);
+        let required_features = value.snapshot_required_features()?;
         return Ok(ValidatedRelativeRecord {
             scope_id: crate::root::directory::ROOT_DIRECTORY_SCOPE.to_vec(),
             revision,
-            required_features: crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT,
-            value: RelativeValue::RootBackup(value),
+            required_features,
+            value,
         });
     }
     if matches!(k.first(), Some(17..=20)) {
         let record = crate::coordinator::validate_coordinator_relative_record(auxiliary, k, value)?;
+        let scope_id = record.scope_id.clone();
+        let revision = record.revision;
+        let value = RelativeValue::Coordinator(record);
+        let required_features = value.snapshot_required_features()?;
         return Ok(ValidatedRelativeRecord {
-            scope_id: record.scope_id.clone(),
-            revision: record.revision,
-            required_features: crate::coordinator::FEATURE_COORDINATOR,
-            value: RelativeValue::Coordinator(record),
+            scope_id,
+            revision,
+            required_features,
+            value,
         });
     }
     if k.first() == Some(&29) {
         let v = crate::snapshot::role::validate_relative(auxiliary, k, value)?;
+        let scope_id = v
+            .current
+            .as_ref()
+            .or(v.pending.as_ref())
+            .or(v.ordinary.as_ref())
+            .ok_or(CodecError::Inconsistent)?
+            .record
+            .route
+            .scope_id
+            .clone();
+        let revision = v.revision.index;
+        let value = RelativeValue::SnapshotArchiveAdminRole(v);
+        let required_features = value.snapshot_required_features()?;
         return Ok(ValidatedRelativeRecord {
-            scope_id: v
-                .current
-                .as_ref()
-                .or(v.pending.as_ref())
-                .or(v.ordinary.as_ref())
-                .ok_or(CodecError::Inconsistent)?
-                .record
-                .route
-                .scope_id
-                .clone(),
-            revision: v.revision.index,
-            required_features: crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT,
-            value: RelativeValue::SnapshotArchiveAdminRole(v),
+            scope_id,
+            revision,
+            required_features,
+            value,
         });
     }
     if k.first() == Some(&27) {
         let v = crate::snapshot::grant::validate_relative(auxiliary, k, value)?;
+        let scope_id = v
+            .current
+            .as_ref()
+            .or(v.pending.as_ref())
+            .or(v.ordinary.as_ref())
+            .ok_or(CodecError::Inconsistent)?
+            .record
+            .route
+            .scope_id
+            .clone();
+        let revision = v.revision.index;
+        let value = RelativeValue::SnapshotInstallGrant(v);
+        let required_features = value.snapshot_required_features()?;
         return Ok(ValidatedRelativeRecord {
-            scope_id: v
-                .current
-                .as_ref()
-                .or(v.pending.as_ref())
-                .or(v.ordinary.as_ref())
-                .ok_or(CodecError::Inconsistent)?
-                .record
-                .route
-                .scope_id
-                .clone(),
-            revision: v.revision.index,
-            required_features: crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT,
-            value: RelativeValue::SnapshotInstallGrant(v),
+            scope_id,
+            revision,
+            required_features,
+            value,
         });
     }
     if matches!(
@@ -879,37 +1804,41 @@ pub fn validate_relative_record(
     ) {
         let record =
             crate::root::directory::validate_directory_relative_record(auxiliary, k, value)?;
+        let scope_id = record.scope_id.clone();
+        let revision = record.revision;
+        let value = RelativeValue::Directory(record);
+        let required_features = value.snapshot_required_features()?;
         return Ok(ValidatedRelativeRecord {
-            scope_id: record.scope_id.clone(),
-            revision: record.revision,
-            required_features: crate::root::directory::FEATURE_ROOT_DIRECTORY
-                | if matches!(
-                    &record.value,
-                    crate::root::directory::DirectoryRelativeValue::GroupRecoveryFloor(_)
-                ) {
-                    crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT
-                } else {
-                    0
-                },
-            value: RelativeValue::Directory(record),
+            scope_id,
+            revision,
+            required_features,
+            value,
         });
     }
     if matches!(k.first(), Some(21..=22)) {
         let record = crate::watch::validate_watch_relative_record(auxiliary, k, value)?;
+        let scope_id = record.scope_id.clone();
+        let revision = record.revision;
+        let value = RelativeValue::Watch(record);
+        let required_features = value.snapshot_required_features()?;
         return Ok(ValidatedRelativeRecord {
-            scope_id: record.scope_id.clone(),
-            revision: record.revision,
-            required_features: record.required_features,
-            value: RelativeValue::Watch(record),
+            scope_id,
+            revision,
+            required_features,
+            value,
         });
     }
     if matches!(k.first(), Some(7..=10)) {
         let record = crate::worker::validate_worker_relative_record(auxiliary, k, value)?;
+        let scope_id = record.scope_id.clone();
+        let revision = record.revision;
+        let value = RelativeValue::Worker(record);
+        let required_features = value.snapshot_required_features()?;
         return Ok(ValidatedRelativeRecord {
-            scope_id: record.scope_id.clone(),
-            revision: record.revision,
-            required_features: crate::worker::FEATURE_WORKER_REGISTRY,
-            value: RelativeValue::Worker(record),
+            scope_id,
+            revision,
+            required_features,
+            value,
         });
     }
     let mut c = Cursor::new(k);
@@ -1044,22 +1973,11 @@ pub fn validate_relative_record(
     if canonical.get(9..) != Some(k) {
         return Err(CodecError::NonCanonical);
     }
+    let required_features = value.snapshot_required_features()?;
     Ok(ValidatedRelativeRecord {
         scope_id: scope,
         revision,
-        required_features: match &value {
-            RelativeValue::Route { .. }
-            | RelativeValue::Clock(_)
-            | RelativeValue::ReceiptBudget(_) => 0,
-            RelativeValue::Receipt(r) => r.required_features(),
-            RelativeValue::ArchiveTransfer(v) => v.required_features(),
-            RelativeValue::ArchiveRoot(_)
-            | RelativeValue::ArchiveRetention(_)
-            | RelativeValue::ArchiveSafety(_) => {
-                crate::receipt::archive::retention::FEATURE_ARCHIVE
-            }
-            _ => FEATURE_RENEW_OWNED,
-        },
+        required_features,
         value,
     })
 }
@@ -1076,6 +1994,71 @@ pub use renewal_fixture::{
 mod tests {
     use super::*;
     use crate::command::{RenewOwnedCommand, RenewalRejection, TypedResponse};
+    #[test]
+    fn snapshot_policy_table_covers_every_relative_value_variant() {
+        use std::collections::BTreeSet;
+        assert_eq!(
+            SnapshotRecordClass::ALL.len(),
+            SNAPSHOT_RECORD_POLICIES.len()
+        );
+        for (i, class) in SnapshotRecordClass::ALL.iter().copied().enumerate() {
+            assert_eq!(
+                class as usize, i,
+                "class/table order differs for {:?}",
+                class
+            );
+            let policy = class.policy();
+            assert_eq!(policy.class, class);
+            assert!(RelativeValueVariant::ALL.contains(&policy.variant));
+        }
+        let mut covered = BTreeSet::new();
+        let mut classes = BTreeSet::new();
+        for policy in SNAPSHOT_RECORD_POLICIES {
+            assert!(
+                classes.insert(policy.class as usize),
+                "duplicate policy class {:?}",
+                policy.class
+            );
+            covered.insert(policy.variant.name());
+            if policy.execution_owned {
+                assert!(matches!(
+                    policy.variant,
+                    RelativeValueVariant::Anchor
+                        | RelativeValueVariant::OwnerIndex
+                        | RelativeValueVariant::ExecutionOwner
+                        | RelativeValueVariant::TaskWindow
+                ));
+            }
+            if policy.source_owned {
+                assert!(matches!(
+                    policy.variant,
+                    RelativeValueVariant::SourceAuthority | RelativeValueVariant::SourceScope
+                ));
+            }
+            match policy.cross_check {
+                SnapshotCrossCheck::RouteArchive => {
+                    assert_eq!(policy.typed_check, SnapshotTypedCheck::Route)
+                }
+                SnapshotCrossCheck::SnapshotInstallGrant => {
+                    assert_eq!(policy.typed_check, SnapshotTypedCheck::SnapshotInstallGrant)
+                }
+                SnapshotCrossCheck::SnapshotArchiveAdminRole => assert_eq!(
+                    policy.typed_check,
+                    SnapshotTypedCheck::SnapshotArchiveAdminRole
+                ),
+                _ => {}
+            }
+        }
+        assert_eq!(classes.len(), SnapshotRecordClass::ALL.len());
+        assert_eq!(covered.len(), RelativeValueVariant::ALL.len());
+        for variant in RelativeValueVariant::ALL {
+            assert!(
+                covered.contains(variant.name()),
+                "missing snapshot policy for {:?}",
+                variant
+            );
+        }
+    }
     #[test]
     fn framed_receipt_range_carries_across_a_maximal_scope_suffix() {
         let scope = [1, 255, 255];
@@ -1182,6 +2165,55 @@ mod tests {
             reserved_bytes: 0,
         }
     }
+    #[test]
+    fn exact_receipt_limits_distinguish_capacity_from_invalid_content() {
+        use crate::root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE as SCOPE;
+        use crate::source::{
+            publication::{SourceAuthorityReceipt, SourceOutcome},
+            session::{SqlProperties, SqlProperty},
+        };
+        let receipt = OperationReceipt::SourceAuthority(SourceAuthorityReceipt {
+            operation_id: vec![1; 32],
+            intent_sha256: [2; 32],
+            applied_revision: 2,
+            absolute_deadline: instant(12),
+            outcome: SourceOutcome::SqlSession {
+                session_id: [3; 16],
+                revision: 0,
+                expires_at: instant(1000),
+                properties: SqlProperties(vec![SqlProperty::Catalog("a".repeat(200))]),
+                closed: false,
+            },
+        });
+        let encoded = receipt.encode(32768).unwrap();
+        let overhead = crate::storage::max_encoded_envelope_bytes(0).unwrap();
+        let exact = ReceiptBudget {
+            max_receipt_payload: u32::try_from(encoded.len() - overhead).unwrap(),
+            max_bytes: operation_receipt_storage_bytes(SCOPE, &receipt, 32768).unwrap(),
+            ..budget()
+        };
+        let (used, bytes) = exact.admit_receipt(SCOPE, &receipt).unwrap().unwrap();
+        assert_eq!(bytes, encoded);
+        assert_eq!(used.used_bytes, exact.max_bytes);
+        assert_eq!(used.used_count, 1);
+        let short = ReceiptBudget {
+            max_receipt_payload: exact.max_receipt_payload - 1,
+            ..exact
+        };
+        assert!(short.prepare_receipt(SCOPE, &receipt).unwrap().is_none());
+        assert!(used.admit_receipt(SCOPE, &receipt).unwrap().is_none());
+        assert!(short.admit_receipt(b"foreign", &receipt).is_err());
+        let mut damaged = receipt;
+        let OperationReceipt::SourceAuthority(r) = &mut damaged else {
+            unreachable!()
+        };
+        r.applied_revision = 0;
+        assert_eq!(
+            short.admit_receipt(SCOPE, &damaged),
+            Err(CodecError::Bounds)
+        );
+    }
+
     #[test]
     fn mandatory_journal_receipts_survive_exact_ordinary_capacity() {
         let b = ReceiptBudget {

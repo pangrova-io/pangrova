@@ -35,7 +35,7 @@ final class CurrentAnchorReplyCodec {
     static final int MAX_WIRE_BYTES = 16_384;
 
     static ReadCurrentExecutionAnchorResponse parseCanonical(byte[] wire) {
-        return MetaWireCodec.parseCanonical(wire, ReadCurrentExecutionAnchorResponse.parser(), MAX_WIRE_BYTES);
+        return MetaWireCodec.parseBounded(wire, ReadCurrentExecutionAnchorResponse.parser(), MAX_WIRE_BYTES);
     }
 
     static Optional<ExecutionAnchor> decode(

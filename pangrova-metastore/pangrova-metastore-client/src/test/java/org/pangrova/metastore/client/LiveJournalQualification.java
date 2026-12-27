@@ -3,8 +3,8 @@ package org.pangrova.metastore.client;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
-import org.pangrova.protocol.meta.v1.JournalQualifyProviderIntent;
 import org.pangrova.protocol.meta.v1.ProvisionRootScope;
+import org.pangrova.protocol.meta.v1.QueryJournalAction;
 import org.pangrova.protocol.meta.v1.QueryJournalMutationRequest;
 import org.pangrova.protocol.meta.v1.QueryJournalServiceGrpc;
 import org.pangrova.protocol.meta.v1.RootQueryJournalProviderPolicy;
@@ -48,8 +48,9 @@ final class LiveJournalQualification {
         byte[] publicKey = signer.getPublic().getEncoded();
         var created = pending.created();
         var scope = scopeHash(spec);
+        var action = QueryJournalAction.QUERY_JOURNAL_ACTION_QUALIFY_PROVIDER;
         byte[] selection = encode(out -> {
-            out.writeByte(1);
+            out.writeByte(action.getNumber());
             out.write(scope);
             frame(out, envelope(1, created.getIndex(), 0,
                     longs(created.getTerm(), created.getNodeId(), created.getIndex())));
@@ -75,9 +76,10 @@ final class LiveJournalQualification {
             frame(out, ByteString.copyFrom(body));
         }));
         var request = QueryJournalMutationRequest.newBuilder().setRoute(MetaWireCodec.encodeRoute(pending.route()))
-                .setOperationId(operation).setIntentSha256(intent).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
-                .setQualifyProvider(JournalQualifyProviderIntent.newBuilder()
-                        .setCanonicalOriginalBody(ByteString.copyFrom(body))).build();
+                .setOperationId(operation).setIntentSha256(intent)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
+                .setQualifyProvider(IntentEnvelopeCodec.journal(action, ByteString.copyFrom(body))).build();
+        IntentEnvelopeAssertions.assertEnvelope(request.getQualifyProvider(), 1, ByteString.copyFrom(body), intent);
         var channel = LiveTaskWindowRecovery.setupChannel(tls);
         try {
             var result = QueryJournalServiceGrpc.newBlockingStub(channel)

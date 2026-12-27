@@ -26,7 +26,7 @@ final class RootDirectoryReadClient {
     private static final ByteString ROOT_SCOPE = ByteString.copyFromUtf8("system/root-directory/v1");
     private static final int MAX_FRAME = 32 * 1024;
     private static final MethodDescriptor<ResolveScopeRouteRequest, ResolveScopeRouteResponse> RESOLVE =
-            MetaWireCodec.strict(RootDirectoryReadServiceGrpc.getResolveScopeRouteMethod(),
+            MetaWireCodec.boundedResponse(RootDirectoryReadServiceGrpc.getResolveScopeRouteMethod(),
                     ResolveScopeRouteResponse.parser(), MAX_FRAME);
 
     private final Channel channel;

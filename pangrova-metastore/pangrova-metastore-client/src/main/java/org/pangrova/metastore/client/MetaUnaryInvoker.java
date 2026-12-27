@@ -3,6 +3,8 @@ package org.pangrova.metastore.client;
 import com.google.protobuf.Message;
 import io.grpc.CallOptions;
 import io.grpc.Channel;
+import io.grpc.Context;
+import io.grpc.Contexts;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.stub.ClientCalls;
@@ -42,8 +44,21 @@ final class MetaUnaryInvoker {
     /** Validate one response under the caller's already sampled monotonic workflow deadline. */
     static <Q extends Message, S extends Message> S invoke(Channel channel, MethodDescriptor<Q, S> method,
             Q request, MetaCallDeadline workflow, String invalidDescription, Consumer<S> validation) {
-        S response = ClientCalls.blockingUnaryCall(channel, method, CallOptions.DEFAULT.withDeadlineAfter(
-                workflow.remainingNanos(), TimeUnit.NANOSECONDS), request);
+        return invoke(channel, method, request, workflow, () -> {}, invalidDescription, validation);
+    }
+
+    /** Record an uncertain submission only after all local preflight checks have passed. */
+    static <Q extends Message, S extends Message> S invoke(Channel channel, MethodDescriptor<Q, S> method,
+            Q request, MetaCallDeadline workflow, Runnable onDispatch, String invalidDescription,
+            Consumer<S> validation) {
+        var options = CallOptions.DEFAULT.withDeadlineAfter(workflow.remainingNanos(), TimeUnit.NANOSECONDS);
+        if (Thread.currentThread().isInterrupted()) {
+            throw Status.CANCELLED.withDescription("Interrupted before Meta dispatch").asRuntimeException();
+        }
+        var cancellation = Contexts.statusFromCancelled(Context.current());
+        if (cancellation != null) throw cancellation.asRuntimeException();
+        onDispatch.run();
+        S response = ClientCalls.blockingUnaryCall(channel, method, options, request);
         workflow.requireLive();
         return validate(response, workflow, invalidDescription, validation);
     }

@@ -6,8 +6,6 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-[features]
-recovery-test-ledger = ["meta-raft/recovery-test-ledger"]
 
 [dependencies]
 meta-common = { path = "../meta-common" }

@@ -1,6 +1,6 @@
 //! Wire-codec tests for generated Meta v1 messages. The transport accepts
 //! standard protobuf encodings and still enforces the bounded frame contract.
-use super::canonical_codec::{decode_frame, encode_frame, MAX_WIRE_BYTES};
+use super::protobuf::{decode_frame, encode_frame, MAX_WIRE_BYTES};
 use super::*;
 use prost::Message;
 use tonic::{Code, Status};

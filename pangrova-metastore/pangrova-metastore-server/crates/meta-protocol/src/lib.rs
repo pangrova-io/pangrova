@@ -1,11 +1,5 @@
 //! Canonical command, storage and transport contracts.
 mod codec;
-#[cfg(feature = "capability-ingress")]
-pub mod original_v2 {
-    include!(concat!(env!("OUT_DIR"), "/original_v2.rs"));
-}
-#[cfg(feature = "capability-ingress")]
-pub mod capability;
 pub mod command;
 pub mod coordinator;
 #[cfg(feature = "rpc")]

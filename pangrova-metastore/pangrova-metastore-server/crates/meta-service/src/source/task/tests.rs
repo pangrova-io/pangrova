@@ -1,12 +1,8 @@
 use super::{decode_registration, registration_operation_id, wire};
-use meta_protocol::{
-    original_v2::pangrova::protocol::v2::{
-        write_output_binding::Binding, TaskAdmissionSealRequest, TaskAttemptId, TaskRequest,
-        WriteOutputBinding,
-    },
-    source::task::frames::{
-        encode_original_task_request, encode_task_admission_seal, encode_write_output_binding,
-    },
+use meta_protocol::source::task::frames::{
+    encode_original_task_request, encode_task_admission_seal, encode_write_output_binding,
+    write_output_binding::Binding, TaskAdmissionSealRequest, TaskAttemptId, TaskRequest,
+    WriteOutputBinding,
 };
 use sha2::{Digest, Sha256};
 use tonic::Code;

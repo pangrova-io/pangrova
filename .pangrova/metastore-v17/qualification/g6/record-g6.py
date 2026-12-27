@@ -15,7 +15,6 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 NATIVE = HERE.parent / "actual-store"
-CRATES = ("meta-common", "meta-protocol", "meta-raft", "meta-storage", "meta-state-machine", "meta-service", "meta-server")
 DESIGN = "2aefac4aa51aa1301a719cee5dbb971211892e39de1fa05f073004a797582828"
 HEX = re.compile(r"[0-9a-f]{64}")
 
@@ -98,7 +97,7 @@ def record(repo, expected_sha, evidence, output, cargo_status):
         target = Path(stored["target_root"]).resolve(strict=True)
         if Path(stored["source_root"]) != repo:
             raise ValueError("actual native source root differs")
-        exact = verifier.verify_build(build, repo, target, CRATES)
+        exact = verifier.verify_build(build, repo, target, verifier.CRATES)
         if exact != stored:
             raise ValueError("actual fresh executable roster changed")
         verifier.verify_run(log, exact)

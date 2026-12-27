@@ -527,7 +527,7 @@ pub(crate) async fn select_receipt_admission(
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
             };
-            let mut actor = match &*original.intent {
+            let actor = match &*original.intent {
                 ReceiptAdmissionIntent::WorkerMutation(_)
                 | ReceiptAdmissionIntent::WorkerResolve { .. } => {
                     let a = match crate::replica::worker::mutation::select_cold_worker_actor(
@@ -621,18 +621,12 @@ pub(crate) async fn select_receipt_admission(
             };
             if let Some(ctx) = selected_ctx.as_ref() {
                 let exact = crate::replica::execution::owner::cold_execution_facts(ctx)?;
-                if actor.certificate_sha256 != exact.certificate_sha256
-                    || actor.enrollment_revision != exact.enrollment_revision
-                    || actor.enrollment_sha256 != exact.enrollment_sha256
-                    || actor.permanent_process_sha256 != exact.permanent_process_sha256
-                    || actor.root_route != exact.root_route
-                    || actor.registry_route != exact.registry_route
-                    || actor.scope_route != exact.scope_route
-                {
+                // The selected view and the enclosing coordinator authorization
+                // must agree even across a renewal of the same process.
+                if actor != exact {
                     return Ok(Err(ReadFailure::PermissionDenied));
                 }
                 expires = expires.min(ctx.authority_expires_at());
-                actor.coordinator = exact.coordinator;
             }
             if now >= expires {
                 return Ok(Err(ReadFailure::DeadlineExceeded));

@@ -198,7 +198,7 @@ final class MetaBackupObjectProvider implements AutoCloseable {
         preflightRead(receipt);
         Sha256Digests.requireSha256(expectedDigest, "coverage content digest");
         accessor.statReservedRevision(location, receipt, duration(deadline));
-        var proof = readRetained(receipt, 0, receipt.sizeBytes(), required, deadline,
+        var proof = readWithRetentionChecks(receipt, 0, receipt.sizeBytes(), required, deadline,
                 ignored -> {}, (offset, data, count) -> {});
         if (!Sha256Digests.equalSha256(expectedDigest, proof.sha256())) {
             throw new IOException("Original immutable coverage content digest differs");
@@ -230,6 +230,14 @@ final class MetaBackupObjectProvider implements AutoCloseable {
         if (!writeScope) {
             accessor.statReservedRevision(location, receipt, duration(deadline));
         }
+        return readWithRetentionChecks(receipt, offset, length, requiredThrough, deadline, opened, consumer);
+    }
+
+    // Coverage reconciliation checks the reserved revision on every route.
+    // Ordinary range reads require that extra stat only on read-only routes.
+    private Verification readWithRetentionChecks(ExactObjectRevision receipt, long offset, long length,
+            Instant requiredThrough, MetaCallDeadline deadline, java.util.function.Consumer<InputStream> opened,
+            ChunkConsumer consumer) throws IOException {
         Instant retained = accessor.requireImmutableRetentionThrough(location, receipt, requiredThrough,
                 duration(deadline));
         if (retained.isBefore(requiredThrough)) throw new IOException("Original fixed retention not satisfied");

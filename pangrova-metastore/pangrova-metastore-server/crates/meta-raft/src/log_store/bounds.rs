@@ -27,7 +27,7 @@ mod tests {
             interval(&(Bound::Excluded(u64::MAX), Bound::Unbounded)),
             None
         );
-        assert_eq!(interval(&(5..=4)), None);
+        assert_eq!(interval(&(Bound::Included(5), Bound::Included(4))), None);
         assert_eq!(
             interval(&(Bound::Excluded(0), Bound::Excluded(2))),
             Some((1, 1))

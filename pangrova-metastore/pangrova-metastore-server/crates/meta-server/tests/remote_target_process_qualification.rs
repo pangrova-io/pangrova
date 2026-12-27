@@ -66,9 +66,9 @@ use tonic::{
 
 #[path = "../../testing/backup_observation.rs"]
 mod backup_observation;
-#[path = "support/denied.rs"]
+#[path = "../../testing/process_denied.rs"]
 mod denied;
-#[path = "support/group.rs"]
+#[path = "../../testing/process_group.rs"]
 mod group;
 #[path = "../../testing/pki.rs"]
 mod pki;

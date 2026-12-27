@@ -131,7 +131,7 @@ impl<R: PeerEndpointResolver> PeerNetworkFactory<R> {
         if roots.is_empty()
             || connect_timeout.is_zero()
             || permits.is_closed()
-            || limits.grpc_message_bytes > wire::canonical_codec::MAX_WIRE_BYTES
+            || limits.grpc_message_bytes > wire::protobuf::MAX_WIRE_BYTES
         {
             return Err(unavailable());
         }

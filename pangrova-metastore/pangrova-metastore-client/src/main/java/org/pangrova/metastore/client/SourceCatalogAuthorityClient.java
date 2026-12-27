@@ -30,9 +30,9 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
 import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.protocol.meta.v1.SourceCatalogAclObservation;
-import org.pangrova.protocol.meta.v1.SourceCatalogOperationIntent;
 import org.pangrova.protocol.meta.v1.SourceFileAclCheck;
 import org.pangrova.protocol.meta.v1.SourceFileAclObject;
+import org.pangrova.protocol.meta.v1.SourceIntentKind;
 
 import java.io.IOException;
 import java.time.DateTimeException;
@@ -61,10 +61,10 @@ public final class SourceCatalogAuthorityClient {
     private static final int MAX_CATALOG_ACL_REQUEST = 16 * 1024;
     private static final long MAX_CONFIG_BYTES = 4 * 1024 * 1024;
     private static final MethodDescriptor<ReadCatalogConfigTransferRequest, ReadCatalogConfigTransferResponse> READ =
-            MetaWireCodec.strict(SourceAuthorityServiceGrpc.getReadCatalogConfigTransferMethod(),
+            MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadCatalogConfigTransferMethod(),
                     ReadCatalogConfigTransferResponse.parser(), MAX_READ_FRAME);
     private static final MethodDescriptor<ReadSourceCatalogAclRequest, ReadSourceCatalogAclResponse>
-            READ_CATALOG_ACL = MetaWireCodec.strict(
+            READ_CATALOG_ACL = MetaWireCodec.boundedResponse(
                     SourceAuthorityServiceGrpc.getReadSourceCatalogAclMethod(),
                     ReadSourceCatalogAclResponse.parser(), MAX_CATALOG_ACL_FRAME);
     private final Channel channel;
@@ -437,8 +437,8 @@ public final class SourceCatalogAuthorityClient {
             Instant deadline) {
         var encoded = SourceCatalogIntentCodec.encodeIntent(original, subject, action, deadline);
         return SourceAuthorityChecks.original(route, encoded.operationId(), encoded.intentSha256(), deadline)
-                .setCatalog(SourceCatalogOperationIntent.newBuilder()
-                        .setCanonicalOriginalBody(encoded.canonicalOriginalBody())).build();
+                .setCatalog(IntentEnvelopeCodec.source(SourceIntentKind.SOURCE_INTENT_KIND_CATALOG_VALUE,
+                        encoded.canonicalOriginalBody())).build();
     }
 
     private static SourceAuthorityMutationReceipt requireReceipt(SourceAuthorityMutationRequest request,

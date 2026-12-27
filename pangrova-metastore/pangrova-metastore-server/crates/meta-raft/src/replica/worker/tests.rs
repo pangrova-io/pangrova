@@ -92,11 +92,11 @@ fn original_inventory() -> Vec<u8> {
         .chunks_exact(2)
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
         .collect::<Vec<_>>();
-    let validator =
-        meta_protocol::capability::OriginalInventoryValidator::from_pinned_source().unwrap();
-    validator
-        .validate(&bytes)
-        .expect("independent original inventory qualification");
+    assert!(
+        meta_state_machine::worker::verify_inventory(&bytes)
+            .expect("independent original inventory qualification"),
+        "independent original inventory qualification"
+    );
     bytes
 }
 fn selected_archive(

@@ -426,6 +426,161 @@ async fn retired_generation_waits_for_actual_old_pinned_view() {
     drop(db);
 }
 #[tokio::test]
+async fn root_authority_is_checked_once_per_snapshot_scan_and_never_shared_across_views() {
+    use crate::codec::{log_from_library, stored_from_library};
+    use crate::replica::authority::snapshot::ROOT_SCOPE_CHECKS;
+    use meta_protocol::{
+        root::genesis::root_genesis_history_key,
+        snapshot::{SnapshotContent, SnapshotManifest},
+    };
+
+    let fixture = Fixture::new();
+    let (db, mut replica, _) = fixture.qualified().await;
+    let (last, membership) = replica.applied_state().await.unwrap();
+    let manifest = SnapshotManifest {
+        cluster_incarnation: fixture.placement.cluster_incarnation.clone(),
+        group_id: fixture.placement.group_id.clone(),
+        last_applied: last.as_ref().map(log_from_library),
+        membership: stored_from_library(&membership),
+        content: SnapshotContent {
+            records: 0,
+            bytes: 0,
+            sha256: [0; 32],
+            required_features: 0,
+        },
+    };
+    let generation = generation(&db);
+    let scan = |view: &meta_storage::ReadView<'_>, manifest: &SnapshotManifest| {
+        ROOT_SCOPE_CHECKS.set(0);
+        replica
+            .snapshots
+            .scan(
+                view,
+                generation,
+                manifest,
+                fixture.apply,
+                std::io::sink(),
+                false,
+            )
+            .map(|(_, content)| content)
+    };
+    let pinned = db.read_view().unwrap();
+    let expected = scan(&pinned, &manifest).unwrap();
+    assert_eq!(ROOT_SCOPE_CHECKS.get(), 1);
+
+    // A second scan of the same physical view must use its own manifest.
+    let mut foreign = manifest.clone();
+    foreign.membership.membership.nodes[0].1.push_str("-other");
+    assert!(scan(&pinned, &foreign).is_err());
+
+    // Keep the generation and manifest unchanged, but remove the signed
+    // history in a later RocksDB sequence. Only the old view is still valid.
+    let mut damage = AtomicBatch::new(fixture.batch);
+    damage
+        .delete(
+            Family::State,
+            &root_genesis_history_key(generation).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        db.commit(damage).unwrap(),
+        meta_storage::CommitOutcome::Applied
+    );
+    assert_eq!(scan(&pinned, &manifest).unwrap(), expected);
+    assert_eq!(ROOT_SCOPE_CHECKS.get(), 1);
+    assert!(scan(&db.read_view().unwrap(), &manifest).is_err());
+}
+
+#[tokio::test]
+async fn snapshot_plan_rejects_different_canonical_manifest_bytes() {
+    use meta_protocol::{command::InstantValue, snapshot::SnapshotManifest};
+    use meta_state_machine::{SnapshotSelectAuthorization, SnapshotSelectInput};
+
+    let fixture = Fixture::new();
+    let (db, replica) = fixture.create().await;
+    let empty = replica
+        .fixture_snapshot(None, Default::default(), Vec::new())
+        .await
+        .unwrap();
+    let raw = empty.snapshot.manifest().to_vec();
+    let manifest = SnapshotManifest::decode(&raw, fixture.snapshot).unwrap();
+    let mut other = manifest.clone();
+    other.last_applied = Some(crate::codec::log_from_library(&Fixture::id(0)));
+    let different = other.encode(fixture.snapshot).unwrap();
+    assert_ne!(raw, different);
+    let mut foreign = manifest.clone();
+    foreign.group_id = b"foreign".to_vec();
+    let foreign_raw = foreign.encode(fixture.snapshot).unwrap();
+    let mut regressed = other.clone();
+    regressed.last_applied = Some(crate::codec::log_from_library(&Fixture::id(1)));
+    regressed.membership.log_id = Some(meta_protocol::storage::PersistedLogId {
+        term: 2,
+        node_id: 1,
+        index: 0,
+    });
+    let regressed_raw = regressed.encode(fixture.snapshot).unwrap();
+    let owner = replica.snapshots.clone();
+    replica
+        .current_read_core()
+        .run(move |inner| {
+            let view = inner.db.read_view().unwrap();
+            let allocation = owner.run_snapshot_plan(
+                &view,
+                inner,
+                SnapshotSelectInput::AllocateGeneration { generation: 1 },
+            )?;
+            drop(view);
+            let batch = allocation.into_parts().1.unwrap();
+            assert_eq!(
+                crate::replica::apply::commit_planned(&inner.db, batch).unwrap(),
+                meta_storage::CommitOutcome::Applied
+            );
+            let view = inner.db.read_view().unwrap();
+            for (candidate, bytes, valid) in [
+                (&manifest, &raw, true),
+                (&manifest, &different, false),
+                (&foreign, &foreign_raw, false),
+                (&regressed, &regressed_raw, false),
+            ] {
+                for input in [
+                    SnapshotSelectInput::PublishSelection {
+                        manifest: candidate,
+                        manifest_raw: bytes,
+                    },
+                    SnapshotSelectInput::Select {
+                        generation: 1,
+                        next_generation: 2,
+                        manifest: candidate,
+                        manifest_raw: bytes,
+                        authorization: SnapshotSelectAuthorization::Incoming {
+                            grants: &[],
+                            observed_at: InstantValue {
+                                epoch_second: 1,
+                                nano: 0,
+                            },
+                        },
+                    },
+                ] {
+                    let planned = owner.run_snapshot_plan_raw(&view, inner, input);
+                    assert_eq!(
+                        planned.is_ok(),
+                        valid,
+                        "selection must bind the exact manifest bytes"
+                    );
+                }
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(generation(&db), 1);
+    assert!(db
+        .read(Family::HardState, state::SNAPSHOT_SELECTION_KEY)
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
 async fn exact_snapshot_install_replay_does_not_allocate_next_generation() {
     let f = Fixture::new();
     let (db, mut sm, mut e) = f.qualified().await;

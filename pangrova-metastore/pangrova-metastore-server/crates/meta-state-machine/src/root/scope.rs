@@ -1034,14 +1034,11 @@ pub(crate) fn stage(
         created_route,
     };
     let value = OperationReceipt::RootScope(receipt.clone());
-    let amount = match state::operation_receipt_storage_bytes(
-        ROOT_DIRECTORY_SCOPE,
-        &value,
-        rb.max_receipt_payload as usize,
-    ) {
-        Ok(v) => v,
-        Err(meta_protocol::storage::CodecError::Bounds) => return reject_capacity(batch),
-        Err(e) => return Err(err(e)),
+    let Some((amount, receipt_bytes)) = rb
+        .prepare_receipt(ROOT_DIRECTORY_SCOPE, &value)
+        .map_err(err)?
+    else {
+        return reject_capacity(batch);
     };
     let rb = match rb.admit_encoded_bytes(amount) {
         Ok(Some(v)) => v,
@@ -1069,11 +1066,7 @@ pub(crate) fn stage(
         .put(Family::State, &rb_key, &rb.encode(revision).map_err(err)?)
         .map_err(err)?;
     batch
-        .put(
-            Family::Auxiliary,
-            &receipt_key,
-            &value.encode(rb.max_receipt_payload as usize).map_err(err)?,
-        )
+        .put(Family::Auxiliary, &receipt_key, &receipt_bytes)
         .map_err(err)?;
     batch
         .put(

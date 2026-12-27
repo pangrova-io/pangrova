@@ -368,7 +368,12 @@ impl SourceBootstrapImportProgress {
         {
             return Err(CodecError::Inconsistent);
         }
-        Ok(())
+        let authority = &policy.initial_authority;
+        authority.require_remaining(
+            authority.pages - self.next_ordinal,
+            authority.records - self.records,
+            authority.bytes - self.bytes,
+        )
     }
     pub fn complete(
         &self,
@@ -715,6 +720,54 @@ mod tests {
         (policy, pending, rows, signer)
     }
     #[test]
+    fn completed_import_must_match_the_signed_roster_before_provenance_arrives() {
+        use crate::source::budget::source_domain_budget_key;
+        let (policy, pending, rows, _) = fixture();
+        let check = |policy: &SourceScopePolicy| {
+            let mut proof = PendingSourceImportProof::new();
+            let mut last_relative_key = Vec::new();
+            let mut changes = Vec::new();
+            for row in &rows {
+                let (key, raw) = row.encode_selected(7, 10).unwrap();
+                last_relative_key = key[9..].to_vec();
+                proof.observe(&last_relative_key, &raw).unwrap();
+                changes.push((
+                    None,
+                    Some((key.len() + raw.len()) as u64),
+                    row.is_current_catalog(),
+                ));
+            }
+            let budget = policy
+                .domain_budget()
+                .unwrap()
+                .apply(&changes)
+                .unwrap()
+                .unwrap();
+            let budget_key = source_domain_budget_key(7).unwrap();
+            proof
+                .observe(&budget_key[9..], &budget.encode(10).unwrap())
+                .unwrap();
+            let progress = SourceBootstrapImportProgress {
+                pending_sha256: SourceBootstrapImportProgress::pending_sha256(&pending).unwrap(),
+                policy_sha256: policy.commitment().unwrap(),
+                records: budget.used_records,
+                bytes: budget.used_bytes,
+                next_ordinal: policy.initial_authority.pages,
+                last_relative_key,
+                last_page_sha256: [1; 32],
+            };
+            proof.finish(&pending, policy, Some(&progress), None)
+        };
+        assert_eq!(check(&policy), Ok(false));
+        let mut other = policy.clone();
+        other.initial_authority.semantic_roster_sha256[0] ^= 1;
+        assert_eq!(check(&other), Err(CodecError::Inconsistent));
+        let mut other = policy;
+        other.initial_authority.authorization_revision += 1;
+        assert_eq!(check(&other), Err(CodecError::Inconsistent));
+    }
+
+    #[test]
     fn signed_page_and_complete_fixture_for_real_two_generation_restart() {
         let (policy, pending, rows, signer) = fixture();
         use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
@@ -979,6 +1032,12 @@ impl PendingSourceImportProof {
         }
         if matches!(
             record.value,
+            crate::source::publication::SourceRelativeValue::Subject(_)
+        ) {
+            return Err(CodecError::Inconsistent);
+        }
+        if matches!(
+            record.value,
             crate::source::publication::SourceRelativeValue::Catalog(CatalogCell::Current(_))
         ) {
             self.catalog_records = self
@@ -1032,10 +1091,22 @@ impl PendingSourceImportProof {
             }
             return Ok(false);
         };
-        progress.require_current(pending, policy)?;
+        let all_rows = progress.complete(pending, policy)?;
         if progress.records != records
             || progress.bytes != bytes
             || self.last_relative_key.as_deref() != Some(&progress.last_relative_key)
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        policy.initial_authority.require_authorization_span(
+            None,
+            &progress.last_relative_key,
+            self.authorization_revision,
+        )?;
+        if all_rows
+            && (root != policy.initial_authority.semantic_roster_sha256
+                || self.authorization_revision
+                    != Some(policy.initial_authority.authorization_revision))
         {
             return Err(CodecError::Inconsistent);
         }
@@ -1044,9 +1115,7 @@ impl PendingSourceImportProof {
         let Some(receipt) = complete else {
             return Ok(false);
         };
-        if !progress.complete(pending, policy)?
-            || root != policy.initial_authority.semantic_roster_sha256
-            || self.authorization_revision != Some(policy.initial_authority.authorization_revision)
+        if !all_rows
             || receipt.evidence.pending != *pending
             || receipt.evidence.policy_sha256 != policy.commitment()?
             || receipt.evidence.verified_original_authority != policy.initial_authority

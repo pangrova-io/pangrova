@@ -619,7 +619,12 @@ mod tests {
 
     #[test]
     fn remote_probe_requires_the_local_peer_and_both_exact_log_histories() {
-        use crate::qualification::wire::wire_time;
+        fn wire_time(t: InstantValue) -> wire::AnchorInstant {
+            wire::AnchorInstant {
+                epoch_second: Some(t.epoch_second),
+                nano: Some(t.nano),
+            }
+        }
         let log = |term, node_id, index| PersistedLogId {
             term,
             node_id,

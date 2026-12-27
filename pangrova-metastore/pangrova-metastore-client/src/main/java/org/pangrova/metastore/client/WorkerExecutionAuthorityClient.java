@@ -36,7 +36,7 @@ public final class WorkerExecutionAuthorityClient {
     private static final MethodDescriptor<
                     ReadWorkerExecutionAuthorityRequest, ReadWorkerExecutionAuthorityResponse>
             READ =
-                    MetaWireCodec.strict(
+                    MetaWireCodec.boundedResponse(
                             ExecutionOwnerServiceGrpc.getReadWorkerExecutionAuthorityMethod(),
                             ReadWorkerExecutionAuthorityResponse.parser(),
                             MAX_BYTES);

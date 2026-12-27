@@ -1,0 +1,822 @@
+syntax = "proto3";
+
+package pangrova.protocol.meta.v1;
+option java_package = "org.pangrova.protocol.meta.v1";
+option java_multiple_files = true;
+
+import "pangrova/protocol/meta/v1/meta_types.proto";
+import "pangrova/protocol/meta/v1/meta_root.proto";
+import "pangrova/protocol/meta/v1/meta_rpc_common.proto";
+
+// Source bootstrap only: exact original signed typed M policy import. Each
+// page is a canonical SourceBootstrapImportPage, never arbitrary KV or I data.
+// Separate bounded ingress limit on the same actual root mTLS listener.
+service SourceBootstrapService {
+  rpc InstallCatalogConfigQualification(InstallCatalogConfigQualificationRequest) returns (SourceBootstrapMutationResponse);
+  rpc ResolveCatalogConfigQualification(ResolveCatalogConfigQualificationRequest) returns (ResolveSourceBootstrapResponse);
+  rpc MutateSourceBootstrap(SourceBootstrapMutationRequest) returns (SourceBootstrapMutationResponse);
+  rpc ResolveSourceBootstrap(ResolveSourceBootstrapRequest) returns (ResolveSourceBootstrapResponse);
+}
+
+message SourceBootstrapImport {
+  bytes signed_canonical_page = 1;
+}
+
+message SourceBootstrapComplete {
+  bytes signed_canonical_evidence = 1;
+}
+
+message SourceBootstrapMutationRequest {
+  ReadRoute root_route = 1;
+  ReadRoute target_route = 2;
+  bytes original_admin_certificate_sha256 = 3;
+  optional uint64 original_admin_enrollment_revision = 4;
+  AnchorInstant absolute_deadline = 5;
+  bytes intent_sha256 = 6;
+  oneof action {
+    SourceBootstrapImport import_page = 7;
+    SourceBootstrapComplete verify_complete = 8;
+  }
+}
+
+message SourceBootstrapPageReceipt { bytes progress_sha256 = 1; }
+
+message SourceBootstrapCompleteReceipt { bytes receipt_sha256 = 1; }
+
+message SourceBootstrapMutationReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  AnchorInstant original_deadline = 3;
+  optional uint64 applied_revision = 4;
+  oneof outcome {
+    SourceBootstrapPageReceipt page = 5;
+    SourceBootstrapCompleteReceipt complete = 6;
+    CatalogConfigQualificationReceipt catalog_qualification = 7;
+  }
+}
+
+message SourceBootstrapMutationResponse {
+  oneof result {
+    SourceBootstrapMutationReceipt receipt = 1;
+    RootRecoveryUnavailable unavailable = 2;
+  }
+}
+
+message ResolveSourceBootstrapRequest {
+  SourceBootstrapMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+
+message ResolveSourceBootstrapResponse {
+  oneof result {
+    SourceBootstrapMutationReceipt receipt = 1;
+    RootRecoveryOperationMissing missing = 2;
+    RootRecoveryUnavailable unavailable = 3;
+  }
+}
+
+// Original independent signed catalog configuration role, only under the
+// selected pending source root administrator. No provider credentials.
+message InstallCatalogConfigQualificationRequest {
+  ReadRoute root_route = 1;
+  ReadRoute target_route = 2;
+  bytes operation_id = 3;
+  bytes original_admin_certificate_sha256 = 4;
+  optional uint64 original_admin_enrollment_revision = 5;
+  AnchorInstant absolute_deadline = 6;
+  bytes intent_sha256 = 7;
+  bytes scope_policy_sha256 = 8;
+  bytes signer_public_key = 9;
+  bytes canonical_original_acceptance = 10;
+  bytes detached_signature = 11;
+}
+
+message ResolveCatalogConfigQualificationRequest {
+  InstallCatalogConfigQualificationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+
+message CatalogConfigQualificationReceipt {
+  bytes policy_sha256 = 1;
+  bytes acceptance_sha256 = 2;
+}
+
+// Sole original source authority over exact typed canonical original domain
+// bodies. Each oneof selects one model parser. No caller-supplied accepted
+// actor, observed clock, activation version, archive proof or raw Raft command.
+service SourceAuthorityService {
+  rpc MutateSourceAuthority(SourceAuthorityMutationRequest) returns (SourceAuthorityMutationResponse);
+  rpc ResolveSourceAuthority(ResolveSourceAuthorityRequest) returns (ResolveSourceAuthorityResponse);
+  rpc ReadCatalogConfigTransfer(ReadCatalogConfigTransferRequest) returns (ReadCatalogConfigTransferResponse);
+  rpc ReadSourceQueryAdmission(ReadSourceQueryAdmissionRequest) returns (ReadSourceQueryAdmissionResponse);
+  rpc ReadCurrentSourceActor(ReadCurrentSourceActorRequest) returns (ReadCurrentSourceActorResponse);
+  rpc ReadSourceSqlSession(ReadSourceSqlSessionRequest) returns (ReadSourceSqlSessionResponse);
+  // Exact current effective catalog/ACL view for one authenticated tenant/principal.
+  // This read never grants a mutation, provider START or ACL/role change.
+  rpc ReadSourceCatalogAcl(ReadSourceCatalogAclRequest) returns (ReadSourceCatalogAclResponse);
+  // Bounded current namespace/table bindings and metadata-location pointer for
+  // one authenticated Coordinator actor. No native metadata or manifest bytes.
+  rpc ReadManagedIcebergCatalog(ReadManagedIcebergCatalogRequest) returns (ReadManagedIcebergCatalogResponse);
+  // Exact original task admission selection for one canonical network TaskRequest
+  // and its externally uploaded immutable write/request frames. No new authority.
+  rpc RegisterOriginalSourceTask(RegisterOriginalSourceTaskRequest) returns (SourceAuthorityMutationResponse);
+  rpc ReadFileRegistry(ReadFileRegistryRequest) returns (ReadFileRegistryResponse);
+}
+
+message OriginalTaskFrameReference {
+  uint32 provider = 1; // 1 = S3, 2 = OSS; no other provider.
+  bytes scope_sha256 = 2;
+  string object_key = 3;
+  string version_id = 4;
+  uint64 size_bytes = 5;
+  bytes content_sha256 = 6;
+}
+
+message OriginalTaskPartition {
+  int32 stage = 1;
+  int32 partition = 2;
+}
+
+message RegisterOriginalSourceTaskRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  string execution_id = 3;
+  string task_id = 4;
+  string worker_id = 5;
+  bytes task_request = 6;       // Exact canonical v2 TaskRequest bytes.
+  bytes admission_seal = 7;     // Exact canonical v2 TaskAdmissionSealRequest bytes.
+  bytes original_write_binding = 8; // Exact canonical unissued WriteOutputBinding bytes.
+  bytes authorization_receipt_sha256 = 9;
+  OriginalTaskFrameReference write_binding_frame = 10;
+  OriginalTaskFrameReference request_frame = 11;
+  repeated OriginalTaskPartition partitions = 12;
+}
+
+// Canonical domain tags for IntentEnvelope.kind. These values are also
+// included in the original source digest and differ from oneof field numbers.
+enum SourceIntentKind {
+  SOURCE_INTENT_KIND_UNSPECIFIED = 0;
+  SOURCE_INTENT_KIND_ACCEPT = 22;
+  SOURCE_INTENT_KIND_REVOKE = 23;
+  SOURCE_INTENT_KIND_SUBJECT = 24;
+  SOURCE_INTENT_KIND_SESSION = 25;
+  SOURCE_INTENT_KIND_FREEZE_QUERY = 26;
+  SOURCE_INTENT_KIND_CATALOG = 27;
+  SOURCE_INTENT_KIND_PREPARE = 28;
+  SOURCE_INTENT_KIND_STAGE = 29;
+  SOURCE_INTENT_KIND_TASK = 30;
+  SOURCE_INTENT_KIND_QUALIFY = 31;
+  SOURCE_INTENT_KIND_MANAGED_FORMAT = 37;
+  SOURCE_INTENT_KIND_MANAGED_ICEBERG = 40;
+  SOURCE_INTENT_KIND_FILE_SPACE = 41;
+  SOURCE_INTENT_KIND_STORAGE_PROFILE = 42;
+}
+
+message SourceAuthorityMutationRequest {
+  ReadRoute route = 1;
+  bytes operation_id = 2;
+  AnchorInstant absolute_deadline = 3;
+  bytes intent_sha256 = 4;
+  reserved 5 to 9;
+  oneof action {
+    IntentEnvelope accept = 10;
+    IntentEnvelope revoke = 11;
+    IntentEnvelope subject = 12;
+    IntentEnvelope session = 13;
+    IntentEnvelope freeze_query = 14;
+    IntentEnvelope catalog = 15;
+    IntentEnvelope prepare = 16;
+    IntentEnvelope stage = 17;
+    IntentEnvelope task = 18;
+    IntentEnvelope qualify = 19;
+    IntentEnvelope managed_format = 20;
+    IntentEnvelope file_space = 21;
+    IntentEnvelope storage_profile = 22;
+    IntentEnvelope managed_iceberg = 23;
+  }
+}
+
+message SourceAcceptedOutcome {
+  bytes native_root_sha256 = 1;
+  optional uint64 version = 2;
+  optional uint64 head_revision = 3;
+  bytes manifest_sha256 = 4;
+}
+
+message SourceRevokedInsertOutcome {
+  optional uint32 removed_count = 1;
+  optional uint64 authorization_revision = 2;
+  AnchorInstant recorded_at = 3;
+}
+
+message SourceSubjectAttestedOutcome { bytes attestation_sha256 = 1; }
+
+message SourceSqlProperty {
+  oneof value {
+    string catalog = 1;
+    string schema = 2;
+    string timezone = 3;
+    string locale = 4;
+  }
+}
+
+message SourceSqlSessionOutcome {
+  bytes session_id = 1;
+  optional uint64 revision = 2;
+  AnchorInstant expires_at = 3;
+  repeated SourceSqlProperty properties = 4;
+  optional bool closed = 5;
+}
+
+message SourceQueryFrozenOutcome {
+  bytes admission_sha256 = 1;
+  AnchorInstant admitted_at = 2; // Original committed observation, never caller time.
+  AnchorInstant expires_at = 3;
+}
+
+message SourceCatalogChangedOutcome {
+  optional bytes descriptor_sha256 = 1;
+  optional uint64 revision = 2;
+}
+
+message SourceAllocatedOutcome { bytes allocation_sha256 = 1; }
+
+message SourcePreparedOutcome {
+  bytes allocation_sha256 = 1;
+  bytes stage_sha256 = 2;
+  bytes candidate_sha256 = 3;
+}
+
+message SourceStageProgressOutcome {
+  optional uint32 action = 1;
+  optional uint32 phase = 2;
+  optional uint32 ordinal = 3;
+  bytes state_sha256 = 4;
+}
+
+message SourceTaskProgressOutcome {
+  optional uint32 action = 1;
+  bytes state_sha256 = 2;
+}
+
+message SourceQualifiedOutcome {
+  bytes stable_scope_sha256 = 1;
+  bytes native_acceptance_sha256 = 2;
+  bytes frame_authority_sha256 = 3;
+}
+
+message SourceCatalogConfigProgressOutcome {
+  optional uint32 action = 1;
+  optional uint32 phase = 2;
+  bytes transfer_sha256 = 3;
+}
+
+message ManagedFormatOutcome {
+  enum Format {
+    FORMAT_UNSPECIFIED = 0;
+    ICEBERG = 1;
+    PAIMON = 2;
+  }
+  Format format = 1;
+  optional uint32 action = 2;
+  bytes journal_sha256 = 3;
+  bytes head_sha256 = 4;
+  optional bytes effect_state_sha256 = 5;
+}
+
+message ManagedIcebergCatalogOutcome {
+  uint32 action = 1;
+  string catalog = 2;
+  string namespace = 3;
+  string table = 4;
+  bytes table_uuid = 5;
+  uint64 namespace_revision = 6;
+  uint64 head_revision = 7;
+  string metadata_location = 8;
+}
+
+message NativeProofPolicyQualifiedOutcome {
+  bytes policy_sha256 = 1;
+  bytes exclusive_namespace_sha256 = 2;
+  bytes custody_root_sha256 = 3;
+}
+
+message FileRegistryFileSpace {
+  bytes file_space_id = 1; // 16-byte stable namespace UUID
+  uint32 space_type = 2; // 1 = VOLUME, 2 = STAGE
+  string catalog = 3;
+  string schema = 4;
+  string name = 5;
+  bool external = 6;
+  string storage_profile = 7;
+  string location = 8;
+  string managed_root = 9;
+  bool directory_enabled = 10;
+  string comment = 11;
+  string owner = 12;
+  AnchorInstant created_at = 13;
+  AnchorInstant updated_at = 14;
+}
+
+message FileRegistryStorageProfileOption {
+  string key = 1;
+  string value = 2;
+}
+
+message FileRegistryStorageProfile {
+  string name = 1;
+  uint32 storage_type = 2; // 1 = LOCAL, 2 = S3, 3 = OSS, 4 = GCS, 5 = ADLS
+  string bucket = 3;
+  string prefix = 4;
+  string endpoint = 5;
+  string region = 6;
+  repeated FileRegistryStorageProfileOption options = 7;
+  bytes incarnation_id = 8; // 16-byte immutable incarnation UUID
+  uint64 revision = 9;
+}
+
+message SourceFileSpaceOutcome {
+  uint32 action = 1; // 1 = CREATE, 2 = ALTER, 3 = RENAME, 4 = DROP
+  optional FileRegistryFileSpace space = 2;
+  bool changed = 3;
+}
+
+message SourceStorageProfileOutcome {
+  uint32 action = 1; // 1 = CREATE_IF_ABSENT, 2 = UNREGISTER
+  optional FileRegistryStorageProfile profile = 2;
+  bool changed = 3;
+}
+
+message SourceAuthorityMutationReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  AnchorInstant original_deadline = 3;
+  optional uint64 applied_revision = 4;
+  reserved 5 to 9;
+  oneof outcome {
+    SourceAcceptedOutcome accepted = 10;
+    SourceRevokedInsertOutcome revoked_insert = 11;
+    SourceSubjectAttestedOutcome subject_attested = 12;
+    SourceSqlSessionOutcome sql_session = 13;
+    SourceQueryFrozenOutcome query_frozen = 14;
+    SourceCatalogChangedOutcome catalog_changed = 15;
+    SourceAllocatedOutcome allocated = 16;
+    SourcePreparedOutcome prepared = 17;
+    SourceStageProgressOutcome stage_progress = 18;
+    SourceTaskProgressOutcome task_progress = 19;
+    SourceQualifiedOutcome qualified = 20;
+    SourceCatalogConfigProgressOutcome catalog_config_progress = 21;
+    ManagedFormatOutcome managed_format = 22;
+    NativeProofPolicyQualifiedOutcome native_proof_policy_qualified = 23;
+    SourceFileSpaceOutcome file_space = 24;
+    SourceStorageProfileOutcome storage_profile = 25;
+    ManagedIcebergCatalogOutcome managed_iceberg_catalog = 26;
+  }
+}
+
+message SourceAuthorityEntered {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    STAGE = 1;
+    TASK = 2;
+    CATALOG_CONFIG = 3;
+    NATIVE_PROVIDER = 4;
+  }
+  Kind kind = 1;
+  SourceAuthorityMutationReceipt receipt = 2;
+}
+
+message SourceAuthorityMutationResponse {
+  oneof result {
+    SourceAuthorityMutationReceipt receipt = 1;
+    SourceAuthorityEntered entered = 2; // only new committed I/O transition
+    SourceAuthorityUnavailable unavailable = 3;
+  }
+}
+
+message ResolveSourceAuthorityRequest {
+  SourceAuthorityMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+
+message SourceAuthorityMissing {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+}
+
+message ResolveSourceAuthorityResponse {
+  oneof result {
+    SourceAuthorityMutationReceipt receipt = 1; // never entered on replay
+    SourceAuthorityMissing missing = 2;
+    SourceAuthorityUnavailable unavailable = 3;
+  }
+}
+
+// Exact original selected pending configuration transfer. This is status only,
+// not a new START authorization or an arbitrary provider read.
+enum CatalogConfigTransferReadPurpose {
+  CATALOG_CONFIG_TRANSFER_READ_PURPOSE_UNSPECIFIED = 0;
+  CATALOG_CONFIG_TRANSFER_READ_PURPOSE_LIVE_ORIGINAL_DDL = 1;
+  CATALOG_CONFIG_TRANSFER_READ_PURPOSE_ORIGINAL_STARTED_CUSTODY = 2;
+}
+
+message ReadCatalogConfigTransferRequest {
+  SourceAuthorityMutationRequest original = 1; // exact original Reserve or Start
+  AnchorInstant status_deadline = 2;
+  CatalogConfigTransferReadPurpose purpose = 3; // mandatory explicit purpose
+}
+
+message CatalogConfigTransferObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  optional uint64 cell_revision = 4;
+  CatalogConfigTransferReadPurpose purpose = 5;
+  optional uint32 phase = 6;
+  bytes transfer_sha256 = 7;
+  bytes canonical_immutable_target = 8; // existing exact original object target codec
+  optional bytes original_start_sha256 = 9;
+  optional bytes canonical_acknowledged_ref = 10; // existing exact original immutable ref codec
+  optional bytes verified_descriptor_sha256 = 11;
+  bytes provider_policy_sha256 = 12;
+  bytes provider_acceptance_sha256 = 13;
+  optional bytes original_start_certificate_sha256 = 14;
+  optional uint64 original_start_enrollment_revision = 15;
+}
+
+message ReadCatalogConfigTransferResponse {
+  oneof result {
+    CatalogConfigTransferObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+message ReadSourceQueryAdmissionRequest {
+  SourceAuthorityMutationRequest original = 1; // exact original FreezeQuery
+  AnchorInstant status_deadline = 2;
+}
+
+message SourceQueryAdmissionObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  optional uint64 cell_revision = 4;
+  string tenant = 5;
+  string principal = 6;
+  bytes query_operation_id = 7;
+  bytes session_id = 8;
+  optional uint64 session_revision = 9;
+  AnchorInstant admitted_at = 10;
+  AnchorInstant expires_at = 11;
+  bytes raw_request_fingerprint = 12;
+  bytes scoped_request_fingerprint = 13;
+  bytes effective_properties_sha256 = 14;
+  bytes admission_sha256 = 15;
+}
+
+message ReadSourceQueryAdmissionResponse {
+  oneof result {
+    SourceQueryAdmissionObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+// Current TLS self identity only; never a source, DDL, provider or mutation grant.
+message ReadCurrentSourceActorRequest {
+  ReadRoute route = 1;
+  RootEnrollmentRole expected_role = 2; // only AuthenticationIssuer or CatalogConfigProvider
+  AnchorInstant absolute_deadline = 3;
+}
+
+message CurrentSourceActorObservation {
+  ReadRoute route = 1;
+  ReadRoute root_route = 2;
+  ReadRoute registry_route = 3;
+  RaftLogId applied = 4;
+  AnchorInstant observed_at = 5;
+  AnchorInstant expires_at = 6;
+  RootEnrollmentRole role = 7;
+  bytes certificate_sha256 = 8;
+  optional uint64 enrollment_revision = 9;
+  bytes enrollment_sha256 = 10;
+  bytes permanent_process_sha256 = 11;
+}
+
+message ReadCurrentSourceActorResponse {
+  oneof result {
+    CurrentSourceActorObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+// Same exact existing SQL session head or original assignment receipt; no new grant.
+message SourceSqlSessionActiveHead {}
+
+message SourceSqlSessionAssignmentReceipt { bytes original_operation_id = 1; }
+
+message SourceSqlSessionOpenReceipt {
+  bytes original_key_sha256 = 1;
+  optional uint64 original_lifetime_ms = 2;
+  repeated SourceSqlProperty original_properties = 3;
+}
+
+enum SourceSqlSessionRejection {
+  SOURCE_SQL_SESSION_REJECTION_UNSPECIFIED = 0;
+  SOURCE_SQL_SESSION_REJECTION_REVISION_CONFLICT = 1;
+  SOURCE_SQL_SESSION_REJECTION_MUTATION_CONFLICT = 2;
+  SOURCE_SQL_SESSION_REJECTION_REVISION_LIMIT = 3;
+  SOURCE_SQL_SESSION_REJECTION_OPEN_CONFLICT = 4;
+  SOURCE_SQL_SESSION_REJECTION_ACTIVE_QUOTA = 5;
+  SOURCE_SQL_SESSION_REJECTION_RECEIPT_EXPIRED = 6;
+}
+
+message SourceSqlSessionRejected { SourceSqlSessionRejection reason = 1; }
+
+message ReadSourceSqlSessionRequest {
+  ReadRoute route = 1;
+  string tenant = 2;
+  string principal = 3;
+  bytes session_id = 4; // Empty only for OpenReceipt (server originally issued session ID).
+  AnchorInstant absolute_deadline = 5;
+  oneof purpose {
+    SourceSqlSessionActiveHead active_head = 6;
+    SourceSqlSessionAssignmentReceipt assignment_receipt = 7;
+    SourceSqlSessionOpenReceipt open_receipt = 8;
+  }
+}
+
+message SourceSqlSessionObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  string tenant = 5;
+  string principal = 6;
+  bytes session_id = 7;
+  optional uint64 revision = 8;
+  repeated SourceSqlProperty properties = 9;
+  AnchorInstant expires_at = 10;
+  optional uint64 row_revision = 11;
+  oneof purpose {
+    SourceSqlSessionActiveHead active_head = 12;
+    SourceSqlSessionAssignmentReceipt assignment_receipt = 13;
+    SourceSqlSessionOpenReceipt open_receipt = 14;
+  }
+}
+
+message ReadSourceSqlSessionResponse {
+  oneof result {
+    SourceSqlSessionObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+    SourceSqlSessionRejected rejected = 3;
+  }
+}
+
+// Current catalog/ACL observation for SQL metadata queries and FILE/Stage/
+// storage-profile authorization. The server selects the exact committed source
+// generation, active tenant membership, complete direct-role grants and
+// authorization revision; the caller supplies no actor, observed clock,
+// activation, role or grant.
+enum SourceMetadataPrivilege {
+  SOURCE_METADATA_PRIVILEGE_UNSPECIFIED = 0; // no single target check; effective ACL/list view only
+  SOURCE_METADATA_PRIVILEGE_SELECT = 1;
+  SOURCE_METADATA_PRIVILEGE_SHOW_SCHEMAS = 2;
+  SOURCE_METADATA_PRIVILEGE_SHOW_TABLES = 3;
+  SOURCE_METADATA_PRIVILEGE_SHOW_COLUMNS = 4;
+}
+
+// Exact FILE/Stage/storage-profile privilege target. The privilege vocabulary
+// is the original grant privilege name; the server evaluates the same original
+// namespace/storage-profile scope rules as the SQL FILE plane.
+enum SourceFileAclObject {
+  SOURCE_FILE_ACL_OBJECT_UNSPECIFIED = 0;
+  SOURCE_FILE_ACL_OBJECT_VOLUME = 1;
+  SOURCE_FILE_ACL_OBJECT_STAGE = 2;
+  SOURCE_FILE_ACL_OBJECT_STORAGE_PROFILE = 3;
+}
+
+message SourceFileAclCheck {
+  string privilege = 1; // exact original privilege name
+  SourceFileAclObject object = 2;
+  optional string catalog = 3; // volume/stage catalog
+  optional string schema = 4; // volume/stage schema
+  optional string name = 5; // volume/stage name when required; storage profile name
+}
+
+message ReadSourceCatalogAclRequest {
+  ReadRoute route = 1;
+  string tenant = 2;
+  string principal = 3;
+  AnchorInstant absolute_deadline = 4;
+  SourceMetadataPrivilege privilege = 5;
+  string catalog = 6;
+  string schema = 7;
+  string table = 8;
+  optional uint64 expected_authorization_revision = 9;
+  // Optional exact FILE/Stage/storage-profile target check. Mutually exclusive
+  // with the SQL metadata target fields above.
+  SourceFileAclCheck file_check = 10;
+  // When true, tenant must be empty and the server resolves the exact current
+  // active tenant membership by principal inside the pinned selected view.
+  // No metadata target fields may accompany this mode.
+  bool resolve_tenant_from_principal = 11;
+}
+
+message SourceCatalogAclGrant {
+  uint64 id = 1;
+  string privilege = 2;
+  string object_type = 3;
+  optional string catalog = 4;
+  optional string schema = 5;
+  optional string table = 6;
+  optional string column = 7;
+  bool with_grant_option = 8;
+  bool cascade_revoke = 9;
+  optional string granted_by = 10;
+  AnchorInstant granted_at = 11;
+  optional uint64 parent_grant_id = 12;
+}
+
+message SourceCatalogAclRole {
+  string role = 1;
+  repeated SourceCatalogAclGrant grants = 2;
+}
+
+message SourceCatalogAclCatalog {
+  string catalog_name = 1;
+  string catalog_incarnation = 2;
+  uint64 descriptor_revision = 3;
+  bytes descriptor_sha256 = 4;
+  string provider = 5;
+  string catalog_type = 6;
+  string catalog_state = 7;
+  string deployment_use = 8;
+  repeated string allowed_tenants = 9;
+}
+
+message SourceCatalogAclObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  uint64 authorization_revision = 5;
+  string tenant = 6;
+  string principal = 7;
+  bool tenant_active = 8;
+  repeated string allowed_catalogs = 9;
+  repeated string allowed_schemas = 10;
+  string membership_role = 11;
+  repeated string direct_roles = 12;
+  repeated SourceCatalogAclRole role_grants = 13;
+  repeated SourceCatalogAclCatalog catalogs = 14;
+  bool checked = 15;
+  bool authorized = 16;
+}
+
+message ReadSourceCatalogAclResponse {
+  oneof result {
+    SourceCatalogAclObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+message ReadManagedIcebergCatalogRequest {
+  ReadRoute route = 1;
+  string tenant = 2;
+  string principal = 3;
+  string catalog = 4;
+  AnchorInstant absolute_deadline = 5;
+  oneof query {
+    ManagedIcebergListNamespaces list_namespaces = 6;
+    ManagedIcebergNamespaceQuery namespace = 7;
+    ManagedIcebergListTables list_tables = 8;
+    ManagedIcebergTableQuery table = 9;
+  }
+}
+
+message ManagedIcebergListNamespaces {}
+
+message ManagedIcebergNamespaceQuery { string namespace = 1; }
+
+message ManagedIcebergListTables { string namespace = 1; }
+
+message ManagedIcebergTableQuery { string namespace = 1; string table = 2; }
+
+message ManagedIcebergProperty { string key = 1; string value = 2; }
+
+message ManagedIcebergNamespaceObservation {
+  string namespace = 1;
+  repeated ManagedIcebergProperty properties = 2;
+  uint64 revision = 3;
+}
+
+message ManagedIcebergTableObservation {
+  string namespace = 1;
+  string table = 2;
+  bytes table_uuid = 3;
+  string location = 4;
+  string metadata_location = 5;
+  optional string previous_metadata_location = 6;
+  uint32 format_version = 7;
+  uint64 head_revision = 8;
+}
+
+message ManagedIcebergCatalogObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  string catalog = 5;
+  string catalog_incarnation = 6;
+  uint64 catalog_revision = 7;
+  bool present = 8;
+  repeated ManagedIcebergNamespaceObservation namespaces = 9;
+  repeated ManagedIcebergTableObservation tables = 10;
+}
+
+message ReadManagedIcebergCatalogResponse {
+  oneof result {
+    ManagedIcebergCatalogObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+message ReadFileRegistryRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  reserved 3 to 9;
+  oneof query {
+    FileRegistryFileSpaceById file_space_by_id = 10;
+    FileRegistryFileSpaceByName file_space_by_name = 11;
+    FileRegistryListFileSpaces list_file_spaces = 12;
+    FileRegistryStorageProfileCurrent storage_profile_current = 13;
+    FileRegistryStorageProfileRevision storage_profile_revision = 14;
+    FileRegistryListStorageProfiles list_storage_profiles = 15;
+  }
+}
+
+message FileRegistryFileSpaceById { bytes file_space_id = 1; }
+
+message FileRegistryFileSpaceByName {
+  uint32 space_type = 1;
+  string catalog = 2;
+  string schema = 3;
+  string name = 4;
+}
+
+message FileRegistryListFileSpaces {
+  uint32 space_type = 1;
+  optional string catalog = 2;
+  optional string schema = 3;
+}
+
+message FileRegistryStorageProfileCurrent { string name = 1; }
+
+message FileRegistryStorageProfileRevision {
+  string name = 1;
+  bytes incarnation_id = 2;
+  uint64 revision = 3;
+}
+
+message FileRegistryListStorageProfiles {}
+
+message FileRegistryCut {
+  RaftLogId applied = 1;
+  AnchorInstant observed_at = 2;
+}
+
+message ReadFileRegistryResponse {
+  oneof result {
+    FileRegistryFileSpaceObservation file_space = 1;
+    FileRegistryFileSpaceListObservation file_spaces = 2;
+    FileRegistryStorageProfileObservation storage_profile = 3;
+    FileRegistryStorageProfileListObservation storage_profiles = 4;
+    FileRegistryMissing missing = 5;
+    SourceAuthorityUnavailable unavailable = 6;
+  }
+  ReadRoute route = 7; // exact selected source route echoed for client binding
+}
+
+message FileRegistryFileSpaceObservation {
+  FileRegistryFileSpace space = 1;
+  FileRegistryCut cut = 2;
+}
+
+message FileRegistryFileSpaceListObservation {
+  repeated FileRegistryFileSpace spaces = 1;
+  FileRegistryCut cut = 2;
+}
+
+message FileRegistryStorageProfileObservation {
+  FileRegistryStorageProfile profile = 1;
+  FileRegistryCut cut = 2;
+}
+
+message FileRegistryStorageProfileListObservation {
+  repeated FileRegistryStorageProfile profiles = 1;
+  FileRegistryCut cut = 2;
+}
+
+message FileRegistryMissing { FileRegistryCut cut = 1; }

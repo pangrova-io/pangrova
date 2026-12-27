@@ -296,7 +296,7 @@ fn exact_original_prefix_pack_and_distinct_independent_observer() {
     verified.push(verify(&pack_slot));
     let (manifest, pack, _) = stage_verified_objects(&a, &header, &terminal, &verified).unwrap();
     let mut raw_retirement =
-        crate::original_v2::pangrova::protocol::v2::LanceBlobStageControlResult {
+        meta_capability::original_v2::pangrova::protocol::v2::LanceBlobStageControlResult {
             invocation_id: issue.invocation_id.clone(),
             request_sha256: issue.request_sha256.to_vec(),
             state: 2,
@@ -355,7 +355,7 @@ fn exact_original_prefix_pack_and_distinct_independent_observer() {
         &observer_current,
     )
     .unwrap();
-    use crate::original_v2::pangrova::protocol::v2::{
+    use meta_capability::original_v2::pangrova::protocol::v2::{
         lance_blob_candidate_observe_result::FieldRows, LanceBlobCandidateObserveResult,
         LanceBlobExtentRoot, LanceBlobObserverInvocation, WorkerExecutionIdentity,
     };

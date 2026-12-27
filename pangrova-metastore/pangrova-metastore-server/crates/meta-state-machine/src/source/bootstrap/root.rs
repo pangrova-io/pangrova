@@ -239,13 +239,13 @@ pub(crate) fn stage(
     };
     // All exact bootstrap receipt digests are fixed width. This sizes only
     // the same canonical type; the placeholder is never stored or returned.
-    let amount = state::operation_receipt_storage_bytes(
-        scope,
-        &OperationReceipt::SourceAuthority(receipt(placeholder)),
-        rb.max_receipt_payload as usize,
-    )
-    .map_err(err)?;
-    let Some(rb) = rb.admit_encoded_bytes(amount).map_err(err)? else {
+    let Some((rb, _)) = rb
+        .admit_receipt(
+            scope,
+            &OperationReceipt::SourceAuthority(receipt(placeholder)),
+        )
+        .map_err(err)?
+    else {
         return Ok(TypedResponse::NotAdmitted {
             operation_id: op.clone(),
             intent_sha256: digest,
@@ -260,13 +260,19 @@ pub(crate) fn stage(
         .map_err(err)?;
     let outcome = match &intent.action {
         SourceBootstrapAction::ImportPage(page) => {
-            // Malformed/foreign signed operator input is a known typed denial.
-            if page.verify(&pending, &policy, before, provider).is_err() {
-                return Ok(reject(RootActorRejection::PermissionDenied));
-            }
-            let plan = crate::source::bootstrap::page::prepare_source_bootstrap_page(
-                view, g, before, applied, &policy, &pending, page, provider,
-            )?;
+            let import = super::page::SourceImportView {
+                view,
+                generation: g,
+                previous: before,
+                clock: cmd.observed_at,
+                policy: &policy,
+                pending: &pending,
+                provider,
+            };
+            let plan = match import.prepare_page(applied, page)? {
+                Ok(plan) => plan,
+                Err(reason) => return Ok(reject(reason)),
+            };
             if !plan.is_new() {
                 return Err(err("source import page admitted without original receipt"));
             }
@@ -416,7 +422,7 @@ pub(crate) fn stage_catalog_qualification(
     if intent.verify(&policy, provider).is_err() {
         return Ok(reject(RootActorRejection::PermissionDenied));
     }
-    let plan = crate::source::bootstrap::page::prepare_catalog_config_qualification(
+    let plan = super::catalog::prepare_qualification(
         view,
         g,
         before,
@@ -449,10 +455,7 @@ pub(crate) fn stage_catalog_qualification(
     let (rr, rb) = ReceiptBudget::decode(&rb_raw).map_err(err)?;
     prior(rr, before.index)?;
     let receipt_key = state::receipt_key(g, scope, op).map_err(err)?;
-    let amount =
-        state::operation_receipt_storage_bytes(scope, &value, rb.max_receipt_payload as usize)
-            .map_err(err)?;
-    let Some(rb) = rb.admit_encoded_bytes(amount).map_err(err)? else {
+    let Some((rb, receipt_bytes)) = rb.admit_receipt(scope, &value).map_err(err)? else {
         return Ok(TypedResponse::NotAdmitted {
             operation_id: op.clone(),
             intent_sha256: digest,
@@ -470,11 +473,7 @@ pub(crate) fn stage_catalog_qualification(
         .put(Family::State, &rb_key, &rb.encode(revision).map_err(err)?)
         .map_err(err)?;
     batch
-        .put(
-            Family::Auxiliary,
-            &receipt_key,
-            &value.encode(rb.max_receipt_payload as usize).map_err(err)?,
-        )
+        .put(Family::Auxiliary, &receipt_key, &receipt_bytes)
         .map_err(err)?;
     batch
         .put(

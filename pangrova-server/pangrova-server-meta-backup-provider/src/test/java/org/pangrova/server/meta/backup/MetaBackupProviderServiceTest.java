@@ -125,7 +125,7 @@ class MetaBackupProviderServiceTest {
         }
     }
 
-    @Test void reverseCoverageRejectsDuplicatePurposeAndNumericObserverOrder() throws IOException {
+    @Test void reverseCoverageUsesGeneratedProtobufSemanticsWithinMethodBounds() throws IOException {
         var client = org.pangrova.metastore.client.MetaBackupAuthorityClient.COVERAGE_READ;
         var server = RootFixture.COVERAGE_READ;
         var request = MetaCoverageExtensionAuthorityRequest.newBuilder()
@@ -133,19 +133,42 @@ class MetaBackupProviderServiceTest {
         try (var wire = client.streamRequest(request)) {
             assertEquals(request, server.parseRequest(wire));
         }
-        // A generated parser would retain only the second purpose.
-        var duplicate = new ByteArrayInputStream(new byte[]{0x12, 0, 0x1a, 0});
-        assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(io.grpc.StatusRuntimeException.class,
-                () -> server.parseRequest(duplicate)).getStatus().getCode());
+        // Standard oneof selection keeps only the last purpose, in both orders.
+        var reconcile = new ByteArrayInputStream(new byte[]{0x12, 0, 0x1a, 0});
+        assertEquals(request, server.parseRequest(reconcile));
+        var preview = new ByteArrayInputStream(new byte[]{0x1a, 0, 0x12, 0});
+        assertEquals(MetaCoverageExtensionAuthorityRequest.newBuilder()
+                .setPreviewStarted(MetaCoverageExtensionStart.getDefaultInstance()).build(),
+                server.parseRequest(preview));
 
         var observer = MetaCoverageExtensionAuthorityObservation.newBuilder().setRequest(request)
                 .setCurrentReadOnlyObserver(MetaCoverageExtensionObserver.getDefaultInstance())
                 .setProviderLogicalId("p").setProviderProcessIncarnation("i").build();
         var generated = MetaBackupOperationAuthorityServiceGrpc.getReadCurrentCoverageExtensionMethod();
-        try (var canonical = server.streamResponse(observer); var numeric = generated.streamResponse(observer)) {
-            assertEquals(observer, client.parseResponse(canonical));
+        try (var wire = server.streamResponse(observer); var numeric = generated.streamResponse(observer)) {
+            assertEquals(observer, client.parseResponse(wire));
+            assertEquals(observer, client.parseResponse(numeric));
+        }
+        // Prost writes the selected observer before fields 5 and 6.
+        var interleaved = new ByteArrayInputStream(new byte[]{0x0a, 2, 0x1a, 0, 0x3a, 0, 0x2a, 1, 'p', 0x32, 1, 'i'});
+        assertEquals(observer, client.parseResponse(interleaved));
+        // A legal unknown length-delimited field (100) ends exactly at the method bound.
+        int limit = 32 * 1024;
+        byte[] exact = new byte[limit];
+        byte[] prefix = {(byte) 0xa2, 6, (byte) 0xfb, (byte) 0xff, 1};
+        System.arraycopy(prefix, 0, exact, 0, prefix.length);
+        assertEquals(MetaCoverageExtensionAuthorityRequest.parseFrom(exact),
+                server.parseRequest(new ByteArrayInputStream(exact)));
+        assertEquals(MetaCoverageExtensionAuthorityObservation.parseFrom(exact),
+                client.parseResponse(new ByteArrayInputStream(exact)));
+        byte[] over = java.util.Arrays.copyOf(exact, limit + 1);
+        over[2] = (byte) 0xfc;
+        assertEquals(limit + 1, MetaCoverageExtensionAuthorityRequest.parseFrom(over).getSerializedSize());
+        for (var invalid : new byte[][]{{0x12, 0, 0x1a, 1}, {0x3a, 1}, {0}, over}) {
+            assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(io.grpc.StatusRuntimeException.class,
+                    () -> server.parseRequest(new ByteArrayInputStream(invalid))).getStatus().getCode());
             assertEquals(Status.Code.DATA_LOSS, assertThrows(io.grpc.StatusRuntimeException.class,
-                    () -> client.parseResponse(numeric)).getStatus().getCode());
+                    () -> client.parseResponse(new ByteArrayInputStream(invalid))).getStatus().getCode());
         }
     }
 
@@ -350,6 +373,7 @@ class MetaBackupProviderServiceTest {
                             original, archiveOriginal, start.getClaim().getOwner(), verify.getCurrentOwner(),
                             horizon.plusSeconds(90), authority);
                     verifySuccessorObserver(ca, root, rootServer.getPort(), rootFixture, reconciliation);
+                    verifyWritableProviderReadback(sdk, storage, original, horizon);
                     assertEquals(2, storage.objectCount());
                     rootFixture.loseAdmission = false;
                     verifyOrdinaryArchives(channel, blocking, recovery, rootFixture, storage, location, archiveLocation,
@@ -927,6 +951,18 @@ class MetaBackupProviderServiceTest {
         assertEquals(payloads, storage.payloadReadCount());
     }
 
+    private static void verifyWritableProviderReadback(MetaBackupObjectProvider sdk, StorageFixture storage,
+            MetaBackupObjectRevision original, Instant required) throws IOException {
+        var target = original.getTarget();
+        var revision = new org.pangrova.common.file.ExactObjectRevision(sdk.routeProvider(), sdk.routeScopeSha256(),
+                target.getObjectKey(), original.getVersionId(), target.getSizeBytes());
+        String expected = HexFormat.of().formatHex(target.getContentSha256().toByteArray());
+        int before = storage.requestCount();
+        var proof = sdk.reconcileCoverageRetention(revision, expected, required, budget());
+        assertEquals(expected, proof.sha256());
+        storage.assertCoverageReadback(before, original);
+    }
+
     private static MetaCoverageExtensionReconcile verifyCoverageExtension(
             MetaBackupProviderServiceGrpc.MetaBackupProviderServiceBlockingStub originalCaller,
             MetaBackupProviderServiceGrpc.MetaBackupProviderServiceBlockingStub recovery, RootFixture root,
@@ -983,9 +1019,11 @@ class MetaBackupProviderServiceTest {
                 .setExpectedCurrentProgressSha256(admitted.getAdmittedProgressSha256())
                 .setCurrentOwner(successor).setAbsoluteDeadline(coverageDeadline()).build();
         assertThrows(io.grpc.StatusRuntimeException.class, () -> originalCaller.reconcileExactCoverageRetention(reconcile));
+        int beforeReconcile = storage.requestCount();
         var reconciled = recovery.reconcileExactCoverageRetention(reconcile);
         assertEquals(scoped, reconciled.getReadback().getOriginal());
         assertEquals(scoped.getTarget().getContentSha256(), reconciled.getReadback().getObservedContentSha256());
+        storage.assertCoverageReadback(beforeReconcile, scoped);
         assertEquals(2, storage.retentionPuts());
         assertEquals(2, storage.objectCount());
 
@@ -1112,6 +1150,27 @@ class MetaBackupProviderServiceTest {
         }
         boolean requestsEmpty() { return requestCount() == 0; }
         int requestCount() { return s3 != null ? s3.requests().size() : oss.requests().size(); }
+
+        void assertCoverageReadback(int before, MetaBackupObjectRevision revision) {
+            // One exact version/encryption stat, then fixed retention on both sides of the content GET.
+            // S3 returns retention on HEAD. OSS observes it separately after each pinned HEAD.
+            if (s3 != null) {
+                assertEquals(List.of("HEAD", "HEAD", "GET", "HEAD"), s3.requests().stream().skip(before)
+                        .map(r -> exactOperation(revision, r.method(), r.path(), r.query())).toList());
+            } else {
+                assertEquals(List.of("HEAD", "HEAD", "GET retention", "GET", "HEAD", "GET retention"),
+                        oss.requests().stream().skip(before)
+                                .map(r -> exactOperation(revision, r.method(), r.path(), r.query())).toList());
+            }
+        }
+
+        private static String exactOperation(MetaBackupObjectRevision revision, String method, String path,
+                String query) {
+            assertEquals("/bucket/" + revision.getTarget().getObjectKey(), path);
+            assertTrue(query != null && List.of(query.split("&")).contains("versionId=" + revision.getVersionId()));
+            return query.contains("retention") ? method + " retention" : method;
+        }
+
         int payloadReadCount() {
             return s3 != null ? (int) s3.requests().stream().filter(r -> r.method().equals("GET")).count()
                     : (int) oss.requests().stream().filter(r -> r.method().equals("GET")
@@ -1178,7 +1237,7 @@ class MetaBackupProviderServiceTest {
     private static final class RootFixture extends MetaBackupOperationAuthorityServiceGrpc
             .MetaBackupOperationAuthorityServiceImplBase {
         private static final MethodDescriptor<MetaCoverageExtensionAuthorityRequest,
-                MetaCoverageExtensionAuthorityObservation> COVERAGE_READ = MetaWireCodec.strictIncoming(
+                MetaCoverageExtensionAuthorityObservation> COVERAGE_READ = MetaWireCodec.boundedRequest(
                         org.pangrova.metastore.client.MetaBackupAuthorityClient.COVERAGE_READ,
                         MetaCoverageExtensionAuthorityRequest.parser(), 32 * 1024);
 

@@ -51,6 +51,9 @@ pub fn qualify_source_transport(
     limits: crate::ApplyLimits,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<SourceAuthorization>> {
+    if intent.require_ordinary_authority().is_err() {
+        return Ok(None);
+    }
     let mut selected = Selected {
         view,
         generation: g,
@@ -520,13 +523,6 @@ pub fn qualify_source_transport(
                 expires_at: Some(expires),
             }
         }
-        // Dedicated pending root-admin entry is not an ordinary status/prepare.
-        SourceIntent::ManagedFormat(i) => {
-            if !format::select(&mut selected, i, target, now)? {
-                no!()
-            }
-            SourceAuthorization { expires_at: None }
-        }
         SourceIntent::FileSpace(_) | SourceIntent::StorageProfile(_) => {
             let Some(expires) = file::require_authority(&mut selected, target, now, intent)? else {
                 no!()
@@ -535,12 +531,9 @@ pub fn qualify_source_transport(
                 expires_at: Some(expires),
             }
         }
-        SourceIntent::QualifyCatalogConfig(_) => no!(),
-        SourceIntent::QualifyNativeProofPolicy(i) => {
-            let _signature_only =
-                proof_policy::verify_signature_cut(&mut selected, i, target, now, provider)?;
-            no!()
-        }
+        SourceIntent::QualifyCatalogConfig(_)
+        | SourceIntent::ManagedFormat(_)
+        | SourceIntent::QualifyNativeProofPolicy(_) => no!(),
     };
     Ok((!selected.exhausted).then_some(authorization))
 }
@@ -567,7 +560,7 @@ pub fn prepare_original_task_selection(
         meta_protocol::source::task::OriginalSourceTask,
     )>,
 > {
-    use meta_protocol::original_v2::pangrova::protocol::v2::write_output_binding::Binding;
+    use meta_capability::original_v2::pangrova::protocol::v2::write_output_binding::Binding;
     use meta_protocol::source::acl::TableIdentity;
     use meta_protocol::source::publication::SourceIdentity;
     use meta_protocol::source::task::{

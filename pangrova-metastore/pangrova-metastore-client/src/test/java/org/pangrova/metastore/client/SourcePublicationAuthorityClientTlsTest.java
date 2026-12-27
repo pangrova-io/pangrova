@@ -156,8 +156,9 @@ final class SourcePublicationAuthorityClientTlsTest {
             var owner = new SourceTaskIntentCodec.Owner(source, coordinator, "writer", "14".repeat(32),
                     "15".repeat(32), 8, 9, "16".repeat(32));
             var role = new SourceTaskIntentCodec.Logical();
-            var original = api.originalTaskFrame(owner, role, f.certificate, new SourceTaskIntentCodec.Start(),
-                    ByteString.copyFromUtf8("task-frame-start"), deadline);
+            var action = new SourceTaskIntentCodec.Start();
+            var operation = ByteString.copyFromUtf8("task-frame-start");
+            var original = api.originalTaskFrame(owner, role, f.certificate, action, operation, deadline);
             f.service.mode = 5;
             assertEquals(Status.Code.DATA_LOSS,
                     assertThrows(StatusRuntimeException.class, () -> api.mutate(original, workflow(deadline)))
@@ -171,6 +172,10 @@ final class SourcePublicationAuthorityClientTlsTest {
             var entered = assertInstanceOf(SourcePublicationAuthorityClient.Entered.class,
                     api.mutate(original, workflow));
             assertEquals(6, entered.claim(original, workflow).getTaskProgress().getAction());
+            var encoded = SourceTaskIntentCodec.frame(owner, role, f.certificate, action, operation, deadline);
+            assertEquals(encoded.intentSha256(), f.service.lastMutation.getIntentSha256());
+            IntentEnvelopeAssertions.assertEnvelope(f.service.lastMutation.getTask(), 30,
+                    encoded.canonicalOriginalBody(), encoded.intentSha256());
             assertThrows(StatusRuntimeException.class, () -> entered.claim(original, workflow));
             assertEquals(3, f.service.mutations.get());
         }
@@ -483,6 +488,7 @@ final class SourcePublicationAuthorityClientTlsTest {
         final AtomicInteger resolutions = new AtomicInteger();
         final AtomicInteger registrations = new AtomicInteger();
         volatile RegisterOriginalSourceTaskRequest last;
+        volatile SourceAuthorityMutationRequest lastMutation;
         volatile SourceAcceptedOutcome accepted;
         volatile int mode;
 
@@ -542,6 +548,7 @@ final class SourcePublicationAuthorityClientTlsTest {
         @Override
         public void mutateSourceAuthority(SourceAuthorityMutationRequest request,
                 StreamObserver<SourceAuthorityMutationResponse> out) {
+            lastMutation = request;
             int count = mutations.incrementAndGet();
             if (mode == 2) {
                 out.onError(Status.UNAVAILABLE.asRuntimeException());

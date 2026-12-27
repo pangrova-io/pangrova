@@ -28,16 +28,21 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
+
+import static org.pangrova.metastore.client.CoordinatorMembershipClient.HARD_OPERATION_BUDGET;
 
 /** One local Coordinator's original hard lease. This is not the cache-readiness or singleton-control authority. */
 @Internal
 public final class CoordinatorMembershipSession {
-    private static final Duration HARD_OPERATION_BUDGET = Duration.ofSeconds(10);
     private final CoordinatorMembershipClient client;
     private final CoordinatorRegistration registration;
-    private final Duration lease;
     private final long leaseMillis;
+    private final LongSupplier monotonicClock;
     private CoordinatorMembershipMutationRequest pending;
+    private long pendingLeaseStartNanos;
+    private Instant pendingLeaseStartWall;
+    private Instant pendingLeaseLatestWall;
     private CoordinatorMembershipReceipt current;
     private MetaCallDeadline leaseDeadline;
     private boolean terminal;
@@ -86,11 +91,16 @@ public final class CoordinatorMembershipSession {
 
     CoordinatorMembershipSession(CoordinatorMembershipClient client, CoordinatorRegistration registration,
             Duration lease) {
+        this(client, registration, lease, System::nanoTime);
+    }
+
+    CoordinatorMembershipSession(CoordinatorMembershipClient client, CoordinatorRegistration registration,
+            Duration lease, LongSupplier monotonicClock) {
         this.client = Objects.requireNonNull(client);
+        this.monotonicClock = Objects.requireNonNull(monotonicClock);
         this.registration = Objects.requireNonNull(registration);
         CoordinatorMembershipIntentCodec.registrationSha256(registration);
-        this.lease = Objects.requireNonNull(lease);
-        leaseMillis = lease.toMillis();
+        leaseMillis = Objects.requireNonNull(lease).toMillis();
         if (leaseMillis <= 0) throw new IllegalArgumentException("Invalid Coordinator hard lease");
     }
 
@@ -462,6 +472,7 @@ public final class CoordinatorMembershipSession {
 
     private Optional<CoordinatorMembershipReceipt> resolvePending(Instant statusDeadline, Runnable afterRead) {
         if (pending == null || terminal) throw new IllegalStateException("No unresolved Coordinator operation");
+        observePendingLease();
         var response = client.resolve(pending, capHardDeadline(statusDeadline, null));
         afterRead.run();
         return response.hasReceipt() ? Optional.of(accept(response.getReceipt())) : Optional.empty();
@@ -581,17 +592,31 @@ public final class CoordinatorMembershipSession {
         suspendForRpc();
         // One cap covers both the exact enrollment round trip and mutation. A catalog workflow
         // may materialize for longer outside this monitor, but cannot monopolize hard renewal here.
+        long started = monotonicClock.getAsLong();
+        Instant wall = Instant.now();
         deadline = capHardDeadline(deadline, current == null ? null : leaseDeadline);
-        var selected = client.readEnrollment(deadline);
+        var workflow = MetaCallDeadline.fromOriginalSample(deadline, HARD_OPERATION_BUDGET,
+                wall, started, wall, Instant::now, monotonicClock);
+        var selected = client.readEnrollment(deadline, workflow);
         if (!selected.hasEnrollment()) throw new IllegalStateException("Current Coordinator enrollment unavailable");
         var original = client.prepare(action, selected.getEnrollment(), deadline);
         if (current != null) requireLive();
         // Freeze before exactly one direct request. A transport exception or
         // unavailable response cannot authorize any alternate operation.
         beforeMutation.run();
-        pending = original;
-        pendingCatalogInstall = install;
-        var response = client.mutate(original);
+        workflow.requireLive();
+        // A status read may have its own transport deadline, but it cannot restart this lease.
+        long leaseStartNanos = monotonicClock.getAsLong();
+        Instant leaseStartWall = Instant.now();
+        var response = client.mutate(original, workflow, () -> {
+            // Local validation and deadline checks can still fail before dispatch.
+            // Once the transport takes over, retain the original even on timeout.
+            pendingLeaseStartNanos = leaseStartNanos;
+            pendingLeaseStartWall = leaseStartWall;
+            pendingLeaseLatestWall = leaseStartWall;
+            pending = original;
+            pendingCatalogInstall = install;
+        });
         if (response.hasReceipt()) return accept(response.getReceipt());
         if (response.hasRejected()) {
             pending = null;
@@ -635,6 +660,28 @@ public final class CoordinatorMembershipSession {
         return requested.isBefore(bounded) ? requested : bounded;
     }
 
+    private void observePendingLease() {
+        Instant now = Instant.now();
+        if (now.isBefore(pendingLeaseLatestWall) || monotonicClock.getAsLong() - pendingLeaseStartNanos < 0) {
+            pendingLeaseStartWall = null;
+        }
+        pendingLeaseLatestWall = now;
+    }
+
+    private MetaCallDeadline originalLease(Instant expiry) {
+        observePendingLease();
+        if (pendingLeaseStartWall == null) return null;
+        try {
+            return MetaCallDeadline.fromOriginalSample(expiry, Duration.ofMillis(leaseMillis),
+                    pendingLeaseStartWall, pendingLeaseStartNanos, pendingLeaseLatestWall,
+                    Instant::now, monotonicClock);
+        } catch (StatusRuntimeException expired) {
+            if (expired.getStatus().getCode() != Status.Code.DEADLINE_EXCEEDED) throw expired;
+            // Preserve the exact historical receipt without admitting work under an elapsed lease.
+            return null;
+        }
+    }
+
     private CoordinatorMembershipReceipt accept(CoordinatorMembershipReceipt receipt) {
         if (pending == null || !pending.getOperationId().equals(receipt.getOperationId())
                 || !CoordinatorMembershipIntentCodec.digestEquals(pending.getIntentSha256(), receipt.getIntentSha256())
@@ -663,7 +710,7 @@ public final class CoordinatorMembershipSession {
             throw new IllegalStateException("Coordinator receipt extended retirement or regressed lease");
         }
         if (!expiry.equals(oldExpiry)) {
-            leaseDeadline = expiry.isAfter(Instant.now()) ? MetaCallDeadline.start(expiry, lease) : null;
+            leaseDeadline = originalLease(expiry);
         }
         var install = pendingCatalogInstall;
         // The deadline has its own monitor. Sample it before the short admission section.

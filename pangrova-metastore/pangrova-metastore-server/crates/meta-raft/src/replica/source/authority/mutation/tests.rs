@@ -4,11 +4,11 @@ use super::*;
 use meta_common::digest::sha256;
 use meta_protocol::{
     object::{ImmutableObjectRef, ImmutableObjectTarget, ObjectProvider},
-    original_v2::pangrova::protocol::v2::{
+    root::directory::EXECUTION_OWNER_SCOPE,
+    source::task::frames::{
         write_output_binding::Binding, TaskAdmissionSealRequest, TaskAttemptId, TaskRequest,
         WriteOutputBinding,
     },
-    root::directory::EXECUTION_OWNER_SCOPE,
     source::{
         acl::TableIdentity,
         publication::{SourceIdentity, SourceIntentPreimage},

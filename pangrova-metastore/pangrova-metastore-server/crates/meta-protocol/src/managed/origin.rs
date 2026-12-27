@@ -583,6 +583,10 @@ mod tests {
                 },
             },
         ));
+        assert_eq!(
+            body.require_ordinary_authority(),
+            Err(crate::source::publication::SourceAuthorityRejection::Unsupported)
+        );
         let wire = body.encode_body().unwrap();
         assert_eq!(wire[0], 3);
         assert_eq!(

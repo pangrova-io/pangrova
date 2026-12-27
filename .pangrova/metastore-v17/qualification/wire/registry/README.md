@@ -1,10 +1,89 @@
-# Canonical Meta Worker Registry wire qualification
+# Worker Registry wire qualification
 
-The inputs are regenerated directly from the one product `meta_service.proto`, with its actual imported `meta_types.proto` and `meta_peer.proto`. This fixture does not declare another schema. The Java oracle independently encodes original canonical typed Worker intent and registration bytes. The Rust oracle validates the same generated requests against the actual current Meta protocol `WorkerIntent`, `WorkerRegistrationRecord` and `WorkerLeaseRecord`, verifies the exact original static/lease digest join including the root-qualified pool, and checks presence and exact typed response/request shape. All seven mutations, receipt lookup, Get, List and Watch are represented. The 66 compact byte identities (29 accepted and 37 rejected) and the two additional strict raw unknown/duplicate-oneof refusals are checked using the fixed generated Java/Prost versions. The synthetic inventory and cursor seal fixture values are **not** valid actor admission or credentials. Actual full original capability validation, enrolled authenticated actor/role, current directory/ReadIndex, server cursor expiry and same-owner commit remain independent product requirements.
+This optional local probe exercises the current Java and Rust representations of
+all seven durable Registry mutations, operation lookup, Get, List and Watch.
+It runs separately from R0 dependency qualification and S08 storage tests.
 
-Run `run-registry-wire-probe.sh` with the pinned compiler/runtime and actual current product Meta protocol Rust library from the same source, in a new empty output directory. Existing R0 lock and explicit dependency paths are checked; no private raw fixtures or generated classes belong in source control. Soft telemetry is intentionally absent from this durable Registry schema; its original test-only fixture must not be mistaken for a production second protocol and remains separately qualified until the actual non-Raft path is established.
+## Run from the repository root
 
-The typed QueryJournal and original transfer chronology successor retains the unchanged pool vectors using the same selected product model and canonical root proto: 66 generated reciprocal vectors plus 2 strict raw. The exact generated Meta descriptor SHA-256 is `cd448d489a538e5f6d894abbd635dbea5eb4293d87509e8769196a91d75d8509`.
-The 56 previous vectors retain their names, classes and expected results. Fourteen byte identities intentionally change because even an absent pool has explicit canonical presence in the static registration commitment. Ten additional vectors cover an exact pooled member and receipt, valid maximum Unicode scalar count and U+001C (not Unicode White_Space), blank pool, changed pool digest, and exact pooled Resolve. The receipt vectors use the one known prior registration fixture for digest correlation; a standalone reply cannot reconstruct arbitrary original static registration bytes. No previously accepted actor or server authority is inferred.
+Use Bash, Python 3.11 or later, JDK 17, protoc 36.2, protobuf-java 4.36.2 and
+the workspace Rust 1.98.1 toolchain. The host Rust target and the dependencies
+selected by the product workspace lock must already be available offline.
+Supply absolute paths for `JAVA_HOME`, `PROTOC` and `PROTOBUF_JAVA`. The latter
+points to the protobuf-java runtime jar. `PYTHON`, `RUSTC` and `CARGO` default
+to `python3`, `rustc` and `cargo` on PATH.
 
-The runner regenerates the single canonical schema and verifies compact golden identities. The local reciprocal check used pinned Java classes generated from the same current schema (all current canonical Java classes regenerated), pinned current Prost generation and the actual current default-feature Meta protocol Rust library. The internal Worker telemetry certificate check and root authority are separate product qualifications.
+```bash
+export JAVA_HOME PROTOC PROTOBUF_JAVA
+export OUT="$(mktemp -d)"
+bash .pangrova/metastore-v17/qualification/wire/registry/run-registry-wire-probe.sh
+```
+
+Choose a fresh empty output directory for every run. The script builds
+`meta-protocol` with `rpc` from the MetaServer workspace using
+`cargo build --locked --offline`. Its private target separates host libraries
+from build dependencies. The Rust oracle links the resulting
+`meta_protocol::rpc` types and Worker domain model. Java generation consumes
+that same build's `meta-v1.descriptor` with the shared Meta v1 proto filenames
+discovered by the product build. There is no separate Rust generator.
+
+The runner prints SHA-256 values for the product lock, descriptor and protocol
+library. Generated classes, binaries, the descriptor and both complete vector
+TSVs stay under `OUT`. Keep them outside the repository.
+
+## Pass criteria
+
+1. The original Java oracle independently constructs the typed intent and
+   registration bytes. Every generated message must decode and re-encode
+   byte-for-byte in Rust, including all negative cases.
+2. Rust checks canonical `WorkerIntent`, `WorkerRegistrationRecord` and
+   `WorkerLeaseRecord` semantics, explicit presence, static/lease digest joins
+   and pool binding. Exactly 29 cases must pass and 37 must fail semantic
+   checks. Receipts use the one known prior registration fixture.
+3. Java parses and re-encodes Rust's output. The two TSVs must agree exactly.
+   All 66 names, kinds, outcomes, byte lengths and SHA-256 values must match
+   the sealed `vector-sha256.tsv` in order.
+4. Two additional controls append an unknown field and a duplicate oneof.
+   The ordinary generated parser must accept both frames and the fixture's
+   exact-byte comparator must reject both. These controls concern the golden
+   bytes only. The product RPC codec permits protobuf evolution.
+
+Synthetic inventory and cursor seals give no evidence of actor admission,
+capability validity, current authority, cursor expiry, ReadIndex or durability.
+Telemetry and the live service require separate checks.
+
+## Historical evidence
+
+The original six-entry public manifest is preserved byte-for-byte at
+[history/52e1266faeefed2edae090f8e7d8a3403afa503a.sha256](history/52e1266faeefed2edae090f8e7d8a3403afa503a.sha256).
+Its relative paths refer to that Git tree. Verify those exact source objects
+without installing or executing the old runner.
+
+```bash
+wire=.pangrova/metastore-v17/qualification/wire/registry
+revision=52e1266faeefed2edae090f8e7d8a3403afa503a
+python3 -B - "$wire" "$revision" <<'PY'
+import hashlib
+from pathlib import Path
+import subprocess
+import sys
+
+directory, revision = sys.argv[1:]
+def original(name):
+    return subprocess.check_output(["git", "show", f"{revision}:{directory}/{name}"])
+
+manifest = Path(directory, "history", revision + ".sha256").read_bytes()
+if manifest != original("public-manifest.sha256"):
+    raise SystemExit("Historical manifest differs")
+for row in manifest.decode().splitlines():
+    digest, name = row.split()
+    if hashlib.sha256(original(name)).hexdigest() != digest:
+        raise SystemExit(f"Historical file differs {name}")
+print("Historical Registry source identities verified")
+PY
+```
+
+The previous descriptor identity, dependency selection and reported results
+remain in that revision's README and scripts. The current probe retains the
+original Java source and vector manifest. Historical results do not qualify
+the current product build.

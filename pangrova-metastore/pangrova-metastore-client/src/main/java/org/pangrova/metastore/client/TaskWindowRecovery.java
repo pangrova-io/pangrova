@@ -41,13 +41,13 @@ public final class TaskWindowRecovery {
     private static final int MAX_RESOLVE = MAX_REQUEST + 4 * 1024;
     private static final Duration CAP = Duration.ofSeconds(5);
     private static final MethodDescriptor<ReadTaskWindowRequest, ReadTaskWindowResponse> READ =
-            MetaWireCodec.strict(TaskWindowServiceGrpc.getReadTaskWindowMethod(),
+            MetaWireCodec.boundedResponse(TaskWindowServiceGrpc.getReadTaskWindowMethod(),
                     ReadTaskWindowResponse.parser(), MAX_REPLY);
     private static final MethodDescriptor<TaskWindowMutationRequest, TaskWindowMutationResponse> MUTATE =
-            MetaWireCodec.strict(TaskWindowServiceGrpc.getMutateTaskWindowMethod(),
+            MetaWireCodec.boundedResponse(TaskWindowServiceGrpc.getMutateTaskWindowMethod(),
                     TaskWindowMutationResponse.parser(), MAX_REPLY);
     private static final MethodDescriptor<ResolveTaskWindowRequest, ResolveTaskWindowResponse> RESOLVE =
-            MetaWireCodec.strict(TaskWindowServiceGrpc.getResolveTaskWindowMethod(),
+            MetaWireCodec.boundedResponse(TaskWindowServiceGrpc.getResolveTaskWindowMethod(),
                     ResolveTaskWindowResponse.parser(), MAX_REPLY);
     private final ExecutionOwnerClient authority;
     private final Channel channel;

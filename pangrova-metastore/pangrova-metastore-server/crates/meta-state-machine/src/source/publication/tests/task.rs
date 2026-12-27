@@ -206,7 +206,7 @@ fn original_task_election_precedes_frame_reserve_and_exact_start_replay_cannot_r
     // The new role2 selected status checks the exact originally committed canonical attempt,
     // not a separate caller-provided current epoch, owner or worker identity.
     {
-        use meta_protocol::original_v2::pangrova::protocol::v2::{
+        use meta_capability::original_v2::pangrova::protocol::v2::{
             ExecutionOwnerIdentity, TaskAttemptId, WorkerExecutionIdentity,
         };
         use meta_protocol::source::task::canonical_attempt;

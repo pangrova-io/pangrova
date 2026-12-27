@@ -194,21 +194,37 @@ fn read_bytes<'a>(r: &mut Cursor<'a>, max: usize) -> Result<&'a [u8], CodecError
 }
 
 impl ArchiveAction {
-    pub fn requires_live_ordinary_floor(&self) -> bool {
-        !matches!(
+    pub fn is_coverage(&self) -> bool {
+        matches!(
             self,
-            Self::RootBackup(_)
-                | Self::BeginCoverage { .. }
-                | Self::StepCoverage { .. }
-                | Self::CompleteCoverage { .. }
-                | Self::CancelCoverage { .. }
-                | Self::PrepareCoverageExtension { .. }
-                | Self::StartCoverageExtension { .. }
-                | Self::AdmitCoverageExtension { .. }
-                | Self::ObserveCoverageExtension { .. }
-                | Self::Acknowledge { .. }
-                | Self::ClaimRecovery { .. }
+            ArchiveAction::BeginCoverage { .. }
+                | ArchiveAction::StepCoverage { .. }
+                | ArchiveAction::CompleteCoverage { .. }
+                | ArchiveAction::CancelCoverage { .. }
+                | ArchiveAction::PrepareCoverageExtension { .. }
+                | ArchiveAction::StartCoverageExtension { .. }
+                | ArchiveAction::AdmitCoverageExtension { .. }
+                | ArchiveAction::ObserveCoverageExtension { .. }
         )
+    }
+    pub fn is_receipt_transfer(&self) -> bool {
+        matches!(
+            self,
+            ArchiveAction::Begin { .. }
+                | ArchiveAction::Start { .. }
+                | ArchiveAction::ProviderAdmit { .. }
+                | ArchiveAction::Acknowledge { .. }
+                | ArchiveAction::Confirm { .. }
+                | ArchiveAction::ReserveIndex { .. }
+                | ArchiveAction::Retire { .. }
+        )
+    }
+    pub fn requires_live_ordinary_floor(&self) -> bool {
+        !self.is_coverage()
+            && !matches!(
+                self,
+                Self::RootBackup(_) | Self::Acknowledge { .. } | Self::ClaimRecovery { .. }
+            )
     }
     fn encode(&self, limits: ArchiveLimits) -> Result<Vec<u8>, CodecError> {
         let mut p = Vec::new();
@@ -639,48 +655,39 @@ impl ArchiveControlCommand {
         };
         Ok((actor, action))
     }
+    /// The typed tag belongs to the command budget, while the physical
+    /// Raft entry header belongs only to storage accounting.
+    fn action_for_command(&self, max_command_bytes: usize) -> Result<ArchiveAction, CodecError> {
+        let limit = max_command_bytes
+            .checked_sub(size_of::<u16>())
+            .ok_or(CodecError::Bounds)?;
+        self.checked_header(limit)?;
+        Ok(self.decode_for_policy(Self::hard(limit))?.1)
+    }
     pub fn requires_live_ordinary_floor(
         &self,
         max_command_bytes: usize,
     ) -> Result<bool, CodecError> {
-        let (_, action) = self.decode_for_policy(Self::hard(max_command_bytes))?;
-        Ok(action.requires_live_ordinary_floor())
+        Ok(self
+            .action_for_command(max_command_bytes)?
+            .requires_live_ordinary_floor())
     }
     pub fn is_receipt_work_control(&self, max_command_bytes: usize) -> Result<bool, CodecError> {
-        let (_, action) = self.decode_for_policy(Self::hard(max_command_bytes))?;
-        Ok(matches!(
-            action,
-            ArchiveAction::IssueSafetyBarrier { .. }
-                | ArchiveAction::AdvanceWatermark
-                | ArchiveAction::Begin { .. }
-                | ArchiveAction::Start { .. }
-                | ArchiveAction::ProviderAdmit { .. }
-                | ArchiveAction::Acknowledge { .. }
-                | ArchiveAction::Confirm { .. }
-                | ArchiveAction::ReserveIndex { .. }
-                | ArchiveAction::Retire { .. }
-        ))
+        let action = self.action_for_command(max_command_bytes)?;
+        Ok(action.is_receipt_transfer()
+            || matches!(
+                action,
+                ArchiveAction::IssueSafetyBarrier { .. } | ArchiveAction::AdvanceWatermark
+            ))
     }
     pub fn is_coverage_control(&self, max_command_bytes: usize) -> Result<bool, CodecError> {
-        let (_, action) = self.decode_for_policy(Self::hard(max_command_bytes))?;
-        Ok(matches!(
-            action,
-            ArchiveAction::BeginCoverage { .. }
-                | ArchiveAction::StepCoverage { .. }
-                | ArchiveAction::CompleteCoverage { .. }
-                | ArchiveAction::CancelCoverage { .. }
-                | ArchiveAction::PrepareCoverageExtension { .. }
-                | ArchiveAction::StartCoverageExtension { .. }
-                | ArchiveAction::AdmitCoverageExtension { .. }
-                | ArchiveAction::ObserveCoverageExtension { .. }
-        ))
+        Ok(self.action_for_command(max_command_bytes)?.is_coverage())
     }
     pub fn is_root_backup_control(&self, max_command_bytes: usize) -> Result<bool, CodecError> {
-        let (_, action) = self.decode_for_policy(Self::hard(max_command_bytes))?;
-        Ok(
-            self.route.scope_id == crate::root::directory::ROOT_DIRECTORY_SCOPE
-                && matches!(action, ArchiveAction::RootBackup(_)),
-        )
+        Ok(matches!(
+            self.action_for_command(max_command_bytes)?,
+            ArchiveAction::RootBackup(_)
+        ))
     }
     fn hard(max: usize) -> ArchiveLimits {
         ArchiveLimits {
@@ -690,18 +697,30 @@ impl ArchiveControlCommand {
             max_leaf_bytes: crate::index::MAX_LEAF_BYTES,
         }
     }
-    pub(crate) fn encode_payload(&self, max: usize) -> Result<Vec<u8>, CodecError> {
-        self.decode_for_policy(Self::hard(max))?;
+    fn checked_header(&self, limit: usize) -> Result<Vec<u8>, CodecError> {
         let mut p = Vec::new();
         self.route.append(&mut p)?;
         self.observed_at.append(&mut p);
         p.extend(self.expected_root);
         p.extend(self.expected_policy_sha256);
-        bytes(&mut p, &self.actor)?;
-        bytes(&mut p, &self.action)?;
-        if p.len() > max {
+        // Both byte strings have a u32 length prefix. Classification must
+        // check the same size without copying their potentially large bodies.
+        let size = p
+            .len()
+            .checked_add(2 * size_of::<u32>())
+            .and_then(|n| n.checked_add(self.actor.len()))
+            .and_then(|n| n.checked_add(self.action.len()))
+            .ok_or(CodecError::Bounds)?;
+        if size > limit {
             return Err(CodecError::Bounds);
         }
+        Ok(p)
+    }
+    pub(crate) fn encode_payload(&self, max: usize) -> Result<Vec<u8>, CodecError> {
+        let mut p = self.checked_header(max)?;
+        self.decode_for_policy(Self::hard(max))?;
+        bytes(&mut p, &self.actor)?;
+        bytes(&mut p, &self.action)?;
         Ok(p)
     }
     pub(crate) fn decode_payload(
@@ -917,6 +936,29 @@ mod tests {
             .unwrap(),
         );
         let raw = command.encode_payload(32768).unwrap();
+        let TypedCommand::ArchiveControl(control) = &command else {
+            panic!("archive fixture");
+        };
+        let exact = raw.len();
+        assert_eq!(control.is_coverage_control(exact), Ok(false));
+        assert_eq!(control.is_receipt_work_control(exact), Ok(true));
+        assert_eq!(control.is_root_backup_control(exact), Ok(false));
+        assert_eq!(
+            control.is_coverage_control(exact - 1),
+            Err(CodecError::Bounds)
+        );
+        assert_eq!(
+            control.is_receipt_work_control(exact - 1),
+            Err(CodecError::Bounds)
+        );
+        assert_eq!(
+            control.is_root_backup_control(exact - 1),
+            Err(CodecError::Bounds)
+        );
+        assert_eq!(
+            control.requires_live_ordinary_floor(exact - 1),
+            Err(CodecError::Bounds)
+        );
         assert_eq!(
             TypedCommand::decode_payload(&raw, command.required_features(), 1, 32768).unwrap(),
             command

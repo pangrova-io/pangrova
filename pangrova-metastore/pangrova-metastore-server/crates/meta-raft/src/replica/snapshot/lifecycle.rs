@@ -3,32 +3,21 @@ use super::{
     err, ioerr, limits::require_configuration, RaftReplica, SnapshotOwner, SnapshotRuntimeLimits,
 };
 use crate::{
-    codec::{log_from_library, stored_from_library, MetaConfig},
+    codec::{log_from_library, stored_from_library},
     recovery_floor::GroupRecoveryRuntime,
-    replica::apply::ApplyCore,
+    replica::apply::{commit_planned, ApplyCore},
 };
 use meta_protocol::{
     snapshot::{SnapshotContent, SnapshotLimits, SnapshotManifest},
-    state::{
-        self, GroupPlacementIdentity, ACTIVE_GENERATION_KEY, APPLIED_MEMBERSHIP_KEY,
-        GENERATION_HIGH_WATER_KEY, LAST_APPLIED_KEY, SNAPSHOT_SELECTION_KEY,
-    },
+    state::{self, GroupPlacementIdentity, GENERATION_HIGH_WATER_KEY},
     storage::STORAGE_FORMAT,
 };
-use meta_state_machine::ApplyLimits;
+use meta_state_machine::{plan, ApplyInput, ApplyLimits, NewGroupMarker, PlanContext};
 use meta_storage::{
-    ArtifactStore, AtomicBatch, CommitOutcome, Family, GroupDb, GroupDirectory, StorageIdentity,
+    ArtifactStore, CommitOutcome, Family, GroupDb, GroupDirectory, StorageIdentity,
 };
-use openraft::type_config::alias::StoredMembershipOf;
 use std::{io, sync::Arc};
 use tokio::sync::Semaphore;
-
-enum NewGroupMarker {
-    Root(meta_protocol::root::genesis::RootGenesisCommitment),
-    Target(meta_protocol::group::provision::GroupBootstrapMarker),
-    #[cfg(test)]
-    Diagnostic,
-}
 
 pub(crate) fn physical_identity(placement: &GroupPlacementIdentity) -> io::Result<StorageIdentity> {
     let bytes = placement.encode().map_err(ioerr)?;
@@ -204,7 +193,6 @@ impl RaftReplica {
         now: meta_protocol::command::InstantValue,
         crypto: Arc<rustls::crypto::CryptoProvider>,
     ) -> io::Result<(GroupDb, Self)> {
-        use meta_protocol::root::genesis::RootGenesisCommitment;
         verified.require_current(now).map_err(ioerr)?;
         verified
             .require_process(placement, actual_leaf, actual_process_incarnation)
@@ -212,34 +200,9 @@ impl RaftReplica {
         if entry.supported_features & meta_protocol::root::directory::FEATURE_ROOT_DIRECTORY == 0 {
             return Err(err("fresh root requires original committed root feature"));
         }
-        let expected = verified
-            .manifest()
-            .expected_membership(entry.membership)
-            .map_err(ioerr)?;
-        let initial_membership_sha256 =
-            meta_common::digest::sha256(&expected.encode(entry.membership).map_err(ioerr)?);
-        let marker = RootGenesisCommitment {
-            operator_signer_sha256: verified.signer_sha256(),
-            signed_manifest_sha256: verified.body_sha256(),
-            root_genesis_sha256: verified.manifest().root_genesis_sha256,
-            initial_membership_sha256,
-            unreleased_max_log_entries: verified.manifest().unreleased_max_log_entries,
-            unreleased_max_log_bytes: verified.manifest().unreleased_max_log_bytes,
-            committed_at: None,
-            ready: None,
-            retention_released: None,
-        };
+        let marker = NewGroupMarker::root(verified, entry.membership).map_err(ioerr)?;
         Self::create_with_marker(
-            directory,
-            placement,
-            batch,
-            entry,
-            apply,
-            snapshot,
-            runtime,
-            permits,
-            NewGroupMarker::Root(marker),
-            crypto,
+            directory, placement, batch, entry, apply, snapshot, runtime, permits, marker, crypto,
         )
         .await
     }
@@ -268,7 +231,7 @@ impl RaftReplica {
             snapshot,
             runtime,
             permits,
-            NewGroupMarker::Diagnostic,
+            NewGroupMarker::diagnostic(),
             crypto,
         )
         .await
@@ -337,7 +300,7 @@ impl RaftReplica {
             snapshot,
             runtime,
             permits,
-            NewGroupMarker::Target(marker.clone()),
+            NewGroupMarker::target(verified),
             crypto,
         )
         .await
@@ -354,62 +317,27 @@ impl RaftReplica {
         marker: NewGroupMarker,
         crypto: Arc<rustls::crypto::CryptoProvider>,
     ) -> io::Result<(GroupDb, Self)> {
-        use meta_protocol::root::genesis::ROOT_GENESIS_KEY;
         // Exclusive creation only. A crash before atomic provisioning leaves
         // an invalid unopened DB, never an automatic repair or empty fallback.
         require_configuration(batch, entry, apply, snapshot, runtime)?;
         let identity = physical_identity(placement)?;
-        let generation = state::encode_active_generation(1).map_err(ioerr)?;
-        let initial = stored_from_library(&StoredMembershipOf::<MetaConfig>::default())
-            .encode(entry.membership)
-            .map_err(ioerr)?;
-        let mut provision = AtomicBatch::new(batch);
-        for key in [
-            ACTIVE_GENERATION_KEY,
-            GENERATION_HIGH_WATER_KEY,
-            LAST_APPLIED_KEY,
-            APPLIED_MEMBERSHIP_KEY,
-            SNAPSHOT_SELECTION_KEY,
-            ROOT_GENESIS_KEY,
-            meta_protocol::group::provision::GROUP_BOOTSTRAP_KEY,
-        ] {
-            provision
-                .compare(Family::HardState, key, None)
-                .map_err(ioerr)?;
-        }
-        provision
-            .put(Family::HardState, ACTIVE_GENERATION_KEY, &generation)
-            .map_err(ioerr)?;
-        provision
-            .put(Family::HardState, GENERATION_HIGH_WATER_KEY, &generation)
-            .map_err(ioerr)?;
-        provision
-            .put(Family::HardState, APPLIED_MEMBERSHIP_KEY, &initial)
-            .map_err(ioerr)?;
-        match marker {
-            NewGroupMarker::Root(marker) => provision
-                .put(
-                    Family::HardState,
-                    ROOT_GENESIS_KEY,
-                    &marker.encode().map_err(ioerr)?,
-                )
-                .map_err(ioerr)?,
-            NewGroupMarker::Target(marker) => provision
-                .put(
-                    Family::HardState,
-                    meta_protocol::group::provision::GROUP_BOOTSTRAP_KEY,
-                    &marker.encode().map_err(ioerr)?,
-                )
-                .map_err(ioerr)?,
-            #[cfg(test)]
-            NewGroupMarker::Diagnostic => (),
-        }
         let owned = directory.clone();
         let permit = permits.clone().acquire_owned().await.map_err(ioerr)?;
         let db = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let db = GroupDb::create_new(&owned, &identity, batch).map_err(ioerr)?;
-            if db.commit(provision).map_err(ioerr)? != CommitOutcome::Applied {
+            let view = db.read_view().map_err(ioerr)?;
+            let ctx = PlanContext {
+                batch,
+                provider: None,
+                placement: None,
+                snapshot: None,
+            };
+            let planned = plan(ApplyInput::Provision(&marker), &view, &ctx)
+                .map_err(|failure| failure.into_io())?;
+            drop(view);
+            let (_, provision) = planned.into_apply().map_err(|failure| failure.into_io())?;
+            if commit_planned(&db, provision).map_err(ioerr)? != CommitOutcome::Applied {
                 db.quarantine();
                 return Err(err("new group bootstrap metadata unexpectedly exists"));
             }

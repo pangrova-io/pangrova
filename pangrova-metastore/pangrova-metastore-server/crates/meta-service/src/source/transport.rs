@@ -3,7 +3,7 @@ use meta_protocol::{rpc as wire, source::publication::MAX_SOURCE_COMMAND_BYTES};
 use std::sync::Arc;
 pub const MAX_CATALOG_ACL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_REGISTER_ORIGINAL_TASK_BYTES: usize =
-    meta_protocol::rpc::canonical_codec::MAX_WIRE_BYTES;
+    meta_protocol::rpc::protobuf::MAX_WIRE_BYTES;
 // The exact original typed source intents may require the existing source body
 // limit. TLS self identity is a small ordinary request, and is bounded by the
 // generated decoder before message allocation/handler entry instead.
@@ -19,6 +19,9 @@ use tonic::{
 use wire::source_authority_service_server::{
     SourceAuthorityService as SourceRpc, SourceAuthorityServiceServer,
 };
+const MUTATE_PATH: &str = "/pangrova.protocol.meta.v1.SourceAuthorityService/MutateSourceAuthority";
+const RESOLVE_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ResolveSourceAuthority";
 const SELF_ACTOR_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadCurrentSourceActor";
 const FILE_REGISTRY_READ_PATH: &str =
@@ -34,11 +37,17 @@ pub(super) const MAX_MANAGED_ICEBERG_RESPONSE_BYTES: usize =
 const REGISTER_TASK_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/RegisterOriginalSourceTask";
 const ORDINARY_BYTES: usize = 16 * 1024;
+const SOURCE_REQUEST_BYTES: usize = MAX_SOURCE_COMMAND_BYTES + 4096;
+// Mutation and resolution return the same persisted SourceAuthorityReceipt.
+// Its codec allows a full source cell. Reserve 4 KiB for protobuf framing,
+// including the nested tags and lengths of up to 64 storage profile options.
+const RECEIPT_REPLY_BYTES: usize = meta_protocol::source::publication::MAX_SOURCE_CELL_BYTES + 4096;
 const FILE_REGISTRY_REPLY_BYTES: usize = 4 * 1024 * 1024 + 64 * 1024;
 pub struct SourceAuthorityTransport<T: SourceRpc> {
     ordinary: SourceAuthorityServiceServer<T>,
     file_registry: SourceAuthorityServiceServer<T>,
     source: SourceAuthorityServiceServer<T>,
+    receipt: SourceAuthorityServiceServer<T>,
     catalog_acl: SourceAuthorityServiceServer<T>,
     managed_iceberg: SourceAuthorityServiceServer<T>,
     register: SourceAuthorityServiceServer<T>,
@@ -49,6 +58,7 @@ impl<T: SourceRpc> Clone for SourceAuthorityTransport<T> {
             ordinary: self.ordinary.clone(),
             file_registry: self.file_registry.clone(),
             source: self.source.clone(),
+            receipt: self.receipt.clone(),
             catalog_acl: self.catalog_acl.clone(),
             managed_iceberg: self.managed_iceberg.clone(),
             register: self.register.clone(),
@@ -66,8 +76,11 @@ impl<T: SourceRpc> SourceAuthorityTransport<T> {
                 .max_decoding_message_size(ORDINARY_BYTES)
                 .max_encoding_message_size(FILE_REGISTRY_REPLY_BYTES),
             source: SourceAuthorityServiceServer::from_arc(inner.clone())
-                .max_decoding_message_size(MAX_SOURCE_COMMAND_BYTES + 4096)
+                .max_decoding_message_size(SOURCE_REQUEST_BYTES)
                 .max_encoding_message_size(ORDINARY_BYTES),
+            receipt: SourceAuthorityServiceServer::from_arc(inner.clone())
+                .max_decoding_message_size(SOURCE_REQUEST_BYTES)
+                .max_encoding_message_size(RECEIPT_REPLY_BYTES),
             catalog_acl: SourceAuthorityServiceServer::from_arc(inner.clone())
                 .max_decoding_message_size(ORDINARY_BYTES)
                 .max_encoding_message_size(MAX_CATALOG_ACL_RESPONSE_BYTES),
@@ -95,19 +108,16 @@ where
         Poll::Ready(Ok(()))
     }
     fn call(&mut self, req: http::Request<B>) -> Self::Future {
-        if req.uri().path() == FILE_REGISTRY_READ_PATH {
-            self.file_registry.call(req)
-        } else if matches!(req.uri().path(), SELF_ACTOR_PATH | SQL_SESSION_READ_PATH) {
-            self.ordinary.call(req)
-        } else if req.uri().path() == CATALOG_ACL_READ_PATH {
-            self.catalog_acl.call(req)
-        } else if req.uri().path() == MANAGED_ICEBERG_READ_PATH {
-            self.managed_iceberg.call(req)
-        } else if req.uri().path() == REGISTER_TASK_PATH {
-            self.register.call(req)
-        } else {
-            self.source.call(req)
-        }
+        let service = match req.uri().path() {
+            MUTATE_PATH | RESOLVE_PATH => &mut self.receipt,
+            FILE_REGISTRY_READ_PATH => &mut self.file_registry,
+            SELF_ACTOR_PATH | SQL_SESSION_READ_PATH => &mut self.ordinary,
+            CATALOG_ACL_READ_PATH => &mut self.catalog_acl,
+            MANAGED_ICEBERG_READ_PATH => &mut self.managed_iceberg,
+            REGISTER_TASK_PATH => &mut self.register,
+            _ => &mut self.source,
+        };
+        service.call(req)
     }
 }
 

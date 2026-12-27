@@ -40,13 +40,13 @@ public final class ExecutionOwnerClient {
     private static final int MAX_FRAME = RegistryClient.MAX_CHANNEL_MESSAGE_BYTES;
     private static final Duration CAP = Duration.ofSeconds(10);
     private static final MethodDescriptor<ReadExecutionOwnershipRequest, ReadExecutionOwnershipResponse> READ =
-            MetaWireCodec.strict(ExecutionOwnerServiceGrpc.getReadExecutionOwnershipMethod(),
+            MetaWireCodec.boundedResponse(ExecutionOwnerServiceGrpc.getReadExecutionOwnershipMethod(),
                     ReadExecutionOwnershipResponse.parser(), MAX_FRAME);
     private static final MethodDescriptor<ExecutionOwnerMutationRequest, ExecutionOwnerMutationResponse> MUTATE =
-            MetaWireCodec.strict(ExecutionOwnerServiceGrpc.getMutateExecutionOwnerMethod(),
+            MetaWireCodec.boundedResponse(ExecutionOwnerServiceGrpc.getMutateExecutionOwnerMethod(),
                     ExecutionOwnerMutationResponse.parser(), MAX_FRAME);
     private static final MethodDescriptor<ResolveExecutionOwnerRequest, ResolveExecutionOwnerResponse> RESOLVE =
-            MetaWireCodec.strict(ExecutionOwnerServiceGrpc.getResolveExecutionOwnerMethod(),
+            MetaWireCodec.boundedResponse(ExecutionOwnerServiceGrpc.getResolveExecutionOwnerMethod(),
                     ResolveExecutionOwnerResponse.parser(), MAX_FRAME);
     private final Channel selected;
     private final MetaRoute route;

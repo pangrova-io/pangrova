@@ -1,5 +1,8 @@
 //! FILE namespace transitions and receipt replay.
 use super::*;
+use meta_protocol::{
+    source::publication::MAX_SOURCE_CELL_BYTES, storage::max_encoded_envelope_bytes,
+};
 
 impl Transition<'_> {
     pub(super) fn file_space(
@@ -39,6 +42,20 @@ impl Transition<'_> {
                     deletes,
                     outcome,
                 } = planned;
+                let receipt = SourceAuthorityReceipt {
+                    operation_id: cmd.operation_id.clone(),
+                    intent_sha256: cmd.intent_sha256,
+                    applied_revision: revision,
+                    absolute_deadline: cmd.absolute_deadline,
+                    outcome,
+                };
+                // The receipt contains the same full profile as the revision
+                // row plus the operation fields. Validate it before encoding
+                // rows so only a well-formed size excess is a capacity refusal.
+                let size = receipt.encode(u32::MAX as usize).map_err(err)?.len();
+                if size > max_encoded_envelope_bytes(MAX_SOURCE_CELL_BYTES).map_err(err)? {
+                    return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
+                }
                 let mut changes = source_rows(g, revision, cells)?;
                 for key in deletes {
                     changes.push(Change::Delete(key));
@@ -52,14 +69,6 @@ impl Transition<'_> {
                         }
                     }
                 }
-                let receipt = SourceAuthorityReceipt {
-                    operation_id: cmd.operation_id.clone(),
-                    intent_sha256: cmd.intent_sha256,
-                    applied_revision: revision,
-                    absolute_deadline: cmd.absolute_deadline,
-                    outcome,
-                };
-                receipt.encode(64 * 1024).map_err(err)?;
                 (changes, receipt)
             };
             Mutation {

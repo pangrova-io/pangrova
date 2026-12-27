@@ -219,8 +219,7 @@ impl CommittedCapacity {
         let history_key =
             meta_protocol::root::genesis::root_genesis_history_key(generation).map_err(ioerr)?;
         if let Some(raw) = view.read(Family::State, &history_key).map_err(ioerr)? {
-            let history = RootGenesisHistory::decode(&raw).map_err(ioerr)?;
-            let body = RootGenesisBody::decode(&history.canonical_genesis).map_err(ioerr)?;
+            let (_, body) = RootGenesisHistory::decode_with_body(&raw).map_err(ioerr)?;
             return Ok(Self::from_root_genesis_body(&body));
         }
         if let Some(raw) = view
@@ -472,6 +471,79 @@ mod tests {
         assert!(committed()
             .require_local(apply, snapshot, entry, low_page_batch)
             .is_err());
+    }
+
+    #[test]
+    fn claim_rejects_batch_that_cannot_move_every_owned_expiry() {
+        use meta_protocol::{command::InstantValue, execution::owner, state};
+        use meta_storage::{AtomicBatch, BatchError, Family::Auxiliary, Family::State};
+
+        let (apply, snapshot, entry, _) = local_config();
+        let limits = |entries| BatchLimits::new(entries, 16384, 1 << 20, 32 << 20).unwrap();
+        // Only the changed anchors, even before the shared receipt, route,
+        // clock, authorization and progress operations. Tiny values isolate
+        // the physical operation count from all byte limits.
+        let move_expiries = |limits| -> Result<(), BatchError> {
+            let mut batch = AtomicBatch::new(limits);
+            let time = |epoch_second| InstantValue {
+                epoch_second,
+                nano: 0,
+            };
+            for i in 0..apply.max_anchors {
+                let id = format!("query-{i}");
+                let key = state::authoritative_anchor_key(1, &id).unwrap();
+                let reverse = state::authoritative_owner_index_key(1, "c", "a", &id).unwrap();
+                let protection = owner::protection_key(1, &id).unwrap();
+                let old = owner::expiry_key(1, time(1), &id).unwrap();
+                let new = owner::expiry_key(1, time(2), &id).unwrap();
+                batch.compare(State, &key, Some(b"a"))?;
+                batch.compare(Auxiliary, &reverse, Some(b"r"))?;
+                batch.compare(State, &protection, Some(b"p"))?;
+                batch.compare(Auxiliary, &old, Some(b"e"))?;
+                batch.compare(Auxiliary, &new, None)?;
+                batch.delete(Auxiliary, &old)?;
+                batch.put(Auxiliary, &new, b"E")?;
+                batch.put(State, &key, b"A")?;
+                batch.put(Auxiliary, &reverse, b"R")?;
+            }
+            Ok(())
+        };
+        let changed = 9 * apply.max_anchors;
+        move_expiries(limits(changed)).unwrap();
+        let short = limits(changed - 1);
+        assert_eq!(move_expiries(short), Err(BatchError::Bounds));
+        assert!(committed()
+            .require_local(apply, snapshot, entry, short)
+            .is_err());
+    }
+
+    #[test]
+    fn claim_covers_owner_and_expiry_moves_with_one_large_receipt() {
+        let (mut apply, snapshot, entry, _) = local_config();
+        apply.max_receipt_bytes = 1 << 20;
+        apply.scan_bytes = 2 << 20;
+        let check = |entries, bytes| {
+            let batch = BatchLimits::new(entries, 16384, 2 << 20, bytes).unwrap();
+            committed().require_local(apply, snapshot, entry, batch)
+        };
+        // ClaimExpired compares six rows per anchor and mutates five.
+        // A single large receipt fits without charging it on every index.
+        let entries = 33 + apply.max_anchors * 11;
+        check(entries, 8 << 20).unwrap();
+        assert!(check(entries - 1, 8 << 20).is_err());
+        assert!(check(entries, 2 << 20).is_err());
+    }
+
+    #[test]
+    fn owner_batch_bounds_reject_count_and_byte_overflow() {
+        let (mut apply, _, entry, _) = local_config();
+        let batch = BatchLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX).unwrap();
+        for anchors in [usize::MAX / 11 + 1, usize::MAX / 1024] {
+            apply.max_anchors = anchors;
+            assert!(apply
+                .require_physical(batch, entry.membership.max_payload_bytes)
+                .is_err());
+        }
     }
 
     #[test]

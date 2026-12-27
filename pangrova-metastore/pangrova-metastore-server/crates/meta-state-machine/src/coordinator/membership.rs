@@ -681,14 +681,9 @@ pub(crate) fn stage(
     let rb_raw = need(view, Family::State, &rb_key)?;
     let (rbr, rb) = ReceiptBudget::decode(&rb_raw).map_err(err)?;
     prior(rbr, prev)?;
-    let amount = match state::operation_receipt_storage_bytes(
-        scope,
-        &receipt_value,
-        rb.max_receipt_payload as usize,
-    ) {
-        Ok(n) => n,
-        Err(meta_protocol::storage::CodecError::Bounds) => return Ok(reject(Reject::Capacity)),
-        Err(e) => return Err(err(e)),
+    let Some((amount, receipt_bytes)) = rb.prepare_receipt(scope, &receipt_value).map_err(err)?
+    else {
+        return Ok(reject(Reject::Capacity));
     };
     let Some(rb) = rb.admit_encoded_bytes(amount).map_err(err)? else {
         return Ok(TypedResponse::NotAdmitted {
@@ -716,13 +711,7 @@ pub(crate) fn stage(
         .put(Family::State, &rb_key, &rb.encode(revision).map_err(err)?)
         .map_err(err)?;
     batch
-        .put(
-            Family::Auxiliary,
-            &rk,
-            &receipt_value
-                .encode(rb.max_receipt_payload as usize)
-                .map_err(err)?,
-        )
+        .put(Family::Auxiliary, &rk, &receipt_bytes)
         .map_err(err)?;
     batch
         .put(

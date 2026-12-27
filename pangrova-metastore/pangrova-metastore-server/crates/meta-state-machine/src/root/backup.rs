@@ -13,7 +13,7 @@ use meta_protocol::{
         transfer::{ArchiveAuthority, ArchiveTransferState},
     },
     root::directory::{self, DirectoryBudget, ROOT_DIRECTORY_SCOPE},
-    root::genesis::{self, RootGenesisBody, RootGenesisCommitment, RootGenesisHistory},
+    root::genesis::{self, RootGenesisCommitment, RootGenesisHistory},
     snapshot::grant,
     snapshot::role::{RootAdminFacts, SnapshotArchiveAdminRole},
     state::{self, AnchorState},
@@ -82,12 +82,11 @@ pub(crate) fn stage(
     }
     let history_key = genesis::root_genesis_history_key(generation).map_err(err)?;
     let history_raw = need(view, Family::State, &history_key)?;
-    let history = RootGenesisHistory::decode(&history_raw).map_err(err)?;
-    history.require_applied(previous).map_err(err)?;
+    let (history, body) =
+        RootGenesisHistory::decode_applied(&history_raw, previous).map_err(err)?;
     if history.marker != marker {
         return Err(err("root backup exact local marker/history mismatch"));
     }
-    let body = RootGenesisBody::decode(&history.canonical_genesis).map_err(err)?;
     let directory_key = directory::directory_budget_key(generation).map_err(err)?;
     let directory_raw = need(view, Family::State, &directory_key)?;
     let (rev, directory) = DirectoryBudget::decode(&directory_raw).map_err(err)?;

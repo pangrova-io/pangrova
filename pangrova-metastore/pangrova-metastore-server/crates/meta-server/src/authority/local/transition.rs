@@ -25,7 +25,7 @@ fn denied() -> io::Error {
 /// Starts with an exact signed enrollment and binds the sole actual root
 /// group owner exactly once. Current is the existing local committed
 /// directory resolver, never a static fallback.
-pub(crate) struct RootPeerTransition {
+pub struct RootPeerTransition {
     verified: Arc<VerifiedRootBootstrap>,
     local: GroupPlacementIdentity,
     local_leaf: [u8; 32],
@@ -34,7 +34,7 @@ pub(crate) struct RootPeerTransition {
     clock: Arc<dyn TrustedReadClock>,
 }
 impl RootPeerTransition {
-    pub(crate) fn new(
+    pub fn new(
         verified: Arc<VerifiedRootBootstrap>,
         local: GroupPlacementIdentity,
         local_leaf: [u8; 32],

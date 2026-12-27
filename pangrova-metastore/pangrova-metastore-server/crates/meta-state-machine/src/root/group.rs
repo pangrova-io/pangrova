@@ -353,13 +353,10 @@ pub(crate) fn stage(
         outcome,
     };
     let value = OperationReceipt::RootGroup(receipt.clone());
-    let amount = state::operation_receipt_storage_bytes(
-        ROOT_DIRECTORY_SCOPE,
-        &value,
-        rb.max_receipt_payload as usize,
-    )
-    .map_err(err)?;
-    let Some(rb) = rb.admit_encoded_bytes(amount).map_err(err)? else {
+    let Some((rb, receipt_bytes)) = rb
+        .admit_receipt(ROOT_DIRECTORY_SCOPE, &value)
+        .map_err(err)?
+    else {
         return Ok(TypedResponse::NotAdmitted {
             operation_id: op.clone(),
             intent_sha256: digest,
@@ -385,11 +382,7 @@ pub(crate) fn stage(
         .put(Family::State, &rb_key, &rb.encode(revision).map_err(err)?)
         .map_err(err)?;
     batch
-        .put(
-            Family::Auxiliary,
-            &receipt_key,
-            &value.encode(rb.max_receipt_payload as usize).map_err(err)?,
-        )
+        .put(Family::Auxiliary, &receipt_key, &receipt_bytes)
         .map_err(err)?;
     batch
         .put(
@@ -411,6 +404,30 @@ pub fn stage_target(
     applied: PersistedLogId,
     membership: &PersistedStoredMembership,
     placement: &state::GroupPlacementIdentity,
+    batch: &mut AtomicBatch,
+) -> io::Result<TypedResponse> {
+    stage_target_with_placement(
+        view,
+        g,
+        canonical,
+        applied,
+        membership,
+        Some(placement),
+        batch,
+    )
+}
+
+/// Unified planner entry for target bootstrap. The physical placement identity
+/// is checked when supplied by the actual group owner; the compatibility
+/// command staging entry point has no alternate placement authority and skips
+/// only that physical comparison while retaining all marker/body checks.
+pub fn stage_target_with_placement(
+    view: &ReadView<'_>,
+    g: u64,
+    canonical: &[u8],
+    applied: PersistedLogId,
+    membership: &PersistedStoredMembership,
+    placement: Option<&state::GroupPlacementIdentity>,
     batch: &mut AtomicBatch,
 ) -> io::Result<TypedResponse> {
     use meta_protocol::{
@@ -445,9 +462,10 @@ pub fn stage_target(
         }
     };
     let snapshot = CommittedCapacity::from_target_body(&body);
-    if body.target_group_id != placement.group_id
-        || body.root_route.cluster_incarnation != placement.cluster_incarnation
-        || body.digest().map_err(err)? != marker.body_sha256
+    if placement.is_some_and(|placement| {
+        body.target_group_id != placement.group_id
+            || body.root_route.cluster_incarnation != placement.cluster_incarnation
+    }) || body.digest().map_err(err)? != marker.body_sha256
         || body.root_route.group_id != marker.root_group_id
     {
         return Err(err("nonroot immutable target/body mismatch"));

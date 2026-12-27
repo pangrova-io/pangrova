@@ -21,35 +21,9 @@ pub(super) fn digest(v: Vec<u8>) -> Result<[u8; 32], Status> {
 pub(super) fn decode(
     w: wire::SourceAuthorityMutationRequest,
 ) -> Result<SourceAuthorityOriginal, Status> {
-    use wire::source_authority_mutation_request::Action;
     let route = route(required(w.route, "original source route")?)?;
-    let (tag, body) = match required(w.action, "exact original source action")? {
-        Action::Accept(v) => (22, v.canonical_original_body),
-        Action::Revoke(v) => (23, v.canonical_original_body),
-        Action::Subject(v) => (24, v.canonical_original_body),
-        Action::Session(v) => (25, v.canonical_original_body),
-        Action::FreezeQuery(v) => (26, v.canonical_original_body),
-        Action::Catalog(v) => (27, v.canonical_original_body),
-        Action::Prepare(v) => (28, v.canonical_original_body),
-        Action::Stage(v) => (29, v.canonical_original_body),
-        Action::Task(v) => (30, v.canonical_original_body),
-        Action::Qualify(v) => (31, v.canonical_original_body),
-        Action::ManagedFormat(v) => (37, v.canonical_original_body),
-        Action::FileSpace(v) => (
-            meta_protocol::source::file::FILE_SPACE_INTENT_TAG,
-            v.canonical_original_body,
-        ),
-        Action::StorageProfile(v) => (
-            meta_protocol::source::file::STORAGE_PROFILE_INTENT_TAG,
-            v.canonical_original_body,
-        ),
-        Action::ManagedIceberg(v) => (
-            meta_protocol::managed::iceberg::MANAGED_ICEBERG_INTENT_TAG,
-            v.canonical_original_body,
-        ),
-    };
-    let intent = SourceIntent::decode_body(tag, &body)
-        .map_err(|_| invalid("invalid canonical original source action body"))?;
+    let intent = SourceIntent::try_from(required(w.action, "exact original source action")?)
+        .map_err(|_| invalid("invalid source intent envelope or canonical body"))?;
     if matches!(&intent, SourceIntent::QualifyCatalogConfig(_)) {
         return Err(invalid(
             "pending qualifier requires dedicated source bootstrap action",
@@ -59,11 +33,24 @@ pub(super) fn decode(
     if meta_protocol::state::receipt_key(1, &route.scope_id, &operation_id).is_err() {
         return Err(invalid("invalid original source operation identity"));
     }
+    let absolute_deadline = time(required(w.absolute_deadline, "original source deadline")?)?;
+    let intent_sha256 = digest(w.intent_sha256)?;
+    if meta_protocol::source::publication::SourceAuthorityCommand::intent_digest(
+        &route.scope_id,
+        &operation_id,
+        absolute_deadline,
+        &intent,
+    )
+    .map_err(|_| invalid("invalid source intent"))?
+        != intent_sha256
+    {
+        return Err(invalid("original source intent digest mismatch"));
+    }
     Ok(SourceAuthorityOriginal {
         route,
         operation_id,
-        absolute_deadline: time(required(w.absolute_deadline, "original source deadline")?)?,
-        intent_sha256: digest(w.intent_sha256)?,
+        absolute_deadline,
+        intent_sha256,
         intent,
         archive_evidence: None,
     })
@@ -303,4 +290,109 @@ pub(super) fn failure(f: ReadFailure) -> wire::SourceAuthorityUnavailable {
 }
 pub(super) fn rejected(r: SourceAuthorityRejection) -> wire::SourceAuthorityUnavailable {
     crate::error::source_authority_rejection(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meta_protocol::{
+        command::InstantValue,
+        root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
+        source::{
+            publication::SourceAuthorityCommand,
+            session::{
+                SessionActor, SqlOwner, SqlProperties, SqlSessionIntent, SqlSessionMutation,
+            },
+        },
+    };
+    use sha2::{Digest, Sha256};
+    use wire::source_authority_mutation_request::Action;
+
+    #[test]
+    fn source_envelope_binds_version_action_and_body_before_admission() {
+        let session = SqlSessionIntent {
+            actor: SessionActor {
+                owner: SqlOwner {
+                    tenant: "t".into(),
+                    principal: "alice".into(),
+                },
+                issuer_certificate_sha256: [7; 32],
+                enrollment_revision: 2,
+            },
+            mutation: SqlSessionMutation::Open {
+                session_id: [1; 16],
+                open_key_sha256: [2; 32],
+                properties: SqlProperties(vec![]),
+                lifetime_ms: 1000,
+            },
+        };
+        let operation_id = session.shared_operation_id().unwrap();
+        let intent = SourceIntent::SqlSession(session);
+        let body = intent.encode_body().unwrap();
+        let deadline = InstantValue {
+            epoch_second: 200,
+            nano: 0,
+        };
+        let digest = SourceAuthorityCommand::intent_digest(
+            SECURITY_SOURCE_PUBLICATION_SCOPE,
+            &operation_id,
+            deadline,
+            &intent,
+        )
+        .unwrap();
+        let envelope = wire::IntentEnvelope {
+            schema_version: Some(1),
+            kind: Some(25),
+            intent_sha256: Some(Sha256::digest(&body).to_vec()),
+            canonical_original_body: body,
+        };
+        let request = |value| wire::SourceAuthorityMutationRequest {
+            route: Some(wire::ReadRoute {
+                cluster_incarnation: vec![1],
+                group_id: vec![2],
+                scope_id: SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),
+                owner_epoch: Some(1),
+                directory_revision: Some(1),
+                authority_epoch: Some(1),
+            }),
+            operation_id: operation_id.clone(),
+            absolute_deadline: Some(wire_time(deadline)),
+            intent_sha256: digest.to_vec(),
+            action: Some(Action::Session(value)),
+        };
+        assert_eq!(decode(request(envelope.clone())).unwrap().intent, intent);
+        for invalid in [
+            wire::IntentEnvelope {
+                schema_version: None,
+                ..envelope.clone()
+            },
+            wire::IntentEnvelope {
+                schema_version: Some(2),
+                ..envelope.clone()
+            },
+            wire::IntentEnvelope {
+                kind: Some(24),
+                ..envelope.clone()
+            },
+            wire::IntentEnvelope {
+                kind: None,
+                ..envelope.clone()
+            },
+            wire::IntentEnvelope {
+                intent_sha256: None,
+                ..envelope.clone()
+            },
+            wire::IntentEnvelope {
+                intent_sha256: Some(digest.to_vec()),
+                ..envelope.clone()
+            },
+        ] {
+            assert!(
+                matches!(decode(request(invalid)), Err(e) if e.code() == tonic::Code::InvalidArgument)
+            );
+        }
+        let mut wrong_intent = request(envelope);
+        wrong_intent.intent_sha256[0] ^= 1;
+        assert!(matches!(decode(wrong_intent), Err(e) if e.code() == tonic::Code::InvalidArgument));
+    }
 }

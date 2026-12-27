@@ -11,6 +11,7 @@ import org.pangrova.metastore.client.CatalogCellVerifier.CatalogState;
 import org.pangrova.metastore.client.CatalogCellVerifier.CatalogStorageContract;
 import org.pangrova.metastore.client.CatalogCellVerifier.CatalogType;
 import org.pangrova.metastore.client.CatalogCellVerifier.CatalogUse;
+import org.pangrova.protocol.meta.v1.SourceIntentKind;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -31,7 +32,6 @@ import java.util.Optional;
  */
 @Internal
 public final class SourceCatalogIntentCodec {
-    private static final int SOURCE_CATALOG_DISCRIMINATOR = 27;
     private static final int MAX_QUERY_OPERATION_BYTES = 128;
     private static final int MAX_FRAME_BYTES = 0xffff;
     private static final int MAX_OWNER_TEXT = 4096;
@@ -177,7 +177,7 @@ public final class SourceCatalogIntentCodec {
             frame(out, operation);
             out.writeLong(absoluteDeadline.getEpochSecond());
             out.writeInt(absoluteDeadline.getNano());
-            out.writeByte(SOURCE_CATALOG_DISCRIMINATOR);
+            out.writeByte(SourceIntentKind.SOURCE_INTENT_KIND_CATALOG_VALUE);
             out.write(body);
         }));
         return new EncodedCatalogIntent(ByteString.copyFrom(operation), ByteString.copyFrom(body),

@@ -44,13 +44,9 @@ use meta_protocol::{
 use meta_storage::{BatchLimits, Family, GroupDb, GroupDirectory};
 use openraft::storage::RaftStateMachine;
 use std::{fs, path::PathBuf, sync::Arc};
+#[path = "../../../../testing/source_bootstrap.rs"]
 mod source_vectors;
-fn hex(s: &str) -> Vec<u8> {
-    s.as_bytes()
-        .chunks_exact(2)
-        .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
-        .collect()
-}
+use source_vectors::hex;
 fn generation(db: &GroupDb) -> u64 {
     state::decode_active_generation(
         &db.read(Family::HardState, state::ACTIVE_GENERATION_KEY)
@@ -438,7 +434,7 @@ pub(crate) fn qualify_execution_domain_replicated_with_receipts<'a, 'b: 'a>(
         apply_limits,
         provider,
         receipt_count,
-        false,
+        SourceFixture::Standard,
     )
 }
 fn quota_fixture_principal(group: u8) -> String {
@@ -494,9 +490,17 @@ fn full_sql_quota_fixture(policy: &mut SourceScopePolicy, page: &mut SourceBoots
     a.exact_manifest.content_sha256 = sha;
     page.verified_original_authority = a.clone();
 }
+#[derive(Clone, Copy)]
+pub(in crate::replica) enum SourceFixture {
+    Standard,
+    IncompletePage,
+    FullQuota,
+    ReceiptLimit(u32),
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn qualify_execution_domain_fixture<'a, 'b: 'a>(
+pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
     db: &'a GroupDb,
     sm: &'a mut RaftReplica,
     place: &'a GroupPlacementIdentity,
@@ -508,7 +512,7 @@ fn qualify_execution_domain_fixture<'a, 'b: 'a>(
     apply_limits: ApplyLimits,
     provider: &'a rustls::crypto::CryptoProvider,
     receipt_count: u64,
-    full_sql_quota: bool,
+    source: SourceFixture,
 ) -> ::std::pin::Pin<Box<dyn ::std::future::Future<Output = QualifiedExecutionFixture> + Send + 'a>>
 {
     Box::pin(async move {
@@ -517,7 +521,7 @@ fn qualify_execution_domain_fixture<'a, 'b: 'a>(
         // evidence. Every current pending signature is freshly verified here.
         let (_, mut policy) = SourceScopePolicy::decode(&hex(source_vectors::POLICY)).unwrap();
         let mut page = SourceBootstrapImportPage::decode(&hex(source_vectors::PAGE)).unwrap();
-        if full_sql_quota {
+        if matches!(source, SourceFixture::FullQuota) {
             full_sql_quota_fixture(&mut policy, &mut page);
         }
         // The old 16 MiB fixture rejected the very first real source provision.
@@ -536,8 +540,12 @@ fn qualify_execution_domain_fixture<'a, 'b: 'a>(
             "fixture/source-archive",
             30,
         );
-        if full_sql_quota {
-            source_spec.receipt_budget.max_count = 160;
+        match source {
+            SourceFixture::Standard | SourceFixture::IncompletePage => {}
+            SourceFixture::FullQuota => source_spec.receipt_budget.max_count = 160,
+            SourceFixture::ReceiptLimit(max) => {
+                source_spec.receipt_budget.max_receipt_payload = max
+            }
         }
         let (_, recovery_bytes) = meta_protocol::snapshot::grant::scope_recovery_capacity(
             SECURITY_SOURCE_PUBLICATION_SCOPE,
@@ -625,6 +633,104 @@ fn qualify_execution_domain_fixture<'a, 'b: 'a>(
             target_route: pending.route.clone(),
             action: SourceBootstrapAction::ImportPage(page.clone()),
         };
+        if matches!(source, SourceFixture::IncompletePage) {
+            use meta_protocol::source::{
+                bootstrap::import::source_bootstrap_import_progress_key,
+                budget::source_domain_budget_key,
+            };
+            let mut incomplete = page.clone();
+            assert_eq!(policy.initial_authority.pages, 1);
+            assert!(incomplete.rows.len() > 1);
+            incomplete.rows.pop();
+            use meta_protocol::source::{
+                bootstrap::import::SourceBootstrapCell,
+                session::{SqlSessionCell, SqlTenantRoster},
+            };
+            let mut swapped = page.clone();
+            let row = swapped
+                .rows
+                .iter_mut()
+                .find(|r| {
+                    matches!(
+                        r,
+                        SourceBootstrapCell::Session(SqlSessionCell::TenantRoster(_))
+                    )
+                })
+                .unwrap();
+            *row = SourceBootstrapCell::Session(SqlSessionCell::TenantRoster(
+                SqlTenantRoster::empty("tenant-b").unwrap(),
+            ));
+            swapped
+                .rows
+                .sort_by_key(|r| r.encode_selected(1, 1).unwrap().0);
+            assert_eq!(
+                swapped.encode().unwrap().len(),
+                page.encode().unwrap().len()
+            );
+            for mut incomplete in [incomplete, swapped] {
+                incomplete.signature =
+                    fixture_sign(provider, &incomplete.canonical_signed_body().unwrap());
+                incomplete
+                    .verify(&pending, &policy, id(root.next_index - 1), provider)
+                    .unwrap();
+                let bad = SourceBootstrapIntent {
+                    action: SourceBootstrapAction::ImportPage(incomplete),
+                    ..intent.clone()
+                };
+                let op = bad.operation_id().unwrap();
+                assert_eq!(op, intent.operation_id().unwrap());
+                let cmd = SourceBootstrapCommand::from_intent(
+                    &bad,
+                    root.route.clone(),
+                    time(&root, 4),
+                    1,
+                    Some(empty_evidence(db, SECURITY_SOURCE_PUBLICATION_SCOPE)),
+                )
+                .unwrap();
+                let scope = SECURITY_SOURCE_PUBLICATION_SCOPE;
+                let revision = root.next_index;
+                let key = page.rows[0].encode_selected(g, revision).unwrap().0;
+                let selected = [
+                    (Family::State, source_domain_budget_key(g).unwrap()),
+                    (
+                        Family::State,
+                        source_bootstrap_import_progress_key(g).unwrap(),
+                    ),
+                    (Family::State, state::receipt_budget_key(g, scope).unwrap()),
+                    (
+                        Family::Auxiliary,
+                        state::receipt_key(g, scope, &op).unwrap(),
+                    ),
+                    (Family::State, key),
+                ];
+                let read = || {
+                    selected
+                        .iter()
+                        .map(|(f, k)| db.read(*f, k).unwrap())
+                        .collect::<Vec<_>>()
+                };
+                let before = read();
+                let digest = cmd.intent_sha256;
+                let response = apply_replicated(
+                    sm,
+                    copies,
+                    entries,
+                    &mut root,
+                    TypedCommand::SourceBootstrap(cmd),
+                )
+                .await;
+                assert_eq!(
+                    response,
+                    TypedResponse::RootActorRejected {
+                        operation_id: op,
+                        intent_sha256: digest,
+                        applied_revision: revision,
+                        reason: meta_protocol::root::actor::RootActorRejection::Conflict,
+                    }
+                );
+                assert_eq!(read(), before);
+            }
+        }
         let cmd = SourceBootstrapCommand::from_intent(
             &intent,
             root.route.clone(),
@@ -1485,7 +1591,7 @@ async fn actual_selected_sql_roster_fills_original_128_at_required_scan_capacity
         apply_limits,
         &provider,
         32,
-        true,
+        SourceFixture::FullQuota,
     )
     .await;
     let g = generation(&db);
@@ -2006,6 +2112,7 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
     };
     let initial_reserved = selected_budget().reserved_count;
     let cmd = journal_fixture_command(&db, &f, QueryJournalIntent::Reserve(draft), 4, 50);
+    crate::replica::query::journal::tests::assert_cold_actor(&sm, &cmd).await;
     // A real selected owner, not just the request, bounds a queued mutation
     // and disclosure of an existing receipt. No Raft state is changed here.
     {
@@ -2086,6 +2193,7 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
         4,
         15,
     );
+    crate::replica::query::journal::tests::assert_cold_actor(&sm, &cmd).await;
     let entered = apply(&sm, &mut f.root, TypedCommand::QueryJournal(cmd.clone())).await;
     let TypedResponse::QueryJournalEntered { receipt } = entered else {
         panic!("first actual journal START must enter")
@@ -2719,9 +2827,15 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
 
 #[tokio::test]
 async fn actual_file_space_and_storage_profile_lifecycle_is_atomic_and_exact() {
-    use meta_protocol::source::file::{
-        FileSpaceAction, FileSpaceIntent, FileSpaceMutation, FileSpaceType, FileStorageType,
-        StorageProfileAction, StorageProfileDefinition, StorageProfileIntent,
+    use meta_protocol::source::{
+        file::{
+            storage_profile_incarnation, FileSpaceAction, FileSpaceIntent, FileSpaceMutation,
+            FileSpaceType, FileStorageType, StorageProfileAction, StorageProfileDefinition,
+            StorageProfileIntent, StorageProfileState, MAX_PROFILE_OPTION_VALUE_BYTES,
+        },
+        publication::{
+            SourceAuthorityReceipt, SourceAuthorityRejection, SourceCell, MAX_SOURCE_CELL_BYTES,
+        },
     };
     let folder = std::env::temp_dir().join(format!(
         "meta-v17-file-registry-native-{}",
@@ -2884,6 +2998,81 @@ async fn actual_file_space_and_storage_profile_lifecycle_is_atomic_and_exact() {
             ("path-style-access".into(), "false".into()),
         ],
     };
+    // All three requests are valid on the wire. The first exceeds the row
+    // limit, the second only exceeds it with the original receipt fields,
+    // and the third fits both formats but exceeds the committed scope budget.
+    let before = sm.qualification_records().await.unwrap();
+    let (_, budget) = ReceiptBudget::decode(&value(
+        &db,
+        Family::State,
+        &state::receipt_budget_key(g, &source.scope_id).unwrap(),
+    ))
+    .unwrap();
+    for (last_len, cell_fits, receipt_fits) in [
+        (MAX_PROFILE_OPTION_VALUE_BYTES, false, false),
+        (1600, true, false),
+        (0, true, true),
+    ] {
+        let mut large = definition.clone();
+        large.options = (0..32)
+            .map(|i| {
+                let len = if i == 31 {
+                    last_len
+                } else {
+                    MAX_PROFILE_OPTION_VALUE_BYTES
+                };
+                (format!("opt-{i:02}"), "a".repeat(len))
+            })
+            .collect();
+        let intent = profile_intent(StorageProfileAction::CreateIfAbsent(large.clone()));
+        let body = intent.encode_body().unwrap();
+        assert_eq!(
+            SourceIntent::decode_body(intent.discriminator(), &body).unwrap(),
+            intent
+        );
+        let op = b"profile-create";
+        let applied_revision = f.root.next_index;
+        let absolute_deadline = time(&f.root, 200);
+        let intent_sha256 =
+            SourceAuthorityCommand::intent_digest(&source.scope_id, op, absolute_deadline, &intent)
+                .unwrap();
+        let profile = Box::new(StorageProfileState {
+            definition: large,
+            incarnation_id: storage_profile_incarnation(op),
+            revision: 1,
+        });
+        assert_eq!(
+            SourceCell::StorageProfile(profile.clone())
+                .encode(applied_revision)
+                .is_ok(),
+            cell_fits
+        );
+        let receipt = SourceAuthorityReceipt {
+            operation_id: op.to_vec(),
+            intent_sha256,
+            applied_revision,
+            absolute_deadline,
+            outcome: SourceOutcome::StorageProfile {
+                action: 1,
+                profile: Some(profile),
+                changed: true,
+            },
+        };
+        let size = receipt.encode(u32::MAX as usize).unwrap().len();
+        let limit = meta_protocol::storage::max_encoded_envelope_bytes;
+        assert_eq!(size <= limit(MAX_SOURCE_CELL_BYTES).unwrap(), receipt_fits);
+        assert!(size > limit(budget.max_receipt_payload as usize).unwrap());
+        assert_eq!(
+            send(&db, &sm, &mut f, &source, intent, op, 5).await,
+            TypedResponse::SourceAuthorityRejected {
+                operation_id: op.to_vec(),
+                intent_sha256,
+                applied_revision,
+                reason: SourceAuthorityRejection::Capacity,
+            }
+        );
+        assert_eq!(sm.qualification_records().await.unwrap(), before);
+    }
     let response = send(
         &db,
         &sm,

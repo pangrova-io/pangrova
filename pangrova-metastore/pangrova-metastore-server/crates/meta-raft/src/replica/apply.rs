@@ -1,23 +1,13 @@
-//! Isolated actual MetaConfig apply stream core. Only a single state owner
-//! claims the shared physical GroupDb. Snapshot selection uses the same
-//! generation/serialization boundary; no alternate store or public ingress.
+//! OpenRaft's physical apply owner. Convert one committed entry, pin the
+//! group view and commit exactly the batch returned by meta-state-machine.
 use crate::codec::{
-    decode_stored_membership, encode_entry, log_from_library, log_to_library, stored_from_library,
-    MetaConfig,
+    decode_stored_membership, entry_from_library, log_to_library, stored_to_library, MetaConfig,
 };
 use futures_util::{Stream, StreamExt};
-use meta_protocol::{
-    command::TypedResponse,
-    state::{
-        decode_active_generation, ACTIVE_GENERATION_KEY, APPLIED_MEMBERSHIP_KEY, LAST_APPLIED_KEY,
-    },
-    storage::entry::EntryLimits,
-    storage::PersistedLogId,
-};
-use meta_state_machine::{ApplyError, CommittedCapacity};
-use meta_storage::{AtomicBatch, BatchLimits, CommitOutcome, Family, GroupDb, ReadView};
+use meta_protocol::{command::TypedResponse, storage::entry::EntryLimits};
+use meta_state_machine::{plan, ApplyError, ApplyInput, CommittedCapacity, PlanContext};
+use meta_storage::{AtomicBatch, BatchLimits, CommitOutcome, GroupDb, ReadView};
 use openraft::{
-    entry::{EntryPayload, RaftEntry},
     storage::EntryResponder,
     type_config::alias::{EntryOf, LogIdOf, StoredMembershipOf},
     OptionalSend,
@@ -37,6 +27,23 @@ fn ioerr(e: impl std::fmt::Display) -> io::Error {
 
 pub(super) type Applied = (Option<LogIdOf<MetaConfig>>, StoredMembershipOf<MetaConfig>);
 
+/// Commit the batch planned by meta-state-machine. meta-storage owns the
+/// synchronous WAL write and compare-and-swap. Raft log writes use log_store.
+pub(super) fn commit_planned(
+    db: &GroupDb,
+    batch: AtomicBatch,
+) -> Result<CommitOutcome, meta_storage::GroupError> {
+    db.commit(batch)
+}
+
+pub(super) fn commit_planned_checked(
+    db: &GroupDb,
+    batch: AtomicBatch,
+    before_write: impl FnOnce() -> Result<(), meta_storage::GroupError>,
+) -> Result<CommitOutcome, meta_storage::GroupError> {
+    db.commit_checked(batch, before_write)
+}
+
 pub(crate) struct ApplyCore(Arc<Inner>);
 impl Clone for ApplyCore {
     fn clone(&self) -> Self {
@@ -48,6 +55,7 @@ pub(super) struct Inner {
     pub(super) placement: meta_protocol::state::GroupPlacementIdentity,
     pub(super) live: OnceLock<crate::live_horizon::LiveHorizon>,
     pub(super) live_recovery: OnceLock<crate::recovery_floor::GroupRecoveryRuntime>,
+    pub(super) root_history: Mutex<meta_protocol::root::genesis::RootHistoryVerifier>,
     crypto: OnceLock<Arc<rustls::crypto::CryptoProvider>>,
     pub(super) limits: BatchLimits,
     pub(super) entry_limits: EntryLimits,
@@ -79,60 +87,20 @@ impl Inner {
     }
 
     pub(super) fn selected(&self, view: &ReadView<'_>) -> io::Result<Selected> {
-        // Both metadata values and all logical reads are from one pinned view.
-        // Active generation and membership must have been explicitly provisioned.
-        let Some(selector_raw) = view
-            .read(Family::HardState, ACTIVE_GENERATION_KEY)
-            .map_err(ioerr)?
-        else {
-            return self.corrupt("missing explicit active state generation");
-        };
-        let generation = decode_active_generation(&selector_raw).map_err(|_| {
+        let selected = meta_state_machine::selected_hard_state(view).map_err(|failure| {
             self.db.quarantine();
-            error("invalid durable active state generation")
+            failure.into_io()
         })?;
-        let applied_raw = view
-            .read(Family::HardState, LAST_APPLIED_KEY)
-            .map_err(ioerr)?;
-        let Some(membership_raw) = view
-            .read(Family::HardState, APPLIED_MEMBERSHIP_KEY)
-            .map_err(ioerr)?
-        else {
-            return self.corrupt("missing explicitly provisioned applied membership");
-        };
-        let id = applied_raw
-            .as_ref()
-            .map(|bytes| PersistedLogId::decode(bytes).map(log_to_library))
-            .transpose()
-            .map_err(|_| {
-                self.db.quarantine();
-                error("invalid durable applied LogId")
-            })?;
-        let membership = decode_stored_membership(
-            &membership_raw,
-            meta_state_machine::PROTOCOL_MEMBERSHIP_LIMITS,
-        )
-        .map_err(|_| {
+        let membership = stored_to_library(selected.membership).map_err(|_| {
             self.db.quarantine();
             error("invalid durable applied membership")
         })?;
-        // No membership beyond apply is written by this persistent implementation.
-        // Upstream's membership-ahead/recovery allowances belong to retained-log
-        // recovery, not an excuse to publish an inconsistent active generation.
-        if let Some(member_id) = membership.log_id() {
-            if id.as_ref().is_none_or(|applied| {
-                member_id.index() > applied.index()
-                    || (member_id.index() == applied.index() && member_id != applied)
-            }) {
-                return self.corrupt("durable applied membership disagrees with applied boundary");
-            }
-        }
         Ok(Selected {
-            generation,
-            selector_raw,
-            applied_raw,
-            membership_raw,
-            applied: (id, membership),
+            generation: selected.generation,
+            selector_raw: selected.selector_raw,
+            applied_raw: selected.applied_raw,
+            membership_raw: selected.membership_raw,
+            applied: (selected.applied.map(log_to_library), membership),
         })
     }
 
@@ -141,277 +109,20 @@ impl Inner {
             horizon.check_id(&entry.log_id)?;
         }
         self.db.check_healthy().map_err(ioerr)?;
-        // Validate the actual typed entry through the canonical model's exact limits.
-        encode_entry(&entry, self.entry_limits).map_err(ioerr)?;
+        // Local log bounds are enforced before append. Committed planning
+        // uses the protocol and the selected durable state on every voter.
+        let entry = entry_from_library(&entry);
         let view = self.db.read_view().map_err(ioerr)?;
-        let selected = self.selected(&view)?;
-        let id = entry.log_id();
-        // Production state machine requires exact contiguous committed index.
-        // Upstream direct sparse test fixture calls are not a reason to
-        // skip an unknown committed business effect. Actual unmodified
-        // Suite incompatibility is reported, not bypassed.
-        let next = match &selected.applied.0 {
-            None => Some(0),
-            Some(old) => old.index().checked_add(1),
+        let ctx = PlanContext {
+            batch: self.limits,
+            provider: Some(self.crypto_provider()?),
+            placement: Some(&self.placement),
+            snapshot: None,
         };
-        if next != Some(id.index()) || selected.applied.0.as_ref().is_some_and(|old| id < *old) {
-            return Err(ApplyError::corrupt(
-                "applied LogId gap, regression or duplicate index",
-            ));
-        }
-        let mut batch = AtomicBatch::new(self.limits);
-        let root_genesis_marker = view
-            .read(
-                Family::HardState,
-                meta_protocol::root::genesis::ROOT_GENESIS_KEY,
-            )
-            .map_err(ioerr)?;
-        use meta_protocol::command::TypedCommand;
-        use meta_protocol::group::provision::{
-            GroupBootstrapMarker, RootGroupCommand, GROUP_BOOTSTRAP_KEY,
-        };
-        let target_bootstrap_marker = view
-            .read(Family::HardState, GROUP_BOOTSTRAP_KEY)
-            .map_err(ioerr)?;
-        if root_genesis_marker.is_some() && target_bootstrap_marker.is_some() {
-            return Err(ApplyError::corrupt(
-                "root and target bootstrap markers coexist",
-            ));
-        }
-        if let Some(raw) = &target_bootstrap_marker {
-            let marker = GroupBootstrapMarker::decode(raw).map_err(ioerr)?;
-            let body = marker.body().map_err(ioerr)?;
-            if body.root_route.cluster_incarnation != self.placement.cluster_incarnation
-                || body.target_group_id != self.placement.group_id
-            {
-                return Err(ApplyError::corrupt(
-                    "target bootstrap marker differs from actual placement",
-                ));
-            }
-            if marker.committed_at.is_none() {
-                if id.index() == 0 {
-                    let EntryPayload::Membership(m) = &entry.payload else {
-                        return Err(ApplyError::corrupt(
-                            "signed target first entry must be membership",
-                        ));
-                    };
-                    let actual = stored_from_library(&StoredMembershipOf::<MetaConfig>::new(
-                        Some(id.clone()),
-                        m.clone(),
-                    ));
-                    if marker
-                        .require_initial_membership(
-                            &actual,
-                            meta_state_machine::PROTOCOL_MEMBERSHIP_LIMITS,
-                        )
-                        .is_err()
-                    {
-                        return Err(ApplyError::corrupt(
-                            "signed target initial membership differs",
-                        ));
-                    }
-                } else if !matches!(
-                    &entry.payload,
-                    EntryPayload::Blank
-                        | EntryPayload::Normal(TypedCommand::RootGroup(
-                            RootGroupCommand::TargetBootstrap { .. }
-                        ))
-                ) {
-                    return Err(ApplyError::corrupt(
-                        "uninitialized signed target can apply only its original bootstrap",
-                    ));
-                }
-            } else {
-                // Initial local target commitment does not authorize a user
-                // scope or compaction. The real target scope-transfer/floor
-                // owner must supply its own qualified state before enabling
-                // ordinary commands or membership changes, never a fallback.
-                let floor_key =
-                    meta_protocol::group::floor::group_recovery_floor_key(selected.generation)
-                        .map_err(ioerr)?;
-                if view
-                    .read(Family::State, &floor_key)
-                    .map_err(ioerr)?
-                    .is_none()
-                    && !matches!(&entry.payload, EntryPayload::Blank)
-                {
-                    return Err(ApplyError::corrupt(
-                        "actual target has no qualified scoped recovery floor",
-                    ));
-                }
-                if matches!(
-                    &entry.payload,
-                    EntryPayload::Normal(TypedCommand::RootGroup(
-                        RootGroupCommand::TargetBootstrap { .. }
-                    ))
-                ) {
-                    return Err(ApplyError::corrupt(
-                        "original target bootstrap already committed",
-                    ));
-                }
-            }
-        } else if matches!(
-            &entry.payload,
-            EntryPayload::Normal(TypedCommand::RootGroup(
-                RootGroupCommand::TargetBootstrap { .. }
-            ))
-        ) {
-            return Err(ApplyError::corrupt(
-                "target bootstrap requires explicit physical target marker",
-            ));
-        }
-        if let Some(raw) = &root_genesis_marker {
-            let marker =
-                meta_protocol::root::genesis::RootGenesisCommitment::decode(raw).map_err(ioerr)?;
-            if marker.committed_at.is_none() {
-                if id.index() == 0 {
-                    let EntryPayload::Membership(m) = &entry.payload else {
-                        return Err(ApplyError::corrupt(
-                            "signed root genesis initial entry is not membership",
-                        ));
-                    };
-                    let expected = stored_from_library(&StoredMembershipOf::<MetaConfig>::new(
-                        Some(id.clone()),
-                        m.clone(),
-                    ));
-                    if marker
-                        .require_initial_membership(
-                            &expected,
-                            meta_state_machine::PROTOCOL_MEMBERSHIP_LIMITS,
-                        )
-                        .is_err()
-                    {
-                        return Err(ApplyError::corrupt(
-                            "signed root initial membership mismatch",
-                        ));
-                    }
-                } else if !matches!(
-                    &entry.payload,
-                    EntryPayload::Blank
-                        | EntryPayload::Normal(meta_protocol::command::TypedCommand::RootGenesis(
-                            _
-                        ))
-                ) {
-                    return Err(ApplyError::corrupt("uninitialized signed root cannot apply other business or membership command"));
-                }
-            } else if marker.ready.is_none()
-                && !matches!(
-                    &entry.payload,
-                    EntryPayload::Blank
-                        | EntryPayload::Normal(
-                            meta_protocol::command::TypedCommand::RootGenesis(_)
-                                | meta_protocol::command::TypedCommand::RootGenesisReady(_)
-                        )
-                )
-            {
-                return Err(ApplyError::corrupt("initial root cannot change membership or serve business before all signed voters applied genesis"));
-            } else if marker.retention_released.is_none()
-                && matches!(&entry.payload, EntryPayload::Membership(_))
-            {
-                return Err(ApplyError::corrupt(
-                    "initial root cannot change membership before exact recovery retention release",
-                ));
-            }
-        }
-
-        batch
-            .compare(
-                Family::HardState,
-                ACTIVE_GENERATION_KEY,
-                Some(&selected.selector_raw),
-            )
-            .map_err(ioerr)?;
-        batch
-            .compare(
-                Family::HardState,
-                LAST_APPLIED_KEY,
-                selected.applied_raw.as_deref(),
-            )
-            .map_err(ioerr)?;
-        batch
-            .compare(
-                Family::HardState,
-                APPLIED_MEMBERSHIP_KEY,
-                Some(&selected.membership_raw),
-            )
-            .map_err(ioerr)?;
-        let membership = match &entry.payload {
-            EntryPayload::Membership(m) => {
-                StoredMembershipOf::<MetaConfig>::new(Some(id.clone()), m.clone())
-            }
-            _ => selected.applied.1.clone(),
-        };
-        // The one original typed command planner reads this exact generation's
-        // route/owner/receipt state and stages canonical mutations in this batch.
-        let response = match &entry.payload {
-            EntryPayload::Blank | EntryPayload::Membership(_) => TypedResponse::ControlApplied {
-                applied_revision: id.index(),
-            },
-            EntryPayload::Normal(meta_protocol::command::TypedCommand::RootGenesis(command)) => {
-                meta_state_machine::root::genesis::stage(
-                    &view,
-                    selected.generation,
-                    command,
-                    log_from_library(&id),
-                    &stored_from_library(&selected.applied.1),
-                    &mut batch,
-                )?
-            }
-            EntryPayload::Normal(meta_protocol::command::TypedCommand::RootGenesisReady(
-                command,
-            )) => meta_state_machine::root::genesis::stage_ready(
-                &view,
-                selected.generation,
-                command,
-                log_from_library(&id),
-                selected.applied.0.as_ref().map(log_from_library),
-                &stored_from_library(&selected.applied.1),
-                &mut batch,
-            )?,
-            EntryPayload::Normal(meta_protocol::command::TypedCommand::RootGenesisRetention(
-                command,
-            )) => meta_state_machine::root::genesis::stage_retention(
-                &view,
-                selected.generation,
-                command,
-                log_from_library(&id),
-                selected.applied.0.as_ref().map(log_from_library),
-                &stored_from_library(&selected.applied.1),
-                &mut batch,
-            )?,
-            EntryPayload::Normal(TypedCommand::RootGroup(RootGroupCommand::TargetBootstrap {
-                canonical_body,
-            })) => meta_state_machine::root::group::stage_target(
-                &view,
-                selected.generation,
-                canonical_body,
-                log_from_library(&id),
-                &stored_from_library(&selected.applied.1),
-                &self.placement,
-                &mut batch,
-            )?,
-            EntryPayload::Normal(command) => meta_state_machine::stage(
-                &view,
-                selected.generation,
-                command,
-                log_from_library(&id),
-                selected.applied.0.as_ref().map(log_from_library),
-                &mut batch,
-                self.crypto_provider()?,
-            )?,
-        };
-        let applied_raw = log_from_library(&id).encode().map_err(ioerr)?;
-        let membership_raw = stored_from_library(&membership)
-            .encode(meta_state_machine::PROTOCOL_MEMBERSHIP_LIMITS)
-            .map_err(ioerr)?;
-        batch
-            .put(Family::HardState, LAST_APPLIED_KEY, &applied_raw)
-            .map_err(ioerr)?;
-        batch
-            .put(Family::HardState, APPLIED_MEMBERSHIP_KEY, &membership_raw)
-            .map_err(ioerr)?;
+        let planned = plan(ApplyInput::Entry(&entry), &view, &ctx)?;
+        let (response, batch) = planned.into_apply()?;
         drop(view);
-        match self.db.commit(batch).map_err(ioerr)? {
+        match commit_planned(&self.db, batch).map_err(ioerr)? {
             CommitOutcome::Applied => Ok(response),
             CommitOutcome::CompareFailed => Err(ApplyError::corrupt(
                 "state owner observed concurrent durable generation/progress change",
@@ -441,6 +152,7 @@ impl ApplyCore {
             placement,
             live: OnceLock::new(),
             live_recovery: OnceLock::new(),
+            root_history: Mutex::default(),
             crypto: OnceLock::from(crypto),
             limits,
             entry_limits,
@@ -602,6 +314,7 @@ impl ApplyCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::{log_from_library, stored_from_library};
     use meta_common::digest::sha256;
     use meta_protocol::{
         command::MetaScopeRoute,
@@ -621,6 +334,7 @@ mod tests {
     use meta_storage::{
         AtomicBatch, BatchLimits, CommitOutcome, Family, GroupDb, GroupDirectory, StorageIdentity,
     };
+    use openraft::entry::EntryPayload;
     use openraft::{
         impls::{BasicNode, Membership},
         type_config::alias::StoredMembershipOf,

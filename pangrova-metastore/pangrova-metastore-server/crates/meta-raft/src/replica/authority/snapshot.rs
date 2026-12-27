@@ -1,20 +1,27 @@
 //! Snapshot closure for the same selected generation of both authorities.
 //! Counts and occupied bytes are exact, not inferred from a manifest hash.
+mod occupancy;
 use meta_protocol::{
     coordinator::{
         self, CoordinatorCredentialIndex, CoordinatorFence, CoordinatorLifecycle,
-        CoordinatorMembershipCell, CoordinatorRegistryBudget, CoordinatorRelativeValue,
-        RetiredCoordinatorIdentity, COORDINATOR_REGISTRY_SCOPE,
+        CoordinatorMembershipCell, CoordinatorRelativeValue, RetiredCoordinatorIdentity,
+        COORDINATOR_REGISTRY_SCOPE,
     },
     root::directory::{
-        self, DirectoryBudget, DirectoryRelativeValue, GroupDescriptor, RootActorEnrollment,
-        RootActorProcess, ScopeRoute, Transfer, TransferStatus, ROOT_DIRECTORY_SCOPE,
+        self, DirectoryRelativeValue, GroupDescriptor, RootActorEnrollment, RootActorProcess,
+        ScopeRoute, Transfer, TransferStatus, ROOT_DIRECTORY_SCOPE,
     },
     snapshot::SnapshotManifest,
     state::{self, RelativeValue, ValidatedRelativeRecord},
 };
 use meta_storage::{Family, ReadView};
+use occupancy::Occupancy;
 use std::io;
+#[cfg(test)]
+std::thread_local! {
+    pub(in crate::replica) static ROOT_SCOPE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
@@ -113,26 +120,80 @@ fn scope(view: &ReadView<'_>, g: u64, m: &SnapshotManifest, id: &[u8]) -> io::Re
     }
     Ok(row)
 }
-pub(in crate::replica) fn closure(
-    view: &ReadView<'_>,
-    g: u64,
-    m: &SnapshotManifest,
-    rec: &ValidatedRelativeRecord,
-    provider: &rustls::crypto::CryptoProvider,
-) -> io::Result<()> {
-    if rec.scope_id == COORDINATOR_REGISTRY_SCOPE {
-        let (rev, _) = CoordinatorRegistryBudget::decode(&get(
+
+enum RootAuthority {
+    TargetBootstrap,
+    Signed { operator_signer_sha256: [u8; 32] },
+}
+
+/// One scan borrows one immutable storage view and one manifest. Only
+/// record-independent checks can be shared across its two column families.
+pub(in crate::replica) struct AuthorityScan<'a, 'db> {
+    view: &'a ReadView<'db>,
+    generation: u64,
+    manifest: &'a SnapshotManifest,
+    provider: &'a rustls::crypto::CryptoProvider,
+    root: Option<RootAuthority>,
+    occupancy: Occupancy,
+}
+
+impl<'a, 'db> AuthorityScan<'a, 'db> {
+    pub(in crate::replica) fn load(
+        view: &'a ReadView<'db>,
+        generation: u64,
+        manifest: &'a SnapshotManifest,
+        provider: &'a rustls::crypto::CryptoProvider,
+    ) -> io::Result<Self> {
+        Ok(Self {
             view,
-            Family::State,
-            coordinator::registry_budget_key(g).map_err(err)?,
-        )?)
-        .map_err(err)?;
-        checked_rev(rev, m)?;
+            generation,
+            manifest,
+            provider,
+            root: None,
+            occupancy: Occupancy::load(view, generation, manifest)?,
+        })
     }
-    if rec.scope_id == ROOT_DIRECTORY_SCOPE {
-        // A physically authenticated nonroot bootstrap has no root genesis
-        // history/directory. Only its one exact committed initial capacity row
-        // is admitted until the separate target-group recovery protocol exists.
+
+    pub(in crate::replica) fn record(
+        &mut self,
+        rec: &ValidatedRelativeRecord,
+        key: usize,
+        bytes: usize,
+    ) -> io::Result<bool> {
+        self.check(rec)?;
+        self.occupancy
+            .record(self.generation, &rec.value, key, bytes)
+    }
+
+    pub(in crate::replica) fn finish(self) -> io::Result<(u64, u64)> {
+        self.occupancy.finish()
+    }
+
+    fn check(&mut self, rec: &ValidatedRelativeRecord) -> io::Result<()> {
+        if rec.scope_id == COORDINATOR_REGISTRY_SCOPE {
+            self.occupancy.require_coordinator()?;
+        }
+        if rec.scope_id == ROOT_DIRECTORY_SCOPE {
+            if self.root.is_none() {
+                self.root = Some(self.check_root()?);
+            }
+            // A target bootstrap admits only the original capacity row.
+            // The shape check is required for every record, not once per scan.
+            if matches!(self.root, Some(RootAuthority::TargetBootstrap)) {
+                if !matches!(&rec.value, RelativeValue::Directory(row) if matches!(row.value, DirectoryRelativeValue::GroupCapacity(_)))
+                {
+                    return Err(err(
+                        "nonroot target bootstrap cannot contain root authority",
+                    ));
+                }
+                return Ok(());
+            }
+        }
+        check_record(self, rec)
+    }
+
+    fn check_root(&self) -> io::Result<RootAuthority> {
+        let (view, g, m) = (self.view, self.generation, self.manifest);
         if view
             .read(
                 Family::HardState,
@@ -141,45 +202,29 @@ pub(in crate::replica) fn closure(
             .map_err(err)?
             .is_some()
         {
-            if !matches!(&rec.value,RelativeValue::Directory(row) if matches!(row.value,DirectoryRelativeValue::GroupCapacity(_)))
-            {
-                return Err(err(
-                    "nonroot target bootstrap cannot contain root authority",
-                ));
-            }
-            return Ok(());
+            return Ok(RootAuthority::TargetBootstrap);
         }
 
-        let (rev, _) = DirectoryBudget::decode(&get(
-            view,
-            Family::State,
-            directory::directory_budget_key(g).map_err(err)?,
-        )?)
+        #[cfg(test)]
+        ROOT_SCOPE_CHECKS.set(ROOT_SCOPE_CHECKS.get() + 1);
+        let db = self.occupancy.directory()?;
+        let applied = m
+            .last_applied
+            .ok_or_else(|| err("root snapshot lacks applied boundary"))?;
+        let (history, original) = meta_protocol::root::genesis::RootGenesisHistory::decode_applied(
+            &get(
+                view,
+                Family::State,
+                meta_protocol::root::genesis::root_genesis_history_key(g).map_err(err)?,
+            )?,
+            applied,
+        )
         .map_err(err)?;
-        checked_rev(rev, m)?;
-        let history = meta_protocol::root::genesis::RootGenesisHistory::decode(&get(
-            view,
-            Family::State,
-            meta_protocol::root::genesis::root_genesis_history_key(g).map_err(err)?,
-        )?)
-        .map_err(err)?;
-        history
-            .require_applied(
-                m.last_applied
-                    .ok_or_else(|| err("root snapshot lacks applied boundary"))?,
-            )
-            .map_err(err)?;
-        let original =
-            meta_protocol::root::genesis::RootGenesisBody::decode(&history.canonical_genesis)
-                .map_err(err)?;
         if original.group.cluster_incarnation != m.cluster_incarnation
             || original.group.group_id != m.group_id
         {
             return Err(err("root history physical identity mismatch"));
         }
-        let applied = m
-            .last_applied
-            .ok_or_else(|| err("root capacity lacks applied boundary"))?;
         let token_raw = get(
             view,
             Family::State,
@@ -195,18 +240,12 @@ pub(in crate::replica) fn closure(
         }
         checked_rev(tr, m)?;
 
-        if history.marker.retention_released.is_none() {
-            let (_, db) = DirectoryBudget::decode(&get(
-                view,
-                Family::State,
-                directory::directory_budget_key(g).map_err(err)?,
-            )?)
-            .map_err(err)?;
-            if db.scopes != 1 || db.groups != 1 || db.transfers != 0 {
-                return Err(err(
-                    "root unreleased generation contains non-root scope/group/transfer",
-                ));
-            }
+        if history.marker.retention_released.is_none()
+            && (db.scopes != 1 || db.groups != 1 || db.transfers != 0)
+        {
+            return Err(err(
+                "root unreleased generation contains non-root scope/group/transfer",
+            ));
         }
         let cap_key = meta_protocol::root::scope::group_capacity_key(g).map_err(err)?;
         let (cr, cap) = meta_protocol::root::scope::GroupScopeCapacity::decode(&get(
@@ -326,7 +365,14 @@ pub(in crate::replica) fn closure(
         {
             return Err(err("root directory and actual snapshot membership differ"));
         }
+        Ok(RootAuthority::Signed {
+            operator_signer_sha256: history.marker.operator_signer_sha256,
+        })
     }
+}
+
+fn check_record(scan: &AuthorityScan<'_, '_>, rec: &ValidatedRelativeRecord) -> io::Result<()> {
+    let (view, g, m, provider) = (scan.view, scan.generation, scan.manifest, scan.provider);
     match &rec.value {
         RelativeValue::Coordinator(row) => match &row.value {
             CoordinatorRelativeValue::Member(cell) => {
@@ -477,12 +523,7 @@ pub(in crate::replica) fn closure(
                         .map_err(err)?;
                     }
                     if let Some(parent) = &v.parent_id {
-                        let (_, budget) = DirectoryBudget::decode(&get(
-                            view,
-                            Family::State,
-                            directory::directory_budget_key(g).map_err(err)?,
-                        )?)
-                        .map_err(err)?;
+                        let budget = scan.occupancy.directory()?;
                         // Floyd cycle check, constant memory, bounded by actual committed scope count.
                         let mut slow = Some(parent.clone());
                         let mut fast = Some(parent.clone());
@@ -661,19 +702,19 @@ pub(in crate::replica) fn closure(
                             if view.read(Family::State, &key).map_err(err)?.is_some() {
                                 return Err(err("pending witness overlaps active directory group"));
                             }
-                            let h = meta_protocol::root::genesis::RootGenesisHistory::decode(&get(
-                                view,
-                                Family::State,
-                                meta_protocol::root::genesis::root_genesis_history_key(g)
-                                    .map_err(err)?,
-                            )?)
-                            .map_err(err)?;
+                            let Some(RootAuthority::Signed {
+                                operator_signer_sha256,
+                            }) = &scan.root
+                            else {
+                                return Err(err(
+                                    "pending group witness lacks signed root authority",
+                                ));
+                            };
                             p.original
-                                .verify(h.marker.operator_signer_sha256, provider)
+                                .verify(*operator_signer_sha256, provider)
                                 .map_err(err)?;
                             if let Some((_, r)) = &p.refreshed {
-                                r.verify(h.marker.operator_signer_sha256, provider)
-                                    .map_err(err)?;
+                                r.verify(*operator_signer_sha256, provider).map_err(err)?;
                             }
                             if p.original.manifest.body.root_route.cluster_incarnation
                                 != m.cluster_incarnation
@@ -695,198 +736,4 @@ pub(in crate::replica) fn closure(
         _ => (),
     }
     Ok(())
-}
-#[derive(Default)]
-pub(in crate::replica) struct Accounting {
-    coordinator: Option<CoordinatorRegistryBudget>,
-    directory: Option<DirectoryBudget>,
-    ca: [u64; 4],
-    da: [u64; 5],
-    actor_indexes: u64,
-    reserved_group_bytes: u64,
-}
-impl Accounting {
-    pub(in crate::replica) fn load(view: &ReadView<'_>, g: u64) -> io::Result<Self> {
-        let c = view
-            .read(
-                Family::State,
-                &coordinator::registry_budget_key(g).map_err(err)?,
-            )
-            .map_err(err)?;
-        let d = view
-            .read(
-                Family::State,
-                &directory::directory_budget_key(g).map_err(err)?,
-            )
-            .map_err(err)?;
-        Ok(Self {
-            coordinator: c
-                .map(|r| CoordinatorRegistryBudget::decode(&r).map(|v| v.1))
-                .transpose()
-                .map_err(err)?,
-            directory: d
-                .map(|r| DirectoryBudget::decode(&r).map(|v| v.1))
-                .transpose()
-                .map_err(err)?,
-            ..Self::default()
-        })
-    }
-    pub(in crate::replica) fn record(
-        &mut self,
-        g: u64,
-        value: &RelativeValue,
-        key: usize,
-        bytes: usize,
-    ) -> io::Result<bool> {
-        if matches!(value,RelativeValue::Directory(v) if matches!(v.value,DirectoryRelativeValue::ActorProcess(_)))
-        {
-            self.actor_indexes = self
-                .actor_indexes
-                .checked_add(1)
-                .ok_or_else(|| err("root process index count overflow"))?;
-            let amount = u64::try_from(
-                key.checked_add(bytes)
-                    .ok_or_else(|| err("root process occupancy overflow"))?,
-            )
-            .map_err(err)?;
-            self.da[4] = self.da[4]
-                .checked_add(amount)
-                .ok_or_else(|| err("root process occupancy overflow"))?;
-            return Ok(true);
-        }
-        if let RelativeValue::Directory(v) = value {
-            if let DirectoryRelativeValue::GroupProvision(w) = &v.value {
-                if let meta_protocol::group::provision::GroupProvisionWitness::Pending(p) = w {
-                    self.da[0] = self.da[0]
-                        .checked_add(1)
-                        .ok_or_else(|| err("pending group count overflow"))?;
-                    self.reserved_group_bytes = self
-                        .reserved_group_bytes
-                        .checked_add(
-                            meta_protocol::group::provision::GroupProvisionWitness::reserved_bytes(
-                                g, p,
-                            )
-                            .map_err(err)?,
-                        )
-                        .ok_or_else(|| err("pending group reserved bytes overflow"))?;
-                }
-                self.da[4] = self.da[4]
-                    .checked_add(
-                        u64::try_from(
-                            key.checked_add(bytes)
-                                .ok_or_else(|| err("group witness bytes overflow"))?,
-                        )
-                        .map_err(err)?,
-                    )
-                    .ok_or_else(|| err("group witness bytes overflow"))?;
-                return Ok(true);
-            }
-        }
-        let (used, which) = match value {
-            RelativeValue::Coordinator(v) => (
-                &mut self.ca[..],
-                match &v.value {
-                    CoordinatorRelativeValue::Member(_) => 0,
-                    CoordinatorRelativeValue::Retired(_) => 1,
-                    CoordinatorRelativeValue::Credential(_) => 2,
-                    CoordinatorRelativeValue::Budget(_) => return Ok(false),
-                },
-            ),
-            RelativeValue::Directory(v) => (
-                &mut self.da[..],
-                match &v.value {
-                    DirectoryRelativeValue::Group(_) => 0,
-                    DirectoryRelativeValue::GroupProvision(_) => {
-                        return Err(err("group witness accounting branch"))
-                    }
-                    DirectoryRelativeValue::Scope(_) => 1,
-                    DirectoryRelativeValue::Transfer(_) => 2,
-                    DirectoryRelativeValue::Actor(_) => 3,
-                    DirectoryRelativeValue::ActorProcess(_) => {
-                        return Err(err("root actor process counter path"))
-                    }
-                    DirectoryRelativeValue::Budget(_)
-                    | DirectoryRelativeValue::GenesisHistory(_)
-                    | DirectoryRelativeValue::GroupCapacity(_)
-                    | DirectoryRelativeValue::ScopeRecoveryPending(_)
-                    | DirectoryRelativeValue::FloorAdvancePending(_)
-                    | DirectoryRelativeValue::GroupRecoveryFloor(_)
-                    | DirectoryRelativeValue::ScopeRecoveryQualified(_) => return Ok(false),
-                },
-            ),
-            _ => return Ok(false),
-        };
-        used[which] = used[which]
-            .checked_add(1)
-            .ok_or_else(|| err("authority count overflow"))?;
-        let amount = u64::try_from(
-            key.checked_add(bytes)
-                .ok_or_else(|| err("authority bytes overflow"))?,
-        )
-        .map_err(err)?;
-        let last = used.len() - 1;
-        used[last] = used[last]
-            .checked_add(amount)
-            .ok_or_else(|| err("authority occupancy overflow"))?;
-        Ok(true)
-    }
-    pub(in crate::replica) fn finish(self) -> io::Result<(u64, u64)> {
-        let mut caps = [0u64; 2];
-        if self.actor_indexes != self.da[3] {
-            return Err(err("root actor process cardinality mismatch"));
-        }
-        if let Some(b) = &self.directory {
-            if self.reserved_group_bytes != b.reserved_group_bytes {
-                return Err(err("directory pending group byte reserve mismatch"));
-            }
-            caps[0] = b
-                .max_actors
-                .checked_add(
-                    b.max_groups
-                        .checked_sub(1)
-                        .ok_or_else(|| err("directory group reserve invalid"))?,
-                )
-                .ok_or_else(|| err("directory future group count overflow"))?;
-        } else if self.reserved_group_bytes != 0 {
-            return Err(err("unowned pending group reservation"));
-        }
-        let c = self.coordinator.map(|b| {
-            (
-                vec![b.members, b.retired, b.credentials, b.bytes],
-                vec![b.max_members, b.max_retired, b.max_credentials, b.max_bytes],
-            )
-        });
-        let d = self.directory.map(|b| {
-            (
-                vec![b.groups, b.scopes, b.transfers, b.actors, b.bytes],
-                vec![
-                    b.max_groups,
-                    b.max_scopes,
-                    b.max_transfers,
-                    b.max_actors,
-                    b.max_bytes,
-                ],
-            )
-        });
-        for (b, used) in [(c, self.ca.as_slice()), (d, self.da.as_slice())] {
-            match b {
-                None if used.iter().all(|v| *v == 0) => (),
-                Some((actual, max)) if actual == used => {
-                    let (last, counts) = max
-                        .split_last()
-                        .ok_or_else(|| err("authority capacity list empty"))?;
-                    for v in counts {
-                        caps[0] = caps[0]
-                            .checked_add(*v)
-                            .ok_or_else(|| err("authority capacity count overflow"))?
-                    }
-                    caps[1] = caps[1]
-                        .checked_add(*last)
-                        .ok_or_else(|| err("authority capacity bytes overflow"))?;
-                }
-                _ => return Err(err("authority committed quota differs from actual records")),
-            }
-        }
-        Ok((caps[0], caps[1]))
-    }
 }

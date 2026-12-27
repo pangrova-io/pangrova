@@ -39,7 +39,6 @@ fn rs(r: &mut Cursor<'_>) -> Result<String, CodecError> {
 }
 pub const MAX_WINNER_FRAME_BYTES: u64 = 4 * 1024 * 1024;
 
-#[cfg(feature = "capability-ingress")]
 pub mod frames;
 
 /// Format discriminator on the SAME original task owner and partition journal.
@@ -640,22 +639,20 @@ impl CurrentSourceTask<'_> {
 }
 
 /// The same canonical v2 bytes are hashed at issue, selection and completion.
-#[cfg(feature = "capability-ingress")]
 pub fn canonical_attempt(
-    attempt: &crate::original_v2::pangrova::protocol::v2::TaskAttemptId,
+    attempt: &meta_capability::original_v2::pangrova::protocol::v2::TaskAttemptId,
 ) -> Vec<u8> {
     prost::Message::encode_to_vec(attempt)
 }
 
 /// Compare the exact original admitted attempt bytes with current selected Worker and owner.
-#[cfg(feature = "capability-ingress")]
 pub fn require_selected_worker_attempt(
     raw: &[u8],
     task: &OriginalSourceTask,
     plan: &OriginalSourceTaskPlan,
     epoch: u64,
 ) -> Result<(), CodecError> {
-    use crate::original_v2::pangrova::protocol::v2::TaskAttemptId;
+    use meta_capability::original_v2::pangrova::protocol::v2::TaskAttemptId;
     use prost::Message;
     if raw.is_empty() || raw.len() > 2048 || sha(raw) != task.attempt_sha256 {
         return Err(CodecError::Inconsistent);
@@ -692,7 +689,6 @@ pub fn require_selected_worker_attempt(
 /// verification, outside replicated apply. Its input bytes come only from
 /// positively verified exact immutable source frames. Original Java network
 /// admission and exact provider qualification remain mandatory.
-#[cfg(feature = "capability-ingress")]
 pub fn verify_original_task_issue(
     plan: &OriginalSourceTaskPlan,
     current: &CurrentSourceTask<'_>,
@@ -701,16 +697,15 @@ pub fn verify_original_task_issue(
     exact_request: ImmutableObjectRef,
     frames: &frames::CanonicalTaskFrames<'_>,
 ) -> Result<OriginalSourceTask, CodecError> {
-    use crate::original_v2::pangrova::protocol::v2::{write_output_binding::Binding, Checksum};
+    use meta_capability::original_v2::pangrova::protocol::v2::{
+        write_output_binding::Binding, Checksum,
+    };
     use prost::Message;
     current.require_worker(plan, &worker, selected, true)?;
     let lance = plan.source.lance()?;
     frames.require_exact_inputs(&exact_request, &plan.original_write_binding)?;
     let (request, seal, binding) = frames.messages();
-    let canonical_descriptor = sha(include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/canonical-v2.descriptor"
-    )));
+    let canonical_descriptor = sha(meta_capability::CANONICAL_V2_DESCRIPTOR);
     let protocol = request.protocol.as_ref().ok_or(CodecError::Inconsistent)?;
     let attempt = request.attempt.as_ref().ok_or(CodecError::Inconsistent)?;
     let owner = attempt
@@ -962,7 +957,6 @@ pub fn verify_original_task_issue(
 /// immutable elected winner frame. The selected original task request is
 /// reopened, not reconstructed from a later Worker, and the sole original
 /// fragment verifier is used by both this path and the stage input frame.
-#[cfg(feature = "capability-ingress")]
 pub fn verify_original_task_terminal(
     plan: &OriginalSourceTaskPlan,
     current: &CurrentSourceTask<'_>,
@@ -974,7 +968,7 @@ pub fn verify_original_task_terminal(
     raw_winner: &[u8],
     raw_original_task: &[u8],
 ) -> Result<OriginalTaskTerminal, CodecError> {
-    use crate::original_v2::pangrova::protocol::v2::{
+    use meta_capability::original_v2::pangrova::protocol::v2::{
         write_output_binding::Binding, LanceOriginalArrowInputFragment, TaskReport, TaskRequest,
     };
     use prost::Message;

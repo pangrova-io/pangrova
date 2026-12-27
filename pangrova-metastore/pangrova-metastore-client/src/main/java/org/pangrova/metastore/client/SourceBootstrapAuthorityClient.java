@@ -40,19 +40,19 @@ public final class SourceBootstrapAuthorityClient {
     private static final int MAX_REQUEST = 2 * 1024 * 1024;
     private static final int MAX_RESPONSE = 16 * 1024;
     private static final MethodDescriptor<InstallCatalogConfigQualificationRequest, SourceBootstrapMutationResponse>
-            INSTALL_QUALIFICATION = MetaWireCodec.strict(
+            INSTALL_QUALIFICATION = MetaWireCodec.boundedResponse(
             SourceBootstrapServiceGrpc.getInstallCatalogConfigQualificationMethod(),
             SourceBootstrapMutationResponse.parser(), MAX_RESPONSE);
     private static final MethodDescriptor<SourceBootstrapMutationRequest, SourceBootstrapMutationResponse> MUTATE =
-            MetaWireCodec.strict(SourceBootstrapServiceGrpc.getMutateSourceBootstrapMethod(),
+            MetaWireCodec.boundedResponse(SourceBootstrapServiceGrpc.getMutateSourceBootstrapMethod(),
                     SourceBootstrapMutationResponse.parser(), MAX_RESPONSE);
 
     private static final MethodDescriptor<ResolveCatalogConfigQualificationRequest, ResolveSourceBootstrapResponse>
-            RESOLVE_QUALIFICATION = MetaWireCodec.strict(
+            RESOLVE_QUALIFICATION = MetaWireCodec.boundedResponse(
             SourceBootstrapServiceGrpc.getResolveCatalogConfigQualificationMethod(),
             ResolveSourceBootstrapResponse.parser(), MAX_RESPONSE);
     private static final MethodDescriptor<ResolveSourceBootstrapRequest, ResolveSourceBootstrapResponse> RESOLVE =
-            MetaWireCodec.strict(SourceBootstrapServiceGrpc.getResolveSourceBootstrapMethod(),
+            MetaWireCodec.boundedResponse(SourceBootstrapServiceGrpc.getResolveSourceBootstrapMethod(),
                     ResolveSourceBootstrapResponse.parser(), MAX_RESPONSE);
 
     public sealed interface Resolution permits Result, Missing {}

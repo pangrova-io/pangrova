@@ -5,24 +5,20 @@ pub(crate) mod activation;
 pub(crate) mod admission;
 mod apply;
 mod file;
-mod format;
 mod iceberg;
 pub(crate) mod journal;
-mod proof_policy;
 mod publication;
 pub(crate) mod read;
 mod selection;
 pub(crate) mod worker;
 
-pub(crate) mod bootstrap {
-    pub(crate) mod page;
-    pub(crate) mod root;
-}
+pub(crate) mod bootstrap;
 pub mod snapshot;
 
 pub use admission::{
     prepare_original_task_selection, qualify_source_transport, SourceAuthorization,
 };
+pub use bootstrap::page::SourceImportView;
 pub use file::registry::read_file_registry;
 pub use journal::{
     qualify_query_journal_start, qualify_query_journal_transport,
@@ -482,13 +478,8 @@ pub(crate) fn stage_source_authority(
     if cmd.validate().is_err() {
         return Ok(reject(SourceAuthorityRejection::Conflict));
     }
-    if matches!(
-        cmd.intent,
-        SourceIntent::ManagedFormat(_)
-            | SourceIntent::QualifyCatalogConfig(_)
-            | SourceIntent::QualifyNativeProofPolicy(_)
-    ) {
-        return Ok(reject(SourceAuthorityRejection::Unsupported));
+    if let Err(reason) = cmd.intent.require_ordinary_authority() {
+        return Ok(reject(reason));
     }
     let unavailable = || TypedResponse::ArchiveUnavailable {
         operation_id: cmd.operation_id.clone(),
@@ -714,13 +705,10 @@ pub(crate) fn stage_source_authority(
         .compare(Family::Auxiliary, &receipt_key, None)
         .map_err(err)?;
     let stored = OperationReceipt::SourceAuthority(mutation.receipt.clone());
-    let amount = state::operation_receipt_storage_bytes(
-        SECURITY_SOURCE_PUBLICATION_SCOPE,
-        &stored,
-        budget.max_receipt_payload as usize,
-    )
-    .map_err(err)?;
-    let Some(next_budget) = budget.admit_encoded_bytes(amount).map_err(err)? else {
+    let Some((next_budget, receipt_bytes)) = budget
+        .admit_receipt(SECURITY_SOURCE_PUBLICATION_SCOPE, &stored)
+        .map_err(err)?
+    else {
         return Ok(reject(SourceAuthorityRejection::Capacity));
     };
     // Only a genuinely new current descriptor CAS emits an advisory event,
@@ -763,13 +751,7 @@ pub(crate) fn stage_source_authority(
         )
         .map_err(err)?;
     batch
-        .put(
-            Family::Auxiliary,
-            &receipt_key,
-            &stored
-                .encode(budget.max_receipt_payload as usize)
-                .map_err(err)?,
-        )
+        .put(Family::Auxiliary, &receipt_key, &receipt_bytes)
         .map_err(err)?;
     batch
         .put(

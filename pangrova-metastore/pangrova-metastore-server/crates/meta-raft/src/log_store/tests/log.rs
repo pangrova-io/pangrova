@@ -361,6 +361,105 @@ mod concrete {
         TypedCommand::ExecutionOwner(crate::codec::entry_command_fixture())
     }
 
+    #[test]
+    fn reservation_uses_one_selected_generation_membership_and_applied_boundary() {
+        use meta_protocol::{
+            state::{
+                encode_active_generation, ACTIVE_GENERATION_KEY, APPLIED_MEMBERSHIP_KEY,
+                LAST_APPLIED_KEY,
+            },
+            storage::{PersistedLogId, PersistedMembership, PersistedStoredMembership},
+        };
+        use meta_state_machine::log_budget::{
+            coverage_status, plan_log_reservation, SourceReservation,
+        };
+
+        let fixture = Fixture::new();
+        let (dir, identity) = fixture.group("reservation-cut");
+        let db = GroupDb::create_new(&dir, &identity, limits().batch).unwrap();
+        let log = |index| PersistedLogId {
+            term: 1,
+            node_id: 1,
+            index,
+        };
+        let membership = |index| {
+            PersistedStoredMembership {
+                log_id: Some(log(index)),
+                membership: PersistedMembership {
+                    configs: vec![vec![1]],
+                    nodes: vec![(1, "node1".into())],
+                },
+            }
+            .encode(entry_limits().membership)
+            .unwrap()
+        };
+        let install = |generation, applied, member| {
+            let mut batch = AtomicBatch::new(limits().batch);
+            batch
+                .put(
+                    Family::HardState,
+                    ACTIVE_GENERATION_KEY,
+                    &encode_active_generation(generation).unwrap(),
+                )
+                .unwrap();
+            batch
+                .put(
+                    Family::HardState,
+                    LAST_APPLIED_KEY,
+                    &log(applied).encode().unwrap(),
+                )
+                .unwrap();
+            batch
+                .put(
+                    Family::HardState,
+                    APPLIED_MEMBERSHIP_KEY,
+                    &membership(member),
+                )
+                .unwrap();
+            db.commit(batch).unwrap();
+        };
+        let command = normal();
+        install(1, 4, 1);
+        let pinned = db.read_view().unwrap();
+        install(2, 7, 6);
+        let current = db.read_view().unwrap();
+        for (view, generation, applied, member) in [(&pinned, 1, 4, 1), (&current, 2, 7, 6)] {
+            let (selected, reservation) =
+                plan_log_reservation(view, &command, entry_limits(), None, |_, _| {
+                    panic!("ordinary proposal must not scan")
+                })
+                .unwrap();
+            assert_eq!(selected.generation, generation);
+            assert_eq!(
+                selected.selector_raw,
+                encode_active_generation(generation).unwrap()
+            );
+            assert_eq!(selected.applied, Some(log(applied)));
+            assert_eq!(selected.membership_raw, membership(member));
+            assert!(reservation.repair.is_none());
+            assert!(matches!(reservation.source, SourceReservation::None));
+            assert!(reservation.coverage.is_none() && reservation.receipt.is_none());
+            assert!(coverage_status(view).unwrap().floor_index.is_none());
+        }
+        // An applied membership from the future must fail even when this
+        // particular proposal has no active archive or pending repair.
+        install(3, 8, 9);
+        let invalid = db.read_view().unwrap();
+        assert!(
+            plan_log_reservation(&invalid, &command, entry_limits(), None, |_, _| panic!(
+                "ordinary proposal must not scan"
+            ))
+            .is_err()
+        );
+        assert!(coverage_status(&invalid).is_err());
+        assert!(
+            plan_log_reservation(&pinned, &command, entry_limits(), None, |_, _| panic!(
+                "ordinary proposal must not scan"
+            ))
+            .is_ok()
+        );
+    }
+
     #[tokio::test]
     async fn durable_vote_cannot_regress_across_restart() {
         let fixture = Fixture::new();

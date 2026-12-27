@@ -745,17 +745,12 @@ pub(crate) fn stage(
     let rb_raw = need(view, Family::State, &rb_key)?;
     let (rr, rb) = ReceiptBudget::decode(&rb_raw).map_err(err)?;
     prior(rr, prev)?;
-    let amount = match state::operation_receipt_storage_bytes(
-        EXECUTION_OWNER_SCOPE,
-        &receipt_value,
-        rb.max_receipt_payload as usize,
-    ) {
-        Ok(n) => n,
-        Err(meta_protocol::storage::CodecError::Bounds) => {
-            advance(batch)?;
-            return Ok(reject(Reject::Capacity));
-        }
-        Err(e) => return Err(err(e)),
+    let Some((amount, receipt_bytes)) = rb
+        .prepare_receipt(EXECUTION_OWNER_SCOPE, &receipt_value)
+        .map_err(err)?
+    else {
+        advance(batch)?;
+        return Ok(reject(Reject::Capacity));
     };
     let Some(rb) = rb.admit_encoded_bytes(amount).map_err(err)? else {
         advance(batch)?;
@@ -803,13 +798,7 @@ pub(crate) fn stage(
         .put(Family::State, &rb_key, &rb.encode(revision).map_err(err)?)
         .map_err(err)?;
     batch
-        .put(
-            Family::Auxiliary,
-            &rkey,
-            &receipt_value
-                .encode(rb.max_receipt_payload as usize)
-                .map_err(err)?,
-        )
+        .put(Family::Auxiliary, &rkey, &receipt_bytes)
         .map_err(err)?;
     advance(batch)?;
     Ok(TypedResponse::ExecutionOwner(receipt))
@@ -1001,10 +990,7 @@ fn stage_bulk(
         expiry_changes.push(expiry);
     }
     let receipt = OperationReceipt::ExecutionOwner(plan.receipt.clone());
-    let amount =
-        state::operation_receipt_storage_bytes(scope, &receipt, rb.max_receipt_payload as usize)
-            .map_err(err)?;
-    let Some(next) = rb.admit_encoded_bytes(amount).map_err(err)? else {
+    let Some((next, receipt_bytes)) = rb.admit_receipt(scope, &receipt).map_err(err)? else {
         advance(batch)?;
         return Ok(TypedResponse::NotAdmitted {
             operation_id: intent.operation_id.clone(),
@@ -1043,13 +1029,7 @@ fn stage_bulk(
         .put(Family::State, &rb_key, &next.encode(revision).map_err(err)?)
         .map_err(err)?;
     batch
-        .put(
-            Family::Auxiliary,
-            &rk,
-            &receipt
-                .encode(next.max_receipt_payload as usize)
-                .map_err(err)?,
-        )
+        .put(Family::Auxiliary, &rk, &receipt_bytes)
         .map_err(err)?;
     advance(batch)?;
     Ok(TypedResponse::ExecutionOwner(plan.receipt))
@@ -1504,13 +1484,9 @@ fn stage_claim(
         },
     };
     let r = OperationReceipt::ExecutionOwner(receipt.clone());
-    let amount = state::operation_receipt_storage_bytes(
-        EXECUTION_OWNER_SCOPE,
-        &r,
-        rb.max_receipt_payload as usize,
-    )
-    .map_err(err)?;
-    let Some(next_receipt) = rb.admit_encoded_bytes(amount).map_err(err)? else {
+    let Some((next_receipt, receipt_bytes)) =
+        rb.admit_receipt(EXECUTION_OWNER_SCOPE, &r).map_err(err)?
+    else {
         advance(batch)?;
         return Ok(TypedResponse::NotAdmitted {
             operation_id: op.clone(),
@@ -1557,12 +1533,7 @@ fn stage_claim(
         )
         .map_err(err)?;
     batch
-        .put(
-            Family::Auxiliary,
-            &rk,
-            &r.encode(next_receipt.max_receipt_payload as usize)
-                .map_err(err)?,
-        )
+        .put(Family::Auxiliary, &rk, &receipt_bytes)
         .map_err(err)?;
     advance(batch)?;
     Ok(TypedResponse::ExecutionOwner(receipt))

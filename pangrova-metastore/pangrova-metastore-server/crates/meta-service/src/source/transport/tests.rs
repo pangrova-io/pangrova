@@ -1,11 +1,14 @@
 use super::*;
 use crate::source::{acl::file_acl_check, task::registration_operation_id};
+use meta_protocol::source::publication::MAX_SOURCE_CELL_BYTES;
+use prost::Message;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::{net::TcpListener, sync::oneshot};
 use tonic::{Request, Response, Status};
 struct Probe {
     entered: Arc<AtomicUsize>,
+    receipt: wire::SourceAuthorityMutationReceipt,
 }
 #[tonic::async_trait]
 impl SourceRpc for Probe {
@@ -13,13 +16,21 @@ impl SourceRpc for Probe {
         &self,
         _: Request<wire::SourceAuthorityMutationRequest>,
     ) -> Result<Response<wire::SourceAuthorityMutationResponse>, Status> {
-        Err(Status::unimplemented("transport probe only"))
+        use wire::source_authority_mutation_response::Result::Receipt;
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        Ok(Response::new(wire::SourceAuthorityMutationResponse {
+            result: Some(Receipt(self.receipt.clone())),
+        }))
     }
     async fn resolve_source_authority(
         &self,
         _: Request<wire::ResolveSourceAuthorityRequest>,
     ) -> Result<Response<wire::ResolveSourceAuthorityResponse>, Status> {
-        Err(Status::unimplemented("transport probe only"))
+        use wire::resolve_source_authority_response::Result::Receipt;
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        Ok(Response::new(wire::ResolveSourceAuthorityResponse {
+            result: Some(Receipt(self.receipt.clone())),
+        }))
     }
     async fn read_catalog_config_transfer(
         &self,
@@ -31,7 +42,14 @@ impl SourceRpc for Probe {
         &self,
         _: Request<wire::ReadSourceQueryAdmissionRequest>,
     ) -> Result<Response<wire::ReadSourceQueryAdmissionResponse>, Status> {
-        Err(Status::unimplemented("transport probe only"))
+        use wire::read_source_query_admission_response::Result::Observation;
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        Ok(Response::new(wire::ReadSourceQueryAdmissionResponse {
+            result: Some(Observation(wire::SourceQueryAdmissionObservation {
+                tenant: "a".repeat(ORDINARY_BYTES),
+                ..Default::default()
+            })),
+        }))
     }
     async fn read_source_sql_session(
         &self,
@@ -85,9 +103,16 @@ impl SourceRpc for Probe {
         Err(Status::unimplemented("transport probe only"))
     }
 }
-#[tokio::test]
-async fn source_self_actor_ordinary_limit_precedes_generated_handler() {
-    let entered = Arc::new(AtomicUsize::new(0));
+
+async fn serve_probe(
+    entered: &Arc<AtomicUsize>,
+    receipt: wire::SourceAuthorityMutationReceipt,
+    max_request: usize,
+) -> (
+    wire::source_authority_service_client::SourceAuthorityServiceClient<tonic::transport::Channel>,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel();
@@ -95,6 +120,7 @@ async fn source_self_actor_ordinary_limit_precedes_generated_handler() {
         tonic::transport::Server::builder()
             .add_service(SourceAuthorityTransport::new(Probe {
                 entered: entered.clone(),
+                receipt,
             }))
             .serve_with_incoming_shutdown(
                 tokio_stream::wrappers::TcpListenerStream::new(listener),
@@ -103,12 +129,140 @@ async fn source_self_actor_ordinary_limit_precedes_generated_handler() {
                 },
             ),
     );
-    let mut client = wire::source_authority_service_client::SourceAuthorityServiceClient::connect(
+    let client = wire::source_authority_service_client::SourceAuthorityServiceClient::connect(
         format!("http://{address}"),
     )
     .await
     .unwrap()
-    .max_encoding_message_size(MAX_SOURCE_COMMAND_BYTES + 4096);
+    .max_encoding_message_size(max_request);
+    (client, stop, task)
+}
+
+fn large_profile_receipt() -> wire::SourceAuthorityMutationReceipt {
+    use meta_protocol::source::file::{
+        storage_profile_incarnation, FileStorageType, StorageProfileDefinition,
+        StorageProfileState, MAX_PROFILE_OPTION_VALUE_BYTES,
+    };
+    use meta_protocol::source::publication::{SourceAuthorityReceipt, SourceOutcome};
+
+    let operation_id = b"profile-op";
+    let profile = StorageProfileState {
+        definition: StorageProfileDefinition {
+            name: "media".into(),
+            storage_type: FileStorageType::S3,
+            bucket: "bucket".into(),
+            prefix: "prefix".into(),
+            endpoint: "https://s3.example".into(),
+            region: "us".into(),
+            options: (0..9)
+                .map(|i| {
+                    (
+                        format!("option-{i}"),
+                        "a".repeat(MAX_PROFILE_OPTION_VALUE_BYTES),
+                    )
+                })
+                .collect(),
+        },
+        incarnation_id: storage_profile_incarnation(operation_id),
+        revision: 1,
+    };
+    let receipt = SourceAuthorityReceipt {
+        operation_id: operation_id.to_vec(),
+        intent_sha256: [1; 32],
+        absolute_deadline: meta_protocol::command::InstantValue {
+            epoch_second: 100,
+            nano: 0,
+        },
+        applied_revision: 2,
+        outcome: SourceOutcome::StorageProfile {
+            action: 1,
+            changed: true,
+            profile: Some(Box::new(profile)),
+        },
+    };
+    // A real profile accepted by the 32 KiB receipt budget can exceed the ordinary reply cap.
+    receipt.encode(32 * 1024).unwrap();
+    let wire = crate::source::codec::receipt(receipt).unwrap();
+    assert!(wire.encoded_len() > ORDINARY_BYTES);
+    wire
+}
+
+#[tokio::test]
+async fn source_mutation_and_resolution_deliver_large_profile_receipt() {
+    use wire::resolve_source_authority_response::Result::Receipt as Resolved;
+    use wire::source_authority_mutation_response::Result::Receipt as Mutated;
+
+    let entered = Arc::new(AtomicUsize::new(0));
+    let receipt = large_profile_receipt();
+    let (mut client, stop, task) = serve_probe(&entered, receipt.clone(), ORDINARY_BYTES).await;
+    let original = wire::SourceAuthorityMutationRequest {
+        operation_id: receipt.operation_id.clone(),
+        intent_sha256: receipt.intent_sha256.clone(),
+        absolute_deadline: receipt.original_deadline,
+        ..Default::default()
+    };
+    let mutation = client.mutate_source_authority(original.clone()).await;
+    let status = client
+        .resolve_source_authority(wire::ResolveSourceAuthorityRequest {
+            original: Some(original),
+            status_deadline: receipt.original_deadline,
+        })
+        .await;
+    assert_eq!(entered.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        mutation.unwrap().into_inner().result,
+        Some(Mutated(receipt.clone()))
+    );
+    assert_eq!(status.unwrap().into_inner().result, Some(Resolved(receipt)));
+    drop(client);
+    let _ = stop.send(());
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn source_receipt_and_ordinary_reply_limits_are_distinct() {
+    let entered = Arc::new(AtomicUsize::new(0));
+    let limit = MAX_SOURCE_CELL_BYTES + 4096;
+    for size in [limit, limit + 1] {
+        // One tag and a three-byte length for each of the two nested length-delimited fields.
+        let receipt = wire::SourceAuthorityMutationReceipt {
+            operation_id: vec![1; size - 8],
+            ..Default::default()
+        };
+        let (mut client, stop, task) = serve_probe(&entered, receipt, ORDINARY_BYTES).await;
+        let mutation = client
+            .mutate_source_authority(wire::SourceAuthorityMutationRequest::default())
+            .await;
+        let status = client
+            .resolve_source_authority(wire::ResolveSourceAuthorityRequest::default())
+            .await;
+        if size == limit {
+            assert_eq!(mutation.unwrap().into_inner().encoded_len(), size);
+            assert_eq!(status.unwrap().into_inner().encoded_len(), size);
+        } else {
+            assert_eq!(mutation.unwrap_err().code(), tonic::Code::OutOfRange);
+            assert_eq!(status.unwrap_err().code(), tonic::Code::OutOfRange);
+        }
+        let ordinary = client
+            .read_source_query_admission(wire::ReadSourceQueryAdmissionRequest::default())
+            .await;
+        assert_eq!(ordinary.unwrap_err().code(), tonic::Code::OutOfRange);
+        drop(client);
+        let _ = stop.send(());
+        task.await.unwrap().unwrap();
+    }
+    assert_eq!(entered.load(Ordering::SeqCst), 6);
+}
+
+#[tokio::test]
+async fn source_self_actor_ordinary_limit_precedes_generated_handler() {
+    let entered = Arc::new(AtomicUsize::new(0));
+    let (mut client, stop, task) = serve_probe(
+        &entered,
+        Default::default(),
+        MAX_SOURCE_COMMAND_BYTES + 4096,
+    )
+    .await;
     let large = wire::ReadCurrentSourceActorRequest {
         route: Some(wire::ReadRoute {
             scope_id: vec![1; ORDINARY_BYTES + 1],
@@ -187,7 +341,6 @@ async fn source_self_actor_ordinary_limit_precedes_generated_handler() {
 }
 #[test]
 fn original_task_operation_id_binds_the_complete_unmodified_request() {
-    use prost::Message;
     let mut request = wire::RegisterOriginalSourceTaskRequest {
         execution_id: "execution".into(),
         task_id: "task".into(),
@@ -217,27 +370,12 @@ fn original_task_operation_id_binds_the_complete_unmodified_request() {
 #[tokio::test]
 async fn original_task_registration_routes_exact_bound_and_rejects_oversize() {
     let entered = Arc::new(AtomicUsize::new(0));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (stop, stopped) = oneshot::channel();
-    let task = tokio::spawn(
-        tonic::transport::Server::builder()
-            .add_service(SourceAuthorityTransport::new(Probe {
-                entered: entered.clone(),
-            }))
-            .serve_with_incoming_shutdown(
-                tokio_stream::wrappers::TcpListenerStream::new(listener),
-                async {
-                    let _ = stopped.await;
-                },
-            ),
-    );
-    let mut client = wire::source_authority_service_client::SourceAuthorityServiceClient::connect(
-        format!("http://{address}"),
+    let (mut client, stop, task) = serve_probe(
+        &entered,
+        Default::default(),
+        MAX_REGISTER_ORIGINAL_TASK_BYTES + 1024 * 1024,
     )
-    .await
-    .unwrap()
-    .max_encoding_message_size(MAX_REGISTER_ORIGINAL_TASK_BYTES + 1024 * 1024);
+    .await;
     let ordinary = wire::RegisterOriginalSourceTaskRequest {
         task_request: vec![1; 32 * 1024],
         ..Default::default()

@@ -8,9 +8,8 @@ mod codec;
 pub mod inventory;
 pub mod observation;
 pub mod state;
-#[cfg(all(test, feature = "capability-ingress"))]
+#[cfg(test)]
 mod tests;
-#[cfg(feature = "capability-ingress")]
 pub mod transition;
 use crate::{
     command::{InstantValue, MetaScopeRoute},

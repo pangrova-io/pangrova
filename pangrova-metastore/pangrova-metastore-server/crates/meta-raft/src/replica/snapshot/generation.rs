@@ -1,12 +1,9 @@
 //! Account for and reclaim inactive generations while holding the state owner's gate.
-use super::{err, ioerr, RaftReplica, SnapshotOwner};
-use crate::replica::apply::Inner;
-use meta_protocol::{
-    snapshot::SnapshotFamily,
-    state::{self, ACTIVE_GENERATION_KEY, GENERATION_HIGH_WATER_KEY},
-};
-use meta_state_machine::ApplyLimits;
-use meta_storage::{AtomicBatch, CommitOutcome, Family, ReadView, ScanStart, StateFamily};
+use super::{err, ioerr, snapshot_planned, RaftReplica, SnapshotOwner};
+use crate::replica::apply::{commit_planned, Inner};
+use meta_protocol::{snapshot::SnapshotFamily, state};
+use meta_state_machine::{ApplyLimits, SnapshotSelectInput};
+use meta_storage::{CommitOutcome, ReadView, ScanStart, StateFamily};
 use std::io;
 
 impl SnapshotOwner {
@@ -142,94 +139,21 @@ impl SnapshotOwner {
         }
         let view = inner.db.read_view().map_err(ioerr)?;
         let selected = inner.selected(&view)?;
-        let high_raw = Self::get(&view, Family::HardState, GENERATION_HIGH_WATER_KEY)?;
-        let high = state::decode_active_generation(&high_raw).map_err(ioerr)?;
-        if high < selected.generation {
-            return inner.corrupt("invalid high water during retired generation collection");
-        }
-        self.namespace_check(&view, inner.apply_limits)?;
-        let mut batch = AtomicBatch::new(inner.limits);
-        batch
-            .compare(
-                Family::HardState,
-                ACTIVE_GENERATION_KEY,
-                Some(&selected.selector_raw),
-            )
-            .map_err(ioerr)?;
-        batch
-            .compare(
-                Family::HardState,
-                GENERATION_HIGH_WATER_KEY,
-                Some(&high_raw),
-            )
-            .map_err(ioerr)?;
-        let mut count = 0usize;
-        let mut bytes = 0usize;
-        'families: for (family, physical, cf) in [
-            (SnapshotFamily::State, StateFamily::State, Family::State),
-            (
-                SnapshotFamily::Auxiliary,
-                StateFamily::Auxiliary,
-                Family::Auxiliary,
-            ),
-        ] {
-            for (start, end) in self.inactive_ranges(selected.generation)? {
-                let mut c = view
-                    .state_cursor(physical, ScanStart::Inclusive(&start), Some(&end))
-                    .map_err(ioerr)?;
-                loop {
-                    let page = c
-                        .next_page(
-                            inner.apply_limits.scan_records,
-                            inner.apply_limits.scan_bytes,
-                        )
-                        .map_err(ioerr)?;
-                    if page.records.is_empty() && page.has_more {
-                        return Err(err("retired generation collector made no progress"));
-                    }
-                    for row in page.records {
-                        self.retired_record(
-                            selected.generation,
-                            high,
-                            family,
-                            &row.key,
-                            &row.value,
-                            inner.apply_limits,
-                        )?;
-                        let amount = row
-                            .key
-                            .len()
-                            .checked_mul(2)
-                            .and_then(|n| n.checked_add(row.value.len()))
-                            .ok_or_else(|| err("retired generation collector byte overflow"))?;
-                        if amount > self.runtime.gc_bytes {
-                            return Err(err("retired record exceeds collector batch"));
-                        }
-                        if count >= self.runtime.gc_records
-                            || bytes
-                                .checked_add(amount)
-                                .is_none_or(|n| n > self.runtime.gc_bytes)
-                        {
-                            break 'families;
-                        }
-                        batch
-                            .compare(cf, &row.key, Some(&row.value))
-                            .map_err(ioerr)?;
-                        batch.delete(cf, &row.key).map_err(ioerr)?;
-                        count += 1;
-                        bytes += amount;
-                    }
-                    if !page.has_more {
-                        break;
-                    }
-                }
+        let planned = self.run_snapshot_plan(
+            &view,
+            inner,
+            SnapshotSelectInput::CollectRetired {
+                generation: selected.generation,
+            },
+        )?;
+        let (outcome, batch) = snapshot_planned(planned)?;
+        drop(view);
+        if let Some(batch) = batch {
+            if commit_planned(&inner.db, batch).map_err(ioerr)? != CommitOutcome::Applied {
+                return inner.corrupt("retired generation selector/record CAS failed");
             }
         }
-        drop(view);
-        if count > 0 && inner.db.commit(batch).map_err(ioerr)? != CommitOutcome::Applied {
-            return inner.corrupt("retired generation selector/record CAS failed");
-        }
-        Ok(count)
+        Ok(outcome.reclaimed_records)
     }
 }
 

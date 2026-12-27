@@ -25,7 +25,7 @@ use std::{
     io,
 };
 fn err(e: impl std::fmt::Display) -> io::Error {
-    io::Error::other(e.to_string())
+    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
 }
 fn original_native_phase_precedes_revocation(
     active: bool,
@@ -34,10 +34,33 @@ fn original_native_phase_precedes_revocation(
 ) -> bool {
     active || revision > at.index
 }
+/// One pinned policy and independently verified provider qualification.
+/// Only an already verified pair may populate the initial roster proof.
+pub(super) struct VerifiedCatalog {
+    provider: meta_protocol::source::policy::CatalogConfigProviderPolicy,
+    capacity: meta_protocol::source::budget::SourceDomainBudget,
+    acceptance: [u8; 32],
+}
+
+impl VerifiedCatalog {
+    pub(super) fn verify(
+        policy: &meta_protocol::source::policy::SourceScopePolicy,
+        qualifier: &meta_protocol::source::qualification::InstallCatalogConfigQualification,
+        provider: &rustls::crypto::CryptoProvider,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            provider: policy.catalog_config_provider.clone(),
+            capacity: policy.domain_budget().map_err(err)?,
+            acceptance: qualifier.verify(policy, provider).map_err(err)?,
+        })
+    }
+}
+
 /// All per-record checks are bounded independently. Global uniqueness and
 /// grant-child index equality are streamed separately by the aggregate below.
 pub struct SourceSnapshotContext<'a, 'b> {
     view: &'a ReadView<'b>,
+    projected: &'a [(Vec<u8>, Vec<u8>)],
     generation: u64,
     applied: u64,
     applied_log: meta_protocol::storage::PersistedLogId,
@@ -45,8 +68,7 @@ pub struct SourceSnapshotContext<'a, 'b> {
     provider: &'a rustls::crypto::CryptoProvider,
     remaining_records: usize,
     remaining_bytes: usize,
-    catalog_provider: Option<meta_protocol::source::policy::CatalogConfigProviderPolicy>,
-    catalog_acceptance: Option<[u8; 32]>,
+    catalog: Option<VerifiedCatalog>,
 }
 impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
     pub fn new(
@@ -64,6 +86,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
         clock.validate().map_err(err)?;
         Ok(Self {
             view,
+            projected: &[],
             generation,
             applied: applied.index,
             applied_log: applied,
@@ -71,16 +94,35 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             provider,
             remaining_records: records,
             remaining_bytes: bytes,
-            catalog_provider: None,
-            catalog_acceptance: None,
+            catalog: None,
         })
+    }
+    /// Page projection is already canonical, strictly increasing and bounded.
+    /// References outside that suffix still come from the pinned database.
+    pub(super) fn with_initial_roster(
+        mut self,
+        catalog: VerifiedCatalog,
+        rows: &'a [(Vec<u8>, Vec<u8>)],
+    ) -> Self {
+        self.catalog = Some(catalog);
+        self.projected = rows;
+        self
     }
     fn optional_raw(&mut self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
         self.remaining_records = self
             .remaining_records
             .checked_sub(1)
             .ok_or_else(|| err("source snapshot reference count exhausted"))?;
-        let raw = self.view.read(Family::State, key).map_err(err)?;
+        let raw = match self
+            .projected
+            .binary_search_by(|(k, _)| k.as_slice().cmp(key))
+        {
+            Ok(index) => Some(self.projected[index].1.clone()),
+            Err(_) => self
+                .view
+                .read(Family::State, key)
+                .map_err(io::Error::other)?,
+        };
         self.remaining_bytes = self
             .remaining_bytes
             .checked_sub(key.len())
@@ -136,8 +178,8 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
     fn require_catalog_configuration(
         &mut self,
         c: Option<&catalog::CatalogDescriptor>,
-    ) -> io::Result<()> {
-        if self.catalog_provider.is_none() {
+    ) -> io::Result<&VerifiedCatalog> {
+        if self.catalog.is_none() {
             use meta_protocol::{
                 source::policy::{source_scope_policy_key, SourceScopePolicy},
                 source::qualification::{
@@ -151,20 +193,19 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             let (qualifier_revision, qualifier) =
                 InstallCatalogConfigQualification::decode(&self.raw(&qualifier_key)?)
                     .map_err(err)?;
-            if policy_revision > self.applied || qualifier_revision > self.applied {
-                return Err(err("future catalog configuration qualification"));
+            if policy_revision > qualifier_revision || qualifier_revision > self.applied {
+                return Err(err("catalog qualification outside selected policy"));
             }
-            self.catalog_acceptance = Some(qualifier.verify(&policy, self.provider).map_err(err)?);
-            self.catalog_provider = Some(policy.catalog_config_provider);
+            self.catalog = Some(VerifiedCatalog::verify(&policy, &qualifier, self.provider)?);
         }
+        let catalog = self
+            .catalog
+            .as_ref()
+            .ok_or_else(|| err("missing catalog provider"))?;
         if let Some(c) = c {
-            self.catalog_provider
-                .as_ref()
-                .ok_or_else(|| err("missing catalog provider"))?
-                .require_descriptor(c)
-                .map_err(err)?;
+            catalog.provider.require_descriptor(c).map_err(err)?;
         }
-        Ok(())
+        Ok(catalog)
     }
     fn catalog_revision(&mut self, identity: &SourceIdentity) -> io::Result<()> {
         let SourceRelativeValue::Catalog(CatalogCell::Revision(c)) = self.related(
@@ -345,17 +386,11 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
         }
         match &record.value {
             SourceRelativeValue::Budget(b) => {
-                self.require_catalog_configuration(None)?;
-                let key = meta_protocol::source::policy::source_scope_policy_key(self.generation)
-                    .map_err(err)?;
-                let raw = self.raw(&key)?;
-                let (revision, policy) =
-                    meta_protocol::source::policy::SourceScopePolicy::decode(&raw).map_err(err)?;
-                if revision > self.applied
-                    || b.max_records != policy.maximum_records
-                    || b.max_bytes != policy.maximum_bytes
-                    || b.max_catalog_records != policy.catalog_baseline_max_records
-                    || b.max_catalog_bytes != policy.catalog_baseline_max_bytes
+                let expected = self.require_catalog_configuration(None)?.capacity;
+                if b.max_records != expected.max_records
+                    || b.max_bytes != expected.max_bytes
+                    || b.max_catalog_records != expected.max_catalog_records
+                    || b.max_catalog_bytes != expected.max_catalog_bytes
                 {
                     return Err(err(
                         "source snapshot domain budget differs from exact committed scope policy",
@@ -562,14 +597,10 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 self.require_catalog_configuration(Some(c))?;
             }
             SourceRelativeValue::Catalog(CatalogCell::ConfigTransfer(p)) => {
-                self.require_catalog_configuration(None)?;
-                let current_policy = self
-                    .catalog_provider
-                    .as_ref()
-                    .ok_or_else(|| err("missing catalog provider"))?;
-                current_policy.require_draft(&p.draft).map_err(err)?;
-                if current_policy.commitment().map_err(err)? != p.provider_policy_sha256
-                    || self.catalog_acceptance != Some(p.provider_acceptance_sha256)
+                let catalog = self.require_catalog_configuration(None)?;
+                catalog.provider.require_draft(&p.draft).map_err(err)?;
+                if catalog.provider.commitment().map_err(err)? != p.provider_policy_sha256
+                    || catalog.acceptance != p.provider_acceptance_sha256
                 {
                     return Err(err(
                         "catalog pending original provider qualification mismatch",

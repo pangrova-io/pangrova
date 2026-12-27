@@ -857,13 +857,10 @@ pub fn stage_pending_qualification(
     let receipt_key =
         state::receipt_key(g, EXECUTION_OWNER_SCOPE, &cmd.operation_id).map_err(err)?;
     let value = OperationReceipt::QueryJournal(receipt.clone());
-    let amount = state::operation_receipt_storage_bytes(
-        EXECUTION_OWNER_SCOPE,
-        &value,
-        rb.max_receipt_payload as usize,
-    )
-    .map_err(err)?;
-    let Some(rb) = rb.admit_encoded_bytes(amount).map_err(err)? else {
+    let Some((rb, receipt_bytes)) = rb
+        .admit_receipt(EXECUTION_OWNER_SCOPE, &value)
+        .map_err(err)?
+    else {
         return Ok(unavailable());
     };
     batch
@@ -880,11 +877,7 @@ pub fn stage_pending_qualification(
         )
         .map_err(err)?;
     batch
-        .put(
-            Family::Auxiliary,
-            &receipt_key,
-            &value.encode(rb.max_receipt_payload as usize).map_err(err)?,
-        )
+        .put(Family::Auxiliary, &receipt_key, &receipt_bytes)
         .map_err(err)?;
     batch
         .put(

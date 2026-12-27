@@ -7,6 +7,14 @@ import sys
 
 SOURCE="pangrova-metastore/pangrova-metastore-server/crates"
 
+# Keep one explicit allowlist for both the fresh binary audit and the
+# mandatory library summaries. The workspace itself is checked separately.
+CRATES = (
+    "meta-common", "meta-capability", "meta-protocol", "meta-storage",
+    "meta-state-machine", "meta-raft", "meta-service", "meta-server",
+    "meta-qualification",
+)
+
 def sha(path):
     h=hashlib.sha256()
     with path.open("rb") as r:
@@ -15,6 +23,8 @@ def sha(path):
     return h.hexdigest()
 
 def verify_build(json_log,source_root,target_root,expected):
+    if tuple(expected) != CRATES:
+        raise ValueError("build provenance must cover the exact MetaServer workspace")
     source_root=source_root.resolve(strict=True)
     target_root=target_root.resolve(strict=True)
     if target_root.is_relative_to(source_root):

@@ -28,6 +28,20 @@ impl RunningUserHost {
     pub fn monitor(&self) -> &HostMonitor {
         &self.host.monitor
     }
+    pub(crate) fn provider_budget(&self) -> Arc<Semaphore> {
+        self.host.provider_budget.clone().unwrap()
+    }
+
+    // Use the same owner without replacing the configured administrator.
+    pub(crate) async fn qualify_recovery_credential(
+        &self,
+        credential: [u8; 32],
+        deadline: ReadDeadline,
+    ) -> io::Result<RootBackupRunResult> {
+        let (supervisor, admin) = self.host.recovery.as_ref().unwrap();
+        assert_ne!(*admin, credential);
+        supervisor.run(credential, deadline).await
+    }
     pub async fn run_root_recovery(
         &self,
         deadline: ReadDeadline,

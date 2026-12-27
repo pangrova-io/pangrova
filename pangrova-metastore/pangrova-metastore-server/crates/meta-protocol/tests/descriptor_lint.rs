@@ -101,8 +101,8 @@ fn messages_reserve_every_field_number_gap() {
     let descriptor = descriptor();
     assert_eq!(
         descriptor.file.len(),
-        3,
-        "expected the three Meta v1 proto files"
+        13,
+        "expected the thirteen Meta v1 proto files"
     );
     let mut failures = Vec::new();
     for file in &descriptor.file {

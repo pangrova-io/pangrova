@@ -2,7 +2,10 @@
 //! mutable authority is manufactured by scope activation. The caller must
 //! separately qualify the original immutable external manifest against the
 //! committed pending recovery and persist its exact provenance receipt.
-use crate::source::snapshot::{SourceSnapshotContext, SourceSnapshotProof};
+use crate::source::{
+    snapshot::{SourceSnapshotContext, SourceSnapshotProof, VerifiedCatalog},
+    SourceImportView,
+};
 use meta_protocol::{
     command::InstantValue,
     root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
@@ -224,10 +227,10 @@ fn prepare_initial_roster(
             &config_raw,
         )
         .map_err(err)?;
-    if config_revision > previous.index {
-        return Err(err("future catalog config qualification"));
+    if config_revision > previous.index || config_revision < revision {
+        return Err(err("catalog qualification outside selected policy"));
     }
-    config.verify(policy, provider).map_err(err)?;
+    let catalog = VerifiedCatalog::verify(policy, &config, provider)?;
     bytes_remaining = bytes_remaining
         .checked_sub(config_key.len())
         .and_then(|n| n.checked_sub(config_raw.len()))
@@ -238,19 +241,101 @@ fn prepare_initial_roster(
         (progress_key, Some(progress_raw)),
         (config_key, Some(config_raw)),
     ];
-    let mut context = SourceSnapshotContext::new(
+    let rows = read_initial_rows(
+        view,
+        generation,
+        &limits,
+        limits.primary_records - selected.len(),
+        bytes_remaining,
+    )?;
+    let import = SourceImportView {
         view,
         generation,
         previous,
         clock,
+        policy,
+        pending,
         provider,
-        limits.reference_records,
-        limits.reference_bytes,
+    };
+    validate_initial_rows(
+        import,
+        catalog,
+        previous,
+        &progress,
+        &limits,
+        rows.iter().map(|(k, v)| (k.as_slice(), v.as_slice())),
+        &[],
     )?;
-    let mut proof = SourceSnapshotProof::new(limits.primary_records, limits.primary_bytes)?;
-    let mut roster = InitialSourceRoster::new();
-    let mut authorization_revision = None;
-    let mut last_relative = None;
+    selected.extend(rows.into_iter().map(|(key, raw)| (key, Some(raw))));
+    Ok(SourceActivationPlan {
+        selected,
+        receipt_raw,
+    })
+}
+
+type InitialRow = (Vec<u8>, Vec<u8>);
+
+/// Only the final page needs the bounded prefix scan. A broken selected
+/// prefix is a store error. An invalid proposal cannot consume its identity.
+pub(super) fn check_final_page(
+    import: SourceImportView<'_, '_>,
+    catalog: VerifiedCatalog,
+    applied: PersistedLogId,
+    current: Option<&SourceBootstrapImportProgress>,
+    progress: &SourceBootstrapImportProgress,
+    projected: &[InitialRow],
+    budget: (&[u8], &[u8]),
+) -> io::Result<bool> {
+    let SourceImportView {
+        view,
+        generation,
+        previous,
+        policy,
+        pending,
+        ..
+    } = import;
+    let limits = policy.activation_bounds().map_err(err)?;
+    let mut prefix = read_initial_rows(
+        view,
+        generation,
+        &limits,
+        limits.primary_records,
+        limits.primary_bytes,
+    )?;
+    let mut proof = meta_protocol::source::bootstrap::import::PendingSourceImportProof::new();
+    for (key, raw) in &prefix {
+        let relative = key.get(9..).ok_or_else(|| err("source prefix key"))?;
+        if validate_source_relative_record(false, relative, raw)
+            .map_err(err)?
+            .revision
+            > previous.index
+        {
+            return Err(err("source prefix exceeds applied boundary"));
+        }
+        proof.observe(relative, raw).map_err(err)?;
+    }
+    proof.finish(pending, policy, current, None).map_err(err)?;
+    prefix.retain(|(key, _)| key.as_slice() != budget.0);
+    let rows = prefix
+        .iter()
+        .chain(projected)
+        .map(|(key, raw)| (key.as_slice(), raw.as_slice()))
+        .chain(std::iter::once(budget));
+    match validate_initial_rows(import, catalog, applied, progress, &limits, rows, projected) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_initial_rows(
+    view: &ReadView<'_>,
+    generation: u64,
+    limits: &SourceActivationBounds,
+    max_records: usize,
+    mut bytes_remaining: usize,
+) -> io::Result<Vec<InitialRow>> {
+    let mut rows = Vec::new();
     for tag in SOURCE_TAGS {
         let mut begin = generation_prefix(generation).map_err(err)?;
         begin.push(tag);
@@ -284,7 +369,7 @@ fn prepare_initial_roster(
                 return Err(err("source activation scan cannot progress"));
             }
             for row in page.records {
-                if selected.len() >= limits.primary_records {
+                if rows.len() >= max_records {
                     return Err(err("source activation comparison count exceeded"));
                 }
                 let size = row
@@ -295,63 +380,110 @@ fn prepare_initial_roster(
                 bytes_remaining = bytes_remaining
                     .checked_sub(size)
                     .ok_or_else(|| err("source activation comparison bytes exceeded"))?;
-                let record = validate_source_relative_record(
-                    false,
-                    row.key
-                        .get(9..)
-                        .ok_or_else(|| err("source activation key"))?,
-                    &row.value,
-                )
-                .map_err(err)?;
-                if let SourceRelativeValue::Catalog(c) = &record.value {
-                    use meta_protocol::source::catalog::CatalogCell;
-                    let d=match c{CatalogCell::Current(v)|CatalogCell::Revision(v)=>v,CatalogCell::ConfigTransfer(_)=>return Err(err("initial source bootstrap cannot contain live catalog provider transfer"))};
-                    policy
-                        .catalog_config_provider
-                        .require_descriptor(d)
-                        .map_err(err)?;
-                }
-                context.check(&record)?;
-                proof.observe(&record, size)?;
-                if let SourceRelativeValue::Acl(AclCell::AuthorizationRevision(revision)) =
-                    &record.value
-                {
-                    if authorization_revision.replace(*revision).is_some() {
-                        return Err(err("duplicate source authorization revision"));
-                    }
-                }
-                if let SourceRelativeValue::Budget(b) = &record.value {
-                    if b.max_catalog_records != policy.catalog_baseline_max_records
-                        || b.max_catalog_bytes != policy.catalog_baseline_max_bytes
-                    {
-                        return Err(err("source activation exact catalog capacity mismatch"));
-                    }
-                } else {
-                    if row.key.len()
-                        > usize::try_from(policy.initial_authority.max_key_bytes).map_err(err)?
-                        || row.value.len()
-                            > usize::try_from(policy.initial_authority.max_value_bytes)
-                                .map_err(err)?
-                    {
-                        return Err(err("source initial row exceeds signed physical bounds"));
-                    }
-                    let relative = row
-                        .key
-                        .get(9..)
-                        .ok_or_else(|| err("source activation relative key"))?;
-                    roster.observe(relative, &row.value).map_err(err)?;
-                    last_relative = Some(relative.to_vec());
-                }
-                selected.push((row.key, Some(row.value)));
+                rows.push((row.key, row.value));
             }
             if !page.has_more {
                 break;
             }
         }
     }
+    Ok(rows)
+}
+
+fn invalid(e: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+}
+
+/// The same domain closure proves both the projected import and the selected
+/// roster during receipt issuance, restart and activation.
+fn validate_initial_rows<'a>(
+    import: SourceImportView<'_, '_>,
+    catalog: VerifiedCatalog,
+    applied: PersistedLogId,
+    progress: &SourceBootstrapImportProgress,
+    limits: &SourceActivationBounds,
+    rows: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+    projected: &[InitialRow],
+) -> io::Result<()> {
+    let SourceImportView {
+        view,
+        generation,
+        clock,
+        policy,
+        provider,
+        ..
+    } = import;
+    let mut context = SourceSnapshotContext::new(
+        view,
+        generation,
+        applied,
+        clock,
+        provider,
+        limits.reference_records,
+        limits.reference_bytes,
+    )?
+    .with_initial_roster(catalog, projected);
+    let mut proof = SourceSnapshotProof::new(limits.primary_records, limits.primary_bytes)?;
+    let mut roster = InitialSourceRoster::new();
+    let mut authorization_revision = None;
+    let mut last_relative = None;
+    for (key, raw) in rows {
+        let size = key
+            .len()
+            .checked_add(raw.len())
+            .ok_or_else(|| invalid("source row length overflow"))?;
+        let record = validate_source_relative_record(
+            false,
+            key.get(9..)
+                .ok_or_else(|| invalid("source activation key"))?,
+            raw,
+        )
+        .map_err(invalid)?;
+        if let SourceRelativeValue::Catalog(c) = &record.value {
+            use meta_protocol::source::catalog::CatalogCell;
+            let d =
+                match c {
+                    CatalogCell::Current(v) | CatalogCell::Revision(v) => v,
+                    CatalogCell::ConfigTransfer(_) => return Err(invalid(
+                        "initial source bootstrap cannot contain live catalog provider transfer",
+                    )),
+                };
+            policy
+                .catalog_config_provider
+                .require_descriptor(d)
+                .map_err(invalid)?;
+        }
+        context.check(&record)?;
+        proof.observe(&record, size)?;
+        if let SourceRelativeValue::Acl(AclCell::AuthorizationRevision(revision)) = &record.value {
+            if authorization_revision.replace(*revision).is_some() {
+                return Err(invalid("duplicate source authorization revision"));
+            }
+        }
+        if let SourceRelativeValue::Budget(b) = &record.value {
+            if b.max_catalog_records != policy.catalog_baseline_max_records
+                || b.max_catalog_bytes != policy.catalog_baseline_max_bytes
+            {
+                return Err(invalid("source activation exact catalog capacity mismatch"));
+            }
+        } else {
+            if key.len()
+                > usize::try_from(policy.initial_authority.max_key_bytes).map_err(invalid)?
+                || raw.len()
+                    > usize::try_from(policy.initial_authority.max_value_bytes).map_err(invalid)?
+            {
+                return Err(invalid("source initial row exceeds signed physical bounds"));
+            }
+            let relative = key
+                .get(9..)
+                .ok_or_else(|| invalid("source activation relative key"))?;
+            roster.observe(relative, raw).map_err(invalid)?;
+            last_relative = Some(relative.to_vec());
+        }
+    }
     let capacity = proof.finish()?;
     if capacity != Some((policy.maximum_records, policy.maximum_bytes)) {
-        return Err(err("source activation exact domain budget mismatch"));
+        return Err(invalid("source activation exact domain budget mismatch"));
     }
     let (hash, records, bytes) = roster.finish();
     let expected = &policy.initial_authority;
@@ -361,12 +493,11 @@ fn prepare_initial_roster(
         || authorization_revision != Some(expected.authorization_revision)
         || last_relative.as_deref() != Some(progress.last_relative_key.as_slice())
     {
-        return Err(err("source activation exact initial authority mismatch"));
+        return Err(invalid(
+            "source activation exact initial authority mismatch",
+        ));
     }
-    Ok(SourceActivationPlan {
-        selected,
-        receipt_raw,
-    })
+    Ok(())
 }
 
 #[cfg(test)]

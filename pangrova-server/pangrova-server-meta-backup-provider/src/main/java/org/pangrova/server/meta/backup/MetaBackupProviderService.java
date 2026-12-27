@@ -108,24 +108,24 @@ final class MetaBackupProviderService {
 
     ServerServiceDefinition bind() {
         return ServerServiceDefinition.builder(MetaBackupProviderServiceGrpc.SERVICE_NAME)
-                .addMethod(MetaWireCodec.strictIncoming(MetaBackupProviderServiceGrpc.getPreflightBackupTargetMethod(),
+                .addMethod(MetaWireCodec.boundedRequest(MetaBackupProviderServiceGrpc.getPreflightBackupTargetMethod(),
                         MetaBackupPreflightRequest.parser(), CONTROL_BYTES),
                         ServerCalls.asyncUnaryCall(this::preflight))
-                .addMethod(MetaWireCodec.strictIncoming(MetaBackupProviderServiceGrpc.getPutReservedBackupMethod(),
+                .addMethod(MetaWireCodec.boundedRequest(MetaBackupProviderServiceGrpc.getPutReservedBackupMethod(),
                         MetaBackupPutFrame.parser(), FRAME_BYTES), ServerCalls.asyncClientStreamingCall(this::put))
-                .addMethod(MetaWireCodec.strictIncoming(MetaBackupProviderServiceGrpc.getVerifyReservedBackupMethod(),
+                .addMethod(MetaWireCodec.boundedRequest(MetaBackupProviderServiceGrpc.getVerifyReservedBackupMethod(),
                         MetaBackupVerifyRequest.parser(), CONTROL_BYTES), ServerCalls.asyncUnaryCall(this::verify))
-                .addMethod(MetaWireCodec.strictIncoming(MetaBackupProviderServiceGrpc.getReadExactBackupRangeMethod(),
+                .addMethod(MetaWireCodec.boundedRequest(MetaBackupProviderServiceGrpc.getReadExactBackupRangeMethod(),
                         MetaBackupReadClaim.parser(), CONTROL_BYTES), ServerCalls.asyncServerStreamingCall(this::read))
-                .addMethod(MetaWireCodec.strictIncoming(
+                .addMethod(MetaWireCodec.boundedRequest(
                         MetaBackupProviderServiceGrpc.getReadCapturedArchiveRangeMethod(),
                         MetaBackupCapturedReadFrame.parser(), FRAME_BYTES),
                         ServerCalls.asyncBidiStreamingCall(this::readCaptured))
-                .addMethod(MetaWireCodec.strictIncoming(
+                .addMethod(MetaWireCodec.boundedRequest(
                         MetaBackupProviderServiceGrpc.getExtendExactCoverageRetentionMethod(),
                         MetaCoverageExtensionStart.parser(), CONTROL_BYTES),
                         ServerCalls.asyncUnaryCall(this::extendCoverage))
-                .addMethod(MetaWireCodec.strictIncoming(
+                .addMethod(MetaWireCodec.boundedRequest(
                         MetaBackupProviderServiceGrpc.getReconcileExactCoverageRetentionMethod(),
                         MetaCoverageExtensionReconcile.parser(), CONTROL_BYTES),
                         ServerCalls.asyncUnaryCall(this::reconcileCoverage))

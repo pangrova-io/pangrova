@@ -134,6 +134,8 @@ final class QueryJournalAuthorityClientTlsTest {
             assertTrue(remaining > 0 && remaining <= Duration.ofSeconds(4).toNanos());
             var action = QueryJournalIntentCodec.start(selector, actor, false, deadline);
             var entered = assertInstanceOf(QueryJournalAuthorityClient.Entered.class, client.mutate(action, workflow));
+            IntentEnvelopeAssertions.assertEnvelope(f.service.lastMutation.getStart(), 3,
+                    action.canonicalOriginalBody(), action.intentSha256());
             assertEquals(QueryJournalIntentCodec.startCommitment(selector, actor, draft.target(), false, deadline),
                     entered.claimStart(selector, genuine, selected, false, deadline, workflow));
             assertThrows(IllegalStateException.class,
@@ -264,6 +266,16 @@ final class QueryJournalAuthorityClientTlsTest {
                         int reads = f.service.resolutions.get();
                         var known = assertInstanceOf(QueryJournalAuthorityClient.Committed.class,
                                 client.mutate(original, workflow(deadline)));
+                        var sent = f.service.lastMutation;
+                        var envelope = switch (original.action()) {
+                            case 4 -> sent.getAck();
+                            case 6 -> sent.getCommit();
+                            case 9 -> sent.getAckTerminal();
+                            case 11 -> sent.getCommitTerminal();
+                            default -> throw new AssertionError("Unexpected receipt action");
+                        };
+                        IntentEnvelopeAssertions.assertEnvelope(envelope, original.action(),
+                                original.canonicalOriginalBody(), original.intentSha256());
                         assertEquals(original.intentSha256(), known.receipt().getIntentSha256());
                         assertEquals(original.operationId(), known.receipt().getOperationId());
                         assertEquals(at(original.originalDeadline()), known.receipt().getOriginalDeadline());

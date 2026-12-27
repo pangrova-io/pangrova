@@ -71,27 +71,12 @@ pub(super) fn policy(
 pub(super) fn original_request(
     w: wire::QueryJournalMutationRequest,
 ) -> Result<QueryJournalOriginal, Status> {
-    use wire::query_journal_mutation_request::Action;
     let route = route(required(w.route, "exact execution owner route")?)?;
-    let (tag, body) = match required(w.action, "exact original journal action")? {
-        Action::QualifyProvider(v) => (1, v.canonical_original_body),
-        Action::Reserve(v) => (2, v.canonical_original_body),
-        Action::Start(v) => (3, v.canonical_original_body),
-        Action::Ack(v) => (4, v.canonical_original_body),
-        Action::Verify(v) => (5, v.canonical_original_body),
-        Action::Commit(v) => (6, v.canonical_original_body),
-        Action::ReserveTerminal(v) => (7, v.canonical_original_body),
-        Action::StartTerminal(v) => (8, v.canonical_original_body),
-        Action::AckTerminal(v) => (9, v.canonical_original_body),
-        Action::VerifyTerminal(v) => (10, v.canonical_original_body),
-        Action::CommitTerminal(v) => (11, v.canonical_original_body),
-    };
-    let intent =
-        QueryJournalIntent::decode_body(&body).map_err(|_| invalid("canonical journal intent"))?;
+    let intent = QueryJournalIntent::try_from(required(w.action, "exact original journal action")?)
+        .map_err(|_| invalid("invalid journal intent envelope or canonical body"))?;
     let absolute_deadline = time(required(w.absolute_deadline, "original journal deadline")?)?;
     let intent_sha256 = hash(w.intent_sha256)?;
-    if intent.tag() != tag
-        || intent.operation_id().ok().as_ref() != Some(&w.operation_id)
+    if intent.operation_id().ok().as_ref() != Some(&w.operation_id)
         || QueryJournalCommand::intent_digest(&intent, absolute_deadline).ok()
             != Some(intent_sha256)
     {
@@ -162,4 +147,80 @@ pub(super) fn frames(
         _ => return Err(ReadFailure::Unavailable),
     };
     Ok((accepted, terminal))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meta_protocol::{
+        journal::{acceptance::JournalProviderActor, command::JournalEventSelector},
+        root::directory::EXECUTION_OWNER_SCOPE,
+    };
+    use sha2::{Digest, Sha256};
+    use wire::query_journal_mutation_request::Action;
+
+    #[test]
+    fn journal_envelope_is_checked_even_when_the_domain_digest_is_valid() {
+        let intent = QueryJournalIntent::Start {
+            selector: JournalEventSelector {
+                query_id: "query-1".into(),
+                event_id: [1; 16],
+                draft_sha256: [2; 32],
+            },
+            actor: JournalProviderActor {
+                certificate_sha256: [3; 32],
+                enrollment_revision: 4,
+            },
+            terminal: false,
+        };
+        let body = intent.encode_body().unwrap();
+        let deadline = InstantValue {
+            epoch_second: 200,
+            nano: 0,
+        };
+        let envelope = wire::IntentEnvelope {
+            schema_version: Some(1),
+            kind: Some(u32::from(intent.tag())),
+            intent_sha256: Some(Sha256::digest(&body).to_vec()),
+            canonical_original_body: body,
+        };
+        let request = |value| wire::QueryJournalMutationRequest {
+            route: Some(wire::ReadRoute {
+                cluster_incarnation: vec![1],
+                group_id: vec![2],
+                scope_id: EXECUTION_OWNER_SCOPE.to_vec(),
+                owner_epoch: Some(1),
+                directory_revision: Some(1),
+                authority_epoch: Some(1),
+            }),
+            operation_id: intent.operation_id().unwrap(),
+            absolute_deadline: Some(wire_time(deadline)),
+            intent_sha256: QueryJournalCommand::intent_digest(&intent, deadline)
+                .unwrap()
+                .to_vec(),
+            action: Some(Action::Start(value)),
+        };
+        assert_eq!(
+            original_request(request(envelope.clone())).unwrap().intent,
+            intent
+        );
+        for invalid in [
+            wire::IntentEnvelope {
+                kind: Some(8),
+                ..envelope.clone()
+            },
+            wire::IntentEnvelope {
+                schema_version: None,
+                ..envelope.clone()
+            },
+            wire::IntentEnvelope {
+                intent_sha256: Some(vec![0; 31]),
+                ..envelope.clone()
+            },
+        ] {
+            assert!(
+                matches!(original_request(request(invalid)), Err(e) if e.code() == tonic::Code::InvalidArgument)
+            );
+        }
+    }
 }

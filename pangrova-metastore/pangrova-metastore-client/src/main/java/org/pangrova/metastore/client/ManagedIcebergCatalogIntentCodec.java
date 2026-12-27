@@ -3,6 +3,7 @@ package org.pangrova.metastore.client;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.EncodedIntent;
+import org.pangrova.protocol.meta.v1.SourceIntentKind;
 
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -23,7 +24,6 @@ import java.util.UUID;
  */
 @Internal
 public final class ManagedIcebergCatalogIntentCodec {
-    public static final int DISCRIMINATOR = 40;
     private static final int MAX_IDENTIFIER_BYTES = 256;
     private static final int MAX_LOCATION_BYTES = 4096;
     static final int MAX_PROPERTIES = 128;
@@ -148,7 +148,8 @@ public final class ManagedIcebergCatalogIntentCodec {
 
     public static EncodedIntent original(Intent intent, ByteString operation, Instant deadline) {
         byte[] body = SourceCatalogIntentCodec.encode(out -> write(out, intent));
-        return SourcePublicationIntentCodec.command(DISCRIMINATOR, operation, body, deadline);
+        return SourcePublicationIntentCodec.command(
+                SourceIntentKind.SOURCE_INTENT_KIND_MANAGED_ICEBERG_VALUE, operation, body, deadline);
     }
 
     private static void write(DataOutputStream out, Intent intent) throws IOException {

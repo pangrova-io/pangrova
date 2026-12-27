@@ -79,7 +79,7 @@ public final class MetaWireCodec {
      * Parses a bounded protobuf frame with standard protobuf semantics.
      * Unknown fields and arbitrary field order are accepted; only malformed or oversized frames are rejected.
      */
-    public static <T extends Message> T parseCanonical(byte[] wire, Parser<T> parser, int maxBytes) {
+    public static <T extends Message> T parseBounded(byte[] wire, Parser<T> parser, int maxBytes) {
         if (wire.length > maxBytes) throw new IllegalArgumentException("Meta response exceeds method bound");
         try {
             return parser.parseFrom(wire);
@@ -104,13 +104,13 @@ public final class MetaWireCodec {
     }
 
     /** Standard bounded protobuf request decoding for a private server's incoming frame. */
-    public static <Q extends Message, S extends Message> MethodDescriptor<Q, S> strictIncoming(
+    public static <Q extends Message, S extends Message> MethodDescriptor<Q, S> boundedRequest(
             MethodDescriptor<Q, S> generated, Parser<Q> parser, int maxRequestBytes) {
         return generated.toBuilder(new MethodDescriptor.Marshaller<Q>() {
             @Override public InputStream stream(Q value) { return new ByteArrayInputStream(value.toByteArray()); }
             @Override public Q parse(InputStream stream) {
                 try {
-                    return parseCanonical(stream.readNBytes(maxRequestBytes + 1), parser, maxRequestBytes);
+                    return parseBounded(stream.readNBytes(maxRequestBytes + 1), parser, maxRequestBytes);
                 } catch (IOException | IllegalArgumentException failure) {
                     throw Status.INVALID_ARGUMENT.withDescription("Invalid Meta request").withCause(failure)
                             .asRuntimeException();
@@ -119,22 +119,8 @@ public final class MetaWireCodec {
         }, generated.getResponseMarshaller()).build();
     }
 
-    /** Retained for source compatibility; standard protobuf encoding needs no request reordering. */
-    public static <Q extends Message, S extends Message> MethodDescriptor<Q, S> orderedRequest(
-            MethodDescriptor<Q, S> method) {
-        return method.toBuilder(new MethodDescriptor.Marshaller<Q>() {
-            @Override public InputStream stream(Q value) {
-                return new ByteArrayInputStream(value.toByteArray());
-            }
-
-            @Override public Q parse(InputStream stream) {
-                return method.getRequestMarshaller().parse(stream);
-            }
-        }, method.getResponseMarshaller()).build();
-    }
-
     /** Decodes bounded protobuf responses and reports malformed frames as DATA_LOSS. */
-    public static <Q extends Message, S extends Message> MethodDescriptor<Q, S> strict(
+    public static <Q extends Message, S extends Message> MethodDescriptor<Q, S> boundedResponse(
             MethodDescriptor<Q, S> generated, Parser<S> parser, int maxResponseBytes) {
         return generated.toBuilder(generated.getRequestMarshaller(), new MethodDescriptor.Marshaller<S>() {
             @Override
@@ -142,7 +128,7 @@ public final class MetaWireCodec {
             @Override
             public S parse(InputStream stream) {
                 try {
-                    return parseCanonical(stream.readNBytes(maxResponseBytes + 1), parser, maxResponseBytes);
+                    return parseBounded(stream.readNBytes(maxResponseBytes + 1), parser, maxResponseBytes);
                 } catch (IOException | IllegalArgumentException failure) {
                     throw Status.DATA_LOSS.withDescription("Invalid Meta response").withCause(failure)
                             .asRuntimeException();

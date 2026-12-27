@@ -92,12 +92,7 @@ fn properties_map(entries: &[(String, String)]) -> BTreeMap<String, String> {
     entries.iter().cloned().collect()
 }
 
-fn cell_change(
-    _selected: &mut Selected<'_, '_>,
-    generation: u64,
-    revision: u64,
-    cell: SourceCell,
-) -> io::Result<Change> {
+fn cell_change(generation: u64, revision: u64, cell: SourceCell) -> io::Result<Change> {
     let key = cell.key(generation).map_err(err)?;
     let raw = cell.encode(revision).map_err(err)?;
     Ok(Change::Put(key, raw))
@@ -113,29 +108,13 @@ fn prefix_has_records(selected: &Selected<'_, '_>, prefix: Vec<u8>) -> io::Resul
             Some(&end),
         )
         .map_err(err)?;
-    let mut count = 0usize;
-    loop {
-        let page = cursor
-            .next_page(SOURCE_PAGE_RECORDS, SOURCE_PAGE_BYTES)
-            .map_err(err)?;
-        if page.has_more && page.records.is_empty() {
-            return Err(err("managed Iceberg prefix scan made no progress"));
-        }
-        for record in page.records {
-            if !record.key.starts_with(&prefix) {
-                return Err(err("managed Iceberg prefix scan left its key prefix"));
-            }
-            count += 1;
-            if count > MAX_LIST_RECORDS {
-                return Err(err(
-                    "managed Iceberg namespace table roster exceeds its bound",
-                ));
-            }
-            return Ok(true);
-        }
-        if !page.has_more {
-            return Ok(false);
-        }
+    // Namespace removal only needs a witness of non-emptiness.
+    let page = cursor.next_page(1, SOURCE_PAGE_BYTES).map_err(err)?;
+    match page.records.first() {
+        Some(record) if record.key.starts_with(&prefix) => Ok(true),
+        Some(_) => Err(err("managed Iceberg prefix scan left its key prefix")),
+        None if page.has_more => Err(err("managed Iceberg prefix scan made no progress")),
+        None => Ok(false),
     }
 }
 
@@ -312,7 +291,6 @@ pub(super) fn plan(
                 revision: 1,
             };
             let change = cell_change(
-                selected,
                 g,
                 revision,
                 SourceCell::ManagedIcebergNamespace(Box::new(record)),
@@ -376,7 +354,6 @@ pub(super) fn plan(
                 revision: next_revision,
             };
             let change = cell_change(
-                selected,
                 g,
                 revision,
                 SourceCell::ManagedIcebergNamespace(Box::new(record)),
@@ -482,7 +459,6 @@ pub(super) fn plan(
                 head_revision: 1,
             };
             let change = cell_change(
-                selected,
                 g,
                 revision,
                 SourceCell::ManagedIcebergTable(Box::new(record)),
@@ -553,7 +529,6 @@ pub(super) fn plan(
                 head_revision: next_revision,
             };
             let change = cell_change(
-                selected,
                 g,
                 revision,
                 SourceCell::ManagedIcebergTable(Box::new(record)),
@@ -646,7 +621,6 @@ pub(super) fn plan(
                 head_revision: next_revision,
             };
             let put = cell_change(
-                selected,
                 g,
                 revision,
                 SourceCell::ManagedIcebergTable(Box::new(record)),

@@ -1,8 +1,8 @@
 //! Worker typed stage of the sole StateMachine apply. No independent commit,
 //! clock, backend or response authority. Read exact current generation, stage
 //! compare preimages, state, quota, receipt and clock in the caller's batch.
+use meta_capability::OriginalInventoryValidator;
 use meta_protocol::{
-    capability::OriginalInventoryValidator,
     command::InstantValue,
     root::directory::{
         self, GroupDescriptor, RootActorEnrollment, RootActorProcess, RouteState, ScopeRoute,

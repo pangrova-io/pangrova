@@ -1,5 +1,5 @@
 use super::*;
-use crate::original_v2::pangrova::protocol::v2::{
+use meta_capability::original_v2::pangrova::protocol::v2::{
     write_output_binding::Binding, LanceWriteBinding,
 };
 

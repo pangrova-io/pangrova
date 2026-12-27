@@ -367,11 +367,9 @@ impl PendingTargetHost {
     pub fn peer_running(&self) -> bool {
         self.running.peer_running()
     }
-    #[cfg(test)]
     pub(crate) fn ready_for_test(&self) -> bool {
         self.running.monitor.remote_ready()()
     }
-    #[cfg(test)]
     pub(crate) fn weak_owner_for_test(&self) -> Option<std::sync::Weak<RunningGroup>> {
         self.group().map(|group| Arc::downgrade(&group))
     }

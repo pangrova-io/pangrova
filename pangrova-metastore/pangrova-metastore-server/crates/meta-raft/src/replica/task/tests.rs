@@ -1238,16 +1238,24 @@ async fn unacquired_execution_rejects_new_windows_but_lost_primary_is_corruption
         index,
     };
     let next = execution.root.next_index;
-    let error = meta_state_machine::stage(
+    let entry = meta_protocol::storage::entry::PersistedEntry {
+        log_id: log(next),
+        body: meta_protocol::storage::entry::EntryBody::Normal(new),
+    };
+    let context = meta_state_machine::PlanContext {
+        batch: fixture.batch,
+        provider: Some(&fixture.crypto),
+        placement: None,
+        snapshot: None,
+    };
+    let error = match meta_state_machine::plan(
+        meta_state_machine::ApplyInput::Entry(&entry),
         &db.read_view().unwrap(),
-        g,
-        &new,
-        log(next),
-        Some(log(next - 1)),
-        &mut AtomicBatch::new(fixture.batch),
-        &fixture.crypto,
-    )
-    .unwrap_err();
+        &context,
+    ) {
+        Ok(_) => panic!("missing execution anchor must fail committed planning"),
+        Err(error) => error,
+    };
     assert!(error
         .to_string()
         .contains("task window execution anchor missing"));

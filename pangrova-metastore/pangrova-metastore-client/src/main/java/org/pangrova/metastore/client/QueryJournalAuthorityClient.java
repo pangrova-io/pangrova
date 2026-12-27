@@ -14,18 +14,9 @@ import org.pangrova.metastore.client.QueryJournalIntentCodec.ProviderActor;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.Selector;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
-import org.pangrova.protocol.meta.v1.JournalAckIntent;
-import org.pangrova.protocol.meta.v1.JournalAckTerminalIntent;
-import org.pangrova.protocol.meta.v1.JournalCommitIntent;
-import org.pangrova.protocol.meta.v1.JournalCommitTerminalIntent;
-import org.pangrova.protocol.meta.v1.JournalReserveIntent;
-import org.pangrova.protocol.meta.v1.JournalReserveTerminalIntent;
-import org.pangrova.protocol.meta.v1.JournalStartIntent;
-import org.pangrova.protocol.meta.v1.JournalStartTerminalIntent;
-import org.pangrova.protocol.meta.v1.JournalVerifyIntent;
-import org.pangrova.protocol.meta.v1.JournalVerifyTerminalIntent;
 import org.pangrova.protocol.meta.v1.QueryJournalAcceptanceObservation;
 import org.pangrova.protocol.meta.v1.QueryJournalAcceptedFrameObservation;
+import org.pangrova.protocol.meta.v1.QueryJournalAction;
 import org.pangrova.protocol.meta.v1.QueryJournalRetainedCondition;
 import org.pangrova.protocol.meta.v1.ReadQueryJournalAcceptanceRequest;
 import org.pangrova.protocol.meta.v1.ReadQueryJournalAcceptanceResponse;
@@ -72,22 +63,22 @@ public final class QueryJournalAuthorityClient {
     private static final RootEnrollmentRole ISSUER = RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER;
     private static final RootEnrollmentRole ROLE = RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_QUERY_JOURNAL_PROVIDER;
     private static final MethodDescriptor<QueryJournalMutationRequest, QueryJournalMutationResponse> MUTATE =
-            MetaWireCodec.strict(QueryJournalServiceGrpc.getMutateQueryJournalMethod(),
+            MetaWireCodec.boundedResponse(QueryJournalServiceGrpc.getMutateQueryJournalMethod(),
                     QueryJournalMutationResponse.parser(), MAX_FRAME);
     private static final MethodDescriptor<ResolveQueryJournalRequest, ResolveQueryJournalResponse> RESOLVE =
-            MetaWireCodec.strict(QueryJournalServiceGrpc.getResolveQueryJournalMethod(),
+            MetaWireCodec.boundedResponse(QueryJournalServiceGrpc.getResolveQueryJournalMethod(),
                     ResolveQueryJournalResponse.parser(), MAX_FRAME);
     private static final MethodDescriptor<ReadQueryJournalTransferRequest, ReadQueryJournalTransferResponse> TRANSFER =
-            MetaWireCodec.strict(QueryJournalServiceGrpc.getReadQueryJournalTransferMethod(),
+            MetaWireCodec.boundedResponse(QueryJournalServiceGrpc.getReadQueryJournalTransferMethod(),
                     ReadQueryJournalTransferResponse.parser(), MAX_FRAME);
     private static final MethodDescriptor<ReadCurrentJournalProviderActorRequest, ReadCurrentSourceActorResponse> SELF =
-            MetaWireCodec.strict(QueryJournalServiceGrpc.getReadCurrentJournalProviderActorMethod(),
+            MetaWireCodec.boundedResponse(QueryJournalServiceGrpc.getReadCurrentJournalProviderActorMethod(),
                     ReadCurrentSourceActorResponse.parser(), MAX_FRAME);
     private static final MethodDescriptor<ReadQueryJournalAcceptanceRequest, ReadQueryJournalAcceptanceResponse>
-            ACCEPTANCE = MetaWireCodec.strict(QueryJournalServiceGrpc.getReadQueryJournalAcceptanceMethod(),
+            ACCEPTANCE = MetaWireCodec.boundedResponse(QueryJournalServiceGrpc.getReadQueryJournalAcceptanceMethod(),
                     ReadQueryJournalAcceptanceResponse.parser(), MAX_FRAME);
     private static final MethodDescriptor<ReadQueryJournalAcceptedFrameRequest, ReadQueryJournalAcceptedFrameResponse>
-            FRAME = MetaWireCodec.strict(QueryJournalServiceGrpc.getReadQueryJournalAcceptedFrameMethod(),
+            FRAME = MetaWireCodec.boundedResponse(QueryJournalServiceGrpc.getReadQueryJournalAcceptedFrameMethod(),
                     ReadQueryJournalAcceptedFrameResponse.parser(), MAX_FRAME);
     private final Channel channel;
     private final ReadRoute route;
@@ -650,26 +641,22 @@ public final class QueryJournalAuthorityClient {
     }
 
     private QueryJournalMutationRequest request(EncodedJournalIntent original) {
-        var body = original.canonicalOriginalBody();
+        var action = QueryJournalAction.forNumber(original.action());
+        var envelope = IntentEnvelopeCodec.journal(action, original.canonicalOriginalBody());
         var request = QueryJournalMutationRequest.newBuilder().setRoute(route).setOperationId(original.operationId())
                 .setIntentSha256(original.intentSha256())
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(original.originalDeadline()));
-        return switch (original.action()) {
-            case 2 -> request.setReserve(JournalReserveIntent.newBuilder().setCanonicalOriginalBody(body)).build();
-            case 3 -> request.setStart(JournalStartIntent.newBuilder().setCanonicalOriginalBody(body)).build();
-            case 4 -> request.setAck(JournalAckIntent.newBuilder().setCanonicalOriginalBody(body)).build();
-            case 5 -> request.setVerify(JournalVerifyIntent.newBuilder().setCanonicalOriginalBody(body)).build();
-            case 6 -> request.setCommit(JournalCommitIntent.newBuilder().setCanonicalOriginalBody(body)).build();
-            case 7 -> request.setReserveTerminal(JournalReserveTerminalIntent.newBuilder()
-                    .setCanonicalOriginalBody(body)).build();
-            case 8 -> request.setStartTerminal(JournalStartTerminalIntent.newBuilder()
-                    .setCanonicalOriginalBody(body)).build();
-            case 9 -> request.setAckTerminal(JournalAckTerminalIntent.newBuilder()
-                    .setCanonicalOriginalBody(body)).build();
-            case 10 -> request.setVerifyTerminal(JournalVerifyTerminalIntent.newBuilder()
-                    .setCanonicalOriginalBody(body)).build();
-            case COMMIT_TERMINAL_ACTION -> request.setCommitTerminal(JournalCommitTerminalIntent.newBuilder()
-                    .setCanonicalOriginalBody(body)).build();
+        return switch (action) {
+            case QUERY_JOURNAL_ACTION_RESERVE -> request.setReserve(envelope).build();
+            case QUERY_JOURNAL_ACTION_START -> request.setStart(envelope).build();
+            case QUERY_JOURNAL_ACTION_ACK -> request.setAck(envelope).build();
+            case QUERY_JOURNAL_ACTION_VERIFY -> request.setVerify(envelope).build();
+            case QUERY_JOURNAL_ACTION_COMMIT -> request.setCommit(envelope).build();
+            case QUERY_JOURNAL_ACTION_RESERVE_TERMINAL -> request.setReserveTerminal(envelope).build();
+            case QUERY_JOURNAL_ACTION_START_TERMINAL -> request.setStartTerminal(envelope).build();
+            case QUERY_JOURNAL_ACTION_ACK_TERMINAL -> request.setAckTerminal(envelope).build();
+            case QUERY_JOURNAL_ACTION_VERIFY_TERMINAL -> request.setVerifyTerminal(envelope).build();
+            case QUERY_JOURNAL_ACTION_COMMIT_TERMINAL -> request.setCommitTerminal(envelope).build();
             default -> throw new IllegalArgumentException("Unsupported original journal action");
         };
     }

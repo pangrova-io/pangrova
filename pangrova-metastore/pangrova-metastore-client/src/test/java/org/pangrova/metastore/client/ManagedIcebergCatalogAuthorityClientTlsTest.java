@@ -84,6 +84,10 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
             assertEquals(1, f.service.resolutions.get());
             assertEquals(f.service.lastMutation, f.service.lastResolvedOriginal);
             assertEquals(f.service.lastMutation.getOperationId(), operation);
+            var encoded = ManagedIcebergCatalogIntentCodec.original(intent, operation, deadline);
+            assertEquals(encoded.intentSha256(), f.service.lastMutation.getIntentSha256());
+            IntentEnvelopeAssertions.assertEnvelope(f.service.lastMutation.getManagedIceberg(), 40,
+                    encoded.canonicalOriginalBody(), encoded.intentSha256());
             assertEquals(at(deadline), f.service.lastMutation.getAbsoluteDeadline());
             assertTrue(f.service.lastResolvedStatusDeadline.getEpochSecond() > 0);
             assertFalse(Instant.ofEpochSecond(f.service.lastResolvedStatusDeadline.getEpochSecond(),

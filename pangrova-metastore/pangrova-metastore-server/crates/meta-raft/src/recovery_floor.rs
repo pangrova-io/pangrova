@@ -5,7 +5,7 @@ use meta_protocol::{
     command::InstantValue,
     group::floor::advance::GroupRecoveryPending,
     group::floor::{group_recovery_floor_key, GroupRecoveryFloor},
-    root::genesis::{self, RootGenesisBody, RootGenesisCommitment, RootGenesisHistory},
+    root::genesis::{self, RootGenesisCommitment, RootGenesisHistory},
     root::scope::scope_recovery_pending_key,
     state::{self, GroupPlacementIdentity},
     storage::{MembershipLimits, PersistedLogId, PersistedStoredMembership},
@@ -199,10 +199,9 @@ pub(crate) fn selected(
     let current_membership = membership.log_id == Some(floor.membership);
     if let Some(marker) = marker {
         let history_key = genesis::root_genesis_history_key(generation).map_err(err)?;
-        let history =
-            RootGenesisHistory::decode(&required(v, Family::State, &history_key)?).map_err(err)?;
-        history.require_applied(applied).map_err(err)?;
-        let body = RootGenesisBody::decode(&history.canonical_genesis).map_err(err)?;
+        let (history, body) =
+            RootGenesisHistory::decode_applied(&required(v, Family::State, &history_key)?, applied)
+                .map_err(err)?;
         if history.marker != marker
             || body.group.cluster_incarnation != floor.cluster_incarnation
             || body.group.group_id != floor.group_id

@@ -71,22 +71,22 @@ public final class RootRecoveryAuthorityClient {
     private static final int MAX_ID_BYTES = 128;
     private static final long MAX_ANCHOR_LEASE_MILLIS = 300_000L;
     private static final MethodDescriptor<RootRecoveryMutationRequest, RootRecoveryMutationResponse> MUTATE =
-            MetaWireCodec.orderedRequest(MetaWireCodec.strict(
+            MetaWireCodec.boundedResponse(
                     RootRecoveryControlServiceGrpc.getMutateRootRecoveryMethod(),
-                    RootRecoveryMutationResponse.parser(), MAX_FRAME));
+                    RootRecoveryMutationResponse.parser(), MAX_FRAME);
     private static final MethodDescriptor<ResolveRootRecoveryOperationRequest, ResolveRootRecoveryOperationResponse>
-            RESOLVE = MetaWireCodec.orderedRequest(MetaWireCodec.strict(
+            RESOLVE = MetaWireCodec.boundedResponse(
                     RootRecoveryControlServiceGrpc.getResolveRootRecoveryOperationMethod(),
-                    ResolveRootRecoveryOperationResponse.parser(), MAX_FRAME));
+                    ResolveRootRecoveryOperationResponse.parser(), MAX_FRAME);
     private static final MethodDescriptor<ReadRootRecoveryActorRequest, ReadRootRecoveryActorResponse> READ_ACTOR =
-            MetaWireCodec.strict(RootRecoveryControlServiceGrpc.getReadRootRecoveryActorMethod(),
+            MetaWireCodec.boundedResponse(RootRecoveryControlServiceGrpc.getReadRootRecoveryActorMethod(),
                     ReadRootRecoveryActorResponse.parser(), MAX_FRAME);
     private static final MethodDescriptor<ReadRootScopeStatusRequest, ReadRootScopeStatusResponse> READ_SCOPE =
-            MetaWireCodec.strict(RootRecoveryControlServiceGrpc.getReadRootScopeStatusMethod(),
+            MetaWireCodec.boundedResponse(RootRecoveryControlServiceGrpc.getReadRootScopeStatusMethod(),
                     ReadRootScopeStatusResponse.parser(), MAX_FRAME);
 
     private static final MethodDescriptor<ReadRootSnapshotSlotRequest, ReadRootSnapshotSlotResponse> READ_SLOT =
-            MetaWireCodec.strict(RootRecoveryControlServiceGrpc.getReadRootSnapshotSlotMethod(),
+            MetaWireCodec.boundedResponse(RootRecoveryControlServiceGrpc.getReadRootSnapshotSlotMethod(),
                     ReadRootSnapshotSlotResponse.parser(), MAX_FRAME);
 
     public sealed interface SnapshotAttempt permits NoPending, ScopeAttempt, FloorAttempt {}

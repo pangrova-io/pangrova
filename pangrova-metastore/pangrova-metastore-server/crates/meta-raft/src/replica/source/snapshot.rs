@@ -13,7 +13,7 @@ use meta_protocol::{
     source::policy::{self, SourceScopePolicy},
     source::publication::{SourceRelativeRecord, SourceRelativeValue},
     source::qualification::{self, InstallCatalogConfigQualification},
-    state::{self, RelativeValue, ValidatedRelativeRecord},
+    state,
     storage::{max_encoded_envelope_bytes, PersistedLogId},
     watch::WatchClosure,
 };
@@ -331,8 +331,4 @@ pub(in crate::replica) fn future_fixed(g: u64) -> io::Result<(u64, u64)> {
         .ok_or_else(|| err("source fixed bytes overflow"))
     })?;
     Ok((4, bytes))
-}
-pub(in crate::replica) fn owns(rec: &ValidatedRelativeRecord) -> bool {
-    matches!(&rec.value,RelativeValue::SourceAuthority(r) if !matches!(r.value,SourceRelativeValue::Budget(_)))
-        || matches!(&rec.value,RelativeValue::SourceScope(r) if !matches!(r.value,policy::SourceScopeRelativeValue::Policy(_)))
 }

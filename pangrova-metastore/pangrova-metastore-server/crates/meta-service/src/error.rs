@@ -330,6 +330,10 @@ mod tests {
 
     #[test]
     fn generated_reason_values_preserve_the_wire_numbers() {
+        assert_eq!(
+            source_authority_rejection(SourceAuthorityRejection::Unsupported).reason,
+            wire::source_authority_unavailable::Reason::Unsupported as i32
+        );
         assert_eq!(root_recovery_unavailable(ReadFailure::NoQuorum).reason, 1);
         assert_eq!(
             root_recovery_unavailable(ReadFailure::DeadlineExceeded).reason,

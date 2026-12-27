@@ -990,15 +990,15 @@ fn source_worker_authorization_stops_at_lease_expiry_for_issue_and_finish() {
 
 #[test]
 fn original_task_selection_preflight_fails_closed_without_exact_current_source_state() {
+    use meta_capability::original_v2::pangrova::protocol::v2::{
+        write_output_binding::Binding, AcceptedSourceSnapshotRef, CatalogExecutionBinding,
+        ExecutionOwnerIdentity, LanceWriteBinding, OriginalArrowInputAllocation,
+        OriginalArrowInputTaskIssuance, SecurityContext, TaskAdmissionSealRequest, TaskAttemptId,
+        TaskExecutionOptions, TaskRequest, WorkerExecutionIdentity, WriteOutputBinding,
+        WriteTaskOptions,
+    };
     use meta_protocol::{
         object::{ImmutableObjectRef, ObjectProvider},
-        original_v2::pangrova::protocol::v2::{
-            write_output_binding::Binding, AcceptedSourceSnapshotRef, CatalogExecutionBinding,
-            ExecutionOwnerIdentity, LanceWriteBinding, OriginalArrowInputAllocation,
-            OriginalArrowInputTaskIssuance, SecurityContext, TaskAdmissionSealRequest,
-            TaskAttemptId, TaskExecutionOptions, TaskRequest, WorkerExecutionIdentity,
-            WriteOutputBinding, WriteTaskOptions,
-        },
         source::task::{frames, OriginalTaskSelectionRequest},
         source::transport::SourceTransportActor,
     };

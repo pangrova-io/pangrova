@@ -1,6 +1,5 @@
 //! Producer retirement and independent observation of the selected original candidate.
 use super::{inventory::OriginalStageSlot, u32_len, StageWorker, MAX_PREFIX};
-#[cfg(feature = "capability-ingress")]
 use super::{
     inventory::{
         encode_original_receipt, verified_prefix_digest, MemberRole, OriginalStageMember,
@@ -9,13 +8,11 @@ use super::{
     nonzero, CurrentStageWorker, OriginalStageIssue, MAX_OBJECT_BYTES,
 };
 use crate::{index::Hash, storage::CodecError};
-#[cfg(feature = "capability-ingress")]
 use crate::{
     object::ImmutableObjectRef,
     source::prepare::{OriginalPublicationAllocation, OriginalQualifiedStageSeal},
     source::publication::{self as source, NativeAcceptedRoot},
 };
-#[cfg(feature = "capability-ingress")]
 use prost::Message;
 use sha2::{Digest, Sha256};
 
@@ -29,7 +26,6 @@ pub struct OriginalStageRetirement {
     pub response_sha256: Hash,
 }
 
-#[cfg(feature = "capability-ingress")]
 impl OriginalStageRetirement {
     pub fn from_original_response(
         a: &OriginalPublicationAllocation,
@@ -37,7 +33,7 @@ impl OriginalStageRetirement {
         current: &CurrentStageWorker<'_>,
         raw: &[u8],
     ) -> Result<Self, CodecError> {
-        use crate::original_v2::pangrova::protocol::v2::LanceBlobStageControlResult;
+        use meta_capability::original_v2::pangrova::protocol::v2::LanceBlobStageControlResult;
         current.require(&issue.producer, a, false)?;
         if current.selected_signed_source_release.acceptance_sha256 != issue.signed_release_sha256
             || raw.is_empty()
@@ -71,7 +67,6 @@ pub struct OriginalObserverIssue {
     pub selection_sha256: Hash,
 }
 
-#[cfg(feature = "capability-ingress")]
 pub fn stage_verified_objects(
     a: &OriginalPublicationAllocation,
     initial: &VerifiedInitial,
@@ -117,7 +112,6 @@ pub fn stage_verified_objects(
     ))
 }
 
-#[cfg(feature = "capability-ingress")]
 pub fn issue_observer(
     a: &OriginalPublicationAllocation,
     issue: &OriginalStageIssue,
@@ -149,7 +143,6 @@ pub fn issue_observer(
     Ok(())
 }
 
-#[cfg(feature = "capability-ingress")]
 pub fn original_observation_digest(
     a: &OriginalPublicationAllocation,
     observer: &OriginalObserverIssue,
@@ -157,7 +150,7 @@ pub fn original_observation_digest(
     terminal: &OriginalStageTerminal,
     raw: &[u8],
 ) -> Result<Hash, CodecError> {
-    use crate::original_v2::pangrova::protocol::v2::LanceBlobCandidateObserveResult;
+    use meta_capability::original_v2::pangrova::protocol::v2::LanceBlobCandidateObserveResult;
     if raw.is_empty() || raw.len() > 1024 {
         return Err(CodecError::Bounds);
     }
@@ -241,7 +234,6 @@ pub fn original_prepared_object_digest(slots: &[OriginalStageSlot]) -> Result<Ha
     Ok(h.finalize().into())
 }
 
-#[cfg(feature = "capability-ingress")]
 pub fn observe_candidate(
     a: &OriginalPublicationAllocation,
     issue: &OriginalStageIssue,
@@ -322,7 +314,6 @@ pub fn observe_candidate(
 /// Verify the retained original observer selection from actual generated
 /// canonical bytes against *all* exact current selected slots, terminal root,
 /// original accepted parent and producer retirement, without a second parser.
-#[cfg(feature = "capability-ingress")]
 pub fn verify_original_candidate_selection(
     a: &OriginalPublicationAllocation,
     head: &crate::source::publication::SourceHead,
@@ -335,7 +326,7 @@ pub fn verify_original_candidate_selection(
     observer: &OriginalObserverIssue,
     raw: &[u8],
 ) -> Result<(), CodecError> {
-    use crate::original_v2::pangrova::protocol::v2::LanceBlobCandidateSelection;
+    use meta_capability::original_v2::pangrova::protocol::v2::LanceBlobCandidateSelection;
     if raw.is_empty() || raw.len() > 400 * 1024 {
         return Err(CodecError::Bounds);
     }
@@ -400,12 +391,11 @@ pub fn verify_original_candidate_selection(
     )
 }
 
-#[cfg(feature = "capability-ingress")]
 pub fn require_original_append_base(
     a: &OriginalPublicationAllocation,
     head: &crate::source::publication::SourceHead,
     selected_catalog: &crate::source::catalog::CatalogDescriptor,
-    parent: &crate::original_v2::pangrova::protocol::v2::LanceBlobAppendBase,
+    parent: &meta_capability::original_v2::pangrova::protocol::v2::LanceBlobAppendBase,
 ) -> Result<(), CodecError> {
     let accepted = head.accepted.as_ref().ok_or(CodecError::Inconsistent)?;
     let snapshot = parent.snapshot.as_ref().ok_or(CodecError::Inconsistent)?;
@@ -438,10 +428,10 @@ pub fn require_original_append_base(
     {
         return Err(CodecError::Inconsistent);
     }
-    let checksum_matches = |c: Option<&crate::original_v2::pangrova::protocol::v2::Checksum>,
-                            sha: &Hash| {
-        c.is_some_and(|c| c.algorithm == 1 && c.digest == sha.as_slice())
-    };
+    let checksum_matches =
+        |c: Option<&meta_capability::original_v2::pangrova::protocol::v2::Checksum>, sha: &Hash| {
+            c.is_some_and(|c| c.algorithm == 1 && c.digest == sha.as_slice())
+        };
     if !checksum_matches(
         snapshot.manifest_sha256.as_ref(),
         &accepted.manifest.content_sha256,

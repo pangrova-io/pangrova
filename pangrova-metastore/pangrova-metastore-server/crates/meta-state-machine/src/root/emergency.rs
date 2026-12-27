@@ -651,13 +651,7 @@ fn decide_emergency(
     let budget_raw = need(view, Family::State, &budget_key)?;
     let (rr, budget) = ReceiptBudget::decode(&budget_raw).map_err(err)?;
     prior(rr, prev)?;
-    let count = state::operation_receipt_storage_bytes(
-        scope,
-        &receipt,
-        budget.max_receipt_payload as usize,
-    )
-    .map_err(err)?;
-    let Some(budget) = budget.admit_encoded_bytes(count).map_err(err)? else {
+    let Some((budget, receipt_bytes)) = budget.admit_receipt(scope, &receipt).map_err(err)? else {
         return Ok(EmergencyDecision::Rejected(Reject::Capacity));
     };
     if batch.is_some() {
@@ -738,15 +732,7 @@ fn decide_emergency(
             .encode(revision)
             .map_err(err)?,
         )?;
-        stage_put(
-            &mut batch,
-            Family::Auxiliary,
-            &receipt_key,
-            &receipt
-                .clone()
-                .encode(budget.max_receipt_payload as usize)
-                .map_err(err)?,
-        )?;
+        stage_put(&mut batch, Family::Auxiliary, &receipt_key, &receipt_bytes)?;
     }
     let OperationReceipt::RootEmergency(receipt) = receipt else {
         return Err(err("emergency exact receipt construction failed"));

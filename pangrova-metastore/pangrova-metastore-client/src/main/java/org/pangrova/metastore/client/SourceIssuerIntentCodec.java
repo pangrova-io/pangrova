@@ -3,6 +3,7 @@ package org.pangrova.metastore.client;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.meta.v1.SourceIntentKind;
 
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -27,9 +28,6 @@ import static org.pangrova.metastore.client.SourceCatalogIntentCodec.utf8;
  */
 @Internal
 public final class SourceIssuerIntentCodec {
-    private static final int SUBJECT_DISCRIMINATOR = 24;
-    private static final int SESSION_DISCRIMINATOR = 25;
-    private static final int FREEZE_DISCRIMINATOR = 26;
     private static final int MAX_ID_BYTES = 128;
     private static final int MAX_TEXT_BYTES = 2048;
     private static final long MAX_REVISION = 4096;
@@ -175,7 +173,7 @@ public final class SourceIssuerIntentCodec {
                 if (action instanceof SetProperty set) frame(out, utf8(set.assignmentOperation(), MAX_ID_BYTES));
             }
         }));
-        return intent(SESSION_DISCRIMINATOR, op, body, stable, deadline);
+        return intent(SourceIntentKind.SOURCE_INTENT_KIND_SESSION_VALUE, op, body, stable, deadline);
     }
 
     /** Freeze one original already authenticated query and its exact immutable selected session revision. */
@@ -189,7 +187,7 @@ public final class SourceIssuerIntentCodec {
             writeProperties(out, query.effectiveProperties());
         });
         byte[] op = hash(FREEZE_OP, encode(out -> frame(out, utf8(query.query(), MAX_ID_BYTES))));
-        return intent(FREEZE_DISCRIMINATOR, op, body, body, deadline);
+        return intent(SourceIntentKind.SOURCE_INTENT_KIND_FREEZE_QUERY_VALUE, op, body, body, deadline);
     }
 
     /** Original exact committed admission identity and current trusted issuer; no reusable user credential. */
@@ -198,7 +196,7 @@ public final class SourceIssuerIntentCodec {
         byte[] body = subjectBody(issuer, admission, authenticatedAt, subjectExpiresAt, statementSha256);
         if (deadline.isAfter(subjectExpiresAt)) throw invalid();
         byte[] op = hash(SUBJECT_OP, encode(out -> frame(out, utf8(admission.original().query(), MAX_ID_BYTES))));
-        return intent(SUBJECT_DISCRIMINATOR, op, body, body, deadline);
+        return intent(SourceIntentKind.SOURCE_INTENT_KIND_SUBJECT_VALUE, op, body, body, deadline);
     }
 
     /** Canonical exact durable subject commitment required by original DDL and source writes. */

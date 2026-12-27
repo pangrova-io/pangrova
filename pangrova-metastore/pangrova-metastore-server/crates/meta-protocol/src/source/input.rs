@@ -185,7 +185,6 @@ impl OriginalStageInputFrame {
 /// elected, independently selected original task receipts. The returned
 /// frame is evidence only; durable original transfer VERIFY must still
 /// attest the same exact immutable revision, not a caller supplied URI.
-#[cfg(feature = "capability-ingress")]
 pub fn verify_original_frame(
     a: &OriginalPublicationAllocation,
     head: &crate::source::publication::SourceHead,
@@ -195,7 +194,9 @@ pub fn verify_original_frame(
     exact_frame: ImmutableObjectRef,
     raw: &[u8],
 ) -> Result<OriginalStageInputFrame, CodecError> {
-    use crate::original_v2::pangrova::protocol::v2::{Checksum, LanceBlobStageInputRequest};
+    use meta_capability::original_v2::pangrova::protocol::v2::{
+        Checksum, LanceBlobStageInputRequest,
+    };
     use prost::Message;
     if raw.is_empty() || raw.len() as u64 > MAX_INPUT_FRAME_BYTES {
         return Err(CodecError::Bounds);
@@ -298,15 +299,14 @@ pub fn verify_original_frame(
 
 /// One original generated fragment decoder/check shared by independent task
 /// completion and stage frame verification. No alternate storage receipt parser.
-#[cfg(feature = "capability-ingress")]
 pub fn verify_original_winner<'a>(
     execution: &str,
-    alloc: &crate::original_v2::pangrova::protocol::v2::OriginalArrowInputAllocation,
-    f: &'a crate::original_v2::pangrova::protocol::v2::LanceOriginalArrowInputFragment,
+    alloc: &meta_capability::original_v2::pangrova::protocol::v2::OriginalArrowInputAllocation,
+    f: &'a meta_capability::original_v2::pangrova::protocol::v2::LanceOriginalArrowInputFragment,
     ids: &mut std::collections::BTreeSet<&'a str>,
     uris: &mut std::collections::BTreeSet<&'a str>,
 ) -> Result<ElectedWinnerSummary, CodecError> {
-    use crate::original_v2::pangrova::protocol::v2::Checksum;
+    use meta_capability::original_v2::pangrova::protocol::v2::Checksum;
     use prost::Message;
     let matches = |c: Option<&Checksum>, h: &Hash| {
         c.is_some_and(|c| c.algorithm == 1 && c.digest == h.as_slice())

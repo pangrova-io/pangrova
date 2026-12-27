@@ -28,7 +28,7 @@ import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.require;
 /** Read the same current member's original dense catalog journal, no guessed cursor or skipped events. */
 final class CoordinatorCatalogInvalidationClient {
     private static final MethodDescriptor<ReadCoordinatorCatalogInvalidationRequest,
-            ReadCoordinatorCatalogInvalidationResponse> READ = MetaWireCodec.strict(
+            ReadCoordinatorCatalogInvalidationResponse> READ = MetaWireCodec.boundedResponse(
             CoordinatorMembershipServiceGrpc.getReadCoordinatorCatalogInvalidationMethod(),
             ReadCoordinatorCatalogInvalidationResponse.parser(), RegistryClient.MAX_CHANNEL_MESSAGE_BYTES);
     private static final byte[] DOMAIN =

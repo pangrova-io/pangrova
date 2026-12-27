@@ -79,7 +79,7 @@ fn rpc_error(status: tonic::Status) -> io::Error {
     ))
 }
 
-pub(crate) fn receipt_result(
+pub fn receipt_result(
     intent: &RootEmergencyIntent,
     result: wire::RootEmergencyRecoveryResponse,
 ) -> io::Result<Vec<u8>> {
@@ -143,10 +143,7 @@ pub(crate) fn receipt_result(
 pub async fn run(args: &[String]) -> io::Result<Vec<u8>> {
     run_with_clock(args, &SystemReadClock::default()).await
 }
-pub(crate) async fn run_with_clock(
-    args: &[String],
-    clock: &dyn TrustedReadClock,
-) -> io::Result<Vec<u8>> {
+pub async fn run_with_clock(args: &[String], clock: &dyn TrustedReadClock) -> io::Result<Vec<u8>> {
     let (submit, args) = cli::parse_emergency(args)?;
     run_parsed(submit, args, clock).await
 }

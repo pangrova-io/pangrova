@@ -1300,6 +1300,32 @@ pub struct SourceAuthorityCommand {
     pub archive_evidence: Option<crate::receipt::archive::retention::ArchiveAdmissionEvidence>,
 }
 impl SourceIntent {
+    /// The ordinary source API is shared by proposals and receipt lookup.
+    /// Knowing how to decode a historical or signed intent does not establish
+    /// the external custody required to execute it. Catalog qualification
+    /// has a separate authenticated bootstrap entry.
+    pub fn require_ordinary_authority(&self) -> Result<(), SourceAuthorityRejection> {
+        match self {
+            Self::ManagedFormat(_)
+            | Self::QualifyNativeProofPolicy(_)
+            | Self::QualifyCatalogConfig(_) => Err(SourceAuthorityRejection::Unsupported),
+            Self::Accept(_)
+            | Self::RevokeInsertRestrict(_)
+            | Self::AttestSubject(_)
+            | Self::SqlSession(_)
+            | Self::FreezeQuery(_)
+            | Self::Catalog(_)
+            | Self::Prepare(_)
+            | Self::Stage(_)
+            | Self::Task(_)
+            | Self::TaskFrame(_)
+            | Self::Qualify(_)
+            | Self::ManagedIcebergCatalog(_)
+            | Self::FileSpace(_)
+            | Self::StorageProfile(_) => Ok(()),
+        }
+    }
+
     pub fn discriminator(&self) -> u16 {
         match self {
             SourceIntent::Accept(_) => 22,

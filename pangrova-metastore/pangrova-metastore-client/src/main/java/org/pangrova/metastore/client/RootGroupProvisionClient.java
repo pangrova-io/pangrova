@@ -60,15 +60,15 @@ public final class RootGroupProvisionClient {
     private static final long NANOS_PER_SECOND = 1_000_000_000L;
     private static final Duration CAP = Duration.ofSeconds(10);
     private static final MethodDescriptor<RootGroupMutationRequest, RootGroupMutationResponse> MUTATE =
-            MetaWireCodec.orderedRequest(MetaWireCodec.strict(
+            MetaWireCodec.boundedResponse(
                     RootGroupProvisionServiceGrpc.getMutateRootGroupMethod(),
-                    RootGroupMutationResponse.parser(), MAX_RESPONSE_BYTES));
+                    RootGroupMutationResponse.parser(), MAX_RESPONSE_BYTES);
     private static final MethodDescriptor<ResolveRootGroupRequest, ResolveRootGroupResponse> RESOLVE =
-            MetaWireCodec.orderedRequest(MetaWireCodec.strict(
+            MetaWireCodec.boundedResponse(
                     RootGroupProvisionServiceGrpc.getResolveRootGroupMethod(),
-                    ResolveRootGroupResponse.parser(), MAX_RESPONSE_BYTES));
+                    ResolveRootGroupResponse.parser(), MAX_RESPONSE_BYTES);
     private static final MethodDescriptor<ReadRootGroupStatusRequest, ReadRootGroupStatusResponse> READ_STATUS =
-            MetaWireCodec.strict(RootGroupProvisionServiceGrpc.getReadRootGroupStatusMethod(),
+            MetaWireCodec.boundedResponse(RootGroupProvisionServiceGrpc.getReadRootGroupStatusMethod(),
                     ReadRootGroupStatusResponse.parser(), MAX_RESPONSE_BYTES);
     private final Channel channel;
     private final ReadRoute selectedRoute;

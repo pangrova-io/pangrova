@@ -1,22 +1,29 @@
 //! Journal command authorization and original receipt selection share one
 //! pinned view. Selection never extends the owner or caller lifetime.
 use super::{
-    err, select_actor, with_verified_view, ActualRaft, Arc, InstantValue, MetaScopeRoute,
-    PersistedLogId, QueryJournalTransferReadIntent, ReadDeadline, ReadFailure, RootActorRole,
-    SourceTransportActor, TrustedReadClock,
+    err, with_verified_view, ActualRaft, Arc, InstantValue, MetaScopeRoute, PersistedLogId,
+    QueryJournalTransferReadIntent, ReadDeadline, ReadFailure, RootActorRole, SourceTransportActor,
+    TrustedReadClock,
 };
 use crate::replica::{
     apply::{Inner, Selected},
-    authority::selection::decode_scope,
+    archive::admission::{require_cold_continuation, transport_actor_cut},
+    authority::selection::{decode_scope, read_coordinator_lease},
+    source::authority::{select_enrolled_actor, ActorTarget},
     source::bootstrap::select_pending_domain,
     ReadPublication,
 };
 use meta_protocol::{
+    coordinator::CoordinatorPurpose,
     journal::command::{
         JournalTransportRole, QueryJournalCommand, QueryJournalIntent, QueryJournalReceipt,
     },
-    receipt::archive::{retention::ArchiveRetentionPolicy, ArchiveLimits, ArchiveRoot},
-    root::directory::{EXECUTION_OWNER_SCOPE, ROOT_DIRECTORY_SCOPE},
+    receipt::admission::{ReceiptAdmissionActorCut, ReceiptAdmissionPurpose},
+    receipt::archive::{
+        retention::{ArchiveAdmissionEvidence, ArchiveRetentionPolicy},
+        ArchiveLimits, ArchiveRoot,
+    },
+    root::directory::{RootActorEnrollment, EXECUTION_OWNER_SCOPE, ROOT_DIRECTORY_SCOPE},
     state::{self, OperationReceipt, ReceiptBudget},
 };
 use meta_storage::{Family, ReadView};
@@ -75,6 +82,59 @@ fn selected_archive(
     }
     Ok((archive, limits))
 }
+pub(crate) struct JournalContinuation {
+    pub(crate) actor: ReceiptAdmissionActorCut,
+    pub(crate) activation_version: u64,
+}
+
+struct SelectedJournalCommand {
+    command: QueryJournalCommand,
+    enrollment: Option<RootActorEnrollment>,
+    archive: ArchiveRoot,
+    limits: ArchiveLimits,
+    expires: InstantValue,
+}
+
+impl SelectedJournalCommand {
+    // Read member and credential from the same pinned view as the command.
+    // Provider and administrator intents never borrow the owner's lease.
+    fn continuation(
+        &self,
+        inner: &Inner,
+        view: &ReadView<'_>,
+        selected: &Selected,
+        applied: PersistedLogId,
+    ) -> std::io::Result<Result<JournalContinuation, ReadFailure>> {
+        let command = &self.command;
+        let mut actor = transport_actor_cut(&command.transport, command.route.clone());
+        if command.intent.transport_subject().0 == JournalTransportRole::Coordinator {
+            let Some(enrollment) = &self.enrollment else {
+                return Ok(Err(ReadFailure::PermissionDenied));
+            };
+            let lease = match read_coordinator_lease(
+                inner,
+                view,
+                selected,
+                applied,
+                command.observed_at,
+                enrollment,
+                actor.enrollment_revision,
+                &actor.registry_route,
+                &actor.scope_route,
+                CoordinatorPurpose::ExistingExecutionRead,
+            )? {
+                Ok(v) => v,
+                Err(e) => return Ok(Err(e)),
+            };
+            actor.coordinator = Some(lease.into_receipt_cut());
+        }
+        Ok(Ok(JournalContinuation {
+            actor,
+            activation_version: command.activation_version,
+        }))
+    }
+}
+
 fn select_command(
     inner: &Inner,
     view: &ReadView<'_>,
@@ -87,17 +147,7 @@ fn select_command(
     certificate: [u8; 32],
     pending_only: bool,
     requested_until: InstantValue,
-) -> std::io::Result<
-    Result<
-        (
-            QueryJournalCommand,
-            ArchiveRoot,
-            ArchiveLimits,
-            InstantValue,
-        ),
-        ReadFailure,
-    >,
-> {
+) -> std::io::Result<Result<SelectedJournalCommand, ReadFailure>> {
     if original.route.scope_id != EXECUTION_OWNER_SCOPE {
         return Ok(Err(ReadFailure::StaleRoute));
     }
@@ -105,7 +155,7 @@ fn select_command(
     if cert != certificate {
         return Ok(Err(ReadFailure::PermissionDenied));
     }
-    let (activation, transport, archive, limits) = match role {
+    let (activation, transport, enrollment, archive, limits) = match role {
         JournalTransportRole::Administrator => {
             let Some(root) = decode_scope(
                 inner,
@@ -146,7 +196,7 @@ fn select_command(
                 root_route: actor.route.clone(),
                 registry_route: actor.route,
             };
-            (activation, transport, archive, limits)
+            (activation, transport, None, archive, limits)
         }
         role => {
             let role = match role {
@@ -156,7 +206,7 @@ fn select_command(
                     return Ok(Err(ReadFailure::PermissionDenied));
                 }
             };
-            let (_, activation, transport) = match select_actor(
+            let actor = match select_enrolled_actor(
                 inner,
                 view,
                 selected,
@@ -164,7 +214,7 @@ fn select_command(
                 group,
                 applied,
                 observed,
-                &original.route,
+                ActorTarget::Expected(&original.route),
                 &role,
                 certificate,
                 Some(revision),
@@ -173,7 +223,13 @@ fn select_command(
                 Err(e) => return Ok(Err(e)),
             };
             let (archive, limits) = selected_archive(inner, view, selected, applied)?;
-            (activation, transport, archive, limits)
+            (
+                actor.activation,
+                actor.transport,
+                Some(actor.enrollment),
+                archive,
+                limits,
+            )
         }
     };
     let command = QueryJournalCommand {
@@ -209,7 +265,13 @@ fn select_command(
         };
         expires
     };
-    Ok(Ok((command, archive, limits, expires)))
+    Ok(Ok(SelectedJournalCommand {
+        command,
+        enrollment,
+        archive,
+        limits,
+        expires,
+    }))
 }
 /// Same selected original role/owner validation as prepare/resolve. The
 /// archived body never authorizes a new provider START or other effect.
@@ -236,7 +298,7 @@ pub(in crate::replica) fn select_cold_journal_actor(
         ReadFailure,
     >,
 > {
-    use meta_protocol::receipt::admission::{ReceiptAdmissionActorCut, ReceiptAdmissionIntent};
+    use meta_protocol::receipt::admission::ReceiptAdmissionIntent;
     let ReceiptAdmissionIntent::QueryJournal {
         intent: body,
         absolute_deadline,
@@ -255,7 +317,7 @@ pub(in crate::replica) fn select_cold_journal_actor(
         intent_sha256: QueryJournalCommand::intent_digest(body, *absolute_deadline).map_err(err)?,
         absolute_deadline: *absolute_deadline,
     };
-    let (command, _, _, mut expires) = match select_command(
+    let current = match select_command(
         inner,
         view,
         selected,
@@ -271,7 +333,8 @@ pub(in crate::replica) fn select_cold_journal_actor(
         Ok(v) => v,
         Err(e) => return Ok(Err(e)),
     };
-    if mutation && !command.intent.custody_only() {
+    let mut expires = current.expires;
+    if mutation && !current.command.intent.custody_only() {
         match crate::replica::authority::selection::require_live_ordinary_floor(
             inner, view, observed,
         )? {
@@ -279,20 +342,9 @@ pub(in crate::replica) fn select_cold_journal_actor(
             Err(e) => return Ok(Err(e)),
         }
     }
-    let a = command.transport;
-    Ok(Ok((
-        ReceiptAdmissionActorCut {
-            certificate_sha256: a.certificate_sha256,
-            enrollment_revision: a.enrollment_revision,
-            enrollment_sha256: a.enrollment_sha256,
-            permanent_process_sha256: a.permanent_process_sha256,
-            root_route: a.root_route,
-            registry_route: a.registry_route,
-            scope_route: route.clone(),
-            coordinator: None,
-        },
-        expires,
-    )))
+    Ok(current
+        .continuation(inner, view, selected, applied)?
+        .map(|cut| (cut.actor, expires)))
 }
 fn known_receipt(
     inner: &Inner,
@@ -402,13 +454,13 @@ fn require_new_qualification(
 pub(crate) enum QueryJournalPrepared {
     Known(QueryJournalReceipt),
     New(QueryJournalCommand),
-    Cold(QueryJournalCommand),
+    Cold(JournalContinuation),
 }
 pub(crate) async fn prepare(
     root: &ActualRaft,
     original: QueryJournalOriginal,
     certificate: [u8; 32],
-    cold: Option<meta_protocol::receipt::archive::retention::ArchiveAdmissionEvidence>,
+    cold: Option<(ArchiveAdmissionEvidence, JournalContinuation)>,
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
 ) -> Result<(QueryJournalPrepared, ReadPublication), ReadFailure> {
@@ -417,7 +469,7 @@ pub(crate) async fn prepare(
         deadline,
         clock.clone(),
         move |inner, view, selected, cluster, group, applied, observed| {
-            let (mut command, archive, limits, mut expires) = match select_command(
+            let current = match select_command(
                 inner,
                 view,
                 selected,
@@ -433,7 +485,27 @@ pub(crate) async fn prepare(
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
             };
-            match known_receipt(inner, view, selected, applied, &command, limits)? {
+            let command = &current.command;
+            let limits = current.limits;
+            let mut expires = current.expires;
+            if let Some((_, expected)) = &cold {
+                // A newly hot receipt can race the absence proof. Validate the
+                // same actor and activation before either replay or proposal.
+                let cut = match current.continuation(inner, view, selected, applied)? {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Err(e)),
+                };
+                if let Err(e) = require_cold_continuation(
+                    ReceiptAdmissionPurpose::QueryJournalMutation,
+                    &cut.actor,
+                    cut.activation_version,
+                    &expected.actor,
+                    expected.activation_version,
+                ) {
+                    return Ok(Err(e));
+                }
+            }
+            match known_receipt(inner, view, selected, applied, command, limits)? {
                 Ok(Some(r)) => return Ok(Ok((QueryJournalPrepared::Known(r), expires))),
                 Ok(None) => (),
                 Err(e) => return Ok(Err(e)),
@@ -442,7 +514,7 @@ pub(crate) async fn prepare(
                 return Ok(Err(ReadFailure::Unavailable));
             }
             if matches!(&command.intent, QueryJournalIntent::QualifyProvider { .. }) {
-                if !require_new_qualification(inner, view, selected, applied, &command)? {
+                if !require_new_qualification(inner, view, selected, applied, command)? {
                     return Ok(Err(ReadFailure::PermissionDenied));
                 }
             } else if !command.intent.custody_only() {
@@ -453,17 +525,19 @@ pub(crate) async fn prepare(
                     Err(e) => return Ok(Err(e)),
                 }
             }
-            if archive.count != 0 && cold.is_none() {
-                return Ok(Ok((QueryJournalPrepared::Cold(command), expires)));
+            if current.archive.count != 0 && cold.is_none() {
+                return Ok(current
+                    .continuation(inner, view, selected, applied)?
+                    .map(|cut| (QueryJournalPrepared::Cold(cut), expires)));
             }
-            if let Some(evidence) = cold.as_ref() {
+            if let Some((evidence, _)) = cold.as_ref() {
                 use meta_protocol::receipt::archive::retention::{
                     resolve_admission, AdmissionDecision,
                 };
                 let proof = evidence.decode_for_policy(limits).map_err(err)?;
                 if !matches!(
                     resolve_admission(
-                        &archive,
+                        &current.archive,
                         &command.route.scope_id,
                         &command.operation_id,
                         meta_protocol::receipt::archive::ReceiptKind::QueryJournal,
@@ -503,9 +577,15 @@ pub(crate) async fn prepare(
                     return Ok(Err(ReadFailure::PermissionDenied));
                 }
             }
+            let mut command = current.command;
             command.archive_evidence = match cold {
-                Some(evidence) => Some(evidence),
-                None => Some(archive.empty_admission_evidence(limits).map_err(err)?),
+                Some((evidence, _)) => Some(evidence),
+                None => Some(
+                    current
+                        .archive
+                        .empty_admission_evidence(limits)
+                        .map_err(err)?,
+                ),
             };
             Ok(Ok((QueryJournalPrepared::New(command), expires)))
         },
@@ -518,10 +598,7 @@ pub(crate) async fn prepare(
 }
 pub(crate) enum QueryJournalResolve {
     Known(QueryJournalReceipt),
-    Cold {
-        actor: meta_protocol::receipt::admission::ReceiptAdmissionActorCut,
-        activation_version: u64,
-    },
+    Cold(JournalContinuation),
     Missing,
 }
 pub(crate) async fn resolve(
@@ -536,7 +613,7 @@ pub(crate) async fn resolve(
         deadline,
         clock.clone(),
         move |inner, view, selected, cluster, group, applied, observed| {
-            let (command, archive, limits, expires) = match select_command(
+            let current = match select_command(
                 inner,
                 view,
                 selected,
@@ -552,19 +629,23 @@ pub(crate) async fn resolve(
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
             };
-            let status = match known_receipt(inner, view, selected, applied, &command, limits)? {
+            let status = match known_receipt(
+                inner,
+                view,
+                selected,
+                applied,
+                &current.command,
+                current.limits,
+            )? {
                 Ok(Some(r)) => QueryJournalResolve::Known(r),
-                Ok(None) if archive.count == 0 => QueryJournalResolve::Missing,
-                Ok(None) => QueryJournalResolve::Cold {
-                    actor: crate::replica::archive::admission::transport_actor_cut(
-                        &command.transport,
-                        command.route.clone(),
-                    ),
-                    activation_version: command.activation_version,
+                Ok(None) if current.archive.count == 0 => QueryJournalResolve::Missing,
+                Ok(None) => match current.continuation(inner, view, selected, applied)? {
+                    Ok(cut) => QueryJournalResolve::Cold(cut),
+                    Err(e) => return Ok(Err(e)),
                 },
                 Err(e) => return Ok(Err(e)),
             };
-            Ok(Ok((status, expires)))
+            Ok(Ok((status, current.expires)))
         },
     )
     .await?;

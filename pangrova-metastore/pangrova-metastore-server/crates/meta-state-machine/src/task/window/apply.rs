@@ -10,7 +10,7 @@ use meta_protocol::{
     receipt::archive::{retention::AdmissionDecision, ReceiptKind},
     root::directory::EXECUTION_OWNER_SCOPE,
     state::{self, OperationReceipt, ReceiptBudget},
-    storage::{CodecError, PersistedLogId},
+    storage::PersistedLogId,
     task::window::{TaskWindowCommand, TaskWindowReceipt, TaskWindowRejection},
 };
 use meta_storage::{AtomicBatch, Family, ReadView};
@@ -215,14 +215,11 @@ pub(crate) fn stage(
     if !snapshot.admit_receipt_budget(&rb) {
         return Ok(reject(TaskWindowRejection::Capacity));
     }
-    let amount = match state::operation_receipt_storage_bytes(
-        EXECUTION_OWNER_SCOPE,
-        &receipt_value,
-        rb.max_receipt_payload as usize,
-    ) {
-        Ok(value) => value,
-        Err(CodecError::Bounds) => return Ok(reject(TaskWindowRejection::Capacity)),
-        Err(error) => return Err(err(error)),
+    let Some((amount, receipt_bytes)) = rb
+        .prepare_receipt(EXECUTION_OWNER_SCOPE, &receipt_value)
+        .map_err(err)?
+    else {
+        return Ok(reject(TaskWindowRejection::Capacity));
     };
     let Some(next_rb) = rb.admit_encoded_bytes(amount).map_err(err)? else {
         return Ok(reject(TaskWindowRejection::Capacity));
@@ -271,13 +268,7 @@ pub(crate) fn stage(
         )
         .map_err(err)?;
     batch
-        .put(
-            Family::Auxiliary,
-            &receipt_key,
-            &receipt_value
-                .encode(next_rb.max_receipt_payload as usize)
-                .map_err(err)?,
-        )
+        .put(Family::Auxiliary, &receipt_key, &receipt_bytes)
         .map_err(err)?;
     batch
         .put(

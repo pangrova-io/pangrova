@@ -1,0 +1,228 @@
+syntax = "proto3";
+
+package pangrova.protocol.meta.v1;
+option java_package = "org.pangrova.protocol.meta.v1";
+option java_multiple_files = true;
+
+import "pangrova/protocol/meta/v1/meta_types.proto";
+import "pangrova/protocol/meta/v1/meta_rpc_common.proto";
+import "pangrova/protocol/meta/v1/meta_worker.proto";
+
+message ReadCurrentExecutionAnchorRequest {
+  ReadRoute route = 1;
+  string execution_id = 2;
+  AnchorInstant absolute_deadline = 3;
+  optional uint64 minimum_applied_revision = 4; // Only from a prior verified observation of this exact route.
+  // Requester identity, role and effective scope must be authenticated out of band.
+}
+
+message CurrentExecutionAnchor {
+  string execution_id = 1;
+  string owner_id = 2;
+  string owner_incarnation = 3;
+  optional int64 fencing_token = 4;
+  AnchorInstant acquired_at = 5;
+  AnchorInstant expires_at = 6;
+}
+
+message CurrentAnchorAbsent {}
+
+// Only a successful authoritative read barrier may produce this observation.
+message CurrentAnchorObservation {
+  ReadRoute route = 1;
+  optional uint64 applied_revision = 2;
+  AnchorInstant observed_at = 3;
+  oneof value {
+    CurrentExecutionAnchor live = 4;
+    CurrentAnchorAbsent absent = 5;
+  }
+  string execution_id = 6; // Exact request binding even if no live anchor exists.
+}
+
+message ReadCurrentExecutionAnchorResponse {
+  oneof result {
+    CurrentAnchorObservation observation = 1;
+    CurrentAnchorUnavailable unavailable = 2;
+  }
+}
+
+// Internal coordinator-only port. A read result never authorizes later publication.
+message ReadWorkerExecutionAuthorityRequest {
+  ReadRoute root_route = 1;
+  ReadRoute worker_registry_route = 2;
+  string execution_id = 3;
+  string task_id = 4;
+  string owner_id = 5;
+  string owner_incarnation = 6;
+  optional int64 fencing_token = 7;
+  bytes attempt_sha256 = 8;
+  bytes original_request_sha256 = 9;
+  bytes admission_seal_sha256 = 10;
+  optional uint64 original_control_epoch = 11;
+  AnchorInstant status_deadline = 12;
+  bytes canonical_attempt_body = 13;
+}
+
+message WorkerExecutionAuthorityObservation {
+  ReadRoute root_route = 1;
+  ReadRoute worker_registry_route = 2;
+  ReadRoute selected_source_route = 3;
+  ReadRoute selected_execution_route = 4;
+  RaftLogId applied = 5;
+  AnchorInstant observed_at = 6;
+  AnchorInstant expires_at = 7;
+  optional uint64 task_revision = 8;
+  WorkerProcessFence selected_worker = 9;
+  optional uint64 worker_enrollment_revision = 10;
+  optional uint64 worker_registration_revision = 11;
+  bytes attempt_sha256 = 12;
+  bytes original_request_sha256 = 13;
+  bytes admission_seal_sha256 = 14;
+  optional uint64 original_control_epoch = 15;
+}
+
+message ReadWorkerExecutionAuthorityResponse {
+  oneof result {
+    WorkerExecutionAuthorityObservation observation = 1;
+    CurrentAnchorUnavailable unavailable = 2;
+  }
+}
+
+service ExecutionOwnerService {
+  rpc ReadWorkerExecutionAuthority(ReadWorkerExecutionAuthorityRequest) returns (ReadWorkerExecutionAuthorityResponse);
+  rpc ReadCurrentExecutionAnchor(ReadCurrentExecutionAnchorRequest) returns (ReadCurrentExecutionAnchorResponse);
+  rpc ReadExecutionOwnership(ReadExecutionOwnershipRequest) returns (ReadExecutionOwnershipResponse);
+  rpc MutateExecutionOwner(ExecutionOwnerMutationRequest) returns (ExecutionOwnerMutationResponse);
+  rpc ResolveExecutionOwner(ResolveExecutionOwnerRequest) returns (ResolveExecutionOwnerResponse);
+}
+
+// Exact original global ExecutionAnchor owner. A read is not a mutation grant.
+message ExecutionExpectedOwner {
+  string owner_id = 1;
+  string owner_incarnation = 2;
+  optional int64 fencing_token = 3;
+  optional int64 version = 4;
+}
+
+message ExecutionAcquireFresh { optional int64 lease_millis = 1; }
+
+message ExecutionReplaceExpired { ExecutionExpectedOwner expected = 1; optional int64 lease_millis = 2; }
+
+message ExecutionYieldOwner { ExecutionExpectedOwner expected = 1; }
+
+message ExecutionRenewOwned { optional int64 lease_millis = 1; }
+
+message ExecutionYieldOwned {}
+
+message ExecutionClaimExpired { optional int64 lease_millis = 1; optional uint32 max_batch = 2; }
+
+message ExecutionOwnerMutationRequest {
+  ReadRoute route = 1;
+  bytes operation_id = 2;
+  string execution_id = 3;
+  CoordinatorProcessFence owner = 4;
+  AnchorInstant absolute_deadline = 5;
+  bytes intent_sha256 = 6;
+  oneof action {
+    ExecutionAcquireFresh acquire_fresh = 7;
+    ExecutionReplaceExpired replace_expired = 8;
+    ExecutionYieldOwner yield_owner = 9;
+    ExecutionRenewOwned renew_owned = 10;
+    ExecutionYieldOwned yield_owned = 11;
+    ExecutionClaimExpired claim_expired = 12;
+  }
+}
+
+message ExecutionOwnerMutationReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  AnchorInstant original_deadline = 3;
+  optional uint64 applied_revision = 4;
+  CoordinatorProcessFence owner = 5;
+  oneof outcome {
+    PersistedExecutionOwnership anchor = 6;
+    ExecutionRenewedOwned renewed_owned = 7;
+    ExecutionOwnedLeaseCapacity owned_lease_capacity = 8;
+    ExecutionYieldedOwned yielded_owned = 9;
+    ExecutionClaimedExpired claimed_expired = 10;
+  }
+}
+
+message ExecutionRenewedOwned { repeated CurrentExecutionAnchor anchors = 1; }
+
+message ExecutionOwnedLeaseCapacity {}
+
+message ExecutionYieldedOwned { optional uint32 count = 1; }
+
+message ExecutionClaimedExpired { repeated CurrentExecutionAnchor anchors = 1; }
+
+message ExecutionOwnerRejected {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    PERMISSION_DENIED = 1;
+    STALE_ROUTE = 2;
+    CLOCK_REGRESSION = 3;
+    CONFLICT = 4;
+    PROTECTED = 5;
+    CAPACITY = 6;
+  }
+  Reason reason = 1;
+}
+
+message ExecutionOwnerMutationResponse {
+  oneof result {
+    ExecutionOwnerMutationReceipt receipt = 1;
+    ExecutionOwnerRejected rejected = 2;
+    CurrentAnchorUnavailable unavailable = 3;
+  }
+}
+
+message ResolveExecutionOwnerRequest {
+  ExecutionOwnerMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+
+message ExecutionOwnerMissing {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+}
+
+message ResolveExecutionOwnerResponse {
+  oneof result {
+    ExecutionOwnerMutationReceipt receipt = 1;
+    ExecutionOwnerMissing missing = 2;
+    CurrentAnchorUnavailable unavailable = 3;
+  }
+}
+
+message ReadExecutionOwnershipRequest {
+  ReadRoute route = 1;
+  string execution_id = 2;
+  AnchorInstant absolute_deadline = 3;
+}
+
+message PersistedExecutionOwnership {
+  CurrentExecutionAnchor anchor = 1;
+  optional int64 version = 2;
+  optional uint32 recovery_drain_state = 3;
+}
+
+message ExecutionOwnershipObservation {
+  ReadRoute route = 1;
+  string execution_id = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+  oneof value {
+    PersistedExecutionOwnership owner = 5;
+    CurrentAnchorAbsent missing = 6;
+  }
+}
+
+message ReadExecutionOwnershipResponse {
+  oneof result {
+    ExecutionOwnershipObservation observation = 1;
+    CurrentAnchorUnavailable unavailable = 2;
+  }
+}

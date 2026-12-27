@@ -443,12 +443,11 @@ fn read_root_authority(
         Family::State,
         &genesis::root_genesis_history_key(selected.generation).map_err(err)?,
     )?;
-    let history = RootGenesisHistory::decode(&history_raw).map_err(err)?;
-    history.require_applied(applied).map_err(err)?;
+    let (history, original) =
+        RootGenesisHistory::decode_applied(&history_raw, applied).map_err(err)?;
     if history.marker != marker {
         return Err(err("root recovery local marker/history differ"));
     }
-    let original = genesis::RootGenesisBody::decode(&history.canonical_genesis).map_err(err)?;
     let scope = ROOT_DIRECTORY_SCOPE;
     let (r, route, _) = state::decode_route(&need(
         view,

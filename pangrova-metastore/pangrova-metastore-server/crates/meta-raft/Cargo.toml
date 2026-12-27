@@ -15,8 +15,11 @@ openraft.workspace = true
 openraft-rt-tokio.workspace = true
 futures-util.workspace = true
 tokio.workspace = true
-meta-protocol = { path = "../meta-protocol", features = ["bootstrap-signature", "capability-ingress"] }
+meta-protocol = { path = "../meta-protocol", features = ["bootstrap-signature"] }
 meta-storage = { path = "../meta-storage" }
 meta-state-machine = { path = "../meta-state-machine" }
 sha2.workspace = true
 rustls.workspace = true
+
+[dev-dependencies]
+meta-state-machine = { path = "../meta-state-machine", features = ["snapshot-test-fixtures"] }

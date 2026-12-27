@@ -37,8 +37,8 @@ class MetaWireOrderTest {
         var parser = MetaCoverageExtensionAuthorityObservation.parser();
         byte[] prostOrder = HexFormat.of().parseHex("3a002a0170320169");
         byte[] javaOrder = HexFormat.of().parseHex("2a01703201693a00");
-        var fromProst = MetaWireCodec.parseCanonical(prostOrder, parser, prostOrder.length);
-        var fromJava = MetaWireCodec.parseCanonical(javaOrder, parser, javaOrder.length);
+        var fromProst = MetaWireCodec.parseBounded(prostOrder, parser, prostOrder.length);
+        var fromJava = MetaWireCodec.parseBounded(javaOrder, parser, javaOrder.length);
         assertEquals(fromProst, fromJava);
         assertEquals("p", fromProst.getProviderLogicalId());
         assertEquals("i", fromProst.getProviderProcessIncarnation());
@@ -50,16 +50,16 @@ class MetaWireOrderTest {
         unknown[javaOrder.length] = (byte) 0xa0;
         unknown[javaOrder.length + 1] = 6;
         unknown[javaOrder.length + 2] = 1;
-        var withUnknown = MetaWireCodec.parseCanonical(unknown, parser, unknown.length);
+        var withUnknown = MetaWireCodec.parseBounded(unknown, parser, unknown.length);
         assertEquals("p", withUnknown.getProviderLogicalId());
         assertEquals("i", withUnknown.getProviderProcessIncarnation());
         assertEquals(fromProst.getSelectedCase(), withUnknown.getSelectedCase());
 
         assertThrows(IllegalArgumentException.class, () ->
-                MetaWireCodec.parseCanonical(javaOrder, parser, javaOrder.length - 1));
+                MetaWireCodec.parseBounded(javaOrder, parser, javaOrder.length - 1));
         for (byte[] malformed : new byte[][] {{0x3a, 1}, {0x0e}, {0x00}}) {
             assertThrows(IllegalArgumentException.class, () ->
-                    MetaWireCodec.parseCanonical(malformed, parser, malformed.length));
+                    MetaWireCodec.parseBounded(malformed, parser, malformed.length));
         }
     }
 
@@ -67,7 +67,7 @@ class MetaWireOrderTest {
     void acceptsStandardDuplicateScalarEncoding() {
         // WorkerSoftTelemetry.sample_sequence is field 7 (tag 0x38); standard protobuf keeps the last value.
         byte[] duplicate = new byte[] {0x38, 1, 0x38, 2};
-        var value = MetaWireCodec.parseCanonical(duplicate, WorkerSoftTelemetry.parser(), duplicate.length);
+        var value = MetaWireCodec.parseBounded(duplicate, WorkerSoftTelemetry.parser(), duplicate.length);
         assertEquals(2, value.getSampleSequence());
     }
 
@@ -139,6 +139,6 @@ class MetaWireOrderTest {
 
     private static <T extends Message> void checkRoundTrip(Parser<T> parser, T value) {
         byte[] wire = value.toByteArray();
-        assertEquals(value, MetaWireCodec.parseCanonical(wire, parser, wire.length));
+        assertEquals(value, MetaWireCodec.parseBounded(wire, parser, wire.length));
     }
 }

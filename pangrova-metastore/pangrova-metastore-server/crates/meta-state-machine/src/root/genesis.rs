@@ -705,8 +705,7 @@ pub fn stage_retention(
             transfer::{ArchiveAuthority, ArchiveTransferState},
         },
         root::genesis::{
-            RootGenesisBody, RootGenesisHistory, RootGenesisRetentionRelease,
-            RootRetentionRejection as Reject,
+            RootGenesisHistory, RootGenesisRetentionRelease, RootRetentionRejection as Reject,
         },
         snapshot::role::{self, INSTALL, RETENTION},
         state::{AnchorState, OwnerIndex},
@@ -751,8 +750,8 @@ pub fn stage_retention(
     let history_key =
         meta_protocol::root::genesis::root_genesis_history_key(generation).map_err(err)?;
     let history_raw = need(Family::State, &history_key)?;
-    let mut history = RootGenesisHistory::decode(&history_raw).map_err(err)?;
-    history.require_applied(previous).map_err(err)?;
+    let (mut history, body) =
+        RootGenesisHistory::decode_applied(&history_raw, previous).map_err(err)?;
     if history.marker != marker {
         return Err(err("root retention history/marker mismatch"));
     }
@@ -777,7 +776,6 @@ pub fn stage_retention(
     marker
         .require_initial_membership(membership, limits.membership)
         .map_err(err)?;
-    let body = RootGenesisBody::decode(&history.canonical_genesis).map_err(err)?;
     let scope = ROOT_DIRECTORY_SCOPE;
     let root_key = directory::scope_key(generation, scope).map_err(err)?;
     let root_raw = need(Family::State, &root_key)?;

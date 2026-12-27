@@ -53,32 +53,35 @@ final class RegistryClient {
     static final int MAX_CHANNEL_MESSAGE_BYTES = RegistryReplyCodec.MAX_PAGE_BYTES;
 
     private static final MethodDescriptor<WorkerMutationRequest, WorkerMutationResponse> MUTATE_REGISTRATION =
-            MetaWireCodec.strict(WorkerRegistryServiceGrpc.getMutateWorkerRegistrationMethod(),
+            MetaWireCodec.boundedResponse(WorkerRegistryServiceGrpc.getMutateWorkerRegistrationMethod(),
                     WorkerMutationResponse.parser(), MAX_CONTROL_FRAME);
-    private static final MethodDescriptor<WorkerMutationRequest, WorkerMutationResponse> MUTATE = MetaWireCodec.strict(
+    private static final MethodDescriptor<WorkerMutationRequest, WorkerMutationResponse> MUTATE =
+            MetaWireCodec.boundedResponse(
             WorkerRegistryServiceGrpc.getMutateWorkerMethod(), WorkerMutationResponse.parser(), MAX_CONTROL_FRAME);
     private static final MethodDescriptor<ResolveWorkerOperationRequest, ResolveWorkerOperationResponse> RESOLVE =
-            MetaWireCodec.strict(WorkerRegistryServiceGrpc.getResolveWorkerOperationMethod(),
+            MetaWireCodec.boundedResponse(WorkerRegistryServiceGrpc.getResolveWorkerOperationMethod(),
                     ResolveWorkerOperationResponse.parser(), MAX_CONTROL_FRAME);
     private static final MethodDescriptor<VerifyWorkerTelemetryPeerRequest, VerifyWorkerTelemetryPeerResponse>
-            TELEMETRY_PEER = MetaWireCodec.strict(WorkerRegistryServiceGrpc.getVerifyWorkerTelemetryPeerMethod(),
+            TELEMETRY_PEER = MetaWireCodec.boundedResponse(
+                    WorkerRegistryServiceGrpc.getVerifyWorkerTelemetryPeerMethod(),
                     VerifyWorkerTelemetryPeerResponse.parser(), MAX_CONTROL_FRAME);
     private static final MethodDescriptor<VerifyWorkerPrivatePeerRequest, VerifyWorkerPrivatePeerResponse>
-            PRIVATE_PEER = MetaWireCodec.strict(WorkerRegistryServiceGrpc.getVerifyWorkerPrivatePeerMethod(),
+            PRIVATE_PEER = MetaWireCodec.boundedResponse(WorkerRegistryServiceGrpc.getVerifyWorkerPrivatePeerMethod(),
                     VerifyWorkerPrivatePeerResponse.parser(), MAX_CONTROL_FRAME);
-    private static final MethodDescriptor<GetWorkerRequest, GetWorkerResponse> GET = MetaWireCodec.strict(
+    private static final MethodDescriptor<GetWorkerRequest, GetWorkerResponse> GET = MetaWireCodec.boundedResponse(
             WorkerRegistryServiceGrpc.getGetWorkerMethod(), GetWorkerResponse.parser(), MAX_CHANNEL_MESSAGE_BYTES);
     private static final MethodDescriptor<ReportWorkerSoftTelemetryRequest, ReportWorkerSoftTelemetryResponse>
-            REPORT_SOFT_TELEMETRY = MetaWireCodec.strict(
+            REPORT_SOFT_TELEMETRY = MetaWireCodec.boundedResponse(
             WorkerRegistryServiceGrpc.getReportWorkerSoftTelemetryMethod(),
             ReportWorkerSoftTelemetryResponse.parser(), MAX_CONTROL_FRAME);
     private static final MethodDescriptor<ReadWorkerSoftTelemetryRequest, ReadWorkerSoftTelemetryResponse>
-            READ_SOFT_TELEMETRY = MetaWireCodec.strict(
+            READ_SOFT_TELEMETRY = MetaWireCodec.boundedResponse(
             WorkerRegistryServiceGrpc.getReadWorkerSoftTelemetryMethod(),
             ReadWorkerSoftTelemetryResponse.parser(), MAX_SOFT_TELEMETRY_FRAME);
-    private static final MethodDescriptor<ListWorkersRequest, ListWorkersResponse> LIST = MetaWireCodec.strict(
+    private static final MethodDescriptor<ListWorkersRequest, ListWorkersResponse> LIST = MetaWireCodec.boundedResponse(
             WorkerRegistryServiceGrpc.getListWorkersMethod(), ListWorkersResponse.parser(), MAX_CHANNEL_MESSAGE_BYTES);
-    private static final MethodDescriptor<WatchWorkersRequest, WatchWorkersResponse> WATCH = MetaWireCodec.strict(
+    private static final MethodDescriptor<WatchWorkersRequest, WatchWorkersResponse> WATCH =
+            MetaWireCodec.boundedResponse(
             WorkerRegistryServiceGrpc.getWatchWorkersMethod(), WatchWorkersResponse.parser(),
             MAX_CHANNEL_MESSAGE_BYTES);
 

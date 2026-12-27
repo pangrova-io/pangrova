@@ -2,14 +2,24 @@ package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
 import io.grpc.Channel;
+import io.grpc.Context;
 import io.grpc.MethodDescriptor;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.Alter;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.CoordinatorActor;
+import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.Create;
+import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.CreateIfAbsent;
+import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.Drop;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.FileSpaceAction;
+import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.Rename;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.SpaceType;
+import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.StorageProfile;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.StorageProfileAction;
+import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.Unregister;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.FileRegistryCut;
 import org.pangrova.protocol.meta.v1.FileRegistryFileSpace;
@@ -23,23 +33,27 @@ import org.pangrova.protocol.meta.v1.FileRegistryStorageProfileRevision;
 import org.pangrova.protocol.meta.v1.ReadFileRegistryRequest;
 import org.pangrova.protocol.meta.v1.ReadFileRegistryResponse;
 import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest;
+import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
 import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
-import org.pangrova.protocol.meta.v1.SourceFileSpaceOperationIntent;
-import org.pangrova.protocol.meta.v1.SourceStorageProfileOperationIntent;
 
 import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Function;
+import java.util.function.Predicate;
 
 import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
 
@@ -53,11 +67,21 @@ public final class FileRegistryAuthorityClient {
     private static final ByteString SOURCE_SCOPE =
             ByteString.copyFromUtf8("system/security-source-publication/v1");
     private static final int MAX_REQUEST = 64 * 1024;
+    // The exact original can occupy the entire request limit. Allow framing and the status timestamp.
+    private static final int MAX_RESOLVE_REQUEST = MAX_REQUEST + 32;
     private static final int MAX_RESPONSE = 4 * 1024 * 1024 + 64 * 1024;
+    // The server emits a strictly increasing UTF-8 tuple within one space type.
+    private static final Comparator<ByteString> UTF8_ORDER = ByteString.unsignedLexicographicalComparator();
+    private static final Comparator<FileRegistryFileSpace> SPACE_ORDER =
+            Comparator.comparing(FileRegistryFileSpace::getCatalogBytes, UTF8_ORDER)
+                    .thenComparing(FileRegistryFileSpace::getSchemaBytes, UTF8_ORDER)
+                    .thenComparing(FileRegistryFileSpace::getNameBytes, UTF8_ORDER);
     private static final MethodDescriptor<SourceAuthorityMutationRequest, SourceAuthorityMutationResponse>
             MUTATE = SourceAuthorityChecks.mutationMethod(MAX_RESPONSE);
+    private static final MethodDescriptor<ResolveSourceAuthorityRequest, ResolveSourceAuthorityResponse>
+            RESOLVE = SourceAuthorityChecks.resolutionMethod(MAX_RESPONSE);
     private static final MethodDescriptor<ReadFileRegistryRequest, ReadFileRegistryResponse>
-            READ = MetaWireCodec.strict(SourceAuthorityServiceGrpc.getReadFileRegistryMethod(),
+            READ = MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadFileRegistryMethod(),
                     ReadFileRegistryResponse.parser(), MAX_RESPONSE);
 
     private final Channel channel;
@@ -85,6 +109,11 @@ public final class FileRegistryAuthorityClient {
             Objects.requireNonNull(createdAt);
             Objects.requireNonNull(updatedAt);
         }
+
+        private boolean matchesKey(SpaceType type, String expectedCatalog, String expectedSchema, String expectedName) {
+            return spaceType == type && catalog.equals(expectedCatalog)
+                    && schema.equals(expectedSchema) && name.equals(expectedName);
+        }
     }
 
     public record StorageProfileSnapshot(String name, StorageType storageType, String bucket,
@@ -96,6 +125,13 @@ public final class FileRegistryAuthorityClient {
             options = Map.copyOf(Objects.requireNonNull(options));
             Objects.requireNonNull(incarnationId);
             if (revision <= 0 || incarnationId.equals(new UUID(0, 0))) throw invalid("Profile revision identity");
+        }
+
+        private boolean matchesDefinition(StorageProfile proposed) {
+            return name.equals(proposed.name()) && storageType == proposed.type()
+                    && bucket.equals(proposed.bucket()) && prefix.equals(proposed.prefix())
+                    && endpoint.equals(proposed.endpoint()) && region.equals(proposed.region())
+                    && options.equals(proposed.options());
         }
     }
 
@@ -125,33 +161,35 @@ public final class FileRegistryAuthorityClient {
         var encoded = SourceFileRegistryIntentCodec.fileSpace(actor, action, operationId, deadline);
         var request = SourceAuthorityChecks.original(route, encoded.operationId(), encoded.intentSha256(),
                 encoded.originalDeadline())
-                .setFileSpace(SourceFileSpaceOperationIntent.newBuilder()
-                        .setCanonicalOriginalBody(encoded.canonicalOriginalBody()))
+                .setFileSpace(IntentEnvelopeCodec.source(encoded))
                 .build();
-        workflow.limit(encoded.originalDeadline());
-        var result = MetaClient.unary(channel, MUTATE, request, MAX_REQUEST, workflow);
-        return switch (result.getResultCase()) {
-            case RECEIPT -> {
-                var receipt = requireReceipt(request, result.getReceipt(), workflow);
-                if (!receipt.hasFileSpace()) throw invalid("Wrong original file space outcome");
-                var outcome = receipt.getFileSpace();
-                if (outcome.getAction() != action.tag() || outcome.getAction() == 0) {
-                    throw invalid("Wrong original file space outcome");
-                }
-                if (outcome.getAction() == 4) {
-                    if (outcome.hasSpace() != outcome.getChanged()) {
-                        throw invalid("Dropped file space outcome shape");
-                    }
-                } else if (!outcome.hasSpace()
-                        || outcome.getAction() != 1 && !outcome.getChanged()) {
-                    throw invalid("File space mutation outcome shape");
-                }
-                FileSpaceSnapshot value = outcome.hasSpace() ? space(outcome.getSpace()) : null;
-                yield new Applied<>(value, outcome.getChanged());
+        return mutate(request, workflow, receipt -> {
+            if (!receipt.hasFileSpace()) throw invalid("Wrong original file space outcome");
+            var outcome = receipt.getFileSpace();
+            if (outcome.getAction() != action.tag()) throw invalid("Wrong original file space action");
+            FileSpaceSnapshot value = outcome.hasSpace() ? space(outcome.getSpace()) : null;
+            if (!matchesFileSpace(action, value, outcome.getChanged())) {
+                throw invalid("File space receipt differs from the original action");
             }
-            case UNAVAILABLE -> new Refused<>(SourceAuthorityChecks.requireReason(result.getUnavailable()));
-            default -> throw invalid("Absent original file space result");
-        };
+            return new Applied<>(value, outcome.getChanged());
+        });
+    }
+
+    private static boolean matchesFileSpace(FileSpaceAction action, FileSpaceSnapshot space, boolean changed) {
+        if (space == null) return action instanceof Drop drop && drop.ifExists() && !changed;
+        if (action instanceof Create create) {
+            return (changed || create.ifNotExists())
+                    && space.matchesKey(create.spaceType(), create.catalog(), create.schema(), create.name());
+        }
+        if (!changed) return false;
+        if (action instanceof Alter alter) {
+            return space.matchesKey(alter.spaceType(), alter.catalog(), alter.schema(), alter.name());
+        }
+        if (action instanceof Rename rename) {
+            return space.matchesKey(rename.spaceType(), rename.catalog(), rename.schema(), rename.newName());
+        }
+        return action instanceof Drop drop
+                && space.matchesKey(drop.spaceType(), drop.catalog(), drop.schema(), drop.name());
     }
 
     /** Apply one original immutable storage-profile action with receipt checks. */
@@ -160,27 +198,89 @@ public final class FileRegistryAuthorityClient {
         var encoded = SourceFileRegistryIntentCodec.storageProfile(actor, action, operationId, deadline);
         var request = SourceAuthorityChecks.original(route, encoded.operationId(), encoded.intentSha256(),
                 encoded.originalDeadline())
-                .setStorageProfile(SourceStorageProfileOperationIntent.newBuilder()
-                        .setCanonicalOriginalBody(encoded.canonicalOriginalBody()))
+                .setStorageProfile(IntentEnvelopeCodec.source(encoded))
                 .build();
-        workflow.limit(encoded.originalDeadline());
-        var result = MetaClient.unary(channel, MUTATE, request, MAX_REQUEST, workflow);
-        return switch (result.getResultCase()) {
-            case RECEIPT -> {
-                var receipt = requireReceipt(request, result.getReceipt(), workflow);
-                if (!receipt.hasStorageProfile()) throw invalid("Wrong original storage profile outcome");
-                var outcome = receipt.getStorageProfile();
-                if (outcome.getAction() != action.tag() || outcome.getAction() == 0
-                        || outcome.getAction() == 2 && outcome.hasProfile() != outcome.getChanged()
-                        || outcome.getAction() == 1 && !outcome.hasProfile()) {
-                    throw invalid("Wrong original storage profile outcome shape");
-                }
-                StorageProfileSnapshot value = outcome.hasProfile() ? profile(outcome.getProfile()) : null;
-                yield new Applied<>(value, outcome.getChanged());
+        return mutate(request, workflow, receipt -> {
+            if (!receipt.hasStorageProfile()) throw invalid("Wrong original storage profile outcome");
+            var outcome = receipt.getStorageProfile();
+            if (outcome.getAction() != action.tag()) throw invalid("Wrong original storage profile action");
+            StorageProfileSnapshot value = outcome.hasProfile() ? profile(outcome.getProfile()) : null;
+            if (!matchesStorageProfile(action, value, outcome.getChanged())) {
+                throw invalid("Storage profile receipt differs from the original action");
             }
-            case UNAVAILABLE -> new Refused<>(SourceAuthorityChecks.requireReason(result.getUnavailable()));
-            default -> throw invalid("Absent original storage profile result");
+            return new Applied<>(value, outcome.getChanged());
+        });
+    }
+
+    private static boolean matchesStorageProfile(StorageProfileAction action, StorageProfileSnapshot profile,
+            boolean changed) {
+        if (action instanceof Unregister drop) {
+            return changed ? profile != null && profile.name().equals(drop.name()) : profile == null;
+        }
+        if (!(action instanceof CreateIfAbsent create) || profile == null) return false;
+        // A name hit returns the existing definition. Only a new revision must match every proposed field.
+        if (!changed) return profile.name().equals(create.profile().name());
+        return profile.revision() == 1 && profile.matchesDefinition(create.profile());
+    }
+
+    private <T> MutationOutcome<T> mutate(SourceAuthorityMutationRequest original, MetaCallDeadline workflow,
+            Function<SourceAuthorityMutationReceipt, Applied<T>> decode) {
+        Instant deadline = MetaWireCodec.decodeInstant(original.getAbsoluteDeadline());
+        workflow.limit(deadline);
+        SourceAuthorityMutationResponse result;
+        try {
+            result = MetaClient.unary(channel, MUTATE, original, MAX_REQUEST, workflow);
+        } catch (StatusRuntimeException failure) {
+            // Tonic can return OUT_OF_RANGE while encoding a committed profile receipt.
+            // Even a short request may return the full existing profile. Invalid source
+            // arguments use INVALID_ARGUMENT and must never trigger a status read.
+            var code = failure.getStatus().getCode();
+            boolean uncertain = SourceAuthorityChecks.unknownAck(code)
+                    || code == Status.Code.OUT_OF_RANGE && original.hasStorageProfile();
+            if (!uncertain || Thread.currentThread().isInterrupted() || Context.current().isCancelled()) {
+                throw failure;
+            }
+            return decode.apply(resolve(original, deadline, workflow));
+        }
+        return switch (result.getResultCase()) {
+            case RECEIPT -> decode.apply(requireReceipt(original, result.getReceipt(), workflow));
+            case UNAVAILABLE -> {
+                var reason = SourceAuthorityChecks.requireReason(result.getUnavailable());
+                yield switch (reason) {
+                    case DEADLINE, UNAVAILABLE -> decode.apply(resolve(original, deadline, workflow));
+                    default -> new Refused<>(reason);
+                };
+            }
+            default -> throw invalid("Absent original file registry result");
         };
+    }
+
+    /** A missing receipt only proves absence at one applied prefix. The proposal can still commit. */
+    private SourceAuthorityMutationReceipt resolve(SourceAuthorityMutationRequest original, Instant deadline,
+            MetaCallDeadline workflow) {
+        var statusDeadline = SourceAuthorityChecks.statusDeadline(deadline, workflow);
+        workflow.limit(statusDeadline);
+        var request = ResolveSourceAuthorityRequest.newBuilder().setOriginal(original)
+                .setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).build();
+        ResolveSourceAuthorityResponse status;
+        try {
+            status = MetaClient.unary(channel, RESOLVE, request, MAX_RESOLVE_REQUEST, workflow);
+        } catch (StatusRuntimeException failure) {
+            switch (failure.getStatus().getCode()) {
+                case DATA_LOSS, CANCELLED, DEADLINE_EXCEEDED -> throw failure;
+                default -> throw Status.UNKNOWN.withDescription("File registry mutation status read failed")
+                        .withCause(failure).asRuntimeException();
+            }
+        }
+        switch (status.getResultCase()) {
+            case RECEIPT -> {
+                return requireReceipt(original, status.getReceipt(), workflow);
+            }
+            case MISSING -> SourceAuthorityChecks.requireMissing(original, statusDeadline, status.getMissing());
+            case UNAVAILABLE -> SourceAuthorityChecks.requireReason(status.getUnavailable());
+            default -> throw invalid("Absent file registry mutation status");
+        }
+        throw Status.UNKNOWN.withDescription("File registry mutation remains unconfirmed").asRuntimeException();
     }
 
     /** Read one file space by stable UUID through a bounded pinned Meta view. */
@@ -192,20 +292,7 @@ public final class FileRegistryAuthorityClient {
                 .setFileSpaceById(FileRegistryFileSpaceById.newBuilder()
                         .setFileSpaceId(ByteString.copyFrom(uuidBytes(id))))
                 .build();
-        var response = read(query, deadline, workflow);
-        return switch (response.getResultCase()) {
-            case FILE_SPACE -> {
-                var observation = response.getFileSpace();
-                requireCut(observation.getCut(), deadline);
-                yield new Found<>(space(observation.getSpace()));
-            }
-            case MISSING -> {
-                requireCut(response.getMissing().getCut(), deadline);
-                yield new Missing<>();
-            }
-            case UNAVAILABLE -> new Rejected<>(SourceAuthorityChecks.requireReason(response.getUnavailable()));
-            default -> throw invalid("Wrong original file space lookup result");
-        };
+        return readFileSpace(query, deadline, workflow, value -> value.id().equals(id));
     }
 
     /** Read one file space by exact type/catalog/schema/name identity. */
@@ -216,12 +303,19 @@ public final class FileRegistryAuthorityClient {
                 .setFileSpaceByName(FileRegistryFileSpaceByName.newBuilder()
                         .setSpaceType(type.tag()).setCatalog(catalog).setSchema(schema).setName(name))
                 .build();
+        return readFileSpace(query, deadline, workflow, value -> value.matchesKey(type, catalog, schema, name));
+    }
+
+    private ReadResult<FileSpaceSnapshot> readFileSpace(ReadFileRegistryRequest query, Instant deadline,
+            MetaCallDeadline workflow, Predicate<FileSpaceSnapshot> matches) {
         var response = read(query, deadline, workflow);
         return switch (response.getResultCase()) {
             case FILE_SPACE -> {
                 var observation = response.getFileSpace();
                 requireCut(observation.getCut(), deadline);
-                yield new Found<>(space(observation.getSpace()));
+                var value = space(observation.getSpace());
+                if (!matches.test(value)) throw invalid("File space differs from the requested identity");
+                yield new Found<>(value);
             }
             case MISSING -> {
                 requireCut(response.getMissing().getCut(), deadline);
@@ -245,13 +339,21 @@ public final class FileRegistryAuthorityClient {
             case FILE_SPACES -> {
                 var observation = response.getFileSpaces();
                 requireCut(observation.getCut(), deadline);
-                List<FileSpaceSnapshot> values = new ArrayList<>();
-                for (var value : observation.getSpacesList()) values.add(space(value));
-                values.sort((left, right) -> {
-                    int compare = left.catalog().compareTo(right.catalog());
-                    if (compare == 0) compare = left.schema().compareTo(right.schema());
-                    return compare != 0 ? compare : left.name().compareTo(right.name());
-                });
+                List<FileSpaceSnapshot> values = new ArrayList<>(observation.getSpacesCount());
+                var ids = new HashSet<UUID>();
+                FileRegistryFileSpace previous = null;
+                for (var entry : observation.getSpacesList()) {
+                    var value = space(entry);
+                    if (value.spaceType() != type || catalog != null && !catalog.equals(value.catalog())
+                            || schema != null && !schema.equals(value.schema())) {
+                        throw invalid("File space outside the requested list filters");
+                    }
+                    if (!ids.add(value.id()) || previous != null && SPACE_ORDER.compare(previous, entry) >= 0) {
+                        throw invalid("Duplicate or out-of-order file space");
+                    }
+                    values.add(value);
+                    previous = entry;
+                }
                 yield new Found<>(List.copyOf(values));
             }
             case UNAVAILABLE -> new Rejected<>(SourceAuthorityChecks.requireReason(response.getUnavailable()));
@@ -266,20 +368,7 @@ public final class FileRegistryAuthorityClient {
                 .setRoute(route).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
                 .setStorageProfileCurrent(FileRegistryStorageProfileCurrent.newBuilder().setName(name))
                 .build();
-        var response = read(query, deadline, workflow);
-        return switch (response.getResultCase()) {
-            case STORAGE_PROFILE -> {
-                var observation = response.getStorageProfile();
-                requireCut(observation.getCut(), deadline);
-                yield new Found<>(profile(observation.getProfile()));
-            }
-            case MISSING -> {
-                requireCut(response.getMissing().getCut(), deadline);
-                yield new Missing<>();
-            }
-            case UNAVAILABLE -> new Rejected<>(SourceAuthorityChecks.requireReason(response.getUnavailable()));
-            default -> throw invalid("Wrong original storage profile lookup result");
-        };
+        return readStorageProfile(query, deadline, workflow, value -> value.name().equals(name));
     }
 
     /** Read an exact historical storage-profile incarnation/revision. */
@@ -291,12 +380,20 @@ public final class FileRegistryAuthorityClient {
                         .setName(name).setIncarnationId(ByteString.copyFrom(uuidBytes(incarnationId)))
                         .setRevision(revision))
                 .build();
+        return readStorageProfile(query, deadline, workflow, value -> value.name().equals(name)
+                && value.incarnationId().equals(incarnationId) && value.revision() == revision);
+    }
+
+    private ReadResult<StorageProfileSnapshot> readStorageProfile(ReadFileRegistryRequest query, Instant deadline,
+            MetaCallDeadline workflow, Predicate<StorageProfileSnapshot> matches) {
         var response = read(query, deadline, workflow);
         return switch (response.getResultCase()) {
             case STORAGE_PROFILE -> {
                 var observation = response.getStorageProfile();
                 requireCut(observation.getCut(), deadline);
-                yield new Found<>(profile(observation.getProfile()));
+                var value = profile(observation.getProfile());
+                if (!matches.test(value)) throw invalid("Storage profile differs from the requested identity");
+                yield new Found<>(value);
             }
             case MISSING -> {
                 requireCut(response.getMissing().getCut(), deadline);
@@ -319,9 +416,16 @@ public final class FileRegistryAuthorityClient {
             case STORAGE_PROFILES -> {
                 var observation = response.getStorageProfiles();
                 requireCut(observation.getCut(), deadline);
-                List<StorageProfileSnapshot> values = new ArrayList<>();
-                for (var value : observation.getProfilesList()) values.add(profile(value));
-                values.sort((left, right) -> left.name().compareTo(right.name()));
+                List<StorageProfileSnapshot> values = new ArrayList<>(observation.getProfilesCount());
+                ByteString previous = null;
+                for (var entry : observation.getProfilesList()) {
+                    var name = entry.getNameBytes();
+                    if (previous != null && UTF8_ORDER.compare(previous, name) >= 0) {
+                        throw invalid("Duplicate or out-of-order storage profile name");
+                    }
+                    values.add(profile(entry));
+                    previous = name;
+                }
                 yield new Found<>(List.copyOf(values));
             }
             case UNAVAILABLE -> new Rejected<>(SourceAuthorityChecks.requireReason(response.getUnavailable()));
@@ -383,10 +487,10 @@ public final class FileRegistryAuthorityClient {
         }
         StorageType type = SourceFileRegistryIntentCodec.storageType(value.getStorageType());
         Map<String, String> options = new HashMap<>();
-        byte[] previous = null;
+        ByteString previous = null;
         for (var option : value.getOptionsList()) {
-            byte[] key = option.getKey().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            if (key.length == 0 || previous != null && Arrays.compareUnsigned(previous, key) >= 0
+            var key = option.getKeyBytes();
+            if (key.isEmpty() || previous != null && UTF8_ORDER.compare(previous, key) >= 0
                     || options.put(option.getKey(), option.getValue()) != null) {
                 throw invalid("Storage profile options are not strictly canonical");
             }

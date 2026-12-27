@@ -24,7 +24,7 @@ final class CoordinatorCatalogConfigPolicyClient {
     private static final int MAX_FRAME = 32 * 1024;
     private static final int MAX_CONFIG_PREFIX_CHARS = 800;
     private static final MethodDescriptor<ReadCoordinatorCatalogConfigPolicyRequest,
-            ReadCoordinatorCatalogConfigPolicyResponse> READ = MetaWireCodec.strict(
+            ReadCoordinatorCatalogConfigPolicyResponse> READ = MetaWireCodec.boundedResponse(
                     CoordinatorMembershipServiceGrpc.getReadCoordinatorCatalogConfigPolicyMethod(),
                     ReadCoordinatorCatalogConfigPolicyResponse.parser(), MAX_FRAME);
     private final Channel channel;

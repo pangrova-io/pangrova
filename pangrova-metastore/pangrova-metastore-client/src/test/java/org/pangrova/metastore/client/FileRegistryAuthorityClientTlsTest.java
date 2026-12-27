@@ -19,13 +19,19 @@ import org.pangrova.metastore.client.FileRegistryAuthorityClient.Missing;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.Refused;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.Rejected;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.StorageProfileSnapshot;
+import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.Alter;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.CoordinatorActor;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.Create;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.CreateIfAbsent;
+import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.Drop;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.FileSpaceAction;
+import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.Rename;
+import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.SetComment;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.SpaceType;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.StorageProfile;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.StorageProfileAction;
+import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.Unregister;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.FileRegistryCut;
 import org.pangrova.protocol.meta.v1.FileRegistryFileSpace;
@@ -39,14 +45,15 @@ import org.pangrova.protocol.meta.v1.FileRegistryStorageProfileOption;
 import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.ReadFileRegistryRequest;
 import org.pangrova.protocol.meta.v1.ReadFileRegistryResponse;
+import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest;
+import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMissing;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
 import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
-import org.pangrova.protocol.meta.v1.SourceFileSpaceOperationIntent;
 import org.pangrova.protocol.meta.v1.SourceFileSpaceOutcome;
-import org.pangrova.protocol.meta.v1.SourceStorageProfileOperationIntent;
 import org.pangrova.protocol.meta.v1.SourceStorageProfileOutcome;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
@@ -62,8 +69,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -143,6 +152,267 @@ final class FileRegistryAuthorityClientTlsTest {
     }
 
     @Test
+    void lostFileSpaceAckResolvesTheOriginalWithinTheCallerBudget() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.fileRegistryAuthority(ROUTE);
+            var create = new Create(SpaceType.STAGE, "lake", "raw", "events", false,
+                    "", "", true, "first", "writer", false);
+            var deadline = Instant.now().plusSeconds(60);
+            var budget = workflow(deadline);
+            var latest = Instant.now().plusSeconds(15);
+            f.service.unavailable = true;
+            var applied = assertInstanceOf(Applied.class, client.mutateFileSpace(ACTOR, create,
+                    SourceFileRegistryIntentCodec.newOperationId(), deadline, budget));
+            assertEquals(SPACE_ID, assertInstanceOf(FileSpaceSnapshot.class, applied.value()).id());
+            assertEquals(1, f.service.mutations.get());
+            assertEquals(1, f.service.resolutions.get());
+            assertEquals(f.service.lastMutation, f.service.lastResolve.getOriginal());
+            assertTrue(!MetaWireCodec.decodeInstant(f.service.lastResolve.getStatusDeadline()).isAfter(latest));
+        }
+    }
+
+    @Test
+    void lostProfileAckResolvesTheOriginalWithoutResubmitting() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.fileRegistryAuthority(ROUTE);
+            var profile = new StorageProfile("media", StorageType.S3, "bucket",
+                    "prefix", "https://s3.example", "us-east-1", Map.of("expected-bucket-owner",
+                    "123456789012", "path-style-access", "false"));
+            var deadline = Instant.now().plusSeconds(60);
+            f.service.transportFailure = Status.DEADLINE_EXCEEDED;
+            var applied = assertInstanceOf(Applied.class, client.mutateStorageProfile(ACTOR,
+                    new CreateIfAbsent(profile), SourceFileRegistryIntentCodec.newOperationId(),
+                    deadline, workflow(deadline)));
+            assertEquals(PROFILE_INCARNATION,
+                    assertInstanceOf(StorageProfileSnapshot.class, applied.value()).incarnationId());
+            assertEquals(1, f.service.mutations.get());
+            assertEquals(1, f.service.resolutions.get());
+            assertEquals(f.service.lastMutation, f.service.lastResolve.getOriginal());
+        }
+    }
+
+    @Test
+    void profileReplyOverflowDoesNotTurnArgumentErrorsIntoUnknownCommits() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.fileRegistryAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(60);
+            // A short create-if-absent request can return a much larger existing profile.
+            StorageProfileAction create = new CreateIfAbsent(new StorageProfile("media", StorageType.S3,
+                    "bucket", "prefix", "https://s3.example", "us-east-1", Map.of()));
+            var existing = FixtureService.profile().toBuilder();
+            for (int i = 0; i < 9; i++) {
+                existing.addOptions(FileRegistryStorageProfileOption.newBuilder()
+                        .setKey("provider-" + i).setValue("a".repeat(2048)));
+            }
+            f.service.existingProfile = existing.build();
+            f.service.transportFailure = Status.OUT_OF_RANGE;
+            var applied = assertInstanceOf(Applied.class, client.mutateStorageProfile(ACTOR, create,
+                    SourceFileRegistryIntentCodec.newOperationId(), deadline, workflow(deadline)));
+            assertTrue(f.service.recorded.getSerializedSize() > 16 * 1024);
+            assertEquals(11, assertInstanceOf(StorageProfileSnapshot.class, applied.value()).options().size());
+            assertEquals(f.service.lastMutation, f.service.lastResolve.getOriginal());
+            var file = new Create(SpaceType.STAGE, "lake", "raw", "events", false,
+                    "", "", true, "first", "writer", false);
+            assertEquals(Status.Code.OUT_OF_RANGE, assertThrows(StatusRuntimeException.class,
+                    () -> client.mutateFileSpace(ACTOR, file, SourceFileRegistryIntentCodec.newOperationId(),
+                            deadline, workflow(deadline))).getStatus().getCode());
+            f.service.transportFailure = Status.INVALID_ARGUMENT;
+            assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(StatusRuntimeException.class,
+                    () -> client.mutateStorageProfile(ACTOR, create, SourceFileRegistryIntentCodec.newOperationId(),
+                            deadline, workflow(deadline))).getStatus().getCode());
+            assertEquals(3, f.service.mutations.get());
+            assertEquals(1, f.service.resolutions.get());
+        }
+    }
+
+    @Test
+    void unresolvedFileMutationRemainsUnknownAndForeignReceiptIsRejected() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.fileRegistryAuthority(ROUTE);
+            var create = new Create(SpaceType.STAGE, "lake", "raw", "events", false,
+                    "", "", true, "first", "writer", false);
+            var deadline = Instant.now().plusSeconds(60);
+            f.service.unavailable = true;
+            for (var resolution : List.of(Resolution.MISSING, Resolution.UNAVAILABLE, Resolution.FOREIGN)) {
+                f.service.resolution = resolution;
+                var failure = assertThrows(StatusRuntimeException.class, () -> client.mutateFileSpace(
+                        ACTOR, create, SourceFileRegistryIntentCodec.newOperationId(), deadline, workflow(deadline)));
+                assertEquals(resolution == Resolution.FOREIGN ? Status.Code.DATA_LOSS : Status.Code.UNKNOWN,
+                        failure.getStatus().getCode());
+                assertEquals(f.service.lastMutation, f.service.lastResolve.getOriginal());
+            }
+            assertEquals(3, f.service.mutations.get());
+            assertEquals(3, f.service.resolutions.get());
+        }
+    }
+
+    @Test
+    void fileReceiptsBindTheOriginalObjectOnDirectAndResolvedReplies() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.fileRegistryAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(60);
+            var returned = SourceFileSpaceOutcome.newBuilder().setChanged(true).setSpace(f.service.fileSpace());
+            for (boolean resolve : List.of(false, true)) {
+                f.service.unavailable = resolve;
+                for (var action : List.<FileSpaceAction>of(
+                        new Create(SpaceType.VOLUME, "lake", "raw", "events", false,
+                                "", "", false, "first", "writer", false),
+                        new Alter(SpaceType.STAGE, "other", "raw", "events", new SetComment("first")),
+                        new Rename(SpaceType.STAGE, "lake", "raw", "events", "archived"),
+                        new Drop(SpaceType.STAGE, "lake", "other", "events", true))) {
+                    f.service.fileOutcome = returned.setAction(action.tag()).build();
+                    assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                            () -> client.mutateFileSpace(ACTOR, action, SourceFileRegistryIntentCodec.newOperationId(),
+                                    deadline, workflow(deadline))).getStatus().getCode());
+                }
+                var rename = new Rename(SpaceType.STAGE, "lake", "raw", "archived", "events");
+                f.service.fileOutcome = returned.setAction(rename.tag()).build();
+                assertInstanceOf(Applied.class, client.mutateFileSpace(ACTOR, rename,
+                        SourceFileRegistryIntentCodec.newOperationId(), deadline, workflow(deadline)));
+                f.service.fileOutcome = SourceFileSpaceOutcome.newBuilder().setAction(4).setChanged(false).build();
+                var drop = new Drop(SpaceType.STAGE, "lake", "raw", "events", false);
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> client.mutateFileSpace(ACTOR, drop, SourceFileRegistryIntentCodec.newOperationId(),
+                                deadline, workflow(deadline))).getStatus().getCode());
+                var optionalDrop = new Drop(SpaceType.STAGE, "lake", "raw", "events", true);
+                var missing = assertInstanceOf(Applied.class, client.mutateFileSpace(ACTOR, optionalDrop,
+                        SourceFileRegistryIntentCodec.newOperationId(), deadline, workflow(deadline)));
+                assertFalse(missing.changed());
+                assertNull(missing.value());
+                var create = new Create(SpaceType.STAGE, "lake", "raw", "events", false,
+                        "", "", false, "proposed", "writer", true);
+                f.service.fileOutcome = returned.clone().setAction(create.tag()).setChanged(false).build();
+                var existing = assertInstanceOf(Applied.class, client.mutateFileSpace(ACTOR, create,
+                        SourceFileRegistryIntentCodec.newOperationId(), deadline, workflow(deadline)));
+                assertFalse(existing.changed());
+                assertEquals("first", assertInstanceOf(FileSpaceSnapshot.class, existing.value()).comment());
+            }
+            assertEquals(16, f.service.mutations.get());
+            assertEquals(8, f.service.resolutions.get());
+        }
+    }
+
+    @Test
+    void profileReceiptsBindTheOriginalObjectOnDirectAndResolvedReplies() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.fileRegistryAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(60);
+            var create = new CreateIfAbsent(new StorageProfile("media", StorageType.S3,
+                    "bucket", "prefix", "https://s3.example", "us-east-1", Map.of()));
+            var stored = FixtureService.profile();
+            var other = stored.toBuilder().setName("other").build();
+            var later = stored.toBuilder().clearOptions().setRevision(2).build();
+            var existing = SourceStorageProfileOutcome.newBuilder().setAction(create.tag())
+                    .setProfile(stored).setChanged(false).build();
+            for (boolean resolve : List.of(true, false)) {
+                f.service.unavailable = resolve;
+                // A prior definition under the requested name may differ from the proposed one.
+                f.service.profileOutcome = existing;
+                var applied = assertInstanceOf(Applied.class, client.mutateStorageProfile(ACTOR, create,
+                        SourceFileRegistryIntentCodec.newOperationId(), deadline, workflow(deadline)));
+                assertFalse(applied.changed());
+                assertEquals(2, assertInstanceOf(StorageProfileSnapshot.class, applied.value()).options().size());
+                for (var wrong : List.of(
+                        existing.toBuilder().setProfile(other).build(),
+                        existing.toBuilder().setChanged(true).build(),
+                        existing.toBuilder().setChanged(true).setProfile(later).build())) {
+                    f.service.profileOutcome = wrong;
+                    assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                            () -> client.mutateStorageProfile(ACTOR, create,
+                                    SourceFileRegistryIntentCodec.newOperationId(), deadline, workflow(deadline)))
+                            .getStatus().getCode());
+                }
+                var drop = new Unregister("media");
+                f.service.profileOutcome = existing.toBuilder().setAction(drop.tag())
+                        .setChanged(true).setProfile(other).build();
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> client.mutateStorageProfile(ACTOR, drop, SourceFileRegistryIntentCodec.newOperationId(),
+                                deadline, workflow(deadline))).getStatus().getCode());
+            }
+            assertEquals(10, f.service.mutations.get());
+            assertEquals(5, f.service.resolutions.get());
+        }
+    }
+
+    @Test
+    void exactRegistryReadsRejectForeignObjectsAtAValidCut() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.fileRegistryAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(60);
+            // The same authenticated route and cut return SPACE_ID and media at PROFILE_INCARNATION/1.
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.findFileSpaceById(PROFILE_INCARNATION, deadline, workflow(deadline)))
+                    .getStatus().getCode());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.findFileSpaceByName(SpaceType.STAGE, "lake", "raw", "other",
+                            deadline, workflow(deadline))).getStatus().getCode());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.findStorageProfileCurrent("other", deadline, workflow(deadline)))
+                    .getStatus().getCode());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.findStorageProfileRevision("other", PROFILE_INCARNATION, 1,
+                            deadline, workflow(deadline))).getStatus().getCode());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.findStorageProfileRevision("media", SPACE_ID, 1,
+                            deadline, workflow(deadline))).getStatus().getCode());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.findStorageProfileRevision("media", PROFILE_INCARNATION, 2,
+                            deadline, workflow(deadline))).getStatus().getCode());
+        }
+    }
+
+    @Test
+    void fileRegistryListsRejectForeignOrRepeatedObjects() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.fileRegistryAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(60);
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.listFileSpaces(SpaceType.VOLUME, null, null, deadline, workflow(deadline)))
+                    .getStatus().getCode());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.listFileSpaces(SpaceType.STAGE, "other", null, deadline, workflow(deadline)))
+                    .getStatus().getCode());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.listFileSpaces(SpaceType.STAGE, null, "other", deadline, workflow(deadline)))
+                    .getStatus().getCode());
+            assertInstanceOf(Found.class, client.listFileSpaces(SpaceType.STAGE, null, "raw",
+                    deadline, workflow(deadline)));
+            var space = f.service.fileSpace();
+            var anotherId = space.toBuilder().setFileSpaceId(ByteString.copyFrom(uuidBytes(PROFILE_INCARNATION)))
+                    .setManagedRoot("managed/stages/" + PROFILE_INCARNATION).build();
+            for (var repeated : List.of(space.toBuilder().setName("later").build(), anotherId)) {
+                f.service.listedSpaces = List.of(space, repeated);
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> client.listFileSpaces(SpaceType.STAGE, null, null, deadline, workflow(deadline)))
+                        .getStatus().getCode());
+            }
+            var profile = FixtureService.profile();
+            f.service.listedProfiles = List.of(profile, profile.toBuilder().setRevision(2).build());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.listStorageProfiles(deadline, workflow(deadline))).getStatus().getCode());
+        }
+    }
+
+    @Test
+    void registryListsPreserveTheServersCanonicalUtf8Order() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.fileRegistryAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(60);
+            // UTF-16 string comparison would reverse these two legal names.
+            String first = Character.toString(0xe000);
+            String last = Character.toString(0x10000);
+            var profile = FixtureService.profile();
+            f.service.listedProfiles = List.of(profile.toBuilder().setName(first).build(),
+                    profile.toBuilder().setName(last)
+                            .setIncarnationId(ByteString.copyFrom(uuidBytes(SPACE_ID))).build());
+            var result = assertInstanceOf(Found.class, client.listStorageProfiles(deadline, workflow(deadline)));
+            var profiles = assertInstanceOf(List.class, result.value());
+            assertEquals(first, assertInstanceOf(StorageProfileSnapshot.class, profiles.get(0)).name());
+            assertEquals(last, assertInstanceOf(StorageProfileSnapshot.class, profiles.get(1)).name());
+        }
+    }
+
+    @Test
     void fileSpaceAndProfileLifecycleUseAuthenticatedTlsAndExactReadback() throws Exception {
         try (var f = new Fixture()) {
             Instant deadline = Instant.now().plusSeconds(60);
@@ -164,11 +434,12 @@ final class FileRegistryAuthorityClientTlsTest {
             assertEquals("first", space.comment());
             assertNotNull(f.service.lastMutation);
             assertTrue(f.service.lastMutation.hasFileSpace());
-            assertEquals(SourceFileRegistryIntentCodec.fileSpace(ACTOR,
+            var encodedFile = SourceFileRegistryIntentCodec.fileSpace(ACTOR,
                     new Create(SpaceType.STAGE, "lake", "raw", "events", false, "", "", true,
-                            "first", "writer", false),
-                    ByteString.copyFrom(f.service.lastMutation.getOperationId().toByteArray()), deadline)
-                    .canonicalOriginalBody(), f.service.lastMutation.getFileSpace().getCanonicalOriginalBody());
+                            "first", "writer", false), f.service.lastMutation.getOperationId(), deadline);
+            assertEquals(encodedFile.intentSha256(), f.service.lastMutation.getIntentSha256());
+            IntentEnvelopeAssertions.assertEnvelope(f.service.lastMutation.getFileSpace(), 41,
+                    encodedFile.canonicalOriginalBody(), encodedFile.intentSha256());
 
             var byId = assertInstanceOf(Found.class, client.findFileSpaceById(SPACE_ID, deadline,
                     workflow(deadline)));
@@ -198,6 +469,11 @@ final class FileRegistryAuthorityClientTlsTest {
             assertEquals(Map.of("expected-bucket-owner", "123456789012", "path-style-access", "false"),
                     snapshot.options());
             assertTrue(f.service.lastMutation.hasStorageProfile());
+            var encodedProfile = SourceFileRegistryIntentCodec.storageProfile(ACTOR, new CreateIfAbsent(profile),
+                    f.service.lastMutation.getOperationId(), deadline);
+            assertEquals(encodedProfile.intentSha256(), f.service.lastMutation.getIntentSha256());
+            IntentEnvelopeAssertions.assertEnvelope(f.service.lastMutation.getStorageProfile(), 42,
+                    encodedProfile.canonicalOriginalBody(), encodedProfile.intentSha256());
             var current = assertInstanceOf(Found.class, client.findStorageProfileCurrent("media", deadline,
                     workflow(deadline)));
             assertEquals(snapshot, current.value());
@@ -215,6 +491,7 @@ final class FileRegistryAuthorityClientTlsTest {
                             "writer", false), SourceFileRegistryIntentCodec.newOperationId(), deadline,
                     workflow(deadline)));
             assertEquals(SourceAuthorityUnavailable.Reason.CONFLICT, refused.reason());
+            assertEquals(0, f.service.resolutions.get());
             f.service.readMode = 1;
             var rejected = assertInstanceOf(Rejected.class, client.findFileSpaceByName(SpaceType.STAGE,
                     "lake", "raw", "events", deadline, workflow(deadline)));
@@ -250,7 +527,21 @@ final class FileRegistryAuthorityClientTlsTest {
         }
     }
 
+    private enum Resolution { RECEIPT, MISSING, UNAVAILABLE, FOREIGN }
+
     private static final class FixtureService extends SourceAuthorityServiceGrpc.SourceAuthorityServiceImplBase {
+        final AtomicInteger mutations = new AtomicInteger();
+        final AtomicInteger resolutions = new AtomicInteger();
+        volatile boolean unavailable;
+        volatile Status transportFailure;
+        volatile FileRegistryStorageProfile existingProfile;
+        volatile SourceFileSpaceOutcome fileOutcome;
+        volatile SourceStorageProfileOutcome profileOutcome;
+        volatile List<FileRegistryFileSpace> listedSpaces;
+        volatile List<FileRegistryStorageProfile> listedProfiles;
+        volatile Resolution resolution = Resolution.RECEIPT;
+        volatile SourceAuthorityMutationReceipt recorded;
+        volatile ResolveSourceAuthorityRequest lastResolve;
         volatile int mutationMode;
         volatile int readMode;
         volatile SourceAuthorityMutationRequest lastMutation;
@@ -259,6 +550,7 @@ final class FileRegistryAuthorityClientTlsTest {
         @Override
         public void mutateSourceAuthority(SourceAuthorityMutationRequest request,
                 StreamObserver<SourceAuthorityMutationResponse> out) {
+            mutations.incrementAndGet();
             lastMutation = request;
             var receipt = SourceAuthorityMutationReceipt.newBuilder()
                     .setOperationId(request.getOperationId())
@@ -272,7 +564,11 @@ final class FileRegistryAuthorityClientTlsTest {
                 out.onCompleted();
                 return;
             }
-            if (request.hasFileSpace()) {
+            if (request.hasFileSpace() && fileOutcome != null) {
+                receipt.setFileSpace(fileOutcome);
+            } else if (request.hasStorageProfile() && profileOutcome != null) {
+                receipt.setStorageProfile(profileOutcome);
+            } else if (request.hasFileSpace()) {
                 var space = fileSpace();
                 var outcome = SourceFileSpaceOutcome.newBuilder();
                 if (mutationMode == 2) outcome.setAction(2).setChanged(false);
@@ -280,9 +576,42 @@ final class FileRegistryAuthorityClientTlsTest {
                 receipt.setFileSpace(outcome.build());
             } else if (request.hasStorageProfile()) {
                 receipt.setStorageProfile(SourceStorageProfileOutcome.newBuilder().setAction(1)
-                        .setChanged(true).setProfile(profile()));
+                        .setChanged(existingProfile == null)
+                        .setProfile(existingProfile == null ? profile() : existingProfile));
             }
-            out.onNext(SourceAuthorityMutationResponse.newBuilder().setReceipt(receipt).build());
+            recorded = receipt.build();
+            if (transportFailure != null) {
+                out.onError(transportFailure.asRuntimeException());
+                return;
+            }
+            var response = SourceAuthorityMutationResponse.newBuilder();
+            if (unavailable) {
+                response.setUnavailable(SourceAuthorityUnavailable.newBuilder()
+                        .setReason(SourceAuthorityUnavailable.Reason.UNAVAILABLE));
+            } else {
+                response.setReceipt(recorded);
+            }
+            out.onNext(response.build());
+            out.onCompleted();
+        }
+
+        @Override
+        public void resolveSourceAuthority(ResolveSourceAuthorityRequest request,
+                StreamObserver<ResolveSourceAuthorityResponse> out) {
+            resolutions.incrementAndGet();
+            lastResolve = request;
+            var response = ResolveSourceAuthorityResponse.newBuilder();
+            switch (resolution) {
+                case RECEIPT -> response.setReceipt(recorded);
+                case FOREIGN -> response.setReceipt(recorded.toBuilder().setOperationId(ByteString.EMPTY));
+                case MISSING -> response.setMissing(SourceAuthorityMissing.newBuilder()
+                        .setOperationId(recorded.getOperationId()).setIntentSha256(recorded.getIntentSha256())
+                        .setApplied(RaftLogId.newBuilder().setTerm(1).setNodeId(1).setIndex(1))
+                        .setObservedAt(at(Instant.now().minusSeconds(1))));
+                case UNAVAILABLE -> response.setUnavailable(SourceAuthorityUnavailable.newBuilder()
+                        .setReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED));
+            }
+            out.onNext(response.build());
             out.onCompleted();
         }
 
@@ -315,13 +644,13 @@ final class FileRegistryAuthorityClientTlsTest {
                 response.setMissing(FileRegistryMissing.newBuilder().setCut(cut));
             } else if (request.hasListFileSpaces()) {
                 response.setFileSpaces(FileRegistryFileSpaceListObservation.newBuilder()
-                        .addSpaces(fileSpace()).setCut(cut));
+                        .addAllSpaces(listedSpaces == null ? List.of(fileSpace()) : listedSpaces).setCut(cut));
             } else if (request.hasStorageProfileRevision()) {
                 response.setStorageProfile(FileRegistryStorageProfileObservation.newBuilder()
                         .setProfile(profile()).setCut(cut));
             } else if (request.hasListStorageProfiles()) {
                 response.setStorageProfiles(FileRegistryStorageProfileListObservation.newBuilder()
-                        .addProfiles(profile()).setCut(cut));
+                        .addAllProfiles(listedProfiles == null ? List.of(profile()) : listedProfiles).setCut(cut));
             } else if (request.hasStorageProfileCurrent()) {
                 response.setStorageProfile(FileRegistryStorageProfileObservation.newBuilder()
                         .setProfile(profile()).setCut(cut));

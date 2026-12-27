@@ -515,7 +515,7 @@ mod tests {
             None
         );
         assert_eq!(log_range(5..5), None);
-        assert_eq!(log_range(8..5), None);
+        assert_eq!(log_range((Bound::Included(8), Bound::Excluded(5))), None);
         assert_eq!(
             log_range(1..=2),
             Some((log_key(1).to_vec(), log_key(3).to_vec()))

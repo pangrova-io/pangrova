@@ -1,5 +1,8 @@
 //! Current selected QueryJournal reads. The original issuer and intended
 //! provider are independently selected in one actual verified ReadIndex view.
+#[cfg(test)]
+pub(in crate::replica) mod tests;
+
 use crate::replica::{
     read::deadline::ReadDeadline,
     read::{with_verified_view, ReadFailure, TrustedReadClock},
