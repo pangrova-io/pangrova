@@ -1,0 +1,136 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.metastore.client.task.TaskWindowChecks;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
+import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
+import org.pangrova.protocol.meta.v1.TaskWindowReplaceAction;
+import org.pangrova.protocol.meta.v1.TaskWindowReserveAction;
+import org.pangrova.protocol.meta.v1.TaskWindowSinkContract;
+
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+
+import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.require;
+import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.requireOpaque;
+
+/** Canonical TaskWindowIntent::append bytes. Routing is verified independently of the stable digest. */
+final class TaskWindowIntentCodec {
+    private TaskWindowIntentCodec() {}
+
+    static ByteString digest(TaskWindowMutationRequest input, ReadRoute route, CoordinatorProcessFence owner) {
+        require(input.getRoute().equals(route) && input.getOwner().equals(owner)
+                && input.hasAbsoluteDeadline() && input.getWindowAttemptNumber() != 0, "Foreign task window");
+        MetaWireCodec.requireKnown(input);
+        requireOpaque(input.getOperationId());
+        requireOpaque(input.getWindowId());
+        AnchorIdentity.requireOrdinaryExecution(input.getExecutionId());
+        var deadline = MetaWireCodec.decodeInstant(input.getAbsoluteDeadline());
+        ExecutionOwnerIntentCodec.requireMicros(deadline);
+        var fence = switch (input.getActionCase()) {
+            case OPEN -> input.getOpen().getOwnerFence();
+            case RESERVE -> input.getReserve().getOwnerFence();
+            case REPLACE -> input.getReplace().getOwnerFence();
+            default -> throw new IllegalArgumentException("Unsupported task window action");
+        };
+        TaskWindowChecks.requireOwner(input, fence);
+        var body = new ByteArrayOutputStream();
+        try (var out = new DataOutputStream(body)) {
+            out.writeBytes("PANGROVA-META-TASK-WINDOW-INTENT-V1\0");
+            frame(out, input.getOperationId());
+            frame(out, input.getExecutionIdBytes());
+            frame(out, input.getWindowId());
+            out.writeInt(input.getWindowAttemptNumber());
+            CoordinatorMembershipIntentCodec.fence(out, owner);
+            out.writeLong(deadline.getEpochSecond());
+            out.writeInt(deadline.getNano());
+            out.writeByte(input.hasOpen() ? 1 : input.hasReserve() ? 2 : 6);
+            frame(out, fence.getExecutionIdBytes());
+            frame(out, fence.getOwnerIdBytes());
+            frame(out, fence.getOwnerIncarnationBytes());
+            out.writeLong(fence.getFencingToken());
+            switch (input.getActionCase()) {
+                case OPEN -> open(out, input);
+                case RESERVE -> reserve(out, input.getReserve());
+                case REPLACE -> replace(out, input.getReplace());
+                default -> throw new IllegalArgumentException("Unsupported task window action");
+            }
+            return WorkerRegistryIntentCodec.sha256(ByteString.copyFrom(body.toByteArray()));
+        } catch (IOException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+
+    private static void open(DataOutputStream out, TaskWindowMutationRequest input) throws IOException {
+        var action = input.getOpen();
+        require(action.getScopeFence().equals(TaskWindowChecks.scopeOf(input)) && action.getExpectedSlots() > 0
+                && action.getExpectedSlots() <= action.getSlotCount() && action.getSlotCount() <= 64
+                && action.getReservedCredits() > 0 && action.getReservedCredits() <= TaskWindowChecks.MAX_CREDITS
+                && action.hasExpiresAt(),
+                "Invalid task window commitments");
+        ExecutionOwnerIntentCodec.requireMicros(MetaWireCodec.decodeInstant(action.getExpiresAt()));
+        try {
+            var roster = ImmutableRootRefCodec.decodeObject(action.getCanonicalRosterManifestRef().toByteArray(),
+                    16L * 1024 * 1024);
+            TaskWindowChecks.requireRoster(action.getPlanRosterSha256(), action.getParticipantSetSha256(), roster);
+        } catch (IOException malformed) {
+            throw new IllegalArgumentException("Malformed task roster reference", malformed);
+        }
+        var scope = action.getScopeFence();
+        frame(out, scope.getClusterIncarnation());
+        frame(out, scope.getGroupId());
+        frame(out, scope.getScopeId());
+        out.writeLong(scope.getOwnerEpoch());
+        out.writeLong(scope.getAuthorityEpoch());
+        out.writeLong(action.getReservedCredits());
+        out.writeInt(action.getSlotCount());
+        action.getPlanRosterSha256().writeTo(out);
+        action.getParticipantSetSha256().writeTo(out);
+        frame(out, action.getCanonicalRosterManifestRef());
+        out.writeInt(action.getExpectedSlots());
+        out.writeLong(action.getExpiresAt().getEpochSecond());
+        out.writeInt(action.getExpiresAt().getNano());
+    }
+
+    private static void reserve(DataOutputStream out, TaskWindowReserveAction action) throws IOException {
+        String task = action.getTaskId();
+        require(action.hasSlotIndex() && action.getSlotIndex() >= 0 && action.getSlotIndex() < 64
+                && action.getCreditCost() > 0 && action.getCreditCost() <= TaskWindowChecks.MAX_CREDITS
+                && TaskWindowChecks.validAttemptId(action.getAttemptId())
+                && TaskWindowChecks.validDigest(action.getRosterEntrySha256())
+                && action.getSink() == TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_EXTERNAL_WRITES
+                && !task.isBlank() && task.indexOf(0) < 0 && task.codePointCount(0, task.length()) <= 256,
+                "Invalid external write reservation");
+        out.writeInt(action.getSlotIndex());
+        frame(out, action.getTaskIdBytes());
+        out.writeByte(action.getSinkValue());
+        action.getRosterEntrySha256().writeTo(out);
+        out.writeLong(action.getCreditCost());
+        action.getAttemptId().writeTo(out);
+    }
+
+    private static void replace(DataOutputStream out, TaskWindowReplaceAction action) throws IOException {
+        require(action.hasSlotIndex() && action.getSlotIndex() >= 0
+                && action.getSlotIndex() < 64 && action.getSupersededAttemptNumber() > 0
+                && action.getSupersededAttemptNumber() < 4
+                && action.getNewAttemptNumber() == action.getSupersededAttemptNumber() + 1
+                && action.getCreditCost() > 0 && action.getCreditCost() <= TaskWindowChecks.MAX_CREDITS
+                && TaskWindowChecks.validAttemptId(action.getSupersededAttemptId())
+                && TaskWindowChecks.validAttemptId(action.getNewAttemptId())
+                && !action.getNewAttemptId().equals(action.getSupersededAttemptId()), "Invalid replacement identity");
+        out.writeInt(action.getSlotIndex());
+        out.writeInt(action.getSupersededAttemptNumber());
+        action.getSupersededAttemptId().writeTo(out);
+        out.writeInt(action.getNewAttemptNumber());
+        action.getNewAttemptId().writeTo(out);
+        out.writeLong(action.getCreditCost());
+    }
+
+    private static void frame(DataOutputStream out, ByteString value) throws IOException {
+        out.writeShort(value.size());
+        value.writeTo(out);
+    }
+}

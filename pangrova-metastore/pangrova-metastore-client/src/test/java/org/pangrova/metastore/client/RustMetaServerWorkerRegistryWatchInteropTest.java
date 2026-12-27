@@ -730,7 +730,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 // Keep the original window probe before Worker registration. Its execution is independent
                 // of the journal and catalog scenarios and uses the same Ready Coordinator and raw Worker TLS.
                 LiveTaskWindowRecovery.verify(execution, coordAClient, alphaClient,
-                        coordSessionA.expectedPrivatePeerFence(), coordinatorTls);
+                        coordSessionA.expectedPrivatePeerFence());
                 var lease = Duration.ofSeconds(180);
                 var alpha = workerSession(alphaClient, workerRoute, "worker-alpha", DOMAIN, alphaInc, lease,
                         inventory, true);

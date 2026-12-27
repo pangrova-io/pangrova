@@ -6,7 +6,9 @@ import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationReceipt;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
 import org.pangrova.protocol.meta.v1.TaskWindowObservation;
+import org.pangrova.protocol.meta.v1.TaskWindowOwnerFence;
 import org.pangrova.protocol.meta.v1.TaskWindowScopeFence;
+import org.pangrova.protocol.meta.v1.TaskWindowSinkContract;
 import org.pangrova.protocol.meta.v1.TaskWindowState;
 
 /** Bounded window and receipt invariants after the execution owner verifies the read cut. */
@@ -23,18 +25,30 @@ public final class TaskWindowChecks {
         return value.size() == ZERO_ATTEMPT.size() && !value.equals(ZERO_ATTEMPT);
     }
 
-    static boolean validDigest(ByteString value) {
+    public static boolean validDigest(ByteString value) {
         return value.size() == ZERO_DIGEST.size() && !value.equals(ZERO_DIGEST);
+    }
+
+    /** Derive the authority fence from the selected read route. */
+    public static TaskWindowScopeFence scopeOf(TaskWindowMutationRequest original) {
+        var route = original.getRoute();
+        return TaskWindowScopeFence.newBuilder().setClusterIncarnation(route.getClusterIncarnation())
+                .setGroupId(route.getGroupId()).setScopeId(route.getScopeId()).setOwnerEpoch(route.getOwnerEpoch())
+                .setAuthorityEpoch(route.getAuthorityEpoch()).build();
+    }
+
+    /** Check the roster and immutable reference commitments on both reads and writes. */
+    public static void requireRoster(ByteString plan, ByteString participants, ObjectRef roster) {
+        require(validDigest(plan) && validDigest(participants)
+                && !roster.revision().scopeSha256().equals("0".repeat(64))
+                && !roster.contentSha256().equals("0".repeat(64)), "Invalid task roster commitments");
     }
 
     /** A changed attempt is distinct from an inconsistent or malformed window. */
     public static boolean matches(ExternalWriteReservation expected, TaskWindowMutationRequest original,
             TaskWindowObservation current, ObjectRef roster) {
-        var route = original.getRoute();
-        var scope = TaskWindowScopeFence.newBuilder().setClusterIncarnation(route.getClusterIncarnation())
-                .setGroupId(route.getGroupId()).setScopeId(route.getScopeId()).setOwnerEpoch(route.getOwnerEpoch())
-                .setAuthorityEpoch(route.getAuthorityEpoch()).build();
-        require(current.getRoute().equals(route) && current.getScopeFence().equals(scope)
+        require(current.getRoute().equals(original.getRoute())
+                && current.getScopeFence().equals(scopeOf(original))
                 && current.getExecutionId().equals(original.getExecutionId())
                 && current.getWindowId().equals(original.getWindowId())
                 && current.getWindowAttemptNumber() == original.getWindowAttemptNumber()
@@ -46,10 +60,7 @@ public final class TaskWindowChecks {
                 && current.getSlotsCount() <= count && current.hasCreditsUsed() && current.getCreditsUsed() >= 0
                 && current.getReservedCredits() > 0 && current.getReservedCredits() <= MAX_CREDITS
                 && current.getCreditsUsed() <= current.getReservedCredits(), "Invalid window quota");
-        require(validDigest(current.getPlanRosterSha256()) && validDigest(current.getParticipantSetSha256())
-                && !roster.revision().scopeSha256().equals("0".repeat(64))
-                && !roster.contentSha256().equals("0".repeat(64)),
-                "Invalid task roster commitments");
+        requireRoster(current.getPlanRosterSha256(), current.getParticipantSetSha256(), roster);
         long seen = 0;
         int visibleHolds = 0;
         for (var slot : current.getSlotsList()) {
@@ -87,24 +98,101 @@ public final class TaskWindowChecks {
         return bits;
     }
 
-    /** Checks that a replacement receipt matches the original request and its task window. */
+    /** Binds a successful window mutation to the original validated intent. */
     public static void requireReceipt(TaskWindowMutationRequest original, TaskWindowMutationReceipt receipt) {
-        var expected = original.getReplace();
-        var outcome = receipt.getReplaced();
-        require(original.hasReplace() && receipt.hasReplaced()
-                && receipt.getOperationId().equals(original.getOperationId())
+        require(!receipt.getOperationId().isEmpty() && receipt.getOperationId().equals(original.getOperationId())
+                && validDigest(receipt.getIntentSha256())
                 && receipt.getIntentSha256().equals(original.getIntentSha256())
-                && receipt.getOriginalDeadline().equals(original.getAbsoluteDeadline())
-                && receipt.hasAppliedRevision() && Long.compareUnsigned(receipt.getAppliedRevision(),
-                        original.getRoute().getDirectoryRevision()) >= 0
-                && receipt.getOwner().equals(original.getOwner())
+                && receipt.hasOriginalDeadline() && receipt.getOriginalDeadline().equals(original.getAbsoluteDeadline())
+                && receipt.hasAppliedRevision() && receipt.getAppliedRevision() != 0
+                && Long.compareUnsigned(receipt.getAppliedRevision(), original.getRoute().getDirectoryRevision()) >= 0
+                && receipt.hasOwner() && receipt.getOwner().equals(original.getOwner())
                 && receipt.getExecutionId().equals(original.getExecutionId())
                 && receipt.getWindowId().equals(original.getWindowId())
+                && receipt.getWindowAttemptNumber() != 0
                 && receipt.getWindowAttemptNumber() == original.getWindowAttemptNumber()
                 && receipt.getState() == TaskWindowState.TASK_WINDOW_STATE_OPEN
                 && receipt.hasReleased() && !receipt.getReleased()
-                && receipt.getSlotsReserved() > 0 && receipt.getSlotsReserved() <= 64
-                && receipt.getCreditsUsed() >= expected.getCreditCost() && receipt.getCreditsUsed() <= MAX_CREDITS
+                && receipt.hasSlotsReserved() && receipt.getSlotsReserved() >= 0 && receipt.getSlotsReserved() <= 64
+                && receipt.hasCreditsUsed() && receipt.getCreditsUsed() >= 0 && receipt.getCreditsUsed() <= MAX_CREDITS,
+                "Foreign task window receipt");
+        long bits = coverage(receipt.getCoverageBitmap(), receipt.hasConfirmedFrontier(),
+                receipt.getConfirmedFrontier());
+        require(bits != -1L, "Open window has complete coverage");
+        switch (original.getActionCase()) {
+            case OPEN -> requireOpened(original, receipt, bits);
+            case RESERVE -> requireReserved(original, receipt, bits);
+            case REPLACE -> requireReplaced(original, receipt);
+            default -> throw new IllegalArgumentException("Unsupported task window receipt");
+        }
+    }
+
+    /** Reject a different execution or process before accepting its fencing token. */
+    public static void requireOwner(TaskWindowMutationRequest original, TaskWindowOwnerFence fence) {
+        var identity = original.getOwner().getIdentity();
+        require(fence.getExecutionId().equals(original.getExecutionId())
+                && fence.getOwnerId().equals(identity.getCoordinatorId())
+                && fence.getOwnerIncarnation().equals(identity.getIncarnation())
+                && fence.getFencingToken() > 0, "Foreign task window owner");
+    }
+
+    private static void requireOpened(TaskWindowMutationRequest original, TaskWindowMutationReceipt receipt,
+            long bits) {
+        var expected = original.getOpen();
+        var outcome = receipt.getOpened();
+        requireOwner(original, outcome.getOwnerFence());
+        require(receipt.hasOpened() && bits == 0 && receipt.getSlotsReserved() == 0 && receipt.getCreditsUsed() == 0
+                && outcome.getOwnerFence().equals(expected.getOwnerFence())
+                && outcome.getScopeFence().equals(expected.getScopeFence())
+                && outcome.getScopeFence().equals(scopeOf(original))
+                && outcome.getReservedCredits() == expected.getReservedCredits()
+                && outcome.getReservedCredits() > 0 && outcome.getReservedCredits() <= MAX_CREDITS
+                && outcome.getSlotCount() == expected.getSlotCount() && outcome.getSlotCount() <= 64
+                && outcome.getExpectedSlots() == expected.getExpectedSlots()
+                && outcome.getExpectedSlots() > 0 && outcome.getExpectedSlots() <= outcome.getSlotCount()
+                && validDigest(outcome.getPlanRosterSha256()) && validDigest(outcome.getParticipantSetSha256())
+                && !outcome.getCanonicalRosterManifestRef().isEmpty()
+                && outcome.getPlanRosterSha256().equals(expected.getPlanRosterSha256())
+                && outcome.getParticipantSetSha256().equals(expected.getParticipantSetSha256())
+                && outcome.getCanonicalRosterManifestRef().equals(expected.getCanonicalRosterManifestRef())
+                && outcome.hasExpiresAt() && outcome.getExpiresAt().equals(expected.getExpiresAt()),
+                "Foreign task window open receipt");
+    }
+
+    private static void requireReserved(TaskWindowMutationRequest original, TaskWindowMutationReceipt receipt,
+            long bits) {
+        var expected = original.getReserve();
+        var outcome = receipt.getReserved();
+        requireOwner(original, outcome.getOwnerFence());
+        require(receipt.hasReserved() && receipt.getSlotsReserved() > 0
+                && outcome.getOwnerFence().equals(expected.getOwnerFence())
+                && outcome.hasSlotIndex() && outcome.getSlotIndex() == expected.getSlotIndex()
+                && expected.hasSlotIndex() && outcome.getSlotIndex() >= 0 && outcome.getSlotIndex() < 64
+                && validAttemptId(outcome.getAttemptId()) && validDigest(outcome.getRosterEntrySha256())
+                && outcome.getTaskId().equals(expected.getTaskId())
+                && outcome.getSink() == expected.getSink()
+                && (outcome.getSink() == TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_EXTERNAL_WRITES
+                    || outcome.getSink() == TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_PURE_IDEMPOTENT)
+                && outcome.getAttemptNumber() == 1 && outcome.getAttemptId().equals(expected.getAttemptId())
+                && outcome.getRosterEntrySha256().equals(expected.getRosterEntrySha256())
+                && outcome.getCreditCost() == expected.getCreditCost() && outcome.getCreditCost() > 0
+                && receipt.getCreditsUsed() >= outcome.getCreditCost(), "Foreign task reservation receipt");
+        // A prior completion can cover this slot only as part of its own range.
+        if (receipt.getSlotsReserved() == 1) {
+            require(bits == 0 && receipt.getCreditsUsed() == outcome.getCreditCost(), "Invalid first reservation");
+        } else {
+            require(bits != (1L << outcome.getSlotIndex()), "Reservation cannot complete its own slot");
+        }
+    }
+
+    private static void requireReplaced(TaskWindowMutationRequest original, TaskWindowMutationReceipt receipt) {
+        var expected = original.getReplace();
+        var outcome = receipt.getReplaced();
+        requireOwner(original, outcome.getOwnerFence());
+        // Another slot can finish a range including this slot between
+        // selection and apply. The receipt proves replacement, never dispatch.
+        require(receipt.hasReplaced() && receipt.getSlotsReserved() > 0
+                && receipt.getCreditsUsed() >= expected.getCreditCost()
                 && outcome.getOwnerFence().equals(expected.getOwnerFence())
                 && outcome.hasSlotIndex() && outcome.getSlotIndex() == expected.getSlotIndex()
                 && outcome.getSupersededAttemptNumber() == expected.getSupersededAttemptNumber()
@@ -112,9 +200,6 @@ public final class TaskWindowChecks {
                 && outcome.getNewAttemptNumber() == expected.getNewAttemptNumber()
                 && outcome.getNewAttemptId().equals(expected.getNewAttemptId())
                 && outcome.getCreditCost() == expected.getCreditCost(), "Foreign task replacement receipt");
-        // Another slot can finish a range including this slot between
-        // selection and apply. The receipt proves replacement, never dispatch.
-        coverage(receipt.getCoverageBitmap(), receipt.hasConfirmedFrontier(), receipt.getConfirmedFrontier());
     }
 
     private static void require(boolean condition, String message) {

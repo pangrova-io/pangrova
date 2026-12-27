@@ -20,7 +20,6 @@ import org.pangrova.protocol.meta.v1.TaskWindowOpenAction;
 import org.pangrova.protocol.meta.v1.TaskWindowOwnerFence;
 import org.pangrova.protocol.meta.v1.TaskWindowReserveAction;
 import org.pangrova.protocol.meta.v1.TaskWindowScopeFence;
-import org.pangrova.protocol.meta.v1.TaskWindowServiceGrpc;
 import org.pangrova.protocol.meta.v1.TaskWindowSinkContract;
 import org.pangrova.protocol.meta.v1.TaskWindowUnavailable;
 
@@ -30,7 +29,6 @@ import java.io.IOException;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
-import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -61,7 +59,7 @@ final class LiveTaskWindowRecovery {
     }
 
     static void verify(MetaRoute route, MetaClient coordinator, MetaClient worker,
-            CoordinatorProcessFence owner, MetaClientConfig setup) throws Exception {
+            CoordinatorProcessFence owner) throws Exception {
         var authority = coordinator.executionOwner(route, owner, 8);
         var acquire = ExecutionOwnerMutationRequest.newBuilder().setOperationId(ByteString.copyFromUtf8("window-owner"))
                 .setExecutionId(EXECUTION).setAcquireFresh(ExecutionAcquireFresh.newBuilder().setLeaseMillis(60_000));
@@ -76,7 +74,7 @@ final class LiveTaskWindowRecovery {
         var operation = ByteString.copyFromUtf8("new-attempt");
         assertInstanceOf(TaskWindowRecovery.Absent.class,
                 recovery.prepare(expected, operation, bytes(3, 16), 1, deadline()));
-        seed(setup, route, owner, fence);
+        seed(recovery, route, owner, fence);
         // A valid Worker certificate and a copied Coordinator fence cannot select a reservation.
         var denied = assertInstanceOf(TaskWindowRecovery.Unavailable.class,
                 worker.executionOwner(route, owner, 8).taskWindows()
@@ -105,37 +103,39 @@ final class LiveTaskWindowRecovery {
 
     private static Instant deadline() { return Instant.now().plusSeconds(4).truncatedTo(ChronoUnit.MICROS); }
 
-    /** Only Open and Reserve are fixture setup. All recovery calls use the original MetaClient channel. */
-    private static void seed(MetaClientConfig tls, MetaRoute route, CoordinatorProcessFence owner,
+    private static void seed(TaskWindowRecovery recovery, MetaRoute route, CoordinatorProcessFence owner,
             TaskWindowOwnerFence fence) throws Exception {
-        var channel = setupChannel(tls);
-        try {
-            var service = TaskWindowServiceGrpc.newBlockingStub(channel);
-            var selected = MetaWireCodec.encodeRoute(route);
-            var scope = TaskWindowScopeFence.newBuilder().setClusterIncarnation(selected.getClusterIncarnation())
-                    .setGroupId(selected.getGroupId()).setScopeId(selected.getScopeId())
-                    .setOwnerEpoch(selected.getOwnerEpoch()).setAuthorityEpoch(selected.getAuthorityEpoch());
-            var base = TaskWindowMutationRequest.newBuilder().setRoute(selected).setOwner(owner)
-                    .setExecutionId(EXECUTION).setWindowId(WINDOW).setWindowAttemptNumber(1);
-            var open = base.clone().setOperationId(ByteString.copyFromUtf8("open-window"))
-                    .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline()))
-                    .setOpen(TaskWindowOpenAction.newBuilder().setOwnerFence(fence).setScopeFence(scope)
-                            .setReservedCredits(4).setSlotCount(2).setPlanRosterSha256(ROSTER)
-                            .setParticipantSetSha256(bytes(7, 32)).setCanonicalRosterManifestRef(manifest())
-                            .setExpectedSlots(2).setExpiresAt(MetaWireCodec.encodeInstant(deadline().plusSeconds(50))));
-            var opened = service.withDeadlineAfter(4, TimeUnit.SECONDS).mutateTaskWindow(signed(open.build(), fence));
-            assertTrue(opened.getReceipt().hasOpened(), opened::toString);
-            var reserve = base.setOperationId(ByteString.copyFromUtf8("reserve-slot"))
-                    .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline()))
-                    .setReserve(TaskWindowReserveAction.newBuilder().setOwnerFence(fence).setSlotIndex(0)
-                            .setTaskId(TASK).setSink(TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_EXTERNAL_WRITES)
-                            .setRosterEntrySha256(bytes(8, 32)).setCreditCost(1).setAttemptId(ATTEMPT));
-            var reserved = service.withDeadlineAfter(4, TimeUnit.SECONDS)
-                    .mutateTaskWindow(signed(reserve.build(), fence));
-            assertTrue(reserved.getReceipt().hasReserved(), reserved::toString);
-        } finally {
-            assertTrue(channel.shutdown().awaitTermination(5, TimeUnit.SECONDS));
-        }
+        var selected = MetaWireCodec.encodeRoute(route);
+        var scope = TaskWindowScopeFence.newBuilder().setClusterIncarnation(selected.getClusterIncarnation())
+                .setGroupId(selected.getGroupId()).setScopeId(selected.getScopeId())
+                .setOwnerEpoch(selected.getOwnerEpoch()).setAuthorityEpoch(selected.getAuthorityEpoch());
+        var base = TaskWindowMutationRequest.newBuilder().setRoute(selected).setOwner(owner)
+                .setExecutionId(EXECUTION).setWindowId(WINDOW).setWindowAttemptNumber(1);
+        var open = base.clone().setOperationId(ByteString.copyFromUtf8("open-window"))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline()))
+                .setOpen(TaskWindowOpenAction.newBuilder().setOwnerFence(fence).setScopeFence(scope)
+                        .setReservedCredits(4).setSlotCount(2).setPlanRosterSha256(ROSTER)
+                        .setParticipantSetSha256(bytes(7, 32)).setCanonicalRosterManifestRef(manifest())
+                        .setExpectedSlots(2).setExpiresAt(MetaWireCodec.encodeInstant(deadline().plusSeconds(50))));
+        var opening = recovery.begin(open.build());
+        assertEquals(signed(open.build(), fence), opening.original());
+        assertTrue(recovery.resolve(opening.original(), deadline()).hasMissing());
+        var opened = opening.submit();
+        assertTrue(opened.getReceipt().hasOpened(), opened::toString);
+        assertEquals(opened.getReceipt(), recovery.resolve(opening.original(), deadline()).getReceipt());
+        assertThrows(IllegalStateException.class, opening::submit);
+        var reserve = base.setOperationId(ByteString.copyFromUtf8("reserve-slot"))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline()))
+                .setReserve(TaskWindowReserveAction.newBuilder().setOwnerFence(fence).setSlotIndex(0)
+                        .setTaskId(TASK).setSink(TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_EXTERNAL_WRITES)
+                        .setRosterEntrySha256(bytes(8, 32)).setCreditCost(1).setAttemptId(ATTEMPT));
+        var reservation = recovery.begin(reserve.build());
+        assertEquals(signed(reserve.build(), fence), reservation.original());
+        assertTrue(recovery.resolve(reservation.original(), deadline()).hasMissing());
+        var reserved = reservation.submit();
+        assertTrue(reserved.getReceipt().hasReserved(), reserved::toString);
+        assertEquals(reserved.getReceipt(), recovery.resolve(reservation.original(), deadline()).getReceipt());
+        assertThrows(IllegalStateException.class, reservation::submit);
     }
 
     static io.grpc.ManagedChannel setupChannel(MetaClientConfig tls) throws Exception {

@@ -844,6 +844,14 @@ Replace transitions over mTLS with per-method pre-decode bounds, ReadDeadline,
 try-acquire admission, idempotent receipt replay/resolve and no generic KV
 surface.
 
+On the selected execution owner channel, Java callers can prepare an Open
+or external-write Reserve with `taskWindows().begin(draft)`. Save the returned
+operation's `original()` before its single `submit()`. After a lost reply,
+use `resolve(original, statusDeadline)` with the saved request. A missing
+result grants no permission to resend or release credits. Replace requires
+a fresh read of the undispatched reservation through `prepare`. These client
+operations alone do not authorize dispatch or persist scheduler state.
+
 A window covers between one and 64 slots. Completion requires exactly the
 declared slots. Empty windows, excess coverage bits and out-of-range widths
 cannot signal completion. Each slot retains at most four attempts. Replacing
@@ -997,9 +1005,10 @@ Before uploading an original Source task, the Coordinator checks the
 execution, task and worker selectors against the 128-byte UTF-8 limit for
 this RPC. It validates the accepted Lance parent snapshot against its catalog
 deployment, including the table ID and generation, manifest identity and exact
-storage scope. A missing generation or scope stops the operation before either
-frame is uploaded. The Coordinator also checks the millisecond deadline, frame
-sizes and partition count (1 through 256). Registration checks the length and SHA-256
+storage scope. Task registration requires the Lance `V2` naming scheme. The
+Coordinator rejects a `V1` parent or a missing generation or scope before
+uploading either frame. It also checks the millisecond deadline, frame sizes
+and partition count (1 through 256). Registration checks the length and SHA-256
 of both immutable references against the original task and write binding.
 These limits apply to the task selector. They do not change historical
 receipt decoding.

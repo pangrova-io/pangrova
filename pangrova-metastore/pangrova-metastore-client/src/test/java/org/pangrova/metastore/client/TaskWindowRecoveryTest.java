@@ -23,8 +23,11 @@ import org.pangrova.protocol.meta.v1.TaskWindowMutationReceipt;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationResponse;
 import org.pangrova.protocol.meta.v1.TaskWindowObservation;
+import org.pangrova.protocol.meta.v1.TaskWindowOpenAction;
 import org.pangrova.protocol.meta.v1.TaskWindowOwnerFence;
+import org.pangrova.protocol.meta.v1.TaskWindowReplaceAction;
 import org.pangrova.protocol.meta.v1.TaskWindowReplacedOutcome;
+import org.pangrova.protocol.meta.v1.TaskWindowReserveAction;
 import org.pangrova.protocol.meta.v1.TaskWindowScopeFence;
 import org.pangrova.protocol.meta.v1.TaskWindowServiceGrpc;
 import org.pangrova.protocol.meta.v1.TaskWindowSinkContract;
@@ -57,6 +60,108 @@ final class TaskWindowRecoveryTest {
     private static final RaftLogId APPLIED = RaftLogId.newBuilder().setTerm(1).setNodeId(0).setIndex(8).build();
 
     private static Instant now() { return Instant.now().truncatedTo(ChronoUnit.MICROS); }
+
+    @Test
+    void openAndReserveFreezeTheOriginalBeforeTheOnlySubmission() throws Exception {
+        try (var f = new Fixture()) {
+            for (var draft : new TaskWindowMutationRequest[] {f.open(), f.reserve()}) {
+                var pending = f.recovery.begin(draft);
+                var original = pending.original();
+                assertEquals(draft, original.toBuilder().clearIntentSha256().build());
+                assertEquals(32, original.getIntentSha256().size());
+                assertEquals(Status.Code.UNAVAILABLE,
+                        assertThrows(StatusRuntimeException.class, pending::submit).getStatus().getCode());
+                assertEquals(original, f.service.entered.get());
+                assertTrue(f.recovery.resolve(original, now().plusSeconds(4)).hasMissing());
+                assertThrows(IllegalStateException.class, pending::submit);
+            }
+            assertEquals(0, f.service.reads.get());
+            assertEquals(2, f.service.mutations.get());
+            assertEquals(2, f.service.resolutions.get());
+        }
+    }
+
+    @Test
+    void draftsRequireTheSelectedRouteOwnerAndCanonicalDeadlineAndCannotReplace() throws Exception {
+        try (var f = new Fixture()) {
+            var draft = f.open();
+            var replace = TaskWindowReplaceAction.newBuilder().setOwnerFence(draft.getOpen().getOwnerFence())
+                    .setSlotIndex(0).setSupersededAttemptNumber(1).setSupersededAttemptId(EXPECTED.attemptId())
+                    .setNewAttemptNumber(2).setNewAttemptId(NEXT).setCreditCost(1);
+            var signed = f.recovery.begin(draft).original();
+            for (var invalid : new TaskWindowMutationRequest[] {
+                    signed, draft.toBuilder().setReplace(replace).build(), draft.toBuilder().clearOpen().build(),
+                    draft.toBuilder().setRoute(draft.getRoute().toBuilder().setDirectoryRevision(2)).build(),
+                    draft.toBuilder().setOwner(OWNER.toBuilder().setToken(9)).build(),
+                    draft.toBuilder().clearAbsoluteDeadline().build(),
+                    draft.toBuilder().setAbsoluteDeadline(draft.getAbsoluteDeadline().toBuilder().setNano(1)).build(),
+                    draft.toBuilder().setWindowAttemptNumber(0).build()}) {
+                assertThrows(IllegalArgumentException.class, () -> f.recovery.begin(invalid));
+            }
+            f.requireNoCalls();
+        }
+    }
+
+    @Test
+    void openRequiresExactScopeBoundedSlotsAndCanonicalManifestBeforeAnyCall() throws Exception {
+        try (var f = new Fixture()) {
+            var draft = f.open();
+            var open = draft.getOpen();
+            var manifest = open.getCanonicalRosterManifestRef();
+            for (var invalid : new TaskWindowOpenAction[] {
+                    open.toBuilder().setOwnerFence(open.getOwnerFence().toBuilder().setOwnerId("other")).build(),
+                    open.toBuilder().setScopeFence(open.getScopeFence().toBuilder().setAuthorityEpoch(2)).build(),
+                    open.toBuilder().setSlotCount(65).build(), open.toBuilder().setExpectedSlots(3).build(),
+                    open.toBuilder().clearExpectedSlots().build(), open.toBuilder().clearReservedCredits().build(),
+                    open.toBuilder().setPlanRosterSha256(ByteString.copyFrom(new byte[32])).build(),
+                    open.toBuilder().clearParticipantSetSha256().build(),
+                    open.toBuilder().setCanonicalRosterManifestRef(manifest.substring(1)).build(),
+                    open.toBuilder().setCanonicalRosterManifestRef(manifest.concat(OP)).build()}) {
+                assertThrows(IllegalArgumentException.class,
+                        () -> f.recovery.begin(draft.toBuilder().setOpen(invalid).build()));
+            }
+            f.requireNoCalls();
+        }
+    }
+
+    @Test
+    void reservationRequiresAnExactExternalWriteAttemptBeforeAnyCall() throws Exception {
+        try (var f = new Fixture()) {
+            var draft = f.reserve();
+            var reserve = draft.getReserve();
+            for (var invalid : new TaskWindowReserveAction[] {
+                    reserve.toBuilder().setOwnerFence(reserve.getOwnerFence().toBuilder().setExecutionId("x")).build(),
+                    reserve.toBuilder().clearSlotIndex().build(), reserve.toBuilder().setSlotIndex(64).build(),
+                    reserve.toBuilder().setAttemptId(ByteString.copyFrom(new byte[16])).build(),
+                    reserve.toBuilder().setAttemptId(NEXT.substring(1)).build(),
+                    reserve.toBuilder().setCreditCost(0).build(), reserve.toBuilder().clearRosterEntrySha256().build(),
+                    reserve.toBuilder().setSink(TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_PURE_IDEMPOTENT)
+                            .build()}) {
+                assertThrows(IllegalArgumentException.class,
+                        () -> f.recovery.begin(draft.toBuilder().setReserve(invalid).build()));
+            }
+            f.requireNoCalls();
+        }
+    }
+
+    @Test
+    void resolutionRejectsChangesToTheOriginalDeadlineOwnerScopeAndActionsWithoutSubmitting() throws Exception {
+        try (var f = new Fixture()) {
+            var open = f.recovery.begin(f.open()).original();
+            var reserve = f.recovery.begin(f.reserve()).original();
+            var changedDeadline = MetaWireCodec.decodeInstant(open.getAbsoluteDeadline()).plusSeconds(1);
+            for (var altered : new TaskWindowMutationRequest[] {
+                    open.toBuilder().setRoute(open.getRoute().toBuilder().setDirectoryRevision(2)).build(),
+                    open.toBuilder().setOwner(OWNER.toBuilder().setToken(9)).build(),
+                    open.toBuilder().setAbsoluteDeadline(MetaWireCodec.encodeInstant(changedDeadline)).build(),
+                    open.toBuilder().setOpen(open.getOpen().toBuilder().setReservedCredits(4)).build(),
+                    reserve.toBuilder().setReserve(reserve.getReserve().toBuilder().setAttemptId(NEXT)).build(),
+                    reserve.toBuilder().setReserve(reserve.getReserve().toBuilder().setCreditCost(2)).build()}) {
+                assertThrows(IllegalArgumentException.class, () -> f.recovery.resolve(altered, now().plusSeconds(4)));
+            }
+            f.requireNoCalls();
+        }
+    }
 
     @Test
     void lossAndKnownMissingLeaveTheSingleEntryConsumed() throws Exception {
@@ -286,6 +391,41 @@ final class TaskWindowRecoveryTest {
             server = InProcessServerBuilder.forName(name).directExecutor().addService(service).build().start();
             channel = InProcessChannelBuilder.forName(name).directExecutor().disableRetry().build();
             recovery = new ExecutionOwnerClient(channel, ROUTE, OWNER, 8).taskWindows();
+        }
+
+        private TaskWindowMutationRequest.Builder draft(String operation) {
+            var window = service.view.get();
+            return TaskWindowMutationRequest.newBuilder().setRoute(window.getRoute()).setOwner(OWNER)
+                    .setExecutionId(window.getExecutionId()).setWindowId(window.getWindowId())
+                    .setWindowAttemptNumber(window.getWindowAttemptNumber())
+                    .setOperationId(ByteString.copyFromUtf8(operation))
+                    .setAbsoluteDeadline(MetaWireCodec.encodeInstant(now().plusSeconds(4)));
+        }
+
+        TaskWindowMutationRequest open() {
+            var window = service.view.get();
+            return draft("open-window").setOpen(TaskWindowOpenAction.newBuilder()
+                    .setOwnerFence(window.getOwnerFence()).setScopeFence(window.getScopeFence())
+                    .setReservedCredits(window.getReservedCredits()).setSlotCount(window.getSlotCount())
+                    .setExpectedSlots(window.getExpectedSlots()).setPlanRosterSha256(window.getPlanRosterSha256())
+                    .setParticipantSetSha256(window.getParticipantSetSha256())
+                    .setCanonicalRosterManifestRef(window.getCanonicalRosterManifestRef())
+                    .setExpiresAt(window.getExpiresAt())).build();
+        }
+
+        TaskWindowMutationRequest reserve() {
+            var window = service.view.get();
+            var slot = window.getSlots(0);
+            return draft("reserve-slot").setReserve(TaskWindowReserveAction.newBuilder()
+                    .setOwnerFence(window.getOwnerFence()).setSlotIndex(slot.getSlotIndex()).setTaskId(slot.getTaskId())
+                    .setSink(slot.getSink()).setRosterEntrySha256(EXPECTED.planRosterSha256())
+                    .setCreditCost(1).setAttemptId(slot.getAttemptId())).build();
+        }
+
+        void requireNoCalls() {
+            assertEquals(0, service.reads.get());
+            assertEquals(0, service.mutations.get());
+            assertEquals(0, service.resolutions.get());
         }
 
         TaskWindowRecovery.Selection prepare() {

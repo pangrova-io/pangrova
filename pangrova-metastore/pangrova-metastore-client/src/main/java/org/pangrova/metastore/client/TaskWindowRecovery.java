@@ -22,8 +22,6 @@ import org.pangrova.protocol.meta.v1.TaskWindowReplaceAction;
 import org.pangrova.protocol.meta.v1.TaskWindowServiceGrpc;
 import org.pangrova.protocol.meta.v1.TaskWindowUnavailable;
 
-import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
 import java.io.IOException;
 import java.time.DateTimeException;
 import java.time.Duration;
@@ -31,7 +29,6 @@ import java.time.Instant;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.require;
-import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.requireOpaque;
 
 /** One selected execution owner. Only an undispatched external write can be superseded here. */
 @Internal
@@ -70,6 +67,18 @@ public final class TaskWindowRecovery {
 
     public record Unavailable(TaskWindowUnavailable.Reason reason) implements Selection {}
 
+    /** Prepare one initial window mutation. Replacement always requires a fresh reservation read. */
+    public Operation begin(TaskWindowMutationRequest draft) {
+        requireSize(draft);
+        var copy = MetaWireCodec.snapshot(draft, TaskWindowMutationRequest.parser());
+        require((copy.hasOpen() || copy.hasReserve()) && copy.getIntentSha256().isEmpty(),
+                "Expected an unsigned Open or Reserve");
+        var workflow = MetaCallDeadline.start(MetaWireCodec.decodeInstant(copy.getAbsoluteDeadline()), CAP);
+        var original = copy.toBuilder().setIntentSha256(digest(copy)).build();
+        requireSize(original);
+        return new Operation(original, workflow, 0);
+    }
+
     /** One fresh read. An absent, unavailable, expired or changed slot produces no submission handle. */
     public Selection prepare(ExternalWriteReservation expected, ByteString operationId, ByteString nextAttemptId,
             long credits, Instant deadline) {
@@ -107,14 +116,20 @@ public final class TaskWindowRecovery {
         }
     }
 
+    public final class Replacement extends Operation implements Selection {
+        private Replacement(TaskWindowMutationRequest original, MetaCallDeadline workflow, long observedRevision) {
+            super(original, workflow, observedRevision);
+        }
+    }
+
     /** Keep original() for explicit recovery before sending. A transport loss consumes the only submission. */
-    public final class Replacement implements Selection {
+    public sealed class Operation permits Replacement {
         private final TaskWindowMutationRequest original;
         private final MetaCallDeadline workflow;
         private final long observedRevision;
         private final AtomicBoolean entered = new AtomicBoolean();
 
-        private Replacement(TaskWindowMutationRequest original, MetaCallDeadline workflow, long observedRevision) {
+        private Operation(TaskWindowMutationRequest original, MetaCallDeadline workflow, long observedRevision) {
             this.original = original;
             this.workflow = workflow;
             this.observedRevision = observedRevision;
@@ -122,19 +137,21 @@ public final class TaskWindowRecovery {
 
         public TaskWindowMutationRequest original() { return original.toBuilder().build(); }
 
-        /** An exact committed receipt proves supersession only. Dispatch needs its own live authorization. */
+        /** A receipt proves only the requested transition. Dispatch needs its own live authorization. */
         public TaskWindowMutationResponse submit() {
-            if (!entered.compareAndSet(false, true)) throw new IllegalStateException("Replacement already entered");
+            if (!entered.compareAndSet(false, true)) {
+                throw new IllegalStateException("Task window operation already entered");
+            }
             var reply = MetaClient.unary(channel, MUTATE, original, MAX_REQUEST, workflow);
             try {
                 switch (reply.getResultCase()) {
                     case RECEIPT -> {
                         TaskWindowChecks.requireReceipt(original, reply.getReceipt());
                         require(Long.compareUnsigned(reply.getReceipt().getAppliedRevision(), observedRevision) > 0,
-                                "Replacement did not follow the selected reservation");
+                                "Invalid task window receipt revision");
                     }
                     case UNAVAILABLE -> reason(reply.getUnavailable());
-                    default -> throw new IllegalArgumentException("Missing replacement outcome");
+                    default -> throw new IllegalArgumentException("Missing task window outcome");
                 }
                 workflow.requireLive();
                 return reply;
@@ -148,8 +165,10 @@ public final class TaskWindowRecovery {
     public ResolveTaskWindowResponse resolve(TaskWindowMutationRequest original, Instant statusDeadline) {
         var workflow = MetaCallDeadline.start(statusDeadline, CAP);
         ExecutionOwnerIntentCodec.requireMicros(statusDeadline);
+        requireSize(original);
+        original = MetaWireCodec.snapshot(original, TaskWindowMutationRequest.parser());
         require(CoordinatorMembershipIntentCodec.digestEquals(original.getIntentSha256(), digest(original)),
-                "Changed original task window replacement");
+                "Changed original task window operation");
         var request = ResolveTaskWindowRequest.newBuilder().setOriginal(original)
                 .setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).build();
         var response = MetaClient.unary(channel, RESOLVE, request, MAX_RESOLVE, workflow);
@@ -193,60 +212,14 @@ public final class TaskWindowRecovery {
         return MetaReasonChecks.taskWindowUnavailable(unavailable, "Unknown task window rejection");
     }
 
-    /** TaskWindowIntent::append, action tag 6. The route is checked separately from the stable intent. */
     private ByteString digest(TaskWindowMutationRequest input) {
-        require(input.getSerializedSize() <= MAX_REQUEST && input.getRoute().equals(route)
-                && input.getOwner().equals(owner) && input.getWindowAttemptNumber() != 0 && input.hasReplace(),
-                "Foreign execution-window replacement");
-        MetaWireCodec.requireKnown(input);
-        requireOpaque(input.getOperationId());
-        requireOpaque(input.getWindowId());
-        AnchorIdentity.requireOrdinaryExecution(input.getExecutionId());
-        var deadline = MetaWireCodec.decodeInstant(input.getAbsoluteDeadline());
-        ExecutionOwnerIntentCodec.requireMicros(deadline);
-        var action = input.getReplace();
-        var fence = action.getOwnerFence();
-        require(fence.getExecutionId().equals(input.getExecutionId())
-                && fence.getOwnerId().equals(owner.getIdentity().getCoordinatorId())
-                && fence.getOwnerIncarnation().equals(owner.getIdentity().getIncarnation())
-                && fence.getFencingToken() > 0 && action.hasSlotIndex() && action.getSlotIndex() >= 0
-                && action.getSlotIndex() < 64 && action.getSupersededAttemptNumber() > 0
-                && action.getSupersededAttemptNumber() < 4
-                && action.getNewAttemptNumber() == action.getSupersededAttemptNumber() + 1
-                && action.getCreditCost() > 0 && action.getCreditCost() <= TaskWindowChecks.MAX_CREDITS
-                && TaskWindowChecks.validAttemptId(action.getSupersededAttemptId())
-                && TaskWindowChecks.validAttemptId(action.getNewAttemptId())
-                && !action.getNewAttemptId().equals(action.getSupersededAttemptId()), "Invalid replacement identity");
-        var body = new ByteArrayOutputStream();
-        try (var out = new DataOutputStream(body)) {
-            out.writeBytes("PANGROVA-META-TASK-WINDOW-INTENT-V1\0");
-            frame(out, input.getOperationId());
-            frame(out, input.getExecutionIdBytes());
-            frame(out, input.getWindowId());
-            out.writeInt(input.getWindowAttemptNumber());
-            CoordinatorMembershipIntentCodec.fence(out, owner);
-            out.writeLong(deadline.getEpochSecond());
-            out.writeInt(deadline.getNano());
-            out.writeByte(6);
-            frame(out, fence.getExecutionIdBytes());
-            frame(out, fence.getOwnerIdBytes());
-            frame(out, fence.getOwnerIncarnationBytes());
-            out.writeLong(fence.getFencingToken());
-            out.writeInt(action.getSlotIndex());
-            out.writeInt(action.getSupersededAttemptNumber());
-            action.getSupersededAttemptId().writeTo(out);
-            out.writeInt(action.getNewAttemptNumber());
-            action.getNewAttemptId().writeTo(out);
-            out.writeLong(action.getCreditCost());
-            return WorkerRegistryIntentCodec.sha256(ByteString.copyFrom(body.toByteArray()));
-        } catch (IOException impossible) {
-            throw new AssertionError(impossible);
-        }
+        requireSize(input);
+        return TaskWindowIntentCodec.digest(input, route, owner);
     }
 
-    private static void frame(DataOutputStream out, ByteString value) throws IOException {
-        out.writeShort(value.size());
-        value.writeTo(out);
+    private static void requireSize(TaskWindowMutationRequest input) {
+        int size = input.getSerializedSize();
+        require(size >= 0 && size <= MAX_REQUEST, "Task window exceeds method bound");
     }
 
     private static RuntimeException invalidResponse(Exception cause) {

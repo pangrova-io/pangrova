@@ -86,7 +86,7 @@ public final class ExecutionOwnerClient {
         ExecutionOwnerIntentCodec.tenantIdBytes(tenantId);
     }
 
-    /** Recover an external-write reservation using this same selected authority and process. */
+    /** Open, reserve or recover external writes on this selected authority and process. */
     public TaskWindowRecovery taskWindows() {
         return new TaskWindowRecovery(this, selected, MetaWireCodec.encodeRoute(route), owner);
     }

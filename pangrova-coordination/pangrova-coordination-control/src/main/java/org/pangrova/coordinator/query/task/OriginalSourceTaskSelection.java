@@ -100,7 +100,10 @@ public final class OriginalSourceTaskSelection {
         }
         LanceWriteBinding original = OriginalSourceTaskEvidence.logicalInput(
                 bindingBytes, executionId, tenant, target, binding.getLance().getExpectedReadVersion());
-        SourceSnapshotCodec.decodeCurrentExtent(original.getBaseSnapshot(), original.getCatalog());
+        var parent = SourceSnapshotCodec.decodeCurrentExtent(original.getBaseSnapshot(), original.getCatalog());
+        if (!"V2".equals(parent.namingScheme())) {
+            throw new IllegalArgumentException("Original source task registration requires V2 naming");
+        }
         if (!OriginalArrowInputTaskPlan.reopen(original, issued).equals(bound)) {
             throw new IllegalArgumentException(
                     "Original source task differs from its exact original write binding allocation");

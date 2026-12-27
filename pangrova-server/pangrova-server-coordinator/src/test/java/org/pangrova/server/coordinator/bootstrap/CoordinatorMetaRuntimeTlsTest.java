@@ -926,19 +926,24 @@ final class CoordinatorMetaRuntimeTlsTest {
 
     @Test
     void productionRegistrarRejectsMissingSourceGenerationBeforeAnyUpload() throws Exception {
-        requireInvalidParentRejectedBeforeUpload(0, true, "Invalid accepted source snapshot");
+        requireInvalidParentRejectedBeforeUpload(0, true, "V2", "Invalid accepted source snapshot");
     }
 
     @Test
     void productionRegistrarRejectsMismatchedManifestBeforeAnyUpload() throws Exception {
-        requireInvalidParentRejectedBeforeUpload(1, false, "manifest path differs");
+        requireInvalidParentRejectedBeforeUpload(1, false, "V2", "manifest path differs");
     }
 
-    private void requireInvalidParentRejectedBeforeUpload(long generation, boolean matchingManifest, String reason)
-            throws Exception {
+    @Test
+    void productionRegistrarRejectsV1NamingBeforeAnyUpload() throws Exception {
+        requireInvalidParentRejectedBeforeUpload(1, true, "V1", "requires V2 naming");
+    }
+
+    private void requireInvalidParentRejectedBeforeUpload(long generation, boolean matchingManifest,
+            String namingScheme, String reason) throws Exception {
         try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
             fixture.runtime.start(18080);
-            var harness = new OriginalTaskHarness(fixture.runtime, 1, generation, matchingManifest);
+            var harness = new OriginalTaskHarness(fixture.runtime, 1, generation, matchingManifest, namingScheme);
             var emitter = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
                     harness.location, harness.accessor, harness.tasks, harness.writes, id -> null);
             assertThatThrownBy(() -> emitter.emit(harness.request, harness.worker))
@@ -979,11 +984,11 @@ final class CoordinatorMetaRuntimeTlsTest {
         final SubmitTaskRequest request;
 
         private OriginalTaskHarness(CoordinatorMetaRuntime runtime, int partitionCount) throws Exception {
-            this(runtime, partitionCount, 1, true);
+            this(runtime, partitionCount, 1, true, "V2");
         }
 
         private OriginalTaskHarness(CoordinatorMetaRuntime runtime, int partitionCount, long generation,
-                boolean matchingManifest) throws Exception {
+                boolean matchingManifest, String namingScheme) throws Exception {
             var table = new QualifiedTableName("catalog", "db", "records");
             var schema = ProtocolChecksums.sha256(new byte[]{1});
             var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("catalog")
@@ -999,7 +1004,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             String membershipId = "11".repeat(32);
             var snapshot = AcceptedSourceSnapshotRef.newBuilder().setCatalog(catalog)
                     .setTableId("records-id").setTableGeneration(generation).setAcceptedOriginCatalogRevision(1)
-                    .setMembershipId(membershipId).setNamingScheme("V2").setSizeBytes(payload.size())
+                    .setMembershipId(membershipId).setNamingScheme(namingScheme).setSizeBytes(payload.size())
                     .setManifestRelativePath("_pangrova/prepared/"
                             + (matchingManifest ? membershipId : "22".repeat(32)) + ".manifest")
                     .setManifestSha256(ProtocolChecksums.sha256(payload))
