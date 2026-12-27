@@ -34,6 +34,7 @@ pub enum Kind {
     GroupBootstrapMarker = 68,
     RootEmergencyReceipt = 57,
     ExecutionExpiryIndex = 69,
+    ExecutionQuerySlot = 79,
     QueryJournalAcceptance = 75,
     QueryJournalIdempotency = 76,
     QueryJournalReceipt = 77,

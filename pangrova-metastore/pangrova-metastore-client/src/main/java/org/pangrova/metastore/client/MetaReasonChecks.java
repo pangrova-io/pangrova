@@ -3,6 +3,7 @@ package org.pangrova.metastore.client;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipMutationRequest;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipOutcome;
 import org.pangrova.protocol.meta.v1.CurrentAnchorUnavailable;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerRejected;
 import org.pangrova.protocol.meta.v1.RootRecoveryUnavailable;
 import org.pangrova.protocol.meta.v1.RootRecoveryUnavailableReason;
@@ -29,10 +30,17 @@ final class MetaReasonChecks {
         };
     }
 
-    static ExecutionOwnerRejected.Reason executionOwnerRejection(ExecutionOwnerRejected value, String message) {
+    static ExecutionOwnerRejected.Reason executionOwnerRejection(ExecutionOwnerRejected value,
+            ExecutionOwnerMutationRequest original, String message) {
         return switch (value.getReason()) {
             case PERMISSION_DENIED, STALE_ROUTE, CLOCK_REGRESSION, CONFLICT, PROTECTED, CAPACITY ->
                 value.getReason();
+            case TENANT_CAPACITY -> {
+                if (!original.getAcquireFresh().hasTenantPermit()) {
+                    throw new IllegalArgumentException("Tenant capacity rejection without a tenant permit");
+                }
+                yield value.getReason();
+            }
             case REASON_UNSPECIFIED, UNRECOGNIZED -> throw new IllegalArgumentException(message);
         };
     }

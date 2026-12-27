@@ -142,6 +142,7 @@ fn managed_iceberg_bootstrap_matches_java_signed_roster() {
                 active: true,
                 allowed_catalogs: vec![],
                 allowed_schemas: vec![],
+                max_concurrent_queries: 32,
             })),
             SourceBootstrapCell::Session(SqlSessionCell::TenantRoster(
                 SqlTenantRoster::empty("tenant-a").unwrap(),
@@ -155,10 +156,10 @@ fn managed_iceberg_bootstrap_matches_java_signed_roster() {
         roster.observe(&key[9..], &raw).unwrap();
     }
     let (digest, count, bytes) = roster.finish();
-    assert_eq!((count, bytes), (9, 2168));
+    assert_eq!((count, bytes), (9, 2172));
     assert_eq!(
         hex(&digest),
-        "c8d2b12859c7a2bbf4fef321af2483732cd2f9c1c1d3b572d2a81922401b680f"
+        "8383522fbef8dac9bf565745350a85b32e17bee92f73799dece0b5dde3c2fb86"
     );
 }
 

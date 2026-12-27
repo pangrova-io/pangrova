@@ -296,6 +296,7 @@ impl RegistryProvisionPolicy {
                     || b.task_windows != 0
                     || b.task_window_slots != 0
                     || b.task_window_credits != 0
+                    || b.released_task_records != 0
                     || b.max_journal_event_bytes != journal_provider.maximum_event_bytes
                 {
                     return Err(CodecError::Inconsistent);

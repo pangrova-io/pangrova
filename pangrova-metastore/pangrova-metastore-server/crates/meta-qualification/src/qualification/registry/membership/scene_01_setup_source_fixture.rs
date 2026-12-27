@@ -553,6 +553,7 @@
             active: true,
             allowed_catalogs: vec![],
             allowed_schemas: vec![],
+            max_concurrent_queries: 32,
         })),
         SourceBootstrapCell::Acl(AclCell::Membership(TenantMembership {
             tenant: "tenant-a".into(),

@@ -676,7 +676,13 @@ For queries returning large result sets, the REST API returns a `result_endpoint
 The Java SDK uses `beginQuery(sql, sessionProperties)` for a query execution
 handle. The submit receipt contains `owner_endpoint` with `coordinator_id`,
 `incarnation`, `host`, and the bound HTTP `port`. An idempotent replay returns
-the original receipt and owner. The SDK sends status and cancellation to that
+the original receipt and owner. For a selected Meta SQL session, the
+Coordinator can return an owner address only while the original process
+can prove its current registration. A different process returns an
+unavailable result. Retain the original key and query ID. A new key
+would request a different execution.
+
+The SDK sends status and cancellation to that
 origin when it matches an endpoint configured for the client. It uses the
 configured HTTP scheme for the match. When the Coordinator cluster enables
 query peer routing, the receipt also contains `owner_endpoint.route_ticket`.

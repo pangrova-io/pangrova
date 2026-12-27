@@ -429,6 +429,7 @@ pub struct ExecutionOwnership {
     pub applied: PersistedLogId,
     pub observed: InstantValue,
     pub anchor: Option<AnchorState>,
+    pub retirement_ready: bool,
 }
 pub(crate) async fn read_ownership(
     root: &ActualRaft,
@@ -485,7 +486,18 @@ pub(crate) async fn read_ownership(
             } else {
                 None
             };
+            let retirement_ready = match &anchor {
+                Some(anchor) => meta_state_machine::retirement_ready(
+                    view,
+                    selected.generation,
+                    applied,
+                    anchor,
+                    observed,
+                )?,
+                None => false,
+            };
             Ok(Ok(ExecutionOwnership {
+                retirement_ready,
                 applied,
                 observed,
                 anchor,

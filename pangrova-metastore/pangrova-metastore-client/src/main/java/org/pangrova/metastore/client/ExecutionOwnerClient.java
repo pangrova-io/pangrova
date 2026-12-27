@@ -89,15 +89,24 @@ public final class ExecutionOwnerClient {
                     var observation = response.getObservation();
                     require(observation.getRoute().equals(request.getRoute())
                             && observation.getExecutionId().equals(executionId)
-                            && observation.hasApplied(), "Wrong persisted ownership observation");
+                            && observation.hasApplied() && observation.hasRetirementReady(),
+                            "Wrong persisted ownership observation");
+                    require(!observation.getRetirementReady()
+                            || observation.hasOwner() && !observation.getOwner().getRetired(),
+                            "Retirement readiness without an unretired owner");
                     requireApplied(observation.getApplied());
                     Instant observed = requireObserved(observation.getObservedAt(), request.getAbsoluteDeadline());
                     switch (observation.getValueCase()) {
                         case OWNER -> {
-                            requirePersisted(observation.getOwner(), executionId);
-                            require(!MetaWireCodec.decodeInstant(
-                                    observation.getOwner().getAnchor().getAcquiredAt()).isAfter(observed),
+                            var persisted = observation.getOwner();
+                            requirePersisted(persisted, executionId);
+                            var anchor = persisted.getAnchor();
+                            require(!MetaWireCodec.decodeInstant(anchor.getAcquiredAt()).isAfter(observed),
                                     "Ownership acquired after exact observed cut");
+                            boolean live = MetaWireCodec.decodeInstant(anchor.getExpiresAt()).isAfter(observed);
+                            require(!persisted.getRetired() || !live, "Retired ownership still live at observed cut");
+                            require(!observation.getRetirementReady() || live,
+                                    "Expired owner marked ready at observed cut");
                         }
                         case MISSING -> { }
                         default -> throw new IllegalArgumentException("Missing exact ownership status");
@@ -143,7 +152,7 @@ public final class ExecutionOwnerClient {
         return unary(MUTATE, original, absolute, response -> {
             switch (response.getResultCase()) {
                 case RECEIPT -> requireReceipt(original, response.getReceipt());
-                case REJECTED -> MetaReasonChecks.executionOwnerRejection(response.getRejected(),
+                case REJECTED -> MetaReasonChecks.executionOwnerRejection(response.getRejected(), original,
                         "Unknown execution rejection");
                 case UNAVAILABLE -> requireUnavailable(response.getUnavailable());
                 default -> throw new IllegalArgumentException("Missing execution mutation result");
@@ -213,6 +222,7 @@ public final class ExecutionOwnerClient {
         var persisted = receipt.getAnchor();
         var anchor = persisted.getAnchor();
         requirePersisted(persisted, original.getExecutionId());
+        require(persisted.getRetired() == original.hasRetireOwner(), "Inconsistent execution retirement receipt");
         requireOwn(anchor);
         var acquired = MetaWireCodec.decodeInstant(anchor.getAcquiredAt());
         var expires = MetaWireCodec.decodeInstant(anchor.getExpiresAt());
@@ -227,13 +237,14 @@ public final class ExecutionOwnerClient {
                         && expires.equals(acquired.plusMillis(original.getReplaceExpired().getLeaseMillis())),
                         "Different exact replacement receipt");
             }
-            case YIELD_OWNER -> {
-                var old = original.getYieldOwner().getExpected();
+            case YIELD_OWNER, RETIRE_OWNER -> {
+                var old = original.hasRetireOwner()
+                        ? original.getRetireOwner().getExpected() : original.getYieldOwner().getExpected();
                 require(old.getVersion() < Long.MAX_VALUE && persisted.getVersion() == old.getVersion() + 1
                         && anchor.getFencingToken() == old.getFencingToken()
                         && anchor.getOwnerId().equals(old.getOwnerId())
                         && anchor.getOwnerIncarnation().equals(old.getOwnerIncarnation())
-                        && !expires.isAfter(Instant.now()), "Different exact yielded owner");
+                        && !expires.isAfter(Instant.now()), "Different exact released owner");
             }
             default -> throw new IllegalArgumentException("Unexpected individual execution action");
         }
@@ -267,6 +278,7 @@ public final class ExecutionOwnerClient {
 
     private static void requirePersisted(PersistedExecutionOwnership value, String executionId) {
         require(value.hasAnchor() && value.hasVersion() && value.getVersion() > 0 && value.hasRecoveryDrainState()
+                && value.hasRetired() && (!value.getRetired() || value.getVersion() > 1)
                 && value.getRecoveryDrainState() >= 0 && value.getRecoveryDrainState() <= 2,
                 "Missing exact persisted ownership fields");
         requireAnchor(value.getAnchor(), executionId);

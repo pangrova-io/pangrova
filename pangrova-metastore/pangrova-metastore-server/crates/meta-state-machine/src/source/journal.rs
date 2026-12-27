@@ -197,8 +197,10 @@ fn select_journal_command(
         else {
             return Ok(None);
         };
-        if matches!(cmd.intent, QueryJournalIntent::Reserve(_))
-            && current.anchor.recovery_drain_state != 0
+        if current.anchor.retired
+            || current.anchor.query_tenant.as_deref() != Some(subject.tenant.as_str())
+            || (matches!(cmd.intent, QueryJournalIntent::Reserve(_))
+                && current.anchor.recovery_drain_state != 0)
         {
             return Ok(None);
         }
@@ -1582,4 +1584,33 @@ impl PinnedJournalAcceptance<'_, '_> {
             canonical_body,
         }))
     }
+}
+
+/// A request that never reserved a journal event has no pending work here.
+/// An existing reservation holds the charge through the terminal commit.
+pub(crate) fn permits_retirement(
+    view: &ReadView<'_>,
+    generation: u64,
+    applied: PersistedLogId,
+    query: &str,
+    max_event_bytes: u64,
+    batch: Option<&mut AtomicBatch>,
+) -> io::Result<bool> {
+    let key = journal::query_acceptance_key(generation, query).map_err(err)?;
+    let raw = view.read(Family::State, &key).map_err(err)?;
+    if let Some(batch) = batch {
+        batch
+            .compare(Family::State, &key, raw.as_deref())
+            .map_err(err)?;
+    }
+    let Some(bytes) = raw else {
+        return Ok(true);
+    };
+    let (revision, record) = QueryJournalRecord::decode(&bytes, max_event_bytes).map_err(err)?;
+    prior(revision, applied.index)?;
+    record.require_at(applied).map_err(err)?;
+    if record.query_id() != query {
+        return Err(err("execution retirement journal identity mismatch"));
+    }
+    Ok(record.terminal())
 }

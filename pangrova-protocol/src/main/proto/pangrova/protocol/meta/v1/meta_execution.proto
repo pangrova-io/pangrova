@@ -104,7 +104,19 @@ message ExecutionExpectedOwner {
   optional int64 version = 4;
 }
 
-message ExecutionAcquireFresh { optional int64 lease_millis = 1; }
+// The limit is a ceiling from the resolved tenant, checked against the selected policy.
+message ExecutionTenantPermit {
+  string tenant_id = 1;
+  optional uint32 max_concurrent_queries = 2;
+}
+
+message ExecutionAcquireFresh {
+  optional int64 lease_millis = 1;
+  ExecutionTenantPermit tenant_permit = 2;
+}
+
+// Retirement requires the exact current grant and completed physical work.
+message ExecutionRetireOwner { ExecutionExpectedOwner expected = 1; }
 
 message ExecutionReplaceExpired { ExecutionExpectedOwner expected = 1; optional int64 lease_millis = 2; }
 
@@ -130,6 +142,7 @@ message ExecutionOwnerMutationRequest {
     ExecutionRenewOwned renew_owned = 10;
     ExecutionYieldOwned yield_owned = 11;
     ExecutionClaimExpired claim_expired = 12;
+    ExecutionRetireOwner retire_owner = 13;
   }
 }
 
@@ -165,6 +178,7 @@ message ExecutionOwnerRejected {
     CONFLICT = 4;
     PROTECTED = 5;
     CAPACITY = 6;
+    TENANT_CAPACITY = 7;
   }
   Reason reason = 1;
 }
@@ -207,6 +221,7 @@ message PersistedExecutionOwnership {
   CurrentExecutionAnchor anchor = 1;
   optional int64 version = 2;
   optional uint32 recovery_drain_state = 3;
+  optional bool retired = 4;
 }
 
 message ExecutionOwnershipObservation {
@@ -218,6 +233,8 @@ message ExecutionOwnershipObservation {
     PersistedExecutionOwnership owner = 5;
     CurrentAnchorAbsent missing = 6;
   }
+  // Advisory at the pinned revision. Retire rechecks all proofs atomically.
+  optional bool retirement_ready = 7;
 }
 
 message ReadExecutionOwnershipResponse {

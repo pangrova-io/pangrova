@@ -2,7 +2,7 @@
 use crate::codec::MetaConfig;
 use crate::replica::{
     execution::tests,
-    execution::tests::{qualify_execution_domain, QualifiedExecutionFixture},
+    execution::tests::QualifiedExecutionFixture,
     physical_identity,
     root::recovery::tests::{self as root, QualifiedRootFixture},
     ApplyLimits, RaftReplica, SnapshotRuntimeLimits,
@@ -37,6 +37,7 @@ use std::{
     },
 };
 use tokio::sync::Semaphore;
+mod tenant;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 const FEATURES: u64 = 1
     | 4
@@ -139,6 +140,20 @@ impl Fixture {
         }
     }
     async fn qualified(&self) -> (GroupDb, RaftReplica, QualifiedExecutionFixture) {
+        self.qualified_with_receipts(32).await
+    }
+    async fn qualified_with_receipts(
+        &self,
+        count: u64,
+    ) -> (GroupDb, RaftReplica, QualifiedExecutionFixture) {
+        self.qualified_source(count, tests::SourceFixture::Standard)
+            .await
+    }
+    async fn qualified_source(
+        &self,
+        count: u64,
+        source: tests::SourceFixture,
+    ) -> (GroupDb, RaftReplica, QualifiedExecutionFixture) {
         let (db, mut sm) = RaftReplica::create_new(
             &self.dir,
             &self.placement,
@@ -161,15 +176,19 @@ impl Fixture {
             self.snapshot,
         )
         .await;
-        let execution = qualify_execution_domain(
+        let execution = tests::qualify_execution_domain_fixture(
             &db,
             &mut sm,
             &self.placement,
+            &mut [],
+            &mut Vec::new(),
             initial,
             self.entry.membership,
             self.snapshot,
             self.apply,
             &self.crypto,
+            count,
+            source,
         )
         .await;
         (db, sm, execution)
@@ -822,6 +841,134 @@ async fn issue_dispatch_out_of_order_completion_duplicate_conflict_frontier_and_
         (0, 0, 0)
     );
     assert!(budget.bytes > 0);
+    assert_eq!(budget.released_task_records, 5);
+    assert!(tenant::ready(&db, &execution, "execution-a", 20));
+}
+
+#[tokio::test]
+async fn retained_rows_and_unmaterialized_slots_share_the_committed_record_limit() {
+    let fixture = Fixture::new();
+    let (db, sm, mut f) = fixture.qualified_with_receipts(160).await;
+    let owner = owner_fence(&acquire(&mut f, &db, &sm, "row-limit").await);
+    // The policy reserves 116 rows. Five are held by the execution and its
+    // protection. Each cancelled window retains one root and one actual slot.
+    assert_eq!(budget_from_db(&db).future_records().unwrap(), 116);
+    for index in 0..49 {
+        let window = format!("window-{index}");
+        let slots = match index {
+            47 => 15,
+            48 => 14,
+            _ => 1,
+        };
+        let id = open_window(
+            &mut f,
+            &db,
+            &sm,
+            &owner,
+            "row-limit",
+            &window,
+            1,
+            slots,
+            1,
+            50,
+            5,
+        )
+        .await;
+        if index == 47 {
+            // 5 + 94 retained + 16 reserved = 115. There is active quota
+            // for one more root and slot, but only one physical row left.
+            let budget = budget_from_db(&db);
+            assert_eq!((budget.task_windows, budget.task_window_slots), (1, 15));
+            let extra = task_identity("row-limit", "overflow");
+            let action = open_action(&f, &owner, 1, 1, 1, 50);
+            let denied = submit(&mut f, &db, &sm, b"overflow", extra.clone(), action, 5, 100).await;
+            assert_eq!(rejected(denied), TaskWindowRejection::Capacity);
+            assert_eq!(budget_from_db(&db), budget);
+            let key = task_window_root_key(generation(&db), &extra).unwrap();
+            assert!(db.read(Family::State, &key).unwrap().is_none());
+            sm.qualification_records().await.unwrap();
+        } else if index == 48 {
+            // Window 47 returned its 14 unused reservations. We are now at
+            // 5 + 96 + 15 = 116. A new owner cannot take the final slot.
+            let budget = budget_from_db(&db);
+            assert_eq!(budget.released_task_records, 96);
+            let denied = f
+                .operation(
+                    &db,
+                    &sm,
+                    b"new-owner",
+                    "other-execution",
+                    ExecutionAction::AcquireFresh {
+                        lease_millis: 50_000,
+                    },
+                    5,
+                    100,
+                )
+                .await;
+            assert!(
+                matches!(
+                    denied,
+                    TypedResponse::ExecutionOwnerRejected {
+                        reason: owner::ExecutionOwnerRejection::Capacity,
+                        ..
+                    }
+                ),
+                "{denied:?}"
+            );
+            assert_eq!(budget_from_db(&db), budget);
+        }
+        let attempt = [index + 1; 16];
+        let reserve = reserve_action(
+            &owner,
+            0,
+            TaskWindowSinkContract::ExternalWrites,
+            attempt,
+            1,
+        );
+        receipt(
+            submit(
+                &mut f,
+                &db,
+                &sm,
+                format!("reserve-{index}").as_bytes(),
+                id.clone(),
+                reserve,
+                5,
+                100,
+            )
+            .await,
+        );
+        let cancel = TaskWindowAction::Cancel {
+            owner_fence: owner.clone(),
+            slot_index: 0,
+            attempt_number: 1,
+            attempt_id: attempt,
+            request_checksum: [0; 32],
+            cancel_window: true,
+            proven_drain: false,
+            drain_proof_sha256: None,
+        };
+        let closed = receipt(
+            submit(
+                &mut f,
+                &db,
+                &sm,
+                format!("cancel-{index}").as_bytes(),
+                id,
+                cancel,
+                5,
+                100,
+            )
+            .await,
+        );
+        assert!(closed.released);
+        assert_eq!(
+            budget_from_db(&db).released_task_records,
+            2 * u64::from(index + 1)
+        );
+    }
+    assert!(root_from_db(&db, &task_identity("row-limit", "window-0")).released);
+    sm.qualification_records().await.unwrap();
 }
 
 #[tokio::test]
@@ -929,6 +1076,7 @@ async fn no_release_before_drain_cancel_binding_and_cancel_window() {
     assert!(!draining.released);
     assert_eq!(draining.credits_used, 1);
     assert_eq!(budget_from_db(&db).task_window_credits, 2);
+    assert_eq!(budget_from_db(&db).released_task_records, 0);
     // Only a later proven-drain settlement releases the held envelope.
     let settled = submit(
         &mut execution,
@@ -953,6 +1101,7 @@ async fn no_release_before_drain_cancel_binding_and_cancel_window() {
     let settled = receipt(settled);
     assert!(settled.released);
     assert_eq!(budget_from_db(&db).task_window_credits, 0);
+    assert_eq!(budget_from_db(&db).released_task_records, 2);
     // Releasing quota retains the window's root and terminal slot. Compare
     // their original bytes against both the released-only and mixed snapshots.
     let g = generation(&db);
@@ -1097,6 +1246,37 @@ async fn no_release_before_drain_cancel_binding_and_cancel_window() {
     assert_eq!(cancelled.state, TaskWindowState::Cancelled);
     assert!(cancelled.released);
     assert_eq!(budget_from_db(&db).task_windows, 0);
+    assert_eq!(budget_from_db(&db).released_task_records, 4);
+
+    // Both forged budgets are individually valid. Only the snapshot's
+    // selected roots and exact slot ranges prove the true retained count.
+    let rows = sm.qualification_records().await.unwrap();
+    let key = owner::budget_key(g).unwrap();
+    let original = db.read(Family::State, &key).unwrap().unwrap();
+    let (revision, budget) = ExecutionOwnerBudget::decode(&original).unwrap();
+    let replace = |value: &[u8]| {
+        let mut batch = meta_storage::AtomicBatch::new(fixture.batch);
+        batch.put(Family::State, &key, value).unwrap();
+        assert_eq!(
+            db.commit(batch).unwrap(),
+            meta_storage::CommitOutcome::Applied
+        );
+    };
+    for released_task_records in [2, 6] {
+        let wrong = ExecutionOwnerBudget {
+            released_task_records,
+            ..budget
+        };
+        replace(&wrong.encode(revision).unwrap());
+        assert!(sm
+            .qualification_records()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("released task row count differs from committed budget"));
+    }
+    replace(&original);
+    assert_eq!(sm.qualification_records().await.unwrap(), rows);
 }
 
 #[tokio::test]

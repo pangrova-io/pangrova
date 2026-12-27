@@ -203,6 +203,8 @@ pub struct AnchorState {
     pub anchor: AnchorReceipt,
     pub version: i64,
     pub recovery_drain_state: u8,
+    pub retired: bool,
+    pub query_tenant: Option<String>,
     pub coordinator_work_token: Option<i64>,
     pub coordinator_work_identity: Option<(String, String)>,
     pub coordinator_work_exited: bool,
@@ -214,6 +216,9 @@ impl AnchorState {
         append_anchor(&self.anchor, &mut p)?;
         if self.version <= 0
             || self.recovery_drain_state > 2
+            || (self.retired
+                && self.coordinator_work_token.is_some()
+                && !self.coordinator_work_exited)
             || self
                 .coordinator_work_token
                 .is_some_and(|t| t <= 0 || t > self.anchor.fencing_token)
@@ -224,6 +229,14 @@ impl AnchorState {
         }
         p.extend(self.version.to_be_bytes());
         p.push(self.recovery_drain_state);
+        p.push(u8::from(self.retired));
+        if let Some(tenant) = &self.query_tenant {
+            crate::execution::tenant::validate_id(tenant)?;
+            p.push(1);
+            framed(&mut p, tenant.as_bytes())?;
+        } else {
+            p.push(0);
+        }
         match self.coordinator_work_token {
             None => p.push(0),
             Some(t) => {
@@ -278,6 +291,12 @@ impl AnchorState {
             anchor: read_anchor(&mut c)?,
             version: c.u64()? as i64,
             recovery_drain_state: c.u8()?,
+            retired: flag(&mut c)?,
+            query_tenant: if flag(&mut c)? {
+                Some(crate::execution::tenant::read_id(&mut c)?)
+            } else {
+                None
+            },
             coordinator_work_token: if flag(&mut c)? {
                 Some(c.u64()? as i64)
             } else {
@@ -1703,7 +1722,7 @@ pub fn validate_relative_record(
             value,
         });
     }
-    if matches!(k.first(), Some(45..=49 | 53)) {
+    if matches!(k.first(), Some(45..=49 | 53..=54)) {
         let record = crate::execution::owner::validate_relative_record(auxiliary, k, value)?;
         let scope_id = record.scope_id.clone();
         let revision = record.revision;
@@ -2105,6 +2124,8 @@ mod tests {
             },
             version: 3,
             recovery_drain_state: 2,
+            retired: false,
+            query_tenant: None,
             coordinator_work_token: Some(4),
             coordinator_work_identity: Some(("domain".into(), "incarnation".into())),
             coordinator_work_exited: true,
@@ -2128,6 +2149,7 @@ mod tests {
             task_windows: 0,
             task_window_slots: 0,
             task_window_credits: 0,
+            released_task_records: 0,
             max_anchors: 2,
             max_protections: 2,
             max_windows: 2,
@@ -2146,6 +2168,14 @@ mod tests {
             journal_reserved_bytes: 0,
         };
         let raw = b.encode(3).unwrap();
+        // A zero retained count still occupies its canonical word. A shorter
+        // payload with a valid checksum cannot omit the durable counter.
+        let kind = crate::storage::Kind::ExecutionOwnerBudget;
+        let features = EXECUTION_OWNER_FEATURE | crate::journal::acceptance::FEATURE_QUERY_JOURNAL;
+        let (_, _, payload) = crate::storage::decode(kind, &raw, features, 184).unwrap();
+        assert_eq!(payload.len(), 184);
+        let short = crate::storage::encode(kind, 3, features, &payload[..176], 176).unwrap();
+        assert!(ExecutionOwnerBudget::decode(&short).is_err());
         let key = budget_key(1).unwrap();
         let value = validate_relative_record(false, &key[9..], &raw, 32768, 8).unwrap();
         assert_eq!(

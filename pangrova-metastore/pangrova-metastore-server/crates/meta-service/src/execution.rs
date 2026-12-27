@@ -289,6 +289,7 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
                     anchor: Some(codec::anchor(a.anchor)),
                     version: Some(a.version),
                     recovery_drain_state: Some(a.recovery_drain_state.into()),
+                    retired: Some(a.retired),
                 }),
             };
             let observation = wire::ExecutionOwnershipObservation {
@@ -296,6 +297,7 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
                 execution_id,
                 applied: Some(wire_log(v.applied)),
                 observed_at: Some(wire_time(v.observed)),
+                retirement_ready: Some(v.retirement_ready),
                 value: Some(value),
             };
             publication.check(self.clock.as_ref())?;

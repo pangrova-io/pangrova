@@ -89,7 +89,9 @@ pub(crate) fn stage(
                 ExecutionOwnerRejection::ClockRegression => TaskWindowRejection::ClockRegression,
                 ExecutionOwnerRejection::Conflict => TaskWindowRejection::Conflict,
                 ExecutionOwnerRejection::Protected => TaskWindowRejection::DrainUnproven,
-                ExecutionOwnerRejection::Capacity => TaskWindowRejection::Capacity,
+                ExecutionOwnerRejection::Capacity | ExecutionOwnerRejection::TenantCapacity => {
+                    TaskWindowRejection::Capacity
+                }
             }))
         }
     };
@@ -187,6 +189,7 @@ pub(crate) fn stage(
             prepared.windows_delta,
             prepared.slots_delta,
             prepared.credits_delta,
+            prepared.root_new.slots_reserved,
         )
         .map_err(err)?
     else {

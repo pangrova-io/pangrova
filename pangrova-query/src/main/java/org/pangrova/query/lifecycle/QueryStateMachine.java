@@ -312,6 +312,39 @@ public class QueryStateMachine {
     private final List<QueryStateChangeListener> listeners = new CopyOnWriteArrayList<>();
     private volatile Runnable beforeTerminalTransition = () -> { };
     private volatile java.util.function.Supplier<QueryOperation> transitionOperations;
+    private volatile java.util.function.Consumer<QueryStateEvent> sessionTerminal;
+
+    /** Bind the authority that already committed this session admission. The
+     * terminal event and execution release must use that same authority. */
+    public synchronized void bindSessionJournal(QueryStateEvent accepted,
+            java.util.function.Consumer<QueryStateEvent> terminal) {
+        java.util.Objects.requireNonNull(terminal, "terminal");
+        if (journalGrant == null || !journalGrant.executionId().equals(accepted.queryId())
+                || !QueryState.QUEUED.name().equals(accepted.state()) || accepted.acceptance() == null
+                || !accepted.queryId().equals(accepted.acceptance().receipt().queryId())
+                || admissionJournalFact != null || terminalJournalFact != null || hasJournalOwnership()) {
+            throw new IllegalStateException("Session journal requires a new admission on the exact grant");
+        }
+        admissionJournalFact = accepted;
+        sessionTerminal = terminal;
+        retainJournalOwnership();
+    }
+
+    public boolean hasSessionJournal() {
+        return sessionTerminal != null;
+    }
+
+    /** The original terminal event is frozen before invoking external IO. */
+    public void commitSessionTerminal(QueryStateEvent terminal) {
+        var writer = sessionTerminal;
+        if (writer == null || terminal == null || terminalJournalFact != terminal
+                || !admissionJournalFact.queryId().equals(terminal.queryId())
+                || !isTerminal() || !getState().name().equals(terminal.state())) {
+            throw new IllegalStateException("Terminal event does not belong to the accepted session query");
+        }
+        writer.accept(terminal);
+    }
+
     private volatile QueryStateEvent admissionJournalFact;
     private volatile QueryStateEvent terminalJournalFact;
     private final CompletableFuture<Boolean> ownershipReady;

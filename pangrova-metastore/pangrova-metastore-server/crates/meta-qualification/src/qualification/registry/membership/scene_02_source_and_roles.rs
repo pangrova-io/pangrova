@@ -361,6 +361,7 @@
         task_windows: 0,
         task_window_slots: 0,
         task_window_credits: 0,
+        released_task_records: 0,
     };
     let journal_policy = QueryJournalProviderPolicy {
         provider: ObjectProvider::S3,

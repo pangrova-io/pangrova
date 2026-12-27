@@ -1186,9 +1186,13 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
         readerPinLifecycle.ifPresent(lifecycle -> lifecycle.release(context.queryId()));
         var state = context.state();
         var grant = state.journalGrant();
-        var retireJournal = grant != null && state.hasJournalOwnership() ? durableRetirement
-                : Optional.<Predicate<ExecutionAnchor>>empty();
-        if (retireJournal.isEmpty()) journalLifecycle.purgeLocal(context.queryId(), state);
+        // A session journal is retired by the execution authority itself. The
+        // separate durable journal predicate is only for admissions it owns.
+        var retireJournal = grant != null && state.hasJournalOwnership() && !state.hasSessionJournal()
+                ? durableRetirement : Optional.<Predicate<ExecutionAnchor>>empty();
+        if (retireJournal.isEmpty() && !state.hasSessionJournal()) {
+            journalLifecycle.purgeLocal(context.queryId(), state);
+        }
         state.releaseAdmission();
         admission.releaseThrottle(context.queryId());
         boolean retired = releaseQueryOwnership(context.queryId(), grant, retireJournal);

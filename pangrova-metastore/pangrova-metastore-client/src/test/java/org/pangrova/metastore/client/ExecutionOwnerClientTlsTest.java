@@ -28,6 +28,7 @@ import org.pangrova.protocol.meta.v1.ExecutionOwnerMissing;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationReceipt;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationResponse;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerRejected;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerServiceGrpc;
 import org.pangrova.protocol.meta.v1.ExecutionOwnershipObservation;
 import org.pangrova.protocol.meta.v1.ExecutionRenewedOwned;
@@ -38,6 +39,8 @@ import org.pangrova.protocol.meta.v1.ExecutionYieldedOwned;
 import org.pangrova.protocol.meta.v1.ExecutionClaimExpired;
 import org.pangrova.protocol.meta.v1.ExecutionClaimedExpired;
 import org.pangrova.protocol.meta.v1.ExecutionReplaceExpired;
+import org.pangrova.protocol.meta.v1.ExecutionRetireOwner;
+import org.pangrova.protocol.meta.v1.ExecutionTenantPermit;
 import org.pangrova.protocol.meta.v1.ExecutionYieldOwner;
 import org.pangrova.protocol.meta.v1.PersistedExecutionOwnership;
 import org.pangrova.protocol.meta.v1.RaftLogId;
@@ -54,6 +57,7 @@ import java.security.cert.CertificateFactory;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -102,6 +106,39 @@ final class ExecutionOwnerClientTlsTest {
         assertThrows(IllegalArgumentException.class, () -> ExecutionOwnerIntentCodec.digest(request.clone()
                 .clearExecutionId().setClaimExpired(
                         ExecutionClaimExpired.newBuilder().setLeaseMillis(5000).setMaxBatch(0)).build()));
+    }
+
+    @Test
+    void tenantAndRetirementIntentVectorsBindUtf8AndExpectedOwner() {
+        var request = action("execution").toBuilder().setOwner(OWNER)
+                .setAbsoluteDeadline(at(Instant.ofEpochSecond(30)));
+        var permit = ExecutionTenantPermit.newBuilder().setTenantId("租户a").setMaxConcurrentQueries(3);
+        var acquire = request.getAcquireFresh().toBuilder().setTenantPermit(permit);
+        assertDigest("8dda656223336918e837868c5c33120f81046eb513ee9052acc697b92e7b87d6",
+                request.clone().setAcquireFresh(acquire).build());
+        assertDigest("d83a6aab4cde8b703e52d0c7e337efbf9e2bb8770868063b9b7313f7251d02fe",
+                request.clone().setRetireOwner(retire()).build());
+        assertThrows(IllegalArgumentException.class, () -> ExecutionOwnerIntentCodec.digest(request.clone()
+                .setRetireOwner(ExecutionRetireOwner.getDefaultInstance()).build()));
+        for (String id : List.of("", " tenant", "tenant\u00a0", "\u2007tenant", "tenant\u202f",
+                "x\ny", "x" + Character.MIN_HIGH_SURROGATE,
+                "x".repeat(129), "租".repeat(43))) {
+            assertThrows(IllegalArgumentException.class, () -> ExecutionOwnerIntentCodec.digest(request.clone()
+                    .setAcquireFresh(acquire.clone().setTenantPermit(permit.clone().setTenantId(id))).build()));
+        }
+        for (var invalid : List.of(permit.clone().clearMaxConcurrentQueries(),
+                permit.clone().setMaxConcurrentQueries(0), permit.clone().setMaxConcurrentQueries(Integer.MIN_VALUE))) {
+            assertThrows(IllegalArgumentException.class, () -> ExecutionOwnerIntentCodec.digest(request.clone()
+                    .setAcquireFresh(acquire.clone().setTenantPermit(invalid)).build()));
+        }
+        permit.setTenantId("租".repeat(42) + "xx").setMaxConcurrentQueries(Integer.MAX_VALUE);
+        assertEquals(32, ExecutionOwnerIntentCodec.digest(
+                request.setAcquireFresh(acquire.setTenantPermit(permit)).build()).size());
+    }
+
+    private static ExecutionRetireOwner retire() {
+        return ExecutionRetireOwner.newBuilder().setExpected(ExecutionExpectedOwner.newBuilder()
+                .setOwnerId("coordinator").setOwnerIncarnation("one").setFencingToken(7).setVersion(3)).build();
     }
 
     @Test
@@ -167,6 +204,45 @@ final class ExecutionOwnerClientTlsTest {
             assertTrue(bad.unresolved());
             assertThrows(IllegalStateException.class, () -> fixture.client.executionOwner(
                     ROUTE, OWNER.toBuilder().setToken(2).build(), 8));
+        }
+    }
+
+    @Test
+    void actualTlsRetirementRequiresExplicitConsistentPersistence() throws Exception {
+        try (var fixture = new Fixture()) {
+            var client = fixture.client.executionOwner(ROUTE, OWNER, 8);
+            for (int mode : List.of(4, 5, 6, 7)) {
+                fixture.service.readMode = mode;
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> client.read("execution", deadline())).getStatus().getCode());
+            }
+            fixture.service.readMode = 1;
+            fixture.service.fault = Fault.OMIT_RETIRED;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.read("execution", deadline())).getStatus().getCode());
+            var absent = client.begin(action("absent"), deadline());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    absent::submit).getStatus().getCode());
+            assertTrue(absent.unresolved());
+            fixture.service.fault = Fault.RETIRED_LIVE;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.read("execution", deadline())).getStatus().getCode());
+            fixture.service.fault = Fault.INVERT_RETIRED;
+            var falseRetirement = client.begin(action("retire").toBuilder().setRetireOwner(retire()).build(),
+                    deadline());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    falseRetirement::submit).getStatus().getCode());
+            assertTrue(falseRetirement.unresolved());
+            var falseYield = client.begin(action("yield").toBuilder().setYieldOwner(ExecutionYieldOwner.newBuilder()
+                    .setExpected(retire().getExpected())).build(), deadline());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    falseYield::submit).getStatus().getCode());
+            assertTrue(falseYield.unresolved());
+            fixture.service.fault = Fault.TENANT_DENIAL;
+            var unrelated = client.begin(action("ordinary"), deadline());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    unrelated::submit).getStatus().getCode());
+            assertTrue(unrelated.unresolved());
         }
     }
 
@@ -324,12 +400,15 @@ final class ExecutionOwnerClientTlsTest {
         return RaftLogId.newBuilder().setTerm(1).setNodeId(1).setIndex(index).build();
     }
 
+    private enum Fault { NONE, OMIT_RETIRED, RETIRED_LIVE, INVERT_RETIRED, TENANT_DENIAL }
+
     private static final class Service extends ExecutionOwnerServiceGrpc.ExecutionOwnerServiceImplBase {
         volatile boolean lose;
         volatile boolean delayed;
         volatile int readMode;
         volatile int bulkMode;
         volatile boolean badDuration;
+        volatile Fault fault = Fault.NONE;
         int mutations;
         ExecutionOwnerMutationRequest original;
         ExecutionOwnerMutationReceipt receipt;
@@ -338,14 +417,25 @@ final class ExecutionOwnerClientTlsTest {
                 StreamObserver<ReadExecutionOwnershipResponse> out) {
             var response = ReadExecutionOwnershipResponse.newBuilder();
             var observation = ExecutionOwnershipObservation.newBuilder().setRoute(request.getRoute())
-                    .setExecutionId(request.getExecutionId()).setApplied(log(10)).setObservedAt(at(now()));
+                    .setExecutionId(request.getExecutionId()).setApplied(log(10)).setObservedAt(at(now()))
+                    .setRetirementReady(false);
             switch (readMode) {
-                case 1 -> {
+                case 1, 6, 7 -> {
                     Instant past = now().minusSeconds(5);
-                    observation.setOwner(PersistedExecutionOwnership.newBuilder().setVersion(3).setRecoveryDrainState(1)
-                            .setAnchor(anchor(request.getExecutionId(), past, past)));
+                    boolean live = fault == Fault.RETIRED_LIVE;
+                    var owner = PersistedExecutionOwnership.newBuilder().setVersion(3).setRecoveryDrainState(1)
+                            .setRetired(live).setAnchor(anchor(request.getExecutionId(), past,
+                                    live ? now().plusSeconds(5) : past));
+                    if (fault == Fault.OMIT_RETIRED) owner.clearRetired();
+                    if (readMode == 6) owner.setRetired(true);
+                    if (readMode == 6 || readMode == 7) observation.setRetirementReady(true);
+                    observation.setOwner(owner);
                     response.setObservation(observation);
                 }
+                case 4 -> response.setObservation(observation.clearRetirementReady()
+                        .setMissing(CurrentAnchorAbsent.getDefaultInstance()));
+                case 5 -> response.setObservation(observation.setRetirementReady(true)
+                        .setMissing(CurrentAnchorAbsent.getDefaultInstance()));
                 case 3 -> response.setObservation(observation.setApplied(log(0))
                         .setMissing(CurrentAnchorAbsent.getDefaultInstance()));
                 case 2 -> response.setUnavailable(CurrentAnchorUnavailable.newBuilder()
@@ -368,6 +458,12 @@ final class ExecutionOwnerClientTlsTest {
             original = request;
             assertEquals(ExecutionOwnerIntentCodec.digest(request), request.getIntentSha256());
             assertEquals(OWNER, request.getOwner());
+            if (fault == Fault.TENANT_DENIAL) {
+                out.onNext(ExecutionOwnerMutationResponse.newBuilder().setRejected(ExecutionOwnerRejected.newBuilder()
+                        .setReason(ExecutionOwnerRejected.Reason.TENANT_CAPACITY)).build());
+                out.onCompleted();
+                return;
+            }
             var result = ExecutionOwnerMutationReceipt.newBuilder().setOperationId(request.getOperationId())
                     .setIntentSha256(request.getIntentSha256()).setOriginalDeadline(request.getAbsoluteDeadline())
                     .setAppliedRevision(11).setOwner(OWNER);
@@ -399,7 +495,10 @@ final class ExecutionOwnerClientTlsTest {
                 result.setClaimedExpired(ExecutionClaimedExpired.newBuilder().addAnchors(first).addAnchors(second));
             } else {
                 Instant acquired = now();
-                var persisted = PersistedExecutionOwnership.newBuilder();
+                boolean retired = request.hasRetireOwner();
+                var persisted = PersistedExecutionOwnership.newBuilder()
+                        .setRetired(fault == Fault.INVERT_RETIRED ? !retired : retired);
+                if (fault == Fault.OMIT_RETIRED) persisted.clearRetired();
                 if (request.hasAcquireFresh()) {
                     long lease = request.getAcquireFresh().getLeaseMillis();
                     persisted.setVersion(1).setRecoveryDrainState(0).setAnchor(anchor(request.getExecutionId(),
@@ -411,7 +510,7 @@ final class ExecutionOwnerClientTlsTest {
                                     acquired.plusMillis(request.getReplaceExpired().getLeaseMillis()))
                                     .toBuilder().setFencingToken(old.getFencingToken() + 1));
                 } else {
-                    var old = request.getYieldOwner().getExpected();
+                    var old = retired ? request.getRetireOwner().getExpected() : request.getYieldOwner().getExpected();
                     persisted.setVersion(old.getVersion() + 1).setRecoveryDrainState(1)
                             .setAnchor(anchor(request.getExecutionId(), acquired, acquired)
                                     .toBuilder().setFencingToken(old.getFencingToken()));

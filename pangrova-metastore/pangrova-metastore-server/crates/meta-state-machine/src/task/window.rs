@@ -9,6 +9,7 @@ mod selection;
 mod transition;
 
 pub(crate) use apply::stage;
+pub(crate) use selection::execution_drained;
 pub use selection::read_window;
 
 // Invalid selected state aborts apply. A rejected operation returns a typed result.

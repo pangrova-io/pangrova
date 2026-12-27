@@ -69,6 +69,7 @@ public final class SourceBootstrapCodec {
     private static final long MAX_SOURCE_POLICY_BYTES = 8L * 1024 * 1024;
     private static final int MAX_BOOTSTRAP_ROWS = 128;
     private static final int MAX_TEXT_ITEMS = 4096;
+    private static final int MAX_ACL_PAYLOAD_BYTES = 1024 * 1024;
     private static final int MAX_PREFIX_BYTES = 800;
     private static final int MAX_PAGE_BYTES = 1280 * 1024;
     private static final int MAX_EVIDENCE_BYTES = 8192;
@@ -379,16 +380,19 @@ public final class SourceBootstrapCodec {
         return new Row(key.toByteArray(), value, 1, false);
     }
 
-    /** Build the canonical ACL tenant row with sorted allowed catalog and schema lists. */
+    /** The signed tenant limit bounds new query slots. Zero forbids new acquisitions. */
     public static Row aclTenant(String tenant, boolean active, List<String> allowedCatalogs,
-            List<String> allowedSchemas) {
+            List<String> allowedSchemas, int maxConcurrentQueries) {
         requireText(tenant, "tenant", MAX_NAME_BYTES);
+        requireQueryLimit(maxConcurrentQueries);
         var payload = new ByteArrayOutputStream();
         payload.write(ACL_TENANT_FIELD_TAG);
         frame(payload, utf8(tenant));
         payload.write(active ? 1 : 0);
         texts(payload, allowedCatalogs);
         texts(payload, allowedSchemas);
+        writeU32(payload, maxConcurrentQueries);
+        requireAclSize(payload.size());
         byte[] value = envelope(KIND_SOURCE_ACL, 1, FEATURE_SOURCE_PUBLICATION, payload.toByteArray());
         var identity = new ByteArrayOutputStream();
         identity.write(ACL_TENANT_FIELD_TAG);
@@ -526,6 +530,7 @@ public final class SourceBootstrapCodec {
             throw new IllegalArgumentException("Malformed source row relative key");
         }
         if (expectedKind == KIND_SOURCE_ACL) {
+            requireAclSize(len);
             requireAclIdentity(relative, raw, len);
         }
     }
@@ -552,7 +557,11 @@ public final class SourceBootstrapCodec {
                 var identity = new ByteArrayOutputStream();
                 identity.write(tag);
                 switch (tag) {
-                    case ACL_TENANT_FIELD_TAG, 3, 4 -> frame(identity, aclIdentityText(in));
+                    case ACL_TENANT_FIELD_TAG -> {
+                        frame(identity, aclIdentityText(in));
+                        requireTenantFields(in);
+                    }
+                    case 3, 4 -> frame(identity, aclIdentityText(in));
                     case 5 -> {
                         long parent = in.readLong();
                         if (parent <= 0) throw new IllegalArgumentException("Invalid grant parent");
@@ -572,6 +581,33 @@ public final class SourceBootstrapCodec {
         }
         if (!Arrays.equals(relative, key.toByteArray())) {
             throw new IllegalArgumentException("ACL bootstrap key differs from original identity");
+        }
+    }
+
+    private static void requireQueryLimit(int limit) {
+        if (limit < 0) throw new IllegalArgumentException("Negative tenant query limit");
+    }
+
+    private static void requireAclSize(int length) {
+        if (length > MAX_ACL_PAYLOAD_BYTES) throw new IllegalArgumentException("Oversized ACL payload");
+    }
+
+    private static void requireTenantFields(DataInputStream in) throws IOException {
+        if (in.readUnsignedByte() > 1) throw new IllegalArgumentException("Invalid tenant active flag");
+        requireTenantNames(in);
+        requireTenantNames(in);
+        requireQueryLimit(in.readInt());
+        if (in.read() != -1) throw new IllegalArgumentException("Trailing tenant ACL bytes");
+    }
+
+    private static void requireTenantNames(DataInputStream in) throws IOException {
+        int count = in.readUnsignedShort();
+        if (count > MAX_TEXT_ITEMS) throw new IllegalArgumentException("Invalid text roster");
+        byte[] previous = null;
+        for (int i = 0; i < count; i++) {
+            byte[] next = aclIdentityText(in);
+            requireNameOrder(previous, next);
+            previous = next;
         }
     }
 
@@ -938,14 +974,20 @@ public final class SourceBootstrapCodec {
         if (values == null || values.size() > MAX_TEXT_ITEMS) {
             throw new IllegalArgumentException("Invalid text roster");
         }
-        List<String> sorted = new ArrayList<>(values);
-        sorted.sort(Comparator.naturalOrder());
-        if (!sorted.equals(values)) {
-            throw new IllegalArgumentException("Text roster must be sorted");
+        writeU16(out, values.size());
+        byte[] previous = null;
+        for (String value : values) {
+            requireText(value, "tenant ACL name", MAX_NAME_BYTES);
+            byte[] next = utf8(value);
+            requireNameOrder(previous, next);
+            frame(out, next);
+            previous = next;
         }
-        writeU16(out, sorted.size());
-        for (String value : sorted) {
-            frame(out, utf8(value));
+    }
+
+    private static void requireNameOrder(byte[] previous, byte[] next) {
+        if (previous != null && Arrays.compareUnsigned(previous, next) >= 0) {
+            throw new IllegalArgumentException("Tenant ACL names must be strictly ordered by UTF-8 bytes");
         }
     }
 

@@ -136,7 +136,7 @@ final class QueryBootstrap {
     private org.pangrova.protocol.catalog.LanceOssTensorReadQualification ossTensorRole;
     private SqlSessionStore metaSqlSessionStore;
     private final QueryFileServices fileServices;
-    private CoordinatorMetaQueryJournalAcceptedAssignments metaQueryJournal;
+    private MetaQueryJournalLifecycle.Authority metaQueryJournal;
     private WorkerRegistry metaWorkerRegistry;
     private java.util.function.LongSupplier metaControlEpoch;
     private org.pangrova.coordinator.scheduler.MetaTaskSelectionEmitter metaTaskSelectionEmitter;
@@ -166,7 +166,7 @@ final class QueryBootstrap {
     }
 
     /** Selects the Meta QueryJournal accepted-assignment authority before query startup. */
-    void configureMetaQueryJournal(CoordinatorMetaQueryJournalAcceptedAssignments provider) {
+    void configureMetaQueryJournal(MetaQueryJournalLifecycle.Authority provider) {
         if (metaQueryJournal != null || queryManager != null) {
             throw new IllegalStateException("Meta QueryJournal provider must be bound before query startup");
         }

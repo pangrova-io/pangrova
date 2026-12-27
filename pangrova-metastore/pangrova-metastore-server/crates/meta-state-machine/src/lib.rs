@@ -26,6 +26,7 @@ pub use capacity::{
     PROTOCOL_SUPPORTED_FEATURES,
 };
 pub use error::ApplyError;
+pub use execution::retirement_ready;
 pub use plan::{
     plan, selected_hard_state, ApplyInput, NewGroupMarker, PlanContext, PlanOutput, Planned,
     SelectedHardState, SnapshotGrantInput, SnapshotPlanContext, SnapshotPlanOutcome,

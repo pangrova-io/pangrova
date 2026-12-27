@@ -20,6 +20,22 @@ fn key(identity: &TaskWindowIdentity, generation: u64, tag: u8) -> Result<Vec<u8
     Ok(key)
 }
 
+/// The task roots for one execution, across attempts and ownership changes.
+pub fn execution_roots_range(
+    generation: u64,
+    execution: &str,
+) -> Result<(Vec<u8>, Vec<u8>), CodecError> {
+    if state::execution_owner_scope(execution)? != EXECUTION_OWNER_SCOPE {
+        return Err(CodecError::Inconsistent);
+    }
+    let mut lower = state::generation_prefix(generation)?;
+    lower.extend([ROOT_TAG, 1]);
+    framed(&mut lower, EXECUTION_OWNER_SCOPE)?;
+    framed(&mut lower, execution.as_bytes())?;
+    let upper = state::prefix_upper_bound(&lower)?;
+    Ok((lower, upper))
+}
+
 pub fn task_window_root_key(
     generation: u64,
     identity: &TaskWindowIdentity,

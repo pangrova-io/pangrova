@@ -278,7 +278,7 @@ fn windows(
     protection: Option<&ExecutionProtection>,
     budget: ExecutionOwnerBudget,
     capacity: CommittedCapacity,
-    batch: &mut AtomicBatch,
+    mut batch: Option<&mut AtomicBatch>,
 ) -> io::Result<WindowProof> {
     let (lo, hi) = model::window_index_range(g, execution).map_err(err)?;
     let mut cursor = view
@@ -316,12 +316,14 @@ fn windows(
                 ));
             }
             index.require(&w, r).map_err(err)?;
-            batch
-                .compare(Family::Auxiliary, &row.key, Some(&row.value))
-                .map_err(err)?;
-            batch
-                .compare(Family::State, &key, Some(&raw))
-                .map_err(err)?;
+            if let Some(batch) = batch.as_deref_mut() {
+                batch
+                    .compare(Family::Auxiliary, &row.key, Some(&row.value))
+                    .map_err(err)?;
+                batch
+                    .compare(Family::State, &key, Some(&raw))
+                    .map_err(err)?;
+            }
             rows.push((r, w, index));
         }
         if !page.has_more {
@@ -404,6 +406,7 @@ pub(crate) fn stage(
         matches!(
             &intent.action,
             ExecutionAction::Yield { .. }
+                | ExecutionAction::Retire { .. }
                 | ExecutionAction::RenewOwned { .. }
                 | ExecutionAction::YieldOwned
         ),
@@ -498,7 +501,7 @@ pub(crate) fn stage(
         return stage_claim(
             view,
             g,
-            prev,
+            before,
             revision,
             &intent,
             cmd.observed_at,
@@ -532,17 +535,18 @@ pub(crate) fn stage(
             &advance,
         );
     }
-    if matches!(intent.action, ExecutionAction::AcquireFresh { .. })
-        && !require_current_catalog(
-            view,
-            g,
-            before,
-            &cmd.route,
-            &authority,
-            cmd.observed_at,
-            batch,
-        )?
-    {
+    if matches!(
+        intent.action,
+        ExecutionAction::AcquireFresh { .. } | ExecutionAction::AcquireTenant { .. }
+    ) && !require_current_catalog(
+        view,
+        g,
+        before,
+        &cmd.route,
+        &authority,
+        cmd.observed_at,
+        batch,
+    )? {
         return Ok(reject(Reject::PermissionDenied));
     }
     let anchor_key = state::authoritative_anchor_key(g, &intent.execution_id).map_err(err)?;
@@ -635,11 +639,13 @@ pub(crate) fn stage(
         protection.as_ref().map(|(_, p)| p),
         budget,
         snapshot,
-        batch,
+        Some(batch),
     )?;
     if matches!(
         intent.action,
-        ExecutionAction::AcquireFresh { .. } | ExecutionAction::ReplaceExpired { .. }
+        ExecutionAction::AcquireFresh { .. }
+            | ExecutionAction::AcquireTenant { .. }
+            | ExecutionAction::ReplaceExpired { .. }
     ) && original_index
         .as_ref()
         .is_none_or(|(k, _, _)| k != &new_index_key)
@@ -682,6 +688,26 @@ pub(crate) fn stage(
             return Ok(reject(reason));
         }
     };
+    let slots = super::tenant::SelectedSlots {
+        view,
+        generation: g,
+        previous: before,
+        capacity: snapshot,
+        budget,
+    };
+    let charge = match slots.plan(
+        &intent.action,
+        anchor.as_ref().map(|(_, a)| a),
+        &plan.anchor,
+        revision,
+        batch,
+    )? {
+        Ok(change) => change,
+        Err(reason) => {
+            advance(batch)?;
+            return Ok(reject(reason));
+        }
+    };
     let value = plan.anchor.encode(revision).map_err(err)?;
     let iv = OwnerIndex {
         token: plan.anchor.anchor.fencing_token,
@@ -719,6 +745,9 @@ pub(crate) fn stage(
         next_protection_revision,
         batch,
     )?;
+    let (old_slot, new_slot) = charge.occupancy()?;
+    old = sum(old, old_slot)?;
+    new = sum(new, new_slot)?;
     old = sum(old, expiry.old_bytes()?)?;
     new = sum(new, expiry.new_bytes()?)?;
     let Some(next_budget) = budget
@@ -738,6 +767,7 @@ pub(crate) fn stage(
             anchor: plan.anchor.anchor.clone(),
             anchor_version: plan.anchor.version,
             recovery_drain_state: plan.anchor.recovery_drain_state,
+            retired: plan.anchor.retired,
         },
     };
     let receipt_value = OperationReceipt::ExecutionOwner(receipt.clone());
@@ -770,6 +800,7 @@ pub(crate) fn stage(
             batch.delete(Family::Auxiliary, k).map_err(err)?;
         }
     }
+    charge.stage(batch)?;
     expiry.stage(batch)?;
     if plan.allocated {
         batch
@@ -933,6 +964,9 @@ fn stage_bulk(
                 return Err(err("exact original owner roster primary/reverse mismatch"));
             }
             highwater.require_issued(index.token).map_err(err)?;
+            if anchor.retired {
+                continue;
+            }
             batch
                 .compare(Family::State, &key, Some(&raw))
                 .map_err(err)?;
@@ -1190,6 +1224,9 @@ fn owner_count(
             {
                 return Err(err("owner count selected primary/reverse mismatch"));
             }
+            if a.retired {
+                continue;
+            }
             count = count
                 .checked_add(1)
                 .ok_or_else(|| err("owner count overflow"))?;
@@ -1217,7 +1254,7 @@ struct ClaimChange {
 fn stage_claim(
     view: &ReadView<'_>,
     g: u64,
-    previous: u64,
+    before: PersistedLogId,
     revision: u64,
     intent: &ExecutionOwnerIntent,
     now: InstantValue,
@@ -1229,6 +1266,14 @@ fn stage_claim(
     token_key: &[u8],
     budget_key: &[u8],
 ) -> io::Result<TypedResponse> {
+    let previous = before.index;
+    let slots = super::tenant::SelectedSlots {
+        view,
+        generation: g,
+        previous: before,
+        capacity: snapshot,
+        budget: policy,
+    };
     let ExecutionAction::ClaimExpired {
         lease_millis,
         max_batch,
@@ -1267,11 +1312,13 @@ fn stage_claim(
     let mut changes = Vec::new();
     let mut next_token = highwater;
     let mut next_policy = policy;
-    let mut scanned = 0usize;
+    // Protected entries do not consume the requested grant count. The
+    // committed anchor inventory limits the scan even if none are eligible.
+    let mut scanned = 0u64;
     let who = &intent.owner.identity;
     'scan: loop {
         let remaining = limit
-            .checked_sub(scanned)
+            .checked_sub(changes.len())
             .ok_or_else(|| err("claim scan bound overflow"))?;
         if remaining == 0 {
             break;
@@ -1286,7 +1333,12 @@ fn stage_claim(
             return Err(err("expiry index made no progress"));
         }
         for row in page.records {
-            scanned += 1;
+            scanned = scanned
+                .checked_add(1)
+                .ok_or_else(|| err("claim scan overflow"))?;
+            if scanned > policy.anchors {
+                return Err(err("more expiry entries than execution anchors"));
+            }
             let expiry = ExecutionExpiryIndex::decode(&row.value).map_err(err)?;
             prior(expiry.revision(), previous)?;
             if expiry.key(g).map_err(err)? != row.key || expiry.eligible_after > now {
@@ -1316,6 +1368,11 @@ fn stage_claim(
                 || index.version != anchor.version
             {
                 return Err(err("selected expiry anchor/owner index mismatch"));
+            }
+            // The active task's fence and the pending journal's original
+            // publisher must remain usable until their work has drained.
+            if !slots.execution_drained(&expiry.execution_id, None)? {
+                continue;
             }
             let new_owner = state::authoritative_owner_index_key(
                 g,
@@ -1358,7 +1415,7 @@ fn stage_claim(
                 Some(&protection),
                 policy,
                 snapshot,
-                batch,
+                Some(batch),
             )?;
             if !exact.positively_drained() {
                 return Err(err("expiry index contains undrained original read window"));
@@ -1537,4 +1594,63 @@ fn stage_claim(
         .map_err(err)?;
     advance(batch)?;
     Ok(TypedResponse::ExecutionOwner(receipt))
+}
+
+/// Point-in-time evidence for an owner considering retirement. A subsequent
+/// mutation must still prove the same fence and drain conditions at apply.
+pub fn retirement_ready(
+    view: &ReadView<'_>,
+    generation: u64,
+    applied: PersistedLogId,
+    anchor: &AnchorState,
+    observed: InstantValue,
+) -> io::Result<bool> {
+    if anchor.retired
+        || anchor.anchor.acquired_at > observed
+        || anchor.anchor.expires_at <= observed
+        || (anchor.coordinator_work_token.is_some() && !anchor.coordinator_work_exited)
+    {
+        return Ok(false);
+    }
+    let id = &anchor.anchor.execution_id;
+    let raw = need(
+        view,
+        Family::State,
+        &model::budget_key(generation).map_err(err)?,
+    )?;
+    let (revision, budget) = ExecutionOwnerBudget::decode(&raw).map_err(err)?;
+    prior(revision, applied.index)?;
+    let capacity = CommittedCapacity::from_view(view, generation)?;
+    let raw = need(
+        view,
+        Family::State,
+        &model::protection_key(generation, id).map_err(err)?,
+    )?;
+    let (revision, protection) = ExecutionProtection::decode(&raw).map_err(err)?;
+    prior(revision, applied.index)?;
+    if protection.execution_id != *id {
+        return Err(err("execution protection key mismatch"));
+    }
+    if !windows(
+        view,
+        generation,
+        id,
+        applied.index,
+        Some(&protection),
+        budget,
+        capacity,
+        None,
+    )?
+    .positively_drained()
+    {
+        return Ok(false);
+    }
+    super::tenant::SelectedSlots {
+        view,
+        generation,
+        previous: applied,
+        capacity,
+        budget,
+    }
+    .execution_drained(id, None)
 }

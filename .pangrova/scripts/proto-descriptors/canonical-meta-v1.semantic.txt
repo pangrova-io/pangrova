@@ -1769,9 +1769,20 @@ file {
     oneof_decl { name: "_version" }
   }
   message_type {
+    name: "ExecutionTenantPermit"
+    field { name: "tenant_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenantId" }
+    field { name: "max_concurrent_queries" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "maxConcurrentQueries" proto3_optional: true }
+    oneof_decl { name: "_max_concurrent_queries" }
+  }
+  message_type {
     name: "ExecutionAcquireFresh"
     field { name: "lease_millis" number: 1 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "leaseMillis" proto3_optional: true }
+    field { name: "tenant_permit" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionTenantPermit" json_name: "tenantPermit" }
     oneof_decl { name: "_lease_millis" }
+  }
+  message_type {
+    name: "ExecutionRetireOwner"
+    field { name: "expected" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionExpectedOwner" json_name: "expected" }
   }
   message_type {
     name: "ExecutionReplaceExpired"
@@ -1810,6 +1821,7 @@ file {
     field { name: "renew_owned" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionRenewOwned" oneof_index: 0 json_name: "renewOwned" }
     field { name: "yield_owned" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionYieldOwned" oneof_index: 0 json_name: "yieldOwned" }
     field { name: "claim_expired" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionClaimExpired" oneof_index: 0 json_name: "claimExpired" }
+    field { name: "retire_owner" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionRetireOwner" oneof_index: 0 json_name: "retireOwner" }
     oneof_decl { name: "action" }
   }
   message_type {
@@ -1853,6 +1865,7 @@ file {
       value { name: "CONFLICT" number: 4 }
       value { name: "PROTECTED" number: 5 }
       value { name: "CAPACITY" number: 6 }
+      value { name: "TENANT_CAPACITY" number: 7 }
     }
   }
   message_type {
@@ -1892,8 +1905,10 @@ file {
     field { name: "anchor" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentExecutionAnchor" json_name: "anchor" }
     field { name: "version" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "version" proto3_optional: true }
     field { name: "recovery_drain_state" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "recoveryDrainState" proto3_optional: true }
+    field { name: "retired" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 2 json_name: "retired" proto3_optional: true }
     oneof_decl { name: "_version" }
     oneof_decl { name: "_recovery_drain_state" }
+    oneof_decl { name: "_retired" }
   }
   message_type {
     name: "ExecutionOwnershipObservation"
@@ -1903,7 +1918,9 @@ file {
     field { name: "observed_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
     field { name: "owner" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.PersistedExecutionOwnership" oneof_index: 0 json_name: "owner" }
     field { name: "missing" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentAnchorAbsent" oneof_index: 0 json_name: "missing" }
+    field { name: "retirement_ready" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 1 json_name: "retirementReady" proto3_optional: true }
     oneof_decl { name: "value" }
+    oneof_decl { name: "_retirement_ready" }
   }
   message_type {
     name: "ReadExecutionOwnershipResponse"

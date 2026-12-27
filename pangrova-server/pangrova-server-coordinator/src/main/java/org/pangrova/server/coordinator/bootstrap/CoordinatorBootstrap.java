@@ -467,7 +467,8 @@ public final class CoordinatorBootstrap {
                     java.util.Optional<org.pangrova.execution.api.ownership.ExecutionAnchor>>) executionId ->
                     executionAuthority.backend().current(executionId);
             query.configureMetaSqlSessionStore(metaSqlSessionStore(metaRuntime, anchors));
-            query.configureMetaQueryJournal(metaQueryJournalAccepted(metaRuntime));
+            query.configureMetaQueryJournal(new MetaQueryJournalLifecycle.Authority(
+                    metaQueryJournalAccepted(metaRuntime), anchors));
             query.configureMetaTaskAuthority(metaRuntime::executionAuthorityEpoch,
                     metaTaskSelectionEmitter(() -> metaRuntime, metaSourceFrameLocation, metaSourceFrameAccessor,
                             query.taskTracker(), query.writeCommitTracker()));

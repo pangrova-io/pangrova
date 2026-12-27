@@ -655,6 +655,7 @@ mod tests {
                 active: true,
                 allowed_catalogs: vec!["lake".into()],
                 allowed_schemas: vec!["raw".into()],
+                max_concurrent_queries: 32,
             })),
             // Controlled fixture starts with no original active sessions; the positive
             // empty roster is part of the original signed import, not synthesized at OPEN.

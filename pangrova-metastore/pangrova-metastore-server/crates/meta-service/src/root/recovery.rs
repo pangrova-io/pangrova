@@ -401,6 +401,7 @@ fn decode(w: wire::RootRecoveryMutationRequest) -> Result<RootRecoveryControlReq
                             task_windows: 0,
                             task_window_slots: 0,
                             task_window_credits: 0,
+                            released_task_records: 0,
                         },
                         journal_provider:
                             meta_protocol::journal::provider::QueryJournalProviderPolicy {

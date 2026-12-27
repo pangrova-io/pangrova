@@ -179,11 +179,14 @@ pub(in crate::replica) struct ExecutionAccounting {
     window_indexes: u64,
     expiries: u64,
     expected_expiries: u64,
+    charged: u64,
+    slots: u64,
     task_windows: u64,
     task_window_slots: u64,
     task_window_credits: u64,
     task_window_rows: u64,
     expected_task_window_rows: u64,
+    released_task_records: u64,
     bytes: u64,
 }
 impl ExecutionAccounting {
@@ -224,6 +227,15 @@ impl ExecutionAccounting {
                     return Err(err("execution snapshot anchor scan mismatch"));
                 }
                 let (pr, p) = protection(view, g, manifest, &a.anchor.execution_id)?;
+                if a.retired && p.windows != 0 {
+                    return Err(err("retired anchor has live read windows"));
+                }
+                if a.query_tenant.is_some() && !a.retired {
+                    self.charged = self
+                        .charged
+                        .checked_add(1)
+                        .ok_or_else(|| err("execution charge overflow"))?;
+                }
                 let expected = ExecutionExpiryIndex::for_selected(a, ar, &p, pr).map_err(err)?;
                 let key = model::expiry_key(g, a.anchor.expires_at, &a.anchor.execution_id)
                     .map_err(err)?;
@@ -287,6 +299,16 @@ impl ExecutionAccounting {
                     }
                     Some(&mut self.window_indexes)
                 }
+                ExecutionRelativeValue::QuerySlot(slot) => {
+                    let (revision, anchor) = primary(view, g, manifest, &slot.execution_id)?;
+                    if record.revision > revision
+                        || meta_protocol::execution::tenant::QuerySlot::for_anchor(&anchor).as_ref()
+                            != Some(slot)
+                    {
+                        return Err(err("tenant slot does not match charged execution"));
+                    }
+                    Some(&mut self.slots)
+                }
                 ExecutionRelativeValue::ExpiryIndex(i) => {
                     let (ar, a) = primary(view, g, manifest, &i.execution_id)?;
                     let (pr, p) = protection(view, g, manifest, &i.execution_id)?;
@@ -330,11 +352,23 @@ impl ExecutionAccounting {
                         return Err(err("task window snapshot complete frontier mismatch"));
                     }
                     // Count released windows too. Their records still occupy the snapshot.
+                    let rows = 1 + u64::from(root.slots_reserved);
                     self.expected_task_window_rows = self
                         .expected_task_window_rows
-                        .checked_add(1 + u64::from(root.slots_reserved))
+                        .checked_add(rows)
                         .ok_or_else(|| err("task window snapshot row count overflow"))?;
-                    if !root.released {
+                    if root.released {
+                        self.released_task_records =
+                            self.released_task_records
+                                .checked_add(rows)
+                                .ok_or_else(|| err("released task row count overflow"))?;
+                    } else {
+                        let (_, anchor) = primary(view, g, manifest, &root.identity.execution_id)?;
+                        if anchor.retired || root.owner_fence.require_anchor(&anchor).is_err() {
+                            return Err(err(
+                                "live task window without its original execution fence",
+                            ));
+                        }
                         self.task_windows = self
                             .task_windows
                             .checked_add(1)
@@ -417,12 +451,16 @@ impl ExecutionAccounting {
             ));
         }
         if let Some(b) = self.budget {
+            if self.released_task_records != b.released_task_records {
+                return Err(err("released task row count differs from committed budget"));
+            }
             if self.anchors != b.anchors
                 || self.owners != b.anchors
                 || self.protections != b.protections
                 || self.windows != b.windows
                 || self.window_indexes != b.windows
                 || self.expiries != self.expected_expiries
+                || self.charged != self.slots
                 || self.task_windows != b.task_windows
                 || self.task_window_slots != b.task_window_slots
                 || self.task_window_credits != b.task_window_credits

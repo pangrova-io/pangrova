@@ -17,6 +17,7 @@ import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
 import io.grpc.stub.StreamObserver;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.client.query.SqlSessionProperties;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -29,12 +30,14 @@ import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.MetaClient;
 import org.pangrova.metastore.client.MetaClientConfig;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient;
 import org.pangrova.metastore.client.QueryJournalIntentCodec;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
@@ -53,6 +56,7 @@ import org.pangrova.protocol.meta.v1.QueryJournalProgressOutcome;
 import org.pangrova.protocol.meta.v1.QueryJournalProviderPolicyObservation;
 import org.pangrova.protocol.meta.v1.QueryJournalRetainedCondition;
 import org.pangrova.protocol.meta.v1.QueryJournalServiceGrpc;
+import org.pangrova.protocol.meta.v1.QueryJournalTerminalEvent;
 import org.pangrova.protocol.meta.v1.QueryJournalTransferObservation;
 import org.pangrova.protocol.meta.v1.QueryJournalTransferPhase;
 import org.pangrova.protocol.meta.v1.QueryJournalTransferPurpose;
@@ -98,6 +102,8 @@ import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.api.session.SqlSessionAdmission;
 import org.pangrova.query.api.session.SqlSessionState;
+import org.pangrova.query.lifecycle.QueryStateMachine;
+import org.pangrova.query.lifecycle.QueryTerminalCleanup;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
@@ -271,16 +277,21 @@ final class MetaSqlSessionEndToEndTlsTest {
                     "SET 'schema' = 'analytics'");
             var request = fixture.acceptanceRequest(session, "session-key-1");
             String sql = "SET 'schema' = 'analytics'";
-            var state = new org.pangrova.query.lifecycle.QueryStateMachine();
+            var state = new QueryStateMachine();
             state.bindSql(org.pangrova.parser.syntax.SqlDiagnostics.forReporting(sql));
             state.bindJournalGrant(anchor);
             var journal = new org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal();
             var local = org.pangrova.coordinator.query.QueryManagerCollaborators.journal(journal, null);
-            var lifecycle = new MetaQueryJournalLifecycle(local, fixture.provider);
+            var lifecycle = new MetaQueryJournalLifecycle(local, fixture.provider,
+                    id -> Optional.ofNullable(fixture.state.anchors.get(id)));
             lifecycle.setOwner(COORDINATOR_ID);
             QueryAcceptanceAdmission accepted = lifecycle.acceptSession(queryId, sql, session, state,
                     request, 600_000L, anchor);
-            assertThat(journal.latestQueryEvent(queryId).orElseThrow().sql()).isEqualTo("SET [redacted]");
+            assertThat(state.journalEvent(QueryState.QUEUED, () -> {
+                throw new AssertionError("Missing original admission fact");
+            }).sql()).isEqualTo("SET [redacted]");
+            assertThat(journal.latestQueryEvent(queryId)).isEmpty();
+            assertThat(state.hasJournalOwnership()).isTrue();
             assertThat(fixture.state.journal(queryId).draft().assignmentStatementSha()).isPresent();
             assertThat(accepted.newExecution()).isTrue();
             assertThat(accepted.acceptance().receipt().queryId()).isEqualTo(queryId);
@@ -315,16 +326,17 @@ final class MetaSqlSessionEndToEndTlsTest {
                     "SET 'schema' = 'analytics'", session, request, 600_000L, anchor);
             assertThat(replay.newExecution()).isFalse();
             assertThat(replay.acceptance().receipt().queryId()).isEqualTo(queryId);
+            assertThat(replay.acceptance().receipt().ownerEndpoint()).isEqualTo(fixture.state.readyQueryOwner());
             assertThat(replay.acceptance().requestFingerprint()).isEqualTo(request.requestFingerprint());
             assertThatThrownBy(() -> fixture.provider.accept(queryId,
                     "SET 'schema' = 'other'", session, request, 600_000L, anchor))
                     .isInstanceOf(IdempotencyConflictException.class);
 
-            // A restart loses the local projection while the session head has advanced;
-            // the retained Meta acceptance still replays the original query identity.
+            // The same registered process can lose its projection while the session head advances.
             var retained = fixture.provider.replayRetained(session, request, "SET 'schema' = 'analytics'");
             assertThat(retained).isPresent();
             assertThat(retained.orElseThrow().receipt().queryId()).isEqualTo(queryId);
+            assertThat(retained.orElseThrow().receipt().ownerEndpoint()).isEqualTo(fixture.state.readyQueryOwner());
             assertThat(retained.orElseThrow().requestFingerprint()).isEqualTo(request.requestFingerprint());
             assertThatThrownBy(() -> fixture.provider.replayRetained(session, request, "SET 'schema' = 'other'"))
                     .isInstanceOf(IdempotencyConflictException.class);
@@ -332,6 +344,119 @@ final class MetaSqlSessionEndToEndTlsTest {
                     new QueryAcceptanceRequest(PRINCIPAL, Sha256Digests.sha256Hex("absent-key"),
                             request.requestFingerprint(), null, true),
                     "SET 'schema' = 'analytics'")).isEmpty();
+
+            state.toFinisher().run();
+            var context = new QueryTerminalCleanup.Context(queryId, state, "finished");
+            // A lost foreground lease before reserve keeps the first attempt available.
+            fixture.objects.loseForegroundOnPut = true;
+            assertSqlSessionFailure(() -> lifecycle.terminal(context), SqlSessionFailureReason.UNAVAILABLE);
+            assertThat(fixture.state.terminalReservations).hasValue(0);
+            fixture.objects.loseForegroundOnPut = false;
+            // The second lease check follows provider selection, immediately before dispatch.
+            fixture.objects.liveChecksBeforeInterrupt = 2;
+            try {
+                assertThatThrownBy(() -> lifecycle.terminal(context))
+                        .isInstanceOfSatisfying(StatusRuntimeException.class,
+                                failure -> assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.CANCELLED));
+                assertThat(Thread.currentThread().isInterrupted()).isTrue();
+            } finally {
+                Thread.interrupted();
+            }
+            assertThat(fixture.state.terminalReservations).hasValue(0);
+            assertThat(fixture.state.terminalStarts).hasValue(0);
+            lifecycle.terminal(context);
+            var admission = fixture.state.journal(queryId);
+            var terminal = admission.terminal;
+            var fact = state.journalEvent(QueryState.FINISHED, () -> {
+                throw new AssertionError("Missing original terminal fact");
+            });
+            assertThat(terminal.phase).isEqualTo("TERMINAL");
+            assertThat(terminal.accepted).isTrue();
+            assertThat(terminal.event.terminalState()).isEqualTo(1);
+            assertThat(terminal.event.eventId()).isEqualTo(fact.context().eventId()).isNotEqualTo(admission.event.eventId());
+            assertThat(terminal.event.timestampMillis()).isEqualTo(fact.context().timestampMs());
+            assertThat(terminal.acknowledgedReads).isEqualTo(1);
+            assertThat(terminal.acknowledged.objectKey()).isNotEqualTo(admission.acknowledged.objectKey());
+            assertCommittedInOrder(admission, 0);
+            assertCommittedInOrder(terminal, admission.committedRevision);
+            lifecycle.terminal(context);
+            assertThat(fixture.state.terminalReservations).hasValue(1);
+            assertThat(fixture.state.terminalStarts).hasValue(1);
+            assertThat(fixture.state.terminalCommits).hasValue(1);
+            assertThat(fixture.objects.puts).hasValue(2);
+            assertThat(journal.latestQueryEvent(queryId)).isEmpty();
+        }
+    }
+
+    private static void assertCommittedInOrder(JournalState journal, long previous) {
+        assertThat(journal.reservedRevision).isGreaterThan(previous);
+        assertThat(journal.startedRevision).isGreaterThan(journal.reservedRevision);
+        assertThat(journal.acknowledgedRevision).isGreaterThan(journal.startedRevision);
+        assertThat(journal.verifiedRevision).isGreaterThan(journal.acknowledgedRevision);
+        assertThat(journal.committedRevision).isGreaterThan(journal.verifiedRevision);
+        assertThat(journal.primaryRevision).isEqualTo(journal.committedRevision);
+    }
+
+    @Test
+    void missingTerminalAckCannotReenterProviderTransfer() throws Exception {
+        checkTerminalRecovery(TerminalFault.MISSING_ACK, "STARTED");
+    }
+
+    @Test
+    void rejectedTerminalVerificationCannotReenterProviderTransfer() throws Exception {
+        checkTerminalRecovery(TerminalFault.REJECT_VERIFY, "ACKNOWLEDGED");
+    }
+
+    @Test
+    void lostTerminalCommitReceiptIsConfirmedOnlyByTheOriginalPair() throws Exception {
+        checkTerminalRecovery(TerminalFault.LOST_COMMIT_RECEIPT, "TERMINAL");
+    }
+
+    private void checkTerminalRecovery(TerminalFault fault, String expectedPhase) throws Exception {
+        try (var fixture = new Fixture()) {
+            var opened = fixture.openSession();
+            var queryId = UUID.randomUUID().toString();
+            var anchor = fixture.registerAnchor(queryId);
+            String sql = "SET 'schema' = 'analytics'";
+            var session = fixture.session(queryId, opened, opened.properties(), sql);
+            var request = fixture.acceptanceRequest(session, "session-" + queryId);
+            var state = new QueryStateMachine();
+            state.bindSql(org.pangrova.parser.syntax.SqlDiagnostics.forReporting(sql));
+            state.bindJournalGrant(anchor);
+            var journal = new org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal();
+            var local = org.pangrova.coordinator.query.QueryManagerCollaborators.journal(journal, null);
+            var lifecycle = new MetaQueryJournalLifecycle(local, fixture.provider, id -> Optional.of(anchor));
+            lifecycle.setOwner(COORDINATOR_ID);
+            assertThat(lifecycle.acceptSession(queryId, sql, session, state, request, 600_000L, anchor)
+                    .newExecution()).isTrue();
+            state.toFinisher().run();
+            var context = new QueryTerminalCleanup.Context(queryId, state, "finished");
+            fixture.state.terminalFault = fault;
+            assertSqlSessionFailure(() -> lifecycle.terminal(context), SqlSessionFailureReason.UNAVAILABLE);
+            var terminal = fixture.state.journal(queryId).terminal;
+            assertThat(terminal.phase).isEqualTo(expectedPhase);
+            assertThat(terminal.acknowledgedReads).isEqualTo(fault == TerminalFault.MISSING_ACK ? 0 : 1);
+            assertThat(fixture.state.terminalResolutions).hasValue(fault == TerminalFault.REJECT_VERIFY ? 0 : 1);
+
+            // Even after the fault clears, the only permissible retry is a read of the accepted pair.
+            long reads = fixture.state.acceptanceReads.get();
+            fixture.state.terminalFault = TerminalFault.NONE;
+            boolean committed = fault == TerminalFault.LOST_COMMIT_RECEIPT;
+            if (committed) {
+                lifecycle.terminal(context);
+            } else {
+                assertThatThrownBy(() -> lifecycle.terminal(context))
+                        .isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("terminal event remains unconfirmed");
+            }
+            assertThat(fixture.state.acceptanceReads).hasValue(reads + 1);
+            assertThat(terminal.phase).isEqualTo(expectedPhase);
+            assertThat(terminal.accepted).isEqualTo(committed);
+            assertThat(fixture.state.terminalReservations).hasValue(1);
+            assertThat(fixture.state.terminalStarts).hasValue(1);
+            assertThat(fixture.state.terminalCommits).hasValue(committed ? 1 : 0);
+            assertThat(fixture.objects.puts).hasValue(2);
+            assertThat(journal.latestQueryEvent(queryId)).isEmpty();
         }
     }
 
@@ -380,6 +505,58 @@ final class MetaSqlSessionEndToEndTlsTest {
             assertThat(fixture.state.freezeWrites.get()).isEqualTo(1);
             assertThat(fixture.state.admissions).isEmpty();
             assertThat(fixture.state.assignmentReceipts).isEmpty();
+        }
+    }
+
+    @Test
+    void replayUsesOnlyTheReadyOriginalCoordinatorAndNeverIssuesASecondAssignment() throws Exception {
+        try (var fixture = new Fixture()) {
+            var opened = fixture.openSession();
+            String sql = "SET 'schema' = 'analytics'";
+            String id = UUID.randomUUID().toString();
+            var anchor = fixture.registerAnchor(id);
+            var session = fixture.session(id, opened, opened.properties(), sql);
+            var request = fixture.acceptanceRequest(session, "exact-owner");
+            assertThat(fixture.provider.accept(id, sql, session, request, 600_000L, anchor).newExecution()).isTrue();
+
+            var state = fixture.state;
+            var original = state.currentFence;
+            var spoof = new QueryOwnerEndpoint(COORDINATOR_ID, INCARNATION, "other.example", 9000, "foreign");
+            var forged = new QueryAcceptanceRequest(request.principal(), request.idempotencyKeyDigest(),
+                    request.requestFingerprint(), spoof, true);
+            var retained = fixture.provider.replayRetained(session, forged, sql).orElseThrow();
+            assertThat(retained.receipt().ownerEndpoint()).isEqualTo(state.readyQueryOwner());
+            assertThat(retained.receipt().ownerEndpoint().routeTicket()).isNull();
+            assertThat(retained.receipt().queryId()).isEqualTo(id);
+            var verified = new QueryAcceptanceRequest(request.principal(), request.idempotencyKeyDigest(),
+                    request.requestFingerprint(), state.readyQueryOwner(), true);
+            org.assertj.core.api.ThrowableAssert.ThrowingCallable replay =
+                    () -> fixture.provider.replayRetained(session, verified, sql);
+            for (var identity : List.of(original.getIdentity().toBuilder().setCoordinatorId("coordinator-b"),
+                    original.getIdentity().toBuilder().setIncarnation("restarted"))) {
+                state.currentFence = original.toBuilder().setIdentity(identity).build();
+                assertSqlSessionFailure(replay, SqlSessionFailureReason.UNAVAILABLE);
+                assertSqlSessionFailure(() -> fixture.provider.accept(id, sql, session, verified, 600_000L, anchor),
+                        SqlSessionFailureReason.UNAVAILABLE);
+            }
+            state.currentFence = original;
+            state.coordinatorEnrolled = false;
+            assertSqlSessionFailure(replay, SqlSessionFailureReason.UNAVAILABLE);
+            state.coordinatorEnrolled = true;
+            state.currentEnrollmentLeaf = state.issuerLeaf;
+            assertSqlSessionFailure(replay, SqlSessionFailureReason.UNAVAILABLE);
+            state.currentEnrollmentLeaf = state.coordinatorLeaf;
+            state.coordinatorEnrollmentRevision++;
+            assertSqlSessionFailure(replay, SqlSessionFailureReason.UNAVAILABLE);
+            state.coordinatorEnrollmentRevision--;
+            state.membershipReady = false;
+            assertSqlSessionFailure(replay, SqlSessionFailureReason.UNAVAILABLE);
+            state.membershipReady = true;
+            state.afterEnrollment = () -> state.currentFence = original.toBuilder().setToken(2).build();
+            assertSqlSessionFailure(replay, SqlSessionFailureReason.UNAVAILABLE);
+            assertThat(state.freezeWrites).hasValue(1);
+            assertThat(fixture.objects.puts).hasValue(1);
+            assertThat(state.journals).containsOnlyKeys(id);
         }
     }
 
@@ -681,7 +858,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                     .sslContext(ssl)
                     .intercept(new LeafInterceptor())
                     .addService(new SourceService(state))
-                    .addService(new JournalService(state))
+                    .addService(new JournalService(state, objects))
                     .build().start();
             String serverPin = leafHex(serverIdentity.certificateChain());
             coordinatorClient = new MetaClient(new MetaClientConfig("localhost", server.getPort(), CLUSTER,
@@ -694,22 +871,21 @@ final class MetaSqlSessionEndToEndTlsTest {
                     serverPin));
             var process = new CoordinatorMetaSqlSessionAdmission.ProcessAuthority() {
                 @Override public CoordinatorProcessFence currentProcessFence() {
-                    return CoordinatorProcessFence.newBuilder().setIdentity(CoordinatorProcessIdentity.newBuilder()
-                            .setCoordinatorId(COORDINATOR_ID).setIncarnation(INCARNATION))
-                            .setGeneration(1).setToken(1).build();
+                    return state.currentFence;
                 }
                 @Override public CurrentCoordinatorEnrollment readEnrollment(Instant deadline) {
                     if (!state.coordinatorEnrolled) {
                         return CurrentCoordinatorEnrollment.getDefaultInstance();
                     }
-                    return CurrentCoordinatorEnrollment.newBuilder()
+                    var enrollment = CurrentCoordinatorEnrollment.newBuilder()
                             .setRoute(state.wire(sourceRoute))
-                            .setIdentity(CoordinatorProcessIdentity.newBuilder()
-                                    .setCoordinatorId(COORDINATOR_ID).setIncarnation(INCARNATION))
-                            .setCertificateSha256(hexBytes(state.coordinatorLeaf))
+                            .setIdentity(state.currentFence.getIdentity())
+                            .setCertificateSha256(hexBytes(state.currentEnrollmentLeaf))
                             .setEnrollmentRevision(state.coordinatorEnrollmentRevision)
                             .setRootApplied(log(100))
                             .setObservedAt(at(Instant.now().minusMillis(10))).build();
+                    state.afterEnrollment.run();
+                    return enrollment;
                 }
             };
             var issuer = issuerClient.sourceIssuerAuthority(sourceRoute);
@@ -719,7 +895,8 @@ final class MetaSqlSessionEndToEndTlsTest {
             store = new MetaSqlSessionStore(issuer, ignored -> Optional.empty(), admission);
             provider = new CoordinatorMetaQueryJournalAcceptedAssignments(
                     new CoordinatorMetaQueryJournalAcceptedAssignments.Authorities(process, objects::requireLive,
-                            sourceRoute, issuer, coordinatorClient.queryJournalAuthority(executionRoute),
+                            state::readyQueryOwner, sourceRoute, issuer,
+                            coordinatorClient.queryJournalAuthority(executionRoute),
                             issuerClient.queryJournalAuthority(executionRoute),
                             providerClient.queryJournalAuthority(executionRoute)),
                     location, objects, Duration.ofSeconds(5));
@@ -794,6 +971,12 @@ final class MetaSqlSessionEndToEndTlsTest {
         final AtomicLong admissionReads = new AtomicLong();
         final AtomicLong setRequests = new AtomicLong();
         volatile boolean coordinatorEnrolled = true;
+        volatile String currentEnrollmentLeaf;
+        volatile CoordinatorProcessFence currentFence = CoordinatorProcessFence.newBuilder()
+                .setIdentity(CoordinatorProcessIdentity.newBuilder()
+                        .setCoordinatorId(COORDINATOR_ID).setIncarnation(INCARNATION))
+                .setGeneration(1).setToken(1).build();
+        volatile Runnable afterEnrollment = () -> { };
         volatile long coordinatorEnrollmentRevision = 4L;
         volatile boolean issuerEnrolled = true;
         volatile long issuerEnrollmentRevision = 7L;
@@ -811,6 +994,12 @@ final class MetaSqlSessionEndToEndTlsTest {
         volatile String policyScopeOverride;
         volatile boolean changedVersion;
         volatile boolean changedRevision;
+        volatile TerminalFault terminalFault = TerminalFault.NONE;
+        final AtomicLong terminalReservations = new AtomicLong();
+        final AtomicLong terminalStarts = new AtomicLong();
+        final AtomicLong terminalCommits = new AtomicLong();
+        final AtomicLong acceptanceReads = new AtomicLong();
+        final AtomicLong terminalResolutions = new AtomicLong();
         final Map<String, ExecutionAnchor> anchors = new ConcurrentHashMap<>();
         final Map<UUID, SessionRecord> sessions = new ConcurrentHashMap<>();
         final Map<String, SessionRecord> openReceipts = new ConcurrentHashMap<>();
@@ -819,9 +1008,17 @@ final class MetaSqlSessionEndToEndTlsTest {
         final Map<String, JournalState> journals = new ConcurrentHashMap<>();
         final Map<String, String> idempotency = new ConcurrentHashMap<>();
 
+        QueryOwnerEndpoint readyQueryOwner() {
+            if (!membershipReady) throw new IllegalStateException("Coordinator is not ready");
+            var identity = currentFence.getIdentity();
+            return new QueryOwnerEndpoint(identity.getCoordinatorId(), identity.getIncarnation(),
+                    "coordinator.example", 18080);
+        }
+
         State(String coordinatorLeaf, String issuerLeaf, String providerLeaf, ObjectLocation location,
                 MetaRoute sourceRoute, MetaRoute executionRoute) {
             this.coordinatorLeaf = coordinatorLeaf;
+            this.currentEnrollmentLeaf = coordinatorLeaf;
             this.issuerLeaf = issuerLeaf;
             this.providerLeaf = providerLeaf;
             this.location = location;
@@ -830,6 +1027,10 @@ final class MetaSqlSessionEndToEndTlsTest {
         }
 
         JournalState journal(String queryId) { return journals.get(queryId); }
+        JournalState transfer(String queryId, boolean terminal) {
+            var original = journals.get(queryId);
+            return terminal && original != null ? original.terminal : original;
+        }
         ReadRoute wire(MetaRoute route) {
             return ReadRoute.newBuilder().setClusterIncarnation(bytes(route.clusterIncarnation()))
                     .setGroupId(bytes(route.groupId())).setScopeId(bytes(route.scopeId()))
@@ -903,16 +1104,57 @@ final class MetaSqlSessionEndToEndTlsTest {
         List<SourceSqlProperty> sourceProperties() { return List.of(); }
     }
 
+    private enum TerminalFault { NONE, MISSING_ACK, REJECT_VERIFY, LOST_COMMIT_RECEIPT }
+
+    private record TransferEvent(int terminalState, UUID eventId, long timestampMillis, String draftSha,
+            byte[] reserveBody, byte[] targetBytes, ObjectTarget target) {}
+
     private static final class JournalState {
         final DraftRecord draft;
+        final TransferEvent event;
+        volatile JournalState terminal;
         String phase = "RESERVED";
         String startSha;
         AnchorInstant startDeadline;
+        QueryJournalMutationReceipt reservation;
+        QueryJournalMutationReceipt started;
+        long primaryRevision;
+        long reservedRevision;
+        long startedRevision;
         long acknowledgedRevision;
+        long verifiedRevision;
+        long committedRevision;
         int acknowledgedReads;
         ObjectRefData acknowledged;
         boolean accepted;
-        JournalState(DraftRecord draft) { this.draft = draft; }
+
+        JournalState(DraftRecord draft, TransferEvent event) {
+            this.draft = draft;
+            this.event = event;
+        }
+
+        void advance(QueryJournalMutationResponse result) {
+            var receipt = result.hasEntered() ? result.getEntered().getReceipt() : result.getReceipt();
+            if (receipt.getAppliedRevision() <= primaryRevision) {
+                throw new IllegalStateException("Journal transition did not advance the selected primary");
+            }
+            primaryRevision = receipt.getAppliedRevision();
+            switch (receipt.getProgress().getActionValue()) {
+                case 2, 7 -> {
+                    reservation = receipt;
+                    reservedRevision = primaryRevision;
+                }
+                case 3, 8 -> {
+                    started = receipt;
+                    startedRevision = primaryRevision;
+                }
+                case 4, 9 -> acknowledgedRevision = primaryRevision;
+                case 5, 10 -> verifiedRevision = primaryRevision;
+                case 6, 11 -> committedRevision = primaryRevision;
+                default -> throw new IllegalStateException("Unknown journal transition");
+            }
+        }
+
         DraftRecord draft() { return draft; }
     }
 
@@ -1379,7 +1621,12 @@ final class MetaSqlSessionEndToEndTlsTest {
 
     private static final class JournalService extends QueryJournalServiceGrpc.QueryJournalServiceImplBase {
         private final State state;
-        JournalService(State state) { this.state = state; }
+        private final MemoryObjects objects;
+
+        JournalService(State state, MemoryObjects objects) {
+            this.state = state;
+            this.objects = objects;
+        }
 
         private boolean coordinatorCall() {
             return state.coordinatorLeaf.equals(CLIENT_LEAF.get()) && state.coordinatorEnrolled;
@@ -1403,8 +1650,12 @@ final class MetaSqlSessionEndToEndTlsTest {
                 StreamObserver<QueryJournalMutationResponse> out) {
             try {
                 int action = actionTag(request);
-                boolean allowed = (action == 2 || action == 6) ? coordinatorCall() : providerCall();
-                if (!allowed || !state.budgetProvisioned || !state.journalPolicyQualified) {
+                boolean allowed = switch (action) {
+                    case 2, 6, 7, 11 -> coordinatorCall();
+                    default -> providerCall();
+                };
+                if (!allowed || !state.budgetProvisioned || !state.journalPolicyQualified
+                        || !request.getRoute().equals(state.wire(state.executionRoute))) {
                     out.onNext(unavailable(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED));
                     out.onCompleted();
                     return;
@@ -1415,14 +1666,20 @@ final class MetaSqlSessionEndToEndTlsTest {
                     case ACK -> request.getAck().getCanonicalOriginalBody().toByteArray();
                     case VERIFY -> request.getVerify().getCanonicalOriginalBody().toByteArray();
                     case COMMIT -> request.getCommit().getCanonicalOriginalBody().toByteArray();
+                    case RESERVE_TERMINAL -> request.getReserveTerminal().getCanonicalOriginalBody().toByteArray();
+                    case START_TERMINAL -> request.getStartTerminal().getCanonicalOriginalBody().toByteArray();
+                    case ACK_TERMINAL -> request.getAckTerminal().getCanonicalOriginalBody().toByteArray();
+                    case VERIFY_TERMINAL -> request.getVerifyTerminal().getCanonicalOriginalBody().toByteArray();
+                    case COMMIT_TERMINAL -> request.getCommitTerminal().getCanonicalOriginalBody().toByteArray();
                     default -> throw new IllegalArgumentException("unsupported journal action");
                 };
                 out.onNext(switch (action) {
                     case 2 -> reserve(request, body);
-                    case 3 -> start(request, body);
-                    case 4 -> acknowledge(request, body);
-                    case 5 -> verify(request, body);
-                    case 6 -> commit(request, body);
+                    case 7 -> reserveTerminal(request, body);
+                    case 3, 8 -> start(request, body);
+                    case 4, 9 -> acknowledge(request, body);
+                    case 5, 10 -> verify(request, body);
+                    case 6, 11 -> commit(request, body);
                     default -> throw new IllegalArgumentException("unsupported journal action");
                 });
             } catch (RuntimeException failure) {
@@ -1459,43 +1716,102 @@ final class MetaSqlSessionEndToEndTlsTest {
             var existing = state.journals.get(draft.executionId());
             if (existing != null) {
                 if (existing.draft().draftSha().equals(draft.draftSha())) {
-                    return reply(request, existing.draft().executionId(), existing.draft().eventId(), 2, false);
+                    return replay(request, existing.reservation);
                 }
                 return unavailable(SourceAuthorityUnavailable.Reason.CONFLICT);
             }
             if (state.idempotency.containsKey(indexKey)) {
                 return unavailable(SourceAuthorityUnavailable.Reason.CONFLICT);
             }
-            state.journals.put(draft.executionId(), new JournalState(draft));
+            var event = new TransferEvent(0, draft.eventId(), draft.timestampMillis(), draft.draftSha(),
+                    draft.reserveBody(), draft.targetBytes(), target(draft));
+            var journal = new JournalState(draft, event);
+            state.journals.put(draft.executionId(), journal);
             state.idempotency.put(indexKey, draft.executionId());
-            return reply(request, draft.executionId(), draft.eventId(), 2, false);
+            return reply(request, journal, false);
         }
 
-        private org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget target(DraftRecord draft) {
+        private QueryJournalMutationResponse reserveTerminal(QueryJournalMutationRequest request, byte[] body) {
+            state.terminalReservations.incrementAndGet();
+            var reader = new ByteReader(body);
+            if (reader.u8() != 7) throw new IllegalArgumentException("terminal reserve action");
+            String queryId = reader.text();
+            String owner = reader.text();
+            String incarnation = reader.text();
+            long fence = reader.i64();
+            String certificate = hex(reader.bytes(32));
+            long enrollment = reader.i64();
+            int terminalState = reader.u8();
+            UUID eventId = uuid(reader.bytes(16));
+            long timestamp = reader.i64();
+            byte[] targetBytes = reader.rest();
+            var accepted = state.journals.get(queryId);
+            if (accepted == null || !accepted.accepted || !state.tenantActive
+                    || !currentOwner(queryId, owner, incarnation, fence, certificate, enrollment)
+                    || terminalState < 1 || terminalState > 3 || eventId.equals(accepted.event.eventId())
+                    || timestamp < accepted.event.timestampMillis()) {
+                return unavailable(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+            }
+            if (accepted.terminal != null) return unavailable(SourceAuthorityUnavailable.Reason.CONFLICT);
+            var fields = new QueryJournalIntentCodec.TerminalFields(
+                    new DdlOwner(state.anchors.get(queryId), certificate, enrollment),
+                    QueryJournalIntentCodec.TerminalState.values()[terminalState - 1], eventId, timestamp,
+                    accepted.draft().acceptanceSha());
+            var location = state.location;
+            var target = QueryJournalIntentCodec.providerTarget(location.baseKey(), location.revisionScopeSha256(),
+                    location.profile().type(), queryId, eventId, fields.canonicalBytes());
+            Instant deadline = Instant.ofEpochSecond(request.getAbsoluteDeadline().getEpochSecond(),
+                    request.getAbsoluteDeadline().getNano());
+            var expected = fields.reserve(target, deadline);
+            if (!expected.canonicalOriginalBody().equals(bytes(body))
+                    || !expected.operationId().equals(request.getOperationId())
+                    || !expected.intentSha256().equals(request.getIntentSha256())) {
+                return unavailable(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+            }
+            var event = new TransferEvent(terminalState, eventId, timestamp, expected.selector().draftSha256(),
+                    body, targetBytes, target);
+            accepted.terminal = new JournalState(accepted.draft(), event);
+            return reply(request, accepted.terminal, false);
+        }
+
+        private boolean currentOwner(String queryId, String owner, String incarnation, long fence,
+                String certificate, long enrollment) {
+            var anchor = state.anchors.get(queryId);
+            var identity = state.currentFence.getIdentity();
+            return state.membershipReady && anchor != null && anchor.expiresAt().isAfter(Instant.now())
+                    && owner.equals(anchor.ownerId()) && incarnation.equals(anchor.ownerIncarnation())
+                    && owner.equals(identity.getCoordinatorId()) && incarnation.equals(identity.getIncarnation())
+                    && anchor.fencingToken() == fence && state.coordinatorLeaf.equals(certificate)
+                    && state.currentEnrollmentLeaf.equals(certificate)
+                    && state.coordinatorEnrollmentRevision == enrollment;
+        }
+
+        private ObjectTarget target(DraftRecord draft) {
             StorageType provider = draft.provider() == 1 ? StorageType.S3 : StorageType.OSS;
-            return new org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget(
+            return new ObjectTarget(
                     new ExactObjectRevision.Target(provider, draft.scopeHex(), draft.objectKey(),
                             draft.size()), draft.contentSha());
         }
 
         private QueryJournalMutationResponse start(QueryJournalMutationRequest request, byte[] body) {
             var reader = new ByteReader(body);
-            if (reader.u8() != 3) throw new IllegalArgumentException("start action");
+            if (reader.u8() != actionTag(request)) throw new IllegalArgumentException("start action");
             String queryId = reader.text();
             UUID eventId = uuid(reader.bytes(16));
             String draftSha = hex(reader.bytes(32));
             String actorCert = hex(reader.bytes(32));
             long actorRevision = reader.i64();
-            var journal = state.journals.get(queryId);
-            if (journal == null || !journal.draft().draftSha().equals(draftSha)
-                    || !journal.draft().eventId().equals(eventId)
+            boolean terminal = actionTag(request) >= 7;
+            var journal = state.transfer(queryId, terminal);
+            if (journal == null || reader.remaining() != 0 || !journal.event.draftSha().equals(draftSha)
+                    || !journal.event.eventId().equals(eventId)
                     || !actorCert.equals(state.providerLeaf)
                     || actorRevision != state.providerEnrollmentRevision) {
                 return unavailable(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
             }
             if (!journal.phase.equals("RESERVED")) {
                 if (journal.phase.equals("STARTED") && journal.startSha != null) {
-                    return reply(request, queryId, eventId, 3, false);
+                    return replay(request, journal.started);
                 }
                 return unavailable(SourceAuthorityUnavailable.Reason.CONFLICT);
             }
@@ -1504,24 +1820,23 @@ final class MetaSqlSessionEndToEndTlsTest {
             var anchor = state.anchors.get(queryId);
             Instant deadline = Instant.ofEpochSecond(request.getAbsoluteDeadline().getEpochSecond(),
                     request.getAbsoluteDeadline().getNano());
-            Instant liveThrough = min(admission == null ? now : admission.expiresAt(),
-                    anchor == null ? now : anchor.expiresAt());
-            if (admission == null || anchor == null || !deadline.isAfter(now)
-                    || deadline.isAfter(liveThrough)) {
+            if (anchor == null || !deadline.isAfter(now) || deadline.isAfter(anchor.expiresAt())
+                    || (!terminal && (admission == null || deadline.isAfter(admission.expiresAt())))) {
                 return unavailable(SourceAuthorityUnavailable.Reason.DEADLINE);
             }
             var selector = new QueryJournalIntentCodec.Selector(queryId, eventId, draftSha);
             var actor = new QueryJournalIntentCodec.ProviderActor(actorCert, actorRevision);
-            journal.startSha = QueryJournalIntentCodec.startCommitment(selector, actor, target(journal.draft()),
-                    false, deadline);
+            journal.startSha = QueryJournalIntentCodec.startCommitment(selector, actor, journal.event.target(),
+                    terminal, deadline);
             journal.startDeadline = request.getAbsoluteDeadline();
             journal.phase = "STARTED";
-            return reply(request, queryId, eventId, 3, true);
+            if (terminal) state.terminalStarts.incrementAndGet();
+            return reply(request, journal, true);
         }
 
         private QueryJournalMutationResponse acknowledge(QueryJournalMutationRequest request, byte[] body) {
             var reader = new ByteReader(body);
-            if (reader.u8() != 4) throw new IllegalArgumentException("ack action");
+            if (reader.u8() != actionTag(request)) throw new IllegalArgumentException("ack action");
             String queryId = reader.text();
             UUID eventId = uuid(reader.bytes(16));
             String draftSha = hex(reader.bytes(32));
@@ -1529,27 +1844,42 @@ final class MetaSqlSessionEndToEndTlsTest {
             long actorRevision = reader.i64();
             String startSha = hex(reader.bytes(32));
             var ref = readRef(reader);
-            var journal = state.journals.get(queryId);
-            if (journal == null || !journal.draft().draftSha().equals(draftSha)
-                    || !journal.draft().eventId().equals(eventId)
+            boolean terminal = actionTag(request) >= 7;
+            var journal = state.transfer(queryId, terminal);
+            if (journal == null || reader.remaining() != 0 || !journal.event.draftSha().equals(draftSha)
+                    || !journal.event.eventId().equals(eventId)
                     || !actorCert.equals(state.providerLeaf)
                     || actorRevision != state.providerEnrollmentRevision
                     || !journal.phase.equals("STARTED")) {
                 return unavailable(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
             }
-            if (journal.startSha == null || !journal.startSha.equals(startSha)) {
+            if (journal.startSha == null || !journal.startSha.equals(startSha)
+                    || !matchesUpload(journal.event, ref)) {
                 return unavailable(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+            }
+            if (terminal && state.terminalFault == TerminalFault.MISSING_ACK) {
+                return unavailable(SourceAuthorityUnavailable.Reason.UNAVAILABLE);
             }
             journal.acknowledged = ref;
             journal.phase = "ACKNOWLEDGED";
-            var response = reply(request, queryId, eventId, 4, false);
-            journal.acknowledgedRevision = response.getReceipt().getAppliedRevision();
-            return response;
+            return reply(request, journal, false);
+        }
+
+        private boolean matchesUpload(TransferEvent event, ObjectRefData ref) {
+            String prefix = state.location.baseKey() + "/";
+            if (ref.provider() != 1 || !ref.objectKey().startsWith(prefix)) return false;
+            String path = ref.objectKey().substring(prefix.length());
+            var target = new ExactObjectRevision.Target(StorageType.S3, ref.scopeHex(), ref.objectKey(), ref.size());
+            byte[] contents = objects.contents.get(path);
+            return new ObjectTarget(target, ref.contentSha()).equals(event.target())
+                    && target.acknowledged(ref.version()).equals(objects.revisions.get(path))
+                    && contents != null && contents.length == ref.size()
+                    && Sha256Digests.sha256Hex(contents).equals(ref.contentSha());
         }
 
         private QueryJournalMutationResponse verify(QueryJournalMutationRequest request, byte[] body) {
             var reader = new ByteReader(body);
-            if (reader.u8() != 5) throw new IllegalArgumentException("verify action");
+            if (reader.u8() != actionTag(request)) throw new IllegalArgumentException("verify action");
             String queryId = reader.text();
             UUID eventId = uuid(reader.bytes(16));
             String draftSha = hex(reader.bytes(32));
@@ -1558,24 +1888,26 @@ final class MetaSqlSessionEndToEndTlsTest {
             String startSha = hex(reader.bytes(32));
             var ref = readRef(reader);
             String observedDraftSha = hex(reader.bytes(32));
-            var journal = state.journals.get(queryId);
-            if (journal == null || !journal.draft().draftSha().equals(draftSha)
-                    || !journal.draft().eventId().equals(eventId)
+            boolean terminal = actionTag(request) >= 7;
+            var journal = state.transfer(queryId, terminal);
+            if (journal == null || reader.remaining() != 0 || !journal.event.draftSha().equals(draftSha)
+                    || !journal.event.eventId().equals(eventId)
                     || !actorCert.equals(state.providerLeaf)
                     || actorRevision != state.providerEnrollmentRevision
                     || !journal.phase.equals("ACKNOWLEDGED")
                     || !journal.startSha.equals(startSha)
                     || !journal.acknowledged.equals(ref)
-                    || !observedDraftSha.equals(draftSha)) {
+                    || !observedDraftSha.equals(draftSha)
+                    || (terminal && state.terminalFault == TerminalFault.REJECT_VERIFY)) {
                 return unavailable(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
             }
             journal.phase = "VERIFIED";
-            return reply(request, queryId, eventId, 5, false);
+            return reply(request, journal, false);
         }
 
         private QueryJournalMutationResponse commit(QueryJournalMutationRequest request, byte[] body) {
             var reader = new ByteReader(body);
-            if (reader.u8() != 6) throw new IllegalArgumentException("commit action");
+            if (reader.u8() != actionTag(request)) throw new IllegalArgumentException("commit action");
             String queryId = reader.text();
             UUID eventId = uuid(reader.bytes(16));
             String draftSha = hex(reader.bytes(32));
@@ -1585,10 +1917,12 @@ final class MetaSqlSessionEndToEndTlsTest {
             long fence = reader.i64();
             String cert = hex(reader.bytes(32));
             long certRevision = reader.i64();
-            var journal = state.journals.get(queryId);
-            if (journal == null || !journal.phase.equals("VERIFIED")
-                    || !journal.draft().draftSha().equals(draftSha)
-                    || !journal.draft().eventId().equals(eventId)
+            boolean terminal = actionTag(request) >= 7;
+            var journal = state.transfer(queryId, terminal);
+            if (journal == null || reader.remaining() != 0 || !journal.phase.equals("VERIFIED")
+                    || !currentOwner(queryId, ownerId, ownerIncarnation, fence, cert, certRevision)
+                    || !journal.event.draftSha().equals(draftSha)
+                    || !journal.event.eventId().equals(eventId)
                     || !journal.draft().executionId().equals(executionId)
                     || !journal.draft().ownerId().equals(ownerId)
                     || !journal.draft().ownerIncarnation().equals(ownerIncarnation)
@@ -1598,8 +1932,13 @@ final class MetaSqlSessionEndToEndTlsTest {
                 return unavailable(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
             }
             journal.accepted = true;
-            journal.phase = "ACCEPTED";
-            return reply(request, queryId, eventId, 6, false);
+            journal.phase = terminal ? "TERMINAL" : "ACCEPTED";
+            if (terminal) state.terminalCommits.incrementAndGet();
+            var response = reply(request, journal, false);
+            if (terminal && state.terminalFault == TerminalFault.LOST_COMMIT_RECEIPT) {
+                return unavailable(SourceAuthorityUnavailable.Reason.UNAVAILABLE);
+            }
+            return response;
         }
 
         private static ObjectRefData readRef(ByteReader reader) {
@@ -1617,8 +1956,21 @@ final class MetaSqlSessionEndToEndTlsTest {
                     SourceAuthorityUnavailable.newBuilder().setReason(reason)).build();
         }
 
-        private QueryJournalMutationResponse reply(QueryJournalMutationRequest request, String queryId,
-                UUID eventId, int action, boolean entered) {
+        private static QueryJournalMutationResponse replay(QueryJournalMutationRequest request,
+                QueryJournalMutationReceipt original) {
+            if (!request.getOperationId().equals(original.getOperationId())
+                    || !request.getIntentSha256().equals(original.getIntentSha256())
+                    || !request.getAbsoluteDeadline().equals(original.getOriginalDeadline())) {
+                return unavailable(SourceAuthorityUnavailable.Reason.CONFLICT);
+            }
+            return QueryJournalMutationResponse.newBuilder().setReceipt(original).build();
+        }
+
+        private QueryJournalMutationResponse reply(QueryJournalMutationRequest request, JournalState journal,
+                boolean entered) {
+            String queryId = journal.draft().executionId();
+            UUID eventId = journal.event.eventId();
+            int action = actionTag(request);
             var receipt = QueryJournalMutationReceipt.newBuilder()
                     .setOperationId(request.getOperationId()).setIntentSha256(request.getIntentSha256())
                     .setOriginalDeadline(request.getAbsoluteDeadline()).setAppliedRevision(state.nextApplied())
@@ -1626,10 +1978,12 @@ final class MetaSqlSessionEndToEndTlsTest {
                             .setAction(QueryJournalAction.forNumber(action)).setQueryId(queryId)
                             .setEventId(bytes(uuidBytes(eventId))).setPrimarySha256(bytes(fixed(0x88))))
                     .build();
-            return entered
+            var result = entered
                     ? QueryJournalMutationResponse.newBuilder()
                         .setEntered(QueryJournalEntered.newBuilder().setReceipt(receipt)).build()
                     : QueryJournalMutationResponse.newBuilder().setReceipt(receipt).build();
+            journal.advance(result);
+            return result;
         }
 
         private static int actionTag(QueryJournalMutationRequest request) {
@@ -1640,7 +1994,8 @@ final class MetaSqlSessionEndToEndTlsTest {
         @Override public void readQueryJournalTransfer(ReadQueryJournalTransferRequest request,
                 StreamObserver<ReadQueryJournalTransferResponse> out) {
             try {
-                if (!providerCall()) {
+                if (!providerCall() || !request.hasTerminal()
+                        || !request.getExecutionRoute().equals(state.wire(state.executionRoute))) {
                     out.onNext(ReadQueryJournalTransferResponse.newBuilder().setUnavailable(
                             SourceAuthorityUnavailable.newBuilder()
                                     .setReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED)).build());
@@ -1648,9 +2003,9 @@ final class MetaSqlSessionEndToEndTlsTest {
                     return;
                 }
                 String queryId = request.getQueryId();
-                var journal = state.journals.get(queryId);
-                if (journal == null || !journal.draft().eventId().equals(uuid(request.getEventId().toByteArray()))
-                        || !journal.draft().draftSha().equals(hex(request.getOriginalDraftSha256().toByteArray()))) {
+                var journal = state.transfer(queryId, request.getTerminal());
+                if (journal == null || journal.accepted || !journal.event.eventId().equals(uuid(request.getEventId().toByteArray()))
+                        || !journal.event.draftSha().equals(hex(request.getOriginalDraftSha256().toByteArray()))) {
                     throw new IllegalStateException("unknown transfer");
                 }
                 Instant deadline = Instant.ofEpochSecond(request.getAbsoluteDeadline().getEpochSecond(),
@@ -1662,23 +2017,24 @@ final class MetaSqlSessionEndToEndTlsTest {
                         : state.admissions.get(queryId).expiresAt();
                 Instant anchorExpiry = state.anchors.get(queryId) == null ? expires
                         : state.anchors.get(queryId).expiresAt();
-                Instant liveThrough = min(min(admissionExpiry, anchorExpiry), now.plusSeconds(15));
+                Instant ownerExpiry = request.getTerminal() ? anchorExpiry : min(admissionExpiry, anchorExpiry);
+                Instant liveThrough = min(ownerExpiry, now.plusSeconds(15));
                 var policy = state.policy();
                 var observation = QueryJournalTransferObservation.newBuilder()
                         .setExecutionRoute(request.getExecutionRoute()).setApplied(log(state.nextApplied()))
                         .setObservedAt(at(observed)).setObservationExpiresAt(at(expires))
-                        .setPrimaryRevision(90).setPurpose(request.getPurpose())
+                        .setPrimaryRevision(journal.primaryRevision).setPurpose(request.getPurpose())
                         .setPhase(switch (journal.phase) {
                             case "RESERVED" -> QueryJournalTransferPhase.QUERY_JOURNAL_TRANSFER_RESERVED;
                             case "STARTED" -> QueryJournalTransferPhase.QUERY_JOURNAL_TRANSFER_STARTED;
                             case "ACKNOWLEDGED" -> QueryJournalTransferPhase.QUERY_JOURNAL_TRANSFER_ACKNOWLEDGED;
                             default -> QueryJournalTransferPhase.QUERY_JOURNAL_TRANSFER_VERIFIED;
                         })
-                        .setQueryId(queryId).setEventId(bytes(uuidBytes(journal.draft().eventId())))
-                        .setOriginalDraftSha256(hexBytes(journal.draft().draftSha()))
+                        .setQueryId(queryId).setEventId(bytes(uuidBytes(journal.event.eventId())))
+                        .setOriginalDraftSha256(hexBytes(journal.event.draftSha()))
                         .setTerminal(request.getTerminal())
-                        .setCanonicalOriginalReserveBody(bytes(journal.draft().reserveBody()))
-                        .setCanonicalImmutableTarget(bytes(journal.draft().targetBytes()))
+                        .setCanonicalOriginalReserveBody(bytes(journal.event.reserveBody()))
+                        .setCanonicalImmutableTarget(bytes(journal.event.targetBytes()))
                         .setOriginalEventAcceptanceSha256(hexBytes(journal.draft().acceptanceSha()))
                         .setProviderPolicy(policy)
                         .setOriginalLiveValidThrough(at(liveThrough));
@@ -1695,7 +2051,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                         ref = new ObjectRefData(ref.provider(), ref.scopeHex(), ref.objectKey(),
                                 "other-version", ref.size(), ref.contentSha());
                     }
-                    observation.setPrimaryRevision(journal.acknowledgedRevision - (state.changedRevision ? 1 : 0))
+                    observation.setPrimaryRevision(journal.primaryRevision - (state.changedRevision ? 1 : 0))
                             .setCanonicalAcknowledgedRef(bytes(encodeRef(ref)));
                 }
                 out.onNext(ReadQueryJournalTransferResponse.newBuilder().setObservation(observation).build());
@@ -1717,6 +2073,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                     out.onCompleted();
                     return;
                 }
+                state.acceptanceReads.incrementAndGet();
                 String queryId = state.idempotency.get(request.getPrincipal() + ":"
                         + hex(request.getOriginalIdempotencyKeySha256().toByteArray()));
                 var journal = queryId == null ? null : state.journals.get(queryId);
@@ -1746,7 +2103,9 @@ final class MetaSqlSessionEndToEndTlsTest {
                 Instant expires = deadline.isBefore(now.plusSeconds(2)) ? deadline : now.plusSeconds(2);
                 var draft = journal.draft();
                 byte[] ref = encodeAcceptedRef(draft, journal.acknowledged);
-                byte[] acceptedBody = encodeAcceptedBody(draft, journal.acknowledged);
+                var terminal = journal.terminal != null && journal.terminal.accepted ? journal.terminal : null;
+                long primary = terminal == null ? journal.committedRevision : terminal.committedRevision;
+                byte[] acceptedBody = encodeAcceptedBody(draft, journal.acknowledged, terminal);
                 var acceptedEvent = QueryJournalAcceptedEvent.newBuilder()
                         .setEventId(bytes(uuidBytes(draft.eventId()))).setTimestampMs(draft.timestampMillis())
                         .setCanonicalImmutableRef(bytes(ref))
@@ -1760,7 +2119,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                         .setQueryId(draft.executionId())
                         .setOriginalIdempotencyKeySha256(hexBytes(draft.idempotencySha()))
                         .setOriginalScopedRequestSha256(hexBytes(draft.requestFingerprint()))
-                        .setPrimaryRevision(90)
+                        .setPrimaryRevision(primary)
                         .setOriginalIssuer(state.issuerActor(request.getSourceRoute()))
                         .setIntendedProvider(state.providerActor(request.getExecutionRoute()))
                         .setCanonicalAcceptedBodySha256(ByteString.copyFrom(
@@ -1772,7 +2131,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                         .setSourceRoute(request.getSourceRoute())
                         .setExecutionRoute(request.getExecutionRoute())
                         .setApplied(log(appliedRevision)).setObservedAt(at(observed))
-                        .setObservationExpiresAt(at(expires)).setPrimaryRevision(90)
+                        .setObservationExpiresAt(at(expires)).setPrimaryRevision(primary)
                         .setTenant(draft.tenant()).setPrincipal(draft.principal())
                         .setQueryId(draft.executionId())
                         .setOriginalIdempotencyKeySha256(hexBytes(draft.idempotencySha()))
@@ -1781,6 +2140,18 @@ final class MetaSqlSessionEndToEndTlsTest {
                         .setExplicitKey(draft.explicitKey())
                         .setCanonicalOriginalAcceptedBody(bytes(acceptedBody))
                         .setAccepted(acceptedEvent).setFrameClaim(claim).build();
+                if (terminal != null) {
+                    byte[] terminalRef = encodeRef(terminal.acknowledged);
+                    var event = terminal.event;
+                    var horizon = at(Instant.ofEpochMilli(Math.addExact(event.timestampMillis(),
+                            draft.retentionMillis())));
+                    observation = observation.toBuilder().setTerminal(QueryJournalTerminalEvent.newBuilder()
+                                    .setStateValue(event.terminalState()).setEventId(bytes(uuidBytes(event.eventId())))
+                                    .setTimestampMs(event.timestampMillis()).setCanonicalImmutableRef(bytes(terminalRef)))
+                            .setOriginalReplayValidThrough(horizon)
+                            .setFrameClaim(claim.toBuilder().setOriginalReplayValidThrough(horizon)
+                                    .setTerminalRefSha256(bytes(Sha256Digests.sha256().digest(terminalRef)))).build();
+                }
                 out.onNext(ReadQueryJournalAcceptanceResponse.newBuilder().setObservation(observation).build());
             } catch (RuntimeException failure) {
                 out.onNext(ReadQueryJournalAcceptanceResponse.newBuilder().setUnavailable(
@@ -1792,6 +2163,10 @@ final class MetaSqlSessionEndToEndTlsTest {
 
         @Override public void resolveQueryJournal(ResolveQueryJournalRequest request,
                 StreamObserver<ResolveQueryJournalResponse> out) {
+            int action = actionTag(request.getOriginal());
+            if ((action == 9 && providerCall()) || (action == 11 && coordinatorCall())) {
+                state.terminalResolutions.incrementAndGet();
+            }
             out.onNext(ResolveQueryJournalResponse.newBuilder().setUnavailable(
                     SourceAuthorityUnavailable.newBuilder()
                             .setReason(SourceAuthorityUnavailable.Reason.UNAVAILABLE)).build());
@@ -1840,7 +2215,7 @@ final class MetaSqlSessionEndToEndTlsTest {
             return value;
         }
 
-        private static byte[] encodeAcceptedBody(DraftRecord draft, ObjectRefData original) {
+        private static byte[] encodeAcceptedBody(DraftRecord draft, ObjectRefData original, JournalState terminal) {
             if (original == null) throw new IllegalStateException("accepted without acknowledgement");
             try (var buffer = new ByteArrayOutputStream(); var out = new DataOutputStream(buffer)) {
                 text(out, draft.executionId());
@@ -1866,7 +2241,13 @@ final class MetaSqlSessionEndToEndTlsTest {
                 out.writeLong(draft.timestampMillis());
                 out.write(encodeAcceptedRef(draft, original));
                 out.write(HexFormat.of().parseHex(draft.acceptanceSha()));
-                out.writeByte(0);
+                out.writeBoolean(terminal != null);
+                if (terminal != null) {
+                    out.writeByte(terminal.event.terminalState());
+                    out.write(uuidBytes(terminal.event.eventId()));
+                    out.writeLong(terminal.event.timestampMillis());
+                    out.write(encodeRef(terminal.acknowledged));
+                }
                 return buffer.toByteArray();
             } catch (IOException failure) {
                 throw new AssertionError(failure);
@@ -1923,12 +2304,16 @@ final class MetaSqlSessionEndToEndTlsTest {
         volatile boolean failPut;
         volatile boolean failOpen;
         volatile boolean loseForegroundOnPut;
+        int liveChecksBeforeInterrupt;
         Duration putBudget;
         Duration statBudget;
         Duration readBudget;
         private final ObjectStoreAccessor accessor;
 
         void requireLive() {
+            if (liveChecksBeforeInterrupt > 0 && --liveChecksBeforeInterrupt == 0) {
+                Thread.currentThread().interrupt();
+            }
             if (loseForegroundOnPut && puts.get() > 0) {
                 throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
             }

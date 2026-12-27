@@ -69,6 +69,7 @@ fn file_acl_checks_match_original_namespace_and_space_scope_rules() {
         active: true,
         allowed_catalogs: vec!["lake".into()],
         allowed_schemas: vec!["raw".into()],
+        max_concurrent_queries: 32,
     };
     let membership = TenantMembership {
         tenant: "tenant-a".into(),
@@ -437,6 +438,7 @@ fn storage_profile_acl_checks_match_original_exact_object_type_and_view_rule() {
         active: true,
         allowed_catalogs: vec![],
         allowed_schemas: vec![],
+        max_concurrent_queries: 32,
     };
     let membership = TenantMembership {
         tenant: "tenant-a".into(),
@@ -733,4 +735,68 @@ fn membership_import_and_snapshot_reconcile_the_same_relative_key() {
         roster.finish()
     };
     assert_eq!(read(1, 1), read(9, 11));
+}
+
+#[test]
+fn tenant_query_limit_is_required_and_committed_by_the_java_bootstrap_roster() {
+    use crate::source::{
+        bootstrap::import::SourceBootstrapCell,
+        policy::InitialSourceRoster,
+        session::{SqlSessionCell, SqlTenantRoster},
+    };
+    let tenant = |max_concurrent_queries| {
+        AclCell::Tenant(TenantAuthority {
+            tenant: "tenant-a".into(),
+            active: true,
+            allowed_catalogs: vec![],
+            allowed_schemas: vec![],
+            max_concurrent_queries,
+        })
+    };
+    for limit in [0, 32, i32::MAX as u32] {
+        let cell = tenant(limit);
+        assert_eq!(AclCell::decode(&cell.encode(1).unwrap()), Ok((1, cell)));
+    }
+    let overflow = i32::MAX as u32 + 1;
+    assert_eq!(tenant(overflow).encode(1), Err(CodecError::Bounds));
+    let envelope = |p: &[u8]| {
+        storage::encode(
+            Kind::SourceAcl,
+            1,
+            FEATURE_SOURCE_PUBLICATION,
+            p,
+            MAX_ACL_CELL_BYTES,
+        )
+        .unwrap()
+    };
+    let mut payload = tenant(0).payload().unwrap();
+    payload.truncate(payload.len() - 4);
+    assert_eq!(
+        AclCell::decode(&envelope(&payload)),
+        Err(CodecError::Truncated)
+    );
+    payload.extend(overflow.to_be_bytes());
+    assert_eq!(
+        AclCell::decode(&envelope(&payload)),
+        Err(CodecError::Bounds)
+    );
+
+    // SourceBootstrapCodecTest.canonicalSourceBootstrapArtifactsMatchRustGolden
+    let mut roster = InitialSourceRoster::new();
+    for row in [
+        SourceBootstrapCell::Acl(AclCell::AuthorizationRevision(1)),
+        SourceBootstrapCell::Acl(tenant(32)),
+        SourceBootstrapCell::Session(SqlSessionCell::TenantRoster(
+            SqlTenantRoster::empty("tenant-a").unwrap(),
+        )),
+    ] {
+        let (key, raw) = row.encode_selected(1, 1).unwrap();
+        roster.observe(&key[9..], &raw).unwrap();
+    }
+    let (hash, records, bytes) = roster.finish();
+    assert_eq!((records, bytes), (3, 435));
+    assert_eq!(
+        meta_common::hex::encode_lower(&hash),
+        "213b6edc7e86265ffd3b3c020ed5cbcfea82d4ce079cc42c5d7ddd7749af35ff"
+    );
 }

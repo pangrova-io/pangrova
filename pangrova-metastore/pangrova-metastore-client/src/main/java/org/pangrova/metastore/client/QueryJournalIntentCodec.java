@@ -57,7 +57,19 @@ public final class QueryJournalIntentCodec {
         }
     }
 
-    public enum TerminalState { FINISHED, FAILED, CANCELLED }
+    public enum TerminalState {
+        FINISHED(1), FAILED(2), CANCELLED(3);
+
+        private final int tag;
+
+        TerminalState(int tag) {
+            this.tag = tag;
+        }
+
+        public int tag() {
+            return tag;
+        }
+    }
 
     public record TerminalDraft(SourceCatalogIntentCodec.DdlOwner owner, TerminalState state, UUID eventId,
             long timestampMillis, ObjectTarget target) {
@@ -82,6 +94,19 @@ public final class QueryJournalIntentCodec {
         }
     }
 
+    /** The event type selects all five original actions, including the single-use START. */
+    public sealed interface ProviderEvent permits EventFields, TerminalFields {
+        SourceCatalogIntentCodec.DdlOwner owner();
+        UUID eventId();
+        String acceptanceSha256();
+        byte[] canonicalBytes();
+        EncodedJournalIntent reserve(ObjectTarget target, Instant deadline);
+
+        default boolean terminal() {
+            return this instanceof TerminalFields;
+        }
+    }
+
     /**
      * Canonical provider event bytes before the immutable target is chosen.
      * The target's content digest is the SHA-256 of these exact bytes, so the
@@ -90,7 +115,7 @@ public final class QueryJournalIntentCodec {
     public record EventFields(SourceCatalogIntentCodec.DdlOwner owner, SourceIssuerIntentCodec.Owner subject,
             String idempotencySha256, String requestFingerprint, String admissionSha256,
             Optional<String> assignmentStatementSha256, boolean explicitKey, long retentionMillis,
-            UUID eventId, long timestampMillis, String acceptanceSha256) {
+            UUID eventId, long timestampMillis, String acceptanceSha256) implements ProviderEvent {
         public EventFields {
             Objects.requireNonNull(owner);
             Objects.requireNonNull(subject);
@@ -105,29 +130,62 @@ public final class QueryJournalIntentCodec {
         }
 
         /** Exact canonical body stored by the dedicated journal provider, never a target or credential. */
+        @Override
         public byte[] canonicalBytes() {
-            return encode(out -> {
-                SourceCatalogIntentCodec.writeOwner(out, owner);
-                SourceIssuerIntentCodec.writeOwner(out, subject);
-                out.write(digestBytes(idempotencySha256));
-                out.write(digestBytes(requestFingerprint));
-                out.write(digestBytes(admissionSha256));
-                out.writeBoolean(assignmentStatementSha256.isPresent());
-                if (assignmentStatementSha256.isPresent()) {
-                    out.write(digestBytes(assignmentStatementSha256.orElseThrow()));
-                }
-                out.writeBoolean(explicitKey);
-                out.writeLong(retentionMillis);
-                SourceIssuerIntentCodec.writeUuid(out, eventId);
-                out.writeLong(timestampMillis);
-                out.write(digestBytes(acceptanceSha256));
-            });
+            return encode(this::write);
+        }
+
+        private void write(DataOutputStream out) throws IOException {
+            SourceCatalogIntentCodec.writeOwner(out, owner);
+            SourceIssuerIntentCodec.writeOwner(out, subject);
+            out.write(digestBytes(idempotencySha256));
+            out.write(digestBytes(requestFingerprint));
+            out.write(digestBytes(admissionSha256));
+            out.writeBoolean(assignmentStatementSha256.isPresent());
+            if (assignmentStatementSha256.isPresent()) {
+                out.write(digestBytes(assignmentStatementSha256.orElseThrow()));
+            }
+            out.writeBoolean(explicitKey);
+            out.writeLong(retentionMillis);
+            SourceIssuerIntentCodec.writeUuid(out, eventId);
+            out.writeLong(timestampMillis);
+            out.write(digestBytes(acceptanceSha256));
+        }
+
+        @Override
+        public EncodedJournalIntent reserve(ObjectTarget target, Instant deadline) {
+            return QueryJournalIntentCodec.reserve(withTarget(target), deadline);
         }
 
         public Draft withTarget(ObjectTarget target) {
             return new Draft(owner, subject, idempotencySha256, requestFingerprint, admissionSha256,
                     assignmentStatementSha256, explicitKey, retentionMillis, eventId, timestampMillis,
                     acceptanceSha256, target);
+        }
+    }
+
+    /**
+     * A terminal transfer must prove the original accepted event's commitment. The commitment
+     * comes from that earlier event and is checked separately from the terminal draft bytes.
+     */
+    public record TerminalFields(SourceCatalogIntentCodec.DdlOwner owner, TerminalState state,
+            UUID eventId, long timestampMillis, String acceptanceSha256) implements ProviderEvent {
+        public TerminalFields {
+            Objects.requireNonNull(owner);
+            Objects.requireNonNull(state);
+            requireEvent(eventId);
+            if (timestampMillis < 0) throw invalid();
+            digestBytes(acceptanceSha256);
+        }
+
+        @Override
+        public byte[] canonicalBytes() {
+            return encode(out -> writeTerminalFields(out, owner, state, eventId, timestampMillis));
+        }
+
+        @Override
+        public EncodedJournalIntent reserve(ObjectTarget target, Instant deadline) {
+            return reserveTerminal(new TerminalDraft(owner, state, eventId, timestampMillis, target), deadline);
         }
     }
 
@@ -282,34 +340,23 @@ public final class QueryJournalIntentCodec {
     }
 
     private static void writeDraft(DataOutputStream out, Draft value) throws IOException {
-        SourceCatalogIntentCodec.writeOwner(out, value.owner());
-        SourceIssuerIntentCodec.writeOwner(out, value.subject());
-        out.write(digestBytes(value.idempotencySha256()));
-        out.write(digestBytes(value.requestFingerprint()));
-        out.write(digestBytes(value.admissionSha256()));
-        out.writeBoolean(value.assignmentStatementSha256().isPresent());
-        if (value.assignmentStatementSha256().isPresent()) {
-            out.write(digestBytes(value.assignmentStatementSha256().orElseThrow()));
-        }
-        out.writeBoolean(value.explicitKey());
-        out.writeLong(value.retentionMillis());
-        SourceIssuerIntentCodec.writeUuid(out, value.eventId());
-        out.writeLong(value.timestampMillis());
-        out.write(digestBytes(value.acceptanceSha256()));
+        new EventFields(value.owner(), value.subject(), value.idempotencySha256(), value.requestFingerprint(),
+                value.admissionSha256(), value.assignmentStatementSha256(), value.explicitKey(),
+                value.retentionMillis(), value.eventId(), value.timestampMillis(), value.acceptanceSha256()).write(out);
         out.write(ImmutableRootRefCodec.encodeTarget(value.target(), MAX_OBJECT_BYTES));
     }
 
     private static void writeTerminal(DataOutputStream out, TerminalDraft value) throws IOException {
-        SourceCatalogIntentCodec.writeOwner(out, value.owner());
-        int tag = switch (value.state()) {
-            case FINISHED -> 1;
-            case FAILED -> 2;
-            case CANCELLED -> 3;
-        };
-        out.writeByte(tag);
-        SourceIssuerIntentCodec.writeUuid(out, value.eventId());
-        out.writeLong(value.timestampMillis());
+        writeTerminalFields(out, value.owner(), value.state(), value.eventId(), value.timestampMillis());
         out.write(ImmutableRootRefCodec.encodeTarget(value.target(), MAX_OBJECT_BYTES));
+    }
+
+    private static void writeTerminalFields(DataOutputStream out, SourceCatalogIntentCodec.DdlOwner owner,
+            TerminalState state, UUID eventId, long timestampMillis) throws IOException {
+        SourceCatalogIntentCodec.writeOwner(out, owner);
+        out.writeByte(state.tag());
+        SourceIssuerIntentCodec.writeUuid(out, eventId);
+        out.writeLong(timestampMillis);
     }
 
     private static void writeSelector(DataOutputStream out, Selector selector) throws IOException {

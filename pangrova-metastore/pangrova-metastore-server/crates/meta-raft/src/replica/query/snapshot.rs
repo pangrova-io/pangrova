@@ -1,6 +1,7 @@
 //! Selected full-generation journal closure; exact pair, provider and future
 //! reserve accounting in one pinned ReadView, no provider I/O.
 use meta_protocol::{
+    command::AnchorReceipt,
     execution::owner::{self, ExecutionOwnerBudget, ExecutionTokenHighwater},
     journal::acceptance::{
         self as journal, CommittedJournalTransfer, JournalPairOccupancy, JournalRelativeRecord,
@@ -14,6 +15,7 @@ use meta_protocol::{
         EXECUTION_OWNER_SCOPE,
     },
     source::input::FrameTransferPhase,
+    source::publication::DdlExecutionOwner,
     source::session::{self, OriginalQueryAdmission},
     state::{self, ReceiptBudget},
     storage::PersistedLogId,
@@ -22,6 +24,27 @@ use meta_storage::{Family, ReadView};
 use std::io;
 fn err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
+}
+/// A pending event still needs its original publisher. Only a completed
+/// journal can retain a historical identity after a later grant.
+fn require_journal_owner(
+    original: &DdlExecutionOwner,
+    current: &AnchorReceipt,
+    terminal: bool,
+) -> io::Result<()> {
+    original
+        .require_query(current.execution_id.as_bytes())
+        .map_err(err)?;
+    if terminal && current.fencing_token > original.fence {
+        return Ok(());
+    }
+    if current.fencing_token != original.fence
+        || current.owner_id != original.owner_id
+        || current.owner_incarnation != original.owner_incarnation
+    {
+        return Err(err("journal owner differs from its execution grant"));
+    }
+    Ok(())
 }
 fn prior(revision: u64, applied: PersistedLogId) -> io::Result<()> {
     if revision == 0 || revision > applied.index {
@@ -455,10 +478,17 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
                 accepted_transfer.reserved_at,
             ),
         };
-        owner
-            .require_query(record.query_id().as_bytes())
-            .map_err(err)?;
         self.token.require_issued(owner.fence).map_err(err)?;
+        let key = state::authoritative_anchor_key(self.g, record.query_id()).map_err(err)?;
+        let (anchor_revision, anchor) =
+            state::AnchorState::decode(&self.need(Family::State, &key)?).map_err(err)?;
+        prior(anchor_revision, self.applied)?;
+        require_journal_owner(owner, &anchor.anchor, record.terminal())?;
+        if anchor.query_tenant.as_deref() != Some(subject.tenant.as_str())
+            || (anchor.retired && !record.terminal())
+        {
+            return Err(err("journal and tenant execution grant disagree"));
+        }
         let key =
             session::sql_query_admission_key(self.g, record.query_id().as_bytes()).map_err(err)?;
         let (ar, original) =
@@ -659,3 +689,6 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
         Ok(self.reserved_receipts)
     }
 }
+
+#[cfg(test)]
+mod tests;

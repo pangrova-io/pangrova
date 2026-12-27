@@ -115,6 +115,8 @@ pub struct TenantAuthority {
     pub active: bool,
     pub allowed_catalogs: Vec<String>,
     pub allowed_schemas: Vec<String>,
+    /// Zero blocks new tenant query slots without revoking existing ownership.
+    pub max_concurrent_queries: u32,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TenantMembership {
@@ -374,6 +376,10 @@ impl AclCell {
                 p.push(u8::from(t.active));
                 texts(&mut p, &t.allowed_catalogs, MAX_CATALOGS)?;
                 texts(&mut p, &t.allowed_schemas, MAX_CATALOGS)?;
+                if t.max_concurrent_queries > i32::MAX as u32 {
+                    return Err(CodecError::Bounds);
+                }
+                p.extend(t.max_concurrent_queries.to_be_bytes());
             }
             Self::Membership(m) => {
                 p.push(2);
@@ -447,6 +453,7 @@ impl AclCell {
                 active: boolean(&mut r)?,
                 allowed_catalogs: read_texts(&mut r, MAX_CATALOGS)?,
                 allowed_schemas: read_texts(&mut r, MAX_CATALOGS)?,
+                max_concurrent_queries: r.u32()?,
             }),
             2 => Self::Membership(TenantMembership {
                 tenant: read_string(&mut r)?,

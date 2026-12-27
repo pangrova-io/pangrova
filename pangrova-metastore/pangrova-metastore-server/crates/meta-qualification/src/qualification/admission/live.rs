@@ -36,6 +36,7 @@ pub(super) fn source_policy_fixture(
             active: true,
             allowed_catalogs: vec![],
             allowed_schemas: vec![],
+            max_concurrent_queries: 32,
         })),
         SourceBootstrapCell::Session(SqlSessionCell::TenantRoster(
             SqlTenantRoster::empty("tenant-a").unwrap(),
@@ -104,6 +105,7 @@ pub(super) fn execution_owner_request(
     let action = match &intent.action {
         ExecutionAction::AcquireFresh { lease_millis } => {
             A::AcquireFresh(wire::ExecutionAcquireFresh {
+                tenant_permit: None,
                 lease_millis: Some(*lease_millis),
             })
         }

@@ -2024,6 +2024,8 @@ mod tests {
             },
             version: 1,
             recovery_drain_state: 0,
+            retired: false,
+            query_tenant: None,
             coordinator_work_token: None,
             coordinator_work_identity: None,
             coordinator_work_exited: false,
@@ -2224,6 +2226,7 @@ mod tests {
             task_windows: 0,
             task_window_slots: 0,
             task_window_credits: 0,
+            released_task_records: 0,
             max_anchors: 2,
             max_protections: 2,
             max_windows: 2,
@@ -2282,7 +2285,61 @@ mod tests {
             b
         );
         assert_eq!(b.future_bytes().unwrap(), 1000 + capacity);
-        assert_eq!(b.future_records().unwrap(), 14);
+        assert_eq!(b.future_records().unwrap(), 16);
+
+        // The signed record limit is 21. One execution reserves five rows,
+        // released tasks retain fourteen, leaving exactly one journal pair.
+        let shared = ExecutionOwnerBudget {
+            max_task_windows: 1,
+            max_task_window_slots: 2,
+            max_task_window_credits: 1,
+            max_journal_records: 4,
+            max_journal_bytes: 2 * capacity,
+            max_bytes: 65536,
+            anchors: 1,
+            protections: 1,
+            bytes: 8192,
+            released_task_records: 14,
+            ..b
+        };
+        assert_eq!(shared.future_records().unwrap(), 21);
+        let full = shared
+            .replace_journal_pair(None, Some(first))
+            .unwrap()
+            .unwrap();
+        assert_eq!(full.journal_reserved_bytes, first.reserved());
+        assert!(full
+            .replace_journal_pair(None, Some(first))
+            .unwrap()
+            .is_none());
+        assert!(full
+            .replace_occupancy(0, 128, true, true)
+            .unwrap()
+            .is_none());
+        assert!(full
+            .replace_window_occupancy(0, 128, false, true)
+            .unwrap()
+            .is_none());
+        assert!(full
+            .apply_task_window_change(0, 512, 1, 1, 1, 0)
+            .unwrap()
+            .is_none());
+        let excess = ExecutionOwnerBudget {
+            released_task_records: 15,
+            ..full
+        };
+        assert!(excess.encode(14).is_err());
+        let settled = full
+            .replace_journal_pair(Some(first), Some(terminal))
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.journal_reserved_bytes, 0);
+        assert_eq!(settled.journal_bytes, terminal.bytes());
+        assert_eq!(settled.released_task_records, 14);
+        assert_eq!(
+            settled.replace_journal_pair(Some(terminal), None).unwrap(),
+            Some(shared)
+        );
     }
     #[test]
     fn terminal_start_cannot_precede_initial_acceptance_commit_even_with_later_terminal_commit() {

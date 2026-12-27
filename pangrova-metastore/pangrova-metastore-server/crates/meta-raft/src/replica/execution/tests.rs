@@ -446,9 +446,7 @@ fn full_sql_quota_fixture(policy: &mut SourceScopePolicy, page: &mut SourceBoots
     use meta_protocol::{
         source::acl::{AclCell, TenantMembership},
         source::bootstrap::import::SourceBootstrapCell,
-        source::policy::InitialSourceRoster,
     };
-    use sha2::{Digest, Sha256};
     for group in 0..16u8 {
         page.rows.push(SourceBootstrapCell::Acl(AclCell::Membership(
             TenantMembership {
@@ -458,6 +456,12 @@ fn full_sql_quota_fixture(policy: &mut SourceScopePolicy, page: &mut SourceBoots
             },
         )));
     }
+    rebuild_source_roster(policy, page);
+}
+
+fn rebuild_source_roster(policy: &mut SourceScopePolicy, page: &mut SourceBootstrapImportPage) {
+    use meta_protocol::source::policy::InitialSourceRoster;
+    use sha2::{Digest, Sha256};
     page.rows
         .sort_by_key(|r| r.encode_selected(1, 1).unwrap().0);
     let mut roster = InitialSourceRoster::new();
@@ -495,6 +499,7 @@ pub(in crate::replica) enum SourceFixture {
     Standard,
     IncompletePage,
     FullQuota,
+    TenantLimit(u32),
     ReceiptLimit(u32),
 }
 
@@ -524,6 +529,21 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
         if matches!(source, SourceFixture::FullQuota) {
             full_sql_quota_fixture(&mut policy, &mut page);
         }
+        if let SourceFixture::TenantLimit(limit) = source {
+            use meta_protocol::source::{acl::AclCell, bootstrap::import::SourceBootstrapCell};
+            let tenant = page
+                .rows
+                .iter_mut()
+                .find_map(|row| match row {
+                    SourceBootstrapCell::Acl(AclCell::Tenant(t)) if t.tenant == "tenant-a" => {
+                        Some(t)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            tenant.max_concurrent_queries = limit;
+            rebuild_source_roster(&mut policy, &mut page);
+        }
         // The old 16 MiB fixture rejected the very first real source provision.
         // Prove the reason against the actual selected signed root reservation,
         // exact signed source domain/watch maxima and canonical recovery slots,
@@ -541,7 +561,9 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
             30,
         );
         match source {
-            SourceFixture::Standard | SourceFixture::IncompletePage => {}
+            SourceFixture::Standard
+            | SourceFixture::IncompletePage
+            | SourceFixture::TenantLimit(_) => {}
             SourceFixture::FullQuota => source_spec.receipt_budget.max_count = 160,
             SourceFixture::ReceiptLimit(max) => {
                 source_spec.receipt_budget.max_receipt_payload = max
@@ -828,6 +850,7 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
             task_windows: 0,
             task_window_slots: 0,
             task_window_credits: 0,
+            released_task_records: 0,
         };
         let mut execution_spec = spec(
             RegistryProvisionPolicy::ExecutionOwner {
@@ -2028,7 +2051,9 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
             &sm,
             b"acquire-original-journal",
             query,
-            ExecutionAction::AcquireFresh {
+            ExecutionAction::AcquireTenant {
+                tenant_id: admission.owner.tenant.clone(),
+                max_concurrent_queries: 32,
                 lease_millis: 20_000,
             },
             4,

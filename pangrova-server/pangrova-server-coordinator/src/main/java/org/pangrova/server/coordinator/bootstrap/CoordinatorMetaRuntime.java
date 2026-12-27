@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.server.coordinator.bootstrap.catalog.CoordinatorCatalogSynchronizer;
+import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.config.MetaDeploymentSettings;
@@ -87,6 +88,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     private final Object renewalMonitor = new Object();
     private final ScheduledExecutorService scheduler;
     private CoordinatorMembershipSession session;
+    private QueryOwnerEndpoint registeredQueryOwner;
     private volatile WorkerManager workerManager;
     private ScheduledFuture<?> renewalTask;
     private ScheduledFuture<?> workerTask;
@@ -180,12 +182,15 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                 .setIdentity(CoordinatorProcessIdentity.newBuilder()
                         .setCoordinatorId(coordinatorId).setIncarnation(incarnation))
                 .setHost(host).setHttpPort(httpPort).build();
+        var endpoint = new QueryOwnerEndpoint(registration.getIdentity().getCoordinatorId(),
+                registration.getIdentity().getIncarnation(), registration.getHost(), registration.getHttpPort());
         session = client.coordinatorMembership(coordinatorRegistryRoute, registration, tuning.lease());
         CoordinatorMembershipReceipt registeredReceipt = session.register(Optional.empty(),
                 MetaCallDeadline.absoluteAfter(tuning.callBudget()));
         if (registeredReceipt.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED) {
             throw new IllegalStateException("Coordinator Meta registration not committed");
         }
+        registeredQueryOwner = endpoint;
         registered = true;
         // Only Renew extends the registered lease. Start its independent owner
         // before catalog materialization and the initial Worker list can block.
@@ -269,6 +274,12 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
             throw new IllegalStateException("Coordinator Meta membership is not initialized");
         }
         return session.expectedPrivatePeerFence();
+    }
+
+    /** HTTP coordinates from the one committed registration, available only under its current Ready lease. */
+    QueryOwnerEndpoint readyQueryOwner() {
+        requireLive();
+        return registeredQueryOwner;
     }
 
     /** Fresh current Coordinator enrollment on the selected channel, never a cached identity. */

@@ -348,6 +348,85 @@ async fn original_quality_parent_unique_rejects_invalid_snapshot_before_selector
     drop(db);
 }
 #[tokio::test]
+async fn tenant_slot_snapshot_requires_the_exact_charged_anchor_before_selection() {
+    use meta_protocol::execution::tenant::QuerySlot;
+
+    for missing in [false, true] {
+        let fixture = Fixture::new();
+        let (db, mut sm, mut execution) = fixture.qualified().await;
+        let slot = QuerySlot {
+            tenant_id: "tenant-a".into(),
+            execution_id: "limited".into(),
+        };
+        let grant = execution
+            .operation(
+                &db,
+                &sm,
+                b"acquire-limited",
+                &slot.execution_id,
+                ExecutionAction::AcquireTenant {
+                    lease_millis: 20_000,
+                    tenant_id: slot.tenant_id.clone(),
+                    max_concurrent_queries: 1,
+                },
+                4,
+                30,
+            )
+            .await;
+        assert!(
+            matches!(&grant, TypedResponse::ExecutionOwner(_)),
+            "{grant:?}"
+        );
+        let current = sm.applied_state().await.unwrap().0.unwrap().index;
+        let before = sm.qualification_records().await.unwrap();
+        let mut rows = before.clone();
+        let key = slot.key(1).unwrap();
+        let pos = rows
+            .iter()
+            .position(|(family, k, _)| {
+                *family == SnapshotFamily::Auxiliary && k.as_slice() == &key[9..]
+            })
+            .unwrap();
+        let (revision, selected) = QuerySlot::decode(&rows[pos].2).unwrap();
+        assert_eq!(selected, slot);
+        let reason = if missing {
+            // Repair byte accounting so only the missing reverse index can fail.
+            let (_, _, raw) = rows.remove(pos);
+            let budget_key = owner::budget_key(1).unwrap();
+            let row = rows
+                .iter_mut()
+                .find(|(family, k, _)| {
+                    *family == SnapshotFamily::State && k.as_slice() == &budget_key[9..]
+                })
+                .unwrap();
+            let (rev, mut budget) = ExecutionOwnerBudget::decode(&row.2).unwrap();
+            budget.bytes -= (key.len() + raw.len()) as u64;
+            row.2 = budget.encode(rev).unwrap();
+            "execution domain exact committed occupancy or index bijection mismatch"
+        } else {
+            // A canonical same-sized key and value still need a matching primary.
+            let other = QuerySlot {
+                tenant_id: "tenant-b".into(),
+                ..slot
+            };
+            rows[pos].1 = other.key(1).unwrap()[9..].to_vec();
+            rows[pos].2 = other.encode(revision).unwrap();
+            "tenant slot does not match charged execution"
+        };
+        let selector = generation(&db);
+        let err = install_current(&mut sm, current + 1, rows)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        assert_eq!(generation(&db), selector);
+        assert_eq!(
+            sm.applied_state().await.unwrap().0,
+            Some(Fixture::id(current))
+        );
+        assert_eq!(sm.qualification_records().await.unwrap(), before);
+    }
+}
+#[tokio::test]
 async fn reopen_missing_reverse_owner_index_refuses_before_serving() {
     let f = Fixture::new();
     let (db, sm, mut e) = f.qualified().await;

@@ -38,19 +38,19 @@ pub fn require_scope(scope: &[u8]) -> Result<(), CodecError> {
     }
     Ok(())
 }
-fn id(v: &str) -> Result<(), CodecError> {
+pub(super) fn id(v: &str) -> Result<(), CodecError> {
     state::authoritative_anchor_key(1, v)?;
     if v == ROOT_RECOVERY_EXECUTION_ID {
         return Err(bad());
     }
     Ok(())
 }
-fn read_id(c: &mut Cursor<'_>) -> Result<String, CodecError> {
+pub(super) fn read_id(c: &mut Cursor<'_>) -> Result<String, CodecError> {
     let s = String::from_utf8(read_frame(c, 512)?).map_err(|_| CodecError::Utf8)?;
     id(&s)?;
     Ok(s)
 }
-fn key(g: u64, tag: u8, scope: &[u8], fields: &[&[u8]]) -> Result<Vec<u8>, CodecError> {
+pub(super) fn key(g: u64, tag: u8, scope: &[u8], fields: &[&[u8]]) -> Result<Vec<u8>, CodecError> {
     let mut out = state::generation_prefix(g)?;
     out.extend([tag, 1]);
     framed(&mut out, scope)?;
@@ -162,8 +162,12 @@ pub struct ExecutionOwnerBudget {
     pub task_windows: u64,
     pub task_window_slots: u64,
     pub task_window_credits: u64,
+    /// Released roots and their actual slots remain readable after custody ends.
+    pub released_task_records: u64,
 }
 impl ExecutionOwnerBudget {
+    const PAYLOAD_BYTES: usize = 23 * 8;
+
     pub fn validate(self) -> Result<(), CodecError> {
         if self.max_anchors == 0
             || self.max_protections < self.max_anchors
@@ -191,7 +195,10 @@ impl ExecutionOwnerBudget {
             || (self.max_task_windows == 0)
                 && (self.task_windows != 0
                     || self.task_window_slots != 0
-                    || self.task_window_credits != 0)
+                    || self.task_window_credits != 0
+                    || self.released_task_records != 0)
+            || self.released_task_records > 0 && self.bytes == 0
+            || !self.fits_record_limit()
             || (self.task_windows == 0) != (self.task_window_slots == 0)
             || (self.task_windows == 0) != (self.task_window_credits == 0)
             || self.max_journal_records < 2
@@ -212,22 +219,66 @@ impl ExecutionOwnerBudget {
         }
         Ok(())
     }
+    // Reserve owner, expiry and tenant indexes even when not yet materialized.
+    // Read windows and journal pairs include their reverse indexes. An open
+    // task window holds every slot in its envelope until proven release.
+    fn records(
+        anchors: u64,
+        protections: u64,
+        windows: u64,
+        journal_records: u64,
+        task_windows: u64,
+        task_slots: u64,
+    ) -> u128 {
+        4 * u128::from(anchors)
+            + u128::from(protections)
+            + 2 * u128::from(windows)
+            + u128::from(journal_records)
+            + u128::from(task_windows)
+            + u128::from(task_slots)
+    }
+
+    fn record_limit(&self) -> u128 {
+        Self::records(
+            self.max_anchors,
+            self.max_protections,
+            self.max_windows,
+            self.max_journal_records,
+            self.max_task_windows,
+            self.max_task_window_slots,
+        )
+    }
+
+    fn fits_record_limit(&self) -> bool {
+        let reserved = Self::records(
+            self.anchors,
+            self.protections,
+            self.windows,
+            self.journal_records,
+            self.task_windows,
+            self.task_window_slots,
+        );
+        reserved + u128::from(self.released_task_records) <= self.record_limit()
+    }
+
+    fn admit(self) -> Result<Option<Self>, CodecError> {
+        if !self.fits_record_limit() {
+            return Ok(None);
+        }
+        self.validate()?;
+        Ok(Some(self))
+    }
+
     pub fn future_records(self) -> Result<u64, CodecError> {
         self.validate()?;
-        self.max_anchors
-            .checked_mul(3)
-            .and_then(|v| v.checked_add(self.max_protections))
-            .and_then(|v| v.checked_add(self.max_windows.checked_mul(2)?))
-            .and_then(|v| v.checked_add(self.max_journal_records))
-            .and_then(|v| v.checked_add(self.max_task_windows))
-            .and_then(|v| v.checked_add(self.max_task_window_slots))
-            .ok_or(CodecError::Bounds)
+        u64::try_from(self.record_limit()).map_err(|_| CodecError::Bounds)
     }
     pub fn uses_task_window(&self) -> bool {
         self.max_task_windows != 0
             || self.task_windows != 0
             || self.task_window_slots != 0
             || self.task_window_credits != 0
+            || self.released_task_records != 0
     }
     fn task_window_features(&self) -> u64 {
         if self.uses_task_window() {
@@ -268,6 +319,7 @@ impl ExecutionOwnerBudget {
             self.task_windows,
             self.task_window_slots,
             self.task_window_credits,
+            self.released_task_records,
         ] {
             p.extend(v.to_be_bytes())
         }
@@ -278,7 +330,7 @@ impl ExecutionOwnerBudget {
                 | crate::journal::acceptance::FEATURE_QUERY_JOURNAL
                 | self.task_window_features(),
             &p,
-            176,
+            Self::PAYLOAD_BYTES,
         )
     }
     pub fn decode(raw: &[u8]) -> Result<(u64, Self), CodecError> {
@@ -287,7 +339,7 @@ impl ExecutionOwnerBudget {
             Kind::ExecutionOwnerBudget,
             raw,
             base | crate::task::window::FEATURE_TASK_WINDOW,
-            176,
+            Self::PAYLOAD_BYTES,
         )?;
         let mut c = Cursor::new(p);
         let v = Self {
@@ -313,6 +365,7 @@ impl ExecutionOwnerBudget {
             task_windows: c.u64()?,
             task_window_slots: c.u64()?,
             task_window_credits: c.u64()?,
+            released_task_records: c.u64()?,
         };
         c.finish()?;
         if features != (base | v.task_window_features()) {
@@ -330,6 +383,7 @@ impl ExecutionOwnerBudget {
         windows_delta: i64,
         slots_delta: i64,
         credits_delta: i64,
+        slots_reserved: u32,
     ) -> Result<Option<Self>, CodecError> {
         self.validate()?;
         let apply = |value: u64, delta: i64| -> Result<u64, CodecError> {
@@ -338,6 +392,19 @@ impl ExecutionOwnerBudget {
             } else {
                 value.checked_sub(delta.unsigned_abs()).ok_or_else(bad)
             }
+        };
+        // A released root converts its reservation to the exact surviving
+        // rows once. This can only free space, even at the record ceiling.
+        let released = match windows_delta {
+            -1 if slots_delta < 0
+                && credits_delta < 0
+                && u64::from(slots_reserved) <= slots_delta.unsigned_abs() =>
+            {
+                1 + u64::from(slots_reserved)
+            }
+            0 if slots_delta == 0 && credits_delta == 0 => 0,
+            1 if slots_delta > 0 && credits_delta > 0 && slots_reserved == 0 => 0,
+            _ => return Err(bad()),
         };
         let task_windows = apply(self.task_windows, windows_delta)?;
         let task_window_slots = apply(self.task_window_slots, slots_delta)?;
@@ -359,11 +426,14 @@ impl ExecutionOwnerBudget {
             task_windows,
             task_window_slots,
             task_window_credits,
+            released_task_records: self
+                .released_task_records
+                .checked_add(released)
+                .ok_or(CodecError::Bounds)?,
             bytes,
             ..self
         };
-        next.validate()?;
-        Ok(Some(next))
+        next.admit()
     }
     pub fn replace_occupancy(
         self,
@@ -396,8 +466,7 @@ impl ExecutionOwnerBudget {
         {
             return Ok(None);
         }
-        next.validate()?;
-        Ok(Some(next))
+        next.admit()
     }
     pub fn replace_window_occupancy(
         self,
@@ -427,8 +496,7 @@ impl ExecutionOwnerBudget {
             bytes,
             ..self
         };
-        next.validate()?;
-        Ok(Some(next))
+        next.admit()
     }
     /// Paired current original primary/index occupancy; exact old/new bytes
     /// are derived from the same selected physical key+value preimages.
@@ -469,8 +537,7 @@ impl ExecutionOwnerBudget {
             journal_reserved_bytes: reserved,
             ..self
         };
-        next.validate()?;
-        Ok(Some(next))
+        next.admit()
     }
 }
 pub fn budget_key(g: u64) -> Result<Vec<u8>, CodecError> {
@@ -919,7 +986,10 @@ impl ExecutionExpiryIndex {
         if ar == 0 || pr == 0 || p.execution_id != a.anchor.execution_id {
             return Err(bad());
         }
-        if a.coordinator_work_token.is_some() && !a.coordinator_work_exited || p.windows != 0 {
+        if a.retired
+            || a.coordinator_work_token.is_some() && !a.coordinator_work_exited
+            || p.windows != 0
+        {
             return Ok(None);
         }
         Ok(Some(Self {
@@ -1061,6 +1131,14 @@ pub enum ExecutionAction {
     AcquireFresh {
         lease_millis: i64,
     },
+    AcquireTenant {
+        lease_millis: i64,
+        tenant_id: String,
+        max_concurrent_queries: u32,
+    },
+    Retire {
+        old: ExpectedExecution,
+    },
     ReplaceExpired {
         old: ExpectedExecution,
         lease_millis: i64,
@@ -1141,6 +1219,24 @@ impl ExecutionOwnerIntent {
                 p.push(1);
                 p.extend(lease_millis.to_be_bytes())
             }
+            ExecutionAction::AcquireTenant {
+                lease_millis,
+                tenant_id,
+                max_concurrent_queries,
+            } => {
+                super::tenant::validate_id(tenant_id)?;
+                if *lease_millis <= 0 || !(1..=i32::MAX as u32).contains(max_concurrent_queries) {
+                    return Err(bad());
+                }
+                p.push(7);
+                p.extend(lease_millis.to_be_bytes());
+                framed(p, tenant_id.as_bytes())?;
+                p.extend(max_concurrent_queries.to_be_bytes());
+            }
+            ExecutionAction::Retire { old } => {
+                p.push(8);
+                old.append(p, &self.execution_id)?;
+            }
             ExecutionAction::ReplaceExpired { old, lease_millis } => {
                 if *lease_millis <= 0 {
                     return Err(bad());
@@ -1183,6 +1279,14 @@ impl ExecutionOwnerIntent {
         let action = match c.u8()? {
             1 => ExecutionAction::AcquireFresh {
                 lease_millis: c.u64()? as i64,
+            },
+            7 => ExecutionAction::AcquireTenant {
+                lease_millis: c.u64()? as i64,
+                tenant_id: super::tenant::read_id(c)?,
+                max_concurrent_queries: c.u32()?,
+            },
+            8 => ExecutionAction::Retire {
+                old: ExpectedExecution::read(c, &execution_id)?,
             },
             2 => ExecutionAction::ReplaceExpired {
                 old: ExpectedExecution::read(c, &execution_id)?,
@@ -1325,6 +1429,7 @@ pub enum ExecutionOwnerRejection {
     Conflict,
     Protected,
     Capacity,
+    TenantCapacity,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ExecutionOwnerOutcome {
@@ -1332,6 +1437,7 @@ pub enum ExecutionOwnerOutcome {
         anchor: AnchorReceipt,
         anchor_version: i64,
         recovery_drain_state: u8,
+        retired: bool,
     },
     RenewedOwned {
         anchors: Vec<AnchorReceipt>,
@@ -1387,6 +1493,7 @@ impl ExecutionOwnerReceipt {
                 anchor,
                 anchor_version,
                 recovery_drain_state,
+                retired,
             } => {
                 self.require_anchor_owner(anchor)?;
                 if *anchor_version <= 0 || *recovery_drain_state > 2 {
@@ -1395,7 +1502,8 @@ impl ExecutionOwnerReceipt {
                 p.push(1);
                 state::append_anchor(anchor, &mut p)?;
                 p.extend(anchor_version.to_be_bytes());
-                p.push(*recovery_drain_state)
+                p.push(*recovery_drain_state);
+                p.push(u8::from(*retired))
             }
             ExecutionOwnerOutcome::RenewedOwned { anchors }
             | ExecutionOwnerOutcome::ClaimedExpired { anchors } => {
@@ -1465,6 +1573,11 @@ impl ExecutionOwnerReceipt {
                 anchor: state::read_anchor(&mut c)?,
                 anchor_version: c.u64()? as i64,
                 recovery_drain_state: c.u8()?,
+                retired: match c.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(CodecError::NonCanonical),
+                },
             },
             2 | 5 => {
                 let count = usize::try_from(c.u32()?).map_err(|_| CodecError::Bounds)?;
@@ -1515,8 +1628,21 @@ impl ExecutionOwnerReceipt {
         }
         match (&self.outcome, &intent.action) {
             (
-                ExecutionOwnerOutcome::Anchor { anchor, .. },
+                ExecutionOwnerOutcome::Anchor {
+                    anchor,
+                    retired: true,
+                    ..
+                },
+                ExecutionAction::Retire { .. },
+            ) if anchor.execution_id == intent.execution_id => Ok(()),
+            (
+                ExecutionOwnerOutcome::Anchor {
+                    anchor,
+                    retired: false,
+                    ..
+                },
                 ExecutionAction::AcquireFresh { .. }
+                | ExecutionAction::AcquireTenant { .. }
                 | ExecutionAction::ReplaceExpired { .. }
                 | ExecutionAction::Yield { .. },
             ) if anchor.execution_id == intent.execution_id => Ok(()),
@@ -1558,6 +1684,7 @@ pub enum ExecutionRelativeValue {
     Window(ExecutionReadWindow),
     WindowIndex(ExecutionReadWindowIndex),
     ExpiryIndex(ExecutionExpiryIndex),
+    QuerySlot(super::tenant::QuerySlot),
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExecutionRelativeRecord {
@@ -1635,6 +1762,15 @@ pub fn validate_relative_record(
                 ExecutionRelativeValue::WindowIndex(v),
             )
         }
+        (super::tenant::SLOT_TAG, true) => {
+            let (revision, slot) = super::tenant::QuerySlot::decode(value)?;
+            c.take(c.rest.len())?;
+            (
+                slot.key(1)?,
+                revision,
+                ExecutionRelativeValue::QuerySlot(slot),
+            )
+        }
         (EXPIRY_TAG, true) => {
             let v = ExecutionExpiryIndex::decode(value)?;
             let rest = c.rest.len();
@@ -1708,6 +1844,15 @@ mod tests {
                     lease_millis: 5000,
                 },
             ),
+            (
+                "limited",
+                ExecutionAction::AcquireTenant {
+                    lease_millis: 5000,
+                    tenant_id: "租户a".into(),
+                    max_concurrent_queries: 3,
+                },
+            ),
+            ("retire", ExecutionAction::Retire { old: own.clone() }),
             ("yield", ExecutionAction::Yield { old: own }),
             ("bulk", ExecutionAction::RenewOwned { lease_millis: 5000 }),
         ] {
@@ -1726,6 +1871,8 @@ mod tests {
             let expected = match name {
                 "acquire" => "af93353ad1c61fa6262be82c50d3a264532ecfe49e7d22b76ff14d84937e85bf",
                 "replace" => "43bae4939ca6ece15148c08ad7967f7e6b8f8ccdce094d32a52c98019c59b888",
+                "limited" => "8dda656223336918e837868c5c33120f81046eb513ee9052acc697b92e7b87d6",
+                "retire" => "d83a6aab4cde8b703e52d0c7e337efbf9e2bb8770868063b9b7313f7251d02fe",
                 "yield" => "70b5be1f28a4376e9bc308cf42ff62bc849af5b3078fc0cc62dff98aed0f0a32",
                 "bulk" => "c7fd051a951bca50c2cef547b312b907bc6a185cf2d93d01ea99b6342a9a5d1a",
                 _ => unreachable!(),

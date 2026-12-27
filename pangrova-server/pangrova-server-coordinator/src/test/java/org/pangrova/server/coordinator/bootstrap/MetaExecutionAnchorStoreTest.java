@@ -18,6 +18,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.MetaClient;
 import org.pangrova.metastore.client.MetaClientConfig;
+import org.pangrova.persistence.query.api.exception.TenantCapacityExceededException;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
@@ -28,6 +29,7 @@ import org.pangrova.protocol.meta.v1.ExecutionOwnerMissing;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationReceipt;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationResponse;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerRejected;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerServiceGrpc;
 import org.pangrova.protocol.meta.v1.ExecutionOwnershipObservation;
 import org.pangrova.protocol.meta.v1.ExecutionRenewedOwned;
@@ -51,7 +53,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Exercises grant delivery through the real mTLS client with a controlled execution-owner peer. */
 final class MetaExecutionAnchorStoreTest {
@@ -122,6 +126,227 @@ final class MetaExecutionAnchorStoreTest {
         assertEquals(9, granted.fencingToken());
         assertEquals(service.readDeadline, service.original.getAbsoluteDeadline());
         assertResolvedOnce();
+    }
+
+    @Test
+    void limitedGrantUsesOneFreshOriginalAndRetirementUsesItsOwnFencedReceipt() {
+        service.reply = Reply.LOST;
+        var acquisition = store.tryAcquireLimitedQuery("query", "coord", "one", LEASE, "租户a", 3).orElseThrow();
+        assertResolvedOnce();
+        assertTrue(acquisition.publicationRevision().isEmpty());
+        var permit = service.original.getAcquireFresh().getTenantPermit();
+        assertEquals("租户a", permit.getTenantId());
+        assertEquals(3, permit.getMaxConcurrentQueries());
+        assertFalse(store.isQueryRetired("query"));
+        assertTrue(store.releaseLocallyDrainedQuery(acquisition.anchor()));
+        assertEquals(2, service.mutations.get());
+        assertEquals(2, service.lookups.get());
+        assertEquals(service.original, service.resolved);
+        var expected = service.original.getRetireOwner().getExpected();
+        assertEquals(9, expected.getFencingToken());
+        assertEquals(1, expected.getVersion());
+        assertEquals("coord", expected.getOwnerId());
+        assertEquals("one", expected.getOwnerIncarnation());
+        assertEquals(0, service.yields.get());
+        assertTrue(store.isQueryRetired("query"));
+        assertTrue(store.current("query").isEmpty());
+        assertTrue(store.tryAcquire("query", "coord", "one", LEASE).isEmpty());
+        assertFalse(store.release(acquisition.anchor()));
+        assertEquals(2, service.mutations.get());
+    }
+
+    @Test
+    void sameTickYieldAndRetirementHaveNoLiveInterval() {
+        var fresh = store.tryAcquire("query", "coord", "one", LEASE).orElseThrow();
+        service.sameTickClose = true;
+        assertTrue(store.yield(fresh));
+        assertFalse(store.isQueryRetired("query"));
+        assertTrue(store.current("query").isEmpty());
+        assertFalse(store.release(fresh));
+        var next = store.tryAcquire("query", "coord", "one", LEASE).orElseThrow();
+        assertTrue(service.original.hasReplaceExpired());
+        assertTrue(store.release(next));
+        assertTrue(store.isQueryRetired("query"));
+        assertTrue(store.current("query").isEmpty());
+        assertFalse(store.release(next));
+        assertTrue(store.tryAcquire("query", "coord", "one", LEASE).isEmpty());
+        assertEquals(4, service.mutations.get());
+    }
+
+    @Test
+    void onlyTenantCapacityMapsToTheTenantLimitAndExistingSlotsCannotBeReplaced() {
+        service.previousOwner = true;
+        service.denial = ExecutionOwnerRejected.Reason.TENANT_CAPACITY;
+        var failure = assertThrows(TenantCapacityExceededException.class,
+                () -> store.tryAcquireLimitedQuery("query", "coord", "one", LEASE, "tenant", 2));
+        assertTrue(failure.getMessage().contains("tenant (capacity 2)"));
+        assertTrue(service.original.getAcquireFresh().hasTenantPermit());
+        for (var reason : List.of(ExecutionOwnerRejected.Reason.CAPACITY, ExecutionOwnerRejected.Reason.CONFLICT)) {
+            service.denial = reason;
+            assertTrue(store.tryAcquireLimitedQuery("query", "coord", "one", LEASE, "tenant", 2).isEmpty());
+            assertTrue(service.original.getAcquireFresh().hasTenantPermit());
+        }
+        assertEquals(3, service.mutations.get());
+        assertEquals(0, service.lookups.get());
+        assertFalse(store.isQueryRetired("query"));
+    }
+
+    @Test
+    void limitedGrantRejectsWrongProcessInvalidCapacityAndDrainBeforeSubmission() {
+        assertThrows(IllegalArgumentException.class,
+                () -> store.tryAcquireLimitedQuery("query", "coord", "two", LEASE, "tenant", 1));
+        assertThrows(IllegalArgumentException.class,
+                () -> store.tryAcquireLimitedQuery("query", "coord", "one", LEASE, "tenant", 0));
+        service.ready = false;
+        assertThrows(IllegalStateException.class,
+                () -> store.tryAcquireLimitedQuery("query", "coord", "one", LEASE, "tenant", 1));
+        assertEquals(0, service.mutations.get());
+    }
+
+    @Test
+    void onlyCommittedRetirementCanReleaseASlot() {
+        assertFalse(store.isQueryRetired("query"));
+        var fresh = store.tryAcquire("query", "coord", "one", LEASE).orElseThrow();
+        assertTrue(store.yield(fresh));
+        assertTrue(service.original.hasYieldOwner());
+        assertFalse(store.isQueryRetired("query"));
+        var successor = store.claimExpired("coord", "one", LEASE, 1).get(0);
+        assertFalse(store.releaseDrainedQuery(fresh, true));
+        assertEquals(0, service.retirements.get());
+        service.denial = ExecutionOwnerRejected.Reason.PROTECTED;
+        assertFalse(store.releaseDrainedQuery(successor, true));
+        assertTrue(service.original.hasRetireOwner());
+        assertFalse(store.isQueryRetired("query"));
+        service.denial = null;
+        assertTrue(store.releaseDrainedQuery(successor, true));
+        assertEquals(1, service.retirements.get());
+        assertEquals(1, service.persisted.getRecoveryDrainState());
+        assertTrue(store.isQueryRetired("query"));
+    }
+
+    @Test
+    void protectedLocalRetirementWaitsForProofWithoutRepublishingOrRewriting() {
+        var other = store.tryAcquire("other", "coord", "one", LEASE).orElseThrow();
+        var fresh = store.tryAcquireLimitedQuery("query", "coord", "one", LEASE, "tenant", 1)
+                .orElseThrow().anchor();
+        // Protection can be installed after the exact observation but before the first write.
+        service.denial = ExecutionOwnerRejected.Reason.PROTECTED;
+        assertFalse(store.releaseLocallyDrainedQuery(fresh));
+        var blocked = service.original;
+        assertTrue(blocked.hasRetireOwner());
+        service.denial = null;
+        service.retirementReady = false;
+        for (int tick = 0; tick < 2; tick++) {
+            int before = service.mutations.get();
+            var renewed = store.renewOwned("coord", "one", LEASE);
+            assertEquals(1, renewed.size());
+            assertEquals(other.fencingToken(), renewed.get(0).fencingToken());
+            assertEquals(before + 1, service.mutations.get());
+            assertEquals(0, service.retirements.get());
+            assertFalse(store.isQueryRetired("query"));
+            assertThrows(IllegalStateException.class, () -> store.current("query"));
+        }
+        service.retirementReady = true;
+        assertEquals(1, store.renewOwned("coord", "one", LEASE).size());
+        assertEquals(1, service.retirements.get());
+        assertEquals(0, service.yields.get());
+        assertFalse(blocked.getOperationId().equals(service.original.getOperationId()));
+        var expected = service.original.getRetireOwner().getExpected();
+        assertEquals(fresh.fencingToken(), expected.getFencingToken());
+        assertEquals(4, expected.getVersion());
+        assertTrue(store.isQueryRetired("query"));
+    }
+
+    @Test
+    void deferredRetirementCannotActOnStaleReadOrSuccessor() {
+        var fresh = store.tryAcquire("query", "coord", "one", LEASE).orElseThrow();
+        service.retirementReady = false;
+        assertFalse(store.release(fresh));
+        assertEquals(1, service.mutations.get());
+        service.retirementReady = true;
+        service.staleRead = true;
+        assertTrue(store.renewOwned("coord", "one", LEASE).isEmpty());
+        service.staleRead = false;
+        service.replaceAfterRenewal = true;
+        assertTrue(store.renewOwned("coord", "one", LEASE).isEmpty());
+        service.replaceAfterRenewal = false;
+        var successor = store.renewOwned("coord", "one", LEASE).get(0);
+        assertEquals(11, successor.fencingToken());
+        assertEquals(0, service.retirements.get());
+        assertEquals(0, service.yields.get());
+        assertFalse(store.isQueryRetired("query"));
+    }
+
+    @Test
+    void deferredReleaseWithMissingReceiptOnlyResolvesItsOriginal() {
+        var fresh = store.tryAcquire("query", "coord", "one", LEASE).orElseThrow();
+        service.retirementReady = false;
+        assertFalse(store.release(fresh));
+        service.retirementReady = true;
+        service.loseRetirement = true;
+        assertTrue(store.renewOwned("coord", "one", LEASE).isEmpty());
+        var original = service.original;
+        assertTrue(original.hasRetireOwner());
+        assertEquals(original, service.resolved);
+        assertThrows(IllegalStateException.class, () -> store.renewOwned("coord", "one", LEASE));
+        assertEquals(original, service.resolved);
+        service.reply = Reply.LIVE;
+        assertTrue(store.renewOwned("coord", "one", LEASE).isEmpty());
+        assertEquals(1, service.retirements.get());
+        assertEquals(0, service.yields.get());
+        assertEquals(3, service.lookups.get());
+        assertTrue(store.isQueryRetired("query"));
+    }
+
+    @Test
+    void recoveredRetirementRemainsUnderTheRecoveryCallersControl() {
+        var recovery = store.claimExpired("coord", "one", LEASE, 1).get(0);
+        service.retirementReady = false;
+        assertFalse(store.releaseDrainedQuery(recovery, false));
+        service.retirementReady = true;
+        var refreshed = store.renewOwned("coord", "one", LEASE).get(0);
+        assertEquals(recovery.fencingToken(), refreshed.fencingToken());
+        assertEquals(0, service.retirements.get());
+        assertTrue(store.releaseDrainedQuery(refreshed, false));
+        assertEquals(1, service.retirements.get());
+    }
+
+    @Test
+    void unresolvedRetirementIsNotResubmittedOrReplacedByYield() {
+        var anchor = store.tryAcquire("query", "coord", "one", LEASE).orElseThrow();
+        service.reply = Reply.MISSING;
+        assertThrows(IllegalStateException.class, () -> store.release(anchor));
+        var original = service.original;
+        assertTrue(original.hasRetireOwner());
+        assertEquals(original, service.resolved);
+        service.reply = Reply.LIVE;
+        assertEquals(List.of(), store.renewOwned("coord", "one", LEASE));
+        assertEquals(2, service.lookups.get());
+        assertEquals(original, service.resolved);
+        assertEquals(1, service.retirements.get());
+        assertEquals(0, service.yields.get());
+        assertTrue(store.isQueryRetired("query"));
+    }
+
+    @Test
+    void unknownChargedGrantIsRetiredOnlyAfterExactOriginalAndRenewal() {
+        service.reply = Reply.MISSING;
+        assertThrows(IllegalStateException.class,
+                () -> store.tryAcquireLimitedQuery("query", "coord", "one", LEASE, "tenant", 1));
+        assertThrows(IllegalStateException.class,
+                () -> store.tryAcquireLimitedQuery("query", "coord", "one", LEASE, "tenant", 1));
+        assertResolvedOnce();
+        var original = service.original;
+        assertEquals(0, service.retirements.get());
+        assertFalse(store.isQueryRetired("query"));
+        service.reply = Reply.LIVE;
+        assertEquals(List.of(), store.renewOwned("coord", "one", LEASE));
+        assertEquals(original, service.resolved);
+        assertEquals(1, service.acquisitions.get());
+        assertEquals(0, service.yields.get());
+        assertEquals(1, service.retirements.get());
+        assertEquals(2, service.original.getRetireOwner().getExpected().getVersion());
+        assertTrue(store.isQueryRetired("query"));
     }
 
     @Test
@@ -296,6 +521,8 @@ final class MetaExecutionAnchorStoreTest {
         private final AtomicInteger mutations = new AtomicInteger();
         private final AtomicInteger acquisitions = new AtomicInteger();
         private final AtomicInteger yields = new AtomicInteger();
+        private final AtomicInteger retirements = new AtomicInteger();
+        private volatile ExecutionOwnerRejected.Reason denial;
         private final AtomicInteger lookups = new AtomicInteger();
         private volatile Reply reply = Reply.LIVE;
         private volatile boolean ready = true;
@@ -309,6 +536,10 @@ final class MetaExecutionAnchorStoreTest {
         private volatile boolean staleClaim;
         private volatile boolean replaceAfterRenewal;
         private volatile boolean loseYield;
+        private volatile boolean loseRetirement;
+        private volatile boolean retirementReady = true;
+        private volatile boolean staleRead;
+        private volatile boolean sameTickClose;
         private volatile CurrentExecutionAnchor other;
         private volatile PersistedExecutionOwnership persisted;
         private volatile Duration shift = Duration.ZERO;
@@ -324,11 +555,15 @@ final class MetaExecutionAnchorStoreTest {
             var now = Instant.now();
             var observation = ExecutionOwnershipObservation.newBuilder().setRoute(request.getRoute())
                     .setExecutionId(request.getExecutionId()).setObservedAt(at(now))
-                    .setApplied(APPLIED.toBuilder().setIndex(10 + mutations.get()));
+                    .setRetirementReady(false)
+                    .setApplied(APPLIED.toBuilder().setIndex((staleRead ? 9 : 10) + mutations.get()));
             if (persisted != null && request.getExecutionId().equals(persisted.getAnchor().getExecutionId())) {
-                observation.setOwner(persisted);
+                var expiry = persisted.getAnchor().getExpiresAt();
+                boolean live = Instant.ofEpochSecond(expiry.getEpochSecond(), expiry.getNano()).isAfter(now);
+                observation.setOwner(persisted).setRetirementReady(retirementReady && !persisted.getRetired() && live);
             } else if (previousOwner) {
-                observation.setOwner(PersistedExecutionOwnership.newBuilder().setVersion(1).setRecoveryDrainState(0)
+                observation.setOwner(PersistedExecutionOwnership.newBuilder().setVersion(1)
+                        .setRecoveryDrainState(0).setRetired(false)
                         .setAnchor(anchor(now.minus(LEASE).minusSeconds(1), 7)));
             } else {
                 observation.setMissing(CurrentAnchorAbsent.getDefaultInstance());
@@ -343,6 +578,12 @@ final class MetaExecutionAnchorStoreTest {
                 StreamObserver<ExecutionOwnerMutationResponse> out) {
             int revision = 10 + mutations.incrementAndGet();
             original = request;
+            if (denial != null) {
+                out.onNext(ExecutionOwnerMutationResponse.newBuilder()
+                        .setRejected(ExecutionOwnerRejected.newBuilder().setReason(denial)).build());
+                out.onCompleted();
+                return;
+            }
             var result = ExecutionOwnerMutationReceipt.newBuilder().setOperationId(request.getOperationId())
                     .setIntentSha256(request.getIntentSha256()).setOriginalDeadline(request.getAbsoluteDeadline())
                     .setAppliedRevision(revision).setOwner(OWNER);
@@ -352,17 +593,26 @@ final class MetaExecutionAnchorStoreTest {
                 if (staleClaim) {
                     grant = grant.toBuilder().setExecutionId("stale").setFencingToken(10).build();
                 } else {
-                    persisted = PersistedExecutionOwnership.newBuilder().setVersion(2)
-                            .setRecoveryDrainState(1).setAnchor(grant).build();
+                    if (persisted != null) {
+                        grant = grant.toBuilder().setFencingToken(persisted.getAnchor().getFencingToken() + 1).build();
+                    }
+                    persisted = PersistedExecutionOwnership.newBuilder()
+                            .setVersion(persisted == null ? 2 : persisted.getVersion() + 1)
+                            .setRecoveryDrainState(1).setRetired(false).setAnchor(grant).build();
                 }
                 result.setClaimedExpired(ExecutionClaimedExpired.newBuilder().addAnchors(grant));
             } else if (request.hasRenewOwned()) {
                 result.setRenewedOwned(renew(grant.getExpiresAt()));
-            } else if (request.hasYieldOwner()) {
-                yields.incrementAndGet();
-                if (loseYield) reply = Reply.MISSING;
+            } else if (request.hasYieldOwner() || request.hasRetireOwner()) {
+                if (request.hasRetireOwner()) retirements.incrementAndGet();
+                else yields.incrementAndGet();
+                if (request.hasYieldOwner() && loseYield || request.hasRetireOwner() && loseRetirement) {
+                    reply = Reply.MISSING;
+                }
+                var expiry = sameTickClose ? persisted.getAnchor().getAcquiredAt() : at(now);
                 persisted = persisted.toBuilder().setVersion(persisted.getVersion() + 1)
-                        .setAnchor(persisted.getAnchor().toBuilder().setExpiresAt(at(now))).build();
+                        .setRetired(request.hasRetireOwner())
+                        .setAnchor(persisted.getAnchor().toBuilder().setExpiresAt(expiry)).build();
                 result.setAnchor(persisted);
             } else {
                 acquisitions.incrementAndGet();
@@ -371,8 +621,12 @@ final class MetaExecutionAnchorStoreTest {
                     grant = grant.toBuilder().setExecutionId("other").setFencingToken(8).build();
                     other = grant;
                 }
-                persisted = PersistedExecutionOwnership.newBuilder().setVersion(replace ? 2 : 1)
-                        .setRecoveryDrainState(replace ? 1 : 0).setAnchor(grant).build();
+                if (replace && persisted != null) {
+                    grant = grant.toBuilder().setFencingToken(persisted.getAnchor().getFencingToken() + 1).build();
+                }
+                long version = replace ? request.getReplaceExpired().getExpected().getVersion() + 1 : 1;
+                persisted = PersistedExecutionOwnership.newBuilder().setVersion(version)
+                        .setRecoveryDrainState(replace ? 1 : 0).setRetired(false).setAnchor(grant).build();
                 result.setAnchor(persisted);
             }
             receipt = result.build();
@@ -392,7 +646,7 @@ final class MetaExecutionAnchorStoreTest {
         private ExecutionRenewedOwned renew(AnchorInstant expiry) {
             var renewed = ExecutionRenewedOwned.newBuilder();
             if (other != null) renewed.addAnchors(other.toBuilder().setExpiresAt(expiry));
-            if (persisted != null && yields.get() == 0) {
+            if (persisted != null && !persisted.getRetired() && yields.get() == 0) {
                 var grant = persisted.getAnchor().toBuilder().setExpiresAt(expiry).build();
                 var latest = replaceAfterRenewal ? grant.toBuilder().setFencingToken(11).build() : grant;
                 persisted = persisted.toBuilder().setVersion(persisted.getVersion() + 1).setAnchor(latest).build();

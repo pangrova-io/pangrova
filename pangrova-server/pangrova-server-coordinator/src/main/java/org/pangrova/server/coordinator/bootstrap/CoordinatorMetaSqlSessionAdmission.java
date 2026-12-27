@@ -27,6 +27,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.function.Function;
 
 /**
@@ -44,9 +45,28 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
     /** Exact original query owner and frozen SourceAuthority admission for one session revision. */
     record Admitted(SourceCatalogIntentCodec.DdlOwner ddlOwner, FrozenAdmission admission,
             Instant deadline, SqlSessionAdmission selection) {
-        void bind(SqlSessionAdmission selected) {
-            selected.bindAcceptedQuery(new Original(selection, admission, deadline));
+        void bind(SqlSessionAdmission selected, String acceptanceSha256, UUID eventId) {
+            var expected = org.pangrova.metastore.client.QueryJournalIntentCodec
+                    .eventAcceptanceSha256(admission.admissionSha256(), eventId);
+            if (!expected.equals(acceptanceSha256)) {
+                throw new IllegalArgumentException("Journal event differs from the frozen SQL admission");
+            }
+            var binding = new JournalBinding(ddlOwner, eventId, admission.admittedAt().toEpochMilli(),
+                    acceptanceSha256, admission.original().issuer().owner());
+            selected.bindAcceptedQuery(new Original(selection, admission, deadline, binding));
         }
+    }
+
+    record JournalBinding(SourceCatalogIntentCodec.DdlOwner owner, UUID eventId, long timestampMillis,
+            String acceptanceSha256, Owner subject) {}
+
+    static JournalBinding journalBinding(SqlSessionAdmission selected) {
+        return original(selected).binding;
+    }
+
+    private static Original original(SqlSessionAdmission selected) {
+        return selected.acceptedQuery().filter(Original.class::isInstance).map(Original.class::cast)
+                .orElseThrow(() -> new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE));
     }
 
     /** A selector only. The issuer and the live server observation are required at each SET. */
@@ -55,9 +75,13 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         private final Instant deadline;
         private final String commitment;
 
-        private Original(SqlSessionAdmission selection, FrozenAdmission admission, Instant deadline) {
+        private final JournalBinding binding;
+
+        private Original(SqlSessionAdmission selection, FrozenAdmission admission, Instant deadline,
+                JournalBinding binding) {
             super(selection, admission.original().query(),
                     SourceIssuerIntentCodec.scopedRequestCommitment(admission.original()));
+            this.binding = binding;
             this.request = admission.original();
             this.deadline = deadline;
             this.commitment = admission.admissionSha256();
@@ -156,9 +180,7 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
                 .orElseThrow(() -> new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE));
         Instant deadline = now.plus(CALL_TIMEOUT).truncatedTo(ChronoUnit.MICROS);
         var ddlOwner = requireOwner(process, anchor, queryId, deadline);
-        var original = admitted.acceptedQuery()
-                .filter(Original.class::isInstance).map(Original.class::cast)
-                .orElseThrow(() -> new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE));
+        var original = original(admitted);
         var request = original.request;
         if (!request.issuer().owner().equals(new Owner(owner.tenantId(), owner.principal()))
                 || !request.query().equals(queryId)
@@ -208,7 +230,7 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         }
     }
 
-    private static SourceCatalogIntentCodec.DdlOwner requireOwner(ProcessAuthority process,
+    static SourceCatalogIntentCodec.DdlOwner requireOwner(ProcessAuthority process,
             ExecutionAnchor anchor, String queryId, Instant deadline) {
         if (!anchor.executionId().equals(queryId) || !anchor.expiresAt().isAfter(Instant.now())) {
             throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);

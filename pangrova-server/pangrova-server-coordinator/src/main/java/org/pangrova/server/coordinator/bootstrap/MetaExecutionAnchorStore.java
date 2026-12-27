@@ -8,6 +8,7 @@ import org.pangrova.metastore.client.ExecutionOwnerClient;
 import org.pangrova.metastore.client.ExecutionOwnerOperation;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore;
+import org.pangrova.persistence.query.api.exception.TenantCapacityExceededException;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.CurrentExecutionAnchor;
@@ -17,8 +18,12 @@ import org.pangrova.protocol.meta.v1.ExecutionExpectedOwner;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationReceipt;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationResponse;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerRejected;
+import org.pangrova.protocol.meta.v1.ExecutionOwnershipObservation;
 import org.pangrova.protocol.meta.v1.ExecutionRenewOwned;
 import org.pangrova.protocol.meta.v1.ExecutionReplaceExpired;
+import org.pangrova.protocol.meta.v1.ExecutionRetireOwner;
+import org.pangrova.protocol.meta.v1.ExecutionTenantPermit;
 import org.pangrova.protocol.meta.v1.ExecutionYieldOwner;
 import org.pangrova.protocol.meta.v1.ExecutionYieldOwned;
 import org.pangrova.protocol.meta.v1.PersistedExecutionOwnership;
@@ -37,14 +42,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
 
 /**
  * Sole Meta-backed Coordinator execution-owner store in Meta mode.
- * Individual fencing tokens, lease duration, bounded ownership and global
- * budget occupancy are committed by MetaServer's ExecutionOwnerService.
+ * MetaServer's ExecutionOwnerService commits individual fencing tokens, lease duration,
+ * bounded ownership, global budget occupancy and optional tenant permits together.
  * There is no PostgreSQL execution-anchor fallback.
  */
 @ThreadSafe
@@ -69,16 +75,30 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
     private final Map<String, ExecutionOwnerOperation> unresolved = new LinkedHashMap<>();
     private final Map<String, Withheld> withheld = new LinkedHashMap<>();
 
-    private record Withheld(ExecutionOwnerOperation operation, long revision, ExecutionAnchor grant) {
-        boolean matchesFresh(ExecutionAnchor renewed, long renewalRevision) {
-            return renewed != null && operation.original().hasAcquireFresh()
-                    && Long.compareUnsigned(renewalRevision, revision) > 0
-                    && grant.executionId().equals(renewed.executionId())
-                    && grant.ownerId().equals(renewed.ownerId())
-                    && grant.ownerIncarnation().equals(renewed.ownerIncarnation())
-                    && grant.fencingToken() == renewed.fencingToken()
-                    && grant.acquiredAt().equals(renewed.acquiredAt());
+    private enum Release { YIELD, RETIRE, RECOVERED_RETIRE }
+
+    private record ConditionalRelease(Release action, long version, int drainState) {}
+
+    // Only a fresh grant never delivered to the caller or a locally completed grant carries
+    // release intent. An undelivered takeover may still own predecessor work.
+    private record Withheld(long revision, ExecutionAnchor grant, Optional<ConditionalRelease> release) {
+        static Withheld pending(long revision, PersistedExecutionOwnership owner, Release action) {
+            var cleanup = new ConditionalRelease(action, owner.getVersion(), owner.getRecoveryDrainState());
+            return new Withheld(revision, anchor(owner.getAnchor()), Optional.of(cleanup));
         }
+
+        boolean canCheck(ExecutionAnchor renewed, long renewalRevision) {
+            return renewed != null && release.isPresent() && Long.compareUnsigned(renewalRevision, revision) > 0
+                    && sameGrant(grant, renewed);
+        }
+    }
+
+    private record ReleaseCheck(Withheld pending, ExecutionAnchor renewed) {}
+
+    private static boolean sameGrant(ExecutionAnchor before, ExecutionAnchor after) {
+        return before.executionId().equals(after.executionId()) && before.ownerId().equals(after.ownerId())
+                && before.ownerIncarnation().equals(after.ownerIncarnation())
+                && before.fencingToken() == after.fencingToken() && before.acquiredAt().equals(after.acquiredAt());
     }
 
     MetaExecutionAnchorStore(Supplier<Authority> authority, int maxAnchors) {
@@ -104,8 +124,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
                 .setOperationId(operationId()).setExecutionId(executionId);
         if (observed.isPresent()) {
             var owner = observed.orElseThrow();
-            var existing = anchor(owner.getAnchor());
-            if (existing.expiresAt().isAfter(Instant.now())) return Optional.empty();
+            if (owner.getRetired() || live(owner)) return Optional.empty();
             action.setReplaceExpired(ExecutionReplaceExpired.newBuilder()
                     .setExpected(expected(owner)).setLeaseMillis(leaseDuration.toMillis()));
         } else {
@@ -118,8 +137,20 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
     @Override
     public Optional<QueryAcquisition> tryAcquireLimitedQuery(String executionId, String ownerId,
             String ownerIncarnation, Duration leaseDuration, String tenantId, int maxConcurrentQueries) {
-        throw new UnsupportedOperationException(
-                "Meta execution anchors do not model PostgreSQL tenant concurrency slots");
+        requireIdentity(executionId, ownerId, ownerIncarnation, leaseDuration);
+        Instant absolute = deadline();
+        var budget = MetaCallDeadline.start(absolute, OPERATION_BUDGET);
+        Authority current = authority();
+        requireOwnProcess(current, ownerId, ownerIncarnation);
+        // Only a fresh execution can reserve a slot. A prior owner, even expired, cannot be adopted here.
+        var permit = ExecutionTenantPermit.newBuilder().setTenantId(Objects.requireNonNull(tenantId, "tenantId"))
+                .setMaxConcurrentQueries(maxConcurrentQueries);
+        var action = ExecutionOwnerMutationRequest.newBuilder()
+                .setOperationId(operationId()).setExecutionId(executionId)
+                .setAcquireFresh(ExecutionAcquireFresh.newBuilder()
+                        .setLeaseMillis(leaseDuration.toMillis()).setTenantPermit(permit)).build();
+        return grant(current, current.client().begin(action, absolute), budget, leaseDuration).stream()
+                .findFirst().map(anchor -> new QueryAcquisition(anchor, OptionalLong.empty()));
     }
 
     @Override
@@ -170,32 +201,76 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
 
     @Override
     public boolean release(ExecutionAnchor anchor) {
+        return finish(anchor, Release.RETIRE);
+    }
+
+    private boolean finish(ExecutionAnchor anchor, Release release) {
         Objects.requireNonNull(anchor, "anchor");
         Authority current = authority();
-        var observed = readPersisted(current, anchor.executionId(), deadline());
-        if (observed.isEmpty()) return false;
-        var persisted = observed.orElseThrow();
-        var actual = anchor(persisted.getAnchor());
-        if (!actual.equals(anchor) || !actual.ownerId().equals(actionOwner(current).getIdentity().getCoordinatorId())
-                || !actual.ownerIncarnation().equals(actionOwner(current).getIdentity().getIncarnation())
-                || !actual.expiresAt().isAfter(Instant.now())) {
+        requireRegistered(current);
+        Instant absolute = deadline();
+        var observation = readOwnership(current, anchor.executionId(), absolute, 0);
+        if (!observation.hasOwner()) return false;
+        var persisted = observation.getOwner();
+        if (!live(persisted) || !anchor.ownerId().equals(actionOwner(current).getIdentity().getCoordinatorId())
+                || !anchor.ownerIncarnation().equals(actionOwner(current).getIdentity().getIncarnation())) {
             return false;
         }
-        var action = ExecutionOwnerMutationRequest.newBuilder()
-                .setOperationId(operationId()).setExecutionId(anchor.executionId())
-                .setYieldOwner(ExecutionYieldOwner.newBuilder().setExpected(expected(persisted)))
-                .build();
-        var response = submit(current.client().begin(action, deadline()));
+        var actual = anchor(persisted.getAnchor());
+        if (!sameGrant(anchor, actual) || actual.expiresAt().isBefore(anchor.expiresAt())) return false;
+        requireRegistered(current);
+        // A newer lease may have raced the local close. Never mutate a substituted version here.
+        if (!actual.equals(anchor) || release != Release.YIELD && !observation.getRetirementReady()) {
+            if (release == Release.RETIRE) deferRetirement(observation);
+            return false;
+        }
+        var action = releaseAction(persisted, release);
+        var response = submit(current.client().begin(action, absolute));
         if (response.hasRejected()) {
-            int reason = response.getRejected().getReasonValue();
-            if (reason == 4 || reason == 5) return false;
+            var reason = response.getRejected().getReason();
+            if (reason == ExecutionOwnerRejected.Reason.CONFLICT || reason == ExecutionOwnerRejected.Reason.PROTECTED) {
+                if (release == Release.RETIRE) deferRetirement(observation);
+                return false;
+            }
             throw new IllegalStateException(
                     "Meta execution release rejected: " + response.getRejected().getReason());
         }
+        requireReleased(response, persisted);
+        return true;
+    }
+
+    private synchronized void deferRetirement(ExecutionOwnershipObservation observation) {
+        var pending = Withheld.pending(observation.getApplied().getIndex(), observation.getOwner(), Release.RETIRE);
+        String id = pending.grant().executionId();
+        var existing = withheld.get(id);
+        if (existing != null && sameGrant(existing.grant(), pending.grant())) return;
+        requireSettled(id);
+        if (withheld.size() + granting.size() + unresolved.size() >= maxAnchors) {
+            throw new IllegalStateException("Meta execution retirement exceeds local pending bound");
+        }
+        withheld.put(id, pending);
+    }
+
+    private static ExecutionOwnerMutationRequest releaseAction(PersistedExecutionOwnership persisted, Release release) {
+        var action = ExecutionOwnerMutationRequest.newBuilder()
+                .setOperationId(operationId()).setExecutionId(persisted.getAnchor().getExecutionId());
+        var predecessor = expected(persisted);
+        return switch (release) {
+            case RETIRE, RECOVERED_RETIRE ->
+                action.setRetireOwner(ExecutionRetireOwner.newBuilder().setExpected(predecessor)).build();
+            case YIELD -> action.setYieldOwner(ExecutionYieldOwner.newBuilder().setExpected(predecessor)).build();
+        };
+    }
+
+    private static void requireReleased(ExecutionOwnerMutationResponse response, PersistedExecutionOwnership prior) {
         if (!response.hasReceipt() || !response.getReceipt().hasAnchor()) {
             throw new IllegalStateException("Missing exact Meta execution release receipt");
         }
-        return true;
+        var released = response.getReceipt().getAnchor();
+        if (released.getRecoveryDrainState() != prior.getRecoveryDrainState()
+                || !released.getAnchor().getAcquiredAt().equals(prior.getAnchor().getAcquiredAt())) {
+            throw new IllegalStateException("Changed Meta execution recovery state or acquisition during release");
+        }
     }
 
     @Override
@@ -205,12 +280,13 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
 
     @Override
     public boolean releaseDrainedQuery(ExecutionAnchor anchor, boolean remoteShuffle) {
-        return release(anchor);
+        // Recovery retains its renewable claim and owns the next remote drain check.
+        return finish(anchor, Release.RECOVERED_RETIRE);
     }
 
     @Override
     public boolean yield(ExecutionAnchor anchor) {
-        return release(anchor);
+        return finish(anchor, Release.YIELD);
     }
 
     @Override
@@ -263,9 +339,8 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
     @Override
     public boolean isQueryRetired(String executionId) {
         Objects.requireNonNull(executionId, "executionId");
-        var observed = readPersisted(authority(), executionId, deadline());
-        if (observed.isEmpty()) return true;
-        return !anchor(observed.orElseThrow().getAnchor()).expiresAt().isAfter(Instant.now());
+        return readPersisted(authority(), executionId, deadline())
+                .map(PersistedExecutionOwnership::getRetired).orElse(false);
     }
 
     @Override
@@ -275,14 +350,15 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
         requireSettled(executionId);
         var observed = readPersisted(current, executionId, deadline());
         if (observed.isEmpty()) return Optional.empty();
-        var anchor = anchor(observed.orElseThrow().getAnchor());
+        var persisted = observed.orElseThrow();
+        var actual = persisted.getAnchor();
         var process = current.fence().getIdentity();
-        if (anchor.ownerId().equals(process.getCoordinatorId())
-                && anchor.ownerIncarnation().equals(process.getIncarnation())) {
+        if (actual.getOwnerId().equals(process.getCoordinatorId())
+                && actual.getOwnerIncarnation().equals(process.getIncarnation())) {
             requireSettled(executionId);
             requireRegistered(current);
         }
-        return anchor.expiresAt().isAfter(Instant.now()) ? Optional.of(anchor) : Optional.empty();
+        return live(persisted) ? Optional.of(anchor(actual)) : Optional.empty();
     }
 
     private List<ExecutionAnchor> grant(Authority current, ExecutionOwnerOperation operation,
@@ -299,10 +375,16 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
             // on that path would allow the query registry to adopt the same process's current lease.
             requireReady(current, budget);
             if (response.hasRejected()) {
-                int reason = response.getRejected().getReasonValue();
-                if (reason == 4 || reason == 5 || reason == 6) return List.of();
-                throw new IllegalStateException(
-                        "Meta execution owner rejected grant: " + response.getRejected().getReason());
+                var reason = response.getRejected().getReason();
+                return switch (reason) {
+                    case TENANT_CAPACITY -> {
+                        var permit = original.getAcquireFresh().getTenantPermit();
+                        throw new TenantCapacityExceededException(
+                                permit.getTenantId(), permit.getMaxConcurrentQueries());
+                    }
+                    case CONFLICT, PROTECTED, CAPACITY -> List.of();
+                    default -> throw new IllegalStateException("Meta execution owner rejected grant: " + reason);
+                };
             }
             if (receipt == null) throw new IllegalStateException("Missing exact Meta execution grant receipt");
             var result = liveRoster(current, granted(receipt), leaseDuration);
@@ -327,7 +409,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
         var bulk = unresolved.get("");
         if (granting.contains(executionId) || granting.contains("") || unresolved.containsKey(executionId)
                 || (bulk != null && bulk.original().hasClaimExpired()) || withheld.containsKey(executionId)) {
-            throw new IllegalStateException("Meta execution grant is unresolved or not delivered");
+            throw new IllegalStateException("Meta execution grant has pending delivery or release");
         }
     }
 
@@ -343,8 +425,15 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
     }
 
     private void withhold(ExecutionOwnerOperation operation, ExecutionOwnerMutationReceipt receipt) {
+        var original = operation.original();
+        long revision = receipt.getAppliedRevision();
+        if (original.hasAcquireFresh()) {
+            var release = original.getAcquireFresh().hasTenantPermit() ? Release.RETIRE : Release.YIELD;
+            withheld.put(original.getExecutionId(), Withheld.pending(revision, receipt.getAnchor(), release));
+            return;
+        }
         for (var value : granted(receipt)) {
-            withheld.put(value.getExecutionId(), new Withheld(operation, receipt.getAppliedRevision(), anchor(value)));
+            withheld.put(value.getExecutionId(), new Withheld(revision, anchor(value), Optional.empty()));
         }
     }
 
@@ -368,7 +457,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
 
     private List<ExecutionAnchor> recoverWithheld(Authority current, List<ExecutionAnchor> renewed,
             long revision, MetaCallDeadline budget) {
-        ExecutionAnchor recover = null;
+        ReleaseCheck check = null;
         var published = new ArrayList<ExecutionAnchor>();
         synchronized (this) {
             if (withheld.isEmpty()) return renewed;
@@ -385,55 +474,61 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
                     && !live.containsKey(entry.grant().fencingToken()));
             for (var hidden : withheld.values()) {
                 var value = live.get(hidden.grant().fencingToken());
-                if (hidden.matchesFresh(value, revision)) {
-                    recover = value;
+                if (hidden.canCheck(value, revision)) {
+                    check = new ReleaseCheck(hidden, value);
                     break;
                 }
             }
-            // A changed or unavailable row cannot starve other independent recoveries.
-            if (recover != null) withheld.put(recover.executionId(), withheld.remove(recover.executionId()));
+            // Rotate even blocked rows. One observation and at most one release fit this renewal tick.
+            if (check != null) {
+                String id = check.renewed().executionId();
+                withheld.put(id, withheld.remove(id));
+            }
         }
-        // Bound cleanup to one previously unissued fresh lease per tick, after renewing existing work.
-        // A recovery claim can carry a predecessor's work. Never infer its physical exit from a grant.
-        if (recover != null && budget.remainingNanos() > Duration.ofSeconds(2).toNanos()) {
+        if (check != null && budget.remainingNanos() > Duration.ofSeconds(2).toNanos()) {
             try {
-                yieldUndelivered(current, recover, revision, MetaCallDeadline.absoluteAfter(Duration.ofSeconds(1)));
+                releaseDeferred(current, check, revision, MetaCallDeadline.absoluteAfter(Duration.ofSeconds(1)));
             } catch (StatusRuntimeException | IllegalStateException failure) {
-                LOG.error("event=meta_undelivered_grant_pending queryId={} fencingToken={}",
-                        recover.executionId(), recover.fencingToken(), failure);
+                LOG.error("event=meta_execution_release_pending queryId={} fencingToken={}",
+                        check.renewed().executionId(), check.renewed().fencingToken(), failure);
             }
         }
         return List.copyOf(published);
     }
 
-    private void yieldUndelivered(Authority current, ExecutionAnchor renewed, long revision, Instant absolute) {
+    private void releaseDeferred(Authority current, ReleaseCheck check, long revision, Instant absolute) {
         requireRegistered(current);
-        var observed = readPersisted(current, renewed.executionId(), absolute, revision).orElseThrow(
-                () -> new IllegalStateException("Missing freshly renewed execution"));
-        if (observed.getRecoveryDrainState() != 0 || observed.getVersion() <= 1
-                || !renewed.equals(anchor(observed.getAnchor())) || !renewed.expiresAt().isAfter(Instant.now())) {
-            throw new IllegalStateException("Undelivered execution changed before conditional yield");
+        var renewed = check.renewed();
+        var expected = check.pending().release().orElseThrow();
+        var observation = readOwnership(current, renewed.executionId(), absolute, revision);
+        var observed = observation.getOwner();
+        if (!observation.hasOwner() || !live(observed) || observed.getRecoveryDrainState() != expected.drainState()
+                || observed.getVersion() <= expected.version() || !renewed.equals(anchor(observed.getAnchor()))) {
+            throw new IllegalStateException("Renewed execution changed before conditional release");
         }
+        if (expected.action() == Release.RETIRE && !observation.getRetirementReady()) return;
         requireRegistered(current);
-        var action = ExecutionOwnerMutationRequest.newBuilder().setExecutionId(renewed.executionId())
-                .setOperationId(operationId()).setYieldOwner(ExecutionYieldOwner.newBuilder()
-                        .setExpected(expected(observed))).build();
-        var response = submit(current.client().begin(action, absolute), absolute);
-        if (!response.hasReceipt()) throw new IllegalStateException("Undelivered execution yield rejected");
+        var next = Withheld.pending(observation.getApplied().getIndex(), observed, expected.action());
         synchronized (this) {
-            var entry = withheld.get(renewed.executionId());
-            if (entry != null && entry.grant().fencingToken() == renewed.fencingToken()) {
-                withheld.remove(renewed.executionId());
-            }
+            if (withheld.get(renewed.executionId()) != check.pending()
+                    || unresolved.containsKey(renewed.executionId())) return;
+            withheld.put(renewed.executionId(), next);
+        }
+        var action = releaseAction(observed, expected.action());
+        var response = submit(current.client().begin(action, absolute), absolute);
+        requireReleased(response, observed);
+        synchronized (this) {
+            withheld.remove(renewed.executionId(), next);
         }
     }
 
     private Optional<PersistedExecutionOwnership> readPersisted(Authority current, String executionId,
             Instant absolute) {
-        return readPersisted(current, executionId, absolute, 0);
+        var observation = readOwnership(current, executionId, absolute, 0);
+        return observation.hasOwner() ? Optional.of(observation.getOwner()) : Optional.empty();
     }
 
-    private Optional<PersistedExecutionOwnership> readPersisted(Authority current, String executionId,
+    private ExecutionOwnershipObservation readOwnership(Authority current, String executionId,
             Instant absolute, long minimumRevision) {
         ReadExecutionOwnershipResponse response = current.client().read(executionId, absolute);
         if (response.hasUnavailable()) {
@@ -445,9 +540,10 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
         if (Long.compareUnsigned(observation.getApplied().getIndex(), minimumRevision) < 0) {
             throw new IllegalStateException("Meta execution ownership observation predates renewal");
         }
-        if (observation.hasOwner()) return Optional.of(observation.getOwner());
-        if (observation.hasMissing()) return Optional.empty();
-        throw new IllegalStateException("Missing Meta execution ownership value");
+        if (!observation.hasOwner() && !observation.hasMissing()) {
+            throw new IllegalStateException("Missing Meta execution ownership value");
+        }
+        return observation;
     }
 
     private ExecutionOwnerMutationResponse submit(ExecutionOwnerOperation operation) {
@@ -540,6 +636,11 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
                 || leaseDuration.toMillis() <= 0) {
             throw new IllegalArgumentException("Invalid Meta execution acquisition");
         }
+    }
+
+    // A same-microsecond yield or retirement can close a persisted row with no live interval.
+    private static boolean live(PersistedExecutionOwnership owner) {
+        return !owner.getRetired() && instant(owner.getAnchor().getExpiresAt()).isAfter(Instant.now());
     }
 
     private static ExecutionAnchor anchor(CurrentExecutionAnchor value) {

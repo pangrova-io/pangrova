@@ -1147,8 +1147,10 @@ final class CoordinatorMembershipClientTlsTest {
                         .setAcquiredAt(at(anchor.acquiredAt())).setExpiresAt(at(mode == 4 ? observed : anchor.expiresAt()));
                 response.setObservation(org.pangrova.protocol.meta.v1.ExecutionOwnershipObservation.newBuilder()
                         .setRoute(request.getRoute()).setExecutionId(request.getExecutionId()).setApplied(log(12))
-                        .setObservedAt(at(observed)).setOwner(org.pangrova.protocol.meta.v1.PersistedExecutionOwnership
-                                .newBuilder().setVersion(2).setRecoveryDrainState(mode == 3 ? 1 : 0).setAnchor(actual)));
+                        .setObservedAt(at(observed)).setRetirementReady(false)
+                        .setOwner(org.pangrova.protocol.meta.v1.PersistedExecutionOwnership
+                                .newBuilder().setVersion(2).setRetired(false)
+                                .setRecoveryDrainState(mode == 3 ? 1 : 0).setAnchor(actual)));
             }
             out.onNext(response.build());
             out.onCompleted();

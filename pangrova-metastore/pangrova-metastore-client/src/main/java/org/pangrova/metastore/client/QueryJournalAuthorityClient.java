@@ -163,13 +163,43 @@ public final class QueryJournalAuthorityClient {
     public record Unavailable(SourceAuthorityUnavailable.Reason reason)
             implements MutationResult, ResolutionResult, TransferRead, AcceptanceRead, AcceptedFrameRead {}
 
+    /** One reservation per event. A local preflight failure has no remote outcome to resolve. */
+    public static final class ReservationAttempt {
+        private final AtomicBoolean dispatched = new AtomicBoolean();
+
+        public boolean dispatched() {
+            return dispatched.get();
+        }
+
+        private void markDispatched() {
+            if (!dispatched.compareAndSet(false, true)) {
+                throw new IllegalStateException("Journal reservation already dispatched");
+            }
+        }
+    }
+
+    /** Preserve the boundary between a local rejection and an uncertain reservation. */
+    public MutationResult reserve(EncodedJournalIntent original, MetaCallDeadline workflow,
+            ReservationAttempt attempt) {
+        var action = QueryJournalAction.forNumber(original.action());
+        if (action != QueryJournalAction.QUERY_JOURNAL_ACTION_RESERVE
+                && action != QueryJournalAction.QUERY_JOURNAL_ACTION_RESERVE_TERMINAL) {
+            throw new IllegalArgumentException("Expected a query journal reservation");
+        }
+        return mutate(original, workflow, attempt::markDispatched);
+    }
+
     /** Submit the exact original action once, without silent retry. */
     public MutationResult mutate(EncodedJournalIntent original, MetaCallDeadline workflow) {
+        return mutate(original, workflow, () -> {});
+    }
+
+    private MutationResult mutate(EncodedJournalIntent original, MetaCallDeadline workflow, Runnable onDispatch) {
         workflow.limit(original.originalDeadline());
         var request = request(original);
         QueryJournalMutationResponse result;
         try {
-            result = MetaClient.unary(channel, MUTATE, request, MAX_FRAME, workflow);
+            result = MetaUnaryInvoker.invoke(channel, MUTATE, request, MAX_FRAME, workflow, onDispatch);
         } catch (StatusRuntimeException uncertain) {
             if (uncertain.getStatus().getCode() != Status.Code.UNAVAILABLE || !receiptOnly(original)) {
                 throw uncertain;

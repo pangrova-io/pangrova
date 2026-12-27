@@ -224,3 +224,61 @@ pub(super) fn load_window(
         slot_preimage,
     }))
 }
+
+/// A released root is positive evidence only together with its complete slot set.
+pub(crate) fn execution_drained(
+    view: &ReadView<'_>,
+    generation: u64,
+    execution: &str,
+    applied: u64,
+    capacity: crate::CommittedCapacity,
+    retained_bytes: u64,
+) -> io::Result<bool> {
+    let (lo, hi) =
+        meta_protocol::task::window::execution_roots_range(generation, execution).map_err(err)?;
+    let mut cursor = view
+        .state_cursor(StateFamily::State, ScanStart::Inclusive(&lo), Some(&hi))
+        .map_err(err)?;
+    // Released roots remain persisted after their active window credits are returned.
+    let mut root_bytes = 0u64;
+    loop {
+        let page = cursor
+            .next_page(capacity.page_records(), capacity.page_bytes())
+            .map_err(err)?;
+        if page.records.is_empty() && page.has_more {
+            return Err(err("execution task range did not advance"));
+        }
+        for row in page.records {
+            root_bytes = root_bytes
+                .checked_add(row.key.len() as u64)
+                .and_then(|n| n.checked_add(row.value.len() as u64))
+                .ok_or_else(|| err("task window root bytes overflow"))?;
+            let (revision, root) = TaskWindowRoot::decode(&row.value).map_err(err)?;
+            prior(revision, applied)?;
+            if root_bytes > retained_bytes
+                || root.identity.execution_id != execution
+                || task_window_root_key(generation, &root.identity).map_err(err)? != row.key
+            {
+                return Err(err("execution task window selection mismatch"));
+            }
+            if !root.released {
+                return Ok(false);
+            }
+            let selected = read_window(
+                view,
+                generation,
+                &root.identity,
+                applied,
+                capacity.page_records(),
+                capacity.page_bytes(),
+            )?
+            .ok_or_else(|| err("execution task root disappeared"))?;
+            if selected.root != root || selected.root_revision != revision {
+                return Err(err("execution task window proof mismatch"));
+            }
+        }
+        if !page.has_more {
+            return Ok(true);
+        }
+    }
+}

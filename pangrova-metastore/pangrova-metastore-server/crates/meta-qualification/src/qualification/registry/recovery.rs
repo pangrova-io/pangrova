@@ -272,6 +272,7 @@ pub(super) fn live_execution_owner_request(
     let action = match &intent.action {
         ExecutionAction::AcquireFresh { lease_millis } => {
             A::AcquireFresh(wire::ExecutionAcquireFresh {
+                tenant_permit: None,
                 lease_millis: Some(*lease_millis),
             })
         }

@@ -28,16 +28,17 @@ fn execution_anchor(expires_at: InstantValue) -> AnchorState {
         },
         version: 4,
         recovery_drain_state: 0,
+        retired: false,
+        query_tenant: None,
         coordinator_work_token: None,
         coordinator_work_identity: None,
         coordinator_work_exited: false,
         quality_parent: None,
     }
 }
-#[test]
-fn actual_source_global_execution_anchor_requires_exact_owner_index_never_target_scope() {
-    let root =
-        std::env::temp_dir().join(format!("meta-source-global-anchor-{}", std::process::id()));
+
+fn source_test_db(name: &str) -> (std::path::PathBuf, GroupDb, BatchLimits) {
+    let root = std::env::temp_dir().join(format!("meta-source-{name}-{}", std::process::id()));
     let mut directory = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -50,10 +51,82 @@ fn actual_source_global_execution_anchor_requires_exact_owner_index_never_target
     let limits = BatchLimits::new(128, 4096, 128 * 1024, 4 * 1024 * 1024).unwrap();
     let db = GroupDb::create_new(
         &path,
-        &StorageIdentity::new(b"test-source-global-anchor", b"test-format", 128).unwrap(),
+        &StorageIdentity::new(
+            format!("test-source-{name}").as_bytes(),
+            b"test-format",
+            128,
+        )
+        .unwrap(),
         limits,
     )
     .unwrap();
+    (root, db, limits)
+}
+
+#[test]
+fn tenant_query_limit_compares_the_exact_committed_active_tenant() {
+    let (root, db, limits) = source_test_db("tenant-limit");
+    let applied = PersistedLogId {
+        term: 2,
+        node_id: 1,
+        index: 8,
+    };
+    let key = AclIdentity::Tenant("tenant-a".into()).key(2).unwrap();
+    let row = |tenant: &str, active, max_concurrent_queries, revision| {
+        AclCell::Tenant(TenantAuthority {
+            tenant: tenant.into(),
+            active,
+            allowed_catalogs: vec![],
+            allowed_schemas: vec![],
+            max_concurrent_queries,
+        })
+        .encode(revision)
+        .unwrap()
+    };
+    let write = |value: &[u8]| {
+        let mut update = AtomicBatch::new(limits);
+        update.put(Family::State, &key, value).unwrap();
+        assert_eq!(db.commit(update).unwrap(), CommitOutcome::Applied);
+    };
+    let read_limit = |view: &ReadView<'_>, batch: &mut AtomicBatch| {
+        read::tenant_query_limit(view, 2, applied, "tenant-a", batch)
+    };
+    // The read and the guarded mutation must lose together if absence,
+    // activity or the signed maximum changes after the selected read.
+    for (expected, replacement) in [
+        (None, row("tenant-a", true, 32, 5)),
+        (Some(32), row("tenant-a", true, 0, 6)),
+        (Some(0), row("tenant-a", false, 12, 7)),
+        (None, row("tenant-a", true, 12, 8)),
+    ] {
+        let pinned = db.read_view().unwrap();
+        let mut guarded = AtomicBatch::new(limits);
+        assert_eq!(read_limit(&pinned, &mut guarded).unwrap(), expected);
+        guarded.delete(Family::State, &key).unwrap();
+        write(&replacement);
+        assert_eq!(db.commit(guarded).unwrap(), CommitOutcome::CompareFailed);
+        assert_eq!(
+            read_limit(&pinned, &mut AtomicBatch::new(limits)).unwrap(),
+            expected
+        );
+    }
+    let current = || read_limit(&db.read_view().unwrap(), &mut AtomicBatch::new(limits));
+    assert_eq!(current().unwrap(), Some(12));
+    for invalid in [
+        row("tenant-b", false, 0, 8),
+        row("tenant-a", true, 32, 9),
+        AclCell::AuthorizationRevision(1).encode(8).unwrap(),
+    ] {
+        write(&invalid);
+        assert!(current().is_err());
+    }
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn actual_source_global_execution_anchor_requires_exact_owner_index_never_target_scope() {
+    let (root, db, limits) = source_test_db("global-anchor");
     let applied = PersistedLogId {
         term: 1,
         node_id: 1,
@@ -1291,6 +1364,7 @@ fn check_file_membership_selection(
             active: true,
             allowed_catalogs: vec!["lake".into()],
             allowed_schemas: vec!["raw".into()],
+            max_concurrent_queries: 32,
         }),
         AclCell::DirectRoles(DirectRoleAssignments {
             principal: "alice".into(),

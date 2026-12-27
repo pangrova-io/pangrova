@@ -1,7 +1,10 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.metastore.client.QueryJournalAuthorityClient.ReservationAttempt;
+import org.pangrova.metastore.client.QueryJournalIntentCodec.TerminalState;
 import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.query.api.journal.JournalEventContext;
 import org.pangrova.query.api.journal.QueryAcceptance;
 import org.pangrova.query.api.journal.QueryAcceptanceAdmission;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
@@ -14,21 +17,38 @@ import org.pangrova.query.lifecycle.QueryTerminalCleanup;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Predicate;
 
 /**
  * Meta-mode query journal lifecycle: every explicitly admitted SQL session
  * query must first obtain its original SourceAuthority FreezeQuery admission
- * and QueryJournal accepted assignment from MetaServer. Remaining process
- * lifecycle facts continue through the selected local journal owner, never a
- * second acceptance authority.
+ * and QueryJournal accepted assignment from MetaServer. The original
+ * grant also owns its terminal event. Ordinary queries retain their
+ * independently selected lifecycle.
  */
 final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
+    record Authority(CoordinatorMetaQueryJournalAcceptedAssignments assignments,
+            Function<String, Optional<ExecutionAnchor>> currentGrant) {
+        Authority {
+            Objects.requireNonNull(assignments, "assignments");
+            Objects.requireNonNull(currentGrant, "currentGrant");
+        }
+
+        MetaQueryJournalLifecycle open(QueryJournalLifecyclePort local) {
+            return new MetaQueryJournalLifecycle(local, assignments, currentGrant);
+        }
+    }
+
+    private final Function<String, Optional<ExecutionAnchor>> currentGrant;
     private final QueryJournalLifecyclePort local;
     private final CoordinatorMetaQueryJournalAcceptedAssignments accepted;
 
     MetaQueryJournalLifecycle(QueryJournalLifecyclePort local,
-            CoordinatorMetaQueryJournalAcceptedAssignments accepted) {
+            CoordinatorMetaQueryJournalAcceptedAssignments accepted,
+            Function<String, Optional<ExecutionAnchor>> currentGrant) {
+        this.currentGrant = Objects.requireNonNull(currentGrant, "currentGrant");
         this.local = Objects.requireNonNull(local, "local");
         this.accepted = Objects.requireNonNull(accepted, "accepted");
     }
@@ -59,16 +79,51 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
     public QueryAcceptanceAdmission acceptSession(String queryId, String originalSql, QuerySession session,
             QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs,
             ExecutionAnchor anchor) {
+        if (anchor == null || !anchor.equals(state.journalGrant()) || !anchor.executionId().equals(queryId)
+                || state.hasJournalOwnership()) {
+            throw new IllegalStateException("Session admission requires the original execution grant");
+        }
         var meta = accepted.accept(queryId, originalSql, session, request, retentionMs, anchor);
         if (!meta.newExecution()) {
             return meta;
         }
-        var durable = local.accept(queryId, state.getSql(), session, state, request, retentionMs, anchor);
-        if (!durable.newExecution()) {
-            throw new IllegalStateException(
-                    "Local query acceptance already existed after Meta accepted this exact query");
+        var binding = CoordinatorMetaSqlSessionAdmission.journalBinding(session.sqlSessionAdmission().orElseThrow());
+        var event = new JournalEventContext(binding.eventId(), binding.timestampMillis(), anchor.ownerId());
+        var admission = new QueryStateEvent(event, queryId, state.getSql(), null,
+                QueryState.QUEUED.name(), state.lineageStart(), meta.acceptance());
+        state.bindSessionJournal(admission, new SessionTerminal(binding, request));
+        return meta;
+    }
+
+    /** Per-query publication state lives exactly as long as its state machine.
+     * A cleanup retry can resolve an uncertain write but cannot re-enter START. */
+    private final class SessionTerminal implements Consumer<QueryStateEvent> {
+        private final CoordinatorMetaSqlSessionAdmission.JournalBinding binding;
+        private final QueryAcceptanceRequest request;
+        private final ReservationAttempt attempt = new ReservationAttempt();
+        private volatile boolean committed;
+
+        private SessionTerminal(CoordinatorMetaSqlSessionAdmission.JournalBinding binding,
+                QueryAcceptanceRequest request) {
+            this.binding = binding;
+            this.request = request;
         }
-        return durable;
+
+        @Override
+        public void accept(QueryStateEvent event) {
+            if (committed) return;
+            var state = TerminalState.valueOf(event.state());
+            var id = event.context().eventId();
+            long timestamp = event.context().timestampMs();
+            if (attempt.dispatched()) {
+                accepted.confirmTerminal(binding, request, state, id, timestamp);
+            } else {
+                var grant = currentGrant.apply(event.queryId()).orElseThrow(
+                        () -> new IllegalStateException("Session terminal requires the live original grant"));
+                accepted.terminal(binding.owner(), grant, state, id, timestamp, binding.acceptanceSha256(), attempt);
+            }
+            committed = true;
+        }
     }
 
     @Override public boolean reserveCoordinatorStatement(ExecutionAnchor anchor) {

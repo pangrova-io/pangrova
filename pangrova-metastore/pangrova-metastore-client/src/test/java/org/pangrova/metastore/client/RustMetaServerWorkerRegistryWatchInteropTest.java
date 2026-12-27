@@ -180,6 +180,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             var adminId = authority.issueForMappedEndpoint("admin", "localhost", loopback);
             var providerId = authority.issueForMappedEndpoint("provider", "localhost", loopback);
             var issuerId = authority.issueForMappedEndpoint("issuer", "localhost", loopback);
+            var journalId = authority.issueForMappedEndpoint("query-journal", "localhost", loopback);
             var coordAId = authority.issueForMappedEndpoint("coord-a", "localhost", loopback);
             var coordBId = authority.issueForMappedEndpoint("coord-b", "localhost", loopback);
             var alphaId = authority.issueForMappedEndpoint("worker-alpha", "localhost", loopback);
@@ -508,6 +509,9 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             var issuerLeaf = HexFormat.of().parseHex(leafSha256Hex(issuerId.certificateChain()));
             enroll(rootAdmin, actor(issuerLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER,
                     "issuer", "inc-issuer", null, List.of(SOURCE_SCOPE)), "enroll-issuer", deadline(10));
+            var journalLeaf = HexFormat.of().parseHex(leafSha256Hex(journalId.certificateChain()));
+            enroll(rootAdmin, actor(journalLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_QUERY_JOURNAL_PROVIDER,
+                    "journal", "inc-journal", null, List.of(executionScope)), "enroll-journal", deadline(10));
             String alphaInc = "00000000-0000-0000-0000-000000000011";
             String betaInc = "00000000-0000-0000-0000-000000000012";
             String gammaInc = "00000000-0000-0000-0000-000000000013";
@@ -542,6 +546,15 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             var coordSessionB = readyCoordinator(coordBClient, coordRoute, "coordinator-b", "inc-two");
             var coordinatorTls = new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
                     coordAId.certificateChain(), coordAId.privateKey(), userLeafHex);
+            var issuerClient = client(clients, authority, issuerId, userPort, userLeafHex);
+            var journalClient = client(clients, authority, journalId, userPort, userLeafHex);
+            var journal = LiveQueryJournal.verify(work, executionSpec.getExecutionOwner().getJournalProvider(),
+                    sourceRoute, execution, coordAClient, coordSessionA, issuerClient, journalClient);
+            journalClient.close();
+            // A successful retirement must release the only tenant-a slot to the next query.
+            LiveTenantCapacity.verify(
+                    coordAClient.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8),
+                    coordBClient.executionOwner(execution, coordSessionB.expectedPrivatePeerFence(), 8));
             LiveTaskWindowRecovery.verify(execution, coordAClient, alphaClient, coordSessionA.expectedPrivatePeerFence(),
                     coordinatorTls);
             Duration hardLease = Duration.ofSeconds(180);
@@ -554,7 +567,6 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             assertEquals(workerRoute, coordAClient.resolveScopeRoute(rootRoute, WORKER_SCOPE, deadline(10)));
             assertEquals(coordRoute, coordAClient.resolveScopeRoute(rootRoute, COORD_SCOPE, deadline(10)));
             verifyOriginalTaskSelectorIngress(coordAClient, alphaClient, sourceRoute);
-            var issuerClient = client(clients, authority, issuerId, userPort, userLeafHex);
             var closedSession = LiveSqlSession.verify(issuerClient.sourceIssuerAuthority(sourceRoute));
             issuerClient.close();
             var publications = LiveManagedIcebergCatalog.verify(coordAClient, alphaClient, sourceRoute, coordinatorTls);
@@ -763,6 +775,11 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             assertTrue(Long.compareUnsigned(retained.getApplied().getIndex(), workerRoles.getApplied().getIndex()) > 0);
             MetaClient coordAfter = client(clients, authority, coordAId, userPort, userLeafHex);
             var issuerAfter = client(clients, authority, issuerId, userPort, userLeafHex);
+            var journalAfter = client(clients, authority, journalId, userPort, userLeafHex);
+            journal.requirePersisted(coordAfter.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8),
+                    issuerAfter, journalAfter);
+            LiveTenantCapacity.requirePersisted(
+                    coordAfter.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8));
             LiveSqlSession.requireClosed(issuerAfter.sourceIssuerAuthority(sourceRoute), closedSession);
             LiveManagedIcebergCatalog.requirePersisted(coordAfter, sourceRoute, publications);
             try (RegistryWatchSession staleSeal = coordAfter.watchWorkers(workerRoute,

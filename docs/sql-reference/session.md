@@ -27,8 +27,10 @@ See [versioning](versioning.md).
 
 Open a client session with explicit defaults, lifetime and a caller-retained
 key. In Meta mode the Rust MetaServer records the session identity, revisions
-and assignment receipts. The Coordinator still requires a durable query journal
-and retirement owner. Deployments using the PostgreSQL session store record
+and assignment receipts. It also records an accepted query and its
+terminal event under the selected tenant's execution grant. A terminal
+status can precede physical cleanup. The grant continues to count against
+concurrency until cleanup and retirement succeed. Deployments using the PostgreSQL session store record
 the session and its receipts in that database.
 Query admission selects an exact active revision and freezes those defaults
 for that query. A SET atomically advances the active head and records its

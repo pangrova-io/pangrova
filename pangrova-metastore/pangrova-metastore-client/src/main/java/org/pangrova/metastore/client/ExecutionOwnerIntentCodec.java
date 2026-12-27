@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.ExecutionExpectedOwner;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
+import org.pangrova.protocol.meta.v1.ExecutionTenantPermit;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -18,6 +19,7 @@ final class ExecutionOwnerIntentCodec {
     private static final byte[] DOMAIN =
             "PANGROVA-META-EXECUTION-OWNER-INTENT-V1\0".getBytes(StandardCharsets.US_ASCII);
     private static final int NANOS_PER_MICRO = 1_000;
+    private static final int MAX_TENANT_BYTES = 128;
 
     private ExecutionOwnerIntentCodec() {}
 
@@ -39,10 +41,11 @@ final class ExecutionOwnerIntentCodec {
             out.writeInt(time.getNano());
             switch (request.getActionCase()) {
                 case ACQUIRE_FRESH -> {
-                    out.writeByte(1);
-                    require(request.getAcquireFresh().hasLeaseMillis()
-                            && request.getAcquireFresh().getLeaseMillis() > 0, "Invalid execution lease");
-                    out.writeLong(request.getAcquireFresh().getLeaseMillis());
+                    var acquire = request.getAcquireFresh();
+                    require(acquire.hasLeaseMillis() && acquire.getLeaseMillis() > 0, "Invalid execution lease");
+                    out.writeByte(acquire.hasTenantPermit() ? 7 : 1);
+                    out.writeLong(acquire.getLeaseMillis());
+                    if (acquire.hasTenantPermit()) tenantPermit(out, acquire.getTenantPermit());
                 }
                 case REPLACE_EXPIRED -> {
                     out.writeByte(2);
@@ -72,6 +75,11 @@ final class ExecutionOwnerIntentCodec {
                     out.writeLong(claim.getLeaseMillis());
                     out.writeInt(claim.getMaxBatch());
                 }
+                case RETIRE_OWNER -> {
+                    out.writeByte(8);
+                    require(request.getRetireOwner().hasExpected(), "Missing exact owner to retire");
+                    expected(out, request.getRetireOwner().getExpected());
+                }
                 default -> throw new IllegalArgumentException("Missing execution owner action");
             }
             return WorkerRegistryIntentCodec.sha256(ByteString.copyFrom(buffer.toByteArray()));
@@ -82,6 +90,21 @@ final class ExecutionOwnerIntentCodec {
 
     static void requireMicros(Instant time) {
         require(time.getNano() % NANOS_PER_MICRO == 0, "Noncanonical exact execution time");
+    }
+
+    private static void tenantPermit(DataOutputStream out, ExecutionTenantPermit permit) throws IOException {
+        String tenant = permit.getTenantId();
+        require(!tenant.isEmpty() && tenant.length() <= MAX_TENANT_BYTES && tenant.equals(tenant.strip())
+                && !Character.isSpaceChar(tenant.codePointAt(0))
+                && !Character.isSpaceChar(tenant.codePointBefore(tenant.length()))
+                && tenant.codePoints().noneMatch(Character::isISOControl)
+                && StandardCharsets.UTF_8.newEncoder().canEncode(tenant), "Invalid tenant identity");
+        byte[] bytes = tenant.getBytes(StandardCharsets.UTF_8);
+        require(bytes.length <= MAX_TENANT_BYTES, "Tenant identity exceeds UTF-8 limit");
+        require(permit.hasMaxConcurrentQueries() && permit.getMaxConcurrentQueries() > 0,
+                "Invalid tenant concurrency limit");
+        frame(out, bytes);
+        out.writeInt(permit.getMaxConcurrentQueries());
     }
 
     private static void expected(DataOutputStream out, ExecutionExpectedOwner old) throws IOException {

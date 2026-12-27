@@ -92,8 +92,7 @@ final class QueryRuntimeFactory {
         boolean eligible = durableStatementOwner
                 && config.securityEnabled() && config.tenantEnabled() && config.securityConfig() != null
                 && config.securityConfig().authenticatesClients() && config.securityConfig().queryPeerKey() != null
-                && modules != null && modules.getTenantResolver() != null && modules.getQuotaChecker() != null
-                && !journal.durableRetirement().isEmpty();
+                && modules != null && modules.getTenantResolver() != null && modules.getQuotaChecker() != null;
         if (metaMode) {
             if (!eligible) {
                 throw new IllegalStateException(
@@ -109,7 +108,7 @@ final class QueryRuntimeFactory {
             return selectSqlSessionStore(dependencies.metaSqlSessionStore(),
                     dependencies.metaWorkerRegistry(), dependencies.metadataDataSource());
         }
-        if (!eligible) {
+        if (!eligible || journal.durableRetirement().isEmpty()) {
             return null;
         }
         return selectSqlSessionStore(dependencies.metaSqlSessionStore(), dependencies.metaWorkerRegistry(),
@@ -178,7 +177,7 @@ final class QueryRuntimeFactory {
             QueryJournalLifecyclePort journal = org.pangrova.coordinator.query.QueryManagerCollaborators
                     .journal(stateJournal, audit);
             if (dependencies.metaQueryJournal().isPresent()) {
-                journal = new MetaQueryJournalLifecycle(journal, dependencies.metaQueryJournal().orElseThrow());
+                journal = dependencies.metaQueryJournal().orElseThrow().open(journal);
             }
             QueryManagerContext context = new QueryManagerContext(
                     queryDispatcher, dependencies.tracingProvider(), dependencies.metricsProvider(),
@@ -204,7 +203,9 @@ final class QueryRuntimeFactory {
     void configureTenantAdmission(QueryManager manager, WorkerManager workers) {
         var modules = dependencies.moduleBootstrap();
         if (modules == null || modules.getTenantResolver() == null || modules.getQuotaChecker() == null) return;
-        if (dependencies.metadataDataSource() != null) {
+        if (dependencies.metaQueryJournal().isPresent()) {
+            manager.enableDurableTenantCapacity();
+        } else if (dependencies.metadataDataSource() != null) {
             JdbcClusterConcurrencySlots.verifyAuthority(dependencies.metadataDataSource());
             manager.enableDurableTenantCapacity();
         } else {
@@ -227,7 +228,7 @@ final class QueryRuntimeFactory {
             OperatorStatsSource operatorStats,
             java.util.Optional<SqlSessionStore> metaSqlSessionStore,
             java.util.Optional<WorkerRegistry> metaWorkerRegistry,
-            java.util.Optional<CoordinatorMetaQueryJournalAcceptedAssignments> metaQueryJournal) {
+            java.util.Optional<MetaQueryJournalLifecycle.Authority> metaQueryJournal) {
         Dependencies {
             java.util.Objects.requireNonNull(metaSqlSessionStore, "metaSqlSessionStore");
             java.util.Objects.requireNonNull(metaWorkerRegistry, "metaWorkerRegistry");

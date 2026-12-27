@@ -321,7 +321,7 @@ final class RootRecoveryResolutionTest {
         var pending = new SourceBootstrapCodec.Pending(route,
                 new SourceBootstrapCodec.LogId(1, 0, 9), new SourceBootstrapCodec.LogId(1, 0, 1), hash);
         var rows = List.of(SourceBootstrapCodec.aclAuthorizationRevision(1),
-                SourceBootstrapCodec.aclTenant("tenant-a", true, List.of(), List.of()),
+                SourceBootstrapCodec.aclTenant("tenant-a", true, List.of(), List.of(), 32),
                 SourceBootstrapCodec.sessionTenantRoster("tenant-a"));
         var roster = SourceBootstrapCodec.rosterSummary(rows);
         var authority = new SourceBootstrapCodec.InitialAuthority(

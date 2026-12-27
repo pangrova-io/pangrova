@@ -36,8 +36,22 @@ pub(super) fn mutation(
         return Err(invalid("execution owner scope"));
     }
     let action = match required(v.action, "exact execution action")? {
-        A::AcquireFresh(v) => ExecutionAction::AcquireFresh {
-            lease_millis: required(v.lease_millis, "execution lease")?,
+        A::AcquireFresh(v) => {
+            let lease_millis = required(v.lease_millis, "execution lease")?;
+            match v.tenant_permit {
+                Some(permit) => ExecutionAction::AcquireTenant {
+                    lease_millis,
+                    tenant_id: permit.tenant_id,
+                    max_concurrent_queries: required(
+                        permit.max_concurrent_queries,
+                        "tenant query limit",
+                    )?,
+                },
+                None => ExecutionAction::AcquireFresh { lease_millis },
+            }
+        }
+        A::RetireOwner(v) => ExecutionAction::Retire {
+            old: old(v.expected)?,
         },
         A::ReplaceExpired(v) => ExecutionAction::ReplaceExpired {
             old: old(v.expected)?,
@@ -102,10 +116,12 @@ pub(super) fn receipt(
             anchor: a,
             anchor_version,
             recovery_drain_state,
+            retired,
         } => Outcome::Anchor(wire::PersistedExecutionOwnership {
             anchor: Some(anchor(a)),
             version: Some(anchor_version),
             recovery_drain_state: Some(recovery_drain_state.into()),
+            retired: Some(retired),
         }),
         ExecutionOwnerOutcome::RenewedOwned { anchors } => {
             Outcome::RenewedOwned(wire::ExecutionRenewedOwned {
@@ -153,6 +169,7 @@ pub(super) fn rejection(v: ExecutionOwnerRejection) -> wire::ExecutionOwnerRejec
             ExecutionOwnerRejection::Conflict => R::Conflict,
             ExecutionOwnerRejection::Protected => R::Protected,
             ExecutionOwnerRejection::Capacity => R::Capacity,
+            ExecutionOwnerRejection::TenantCapacity => R::TenantCapacity,
         } as i32,
     }
 }
@@ -274,6 +291,7 @@ mod bulk_wire_tests {
                 anchor: anchors[0].clone(),
                 anchor_version: i64::MAX,
                 recovery_drain_state: 2,
+                retired: false,
             },
         };
         assert!(publish(one, t).unwrap().encoded_len() + 8 <= ORDINARY_REPLY_BYTES);

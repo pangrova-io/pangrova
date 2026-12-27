@@ -1,6 +1,15 @@
 //! Bounded reads at one pinned generation. All consumed preimages enter the same batch.
 use super::*;
 
+pub(super) fn checked_acl(raw: &[u8], id: AclIdentity, previous: u64) -> io::Result<AclCell> {
+    let (revision, cell) = AclCell::decode(raw).map_err(err)?;
+    prior(revision, previous)?;
+    if cell.identity() != id {
+        return Err(err("selected ACL key/body mismatch"));
+    }
+    Ok(cell)
+}
+
 impl<'a, 'b> Selected<'a, 'b> {
     pub(super) fn at_prior(
         view: &'a ReadView<'b>,
@@ -98,12 +107,7 @@ impl<'a, 'b> Selected<'a, 'b> {
         let Some(raw) = self.get(id.key(self.generation).map_err(err)?)? else {
             return Ok(None);
         };
-        let (rev, cell) = AclCell::decode(&raw).map_err(err)?;
-        prior(rev, self.previous)?;
-        if cell.identity() != id {
-            return Err(err("selected ACL key/body mismatch"));
-        }
-        Ok(Some(cell))
+        checked_acl(&raw, id, self.previous).map(Some)
     }
     pub(super) fn source(&mut self, key: Vec<u8>) -> io::Result<Option<SourceCell>> {
         let Some(raw) = self.get(key.clone())? else {

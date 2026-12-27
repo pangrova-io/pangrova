@@ -478,6 +478,33 @@ a definite non-commit. Java clients validate generated reason enums with
 exhaustive switches and reject `UNRECOGNIZED` values instead of relying on
 numeric ranges.
 
+The execution owner records the tenant of a limited query on its anchor.
+A grant and its tenant reservation commit together. The state machine
+counts reservations in the selected tenant range and verifies each
+against its anchor. Both the requested ceiling and the active tenant's
+signed limit apply. The tenant limit is a required four-byte field of
+the canonical tenant record. Regenerate the signed bootstrap roster,
+scope policy and recovery evidence before provisioning this format.
+
+The query journal accepts an original session admission only under a
+grant for the same tenant. A lease yield or expiry keeps the reservation.
+An ownership observation can report readiness to retire. The mutation
+checks the current owner, token, version, coordinator work, read windows,
+task windows and journal again in the selected generation. Unfinished
+tasks and an unfinished journal prevent replacement. A successful
+retirement removes the reservation and keeps a retired record for
+subsequent observations. That record still consumes storage capacity.
+
+The execution budget reserves room for each active task window and its
+full slot allocation. Closing a window replaces this reservation with the
+number of actual retained root and slot records. Released credits can
+be reused immediately. The retained rows continue to count against the
+group's snapshot record limit. Snapshot validation reconciles the
+retained count and the set of tenant reservations against their primaries.
+For an unfinished journal, the grant must still match the original
+Coordinator, process incarnation and fencing token. A completed journal
+can retain its original owner after a successor receives a higher token.
+
 Query journal frame reads select the accepted record and its optional
 terminal event on one pinned view. The issuer and object provider each
 require their own current authorization. The provider must match that

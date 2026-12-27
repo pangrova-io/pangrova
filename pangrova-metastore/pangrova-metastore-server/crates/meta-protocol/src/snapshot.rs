@@ -691,6 +691,8 @@ mod tests {
             },
             version: 2,
             recovery_drain_state: 2,
+            retired: false,
+            query_tenant: None,
             coordinator_work_token: Some(4),
             coordinator_work_identity: None,
             coordinator_work_exited: false,

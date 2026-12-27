@@ -136,12 +136,52 @@ final class QueryJournalIntentCodecTest {
                 + Sha256Digests.sha256Hex("query".getBytes(StandardCharsets.UTF_8)) + "/"
                 + event.toString().replace("-", "") + "/" + Sha256Digests.sha256Hex(content) + ".json");
         var draft = fields.withTarget(target);
-        var reserve = QueryJournalIntentCodec.reserve(draft, DEADLINE);
+        var reserve = fields.reserve(target, DEADLINE);
+        assertThat(fields.terminal()).isFalse();
+        assertThat(reserve).isEqualTo(QueryJournalIntentCodec.reserve(draft, DEADLINE));
         byte[] body = reserve.canonicalOriginalBody().toByteArray();
         assertThat(body[0]).isEqualTo((byte) 2);
         assertThat(java.util.Arrays.copyOfRange(body, 1, 1 + content.length)).isEqualTo(content);
         assertThat(body.length).isGreaterThan(1 + content.length);
         assertThat(draft.selector().draftSha256()).matches("[0-9a-f]{64}");
+    }
+
+    @Test
+    void terminalProviderBytesBindTheOriginalOwnerStateAndEventBeforeTheExactTarget() {
+        var event = UUID.fromString("24242424-2424-2424-2424-242424242424");
+        var initial = "0c".repeat(32);
+        String owner = "000571756572790005636f6f72640003696e630000000000000005" + "04".repeat(32)
+                + "0000000000000006";
+        var tags = java.util.Map.of(QueryJournalIntentCodec.TerminalState.FINISHED, "01",
+                QueryJournalIntentCodec.TerminalState.FAILED, "02",
+                QueryJournalIntentCodec.TerminalState.CANCELLED, "03");
+        tags.forEach((state, tag) -> {
+            var fields = new QueryJournalIntentCodec.TerminalFields(OWNER, state, event, 20_000L, initial);
+            assertThat(fields.terminal()).isTrue();
+            assertThat(fields.acceptanceSha256()).isEqualTo(initial);
+            var body = fields.canonicalBytes();
+            assertThat(HexFormat.of().formatHex(body))
+                    .isEqualTo(owner + tag + "24".repeat(16) + "0000000000004e20");
+            var target = QueryJournalIntentCodec.providerTarget("journal", "05".repeat(32), StorageType.OSS,
+                    "query", event, body);
+            var reservation = fields.reserve(target, DEADLINE);
+            assertThat(reservation.action()).isEqualTo(7);
+            assertThat(reservation.canonicalOriginalBody().substring(1, 1 + body.length).toByteArray())
+                    .isEqualTo(body);
+            assertThat(target.contentSha256()).isEqualTo(Sha256Digests.sha256Hex(body));
+            QueryJournalIntentCodec.requireSelectedReserve(reservation.selector(), true, target,
+                    reservation.canonicalOriginalBody());
+            assertThatThrownBy(() -> QueryJournalIntentCodec.requireSelectedReserve(
+                    reservation.selector(), false, target, reservation.canonicalOriginalBody()))
+                    .isInstanceOf(IllegalArgumentException.class);
+        });
+        var finished = QueryJournalIntentCodec.TerminalState.FINISHED;
+        assertThatThrownBy(() -> new QueryJournalIntentCodec.TerminalFields(
+                OWNER, finished, event, 20_000, "00".repeat(32))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new QueryJournalIntentCodec.TerminalFields(
+                OWNER, finished, event, -1, initial)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new QueryJournalIntentCodec.TerminalFields(
+                OWNER, finished, new UUID(0, 0), 20_000, initial)).isInstanceOf(IllegalArgumentException.class);
     }
 
     private static ObjectTarget target(UUID event, String sha) {

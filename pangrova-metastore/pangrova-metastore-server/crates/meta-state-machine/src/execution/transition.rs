@@ -88,7 +88,7 @@ pub(super) fn plan_owned_leases(
         if v.acquired_at > now {
             return Err(CodecError::Inconsistent);
         }
-        if v.expires_at > now {
+        if !a.retired && v.expires_at > now {
             let mut next = a.clone();
             next.anchor.expires_at = expiry;
             next.version = next.version.checked_add(1).ok_or(CodecError::Bounds)?;
@@ -147,6 +147,9 @@ pub(super) fn plan(
     }
     if let Some(old) = current {
         old.encode(1)?;
+        if old.retired {
+            return Ok(Err(Conflict));
+        }
         if old.anchor.execution_id != intent.execution_id
             || index.is_none_or(|i| i.token != old.anchor.fencing_token || i.version != old.version)
         {
@@ -158,7 +161,12 @@ pub(super) fn plan(
     }
     let owner = &intent.owner.identity;
     let (anchor, token, allocated) = match (&intent.action, current, index) {
-        (ExecutionAction::AcquireFresh { lease_millis }, None, None) => {
+        (
+            ExecutionAction::AcquireFresh { lease_millis }
+            | ExecutionAction::AcquireTenant { lease_millis, .. },
+            None,
+            None,
+        ) => {
             if *lease_millis > policy.max_lease_millis {
                 return Ok(Err(Capacity));
             }
@@ -178,6 +186,11 @@ pub(super) fn plan(
                     },
                     version: 1,
                     recovery_drain_state: 0,
+                    retired: false,
+                    query_tenant: match &intent.action {
+                        ExecutionAction::AcquireTenant { tenant_id, .. } => Some(tenant_id.clone()),
+                        _ => None,
+                    },
                     coordinator_work_token: None,
                     coordinator_work_identity: None,
                     coordinator_work_exited: false,
@@ -210,7 +223,11 @@ pub(super) fn plan(
             out.recovery_drain_state = 1;
             (out, token, true)
         }
-        (ExecutionAction::Yield { old }, Some(current), Some(index)) => {
+        (
+            ExecutionAction::Yield { old } | ExecutionAction::Retire { old },
+            Some(current),
+            Some(index),
+        ) => {
             if old.require(current, index).is_err()
                 || old.owner_id != owner.coordinator_id
                 || old.owner_incarnation != owner.incarnation
@@ -220,6 +237,14 @@ pub(super) fn plan(
                 return Ok(Err(Conflict));
             }
             let mut out = current.clone();
+            if matches!(intent.action, ExecutionAction::Retire { .. }) {
+                if !window_proof.positively_drained()
+                    || current.coordinator_work_token.is_some() && !current.coordinator_work_exited
+                {
+                    return Ok(Err(Protected));
+                }
+                out.retired = true;
+            }
             out.anchor.expires_at = now;
             out.version = out.version.checked_add(1).ok_or(CodecError::Bounds)?;
             (out, highwater, false)

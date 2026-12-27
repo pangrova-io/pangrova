@@ -44,8 +44,9 @@ authenticator, `tenant.enabled=true`, a configured `coordinator.query-peer-key`
 and an active exclusive `coordinator.admission.state-directory` process owner.
 Use the same authoritative metadata database and signed peer key across
 query-serving Coordinators, with independent persistent process directories.
-The service uses the existing durable query acceptance and retirement journal.
-In Meta mode the Rust service owns session state and admissions. Missing
+In Meta mode the Rust service owns session state, tenant reservations and
+the acceptance and terminal events of explicitly selected sessions.
+The Coordinator still needs PostgreSQL for other work. Missing
 required Meta credentials or durable admission prerequisites prevent startup.
 Outside Meta mode the lifecycle endpoint is absent without its prerequisites.
 
@@ -170,18 +171,27 @@ immutable object route under `meta.query-journal-provider.storage.*`. Missing,
 partial or malformed values for these required Meta mode settings fail startup;
 the endpoint is never silently disabled or backed by PostgreSQL.
 
-For an explicitly admitted SQL session query, query acceptance first commits an
+For a tenant-limited query the Coordinator first requests a new execution
+grant with the resolved tenant and its concurrency ceiling. The selected
+tenant must be active. Meta applies the lower of the requested limit and
+the signed tenant limit. Zero in the signed policy prevents new grants.
+An owner losing its lease does not release a slot. The original grant or
+its fenced successor must retire after the work has drained.
+
+For a selected SQL session, the Coordinator next commits an
 `OriginalQueryAdmission` through the dedicated AuthenticationIssuer channel and
 then drives the original `QueryJournalService` reserve/START/ACK/VERIFY/commit
 sequence. The Coordinator channel handles reserve and commit. The
 AuthenticationIssuer channel reads retained acceptance. The dedicated
 QueryJournalProvider channel handles START, ACK and VERIFY. The Coordinator
 process uploads and reads immutable events through the
-configured versioned object route.
+configured versioned object route. Terminal events use the same sequence
+with a distinct event identifier. The local query state retains the
+redacted admission and the exact terminal fact for cleanup. Meta is the
+only durable journal for these two events.
 
 For a selected SET, the Coordinator derives the assignment commitment from
-the original statement. The local query journal receives the redacted SQL
-text. Execution reads the original admission with the current issuer and
+the original statement. Execution reads the original admission with the current issuer and
 checks its query identity, deadline and commitment. It never freezes that
 query a second time. An acceptance replay identifies the previously
 accepted query and does not authorize another execution.
@@ -199,15 +209,21 @@ Replaying the receipt does not authorize a second upload.
 `MetaSqlSessionStore` requires the same original query execution anchor,
 Coordinator enrollment/Ready lease, `FreezeQuery` admission, accepted query
 journal record bound to its idempotency index and the qualified journal provider
-policy; any missing or unavailable prerequisite fails closed. An explicit
-idempotency-key retry replays the retained Meta acceptance identity even after
-the session head advanced or the local projection was lost across restart;
-changed SQL or session scope is rejected as a conflict without executing again,
-while a different idempotency key is a new request. A replayed receipt carries
-a route ticket bound to the retained original query id. Tenant-limited and
-quality-read execution-anchor admission remains unavailable in Meta mode and
-fails closed because the Meta execution-owner protocol does not model
-PostgreSQL tenant slots or parent links.
+policy. A missing prerequisite prevents the operation. An explicit
+idempotency-key retry can recover the original acceptance after the session
+head advances or the live projection is lost. The current process must
+still prove the original Coordinator identity, incarnation, certificate,
+enrollment revision and Ready lease. A different process cannot supply
+its own address for that receipt. A changed SQL statement or session
+scope conflicts with the original request.
+
+Cleanup uses the exact terminal event and the original grant. Local
+cancellation before RPC dispatch leaves the reservation available for the
+next cleanup attempt. After dispatch, cleanup can only confirm the
+retained terminal pair without repeating the upload. A pending or unconfirmed terminal
+event holds its slot. A lost process with unfinished work still requires
+recovery. Quality reads that require a parent execution grant remain
+unavailable in Meta mode.
 
 Meta Worker task dispatch uses the production original SourceAuthority task
 selection registrar on the same selected mTLS channel. Before any HTTP task

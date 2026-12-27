@@ -219,8 +219,13 @@ final class QueryJournalLifecycle
                         context.queryId(), null, null, terminal.name(), audit == null ? null
                                 : audit.terminalFact(context.queryId(), state, terminal),
                         null, grant == null ? null : terminalOutcome(state.status())));
-        if (grant == null) journal.appendQueryEventSync(fact);
-        else journal.appendOwnedTerminalSync(fact, grant);
+        if (state.hasSessionJournal()) {
+            state.commitSessionTerminal(fact);
+        } else if (grant == null) {
+            journal.appendQueryEventSync(fact);
+        } else {
+            journal.appendOwnedTerminalSync(fact, grant);
+        }
     }
 
     private static QueryTerminalOutcome terminalOutcome(QueryStateMachine.Status status) {

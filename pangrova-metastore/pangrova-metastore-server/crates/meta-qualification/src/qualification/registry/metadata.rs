@@ -213,6 +213,7 @@ pub(super) fn extend_signed_memberships(rows: &mut Vec<super::SourceBootstrapCel
             active: true,
             allowed_catalogs: vec![],
             allowed_schemas: vec![],
+            max_concurrent_queries: 32,
         })),
         Cell::Session(SqlSessionCell::TenantRoster(
             SqlTenantRoster::empty("tenant-b").unwrap(),
