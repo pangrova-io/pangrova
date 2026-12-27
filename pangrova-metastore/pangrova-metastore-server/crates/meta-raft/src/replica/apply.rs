@@ -14,7 +14,7 @@ use openraft::{
 };
 use std::{
     io,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, RwLock},
 };
 use tokio::sync::Semaphore;
 
@@ -62,8 +62,21 @@ pub(super) struct Inner {
     pub(super) apply_limits: meta_state_machine::ApplyLimits,
     pub(super) snapshot_limits: meta_protocol::snapshot::SnapshotLimits,
     permits: Arc<Semaphore>,
-    gate: Mutex<()>,
+    gate: RwLock<()>,
+    producer: Arc<Semaphore>,
 }
+// The async waiter may already have gone away when a blocking read
+// unwinds. RwLock only poisons writers, so quarantine inside the gate.
+struct QuarantineOnPanic<'a>(&'a GroupDb);
+
+impl Drop for QuarantineOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.quarantine();
+        }
+    }
+}
+
 pub(super) struct Selected {
     pub(super) generation: u64,
     pub(super) selector_raw: Vec<u8>,
@@ -72,6 +85,17 @@ pub(super) struct Selected {
     pub(super) applied: Applied,
 }
 impl Inner {
+    fn guarded<T>(&self, f: impl FnOnce(&Self) -> io::Result<T>) -> io::Result<T> {
+        let _guard = QuarantineOnPanic(&self.db);
+        self.db.check_healthy().map_err(ioerr)?;
+        f(self)
+    }
+
+    fn poisoned_gate(&self) -> io::Error {
+        self.db.quarantine();
+        error("state owner serialization gate poisoned")
+    }
+
     /// The same actual host-injected original crypto provider is bound
     /// before Raft::build/replay. A signed command never obtains a default.
     pub(super) fn crypto_provider(&self) -> io::Result<&rustls::crypto::CryptoProvider> {
@@ -159,7 +183,8 @@ impl ApplyCore {
             apply_limits,
             snapshot_limits,
             permits,
-            gate: Mutex::new(()),
+            gate: RwLock::new(()),
+            producer: Arc::new(Semaphore::new(1)),
         }));
         // Fail closed before serving against an unprovisioned/invalid generation.
         let view = result.0.db.read_view().map_err(ioerr)?;
@@ -184,7 +209,7 @@ impl ApplyCore {
         Ok(result)
     }
 
-    pub(super) async fn run<T, F>(&self, f: F) -> io::Result<T>
+    async fn on_worker<T, F>(&self, f: F) -> io::Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&Inner) -> io::Result<T> + Send + 'static,
@@ -194,10 +219,6 @@ impl ApplyCore {
         let failure_check = owned.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let _guard = owned.gate.lock().map_err(|_| {
-                owned.db.quarantine();
-                error("state owner serialization gate poisoned")
-            })?;
             f(&owned)
         })
         .await
@@ -205,6 +226,63 @@ impl ApplyCore {
             failure_check.db.quarantine();
             ioerr(e)
         })?
+    }
+
+    pub(super) async fn run<T, F>(&self, f: F) -> io::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Inner) -> io::Result<T> + Send + 'static,
+    {
+        // Queue state producers before acquiring a physical worker. A
+        // cancelled waiter cannot return the lease held by a running worker.
+        let producer = self
+            .0
+            .producer
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(ioerr)?;
+        self.on_worker(move |inner| {
+            let _producer = producer;
+            let _exclusive = inner.gate.write().map_err(|_| inner.poisoned_gate())?;
+            inner.guarded(f)
+        })
+        .await
+    }
+
+    /// Capture writes a private artifact, never the selected state.
+    pub(super) async fn run_root_capture<T, F>(&self, f: F) -> io::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Inner) -> io::Result<T> + Send + 'static,
+    {
+        let producer = self
+            .0
+            .producer
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(ioerr)?;
+        self.on_worker(move |inner| {
+            let _producer = producer;
+            let _stable = inner.gate.read().map_err(|_| inner.poisoned_gate())?;
+            inner.guarded(f)
+        })
+        .await
+    }
+
+    /// Only local peer identity reads may overlap an ongoing Root export.
+    /// Both use pinned views. Apply, snapshot selection and GC stay exclusive.
+    pub(super) async fn run_root_transport<T, F>(&self, f: F) -> io::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Inner) -> io::Result<T> + Send + 'static,
+    {
+        self.on_worker(move |inner| {
+            let _stable = inner.gate.read().map_err(|_| inner.poisoned_gate())?;
+            inner.guarded(f)
+        })
+        .await
     }
 
     /// The original state gate and physical semaphore, with the one stream
@@ -220,18 +298,19 @@ impl ApplyCore {
         F: FnOnce(&Inner) -> io::Result<T> + Send + 'static,
     {
         let owned = self.0.clone();
+        let producer = deadline.acquire(owned.producer.clone()).await?;
         let permit = deadline.acquire(owned.permits.clone()).await?;
         let failure_check = owned.clone();
         let mut worker = (*deadline).clone();
         let (result, observed) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let _producer = producer;
             let _guard = loop {
                 worker.check()?;
-                match owned.gate.try_lock() {
+                match owned.gate.try_write() {
                     Ok(guard) => break guard,
                     Err(std::sync::TryLockError::Poisoned(_)) => {
-                        owned.db.quarantine();
-                        return Err(error("state owner serialization gate poisoned"));
+                        return Err(owned.poisoned_gate());
                     }
                     Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(
                         worker
@@ -242,7 +321,7 @@ impl ApplyCore {
                 }
             };
             worker.check()?;
-            let result = f(&owned)?;
+            let result = owned.guarded(f)?;
             worker.check()?;
             Ok::<_, io::Error>((result, worker))
         })

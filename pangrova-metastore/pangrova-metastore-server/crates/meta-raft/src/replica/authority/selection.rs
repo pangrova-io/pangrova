@@ -583,13 +583,6 @@ mod tests {
     }
 }
 
-/// Transport-only local committed root view, never a user read or permission
-/// grant. Root election cannot require its own quorum ReadIndex before peer
-/// messages can be authenticated. No fallback after signed genesis consumed.
-pub(crate) async fn local_root_peer_descriptor(raft: &ActualRaft) -> io::Result<GroupDescriptor> {
-    let (descriptor, _, _) = local_root_cut(raft).await?;
-    Ok(descriptor)
-}
 /// Transport-only acknowledgement from the same actual selected committed
 /// root descriptor, marker and applied boundary, one pinned view.
 pub(crate) async fn local_root_genesis_ack(

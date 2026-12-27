@@ -29,17 +29,8 @@ impl RootBackupPlan {
         window: RecoveryMaintenanceWindow,
         deadline: ReadDeadline,
     ) -> io::Result<Self> {
+        Self::require_window(&facts, window, deadline)?;
         let deadline = deadline.absolute_deadline();
-        window
-            .require_current_authorization(facts.expires_at, deadline)
-            .map_err(|_| {
-                err("original current recovery owner cannot cover complete maintenance operation")
-            })?;
-        window
-            .require_next_authorization(facts.next_floor_authorization_until(), deadline)
-            .map_err(|_| {
-                err("original new floor grant roster cannot cover next complete maintenance window")
-            })?;
         let required = window
             .protection_target(facts.required_horizon, facts.observed_at, deadline)
             .map_err(|_| {
@@ -173,25 +164,32 @@ impl RootBackupPlan {
     pub fn expires_at(&self) -> meta_protocol::command::InstantValue {
         self.facts.expires_at
     }
+    fn require_window(
+        facts: &RootCaptureFacts,
+        window: RecoveryMaintenanceWindow,
+        deadline: ReadDeadline,
+    ) -> io::Result<()> {
+        let deadline = deadline.absolute_deadline();
+        window
+            .require_current_authorization(facts.expires_at, deadline)
+            .map_err(|_| {
+                err("original current recovery owner cannot cover complete maintenance operation")
+            })?;
+        window
+            .require_next_authorization(facts.next_floor_authorization_until(), deadline)
+            .map_err(|_| {
+                err("original new floor grant roster cannot cover next complete maintenance window")
+            })
+    }
+
     pub fn require_new_dispatch_deadline(
         &self,
         window: RecoveryMaintenanceWindow,
         deadline: ReadDeadline,
     ) -> io::Result<()> {
-        window
-            .require_current_authorization(self.facts.expires_at, deadline.absolute_deadline())
-            .map_err(|_| {
-                err("original current recovery owner cannot cover complete maintenance operation")
-            })?;
-        window
-            .require_next_authorization(
-                self.facts.next_floor_authorization_until(),
-                deadline.absolute_deadline(),
-            )
-            .map_err(|_| {
-                err("original new floor grant roster cannot cover next complete maintenance window")
-            })
+        Self::require_window(&self.facts, window, deadline)
     }
+
     pub fn applied(&self) -> meta_protocol::storage::PersistedLogId {
         self.facts.applied
     }
@@ -347,33 +345,62 @@ impl RaftReplica {
         chunk: usize,
     ) -> io::Result<RootRecoveryCapture> {
         let owner = self.snapshots.clone();
-        self.core.run(move|inner|{
-            let view=inner.db.read_view().map_err(ioerr)?;let selected=inner.selected(&view)?;
-            let now=clock.now()?;
-            deadline.check(now,Some(original.observed_at)).map_err(|_|err("root recovery capture deadline or clock regression"))?;
-            let facts=crate::replica::root::recovery::read_root_capture_authority(inner,&view,&selected,&placement,credential,now,owner.limits.membership)?;
-            if facts.applied!=original.applied||!original.same_authority(&facts){
-                return Err(err("actual root recovery capture authority or exact applied frontier changed; obtain fresh barrier"))
-            }
-            // Refuse an insufficient selected owner before physical capture
-            // as well as before the durable reservation and provider preflight.
-            window.require_current_authorization(facts.expires_at,deadline.absolute_deadline()).map_err(|_|err("original current recovery owner cannot cover complete maintenance operation"))?;
-            window.require_next_authorization(facts.next_floor_authorization_until(),deadline.absolute_deadline()).map_err(|_|err("original new floor grant roster cannot cover next complete maintenance window"))?;
-            drop(view);
-            // Same original physical capture method, same ApplyCore gate.
-            // Deliberately never call select_built or any Raft purge.
-            let physical=owner.capture(inner)?;
-            let completed=clock.now()?;
-            deadline.check(completed,Some(facts.observed_at)).map_err(|_|err("root recovery capture completed outside exact authority deadline"))?;
-            if completed>=facts.expires_at{return Err(err("root recovery capture authority expired"))}
-            let manifest=SnapshotManifest::decode(physical.manifest(),owner.limits).map_err(ioerr)?;
-            if manifest.last_applied!=Some(facts.applied){return inner.corrupt("root recovery artifact differs from captured applied frontier")}
-            let source=meta_storage::SnapshotTransferSource::prepare(physical,owner.limits.max_stream_bytes,chunk)?;
-            let raw=inner.db.read_view().map_err(ioerr)?.read(Family::State,&meta_protocol::state::route_key(selected.generation,meta_protocol::root::directory::ROOT_DIRECTORY_SCOPE).map_err(ioerr)?).map_err(ioerr)?.ok_or_else(||err("original root capture selected route absent"))?;
-            let(_,route,activation_version)=meta_protocol::state::decode_route(&raw).map_err(ioerr)?;
-            if route!=facts.route{return inner.corrupt("root capture exact activated route differs")}
-            let plan=RootBackupPlan::new(facts,activation_version,source.manifest(),source.artifact_sha256(),owner.limits,window,deadline)?;
-            Ok(RootRecoveryCapture{source,plan,buffer:std::io::Cursor::new(Vec::new())})
-        }).await
+        self.core
+            .run_root_capture(move |inner| {
+                let view = inner.db.read_view().map_err(ioerr)?;
+                let selected = inner.selected(&view)?;
+                let now = clock.now()?;
+                deadline.check(now, Some(original.observed_at))
+                    .map_err(|_| err("root recovery capture deadline or clock regression"))?;
+                let facts = crate::replica::root::recovery::read_root_capture_authority(
+                    inner, &view, &selected, &placement, credential, now, owner.limits.membership,
+                )?;
+                if facts.applied != original.applied || !original.same_authority(&facts) {
+                    return Err(err(
+                        "actual root recovery capture authority or exact applied frontier changed; obtain fresh barrier",
+                    ));
+                }
+                RootBackupPlan::require_window(&facts, window, deadline)?;
+                drop(view);
+
+                // Capture never selects an artifact or purges Raft entries.
+                let physical = owner.capture(inner)?;
+                let completed = clock.now()?;
+                deadline.check(completed, Some(facts.observed_at))
+                    .map_err(|_| err("root recovery capture completed outside exact authority deadline"))?;
+                if completed >= facts.expires_at {
+                    return Err(err("root recovery capture authority expired"));
+                }
+                let manifest = SnapshotManifest::decode(physical.manifest(), owner.limits)
+                    .map_err(ioerr)?;
+                if manifest.last_applied != Some(facts.applied) {
+                    return inner.corrupt("root recovery artifact differs from captured applied frontier");
+                }
+                let source = meta_storage::SnapshotTransferSource::prepare(
+                    physical, owner.limits.max_stream_bytes, chunk,
+                )?;
+                let route_key = meta_protocol::state::route_key(
+                    selected.generation, meta_protocol::root::directory::ROOT_DIRECTORY_SCOPE,
+                ).map_err(ioerr)?;
+                let raw = inner.db.read_view().map_err(ioerr)?
+                    .read(Family::State, &route_key)
+                    .map_err(ioerr)?
+                    .ok_or_else(|| err("original root capture selected route absent"))?;
+                let (_, route, activation_version) =
+                    meta_protocol::state::decode_route(&raw).map_err(ioerr)?;
+                if route != facts.route {
+                    return inner.corrupt("root capture exact activated route differs");
+                }
+                let plan = RootBackupPlan::new(
+                    facts, activation_version, source.manifest(), source.artifact_sha256(),
+                    owner.limits, window, deadline,
+                )?;
+                Ok(RootRecoveryCapture {
+                    source,
+                    plan,
+                    buffer: std::io::Cursor::new(Vec::new()),
+                })
+            })
+            .await
     }
 }

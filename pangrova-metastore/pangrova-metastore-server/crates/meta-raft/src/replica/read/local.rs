@@ -335,10 +335,27 @@ impl LocalReplicaReader {
         expected: GroupDb,
         placement: meta_protocol::state::GroupPlacementIdentity,
     ) -> io::Result<meta_protocol::root::directory::GroupDescriptor> {
+        let (descriptor, marker) = self.root_transport(expected, placement).await?;
+        if marker.ready.is_none() {
+            return Err(err("root initial all-voter Ready proof not committed"));
+        }
+        Ok(descriptor)
+    }
+
+    /// Consensus peers use the committed descriptor while collecting the
+    /// initial Ready proof. Existing-group startup additionally requires Ready.
+    pub(crate) async fn root_transport(
+        &self,
+        expected: GroupDb,
+        placement: meta_protocol::state::GroupPlacementIdentity,
+    ) -> io::Result<(
+        meta_protocol::root::directory::GroupDescriptor,
+        meta_protocol::root::genesis::RootGenesisCommitment,
+    )> {
         self.0
-            .run(move |inner| {
-                if !inner.db.same_instance(&expected) {
-                    return Err(err("state and log owners differ"));
+            .run_root_transport(move |inner| {
+                if !inner.db.same_instance(&expected) || inner.placement != placement {
+                    return Err(err("state and root transport owners differ"));
                 }
                 let (descriptor, marker, _) =
                     crate::replica::authority::selection::local_root_selected_cut(
@@ -346,10 +363,7 @@ impl LocalReplicaReader {
                         &placement.cluster_incarnation,
                         &placement.group_id,
                     )?;
-                if marker.ready.is_none() {
-                    return Err(err("root initial all-voter Ready proof not committed"));
-                }
-                Ok(descriptor)
+                Ok((descriptor, marker))
             })
             .await
     }
@@ -423,7 +437,7 @@ impl LocalReplicaReader {
         expected: GroupDb,
     ) -> io::Result<meta_protocol::root::genesis::RootGenesisCommitment> {
         self.0
-            .run(move |inner| {
+            .run_root_transport(move |inner| {
                 if !inner.db.same_instance(&expected) {
                     return Err(err("state and log owners differ"));
                 }

@@ -1472,9 +1472,23 @@ async fn readindex_case() {
         read_current(&leader, partition, Some(&grant), &calls).await,
         Err(ReadFailure::NoQuorum | ReadFailure::Unavailable | ReadFailure::DeadlineExceeded)
     ));
+    // A partitioned voter still needs the local descriptor to authenticate
+    // consensus traffic. Keep this exact owner alive across Raft shutdown.
+    let transport_owner = running[leader_index].qualification_group();
+    let descriptor = transport_owner.local_root_peer_descriptor().await.unwrap();
+    assert!(descriptor
+        .replica_nodes
+        .iter()
+        .any(|member| member.voter && &member.placement == transport_owner.placement()));
     for node in &running {
         node.shutdown().await.unwrap();
     }
+    let stopped = match transport_owner.local_root_peer_descriptor().await {
+        Ok(_) => panic!("stopped root still returned its durable peer descriptor"),
+        Err(error) => error,
+    };
+    assert_eq!(stopped.kind(), io::ErrorKind::NotConnected);
+    drop(transport_owner);
     nodes.lock().unwrap().clear();
     drop(leader);
     drop(copies);

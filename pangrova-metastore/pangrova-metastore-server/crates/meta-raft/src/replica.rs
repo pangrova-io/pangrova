@@ -107,8 +107,8 @@ pub use read::{
 };
 
 pub(crate) use authority::selection::{
-    local_root_genesis_ack, local_root_peer_descriptor, read_authorized_current_anchor,
-    read_directory_group, read_directory_scope,
+    local_root_genesis_ack, read_authorized_current_anchor, read_directory_group,
+    read_directory_scope,
 };
 
 pub(crate) use root::recovery::{qualify_root_recovery, qualify_scope_recovery};

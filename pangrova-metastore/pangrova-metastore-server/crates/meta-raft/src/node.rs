@@ -851,7 +851,27 @@ impl RunningGroup {
     pub async fn local_root_peer_descriptor(
         &self,
     ) -> io::Result<meta_protocol::root::directory::GroupDescriptor> {
-        crate::replica::local_root_peer_descriptor(&self.raft).await
+        use openraft::async_runtime::WatchReceiver;
+
+        // A retained group may outlive its Raft core. A stopped core can
+        // only veto the read. Membership still comes from the pinned view.
+        let metrics = self.raft.metrics();
+        let require_running = || {
+            if metrics.borrow_watched().running_state.is_err() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "root Raft node stopped",
+                ));
+            }
+            Ok(())
+        };
+        require_running()?;
+        let (descriptor, _) = self
+            .state
+            .root_transport(self.receiver.db_for_startup(), self.placement.clone())
+            .await?;
+        require_running()?;
+        Ok(descriptor)
     }
     /// Actual fresh root directory barrier for non-root consensus routing.
     pub async fn read_directory_group(

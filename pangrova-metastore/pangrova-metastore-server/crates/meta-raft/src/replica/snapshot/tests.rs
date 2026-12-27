@@ -426,6 +426,96 @@ async fn retired_generation_waits_for_actual_old_pinned_view() {
     drop(db);
 }
 #[tokio::test]
+async fn root_transport_reads_progress_during_a_pinned_backup_without_admitting_a_writer() {
+    use std::time::Duration;
+    let fixture = Fixture::new();
+    let (db, replica, _) = fixture.qualified().await;
+    let reader = replica.local_reader();
+    let initial = reader.root_genesis_marker(db.clone()).await.unwrap();
+    let descriptor = reader
+        .current_root_descriptor(db.clone(), fixture.placement.clone())
+        .await
+        .unwrap();
+    let (started, entered) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let core = replica.core.clone();
+    let capture = tokio::spawn(async move {
+        core.run_root_capture(move |inner| {
+            let pinned = inner.db.read_view().unwrap();
+            let selected = inner.selected(&pinned)?;
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(inner.selected(&pinned)?.applied, selected.applied);
+            Ok(())
+        })
+        .await
+    });
+    entered.await.unwrap();
+    // Cancellation cannot release a worker's physical lease. Queue both
+    // successors first to expose blocking-pool starvation of Raft peers.
+    capture.abort();
+    assert!(capture.await.unwrap_err().is_cancelled());
+    let successor = replica.core.run_root_capture(|_| Ok(()));
+    tokio::pin!(successor);
+    let serialized = tokio::time::timeout(Duration::from_millis(50), &mut successor).await;
+    let writer = replica.core.run(|_| Ok(()));
+    tokio::pin!(writer);
+    let blocked = tokio::time::timeout(Duration::from_millis(50), &mut writer).await;
+    let peer = tokio::time::timeout(Duration::from_secs(2), async {
+        assert_eq!(
+            reader.root_genesis_marker(db.clone()).await.unwrap(),
+            initial
+        );
+        assert_eq!(
+            reader
+                .current_root_descriptor(db.clone(), fixture.placement.clone())
+                .await
+                .unwrap(),
+            descriptor
+        );
+    })
+    .await;
+    release.send(()).unwrap();
+    assert!(
+        serialized.is_err(),
+        "two producers entered the same capture"
+    );
+    successor.await.unwrap();
+    assert!(
+        blocked.is_err(),
+        "state writer entered during backup capture"
+    );
+    writer.await.unwrap();
+    db.check_healthy().unwrap();
+    peer.expect("durable peer identity blocked behind the full backup scan");
+}
+
+#[tokio::test]
+async fn detached_peer_read_panic_quarantines_the_replica() {
+    use std::time::Duration;
+    let fixture = Fixture::new();
+    let (db, replica, _) = fixture.qualified().await;
+    let (started, entered) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let core = replica.core.clone();
+    let peer = tokio::spawn(async move {
+        core.run_root_transport::<(), _>(move |_| {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            panic!("injected failure in detached peer read");
+        })
+        .await
+    });
+    entered.await.unwrap();
+    peer.abort();
+    assert!(peer.await.unwrap_err().is_cancelled());
+    release.send(()).unwrap();
+    // A writer must wait until the reader has released its physical gate.
+    let _ = replica.core.applied_state().await;
+    assert!(db.check_healthy().is_err());
+}
+
+#[tokio::test]
 async fn root_authority_is_checked_once_per_snapshot_scan_and_never_shared_across_views() {
     use crate::codec::{log_from_library, stored_from_library};
     use crate::replica::authority::snapshot::ROOT_SCOPE_CHECKS;

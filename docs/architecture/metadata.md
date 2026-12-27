@@ -190,6 +190,15 @@ including when the generation number is unchanged. During target
 bootstrap, only the original group capacity record is allowed in the
 Root directory scope.
 
+During a Root backup, the replica serializes capture, apply, snapshot
+selection and cleanup before acquiring a storage worker. Cancelling a
+caller leaves this reservation with the running worker until it exits.
+With spare storage capacity, consensus peers can still read the local
+committed identity and descriptor from a pinned view. A partitioned
+voter needs those records to rejoin. A stopped voter refuses descriptor
+requests. This local check grants no business read authority and does
+not replace the Ready check on restart.
+
 Worker authorization precedes receipt lookup. A
 replayed receipt must match the original identity, deadline and worker
 pool. Only a new operation proceeds to the live recovery horizon check
