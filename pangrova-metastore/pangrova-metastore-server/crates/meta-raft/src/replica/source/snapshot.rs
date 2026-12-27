@@ -35,14 +35,65 @@ fn prior(rev: u64, id: PersistedLogId) -> io::Result<()> {
     }
     Ok(())
 }
+/// Pending rows are still the immutable, ordered page prefix. The semantic
+/// roster deliberately omits storage revisions, so prove their order while
+/// scanning the selected primary records. Active rows can change independently.
+struct PendingImport {
+    pending: ScopeRecoveryPending,
+    progress: Option<(u64, SourceBootstrapImportProgress)>,
+    proof: PendingSourceImportProof,
+    last_revision: u64,
+    pages: u32,
+}
+impl PendingImport {
+    fn observe(
+        &mut self,
+        record: &SourceRelativeRecord,
+        relative: &[u8],
+        raw: &[u8],
+    ) -> io::Result<()> {
+        if !matches!(record.value, SourceRelativeValue::Budget(_)) {
+            if record.revision < self.last_revision
+                || (self.pages == 0 && record.revision == self.last_revision)
+            {
+                return Err(err("source import row outside ordered page revisions"));
+            }
+            if record.revision > self.last_revision {
+                self.pages = self
+                    .pages
+                    .checked_add(1)
+                    .ok_or_else(|| err("source import page count overflow"))?;
+                self.last_revision = record.revision;
+            }
+        }
+        self.proof.observe(relative, raw).map_err(err)
+    }
+    fn finish(
+        self,
+        policy: &SourceScopePolicy,
+        receipt: Option<&SourceBootstrapReceipt>,
+    ) -> io::Result<bool> {
+        if let Some((revision, progress)) = &self.progress {
+            if self.last_revision != *revision || self.pages != progress.next_ordinal {
+                return Err(err("source import page revisions disagree with progress"));
+            }
+        }
+        self.proof
+            .finish(
+                &self.pending,
+                policy,
+                self.progress.as_ref().map(|(_, p)| p),
+                receipt,
+            )
+            .map_err(err)
+    }
+}
 pub(in crate::replica) struct SourceGeneration<'a, 'b> {
     policy: SourceScopePolicy,
     budget: SourceDomainBudget,
-    pending: Option<ScopeRecoveryPending>,
-    progress: Option<SourceBootstrapImportProgress>,
     receipt: Option<SourceBootstrapReceipt>,
     full: Option<(SourceSnapshotContext<'a, 'b>, SourceSnapshotProof)>,
-    prefix: Option<PendingSourceImportProof>,
+    prefix: Option<PendingImport>,
     baseline_through: u64,
     allow_partial_reopen: bool,
 }
@@ -76,6 +127,9 @@ impl<'a, 'b> SourceGeneration<'a, 'b> {
         }
         let (pr, policy) = SourceScopePolicy::decode(raw).map_err(err)?;
         prior(pr, id)?;
+        if pr != route.directory_revision {
+            return Err(err("source policy differs from scope creation revision"));
+        }
         let (br, budget) = SourceDomainBudget::decode(&need(
             view,
             budget::source_domain_budget_key(g).map_err(err)?,
@@ -108,7 +162,7 @@ impl<'a, 'b> SourceGeneration<'a, 'b> {
         .map(|raw| {
             let (r, p) = SourceBootstrapImportProgress::decode(&raw).map_err(err)?;
             prior(r, id)?;
-            Ok::<_, io::Error>(p)
+            Ok::<_, io::Error>((r, p))
         })
         .transpose()?;
         let receipt = read(view, receipt::source_bootstrap_receipt_key(g).map_err(err)?)?
@@ -139,6 +193,13 @@ impl<'a, 'b> SourceGeneration<'a, 'b> {
                 "active source missing original signed bootstrap provenance",
             ));
         }
+        // Provision writes policy and empty domain budget together. Each page
+        // replaces the budget and progress in the same batch. Only an active
+        // scope can subsequently charge live mutations against this budget.
+        let domain_revision = progress.as_ref().map_or(pr, |(revision, _)| *revision);
+        if br < domain_revision || (pending.is_some() && br != domain_revision) {
+            return Err(err("source domain budget revision disagrees with import"));
+        }
         let complete = receipt.is_some();
         let mut baseline_through = 0;
         if let Some(r) = &receipt {
@@ -151,9 +212,12 @@ impl<'a, 'b> SourceGeneration<'a, 'b> {
             }
             let p = pending.as_ref().unwrap_or(&r.evidence.pending);
             r.evidence.verify(p, &policy, id, provider).map_err(err)?;
-            let progress = progress
+            let (revision, progress) = progress
                 .as_ref()
                 .ok_or_else(|| err("source complete proof missing progress"))?;
+            if *revision >= r.admitted.index {
+                return Err(err("source bootstrap receipt must follow the final page"));
+            }
             if !progress.complete(p, &policy).map_err(err)? {
                 return Err(err("source complete proof has incomplete signed pages"));
             }
@@ -164,8 +228,14 @@ impl<'a, 'b> SourceGeneration<'a, 'b> {
                 )?)
                 .map_err(err)?;
                 q.require_route(&route, id).map_err(err)?;
-                if q.created != p.created || !r.admitted.at_or_before(q.activated) {
+                if q.created != p.created
+                    || !r.admitted.at_or_before(q.activated)
+                    || r.admitted.index >= q.activated.index
+                {
                     return Err(err("source bootstrap and activation original cut mismatch"));
+                }
+                if br != domain_revision && br <= q.activated.index {
+                    return Err(err("source domain budget changed before activation"));
                 }
             }
             baseline_through = r.admitted.index;
@@ -187,16 +257,33 @@ impl<'a, 'b> SourceGeneration<'a, 'b> {
             view,
             qualification::catalog_config_qualification_key(g).map_err(err)?,
         )?;
-        if let Some(raw) = config.as_ref() {
+        let config_revision = if let Some(raw) = config.as_ref() {
             let (r, q) = InstallCatalogConfigQualification::decode(raw).map_err(err)?;
             prior(r, id)?;
+            if r < pr {
+                return Err(err(
+                    "catalog configuration qualification predates source policy",
+                ));
+            }
+            if progress
+                .as_ref()
+                .is_some_and(|(revision, _)| r >= *revision)
+            {
+                return Err(err(
+                    "source import requires prior catalog configuration qualification",
+                ));
+            }
             q.verify(&policy, provider).map_err(err)?;
-        }
-        if complete && config.is_none() {
+            r
+        } else if progress.is_some() {
+            // Every imported page requires qualification, even while the
+            // separately signed bootstrap receipt is still pending.
             return Err(err(
-                "complete source lacks signed catalog configuration qualification",
+                "source import progress lacks signed catalog configuration qualification",
             ));
-        }
+        } else {
+            pr
+        };
         let full = if complete {
             let n = usize::try_from(budget.max_records).map_err(err)?;
             let b = usize::try_from(budget.max_bytes).map_err(err)?;
@@ -216,12 +303,16 @@ impl<'a, 'b> SourceGeneration<'a, 'b> {
         } else {
             None
         };
-        let prefix = pending.as_ref().map(|_| PendingSourceImportProof::new());
+        let prefix = pending.map(|pending| PendingImport {
+            pending,
+            progress,
+            proof: PendingSourceImportProof::new(),
+            last_revision: config_revision,
+            pages: 0,
+        });
         Ok(Some(Self {
             policy,
             budget,
-            pending,
-            progress,
             receipt,
             full,
             prefix,
@@ -237,7 +328,7 @@ impl<'a, 'b> SourceGeneration<'a, 'b> {
         watch: &mut WatchClosure,
     ) -> io::Result<()> {
         if let Some(prefix) = &mut self.prefix {
-            prefix.observe(relative, raw).map_err(err)?
+            prefix.observe(record, relative, raw)?;
         }
         if let Some((ctx, proof)) = &mut self.full {
             ctx.check(record)?;
@@ -267,18 +358,7 @@ impl<'a, 'b> SourceGeneration<'a, 'b> {
     }
     pub(in crate::replica) fn finish(self) -> io::Result<(u64, u64)> {
         if let Some(prefix) = self.prefix {
-            let pending = self
-                .pending
-                .as_ref()
-                .ok_or_else(|| err("partial proof missing selected pending"))?;
-            let complete = prefix
-                .finish(
-                    pending,
-                    &self.policy,
-                    self.progress.as_ref(),
-                    self.receipt.as_ref(),
-                )
-                .map_err(err)?;
+            let complete = prefix.finish(&self.policy, self.receipt.as_ref())?;
             if !complete && !self.allow_partial_reopen {
                 return Err(err(
                     "incomplete original source import cannot publish recoverable snapshot",
@@ -332,3 +412,6 @@ pub(in crate::replica) fn future_fixed(g: u64) -> io::Result<(u64, u64)> {
     })?;
     Ok((4, bytes))
 }
+
+#[cfg(test)]
+mod reopen;

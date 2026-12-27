@@ -308,6 +308,16 @@ pub enum ExecutionOperationStatus {
     },
     Unavailable,
 }
+/// A local answer is final. An archive lookup carries the original
+/// execution authority and activation selected under the same ReadIndex.
+pub(crate) enum ReceiptResolution<T> {
+    Known(T),
+    Archived {
+        actor: Box<meta_protocol::receipt::admission::ReceiptAdmissionActorCut>,
+        activation: u64,
+    },
+}
+
 pub(crate) async fn resolve(
     root: &ActualRaft,
     route: MetaScopeRoute,
@@ -316,14 +326,44 @@ pub(crate) async fn resolve(
     certificate: [u8; 32],
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
-) -> Result<(ExecutionOperationStatus, ReadPublication), ReadFailure> {
+) -> Result<(ReceiptResolution<ExecutionOperationStatus>, ReadPublication), ReadFailure> {
     let before = authorization(root, &route, certificate, deadline, clock.clone()).await?;
     if before.fence != intent.owner
         || intent.digest().map_err(|_| ReadFailure::PermissionDenied)? != digest
     {
         return Err(ReadFailure::PermissionDenied);
     }
-    let r = route.clone();
+    resolve_receipt(
+        root,
+        before,
+        deadline,
+        clock,
+        intent.operation_id.clone(),
+        |applied, observed| ExecutionOperationStatus::KnownMissing { applied, observed },
+        move |receipt| {
+            let OperationReceipt::ExecutionOwner(receipt) = receipt else {
+                return Err(ReadFailure::PermissionDenied);
+            };
+            if receipt.intent_sha256 != digest || receipt.require_replay(&intent).is_err() {
+                return Err(ReadFailure::PermissionDenied);
+            }
+            Ok(ExecutionOperationStatus::Receipt(receipt))
+        },
+    )
+    .await
+}
+
+/// ExecutionOwner and TaskWindow share a receipt key space, archive and
+/// publication fence. Each domain still validates its own replay payload.
+pub(in crate::replica) async fn resolve_receipt<T: Send + 'static>(
+    root: &ActualRaft,
+    before: VerifiedActorContext,
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+    operation_id: Vec<u8>,
+    missing: fn(PersistedLogId, InstantValue) -> T,
+    replay: impl FnOnce(OperationReceipt) -> Result<T, ReadFailure> + Send + 'static,
+) -> Result<(ReceiptResolution<T>, ReadPublication), ReadFailure> {
     let ctx = before.clone();
     let cut = with_verified_view(
         root,
@@ -331,23 +371,30 @@ pub(crate) async fn resolve(
         clock.clone(),
         move |inner, view, selected, cluster, group, applied, observed| {
             if let Err(e) = check_selected(
-                inner, view, selected, cluster, group, applied, observed, &r, &ctx,
+                inner,
+                view,
+                selected,
+                cluster,
+                group,
+                applied,
+                observed,
+                &ctx.cut.target,
+                &ctx,
             )? {
                 return Ok(Err(e));
             }
-            let (_, archive, limits) =
-                selected_archive(inner, view, selected.generation, applied, &r)?;
-            let key = state::receipt_key(
-                selected.generation,
-                EXECUTION_OWNER_SCOPE,
-                &intent.operation_id,
-            )
-            .map_err(err)?;
+            let (activation, archive, limits) =
+                selected_archive(inner, view, selected.generation, applied, &ctx.cut.target)?;
+            let key = state::receipt_key(selected.generation, EXECUTION_OWNER_SCOPE, &operation_id)
+                .map_err(err)?;
             let Some(raw) = view.read(Family::Auxiliary, &key).map_err(err)? else {
                 return Ok(Ok(if archive.count == 0 {
-                    ExecutionOperationStatus::KnownMissing { applied, observed }
+                    ReceiptResolution::Known(missing(applied, observed))
                 } else {
-                    ExecutionOperationStatus::Unavailable
+                    ReceiptResolution::Archived {
+                        actor: Box::new(cold_execution_facts(&ctx)?),
+                        activation,
+                    }
                 }));
             };
             let receipt = state::decode_operation_receipt(
@@ -356,25 +403,19 @@ pub(crate) async fn resolve(
                 limits.max_roster_anchors,
             )
             .map_err(err)?;
-            if receipt.operation_id().map_err(err)? != intent.operation_id
+            if receipt.operation_id().map_err(err)? != operation_id
                 || receipt.applied_revision().map_err(err)? > applied.index
             {
                 return inner.corrupt("execution original receipt key/revision mismatch");
             }
-            let OperationReceipt::ExecutionOwner(receipt) = receipt else {
-                return Ok(Err(ReadFailure::PermissionDenied));
-            };
-            if receipt.intent_sha256 != digest || receipt.require_replay(&intent).is_err() {
-                return Ok(Err(ReadFailure::PermissionDenied));
-            }
-            Ok(Ok(ExecutionOperationStatus::Receipt(receipt)))
+            Ok(replay(receipt).map(ReceiptResolution::Known))
         },
     )
     .await?;
     let publication = finish(
         root,
-        &route,
-        certificate,
+        &before.cut.target,
+        before.certificate,
         &before,
         cut.observed,
         deadline,

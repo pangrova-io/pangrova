@@ -1,6 +1,7 @@
 //! Actual SourceAuthority preflight and status. A single selected current
 //! co-located root/registry/source read, and the same state-owner transport
 //! and original action qualification before any receipt disclosure.
+mod caller;
 mod mutation;
 pub(crate) mod worker;
 use crate::replica::archive::admission::transport_actor_cut;
@@ -12,6 +13,8 @@ use crate::replica::{
     read::{exact_scope, with_verified_view, ReadFailure, TrustedReadClock},
 };
 use crate::ActualRaft;
+pub(crate) use caller::SourceCaller;
+use meta_protocol::receipt::admission::ReceiptAdmissionPurpose;
 use meta_protocol::{
     command::{InstantValue, MetaScopeRoute},
     receipt::archive::{
@@ -712,17 +715,20 @@ pub(in crate::replica) fn select_cold_source_actor(
                     )?
                 }
             };
+            use meta_state_machine::source::SourceSqlSessionRead;
             let operation = read.operation_id().map_err(err)?;
-            match result {
-                meta_state_machine::source::SourceSqlSessionRead::ArchiveRequired(op)
-                    if op == operation => {}
-                meta_state_machine::source::SourceSqlSessionRead::Observed(_)
-                | meta_state_machine::source::SourceSqlSessionRead::Rejected { .. } => {}
+            let valid_through = match result {
+                SourceSqlSessionRead::ArchiveRequired {
+                    operation_id,
+                    valid_through,
+                } if operation_id == operation => valid_through,
+                SourceSqlSessionRead::Observed(value) => value.valid_through,
+                SourceSqlSessionRead::Rejected { valid_through, .. } => valid_through,
                 _ => return Ok(Err(ReadFailure::PermissionDenied)),
-            }
+            };
             Ok(Ok((
                 transport_actor_cut(&transport, route.clone()),
-                requested_until,
+                requested_until.min(valid_through),
             )))
         }
         _ => Ok(Err(ReadFailure::PermissionDenied)),
@@ -845,7 +851,7 @@ pub enum SourceAuthorityStatus {
 pub(crate) async fn resolve(
     root: &ActualRaft,
     original: SourceAuthorityOriginal,
-    certificate: [u8; 32],
+    caller: SourceCaller,
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
 ) -> Result<(SourceAuthorityResolved, ReadPublication), ReadFailure> {
@@ -863,11 +869,16 @@ pub(crate) async fn resolve(
                 applied,
                 observed,
                 &original,
-                certificate,
+                caller.certificate,
             )? {
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
             };
+            if let Err(e) =
+                caller.require_command(ReceiptAdmissionPurpose::SourceAuthorityResolve, &command)
+            {
+                return Ok(Err(e));
+            }
             let finish = |value| Ok(Ok((value, expires.unwrap_or(deadline.absolute))));
             match known_receipt(inner, view, selected, applied, &command, limits)? {
                 Ok(Some(r)) => finish(SourceAuthorityResolved::Status(
@@ -1161,6 +1172,7 @@ pub(crate) enum SourceSqlSessionReadOutcome {
         route: MetaScopeRoute,
         intent: OriginalSqlSessionRead,
         operation_id: Vec<u8>,
+        publication: crate::replica::ReadPublication,
         actor: meta_protocol::receipt::admission::ReceiptAdmissionActorCut,
         activation_version: u64,
     },
@@ -1418,7 +1430,7 @@ pub(crate) async fn read_source_sql_session(
     route: MetaScopeRoute,
     intent: OriginalSqlSessionRead,
     archive_evidence: Option<ArchiveAdmissionEvidence>,
-    certificate: [u8; 32],
+    caller: SourceCaller,
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
 ) -> Result<SourceSqlSessionReadOutcome, ReadFailure> {
@@ -1438,13 +1450,20 @@ pub(crate) async fn read_source_sql_session(
                 observed,
                 &route,
                 &RootActorRole::AuthenticationIssuer,
-                certificate,
+                caller.certificate,
                 None,
             )? {
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
             };
             let actor_cut = transport_actor_cut(&actor, route.clone());
+            if let Err(e) = caller.require_current(
+                ReceiptAdmissionPurpose::SourceAuthorityHistoryRead,
+                &actor_cut,
+                activation_version,
+            ) {
+                return Ok(Err(e));
+            }
             let membership = crate::codec::stored_from_library(&selected.applied.1);
             let result = match &intent {
                 OriginalSqlSessionRead::Known(i) => {
@@ -1519,11 +1538,17 @@ pub(crate) async fn read_source_sql_session(
                 },
             ))
         }
-        SourceSqlSessionRead::ArchiveRequired(operation_id) => {
+        SourceSqlSessionRead::ArchiveRequired {
+            operation_id,
+            valid_through,
+        } => {
+            let (_, publication) =
+                session_publication(deadline, observed, valid_through, clock.as_ref())?;
             Ok(SourceSqlSessionReadOutcome::Cold {
                 route,
                 intent,
                 operation_id,
+                publication,
                 actor: actor_cut,
                 activation_version,
             })

@@ -34,13 +34,14 @@ final class LostPublicationReply implements ClientInterceptor {
     private volatile SourceAuthorityMutationReceipt dropped;
 
     static LiveManagedIcebergCatalog.Publication verify(MetaClientConfig tls, MetaRoute route,
-            ManagedIcebergCatalogIntentCodec.Intent intent) throws Exception {
+            ManagedIcebergCatalogIntentCodec.Intent intent, String operationId, long expectedRevision)
+            throws Exception {
         var transport = LiveTaskWindowRecovery.setupChannel(tls);
         try {
             var fault = new LostPublicationReply();
             var client = new ManagedIcebergCatalogAuthorityClient(ClientInterceptors.intercept(transport, fault),
                     route, intent.coordinatorCertificate());
-            var operation = ByteString.copyFromUtf8("lost-namespace-reply");
+            var operation = ByteString.copyFromUtf8(operationId);
             var limit = Duration.ofSeconds(10);
             var deadline = Instant.now().plus(limit);
             var result = client.mutate(intent, operation, deadline, MetaCallDeadline.start(deadline, limit));
@@ -48,7 +49,13 @@ final class LostPublicationReply implements ClientInterceptor {
                     result::toString);
             assertNotNull(fault.dropped);
             assertEquals(operation, fault.dropped.getOperationId());
-            assertEquals(1, committed.receipt().namespaceRevision());
+            var outcome = fault.dropped.getManagedIcebergCatalog();
+            assertEquals(intent.action().tag(), outcome.getAction());
+            assertEquals(intent.action().namespace(), outcome.getNamespace());
+            assertEquals(expectedRevision, outcome.getNamespaceRevision());
+            assertEquals(0, outcome.getHeadRevision());
+            assertEquals(expectedRevision, committed.receipt().namespaceRevision());
+            assertEquals(0, committed.receipt().headRevision());
             assertEquals(2, fault.requests.size());
             var mutation = assertInstanceOf(SourceAuthorityMutationRequest.class, fault.requests.get(0));
             var resolution = assertInstanceOf(ResolveSourceAuthorityRequest.class, fault.requests.get(1));

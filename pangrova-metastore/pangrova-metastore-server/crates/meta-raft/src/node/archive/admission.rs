@@ -5,6 +5,7 @@ use crate::replica::{
     ReadFailure, ReceiptAdmissionPreflight, ReceiptAdmissionRangeClaim, ReceiptAdmissionRequest,
     ReceiptAdmissionResult, ReceiptAdmissionSelection, TrustedReadClock,
 };
+use meta_protocol::receipt::admission::ReceiptAdmissionActorCut;
 use meta_protocol::receipt::archive::{
     index::{
         traversal::{read_admission_evidence, read_historical_admission_evidence},
@@ -53,6 +54,8 @@ impl RunningGroup {
         request: ReceiptAdmissionRequest,
         deadline: ReadDeadline,
         clock: Arc<dyn TrustedReadClock>,
+        expected_actor: &ReceiptAdmissionActorCut,
+        expected_activation: u64,
     ) -> Result<ReceiptAdmissionResult, ReadFailure> {
         let initial = clock.now().map_err(|_| ReadFailure::Unavailable)?;
         let (authority, actual_clock) = tokio::time::timeout_at(
@@ -68,6 +71,9 @@ impl RunningGroup {
         let before = self
             .receipt_admission_selection(request.clone(), deadline, clock.clone())
             .await?;
+        // Reselection may find a hot replay or a new empty archive. Both
+        // must still belong to the original domain selection, before any I/O.
+        before.require_cold_continuation(expected_actor, expected_activation)?;
         if before.archive.hot_receipt.is_some() {
             let decision = before.decide(None).map_err(|_| ReadFailure::Unavailable)?;
             return Ok(ReceiptAdmissionResult {

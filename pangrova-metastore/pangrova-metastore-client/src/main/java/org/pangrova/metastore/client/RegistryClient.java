@@ -39,12 +39,13 @@ import java.util.Iterator;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Function;
+import java.util.function.Consumer;
 
 import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.require;
 
 /** The private direct Registry RPC client, composed only from the sole MetaClient-owned channel. */
 final class RegistryClient {
+    private static final String INVALID_RESPONSE = "Registry response differs from exact request";
     private static final Duration CALL_CAP = Duration.ofSeconds(5);
     private static final Duration WATCH_CALL_CAP = Duration.ofSeconds(30);
     private static final int MAX_REGISTRATION_REQUEST = 5 * 1024 * 1024;
@@ -95,13 +96,15 @@ final class RegistryClient {
         return RegistryReplyCodec.prepare(request);
     }
 
-    WorkerMutationResponse mutate(MetaRoute route, WorkerMutationRequest request) {
+    WorkerMutationResponse mutate(MetaRoute route, WorkerMutationRequest request, Runnable onDispatch) {
         var absolute = RegistryReplyCodec.requireRoute(route, request.getRoute(), request.getAbsoluteDeadline());
         var deadline = MetaCallDeadline.start(absolute, CALL_CAP);
-        requireWire(request, registrationMutation(request) ? MAX_REGISTRATION_REQUEST : MAX_CONTROL_FRAME);
+        boolean registration = registrationMutation(request);
+        requireWire(request, registration ? MAX_REGISTRATION_REQUEST : MAX_CONTROL_FRAME);
         RegistryReplyCodec.mutationRequest(request);
-        var method = registrationMutation(request) ? MUTATE_REGISTRATION : MUTATE;
-        return unary(method, request, deadline, response -> RegistryReplyCodec.mutation(request, response));
+        var method = registration ? MUTATE_REGISTRATION : MUTATE;
+        return MetaUnaryInvoker.invoke(channel, method, request, deadline, onDispatch, INVALID_RESPONSE,
+                response -> RegistryReplyCodec.mutation(request, response));
     }
 
     private static boolean registrationMutation(WorkerMutationRequest request) {
@@ -244,13 +247,9 @@ final class RegistryClient {
     }
 
     private <Q extends Message, S extends Message> S unary(MethodDescriptor<Q, S> method, Q request,
-                                                             MetaCallDeadline deadline, Function<S, S> validate) {
-        S raw = ClientCalls.blockingUnaryCall(channel, method, CallOptions.DEFAULT.withDeadlineAfter(
-                deadline.remainingNanos(), TimeUnit.NANOSECONDS), request);
-        deadline.requireLive();
+            MetaCallDeadline deadline, Consumer<S> validate) {
+        S result = MetaUnaryInvoker.invoke(channel, method, request, deadline, INVALID_RESPONSE, validate);
         try {
-            S result = validate.apply(raw);
-            deadline.requireLive();
             if (result instanceof GetWorkerResponse point && point.hasObservation()) {
                 RegistryReplyCodec.requireLiveCut(point.getObservation().getCut());
             }
@@ -265,8 +264,7 @@ final class RegistryClient {
             }
             return result;
         } catch (IllegalArgumentException failure) {
-            throw Status.DATA_LOSS.withDescription("Registry response differs from exact request")
-                    .withCause(failure).asRuntimeException();
+            throw Status.DATA_LOSS.withDescription(INVALID_RESPONSE).withCause(failure).asRuntimeException();
         }
     }
 

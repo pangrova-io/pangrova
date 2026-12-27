@@ -3,7 +3,7 @@
 //! the same authorization, receipt lookup and archive admission.
 use super::{
     known_receipt, qualify_command, resolve_archive_admission, select_actor, select_transport,
-    SourceAuthorityOriginal,
+    SourceAuthorityOriginal, SourceCaller,
 };
 use crate::{
     replica::{
@@ -12,6 +12,7 @@ use crate::{
     },
     ActualRaft,
 };
+use meta_protocol::receipt::admission::ReceiptAdmissionPurpose;
 use meta_protocol::{
     command::{InstantValue, MetaScopeRoute},
     receipt::archive::retention::{AdmissionDecision, ArchiveAdmissionEvidence},
@@ -70,7 +71,7 @@ pub(crate) enum SourceAuthorityPrepared {
 pub(crate) async fn prepare(
     root: &ActualRaft,
     mutation: SourceMutation,
-    certificate: [u8; 32],
+    caller: SourceCaller,
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
 ) -> Result<(SourceAuthorityPrepared, ReadPublication), ReadFailure> {
@@ -91,7 +92,7 @@ pub(crate) async fn prepare(
                         applied,
                         observed,
                         &original,
-                        certificate,
+                        caller.certificate,
                     )? {
                         Ok(value) => value,
                         Err(e) => return Ok(Err(e)),
@@ -118,7 +119,7 @@ pub(crate) async fn prepare(
                         observed,
                         &route,
                         &RootActorRole::Coordinator,
-                        certificate,
+                        caller.certificate,
                         None,
                     )? {
                         Ok(value) => value,
@@ -143,12 +144,12 @@ pub(crate) async fn prepare(
                     };
                     let intent = SourceIntent::Task(SourceTaskIntent {
                         plan,
-                        accepted_actor_certificate_sha256: certificate,
+                        accepted_actor_certificate_sha256: caller.certificate,
                         action: SourceTaskAction::Register {
                             task: Box::new(task),
                         },
                     });
-                    if intent.transport_subject().1 != certificate {
+                    if intent.transport_subject().1 != caller.certificate {
                         return Ok(Err(ReadFailure::PermissionDenied));
                     }
                     let mut command = SourceAuthorityCommand {
@@ -179,6 +180,11 @@ pub(crate) async fn prepare(
                     Ok(value) => value,
                     Err(e) => return Ok(Err(e)),
                 };
+            if let Err(e) =
+                caller.require_command(ReceiptAdmissionPurpose::SourceAuthorityMutation, &command)
+            {
+                return Ok(Err(e));
+            }
             let finish = |value| Ok(Ok((value, expires.unwrap_or(deadline.absolute))));
             match known_receipt(inner, view, selected, applied, &command, limits)? {
                 Ok(Some(receipt)) => return finish(SourceAuthorityPrepared::Known(receipt)),

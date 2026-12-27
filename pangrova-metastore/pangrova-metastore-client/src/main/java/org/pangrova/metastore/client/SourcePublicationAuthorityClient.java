@@ -528,9 +528,13 @@ public final class SourcePublicationAuthorityClient {
 
     /** One original typed mutation attempt; no transport replay or automatic retry. */
     public Mutation mutate(OriginalCall original, MetaCallDeadline workflow) {
+        return mutate(original, workflow, () -> {});
+    }
+
+    Mutation mutate(OriginalCall original, MetaCallDeadline workflow, Runnable onDispatch) {
         requireOriginal(original);
         workflow.limit(original.originalDeadline());
-        var result = MetaClient.unary(channel, MUTATE, original.request, MAX_REQUEST, workflow);
+        var result = MetaUnaryInvoker.invoke(channel, MUTATE, original.request, MAX_REQUEST, workflow, onDispatch);
         return switch (result.getResultCase()) {
             case RECEIPT -> new Known(requireReceipt(original, result.getReceipt()));
             case ENTERED -> {

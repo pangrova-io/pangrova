@@ -45,7 +45,8 @@ impl RunningGroup {
                 .await;
         };
 
-        let deadline = publication.proposal_deadline(original.absolute_deadline)?;
+        let deadline =
+            publication.continuation_until(clock.as_ref(), original.absolute_deadline)?;
         let request = ReceiptAdmissionRequest {
             route: original.route.clone(),
             user_certificate: cert,
@@ -56,10 +57,15 @@ impl RunningGroup {
             }),
         };
         let result = self
-            .cold_receipt_admission(request, deadline, clock)
+            .cold_receipt_admission(
+                request,
+                deadline,
+                clock,
+                &expected.actor,
+                expected.activation_version,
+            )
             .await?;
         let (bounded, accumulated, latest) = result.finish_timing(deadline)?;
-        result.require_cold_continuation(&expected.actor, expected.activation_version)?;
         if let AdmissionDecision::ExactReplay(OperationReceipt::QueryJournal(r)) = result.decision {
             let publication = ReadPublication::new(bounded, latest, result.selected.expires_at);
             return Ok((TypedResponse::QueryJournal(r), publication, accumulated));
@@ -121,7 +127,7 @@ impl RunningGroup {
             QueryJournalResolve::Cold(cut) => cut,
         };
         // Resolution uses its own deadline, even after the original expired.
-        let deadline = publication.proposal_deadline(deadline.absolute_deadline())?;
+        let deadline = publication.continuation(clock.as_ref())?;
         let request = ReceiptAdmissionRequest {
             route: original.route,
             user_certificate: cert,
@@ -132,10 +138,15 @@ impl RunningGroup {
             }),
         };
         let result = self
-            .cold_receipt_admission(request, deadline, clock)
+            .cold_receipt_admission(
+                request,
+                deadline,
+                clock,
+                &expected.actor,
+                expected.activation_version,
+            )
             .await?;
         let (bounded, accumulated, latest) = result.finish_timing(deadline)?;
-        result.require_cold_continuation(&expected.actor, expected.activation_version)?;
         let publication = ReadPublication::new(bounded, latest, result.selected.expires_at);
         match result.decision {
             AdmissionDecision::ExactReplay(OperationReceipt::QueryJournal(r)) => {

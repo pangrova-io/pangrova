@@ -1,6 +1,7 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
+import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
@@ -10,6 +11,8 @@ import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
@@ -52,6 +55,7 @@ import org.pangrova.protocol.meta.v1.WorkerListPage;
 import org.pangrova.protocol.meta.v1.WorkerMemberApplied;
 import org.pangrova.protocol.meta.v1.WorkerMemberObservation;
 import org.pangrova.protocol.meta.v1.WorkerMutationReceipt;
+import org.pangrova.protocol.meta.v1.WorkerMutationRejected;
 import org.pangrova.protocol.meta.v1.WorkerMutationRequest;
 import org.pangrova.protocol.meta.v1.WorkerMutationResponse;
 import org.pangrova.protocol.meta.v1.WorkerNotAdmitted;
@@ -173,6 +177,7 @@ final class RegistryClientTlsTest {
     private static final class FixtureService extends WorkerRegistryServiceGrpc.WorkerRegistryServiceImplBase {
         final Map<ByteString, WorkerMutationReceipt> receipts = new ConcurrentHashMap<>();
         final AtomicInteger mutations = new AtomicInteger();
+        final AtomicInteger resolutions = new AtomicInteger();
         final AtomicInteger registrationMutations = new AtomicInteger();
         final AtomicInteger leaseMutations = new AtomicInteger();
         final AtomicInteger lists = new AtomicInteger();
@@ -302,6 +307,7 @@ final class RegistryClientTlsTest {
         @Override
         public void resolveWorkerOperation(ResolveWorkerOperationRequest request,
                                            StreamObserver<ResolveWorkerOperationResponse> out) {
+            resolutions.incrementAndGet();
             var receipt = receipts.get(request.getOperationId());
             var response = ResolveWorkerOperationResponse.newBuilder();
             if (receipt != null && ephemeralResolve) {
@@ -657,6 +663,8 @@ final class RegistryClientTlsTest {
             f.service.wrongPoolEcho = "other";
             assertThrows(IllegalStateException.class, () -> session.renew(Instant.now().plusSeconds(4)));
             assertFalse(session.admissionOpen());
+            assertTrue(session.unresolved());
+            assertFalse(session.terminal());
         }
         try (var f = new Fixture()) {
             f.service.qualifiedPool = "original";
@@ -871,6 +879,121 @@ final class RegistryClientTlsTest {
             } finally {
                 executor.shutdownNow();
             }
+        }
+    }
+
+    @Test void expiredWorkerRegistrationDoesNotReserveAnUnsentOperation() throws Exception {
+        try (var f = new Fixture()) {
+            var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofSeconds(30));
+            assertEquals(Status.Code.DEADLINE_EXCEEDED, assertThrows(StatusRuntimeException.class,
+                    () -> session.register(Optional.empty(), Instant.now().minusSeconds(1))).getStatus().getCode());
+            assertEquals(0, f.service.mutations.get());
+            assertEquals(0, f.service.resolutions.get());
+            assertFalse(session.unresolved());
+            assertTrue(session.current().isEmpty());
+            assertEquals(WorkerLifecycle.WORKER_REGISTERED,
+                    session.register(Optional.empty(), Instant.now().plusSeconds(4)).getLifecycle());
+            assertEquals(1, f.service.mutations.get());
+        }
+    }
+
+    @Test void expiredWorkerRenewalPreservesReadyUntilAnActualDispatch() throws Exception {
+        try (var f = new Fixture()) {
+            var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofSeconds(30));
+            session.register(Optional.empty(), Instant.now().plusSeconds(4));
+            var ready = session.markReady(Instant.now().plusSeconds(4));
+            assertEquals(Status.Code.DEADLINE_EXCEEDED, assertThrows(StatusRuntimeException.class,
+                    () -> session.renew(Instant.now().minusSeconds(1))).getStatus().getCode());
+            assertEquals(2, f.service.mutations.get());
+            assertEquals(0, f.service.resolutions.get());
+            assertFalse(session.unresolved());
+            assertEquals(ready, session.admissionReadyLease().orElseThrow());
+
+            var renewed = session.renew(Instant.now().plusSeconds(4));
+            assertTrue(renewed.getRevision() > ready.getRevision());
+            assertEquals(renewed, session.admissionReadyLease().orElseThrow());
+            f.service.loseAck = true;
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
+                    () -> session.renew(Instant.now().plusSeconds(4))).getStatus().getCode());
+            assertTrue(session.unresolved());
+            assertFalse(session.admissionOpen());
+            assertThrows(IllegalStateException.class, () -> session.renew(Instant.now().plusSeconds(4)));
+            var resolved = session.resolvePending(Instant.now().plusSeconds(4)).orElseThrow();
+            assertEquals(f.service.memberLease, resolved);
+            assertTrue(resolved.getRevision() > renewed.getRevision());
+            assertEquals(resolved, session.admissionReadyLease().orElseThrow());
+            assertEquals(4, f.service.mutations.get());
+            assertEquals(1, f.service.resolutions.get());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void contradictoryRenewalStaysPendingUntilAnExactReceiptOrFence(boolean fenced) throws Exception {
+        try (var f = new Fixture()) {
+            var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofSeconds(30));
+            session.register(Optional.empty(), Instant.now().plusSeconds(4));
+            var ready = session.markReady(Instant.now().plusSeconds(4));
+            f.service.loseAck = true;
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
+                    () -> session.renew(Instant.now().plusSeconds(4))).getStatus().getCode());
+            var saved = f.service.receipts.values().stream()
+                    .filter(receipt -> receipt.getMember().getLease().equals(f.service.memberLease))
+                    .findFirst().orElseThrow();
+            var operation = saved.getOperationId();
+            // The response is internally consistent and binds the exact operation.
+            // Only the session knows this revision was already used for Ready.
+            var stale = saved.toBuilder().setAppliedRevision(ready.getRevision())
+                    .setMember(saved.getMember().toBuilder().setLease(ready)).build();
+            assertTrue(f.service.receipts.replace(operation, saved, stale));
+            assertThrows(IllegalStateException.class, () -> session.resolvePending(Instant.now().plusSeconds(4)));
+            assertEquals(ready, session.current().orElseThrow());
+            assertFalse(session.admissionOpen());
+            assertTrue(session.unresolved());
+            assertFalse(session.terminal());
+            assertThrows(IllegalStateException.class, () -> session.renew(Instant.now().plusSeconds(4)));
+
+            var confirmed = fenced ? saved.toBuilder().setRejected(WorkerMutationRejected.newBuilder()
+                    .setReason(WorkerMutationRejected.Reason.FENCED)).build() : saved;
+            assertTrue(f.service.receipts.replace(operation, stale, confirmed));
+            if (fenced) {
+                assertThrows(IllegalStateException.class, () -> session.resolvePending(Instant.now().plusSeconds(4)));
+                assertTrue(session.terminal());
+                assertFalse(session.currentLeaseLive());
+                assertFalse(session.admissionOpen());
+                assertThrows(IllegalStateException.class, () -> session.renew(Instant.now().plusSeconds(4)));
+            } else {
+                var renewed = session.resolvePending(Instant.now().plusSeconds(4)).orElseThrow();
+                assertEquals(saved.getMember().getLease(), renewed);
+                assertEquals(renewed, session.admissionReadyLease().orElseThrow());
+                assertFalse(session.terminal());
+            }
+            assertFalse(session.unresolved());
+            assertEquals(3, f.service.mutations.get());
+            assertEquals(2, f.service.resolutions.get());
+        }
+    }
+
+    @Test void cancelledWorkerRegistrationDoesNotRequireResolution() throws Exception {
+        try (var f = new Fixture(); var context = Context.current().withCancellation()) {
+            var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofSeconds(30));
+            context.cancel(null);
+            context.run(() -> assertEquals(Status.Code.CANCELLED, assertThrows(StatusRuntimeException.class,
+                    () -> session.register(Optional.empty(), Instant.now().plusSeconds(4))).getStatus().getCode()));
+            assertFalse(session.unresolved());
+            Thread.currentThread().interrupt();
+            try {
+                assertEquals(Status.Code.CANCELLED, assertThrows(StatusRuntimeException.class,
+                        () -> session.register(Optional.empty(), Instant.now().plusSeconds(4))).getStatus().getCode());
+                assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+            assertFalse(session.unresolved());
+            assertEquals(0, f.service.mutations.get());
+            assertEquals(0, f.service.resolutions.get());
+            session.register(Optional.empty(), Instant.now().plusSeconds(4));
+            assertEquals(1, f.service.mutations.get());
         }
     }
 

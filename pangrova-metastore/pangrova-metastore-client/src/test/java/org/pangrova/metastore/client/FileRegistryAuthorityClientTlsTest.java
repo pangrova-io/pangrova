@@ -1,6 +1,7 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
+import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
@@ -9,6 +10,8 @@ import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
 import io.grpc.stub.StreamObserver;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.metastore.api.MetaRoute;
@@ -171,15 +174,16 @@ final class FileRegistryAuthorityClientTlsTest {
         }
     }
 
-    @Test
-    void lostProfileAckResolvesTheOriginalWithoutResubmitting() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void lostProfileAckResolvesTheOriginalWithoutResubmitting(boolean serverCancelled) throws Exception {
         try (var f = new Fixture()) {
             var client = f.client.fileRegistryAuthority(ROUTE);
             var profile = new StorageProfile("media", StorageType.S3, "bucket",
                     "prefix", "https://s3.example", "us-east-1", Map.of("expected-bucket-owner",
                     "123456789012", "path-style-access", "false"));
             var deadline = Instant.now().plusSeconds(60);
-            f.service.transportFailure = Status.DEADLINE_EXCEEDED;
+            f.service.transportFailure = serverCancelled ? Status.CANCELLED : Status.DEADLINE_EXCEEDED;
             var applied = assertInstanceOf(Applied.class, client.mutateStorageProfile(ACTOR,
                     new CreateIfAbsent(profile), SourceFileRegistryIntentCodec.newOperationId(),
                     deadline, workflow(deadline)));
@@ -188,6 +192,25 @@ final class FileRegistryAuthorityClientTlsTest {
             assertEquals(1, f.service.mutations.get());
             assertEquals(1, f.service.resolutions.get());
             assertEquals(f.service.lastMutation, f.service.lastResolve.getOriginal());
+        }
+    }
+
+    @Test
+    void cancelledCallerAfterFileDispatchCannotIssueAStatusRead() throws Exception {
+        try (var f = new Fixture(); var context = Context.current().withCancellation()) {
+            var client = f.client.fileRegistryAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(60);
+            var operation = SourceFileRegistryIntentCodec.newOperationId();
+            var create = new Create(SpaceType.STAGE, "lake", "raw", "events", false,
+                    "", "", true, "first", "writer", false);
+            f.service.afterRecord = () -> context.cancel(null);
+            f.service.transportFailure = Status.CANCELLED;
+            var failure = assertThrows(StatusRuntimeException.class, () -> context.call(() ->
+                    client.mutateFileSpace(ACTOR, create, operation, deadline, workflow(deadline))));
+            assertEquals(Status.Code.CANCELLED, failure.getStatus().getCode());
+            assertEquals(operation, f.service.recorded.getOperationId());
+            assertEquals(1, f.service.mutations.get());
+            assertEquals(0, f.service.resolutions.get());
         }
     }
 
@@ -220,7 +243,11 @@ final class FileRegistryAuthorityClientTlsTest {
             assertEquals(Status.Code.INVALID_ARGUMENT, assertThrows(StatusRuntimeException.class,
                     () -> client.mutateStorageProfile(ACTOR, create, SourceFileRegistryIntentCodec.newOperationId(),
                             deadline, workflow(deadline))).getStatus().getCode());
-            assertEquals(3, f.service.mutations.get());
+            f.service.transportFailure = Status.PERMISSION_DENIED;
+            assertEquals(Status.Code.PERMISSION_DENIED, assertThrows(StatusRuntimeException.class,
+                    () -> client.mutateStorageProfile(ACTOR, create, SourceFileRegistryIntentCodec.newOperationId(),
+                            deadline, workflow(deadline))).getStatus().getCode());
+            assertEquals(4, f.service.mutations.get());
             assertEquals(1, f.service.resolutions.get());
         }
     }
@@ -394,6 +421,34 @@ final class FileRegistryAuthorityClientTlsTest {
     }
 
     @Test
+    void registryListsRejectDescendingDistinctKeys() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.fileRegistryAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(60);
+            var space = f.service.fileSpace();
+            var other = space.toBuilder().setFileSpaceId(ByteString.copyFrom(uuidBytes(PROFILE_INCARNATION)))
+                    .setManagedRoot("managed/stages/" + PROFILE_INCARNATION).setName("later").build();
+            // Each tuple is smaller at its first differing component, even if a later component increases.
+            for (var earlier : List.of(other.toBuilder().setCatalog("archive").build(),
+                    other.toBuilder().setSchema("archive").build(), other.toBuilder().setName("archive").build())) {
+                f.service.listedSpaces = List.of(earlier, space);
+                assertInstanceOf(Found.class, client.listFileSpaces(SpaceType.STAGE, null, null,
+                        deadline, workflow(deadline)));
+                f.service.listedSpaces = List.of(space, earlier);
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> client.listFileSpaces(SpaceType.STAGE, null, null, deadline, workflow(deadline)))
+                        .getStatus().getCode());
+            }
+            var profile = FixtureService.profile();
+            var earlier = profile.toBuilder().setName("archive")
+                    .setIncarnationId(ByteString.copyFrom(uuidBytes(SPACE_ID))).build();
+            f.service.listedProfiles = List.of(profile, earlier);
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.listStorageProfiles(deadline, workflow(deadline))).getStatus().getCode());
+        }
+    }
+
+    @Test
     void registryListsPreserveTheServersCanonicalUtf8Order() throws Exception {
         try (var f = new Fixture()) {
             var client = f.client.fileRegistryAuthority(ROUTE);
@@ -534,6 +589,7 @@ final class FileRegistryAuthorityClientTlsTest {
         final AtomicInteger resolutions = new AtomicInteger();
         volatile boolean unavailable;
         volatile Status transportFailure;
+        volatile Runnable afterRecord = () -> {};
         volatile FileRegistryStorageProfile existingProfile;
         volatile SourceFileSpaceOutcome fileOutcome;
         volatile SourceStorageProfileOutcome profileOutcome;
@@ -580,6 +636,7 @@ final class FileRegistryAuthorityClientTlsTest {
                         .setProfile(existingProfile == null ? profile() : existingProfile));
             }
             recorded = receipt.build();
+            afterRecord.run();
             if (transportFailure != null) {
                 out.onError(transportFailure.asRuntimeException());
                 return;

@@ -286,14 +286,14 @@ impl wire::source_bootstrap_service_server::SourceBootstrapService for SourceBoo
                 .mutate_source_bootstrap(root, intent, None, certificate, d, self.clock.clone())
                 .await?
             {
-                TypedResponse::SourceAuthority(r) => Ok(R::Receipt(receipt(r)?)),
-                TypedResponse::RootActorRejected { reason, .. } => {
+                Ok(TypedResponse::SourceAuthority(r)) => Ok(R::Receipt(receipt(r)?)),
+                Err(reason) | Ok(TypedResponse::RootActorRejected { reason, .. }) => {
                     Ok(R::Unavailable(root_actor_rejection(reason)))
                 }
-                TypedResponse::NotAdmitted { .. } => Ok(R::Unavailable(root_recovery_reason(
+                Ok(TypedResponse::NotAdmitted { .. }) => Ok(R::Unavailable(root_recovery_reason(
                     wire::RootRecoveryUnavailableReason::Capacity,
                 ))),
-                TypedResponse::ArchiveUnavailable { .. } => Ok(R::Unavailable(
+                Ok(TypedResponse::ArchiveUnavailable { .. }) => Ok(R::Unavailable(
                     root_recovery_reason(wire::RootRecoveryUnavailableReason::ArchiveUnavailable),
                 )),
                 _ => Err(ReadFailure::Unavailable),

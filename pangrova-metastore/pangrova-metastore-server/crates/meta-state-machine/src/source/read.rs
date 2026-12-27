@@ -248,7 +248,12 @@ pub enum SourceSqlSessionRead {
         valid_through: meta_protocol::command::InstantValue,
     },
     Unavailable,
-    ArchiveRequired(Vec<u8>),
+    // An archived receipt may outlive the session. Its lookup must still
+    // honor the recovery floor of the read that selected the operation.
+    ArchiveRequired {
+        operation_id: Vec<u8>,
+        valid_through: meta_protocol::command::InstantValue,
+    },
 }
 
 fn bounded_session_read(
@@ -280,7 +285,10 @@ fn bounded_session_read(
             }
         }
         Domain::Unavailable => SourceSqlSessionRead::Unavailable,
-        Domain::ArchiveRequired(op) => SourceSqlSessionRead::ArchiveRequired(op),
+        Domain::ArchiveRequired(operation_id) => SourceSqlSessionRead::ArchiveRequired {
+            operation_id,
+            valid_through: floor,
+        },
     })
 }
 
@@ -490,7 +498,12 @@ pub fn read_source_sql_session(
             let receipt =
                 match original_sql_receipt(&mut selected, target, &operation, archive_evidence)? {
                     SqlReceiptLookup::Found(r) => r,
-                    SqlReceiptLookup::ArchiveRequired(op) => return Ok(ArchiveRequired(op)),
+                    SqlReceiptLookup::ArchiveRequired(operation_id) => {
+                        return Ok(ArchiveRequired {
+                            operation_id,
+                            valid_through: floor,
+                        })
+                    }
                     SqlReceiptLookup::Missing => return Ok(Unavailable),
                 };
             let SourceOutcome::SqlSession {
@@ -979,7 +992,12 @@ pub fn read_source_sql_open_receipt(
         sql::open_receipt_operation_id(&intent.owner, intent.key_sha256).map_err(err)?;
     let receipt = match original_sql_receipt(&mut selected, target, &operation, archive_evidence)? {
         SqlReceiptLookup::Found(r) => r,
-        SqlReceiptLookup::ArchiveRequired(op) => return Ok(ArchiveRequired(op)),
+        SqlReceiptLookup::ArchiveRequired(operation_id) => {
+            return Ok(ArchiveRequired {
+                operation_id,
+                valid_through: floor,
+            })
+        }
         SqlReceiptLookup::Missing => return Ok(Unavailable),
     };
     let result = sql::SqlSessionReadObservation::from_open(

@@ -6,15 +6,17 @@ use crate::replica::{
     read::deadline::ReadDeadline,
     read::{with_verified_view, ReadFailure, TrustedReadClock},
     root::control::{select_root_actor, CurrentRootActor, RootActorSelection},
-    source::authority::root_actor_cut,
+    source::authority::{root_actor_cut, SourceCaller},
 };
 use crate::ActualRaft;
+use meta_protocol::receipt::admission::ReceiptAdmissionPurpose;
 use meta_protocol::{
     command::{InstantValue, MetaScopeRoute},
     receipt::archive::{
         retention::{AdmissionDecision, ArchiveAdmissionEvidence, ArchiveRetentionPolicy},
         ArchiveLimits, ArchiveRoot, ReceiptKind,
     },
+    root::actor::RootActorRejection,
     root::directory::{RootActorRole, RouteState, SECURITY_SOURCE_PUBLICATION_SCOPE},
     root::scope::scope_recovery_pending_key,
     source::bootstrap::command::SourceBootstrapIntent,
@@ -174,6 +176,7 @@ pub(crate) enum SourceBootstrapPrepared {
         proof: Option<ArchiveAdmissionEvidence>,
     },
     Known(SourceAuthorityReceipt),
+    Rejected(RootActorRejection),
     Cold {
         intent: SourceBootstrapIntent,
         actor: meta_protocol::receipt::admission::ReceiptAdmissionActorCut,
@@ -226,7 +229,7 @@ pub(crate) async fn prepare(
     root_route: MetaScopeRoute,
     intent: SourceBootstrapIntent,
     archive_evidence: Option<ArchiveAdmissionEvidence>,
-    certificate: [u8; 32],
+    caller: SourceCaller,
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
 ) -> Result<SourceBootstrapPrepared, ReadFailure> {
@@ -245,7 +248,7 @@ pub(crate) async fn prepare(
                     applied,
                     observed,
                     &root_route,
-                    certificate,
+                    caller.certificate,
                     intent.administrator_certificate,
                     intent.administrator_revision,
                     &intent.target_route,
@@ -256,6 +259,13 @@ pub(crate) async fn prepare(
                     Err(e) => return Ok(Err(e)),
                 };
                 let cold_actor = root_actor_cut(&actor, intent.target_route.clone());
+                if let Err(e) = caller.require_current(
+                    ReceiptAdmissionPurpose::SourceBootstrapMutation,
+                    &cold_actor,
+                    activation_version,
+                ) {
+                    return Ok(Err(e));
+                }
                 let g = selected.generation;
                 let op = intent.operation_id().map_err(err)?;
                 let digest = intent.digest().map_err(err)?;
@@ -375,9 +385,12 @@ pub(crate) async fn prepare(
                 }) {
                     return inner.corrupt("source bootstrap current progress mismatch");
                 }
-                let valid = match &intent.action {
+                let Some(proof) = evidence else {
+                    return Ok(Err(ReadFailure::Unavailable));
+                };
+                match &intent.action {
                     SourceBootstrapAction::ImportPage(page) => {
-                        meta_state_machine::source::SourceImportView {
+                        let import = meta_state_machine::source::SourceImportView {
                             view,
                             generation: g,
                             previous: applied,
@@ -385,25 +398,25 @@ pub(crate) async fn prepare(
                             policy: &policy,
                             pending: &pending,
                             provider,
+                        };
+                        // Only expose a page rejection after actor selection
+                        // and proof that this is a new, authorized operation.
+                        if let Err(reason) = import.check_page(page)? {
+                            return Ok(Ok(SourceBootstrapPrepared::Rejected(reason)));
                         }
-                        .check_page(page)?
-                        .is_ok()
                     }
                     SourceBootstrapAction::VerifyComplete(evidence) => {
-                        progress
+                        if !progress
                             .as_ref()
                             .is_some_and(|(_, p)| p.complete(&pending, &policy).unwrap_or(false))
-                            && evidence
+                            || evidence
                                 .verify(&pending, &policy, applied, provider)
-                                .is_ok()
+                                .is_err()
+                        {
+                            return Ok(Err(ReadFailure::PermissionDenied));
+                        }
                     }
-                };
-                if !valid {
-                    return Ok(Err(ReadFailure::PermissionDenied));
                 }
-                let Some(proof) = evidence else {
-                    return Ok(Err(ReadFailure::Unavailable));
-                };
                 Ok(Ok(SourceBootstrapPrepared::New {
                     activation: actor.activation_version,
                     observed,
@@ -425,7 +438,7 @@ pub(crate) async fn resolve(
     root_route: MetaScopeRoute,
     intent: SourceBootstrapIntent,
     archive_evidence: Option<ArchiveAdmissionEvidence>,
-    certificate: [u8; 32],
+    caller: SourceCaller,
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
 ) -> Result<SourceBootstrapResolved, ReadFailure> {
@@ -443,7 +456,7 @@ pub(crate) async fn resolve(
                 applied,
                 observed,
                 &root_route,
-                certificate,
+                caller.certificate,
                 intent.administrator_certificate,
                 intent.administrator_revision,
                 &intent.target_route,
@@ -454,6 +467,13 @@ pub(crate) async fn resolve(
                 Err(e) => return Ok(Err(e)),
             };
             let cold_actor = root_actor_cut(&actor, intent.target_route.clone());
+            if let Err(e) = caller.require_current(
+                ReceiptAdmissionPurpose::SourceBootstrapResolve,
+                &cold_actor,
+                activation_version,
+            ) {
+                return Ok(Err(e));
+            }
             let operation = intent.operation_id().map_err(err)?;
             let digest = intent.digest().map_err(err)?;
             let key = state::receipt_key(
@@ -614,7 +634,7 @@ pub(crate) async fn prepare_qualification(
     root: &ActualRaft,
     root_route: MetaScopeRoute,
     original: CatalogConfigQualificationOriginal,
-    certificate: [u8; 32],
+    caller: SourceCaller,
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
 ) -> Result<CatalogConfigPrepared, ReadFailure> {
@@ -633,7 +653,7 @@ pub(crate) async fn prepare_qualification(
                 applied,
                 observed,
                 &root_route,
-                certificate,
+                caller.certificate,
                 q.administrator_certificate_sha256,
                 q.administrator_enrollment_revision,
                 &original.route,
@@ -644,6 +664,13 @@ pub(crate) async fn prepare_qualification(
                 Err(e) => return Ok(Err(e)),
             };
             let cold_actor = root_actor_cut(&actor, original.route.clone());
+            if let Err(e) = caller.require_current(
+                ReceiptAdmissionPurpose::SourceAuthorityMutation,
+                &cold_actor,
+                activation,
+            ) {
+                return Ok(Err(e));
+            }
             let mut cmd = match accepted_qualification(&original, actor, activation, observed, None)
             {
                 Ok(v) => v,
@@ -735,7 +762,7 @@ pub(crate) async fn resolve_qualification(
     root: &ActualRaft,
     root_route: MetaScopeRoute,
     original: CatalogConfigQualificationOriginal,
-    certificate: [u8; 32],
+    caller: SourceCaller,
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
 ) -> Result<CatalogConfigResolved, ReadFailure> {
@@ -754,7 +781,7 @@ pub(crate) async fn resolve_qualification(
                 applied,
                 observed,
                 &root_route,
-                certificate,
+                caller.certificate,
                 q.administrator_certificate_sha256,
                 q.administrator_enrollment_revision,
                 &original.route,
@@ -765,6 +792,13 @@ pub(crate) async fn resolve_qualification(
                 Err(e) => return Ok(Err(e)),
             };
             let cold_actor = root_actor_cut(&actor, original.route.clone());
+            if let Err(e) = caller.require_current(
+                ReceiptAdmissionPurpose::SourceAuthorityResolve,
+                &cold_actor,
+                activation,
+            ) {
+                return Ok(Err(e));
+            }
             let cmd = match accepted_qualification(&original, actor, activation, observed, None) {
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),

@@ -1,6 +1,7 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
+import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
@@ -9,6 +10,8 @@ import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
 import io.grpc.stub.StreamObserver;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.CreateNamespace;
@@ -67,14 +70,16 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
     private static final byte[] TABLE_UUID = java.nio.ByteBuffer.allocate(16)
             .putLong(TABLE_ID.getMostSignificantBits()).putLong(TABLE_ID.getLeastSignificantBits()).array();
 
-    @Test
-    void unknownAckReconcilesExactOriginalOperationWithoutResending() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void unknownAckReconcilesExactOriginalOperationWithoutResending(boolean serverCancelled) throws Exception {
         try (var f = new Fixture()) {
             Instant deadline = Instant.now().plusSeconds(20);
             var client = f.client.managedIcebergCatalogAuthority(ROUTE);
             var intent = intent(client);
             var operation = ByteString.copyFrom(new byte[]{9, 8, 7, 6});
             f.service.mutationMode = FixtureService.UNKNOWN_ACK;
+            f.service.transportFailure = serverCancelled ? Status.CANCELLED : Status.UNKNOWN;
             var outcome = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Committed.class,
                     client.mutate(intent, operation, deadline, workflow(deadline)));
             assertEquals(1, outcome.receipt().namespaceRevision());
@@ -92,6 +97,21 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
             assertTrue(f.service.lastResolvedStatusDeadline.getEpochSecond() > 0);
             assertFalse(Instant.ofEpochSecond(f.service.lastResolvedStatusDeadline.getEpochSecond(),
                     f.service.lastResolvedStatusDeadline.getNano()).isAfter(deadline));
+        }
+    }
+
+    @Test
+    void cancelledCallerAfterDispatchRetainsCommitUncertaintyWithoutAnotherRpc() throws Exception {
+        try (var f = new Fixture(); var context = Context.current().withCancellation()) {
+            var deadline = Instant.now().plusSeconds(20);
+            var client = f.client.managedIcebergCatalogAuthority(ROUTE);
+            f.service.mutationMode = FixtureService.UNKNOWN_ACK;
+            f.service.beforeUnknownAck = () -> context.cancel(null);
+            var result = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Unavailable.class,
+                    context.call(() -> client.mutate(intent(client), deadline, workflow(deadline))));
+            assertTrue(result.mayHaveCommitted());
+            assertEquals(1, f.service.mutations.get());
+            assertEquals(0, f.service.resolutions.get());
         }
     }
 
@@ -307,6 +327,12 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
             assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
                     () -> client.mutate(intent, ByteString.copyFromUtf8("op-6"), deadline,
                             workflow(deadline))).getStatus().getCode());
+            f.service.mutationMode = FixtureService.UNKNOWN_ACK;
+            f.service.transportFailure = Status.PERMISSION_DENIED;
+            assertEquals(Status.Code.PERMISSION_DENIED, assertThrows(StatusRuntimeException.class,
+                    () -> client.mutate(intent, deadline, workflow(deadline))).getStatus().getCode());
+            assertEquals(5, f.service.mutations.get());
+            assertEquals(0, f.service.resolutions.get());
         }
     }
 
@@ -436,6 +462,7 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
         volatile int mutationMode;
         volatile int resolveMode;
         volatile int readMode;
+        volatile Status transportFailure = Status.UNKNOWN;
         volatile Runnable beforeUnknownAck = () -> {};
         volatile Runnable beforeStatusReply = () -> {};
         volatile Supplier<AnchorInstant> missingObservedAt = () -> at(Instant.now().minusMillis(10));
@@ -455,7 +482,7 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
             lastMutation = request;
             if (mutationMode == UNKNOWN_ACK) {
                 beforeUnknownAck.run();
-                out.onError(Status.UNKNOWN.withDescription("simulated lost acknowledgement").asRuntimeException());
+                out.onError(transportFailure.asRuntimeException());
                 return;
             }
             var response = SourceAuthorityMutationResponse.newBuilder();

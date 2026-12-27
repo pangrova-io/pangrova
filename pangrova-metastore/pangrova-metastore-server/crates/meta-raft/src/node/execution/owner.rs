@@ -60,8 +60,10 @@ impl RunningGroup {
                     resolve: false,
                 }),
             };
+            let deadline =
+                publication.continuation_until(clock.as_ref(), intent.absolute_deadline)?;
             let result = self
-                .cold_receipt_admission(request, deadline, clock.clone())
+                .cold_receipt_admission(request, deadline, clock.clone(), &cold_actor, activation)
                 .await?;
             let (bounded, accumulated, latest) = result.finish_timing(deadline)?;
             publication = ReadPublication::new(bounded, latest, result.selected.expires_at);
@@ -74,7 +76,6 @@ impl RunningGroup {
             if !matches!(result.decision, AdmissionDecision::ProvenNewOperation) {
                 return Err(ReadFailure::PermissionDenied);
             }
-            result.require_cold_continuation(&cold_actor, activation)?;
             observed = latest;
             result.evidence
         } else {
@@ -123,9 +124,11 @@ impl RunningGroup {
             clock.clone(),
         )
         .await?;
-        if !matches!(result, ExecutionOperationStatus::Unavailable) {
-            return Ok((result, publication, clock));
-        }
+        let (actor, activation) = match result {
+            owner::ReceiptResolution::Known(status) => return Ok((status, publication, clock)),
+            owner::ReceiptResolution::Archived { actor, activation } => (actor, activation),
+        };
+        let deadline = publication.continuation(clock.as_ref())?;
         let request = crate::replica::ReceiptAdmissionRequest {
             route,
             user_certificate: certificate,
@@ -135,7 +138,7 @@ impl RunningGroup {
             }),
         };
         let result = self
-            .cold_receipt_admission(request, deadline, clock)
+            .cold_receipt_admission(request, deadline, clock, &actor, activation)
             .await?;
         let (bounded, accumulated, latest) = result.finish_timing(deadline)?;
         let publication = ReadPublication::new(bounded, latest, result.selected.expires_at);

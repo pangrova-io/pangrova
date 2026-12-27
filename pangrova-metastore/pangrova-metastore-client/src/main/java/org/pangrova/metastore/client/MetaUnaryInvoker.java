@@ -22,23 +22,23 @@ final class MetaUnaryInvoker {
     /** One bounded dispatch under an existing monotonic workflow budget. */
     static <Q extends Message, S extends Message> S invoke(Channel channel, MethodDescriptor<Q, S> method,
             Q request, int maxRequestBytes, MetaCallDeadline workflow) {
+        return invoke(channel, method, request, maxRequestBytes, workflow, () -> {});
+    }
+
+    /** Mark a bounded mutation only when all preflight checks have succeeded. */
+    static <Q extends Message, S extends Message> S invoke(Channel channel, MethodDescriptor<Q, S> method,
+            Q request, int maxRequestBytes, MetaCallDeadline workflow, Runnable onDispatch) {
         if (request.getSerializedSize() > maxRequestBytes) {
             throw new IllegalArgumentException("Meta request exceeds method bound");
         }
-        S response = ClientCalls.blockingUnaryCall(channel, method, CallOptions.DEFAULT.withDeadlineAfter(
-                workflow.remainingNanos(), TimeUnit.NANOSECONDS), request);
-        workflow.requireLive();
-        return response;
+        return dispatch(channel, method, request, workflow, onDispatch);
     }
 
     /** One dispatch with a fresh bounded deadline and validated response. */
     static <Q extends Message, S extends Message> S invoke(Channel channel, MethodDescriptor<Q, S> method,
             Q request, Instant absoluteDeadline, Duration cap, String invalidDescription, Consumer<S> validation) {
-        var deadline = MetaCallDeadline.start(absoluteDeadline, cap);
-        S response = ClientCalls.blockingUnaryCall(channel, method, CallOptions.DEFAULT.withDeadlineAfter(
-                deadline.remainingNanos(), TimeUnit.NANOSECONDS), request);
-        deadline.requireLive();
-        return validate(response, deadline, invalidDescription, validation);
+        return invoke(channel, method, request, MetaCallDeadline.start(absoluteDeadline, cap),
+                invalidDescription, validation);
     }
 
     /** Validate one response under the caller's already sampled monotonic workflow deadline. */
@@ -51,6 +51,12 @@ final class MetaUnaryInvoker {
     static <Q extends Message, S extends Message> S invoke(Channel channel, MethodDescriptor<Q, S> method,
             Q request, MetaCallDeadline workflow, Runnable onDispatch, String invalidDescription,
             Consumer<S> validation) {
+        S response = dispatch(channel, method, request, workflow, onDispatch);
+        return validate(response, workflow, invalidDescription, validation);
+    }
+
+    private static <Q extends Message, S extends Message> S dispatch(Channel channel, MethodDescriptor<Q, S> method,
+            Q request, MetaCallDeadline workflow, Runnable onDispatch) {
         var options = CallOptions.DEFAULT.withDeadlineAfter(workflow.remainingNanos(), TimeUnit.NANOSECONDS);
         if (Thread.currentThread().isInterrupted()) {
             throw Status.CANCELLED.withDescription("Interrupted before Meta dispatch").asRuntimeException();
@@ -60,7 +66,7 @@ final class MetaUnaryInvoker {
         onDispatch.run();
         S response = ClientCalls.blockingUnaryCall(channel, method, options, request);
         workflow.requireLive();
-        return validate(response, workflow, invalidDescription, validation);
+        return response;
     }
 
     static <S extends Message> S validate(S response, MetaCallDeadline deadline, String invalidDescription,

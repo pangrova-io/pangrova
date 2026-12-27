@@ -72,8 +72,8 @@ public final class WorkerHardMembership implements AutoCloseable {
                 session.renew(deadline());
             }
         } catch (RuntimeException unavailable) {
-            // Same operation remains unresolved. Admission immediately closes;
-            // there is no second renewal, prior fence, or legacy registration.
+            // A local rejection keeps the existing lease deadline. After dispatch,
+            // admission stays closed until the original operation is resolved.
         } finally {
             if (session.terminal() || !session.currentLeaseLive()) {
                 if (permanentlyFenced.compareAndSet(false, true)) permanentFence.run();

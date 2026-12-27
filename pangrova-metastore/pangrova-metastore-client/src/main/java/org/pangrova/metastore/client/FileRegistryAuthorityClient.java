@@ -52,6 +52,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -228,9 +229,12 @@ public final class FileRegistryAuthorityClient {
         Instant deadline = MetaWireCodec.decodeInstant(original.getAbsoluteDeadline());
         workflow.limit(deadline);
         SourceAuthorityMutationResponse result;
+        var dispatched = new AtomicBoolean();
         try {
-            result = MetaClient.unary(channel, MUTATE, original, MAX_REQUEST, workflow);
+            result = MetaUnaryInvoker.invoke(channel, MUTATE, original, MAX_REQUEST, workflow,
+                    () -> dispatched.set(true));
         } catch (StatusRuntimeException failure) {
+            if (!dispatched.get()) throw failure;
             // Tonic can return OUT_OF_RANGE while encoding a committed profile receipt.
             // Even a short request may return the full existing profile. Invalid source
             // arguments use INVALID_ARGUMENT and must never trigger a status read.

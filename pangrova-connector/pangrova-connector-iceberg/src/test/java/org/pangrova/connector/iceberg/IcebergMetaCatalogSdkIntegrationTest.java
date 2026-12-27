@@ -13,6 +13,7 @@ import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.exceptions.NotAuthorizedException;
+import org.apache.iceberg.exceptions.ServiceUnavailableException;
 import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
@@ -86,6 +87,101 @@ class IcebergMetaCatalogSdkIntegrationTest {
         assertThatThrownBy(() -> factory.create(CATALOG, config, null))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("verified internal Meta managed catalog authority");
+    }
+
+    @Test
+    void namespacePatchCannotUseAnotherNamespacesRevision() throws Exception {
+        var authority = new FixtureAuthority();
+        var connector = createConnector(authority);
+        try {
+            var metadata = (IcebergMetadata) connector.getMetadata(SESSION);
+            metadata.createSchema(SESSION, NAMESPACE, Map.of("owner", "source"));
+            metadata.createSchema(SESSION, "foreign", Map.of("owner", "other"));
+            authority.wrongNamespace = true;
+            assertThatThrownBy(() -> metadata.alterSchemaProperties(
+                    SESSION, NAMESPACE, Map.of("next", "three"), List.of("owner")))
+                    .isInstanceOf(ServiceUnavailableException.class);
+            assertThat(authority.namespace(NAMESPACE).orElseThrow().revision()).isEqualTo(1);
+            assertThat(authority.namespace("foreign").orElseThrow().revision()).isEqualTo(1);
+        } finally {
+            connector.shutdown();
+        }
+    }
+
+    @Test
+    void namespacePatchReportsTheBoundReceiptWithoutReadingANewerRevision() throws Exception {
+        var authority = new FixtureAuthority();
+        var connector = createConnector(authority);
+        try {
+            var metadata = (IcebergMetadata) connector.getMetadata(SESSION);
+            metadata.createSchema(SESSION, NAMESPACE, Map.of("old", "one"));
+            int reads = authority.namespaceReads;
+            var mutation = metadata.alterSchemaProperties(
+                    SESSION, NAMESPACE, Map.of("old", "two"), List.of("old", "missing"));
+            assertThat(mutation.updated()).containsExactly("old");
+            assertThat(mutation.removed()).isEmpty();
+            assertThat(mutation.missing()).containsExactly("missing");
+            assertThat(authority.namespaceReads).isEqualTo(reads + 1);
+            assertThat(authority.namespace(NAMESPACE).orElseThrow().properties()).containsEntry("old", "two");
+
+            authority.staleNamespaceAck = true;
+            assertThatThrownBy(() -> metadata.alterSchemaProperties(
+                    SESSION, NAMESPACE, Map.of("new", "three"), List.of("old")))
+                    .isInstanceOf(ServiceUnavailableException.class);
+            assertThat(authority.namespace(NAMESPACE).orElseThrow().revision()).isEqualTo(3);
+        } finally {
+            connector.shutdown();
+        }
+    }
+
+    @Test
+    void namespacePatchUsesOneRevisionForUpdatesAndRemovalsEvenOnLostAck() throws Exception {
+        var authority = new FixtureAuthority();
+        var connector = createConnector(authority);
+        try {
+            var metadata = (IcebergMetadata) connector.getMetadata(SESSION);
+            metadata.createSchema(SESSION, NAMESPACE, Map.of("old", "one"));
+            var applied = metadata.alterSchemaProperties(
+                    SESSION, NAMESPACE, Map.of("new", "two"), List.of("old", "missing"));
+            assertThat(applied.updated()).containsExactly("new");
+            assertThat(applied.removed()).containsExactly("old");
+            assertThat(applied.missing()).containsExactly("missing");
+            assertThat(authority.namespace(NAMESPACE).orElseThrow().revision()).isEqualTo(2);
+            assertThat(metadata.schemaProperties(SESSION, NAMESPACE)).contains(Map.of("new", "two"));
+
+            authority.loseNamespaceUpdateAck = true;
+            assertThatThrownBy(() -> metadata.alterSchemaProperties(
+                    SESSION, NAMESPACE, Map.of("next", "three"), List.of("new")))
+                    .isInstanceOf(ServiceUnavailableException.class);
+            assertThat(metadata.schemaProperties(SESSION, NAMESPACE)).contains(Map.of("next", "three"));
+            assertThat(authority.namespace(NAMESPACE).orElseThrow().revision()).isEqualTo(3);
+        } finally {
+            connector.shutdown();
+        }
+    }
+
+    @Test
+    void lostNamespacePropertyAcknowledgementsDoNotReplayUpdatesOrRemovals() throws Exception {
+        var authority = new FixtureAuthority();
+        var connector = createConnector(authority);
+        try {
+            var metadata = (IcebergMetadata) connector.getMetadata(SESSION);
+            metadata.createSchema(SESSION, NAMESPACE, Map.of("owner", "data"));
+            authority.loseNamespaceUpdateAck = true;
+            assertThatThrownBy(() -> metadata.alterSchemaProperties(
+                    SESSION, NAMESPACE, Map.of("owner", "platform"), List.of()))
+                    .isInstanceOf(ServiceUnavailableException.class);
+            assertThat(authority.namespace(NAMESPACE).orElseThrow().revision()).isEqualTo(2);
+            assertThat(metadata.schemaProperties(SESSION, NAMESPACE)).contains(Map.of("owner", "platform"));
+
+            assertThatThrownBy(() -> metadata.alterSchemaProperties(
+                    SESSION, NAMESPACE, Map.of(), List.of("owner")))
+                    .isInstanceOf(ServiceUnavailableException.class);
+            assertThat(authority.namespace(NAMESPACE).orElseThrow().revision()).isEqualTo(3);
+            assertThat(metadata.schemaProperties(SESSION, NAMESPACE)).contains(Map.of());
+        } finally {
+            connector.shutdown();
+        }
     }
 
     @Test
@@ -340,6 +436,7 @@ class IcebergMetaCatalogSdkIntegrationTest {
         private final Map<String, String> tabledUuid = new LinkedHashMap<>();
         volatile boolean deny;
         volatile boolean loseTableAck;
+        volatile boolean loseNamespaceUpdateAck;
         volatile boolean denyTableCommit;
         volatile int conflictNextTableCommits;
         int observedConflicts;
@@ -375,9 +472,14 @@ class IcebergMetaCatalogSdkIntegrationTest {
             return new ManagedTableCatalogAuthority.Observation(true, new ArrayList<>(mappedNamespaces()), List.of());
         }
 
+        private boolean wrongNamespace;
+        private boolean staleNamespaceAck;
+        private int namespaceReads;
+
         @Override public synchronized ManagedTableCatalogAuthority.Observation namespace(Actor actor, String namespace) {
             check(actor);
-            var record = ns.get(namespace);
+            namespaceReads++;
+            var record = ns.get(wrongNamespace ? "foreign" : namespace);
             if (record == null) return new ManagedTableCatalogAuthority.Observation(false, List.of(), List.of());
             return new ManagedTableCatalogAuthority.Observation(true,
                     List.of(new ManagedTableCatalogAuthority.Namespace(record.name(), record.properties(),
@@ -431,6 +533,8 @@ class IcebergMetaCatalogSdkIntegrationTest {
             long next = expectedRevision + 1;
             ns.put(namespace, new NsRecord(namespace, Map.copyOf(merged)));
             namespaceRevisions.put(namespace, next);
+            if (staleNamespaceAck) return new Receipt(Outcome.APPLIED, expectedRevision, 0, null, "stale");
+            if (loseNamespaceUpdateAck) return Receipt.unknown("namespace update acknowledgement lost");
             return new ManagedTableCatalogAuthority.Receipt(ManagedTableCatalogAuthority.Outcome.APPLIED, next, 0, null, "applied");
         }
 

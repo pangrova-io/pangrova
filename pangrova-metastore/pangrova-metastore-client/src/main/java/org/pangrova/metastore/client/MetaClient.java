@@ -71,8 +71,12 @@ public final class MetaClient implements AutoCloseable {
 
     /** One typed original mutation; unknown responses are not retried. */
     public WorkerMutationResponse mutateWorker(MetaRoute route, WorkerMutationRequest request) {
+        return mutateWorker(route, request, () -> {});
+    }
+
+    WorkerMutationResponse mutateWorker(MetaRoute route, WorkerMutationRequest request, Runnable onDispatch) {
         requireRoute(route);
-        return registryClient.mutate(route, request);
+        return registryClient.mutate(route, request, onDispatch);
     }
 
     /** Resolves the exact original durable receipt, never repeats a mutation. */

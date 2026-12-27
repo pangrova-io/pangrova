@@ -77,8 +77,18 @@ impl ReadPublication {
         self,
         clock: &dyn TrustedReadClock,
     ) -> Result<ReadDeadline, ReadFailure> {
+        self.continuation_until(clock, self.expires_at)
+    }
+
+    /// A mutation must also fit its original intent. A status query has
+    /// its own deadline and may resolve a previously expired operation.
+    pub(crate) fn continuation_until(
+        self,
+        clock: &dyn TrustedReadClock,
+        original: InstantValue,
+    ) -> Result<ReadDeadline, ReadFailure> {
         let latest = self.checked_at(clock)?;
-        let bounded = self.narrow(latest, self.expires_at)?;
+        let bounded = self.narrow(latest, self.expires_at.min(original))?;
         Ok(ReadDeadline {
             start_wall: latest,
             ..bounded
@@ -190,6 +200,17 @@ mod tests {
             next.check(at(11), None),
             Err(DeadlineFailure::ClockRegressed)
         );
+        let mutation = initial.continuation_until(&Clock(at(12)), at(13)).unwrap();
+        assert_eq!(mutation.absolute_deadline(), at(13));
+        assert!(mutation.monotonic_end() <= d.monotonic_end());
+        assert_eq!(
+            mutation.check(at(11), None),
+            Err(DeadlineFailure::ClockRegressed)
+        );
+        assert!(matches!(
+            initial.continuation_until(&Clock(at(12)), at(12)),
+            Err(ReadFailure::DeadlineExceeded)
+        ));
         let renewed = ReadPublication::new(next, at(13), at(20));
         assert_eq!(renewed.check(&Clock(at(13))), Ok(()));
         assert_eq!(

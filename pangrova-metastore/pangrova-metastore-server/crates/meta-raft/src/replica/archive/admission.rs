@@ -344,16 +344,6 @@ pub struct ReceiptAdmissionResult {
     pub(crate) clock: Arc<OperationClock>,
 }
 impl ReceiptAdmissionResult {
-    /// Verify the cold admission completed under the same full original actor
-    /// cut and activation as the calling domain selection.
-    pub fn require_cold_continuation(
-        &self,
-        expected_actor: &ReceiptAdmissionActorCut,
-        expected_activation: u64,
-    ) -> Result<(), ReadFailure> {
-        self.selected
-            .require_cold_continuation(expected_actor, expected_activation)
-    }
     /// Keep the actual accumulated source through the original proposal owner;
     /// narrowing the existing deadline never reanchors the observation clock.
     pub(crate) fn finish_timing(

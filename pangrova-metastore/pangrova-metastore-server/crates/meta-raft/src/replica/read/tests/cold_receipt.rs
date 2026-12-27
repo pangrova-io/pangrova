@@ -42,9 +42,11 @@ use meta_protocol::{
 use meta_storage::Family;
 use sha2::{Digest, Sha256};
 use std::sync::{OnceLock, Weak};
+mod continuation;
 mod coverage;
 mod retirement;
 mod selection;
+mod source;
 type RootGroup = crate::node::RunningGroup;
 fn sha(v: &[u8]) -> [u8; 32] {
     Sha256::digest(v).into()
@@ -95,6 +97,7 @@ struct ActualColdProvider {
     placement: GroupPlacementIdentity,
     objects: OnceLock<Vec<(ImmutableObjectRef, Vec<u8>)>>,
     permits: Arc<Semaphore>,
+    opens: AtomicUsize,
     reads: AtomicUsize,
     corrupt: AtomicBool,
     deny: AtomicBool,
@@ -117,6 +120,7 @@ impl crate::replica::ReceiptAdmissionAuthority for ActualColdAuthority {
         deadline: ReadDeadline,
         clock: Arc<crate::replica::OperationClock>,
     ) -> io::Result<Box<dyn WitnessedArchiveReader + Send>> {
+        self.0.opens.fetch_add(1, Ordering::SeqCst);
         if target != &self.0.placement {
             return Err(error("different physical cold owner"));
         }
@@ -1556,6 +1560,7 @@ async fn body(first_retirement: bool) {
         placement: place.clone(),
         objects,
         permits: Arc::new(Semaphore::new(2)),
+        opens: AtomicUsize::new(0),
         reads: AtomicUsize::new(0),
         corrupt: AtomicBool::new(false),
         deny: AtomicBool::new(false),
@@ -1810,10 +1815,13 @@ async fn body(first_retirement: bool) {
         ),
     };
     let original_deadline = deadline();
-    let cold = group
-        .cold_receipt_admission(request, original_deadline, actual_clock.clone())
-        .await
-        .unwrap();
+    let cold = Box::pin(continuation::qualify(
+        &group,
+        &controlled,
+        request,
+        original_deadline,
+    ))
+    .await;
     assert!(matches!(
         cold.decision,
         meta_protocol::receipt::archive::retention::AdmissionDecision::ProvenNewOperation
@@ -1877,6 +1885,14 @@ async fn body(first_retirement: bool) {
         lifetime_ms: 1_000,
         properties: SqlProperties(vec![]),
     });
+    Box::pin(source::history_floor(
+        &group,
+        &coverage_db,
+        &source_route,
+        &source_open_read,
+        issuer_cert,
+    ))
+    .await;
     let source_reads = controlled.reads.load(Ordering::SeqCst);
     let observed = group
         .read_source_sql_session(
@@ -1905,6 +1921,15 @@ async fn body(first_retirement: bool) {
         intent: source_intent.clone(),
         archive_evidence: None,
     };
+    Box::pin(source::qualify(
+        &group,
+        &controlled,
+        original.clone(),
+        &source_open_read,
+        issuer_cert,
+        deadline(),
+    ))
+    .await;
     let (resolved, publication, clock) = group
         .resolve_source_authority(original, issuer_cert, deadline(), actual_clock.clone())
         .await

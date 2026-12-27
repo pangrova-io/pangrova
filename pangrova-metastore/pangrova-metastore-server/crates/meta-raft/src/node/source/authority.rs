@@ -6,8 +6,8 @@ use crate::replica::{
         self, CatalogAclReadObservation, CurrentSourceActorObservation,
         ManagedIcebergCatalogReadObservation, OriginalSqlSessionRead,
         SelectedSqlSessionObservation, SourceAuthorityOriginal, SourceAuthorityPrepared,
-        SourceAuthorityResolved, SourceAuthorityStatus, SourceMutation, SourceSelectedObservation,
-        SourceSqlSessionReadOutcome,
+        SourceAuthorityResolved, SourceAuthorityStatus, SourceCaller, SourceMutation,
+        SourceSelectedObservation, SourceSqlSessionReadOutcome,
     },
     ReadFailure, ReceiptAdmissionRequest, TrustedReadClock,
 };
@@ -44,10 +44,15 @@ impl RunningGroup {
             intent: Arc::new(intent),
         };
         let result = self
-            .cold_receipt_admission(request, deadline, clock)
+            .cold_receipt_admission(
+                request,
+                deadline,
+                clock,
+                expected_actor,
+                expected_activation,
+            )
             .await?;
         let (bounded, accumulated, _) = result.finish_timing(deadline)?;
-        result.require_cold_continuation(expected_actor, expected_activation)?;
         if matches!(result.decision, AdmissionDecision::Conflict) {
             return Err(ReadFailure::PermissionDenied);
         }
@@ -235,8 +240,14 @@ impl RunningGroup {
         deadline: ReadDeadline,
         mut clock: Arc<dyn TrustedReadClock>,
     ) -> SourceResult<TypedResponse> {
-        let (prepared, publication) =
-            authority::prepare(&self.raft, mutation, certificate, deadline, clock.clone()).await?;
+        let (prepared, publication) = authority::prepare(
+            &self.raft,
+            mutation,
+            SourceCaller::initial(certificate),
+            deadline,
+            clock.clone(),
+        )
+        .await?;
         let (prepared, publication) = match prepared {
             SourceAuthorityPrepared::Cold {
                 mut original,
@@ -244,7 +255,8 @@ impl RunningGroup {
                 actor,
                 activation_version,
             } => {
-                let limit = publication.continuation(clock.as_ref())?;
+                let limit =
+                    publication.continuation_until(clock.as_ref(), original.absolute_deadline)?;
                 let (bounded, accumulated, evidence) = self
                     .cold_source_authority_original(
                         &original,
@@ -270,7 +282,14 @@ impl RunningGroup {
                         SourceMutation::Command(original)
                     }
                 };
-                authority::prepare(&self.raft, next, certificate, bounded, clock.clone()).await?
+                authority::prepare(
+                    &self.raft,
+                    next,
+                    SourceCaller::resume(certificate, actor, activation_version),
+                    bounded,
+                    clock.clone(),
+                )
+                .await?
             }
             other => (other, publication),
         };
@@ -297,8 +316,14 @@ impl RunningGroup {
         deadline: ReadDeadline,
         mut clock: Arc<dyn TrustedReadClock>,
     ) -> SourceResult<SourceAuthorityStatus> {
-        let (result, publication) =
-            authority::resolve(&self.raft, original, certificate, deadline, clock.clone()).await?;
+        let (result, publication) = authority::resolve(
+            &self.raft,
+            original,
+            SourceCaller::initial(certificate),
+            deadline,
+            clock.clone(),
+        )
+        .await?;
         let (result, publication) = match result {
             SourceAuthorityResolved::Cold {
                 original: mut cold,
@@ -326,7 +351,14 @@ impl RunningGroup {
                 };
                 cold.archive_evidence = evidence;
                 clock = accumulated;
-                authority::resolve(&self.raft, cold, certificate, bounded, clock.clone()).await?
+                authority::resolve(
+                    &self.raft,
+                    cold,
+                    SourceCaller::resume(certificate, actor, activation_version),
+                    bounded,
+                    clock.clone(),
+                )
+                .await?
             }
             other => (other, publication),
         };
@@ -472,7 +504,7 @@ impl RunningGroup {
             route,
             intent,
             archive_evidence,
-            certificate,
+            SourceCaller::initial(certificate),
             deadline,
             clock.clone(),
         )
@@ -483,9 +515,11 @@ impl RunningGroup {
                 route,
                 intent,
                 operation_id,
+                publication,
                 actor,
                 activation_version,
             } => {
+                let deadline = publication.continuation(clock.as_ref())?;
                 let (bounded, accumulated, evidence) = self
                     .cold_source_history(
                         route.clone(),
@@ -503,7 +537,7 @@ impl RunningGroup {
                     route,
                     intent,
                     evidence,
-                    certificate,
+                    SourceCaller::resume(certificate, actor, activation_version),
                     bounded,
                     accumulated,
                 )

@@ -420,7 +420,7 @@ async fn coordinator_read_case() {
         .await?;
         assert!(matches!(
             status,
-            owner::ExecutionOperationStatus::KnownMissing { .. }
+            owner::ReceiptResolution::Known(owner::ExecutionOperationStatus::KnownMissing { .. })
         ));
         check_delivery(publication, expiry);
         Ok(())
@@ -494,7 +494,7 @@ async fn coordinator_read_case() {
         .await?;
         assert!(matches!(
             result,
-            TaskWindowOperationStatus::KnownMissing { .. }
+            owner::ReceiptResolution::Known(TaskWindowOperationStatus::KnownMissing { .. })
         ));
         check_delivery(publication, expiry);
         Ok(())

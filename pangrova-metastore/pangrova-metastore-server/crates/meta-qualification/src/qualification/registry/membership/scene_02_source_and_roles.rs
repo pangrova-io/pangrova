@@ -21,16 +21,24 @@
     // Only the independently signed bootstrap comparison and its storage
     // reservation grow. The live selected-read limit remains 512 in both runs.
     let (maximum_records, reference_records, reference_bytes) = match scenario {
-        Scenario::RegistryLifecycle => (64, 16, 65536),
+        Scenario::RegistryLifecycle | Scenario::SourceBootstrapRejections => (64, 16, 65536),
         Scenario::Principal513 => (roster_records, roster_records, 128 * 1024),
     };
     let pages = source_rows.chunks(MAX_SOURCE_BOOTSTRAP_PAGE_ROWS);
+    let catalog_baseline_max_bytes = if scenario == Scenario::SourceBootstrapRejections {
+        // Allow an individual descriptor to grow one byte. The signed catalog
+        // occupancy remains exactly the size of the valid original page.
+        max_value += 1;
+        current_catalog_bytes(&source_rows)
+    } else {
+        262144
+    };
     let source_policy = SourceScopePolicy {
         maximum_records,
         maximum_bytes: 1024 * 1024,
         watch_events: 128,
         catalog_baseline_max_records: 64,
-        catalog_baseline_max_bytes: 262144,
+        catalog_baseline_max_bytes,
         frame_provider: FrameProviderPolicy {
             provider: ObjectProvider::S3,
             scope_sha256: [11; 32],
@@ -151,20 +159,24 @@
             action: SourceBootstrapAction::ImportPage(page),
         };
         let page_digest = page_intent.digest().unwrap();
+        let request = wire::SourceBootstrapMutationRequest {
+            root_route: Some(wire_route(&root_route)),
+            target_route: Some(wire_route(&source_pending.route)),
+            original_admin_certificate_sha256: admin_leaf.to_vec(),
+            original_admin_enrollment_revision: Some(admin_rev),
+            absolute_deadline: Some(wire_time(page_deadline)),
+            intent_sha256: page_digest.to_vec(),
+            action: Some(wire::source_bootstrap_mutation_request::Action::ImportPage(
+                wire::SourceBootstrapImport {
+                    signed_canonical_page: page_bytes,
+                },
+            )),
+        };
+        if scenario == Scenario::SourceBootstrapRejections {
+            check_import_rejections(dir, &mut source_client, &page_intent, &request).await;
+        }
         let page_reply = source_client
-            .mutate_source_bootstrap(wire::SourceBootstrapMutationRequest {
-                root_route: Some(wire_route(&root_route)),
-                target_route: Some(wire_route(&source_pending.route)),
-                original_admin_certificate_sha256: admin_leaf.to_vec(),
-                original_admin_enrollment_revision: Some(admin_rev),
-                absolute_deadline: Some(wire_time(page_deadline)),
-                intent_sha256: page_digest.to_vec(),
-                action: Some(wire::source_bootstrap_mutation_request::Action::ImportPage(
-                    wire::SourceBootstrapImport {
-                        signed_canonical_page: page_bytes,
-                    },
-                )),
-            })
+            .mutate_source_bootstrap(request)
             .await
             .unwrap()
             .into_inner();
@@ -229,6 +241,16 @@
             other => panic!("source completion outcome differs: {other:?}"),
         },
         other => panic!("source completion failed: {other:?}"),
+    }
+    if scenario == Scenario::SourceBootstrapRejections {
+        drop((admin, source_client, admin_channel));
+        serving.shutdown().await.unwrap();
+        provider_stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), provider_task)
+            .await
+            .unwrap()
+            .unwrap();
+        return;
     }
     let staging_routes = vec![source_pending.route.clone()];
     stage_scope_recovery(

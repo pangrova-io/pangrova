@@ -1,12 +1,11 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
-import io.grpc.CallOptions;
 import io.grpc.Channel;
+import io.grpc.Context;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
-import io.grpc.stub.ClientCalls;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.SourcePublicationAuthorityClient.OriginalCall;
@@ -31,7 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Bounded managed Iceberg catalog authority on the sole selected mTLS
@@ -158,9 +157,7 @@ public final class ManagedIcebergCatalogAuthorityClient {
         Objects.requireNonNull(workflow, "workflow");
         workflow.limit(absoluteDeadline);
         var request = readRequest(tenant, principal, catalog, query, absoluteDeadline);
-        var response = ClientCalls.blockingUnaryCall(channel, READ,
-                CallOptions.DEFAULT.withDeadlineAfter(workflow.remainingNanos(), TimeUnit.NANOSECONDS), request);
-        workflow.requireLive();
+        var response = MetaClient.unary(channel, READ, request, MAX_REQUEST_FRAME, workflow);
         if (response.hasUnavailable()) return unavailableRead(response.getUnavailable());
         if (!response.hasObservation()) throw invalid("Missing managed Iceberg catalog observation");
         var value = response.getObservation();
@@ -207,11 +204,7 @@ public final class ManagedIcebergCatalogAuthorityClient {
         } else {
             throw new IllegalArgumentException("Unsupported managed Iceberg catalog read query");
         }
-        var request = builder.build();
-        if (request.getSerializedSize() > MAX_REQUEST_FRAME) {
-            throw new IllegalArgumentException("Managed Iceberg catalog read request exceeds bounded frame");
-        }
-        return request;
+        return builder.build();
     }
 
     public sealed interface Query permits ListNamespaces, NamespaceName, ListTables, LoadTable {}
@@ -258,10 +251,11 @@ public final class ManagedIcebergCatalogAuthorityClient {
         Objects.requireNonNull(workflow, "workflow");
         var original = publication.originalManagedIceberg(intent, operation, absoluteDeadline);
         SourcePublicationAuthorityClient.Mutation result;
+        var dispatched = new AtomicBoolean();
         try {
-            result = publication.mutate(original, workflow);
+            result = publication.mutate(original, workflow, () -> dispatched.set(true));
         } catch (StatusRuntimeException failure) {
-            if (SourceAuthorityChecks.unknownAck(failure.getStatus().getCode())) {
+            if (dispatched.get() && SourceAuthorityChecks.unknownAck(failure.getStatus().getCode())) {
                 return reconcileUnknown(original, workflow);
             }
             throw failure;
@@ -280,6 +274,10 @@ public final class ManagedIcebergCatalogAuthorityClient {
     }
 
     private MutationOutcome reconcileUnknown(OriginalCall original, MetaCallDeadline workflow) {
+        if (Thread.currentThread().isInterrupted() || Context.current().isCancelled()) {
+            return Unavailable.unconfirmed(SourceAuthorityUnavailable.Reason.UNAVAILABLE,
+                    "Managed Iceberg caller cancelled after mutation dispatch");
+        }
         // A status read can only spend what remains of this invocation.
         // Preserve both the original clock sample and any narrower caller cap.
         SourcePublicationAuthorityClient.Resolution result;

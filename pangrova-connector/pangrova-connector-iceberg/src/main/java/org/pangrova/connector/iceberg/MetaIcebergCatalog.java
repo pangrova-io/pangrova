@@ -230,13 +230,21 @@ final class MetaIcebergCatalog extends BaseMetastoreCatalog implements SupportsN
 
     @Override
     public Map<String, String> loadNamespaceMetadata(Namespace namespace) {
+        return namespaceProperties(namespace).properties();
+    }
+
+    NamespaceProperties namespaceProperties(Namespace namespace) {
         String selected = namespaceName(namespace);
         Actor actor = actor();
         Observation observation = observe(() -> authority.namespace(actor, selected));
         if (!observation.present()) {
             throw new NoSuchNamespaceException("Namespace does not exist: %s", namespace);
         }
-        return Map.copyOf(observation.namespaces().get(0).properties());
+        if (observation.namespaces().size() != 1 || !observation.tables().isEmpty()
+                || !selected.equals(observation.namespaces().get(0).namespace())) {
+            throw new ServiceUnavailableException("Mismatched namespace observation: %s", namespace);
+        }
+        return new NamespaceProperties(actor, observation.namespaces().get(0));
     }
 
     @Override
@@ -266,31 +274,46 @@ final class MetaIcebergCatalog extends BaseMetastoreCatalog implements SupportsN
 
     @Override
     public boolean setProperties(Namespace namespace, Map<String, String> updates) {
-        return alterNamespace(namespace, updates == null ? Map.of() : updates, List.of());
+        return namespaceProperties(namespace).apply(updates == null ? Map.of() : updates, List.of());
     }
 
     @Override
     public boolean removeProperties(Namespace namespace, Set<String> removals) {
-        return alterNamespace(namespace, Map.of(), removals == null ? List.of() : new ArrayList<>(removals));
+        return namespaceProperties(namespace).apply(
+                Map.of(), removals == null ? List.of() : new ArrayList<>(removals));
     }
 
-    private boolean alterNamespace(Namespace namespace, Map<String, String> updates, List<String> removals) {
-        String selected = namespaceName(namespace);
-        Actor actor = actor();
-        Observation observation = observe(() -> authority.namespace(actor, selected));
-        if (!observation.present()) {
-            throw new NoSuchNamespaceException("Namespace does not exist: %s", namespace);
+    /** The observed properties and their CAS always use the same actor and revision. */
+    final class NamespaceProperties {
+        private final Actor actor;
+        private final ManagedTableCatalogAuthority.Namespace binding;
+
+        private NamespaceProperties(Actor actor, ManagedTableCatalogAuthority.Namespace binding) {
+            this.actor = actor;
+            this.binding = binding;
         }
-        Receipt receipt = authority.alterNamespace(actor, selected,
-                observation.namespaces().get(0).revision(), updates, removals);
-        switch (receipt.outcome()) {
-            case APPLIED -> {
-                return true;
-            }
-            case CONFLICT -> throw new CommitFailedException("Namespace changed during property update: %s", namespace);
-            case DENIED -> throw new NotAuthorizedException("Namespace update denied: %s", namespace);
-            case UNAVAILABLE -> throw new ServiceUnavailableException("Namespace update unavailable: %s", namespace);
-            default -> throw new IllegalStateException("Unknown namespace update outcome");
+
+        Map<String, String> properties() {
+            return binding.properties();
+        }
+
+        boolean apply(Map<String, String> updates, List<String> removals) {
+            String name = binding.namespace();
+            Receipt receipt = authority.alterNamespace(actor, name, binding.revision(), updates, removals);
+            return switch (receipt.outcome()) {
+                case APPLIED -> {
+                    if (binding.revision() == Long.MAX_VALUE || receipt.namespaceRevision() != binding.revision() + 1
+                            || receipt.headRevision() != 0 || receipt.metadataLocation() != null) {
+                        throw new ServiceUnavailableException("Invalid namespace update receipt: %s", name);
+                    }
+                    yield true;
+                }
+                case CONFLICT -> throw new CommitFailedException(
+                        "Namespace changed during property update: %s", name);
+                case DENIED -> throw new NotAuthorizedException("Namespace update denied: %s", name);
+                case UNAVAILABLE, UNKNOWN -> throw new ServiceUnavailableException(
+                        "Namespace update unavailable: %s (%s)", name, receipt.detail());
+            };
         }
     }
 

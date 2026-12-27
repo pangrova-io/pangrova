@@ -344,22 +344,27 @@ pub(in crate::replica) fn select_cold_worker_actor(
             _ => return Ok(Err(ReadFailure::PermissionDenied)),
         }
     }
+    let mut expires = current.revision.expires_at;
     if mutation {
-        if let Err(e) = crate::replica::authority::selection::require_live_ordinary_floor(
-            inner, view, observed,
-        )? {
-            return Ok(Err(e));
-        }
+        let (_, floor_deadline) =
+            match crate::replica::authority::selection::require_live_ordinary_floor(
+                inner, view, observed,
+            )? {
+                Ok(floor) => floor,
+                Err(e) => return Ok(Err(e)),
+            };
+        expires = expires.min(floor_deadline);
     }
     let facts = actor_cut(&current, route);
     Ok(Ok(ColdWorkerActor {
         facts,
         identity: current.identity,
         pool: current.qualified_worker_pool_id,
-        expires: current.revision.expires_at,
+        expires,
     }))
 }
 pub(crate) struct WorkerPreparedMutation {
+    pub publication: crate::replica::ReadPublication,
     pub identity: WorkerIdentity,
     pub authority: WorkerAdmissionAuthority,
     pub activation: u64,
@@ -394,11 +399,13 @@ pub(crate) async fn prepare_worker_mutation(
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
             };
-            if let Err(e) = crate::replica::authority::selection::require_live_ordinary_floor(
-                inner, view, observed,
-            )? {
-                return Ok(Err(e));
-            }
+            let (_, floor_deadline) =
+                match crate::replica::authority::selection::require_live_ordinary_floor(
+                    inner, view, observed,
+                )? {
+                    Ok(floor) => floor,
+                    Err(e) => return Ok(Err(e)),
+                };
             let evidence = if current.archive_root.count == 0 {
                 Some(
                     current
@@ -411,6 +418,11 @@ pub(crate) async fn prepare_worker_mutation(
             };
             let cold_actor = actor_cut(&current, &route);
             Ok(Ok(WorkerPreparedMutation {
+                publication: crate::replica::ReadPublication::new(
+                    deadline,
+                    observed,
+                    current.revision.expires_at.min(floor_deadline),
+                ),
                 identity: current.identity,
                 authority: current.authority,
                 activation: current.revision.activation_version,

@@ -5,7 +5,9 @@ import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.Committed;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.ListNamespaces;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.Namespace;
+import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.NamespaceName;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.Observation;
+import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.Query;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.ReadResult;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.ReadUnavailable;
 import org.pangrova.metastore.client.SourceBootstrapCodec.Row;
@@ -35,6 +37,9 @@ final class LiveManagedIcebergCatalog {
     private static final String INCARNATION = "iceberg-inc";
     private static final String NAMESPACE = "雪🌱";
     private static final Map<String, String> PROPERTIES = Map.of("owner", "数据");
+    private static final Namespace INITIAL = new Namespace(NAMESPACE, PROPERTIES, 1);
+    private static final Namespace RECOVERED = new Namespace("recovered", PROPERTIES, 1);
+    private static final Namespace ALTERED = new Namespace(NAMESPACE, Map.of("next", "三"), 2);
     private static final Duration LIMIT = Duration.ofSeconds(10);
 
     private LiveManagedIcebergCatalog() {}
@@ -100,24 +105,52 @@ final class LiveManagedIcebergCatalog {
         requireStatusDenied(authority, rebound);
         var other = worker.sourcePublicationAuthority(route);
         requireStatusDenied(other, other.originalManagedIceberg(intent, operation, deadline));
-        var duplicate = ByteString.copyFromUtf8("duplicate-namespace");
-        var conflict = client.mutate(intent, duplicate,
-                deadline, MetaCallDeadline.start(deadline, LIMIT));
-        assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Conflict.class, conflict, conflict::toString);
-        // A rejected CAS wrote no success receipt. Absence only describes this read cut.
-        var absent = authority.originalManagedIceberg(intent, duplicate, deadline);
-        Instant statusDeadline = Instant.now().plus(LIMIT);
-        assertInstanceOf(SourcePublicationAuthorityClient.Missing.class,
-                authority.resolve(absent, statusDeadline, MetaCallDeadline.start(statusDeadline, LIMIT)));
-        requireContents(coordinator, route);
+        requireConflict(client, authority, intent, ByteString.copyFromUtf8("duplicate-namespace"), deadline);
+        requireNamespaces(client, List.of(INITIAL));
         requireDenied(client, "ungranted");
         requireDenied(worker.managedIcebergCatalogAuthority(route), PRINCIPAL);
         var next = client.intent(TENANT, PRINCIPAL, CATALOG, INCARNATION, 1,
                 new ManagedIcebergCatalogIntentCodec.CreateNamespace("recovered", PROPERTIES));
-        var lost = LostPublicationReply.verify(tls, route, next);
-        var publications = List.of(new Publication(intent, operation, deadline, receipt), lost);
+        var lost = LostPublicationReply.verify(tls, route, next, "lost-namespace-reply", 1);
+        requireNamespaces(client, List.of(RECOVERED, INITIAL));
+        var altered = verifyAlter(client, authority, tls, route);
+        requireStatusDenied(other, other.originalManagedIceberg(
+                altered.intent(), altered.operation(), altered.deadline()));
+        var publications = List.of(new Publication(intent, operation, deadline, receipt), lost, altered);
         requirePersisted(coordinator, route, publications);
         return publications;
+    }
+
+    private static Publication verifyAlter(ManagedIcebergCatalogAuthorityClient client,
+            SourcePublicationAuthorityClient authority, MetaClientConfig tls, MetaRoute route) throws Exception {
+        var observed = requireObservation(read(client, PRINCIPAL, new NamespaceName(NAMESPACE)));
+        assertEquals(List.of(INITIAL), observed);
+        var current = observed.get(0);
+        var intent = client.intent(TENANT, PRINCIPAL, CATALOG, INCARNATION, 1,
+                new ManagedIcebergCatalogIntentCodec.AlterNamespace(current.namespace(), current.revision(),
+                        Map.of("next", "三"), List.of("owner")));
+        var altered = LostPublicationReply.verify(tls, route, intent, "lost-namespace-alter-reply", 2);
+        requireNamespaces(client, List.of(RECOVERED, ALTERED));
+
+        // A different operation based on the old observation must fail the revision check.
+        var stale = client.intent(TENANT, PRINCIPAL, CATALOG, INCARNATION, 1,
+                new ManagedIcebergCatalogIntentCodec.AlterNamespace(current.namespace(), current.revision(),
+                        Map.of("owner", "stale"), List.of("next")));
+        requireConflict(client, authority, stale, ByteString.copyFromUtf8("stale-namespace-alter"),
+                Instant.now().plus(LIMIT));
+        return altered;
+    }
+
+    private static void requireConflict(ManagedIcebergCatalogAuthorityClient client,
+            SourcePublicationAuthorityClient authority, ManagedIcebergCatalogIntentCodec.Intent intent,
+            ByteString operation, Instant deadline) {
+        var conflict = client.mutate(intent, operation, deadline, MetaCallDeadline.start(deadline, LIMIT));
+        assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Conflict.class, conflict, conflict::toString);
+        // A rejected CAS wrote no success receipt. Absence only describes this read cut.
+        var absent = authority.originalManagedIceberg(intent, operation, deadline);
+        Instant statusDeadline = Instant.now().plus(LIMIT);
+        assertInstanceOf(SourcePublicationAuthorityClient.Missing.class,
+                authority.resolve(absent, statusDeadline, MetaCallDeadline.start(statusDeadline, LIMIT)));
     }
 
     private static void requireStatusDenied(SourcePublicationAuthorityClient authority,
@@ -142,37 +175,43 @@ final class LiveManagedIcebergCatalog {
             assertEquals(original.receipt(), resolve(coordinator, route, original.intent(),
                     original.operation(), original.deadline()));
         }
-        requireNamespaces(coordinator.managedIcebergCatalogAuthority(route),
-                List.of(new Namespace("recovered", PROPERTIES, 1), new Namespace(NAMESPACE, PROPERTIES, 1)));
+        requireNamespaces(coordinator.managedIcebergCatalogAuthority(route), List.of(RECOVERED, ALTERED));
     }
 
     static void verifyDrain(MetaClient coordinator, CoordinatorMembershipSession membership, MetaRoute route) {
         var client = coordinator.managedIcebergCatalogAuthority(route);
-        requireNamespaces(client,
-                List.of(new Namespace("recovered", PROPERTIES, 1), new Namespace(NAMESPACE, PROPERTIES, 1)));
+        requireNamespaces(client, List.of(RECOVERED, ALTERED));
         var authority = coordinator.sourcePublicationAuthority(route);
         var fence = membership.expectedPrivatePeerFence();
-        var duringDrain = prepareWrite(client, authority, "draining");
-        var afterRetirement = prepareWrite(client, authority, "retired");
+        var duringDrain = prepareWrites(client, authority, "draining");
+        var afterRetirement = prepareWrites(client, authority, "retired");
         var draining = membership.beginDrain(Instant.now().plus(LIMIT));
         assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING, draining.getLifecycle());
         assertEquals(fence, draining.getFence());
         requireDenied(client, PRINCIPAL);
-        requireWriteDenied(client, authority, duringDrain);
+        duringDrain.forEach(write -> requireWriteDenied(client, authority, write));
         var retired = membership.retire(Instant.now().plus(LIMIT));
         assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, retired.getLifecycle());
         assertEquals(fence, retired.getFence());
         requireDenied(client, PRINCIPAL);
-        requireWriteDenied(client, authority, afterRetirement);
+        afterRetirement.forEach(write -> requireWriteDenied(client, authority, write));
     }
 
     private record PendingWrite(ManagedIcebergCatalogIntentCodec.Intent intent,
             SourcePublicationAuthorityClient.OriginalCall original) {}
 
-    private static PendingWrite prepareWrite(ManagedIcebergCatalogAuthorityClient client,
+    private static List<PendingWrite> prepareWrites(ManagedIcebergCatalogAuthorityClient client,
             SourcePublicationAuthorityClient authority, String name) {
-        var intent = client.intent(TENANT, PRINCIPAL, CATALOG, INCARNATION, 1,
-                new ManagedIcebergCatalogIntentCodec.CreateNamespace(name, PROPERTIES));
+        var create = new ManagedIcebergCatalogIntentCodec.CreateNamespace(name, PROPERTIES);
+        var alter = new ManagedIcebergCatalogIntentCodec.AlterNamespace(NAMESPACE, ALTERED.revision(),
+                Map.of("owner", name), List.of("next"));
+        return List.of(prepareWrite(client, authority, name, create),
+                prepareWrite(client, authority, name + "-alter", alter));
+    }
+
+    private static PendingWrite prepareWrite(ManagedIcebergCatalogAuthorityClient client,
+            SourcePublicationAuthorityClient authority, String name, ManagedIcebergCatalogIntentCodec.Action action) {
+        var intent = client.intent(TENANT, PRINCIPAL, CATALOG, INCARNATION, 1, action);
         var operation = ByteString.copyFromUtf8("managed-namespace-" + name);
         Instant deadline = Instant.now().plus(LIMIT);
         var original = authority.originalManagedIceberg(intent, operation, deadline);
@@ -195,28 +234,26 @@ final class LiveManagedIcebergCatalog {
         requireStatusDenied(authority, original);
     }
 
-    private static void requireContents(MetaClient coordinator, MetaRoute route) {
-        requireNamespaces(coordinator.managedIcebergCatalogAuthority(route),
-                List.of(new Namespace(NAMESPACE, PROPERTIES, 1)));
+    private static void requireNamespaces(ManagedIcebergCatalogAuthorityClient client, List<Namespace> expected) {
+        assertEquals(expected, requireObservation(read(client, PRINCIPAL, new ListNamespaces())));
     }
 
-    private static void requireNamespaces(ManagedIcebergCatalogAuthorityClient client, List<Namespace> expected) {
-        var result = read(client, PRINCIPAL);
+    private static List<Namespace> requireObservation(ReadResult result) {
         var observed = assertInstanceOf(Observation.class, result, result::toString);
         assertTrue(observed.expiresAt().isAfter(Instant.now()));
         assertTrue(observed.value().present());
-        assertEquals(expected, observed.value().namespaces());
         assertTrue(observed.value().tables().isEmpty());
+        return observed.value().namespaces();
     }
 
     private static void requireDenied(ManagedIcebergCatalogAuthorityClient client, String principal) {
-        var result = read(client, principal);
+        var result = read(client, principal, new ListNamespaces());
         assertEquals(Reason.PERMISSION_DENIED, assertInstanceOf(ReadUnavailable.class, result).reason());
     }
 
-    private static ReadResult read(ManagedIcebergCatalogAuthorityClient client, String principal) {
+    private static ReadResult read(ManagedIcebergCatalogAuthorityClient client, String principal, Query query) {
         Instant deadline = Instant.now().plus(LIMIT);
-        return client.read(TENANT, principal, CATALOG, INCARNATION, 1, new ListNamespaces(),
+        return client.read(TENANT, principal, CATALOG, INCARNATION, 1, query,
                 deadline, MetaCallDeadline.start(deadline, LIMIT));
     }
 }

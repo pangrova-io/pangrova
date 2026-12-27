@@ -1,5 +1,7 @@
 //! Submit a Worker mutation or resolve the original receipt.
 use crate::node::RunningGroup;
+use crate::replica::{ReadFailure, ReadPublication, TrustedReadClock};
+use meta_protocol::command::TypedResponse;
 use std::sync::Arc;
 
 impl RunningGroup {
@@ -11,8 +13,8 @@ impl RunningGroup {
         certificate: [u8; 32],
         deadline: crate::replica::ReadDeadline,
         clock: Arc<dyn crate::replica::TrustedReadClock>,
-    ) -> Result<meta_protocol::command::TypedResponse, crate::replica::ReadFailure> {
-        use crate::replica::{worker::mutation::prepare_worker_mutation, ReadFailure};
+    ) -> Result<(TypedResponse, ReadPublication, Arc<dyn TrustedReadClock>), ReadFailure> {
+        use crate::replica::worker::mutation::prepare_worker_mutation;
         use meta_protocol::{
             command::TypedCommand,
             worker::{WorkerAction, WorkerCommand},
@@ -43,7 +45,9 @@ impl RunningGroup {
                 return Err(ReadFailure::PermissionDenied);
             }
         }
-        let (mut deadline, mut clock) = (deadline, clock);
+        let mut clock = clock;
+        let mut publication = prepared.publication;
+        let mut deadline = publication.continuation(clock.as_ref())?;
         let evidence = if prepared.evidence.is_none() {
             use meta_protocol::{
                 receipt::admission::ReceiptAdmissionIntent,
@@ -55,16 +59,22 @@ impl RunningGroup {
                 intent: Arc::new(ReceiptAdmissionIntent::WorkerMutation(intent.clone())),
             };
             let resolved = self
-                .cold_receipt_admission(original, deadline, clock.clone())
+                .cold_receipt_admission(
+                    original,
+                    deadline,
+                    clock.clone(),
+                    &prepared.cold_actor,
+                    prepared.activation,
+                )
                 .await?;
             let (bounded, accumulated, latest) = resolved.finish_timing(deadline)?;
+            publication = ReadPublication::new(bounded, latest, resolved.selected.expires_at);
             deadline = bounded;
             clock = accumulated;
-            resolved.require_cold_continuation(&prepared.cold_actor, prepared.activation)?;
             if let AdmissionDecision::ExactReplay(OperationReceipt::Worker(receipt)) =
                 resolved.decision
             {
-                return Ok(meta_protocol::command::TypedResponse::Worker(receipt));
+                return Ok((TypedResponse::Worker(receipt), publication, clock));
             }
             if !matches!(resolved.decision, AdmissionDecision::ProvenNewOperation) {
                 return Err(ReadFailure::PermissionDenied);
@@ -86,8 +96,10 @@ impl RunningGroup {
         command
             .validate()
             .map_err(|_| ReadFailure::PermissionDenied)?;
-        self.submit_root_control_command(TypedCommand::Worker(command), deadline, clock)
-            .await
+        let reply = self
+            .submit_root_control_command(TypedCommand::Worker(command), deadline, clock.clone())
+            .await?;
+        Ok((reply, publication, clock))
     }
     pub async fn resolve_worker_operation(
         &self,
@@ -139,11 +151,17 @@ impl RunningGroup {
                     intent_sha256: digest,
                 }),
             };
+            let deadline = hot.publication.continuation(clock.as_ref())?;
             let result = self
-                .cold_receipt_admission(request, deadline, clock)
+                .cold_receipt_admission(
+                    request,
+                    deadline,
+                    clock,
+                    &hot.actor,
+                    hot.activation_version,
+                )
                 .await?;
             let (bounded, accumulated, latest) = result.finish_timing(deadline)?;
-            result.require_cold_continuation(&hot.actor, hot.activation_version)?;
             let publication = ReadPublication::new(bounded, latest, result.selected.expires_at);
             let status = match result.decision {
                 AdmissionDecision::ExactReplay(OperationReceipt::Worker(r)) => {
@@ -196,8 +214,8 @@ mod tests {
         }
     }
 
-    // The service rechecks the publication returned by resolve before it
-    // constructs the reply. A frozen or expired clock must reject both the
+    // The service rechecks publication after constructing the reply.
+    // A frozen or expired clock must reject both the
     // replayed receipt and the known-missing proof.
     #[test]
     fn worker_resolve_publication_expires_under_a_frozen_clock() {

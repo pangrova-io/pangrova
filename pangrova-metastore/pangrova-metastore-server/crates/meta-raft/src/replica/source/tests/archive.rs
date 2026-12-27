@@ -1440,7 +1440,10 @@ fn body() -> ::std::pin::Pin<Box<dyn ::std::future::Future<Output = ()> + Send>>
         );
         assert_eq!(
             read(&open_read, None),
-            meta_state_machine::source::SourceSqlSessionRead::ArchiveRequired(early_op.clone())
+            meta_state_machine::source::SourceSqlSessionRead::ArchiveRequired {
+                operation_id: early_op.clone(),
+                valid_through: e.root.floor.effective_deadline(),
+            }
         );
         assert_eq!(
             read(&open_read, Some(&stale)),

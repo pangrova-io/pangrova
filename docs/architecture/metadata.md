@@ -142,10 +142,18 @@ the same view. On restart a complete prefix must match the signed digest,
 even before the external receipt arrives. Serving still requires independent
 provenance verification and activation.
 
-A committed page with inconsistent totals or roster membership returns a
-conflict. The import cursor, rows, budgets and operation receipt remain
-unchanged. The administrator can submit the corrected signed page for
-that ordinal.
+The bootstrap RPC reports a conflict for a correctly signed page with
+inconsistent totals or roster membership. Exhausting an import budget
+returns a capacity error. A failed identity or signature check returns
+permission denied. Rejection before submission has no applied revision.
+The import cursor, rows, budgets and operation receipt remain unchanged.
+The administrator can submit a corrected signed page for that ordinal.
+
+On restart, the policy revision must match scope creation. The catalog
+qualification must precede the first imported page. Pending pages form an
+ordered prefix whose last revision matches both progress and the domain
+budget. Completion follows the last page and activation follows completion.
+Only a later live operation can change the domain budget after activation.
 
 Managed-format writes and native proof-policy installation require external
 provider custody evidence. The ordinary mutation and resolution APIs return
@@ -222,6 +230,19 @@ recovery and cold receipt admission capabilities. These interfaces
 share one provider I/O budget. Every operation still has to establish
 current authority for its selected identity, log position and deadline.
 
+Before opening an archive reader or returning an intervening hot receipt,
+the group compares the certificate, enrollment revision and digest,
+permanent process, selected routes and activation with the original
+selection. A Coordinator must also match its fence, member and credential
+revisions and lease expiry. Execution owners and task windows share this
+lookup. A second selection after external I/O must still identify the
+same archive and caller. For SQL session OPEN and SET history, the first
+selected recovery floor also limits the archive lookup and the reply.
+Renewing coverage during a lookup cannot extend its original deadline.
+Worker writes keep the earlier recovery deadline.
+Worker replies check the accumulated clock after response assembly. Losing
+authority after commit leaves the outcome unknown.
+
 An outgoing Raft channel is bound to one resolved member and its pinned
 server certificate. Reuse requires the same committed endpoint. Each call
 checks both TLS chains at dispatch and again with the current route before
@@ -258,6 +279,14 @@ request available for resolution. A later status request
 can confirm a historical receipt. The usable registration or renewal lease
 remains bounded by both its original submission time plus the requested
 duration and the expiry in the receipt. A delayed response cannot extend it.
+
+The Worker checks cancellation, interruption and its remaining time before
+dispatch. A request refused locally creates no pending operation. A live
+Ready lease keeps its original expiry. If the response is lost after
+dispatch, resolve the original operation before sending another mutation.
+A positive renewal receipt with a stale revision or a different process
+or pool keeps task admission closed. The Worker can still check the
+original operation. A confirmed fence ends the session.
 
 A Worker registration has separate limits for metadata (1 MiB) and the
 capability inventory (3 MiB). The decoder checks the remaining
@@ -407,6 +436,13 @@ again and shortens its budget if the current lease ends sooner. A clock
 rollback before dispatch stops the proposal. If a submitted change loses
 authorization before its reply can be sent, its outcome remains unknown.
 Resolve the original operation under current authority before retrying.
+
+The Java client checks cancellation, interruption and the remaining
+deadline before dispatch. A local rejection cannot start a status RPC.
+After dispatch, a lost reply to a FILE or Managed Iceberg mutation can
+trigger one lookup of the original operation while the caller is still
+active. The client never resends that mutation during reconciliation.
+Cancellation after dispatch cannot prove the operation was rejected.
 
 For example, an execution request enters `meta-service::execution`. The shared
 codec validates required fields, route epochs and timestamps. Transport identity
@@ -1023,6 +1059,11 @@ SourceCell tags 19/20, receipt outcome tag 19) with create/alter/drop namespace
 and create/commit/rename/drop table actions. Each mutation compares the expected
 namespace revision or the table UUID, head revision and current metadata
 location; a stale comparison returns a conflict without moving the pointer.
+The managed Iceberg catalog sends one namespace property change with
+both removals and updates against the revision used to classify the
+keys. Updates determine the final value when the same key appears in
+both lists. The connector checks the next revision in the receipt before
+reporting the change. Concurrent edits cannot change this result.
 For namespace changes, Meta checks the final set after removals and updates.
 More than 128 properties or more than 16 KiB of UTF-8 keys and values in
 that set produces a conflict. A revision that would exceed the positive
@@ -1031,9 +1072,12 @@ binding intact. Drop compares the current revision without incrementing it.
 A corrupt stored value still fails the operation. The Java client checks
 each receipt against the original action and rejects wrapped revisions.
 
-Exact original operation replay returns the original receipt, and an unknown
-application acknowledgement is reconciled by resolving that exact original
-operation id over the selected mTLS channel rather than resending the mutation.
+Replaying the original operation returns its original receipt. After a
+lost acknowledgement, the Java client asks for that operation's status
+over the selected mTLS channel. If the result remains unknown, namespace
+creation, property updates, property removal and namespace deletion report
+that the service is unavailable. Table commits report an unknown commit
+state. Neither path resends the mutation.
 
 `SourceAuthorityService.ReadManagedIcebergCatalog` returns one cut-limited typed
 observation (exact catalog name, incarnation and revision; presence and

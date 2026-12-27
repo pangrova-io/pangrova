@@ -1,11 +1,14 @@
 use crate::node::RunningGroup;
 use crate::replica::source::bootstrap::CatalogConfigQualificationOriginal;
 use crate::replica::{
-    read::deadline::ReadDeadline, source::bootstrap, ReadFailure, TrustedReadClock,
+    read::deadline::ReadDeadline,
+    source::{authority::SourceCaller, bootstrap},
+    ReadFailure, TrustedReadClock,
 };
 use meta_protocol::{
     command::{MetaScopeRoute, TypedCommand, TypedResponse},
     receipt::archive::retention::ArchiveAdmissionEvidence,
+    root::actor::RootActorRejection,
     source::bootstrap::command::{SourceBootstrapCommand, SourceBootstrapIntent},
     source::publication::{SourceIntent, SourceIntentPreimage},
 };
@@ -55,6 +58,8 @@ impl RunningGroup {
         )
         .await
     }
+    /// A preflight rejection has no committed revision. Keep it separate from
+    /// both a completed command response and a failure to read the selected view.
     pub async fn mutate_source_bootstrap(
         &self,
         root_route: MetaScopeRoute,
@@ -65,22 +70,23 @@ impl RunningGroup {
         certificate: [u8; 32],
         deadline: ReadDeadline,
         clock: Arc<dyn TrustedReadClock>,
-    ) -> Result<TypedResponse, ReadFailure> {
+    ) -> Result<Result<TypedResponse, RootActorRejection>, ReadFailure> {
         let (mut deadline, mut clock) = (deadline, clock);
         let (activation, observed, proof) = match bootstrap::prepare(
             &self.raft,
             root_route.clone(),
             intent.clone(),
             archive_evidence,
-            certificate,
+            SourceCaller::initial(certificate),
             deadline,
             clock.clone(),
         )
         .await?
         {
             bootstrap::SourceBootstrapPrepared::Known(r) => {
-                return Ok(TypedResponse::SourceAuthority(r))
+                return Ok(Ok(TypedResponse::SourceAuthority(r)))
             }
+            bootstrap::SourceBootstrapPrepared::Rejected(reason) => return Ok(Err(reason)),
             bootstrap::SourceBootstrapPrepared::New {
                 activation,
                 observed,
@@ -111,15 +117,16 @@ impl RunningGroup {
                     root_route.clone(),
                     intent.clone(),
                     evidence,
-                    certificate,
+                    SourceCaller::resume(certificate, actor, activation_version),
                     deadline,
                     clock.clone(),
                 )
                 .await?
                 {
                     bootstrap::SourceBootstrapPrepared::Known(r) => {
-                        return Ok(TypedResponse::SourceAuthority(r))
+                        return Ok(Ok(TypedResponse::SourceAuthority(r)))
                     }
+                    bootstrap::SourceBootstrapPrepared::Rejected(reason) => return Ok(Err(reason)),
                     bootstrap::SourceBootstrapPrepared::New {
                         activation,
                         observed,
@@ -136,6 +143,7 @@ impl RunningGroup {
                 .map_err(|_| ReadFailure::PermissionDenied)?;
         self.submit_root_control_command(TypedCommand::SourceBootstrap(command), deadline, clock)
             .await
+            .map(Ok)
     }
     pub async fn resolve_source_bootstrap(
         &self,
@@ -153,7 +161,7 @@ impl RunningGroup {
             root_route.clone(),
             intent.clone(),
             archive_evidence,
-            certificate,
+            SourceCaller::initial(certificate),
             deadline,
             clock.clone(),
         )
@@ -190,7 +198,7 @@ impl RunningGroup {
                     root_route,
                     intent,
                     evidence,
-                    certificate,
+                    SourceCaller::resume(certificate, actor, activation_version),
                     bounded,
                     accumulated,
                 )
@@ -218,7 +226,7 @@ impl RunningGroup {
             &self.raft,
             root_route.clone(),
             original.clone(),
-            certificate,
+            SourceCaller::initial(certificate),
             deadline,
             clock.clone(),
         )
@@ -248,7 +256,7 @@ impl RunningGroup {
                     &self.raft,
                     root_route,
                     original,
-                    certificate,
+                    SourceCaller::resume(certificate, actor, activation_version),
                     deadline,
                     clock.clone(),
                 )
@@ -277,7 +285,7 @@ impl RunningGroup {
             &self.raft,
             root_route.clone(),
             original.clone(),
-            certificate,
+            SourceCaller::initial(certificate),
             deadline,
             clock.clone(),
         )
@@ -313,7 +321,7 @@ impl RunningGroup {
                     &self.raft,
                     root_route,
                     original,
-                    certificate,
+                    SourceCaller::resume(certificate, actor, activation_version),
                     bounded,
                     accumulated,
                 )

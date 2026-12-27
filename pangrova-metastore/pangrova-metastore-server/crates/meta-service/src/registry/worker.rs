@@ -211,14 +211,17 @@ impl WorkerRegistryService {
             if !Arc::ptr_eq(&target, &self.root) {
                 return Err(ReadFailure::StaleRoute);
             }
-            match target
+            let (reply, publication, clock) = target
                 .mutate_worker(r, intent, digest, cert, d, self.clock.clone())
-                .await?
-            {
-                TypedResponse::Worker(receipt) => Ok(R::Receipt(c::receipt(receipt))),
-                TypedResponse::ArchiveUnavailable { .. } => Err(ReadFailure::Unavailable),
-                _ => Err(ReadFailure::Unavailable),
-            }
+                .await?;
+            let TypedResponse::Worker(receipt) = reply else {
+                return Err(ReadFailure::Unavailable);
+            };
+            let result = R::Receipt(c::receipt(receipt));
+            publication
+                .check(clock.as_ref())
+                .map_err(crate::codec::post_commit_failure)?;
+            Ok(result)
         }
         .await
         .unwrap_or_else(|e| R::Unavailable(crate::codec::worker_unavailable(e)));
@@ -265,18 +268,19 @@ impl wire::worker_registry_service_server::WorkerRegistryService for WorkerRegis
             let (status, publication, clock) = target
                 .resolve_worker_operation(r, op.clone(), digest, cert, d, self.clock.clone())
                 .await?;
-            publication.check(clock.as_ref())?;
-            match status {
-                WorkerOperationStatus::Receipt(receipt) => Ok(R::Receipt(c::receipt(receipt))),
+            let result = match status {
+                WorkerOperationStatus::Receipt(receipt) => R::Receipt(c::receipt(receipt)),
                 WorkerOperationStatus::KnownMissing { revision } => {
-                    Ok(R::Absent(wire::WorkerReceiptAbsent {
+                    R::Absent(wire::WorkerReceiptAbsent {
                         cut: Some(watch::cut(revision)),
                         operation_id: op,
                         intent_sha256: digest.to_vec(),
-                    }))
+                    })
                 }
-                WorkerOperationStatus::Unavailable => Err(ReadFailure::Unavailable),
-            }
+                WorkerOperationStatus::Unavailable => return Err(ReadFailure::Unavailable),
+            };
+            publication.check(clock.as_ref())?;
+            Ok(result)
         }
         .await
         .unwrap_or_else(|e| R::Unavailable(crate::codec::worker_unavailable(e)));
@@ -474,5 +478,28 @@ impl wire::worker_registry_service_server::WorkerRegistryService for WorkerRegis
         request: Request<wire::WatchWorkersRequest>,
     ) -> Result<Response<Self::WatchWorkersStream>, Status> {
         self.watch_pages(request).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{wire::worker_unavailable::Reason, ReadFailure};
+    use crate::codec::{post_commit_failure, worker_unavailable};
+
+    #[test]
+    fn worker_receipt_expiry_cannot_report_a_definitive_denial_after_commit() {
+        let expired = ReadFailure::PermissionDenied;
+        assert_eq!(
+            worker_unavailable(expired).reason,
+            Reason::PermissionDenied as i32
+        );
+        assert_eq!(
+            worker_unavailable(post_commit_failure(expired)).reason,
+            Reason::Unavailable as i32
+        );
+        assert_eq!(
+            worker_unavailable(post_commit_failure(ReadFailure::DeadlineExceeded)).reason,
+            Reason::DeadlineExceeded as i32
+        );
     }
 }

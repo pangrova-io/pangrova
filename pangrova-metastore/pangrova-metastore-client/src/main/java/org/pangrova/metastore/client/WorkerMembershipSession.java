@@ -165,13 +165,19 @@ public final class WorkerMembershipSession {
     public synchronized boolean terminal() { return terminal; }
 
     private WorkerLease enter(WorkerMutationRequest.Builder request) {
-        pendingStartWall = Instant.now();
-        pendingLatestWall = pendingStartWall;
-        pendingStartNanos = System.nanoTime();
-        pendingClockFailed = false;
-        pending = client.prepareWorkerMutation(route, request.build());
-        admission = null;
-        var response = client.mutateWorker(route, pending);
+        Instant startWall = Instant.now();
+        long startNanos = System.nanoTime();
+        var original = client.prepareWorkerMutation(route, request.build());
+        var response = client.mutateWorker(route, original, () -> {
+            // A local rejection cannot invalidate an existing live lease. Once dispatched,
+            // only this original may resolve the outcome, using its initial clock sample.
+            admission = null;
+            pendingStartWall = startWall;
+            pendingLatestWall = startWall;
+            pendingStartNanos = startNanos;
+            pendingClockFailed = false;
+            pending = original;
+        });
         if (!response.hasReceipt()) throw new IllegalStateException("Worker operation outcome is unknown");
         return accept(response.getReceipt());
     }
@@ -201,7 +207,8 @@ public final class WorkerMembershipSession {
                 || !nextPool.equals(admittedPool)
                 || next.getRegistrationRevision() != current.getRegistrationRevision()
                 || !next.getRegistrationRecordSha256().equals(current.getRegistrationRecordSha256()))) {
-            terminal = true;
+            // A contradictory positive is not a confirmed rejection. Admission
+            // stays closed and only this pending operation may be resolved.
             throw new IllegalStateException("Worker receipt has foreign or nonprogressing process fence");
         }
         // A recovered historic positive never extends a previous same expiry.

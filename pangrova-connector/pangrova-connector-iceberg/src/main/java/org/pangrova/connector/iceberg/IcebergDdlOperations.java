@@ -352,7 +352,7 @@ final class IcebergDdlOperations {
      * Applies property updates and removals to one existing Iceberg namespace.
      *
      * <p>Current metadata is read first so that only removals that exist are sent to the catalog,
-     * and the post-state is verified so the reported keys are the keys that actually changed.</p>
+     * and the result is verified against the managed CAS receipt or external catalog post-state.</p>
      *
      * @param catalog    the Iceberg catalog owning the namespace
      * @param schemaName the namespace to mutate
@@ -365,7 +365,14 @@ final class IcebergDdlOperations {
                                                         Map<String, String> updates, List<String> removals) {
         SupportsNamespaces nsCatalog = requireNamespaceCatalog(catalog, "alterSchemaProperties");
         Namespace namespace = Namespace.of(schemaName);
-        Map<String, String> current = loadNamespaceProperties(nsCatalog, schemaName);
+        MetaIcebergCatalog.NamespaceProperties managed;
+        try {
+            managed = nsCatalog instanceof MetaIcebergCatalog meta ? meta.namespaceProperties(namespace) : null;
+        } catch (NoSuchNamespaceException absent) {
+            throw new SchemaNotFoundException(schemaName, absent);
+        }
+        Map<String, String> current = managed == null
+                ? loadNamespaceProperties(nsCatalog, schemaName) : managed.properties();
         Map<String, String> requestedUpdates = updates == null ? Map.of() : Map.copyOf(updates);
         List<String> requestedRemovals = removals == null ? List.of() : List.copyOf(removals);
 
@@ -379,23 +386,31 @@ final class IcebergDdlOperations {
             }
         }
 
-        if (!requestedUpdates.isEmpty()) {
-            try {
-                nsCatalog.setProperties(namespace, requestedUpdates);
-            } catch (NoSuchNamespaceException absent) {
-                throw new SchemaNotFoundException(schemaName, absent);
+        Set<String> removalKeys = new LinkedHashSet<>(presentRemovals);
+        if (managed != null) {
+            // The managed authority can commit both lists atomically. Its
+            // canonical operation applies removals first, then updates.
+            removalKeys.removeAll(requestedUpdates.keySet());
+            presentRemovals = List.copyOf(removalKeys);
+            if (!requestedUpdates.isEmpty() || !presentRemovals.isEmpty()) {
+                managed.apply(requestedUpdates, presentRemovals);
             }
+            return new SchemaPropertyMutation(List.copyOf(requestedUpdates.keySet()),
+                    presentRemovals, missingRemovals);
         }
-        if (!presentRemovals.isEmpty()) {
-            try {
-                nsCatalog.removeProperties(namespace, new LinkedHashSet<>(presentRemovals));
-            } catch (NoSuchNamespaceException absent) {
-                throw new SchemaNotFoundException(schemaName, absent);
+
+        try {
+            if (!requestedUpdates.isEmpty()) {
+                nsCatalog.setProperties(namespace, requestedUpdates);
             }
+            if (!removalKeys.isEmpty()) {
+                nsCatalog.removeProperties(namespace, removalKeys);
+            }
+        } catch (NoSuchNamespaceException absent) {
+            throw new SchemaNotFoundException(schemaName, absent);
         }
 
         Map<String, String> after = loadNamespaceProperties(nsCatalog, schemaName);
-        Set<String> removalKeys = new LinkedHashSet<>(presentRemovals);
         List<String> updated = new ArrayList<>();
         for (Map.Entry<String, String> entry : requestedUpdates.entrySet()) {
             if (removalKeys.contains(entry.getKey())) {
