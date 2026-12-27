@@ -28,13 +28,13 @@ public final class SqlSessionAdmission {
     /** Provider-owned selector for a live read, bound to the instance used to freeze the request. */
     public abstract static class OriginalQuery {
         private final SqlSessionAdmission selection;
+        private final String queryId;
+        private final String scopedRequestFingerprint;
 
         protected OriginalQuery(SqlSessionAdmission selection, String queryId, String scopedRequestFingerprint) {
-            if (!selection.queryId().equals(queryId)
-                    || !selection.scopedRequestFingerprint().equals(scopedRequestFingerprint)) {
-                throw new IllegalArgumentException("SQL query acceptance belongs to another request");
-            }
             this.selection = selection;
+            this.queryId = queryId;
+            this.scopedRequestFingerprint = scopedRequestFingerprint;
         }
     }
 
@@ -86,6 +86,10 @@ public final class SqlSessionAdmission {
     public synchronized void bindAcceptedQuery(OriginalQuery original) {
         if (original.selection != this) {
             throw new IllegalArgumentException("SQL query acceptance belongs to another admission");
+        }
+        if (!queryId().equals(original.queryId)
+                || !scopedRequestFingerprint().equals(original.scopedRequestFingerprint)) {
+            throw new IllegalArgumentException("SQL query acceptance belongs to another request");
         }
         if (acceptedQuery != null) {
             throw new IllegalStateException("SQL query acceptance is already bound");
