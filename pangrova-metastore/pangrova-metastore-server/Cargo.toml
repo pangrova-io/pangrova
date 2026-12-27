@@ -1,12 +1,15 @@
 [workspace]
 members = [
     "crates/meta-common",
+    "crates/meta-capability-contract",
     "crates/meta-protocol",
     "crates/meta-storage",
     "crates/meta-state-machine",
     "crates/meta-raft",
+    "crates/meta-client",
     "crates/meta-service",
     "crates/meta-server",
+    "crates/meta-qualification",
 ]
 resolver = "2"
 

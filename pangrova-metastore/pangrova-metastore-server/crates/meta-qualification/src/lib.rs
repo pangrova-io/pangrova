@@ -1,0 +1,1 @@
+//! Qualification scenario crate scaffold.

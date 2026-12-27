@@ -1,0 +1,13 @@
+[package]
+name = "meta-capability-contract"
+description = "Versioned original v2 capability contract and artifact validation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+meta-common = { path = "../meta-common" }
+prost.workspace = true
+prost-types.workspace = true
+sha2.workspace = true

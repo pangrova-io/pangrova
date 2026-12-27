@@ -14,12 +14,15 @@ SHARED_TESTS = CRATES / "testing"
 # Allowed edges, not required edges. Removing an unused dependency is always safe.
 ALLOWED = {
     "meta-common": set(),
-    "meta-protocol": {"meta-common"},
+    "meta-capability-contract": {"meta-common"},
+    "meta-protocol": {"meta-common", "meta-capability-contract"},
     "meta-storage": {"meta-common"},
-    "meta-state-machine": {"meta-common", "meta-protocol", "meta-storage"},
+    "meta-state-machine": {"meta-common", "meta-protocol", "meta-storage", "meta-capability-contract"},
     "meta-raft": {"meta-common", "meta-protocol", "meta-storage", "meta-state-machine"},
-    "meta-service": {"meta-protocol", "meta-raft"},
-    "meta-server": {"meta-common", "meta-protocol", "meta-storage", "meta-raft", "meta-service"},
+    "meta-client": {"meta-common", "meta-protocol", "meta-raft"},
+    "meta-service": {"meta-common", "meta-protocol", "meta-raft", "meta-client"},
+    "meta-server": {"meta-common", "meta-protocol", "meta-storage", "meta-raft", "meta-service", "meta-client"},
+    "meta-qualification": {"meta-common", "meta-protocol", "meta-storage", "meta-state-machine", "meta-raft", "meta-service", "meta-server", "meta-client", "meta-capability-contract"},
 }
 
 

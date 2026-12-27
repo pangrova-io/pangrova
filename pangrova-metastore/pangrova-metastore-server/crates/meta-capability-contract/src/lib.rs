@@ -1,0 +1,1 @@
+//! Capability contract crate scaffold.
