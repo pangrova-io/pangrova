@@ -44,17 +44,19 @@ final class MetaQueryJournalTransfer {
 
     private final QueryJournalAuthorityClient coordinator;
     private final QueryJournalAuthorityClient provider;
-    private final Runnable requireLive;
+    private final Runnable requireReady;
+    private final Runnable requireExistingExecution;
     private final ObjectLocation location;
     private final ObjectStoreAccessorProvider accessorProvider;
     private final Duration custodyTimeout;
 
     MetaQueryJournalTransfer(QueryJournalAuthorityClient coordinator, QueryJournalAuthorityClient provider,
-            Runnable requireLive, ObjectLocation location, ObjectStoreAccessorProvider accessorProvider,
-            Duration custodyTimeout) {
+            Runnable requireReady, Runnable requireExistingExecution, ObjectLocation location,
+            ObjectStoreAccessorProvider accessorProvider, Duration custodyTimeout) {
         this.coordinator = Objects.requireNonNull(coordinator);
         this.provider = Objects.requireNonNull(provider);
-        this.requireLive = Objects.requireNonNull(requireLive);
+        this.requireReady = Objects.requireNonNull(requireReady);
+        this.requireExistingExecution = Objects.requireNonNull(requireExistingExecution);
         this.location = Objects.requireNonNull(location);
         this.accessorProvider = Objects.requireNonNull(accessorProvider);
         this.custodyTimeout = Objects.requireNonNull(custodyTimeout);
@@ -82,6 +84,8 @@ final class MetaQueryJournalTransfer {
     void publish(ProviderEvent event, Instant deadline, MetaCallDeadline workflow, ReservationAttempt attempt)
             throws IOException {
         workflow.limit(deadline);
+        boolean terminal = event.terminal();
+        Runnable requireLive = terminal ? requireExistingExecution : requireReady;
         var content = event.canonicalBytes();
         var target = target(event, content);
         String prefix = location.baseKey() + "/";
@@ -108,7 +112,6 @@ final class MetaQueryJournalTransfer {
             throw new IllegalStateException("Meta query journal transfer is not the original reservation");
         }
         Instant startDeadline = decode(transfer.observation().getObservationExpiresAt());
-        boolean terminal = event.terminal();
         requireLive.run();
         var start = provider.mutate(QueryJournalIntentCodec.start(selector, actor, terminal, startDeadline), workflow);
         if (start instanceof QueryJournalAuthorityClient.Unavailable unavailable) {
@@ -143,7 +146,7 @@ final class MetaQueryJournalTransfer {
         Instant expiry = decode(observation.getObservationExpiresAt());
         workflow.limit(expiry);
         provider.requireProviderActor(actorProof, workflow);
-        verifyContent(accessor, selected, original, workflow);
+        verifyContent(accessor, selected, original, workflow, requireLive);
         selected.requirePhysicalVerification(workflow);
         requireLive.run();
         provider.requireProviderActor(actorProof, workflow);
@@ -224,7 +227,7 @@ final class MetaQueryJournalTransfer {
     }
 
     private void verifyContent(ObjectStoreAccessor accessor, VerifiedTransfer selected, ObjectRef original,
-            MetaCallDeadline workflow) throws IOException {
+            MetaCallDeadline workflow, Runnable requireLive) throws IOException {
         var cancellation = ManagedExecutorFactory.newSingleThreadScheduledExecutor("coordinator-meta-journal");
         try {
             ExactObjectRangeTransfer.readVerifiedReserved(accessor, location, original.revision(),

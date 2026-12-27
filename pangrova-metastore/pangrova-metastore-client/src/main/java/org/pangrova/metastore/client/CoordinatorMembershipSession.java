@@ -23,6 +23,7 @@ import org.pangrova.protocol.meta.v1.CoordinatorRetire;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -387,7 +388,7 @@ public final class CoordinatorMembershipSession {
     }
 
     private record Admission(MetaCallDeadline deadline, CoordinatorProcessFence fence,
-            CoordinatorMemberLifecycle lifecycle) {
+            CoordinatorMemberLifecycle lifecycle, long revision, Instant clockFloor) {
         boolean live() {
             try {
                 deadline.requireLive();
@@ -396,6 +397,19 @@ public final class CoordinatorMembershipSession {
                 return false;
             }
         }
+    }
+
+    // Execution apply rejects timestamps below the committed registry clock. Observe a single
+    // acknowledged lease without taking the mutation monitor while an RPC might be in flight.
+    boolean provesWorkDeadline(ExecutionOwnerClient executions, Instant deadline, long missingRevision) {
+        Admission member = gate.registered;
+        return member != null
+                && (member.lifecycle() == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY
+                        || member.lifecycle() == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING)
+                && client.sharesSelectedExecutionOwner(executions, member.fence())
+                && !member.clockFloor().isBefore(deadline)
+                && Long.compareUnsigned(missingRevision, member.revision()) >= 0
+                && member.live() && member == gate.registered;
     }
 
     /** Current hard Ready and the same still-installed local baseline. No network/long monitor. */
@@ -730,6 +744,13 @@ public final class CoordinatorMembershipSession {
                 && !expiry.equals(oldExpiry))) {
             throw new IllegalStateException("Coordinator receipt extended retirement or regressed lease");
         }
+        if (pending.hasRegister() || pending.hasRenew()) {
+            Instant applied = expiry.minusMillis(leaseMillis);
+            if (!applied.isBefore(MetaWireCodec.decodeInstant(pending.getAbsoluteDeadline()))
+                    || oldExpiry != null && !applied.isBefore(oldExpiry)) {
+                throw new IllegalStateException("Coordinator lease started outside the original admission");
+            }
+        }
         if (!expiry.equals(oldExpiry)) {
             leaseDeadline = originalLease(expiry);
         }
@@ -758,8 +779,12 @@ public final class CoordinatorMembershipSession {
     }
 
     private Admission currentAdmission() {
-        return current == null || leaseDeadline == null
-                ? null : new Admission(leaseDeadline, current.getFence(), current.getLifecycle());
+        if (current == null || leaseDeadline == null) return null;
+        // Only registration and renewal set expiry. The persisted heartbeat proves whole milliseconds.
+        Instant floor = MetaWireCodec.decodeInstant(current.getExpiresAt()).minusMillis(leaseMillis)
+                .truncatedTo(ChronoUnit.MILLIS);
+        return new Admission(leaseDeadline, current.getFence(), current.getLifecycle(),
+                current.getAppliedRevision(), floor);
     }
 
     private static CoordinatorMembershipMutationRequest.Builder base() {

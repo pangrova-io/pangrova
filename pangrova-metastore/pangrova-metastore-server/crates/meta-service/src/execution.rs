@@ -286,6 +286,7 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
             let value = match v.anchor {
                 None => Value::Missing(wire::CurrentAnchorAbsent {}),
                 Some(a) => Value::Owner(wire::PersistedExecutionOwnership {
+                    coordinator_work: a.coordinator_work.map(codec::coordinator_work),
                     anchor: Some(codec::anchor(a.anchor)),
                     version: Some(a.version),
                     recovery_drain_state: Some(a.recovery_drain_state.into()),

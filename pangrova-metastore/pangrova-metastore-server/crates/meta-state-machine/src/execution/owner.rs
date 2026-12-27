@@ -359,16 +359,16 @@ pub(crate) fn require_execution_policy(
     }
     Ok(())
 }
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage(
     view: &ReadView<'_>,
-    g: u64,
-    previous: Option<PersistedLogId>,
+    selected: &crate::SelectedHardState,
     applied: PersistedLogId,
     cmd: &ExecutionOwnerCommand,
     batch: &mut AtomicBatch,
     snapshot: CommittedCapacity,
+    provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<TypedResponse> {
+    let g = selected.generation;
     let revision = applied.index;
     let intent = match cmd.intent() {
         Ok(v) => v,
@@ -389,7 +389,7 @@ pub(crate) fn stage(
         applied_revision: revision,
         reason,
     };
-    let Some(before) = previous else {
+    let Some(before) = selected.applied else {
         return Ok(reject(Reject::StaleRoute));
     };
     let prev = before.index;
@@ -407,6 +407,7 @@ pub(crate) fn stage(
             &intent.action,
             ExecutionAction::Yield { .. }
                 | ExecutionAction::Retire { .. }
+                | ExecutionAction::ExitCoordinatorWork { .. }
                 | ExecutionAction::RenewOwned { .. }
                 | ExecutionAction::YieldOwned
         ),
@@ -535,18 +536,19 @@ pub(crate) fn stage(
             &advance,
         );
     }
-    if matches!(
+    let acquire = matches!(
         intent.action,
         ExecutionAction::AcquireFresh { .. } | ExecutionAction::AcquireTenant { .. }
-    ) && !require_current_catalog(
-        view,
-        g,
-        before,
-        &cmd.route,
-        &authority,
-        cmd.observed_at,
-        batch,
-    )? {
+    );
+    let reserve = matches!(
+        intent.action,
+        ExecutionAction::ReserveCoordinatorWork { .. }
+    );
+    // Reserve selects the source route and its clock with the original admission below.
+    if acquire && !require_current_catalog(view, g, before, &cmd.route, cmd.observed_at, batch)? {
+        return Ok(reject(Reject::PermissionDenied));
+    }
+    if (acquire || reserve) && !current_invalidation(view, g, before, &authority, batch)? {
         return Ok(reject(Reject::PermissionDenied));
     }
     let anchor_key = state::authoritative_anchor_key(g, &intent.execution_id).map_err(err)?;
@@ -688,6 +690,23 @@ pub(crate) fn stage(
             return Ok(reject(reason));
         }
     };
+    if reserve
+        && !crate::source::journal::permits_coordinator_work(
+            view,
+            selected,
+            crate::source::journal::WorkReservation {
+                anchor: &plan.anchor,
+                command: cmd,
+                deadline: intent.absolute_deadline,
+                max_event_bytes: budget.max_journal_event_bytes,
+            },
+            batch,
+            snapshot,
+            provider,
+        )?
+    {
+        return Ok(reject(Reject::PermissionDenied));
+    }
     let slots = super::tenant::SelectedSlots {
         view,
         generation: g,
@@ -768,6 +787,7 @@ pub(crate) fn stage(
             anchor_version: plan.anchor.version,
             recovery_drain_state: plan.anchor.recovery_drain_state,
             retired: plan.anchor.retired,
+            coordinator_work: plan.anchor.coordinator_work.clone(),
         },
     };
     let receipt_value = OperationReceipt::ExecutionOwner(receipt.clone());
@@ -782,7 +802,31 @@ pub(crate) fn stage(
         advance(batch)?;
         return Ok(reject(Reject::Capacity));
     };
-    let Some(rb) = rb.admit_encoded_bytes(amount).map_err(err)? else {
+    let admitted = match &intent.action {
+        ExecutionAction::ReserveCoordinatorWork { .. } => {
+            let Some(slot) =
+                model::CoordinatorWork::exit_receipt_bytes(&plan.anchor, rb).map_err(err)?
+            else {
+                advance(batch)?;
+                return Ok(reject(Reject::Capacity));
+            };
+            rb.reserve_and_admit_encoded_bytes(amount, 1, slot)
+        }
+        ExecutionAction::ExitCoordinatorWork { .. } => {
+            // The exact prior marker and owner were selected under the same
+            // compare as the transition. Never spend a journal slot on replay.
+            let (_, pending) = anchor
+                .as_ref()
+                .ok_or_else(|| err("missing original work grant"))?;
+            let slot = model::CoordinatorWork::exit_receipt_bytes(pending, rb)
+                .map_err(err)?
+                .ok_or_else(|| err("committed work exit exceeds receipt policy"))?;
+            rb.admit_reserved_encoded_bytes(amount, slot).map(Some)
+        }
+        _ => rb.admit_encoded_bytes(amount),
+    }
+    .map_err(err)?;
+    let Some(rb) = admitted else {
         advance(batch)?;
         return Ok(TypedResponse::NotAdmitted {
             operation_id: op.clone(),
@@ -835,21 +879,17 @@ pub(crate) fn stage(
     Ok(TypedResponse::ExecutionOwner(receipt))
 }
 
-/// Only a newly admitted query acquire requires current catalog invalidation
-/// qualification. Original receipt replay never starts another query.
+/// New grants and Coordinator dispatch require current catalog invalidation
+/// qualification. Replaying an original receipt cannot start new work.
 fn require_current_catalog(
     view: &ReadView<'_>,
     g: u64,
     applied: PersistedLogId,
     route: &MetaScopeRoute,
-    auth: &ExecutionAuthority,
     now: InstantValue,
     batch: &mut AtomicBatch,
 ) -> io::Result<bool> {
-    use meta_protocol::{
-        root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE as S,
-        watch::{watermark_key, WatchWatermark},
-    };
+    use meta_protocol::root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE as S;
     let k = directory::scope_key(g, S).map_err(err)?;
     let Some(raw) = view.read(Family::State, &k).map_err(err)? else {
         return Ok(false);
@@ -877,24 +917,39 @@ fn require_current_catalog(
     let cv = need(view, Family::State, &ck)?;
     let (r, clock) = state::decode_clock(&cv).map_err(err)?;
     prior(r, applied.index)?;
-    let wk = watermark_key(g, S).map_err(err)?;
-    let wv = need(view, Family::State, &wk)?;
-    let w = WatchWatermark::decode(&wv).map_err(err)?;
-    w.require_applied(applied).map_err(err)?;
-    let expected = Some(match w.newest {
-        None => CoordinatorInvalidationMark::Empty,
-        Some(position) => CoordinatorInvalidationMark::Position(position),
-    });
-    if now < clock || !auth.invalidation_qualified || auth.invalidation_mark != expected {
-        return Ok(false);
-    }
-    for (key, value) in [(k, raw), (rk, rv), (ck, cv), (wk, wv)] {
+    for (key, value) in [(k, raw), (rk, rv), (ck, cv)] {
         batch
             .compare(Family::State, &key, Some(&value))
-            .map_err(err)?
+            .map_err(err)?;
     }
-    Ok(true)
+    Ok(now >= clock)
 }
+
+fn current_invalidation(
+    view: &ReadView<'_>,
+    g: u64,
+    applied: PersistedLogId,
+    auth: &ExecutionAuthority,
+    batch: &mut AtomicBatch,
+) -> io::Result<bool> {
+    use meta_protocol::{
+        root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
+        watch::{watermark_key, WatchWatermark},
+    };
+    let key = watermark_key(g, SECURITY_SOURCE_PUBLICATION_SCOPE).map_err(err)?;
+    let raw = need(view, Family::State, &key)?;
+    let watermark = WatchWatermark::decode(&raw).map_err(err)?;
+    watermark.require_applied(applied).map_err(err)?;
+    let expected = match watermark.newest {
+        None => CoordinatorInvalidationMark::Empty,
+        Some(position) => CoordinatorInvalidationMark::Position(position),
+    };
+    batch
+        .compare(Family::State, &key, Some(&raw))
+        .map_err(err)?;
+    Ok(auth.invalidation_qualified && auth.invalidation_mark == Some(expected))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stage_bulk(
     view: &ReadView<'_>,
@@ -1093,13 +1148,19 @@ pub(crate) fn require_bulk_renewal_policy(
 struct ExpiryChange {
     old: Option<(Vec<u8>, Vec<u8>)>,
     new: Option<(Vec<u8>, Vec<u8>)>,
+    old_reserved: u64,
+    new_reserved: u64,
 }
 impl ExpiryChange {
     fn old_bytes(&self) -> io::Result<u64> {
-        self.old.as_ref().map_or(Ok(0), |(k, v)| byte_count(k, v))
+        self.old
+            .as_ref()
+            .map_or(Ok(self.old_reserved), |(k, v)| byte_count(k, v))
     }
     fn new_bytes(&self) -> io::Result<u64> {
-        self.new.as_ref().map_or(Ok(0), |(k, v)| byte_count(k, v))
+        self.new
+            .as_ref()
+            .map_or(Ok(self.new_reserved), |(k, v)| byte_count(k, v))
     }
     fn stage(self, batch: &mut AtomicBatch) -> io::Result<()> {
         if let Some((key, _)) = &self.old {
@@ -1126,6 +1187,7 @@ fn prepare_expiry(
     batch: &mut AtomicBatch,
 ) -> io::Result<ExpiryChange> {
     let mut compared = None;
+    let mut old_reserved = 0;
     let old = if let Some((a, ar)) = old_anchor {
         let (p, pr) = old_protection
             .ok_or_else(|| err("old original anchor lacks durable window protection"))?;
@@ -1134,7 +1196,9 @@ fn prepare_expiry(
         let value = view.read(Family::Auxiliary, &key).map_err(err)?;
         match (&expected, &value) {
             (Some(index), Some(raw)) if index.encode().map_err(err)? == *raw => (),
-            (None, None) => (),
+            (None, None) => {
+                old_reserved = ExecutionExpiryIndex::reserved_bytes(g, a, p).map_err(err)?;
+            }
             _ => {
                 return Err(err(
                     "original execution expiry index/primary/protection mismatch",
@@ -1166,7 +1230,13 @@ fn prepare_expiry(
             batch.compare(Family::Auxiliary, key, None).map_err(err)?;
         }
     }
-    Ok(ExpiryChange { old, new })
+    Ok(ExpiryChange {
+        old,
+        new,
+        old_reserved,
+        new_reserved: ExecutionExpiryIndex::reserved_bytes(g, next, next_protection)
+            .map_err(err)?,
+    })
 }
 
 /// The single ApplyCore owner and outer progress CAS already pin this roster
@@ -1608,7 +1678,7 @@ pub fn retirement_ready(
     if anchor.retired
         || anchor.anchor.acquired_at > observed
         || anchor.anchor.expires_at <= observed
-        || (anchor.coordinator_work_token.is_some() && !anchor.coordinator_work_exited)
+        || anchor.coordinator_work_pending()
     {
         return Ok(false);
     }

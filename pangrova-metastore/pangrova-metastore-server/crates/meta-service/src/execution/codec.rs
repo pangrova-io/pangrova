@@ -10,8 +10,8 @@ use crate::{
 use meta_protocol::{
     command::{AnchorReceipt, MetaScopeRoute},
     execution::owner::{
-        ExecutionAction, ExecutionOwnerIntent, ExecutionOwnerOutcome, ExecutionOwnerReceipt,
-        ExecutionOwnerRejection, ExpectedExecution,
+        CoordinatorWork, ExecutionAction, ExecutionOwnerIntent, ExecutionOwnerOutcome,
+        ExecutionOwnerReceipt, ExecutionOwnerRejection, ExpectedExecution,
     },
     rpc as wire,
 };
@@ -50,6 +50,14 @@ pub(super) fn mutation(
                 None => ExecutionAction::AcquireFresh { lease_millis },
             }
         }
+        A::ReserveCoordinatorWork(v) => ExecutionAction::ReserveCoordinatorWork {
+            old: old(v.expected)?,
+            domain_id: v.domain_id,
+        },
+        A::ExitCoordinatorWork(v) => ExecutionAction::ExitCoordinatorWork {
+            old: old(v.expected)?,
+            domain_id: v.domain_id,
+        },
         A::RetireOwner(v) => ExecutionAction::Retire {
             old: old(v.expected)?,
         },
@@ -86,6 +94,15 @@ pub(super) fn mutation(
     }
     Ok((r, intent, digest))
 }
+pub(super) fn coordinator_work(work: CoordinatorWork) -> wire::ExecutionCoordinatorWork {
+    wire::ExecutionCoordinatorWork {
+        token: Some(work.token),
+        domain_id: work.domain_id,
+        incarnation_id: work.incarnation_id,
+        exited: Some(work.exited),
+    }
+}
+
 pub(super) fn anchor(a: AnchorReceipt) -> wire::CurrentExecutionAnchor {
     wire::CurrentExecutionAnchor {
         execution_id: a.execution_id,
@@ -117,7 +134,9 @@ pub(super) fn receipt(
             anchor_version,
             recovery_drain_state,
             retired,
+            coordinator_work: work,
         } => Outcome::Anchor(wire::PersistedExecutionOwnership {
+            coordinator_work: work.map(coordinator_work),
             anchor: Some(anchor(a)),
             version: Some(anchor_version),
             recovery_drain_state: Some(recovery_drain_state.into()),
@@ -289,6 +308,12 @@ mod bulk_wire_tests {
             owner,
             outcome: ExecutionOwnerOutcome::Anchor {
                 anchor: anchors[0].clone(),
+                coordinator_work: Some(CoordinatorWork {
+                    token: anchors[0].fencing_token,
+                    domain_id: "12345678-1234-4234-9234-123456789abc".into(),
+                    incarnation_id: anchors[0].owner_incarnation.clone(),
+                    exited: true,
+                }),
                 anchor_version: i64::MAX,
                 recovery_drain_state: 2,
                 retired: false,

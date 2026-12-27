@@ -225,6 +225,32 @@ enrollment revision and Ready lease. A different process cannot supply
 its own address for that receipt. A changed SQL statement or session
 scope conflicts with the original request.
 
+In Meta mode, a local statement such as `SET` uses the Meta execution
+anchor for its one-time reservation. For both ordinary SQL and session
+SQL, waiting for a bulk takeover consumes the original admission window.
+A longer execution lease cannot extend that window. The Coordinator records physical exit
+only after local work and result resources have drained. A terminal event
+alone cannot release a live reservation. Lease expiry alone cannot confirm
+physical exit. If one reservation or exit has an unknown outcome, the
+Coordinator continues renewing its other live queries. It reconciles the
+original operation before attempting cleanup. At an unchanged grant version,
+an expired lease and a missing receipt still require an acknowledged
+membership heartbeat covering the original deadline. Keep membership
+renewals running during drain. A failed terminal publication allows
+drained work to record its exit, but the tenant slot remains charged
+until the terminal event and retirement are confirmed. A process that
+dies before confirming exit leaves the slot occupied.
+
+If cancellation wins while the reservation is in flight, the Coordinator
+does not start the local operation when the reply arrives. If work has
+already started, cleanup waits for the operation to finish, including a
+failure during asynchronous execution.
+
+New admissions and retained submissions require Ready. After a confirmed
+transition to Draining, the same enrolled Coordinator may finish an accepted
+query's terminal event while its hard lease and original grant remain live.
+An unconfirmed drain or a lost enrollment prevents new provider I/O.
+
 Cleanup uses the exact terminal event and the original grant. Local
 cancellation before RPC dispatch leaves the reservation available for the
 next cleanup attempt. After dispatch, cleanup can only confirm the

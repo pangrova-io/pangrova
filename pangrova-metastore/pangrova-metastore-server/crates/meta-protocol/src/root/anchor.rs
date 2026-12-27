@@ -255,9 +255,7 @@ pub fn plan(
             recovery_drain_state: 0,
             retired: false,
             query_tenant: None,
-            coordinator_work_token: None,
-            coordinator_work_identity: None,
-            coordinator_work_exited: false,
+            coordinator_work: None,
             quality_parent: None,
         },
         (RootRecoveryAnchorAction::Renew { expected_token }, Some(old), Some(index)) => {
@@ -274,7 +272,7 @@ pub fn plan(
                 || old.anchor.expires_at <= observed
                 || old.anchor.acquired_at > observed
                 || old.recovery_drain_state != 0
-                || old.coordinator_work_token.is_some()
+                || old.coordinator_work.is_some()
                 || old.quality_parent.is_some()
             {
                 return Ok(None);
@@ -322,9 +320,7 @@ pub fn root_anchor_capacity(generation: u64) -> Result<(u64, u64), CodecError> {
         recovery_drain_state: 0,
         retired: false,
         query_tenant: None,
-        coordinator_work_token: None,
-        coordinator_work_identity: None,
-        coordinator_work_exited: false,
+        coordinator_work: None,
         quality_parent: None,
     };
     let bytes = key

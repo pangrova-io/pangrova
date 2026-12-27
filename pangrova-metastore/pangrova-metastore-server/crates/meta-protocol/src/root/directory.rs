@@ -2,10 +2,11 @@
 //! No physical provider I/O, network redirect trust or second write authority.
 //! Proof objects below must be constructed by actual authenticated quorum/
 //! storage verifiers before proposing the corresponding directory command.
+use crate::command::canonical_uuid;
 use crate::command::{framed, opaque, read_frame, read_text, text, InstantValue, MetaScopeRoute};
 use crate::state::GroupPlacementIdentity;
 use crate::storage::{decode, encode, CodecError, Cursor, Kind, PersistedLogId};
-use crate::worker::{canonical_uuid, WorkerIdentity};
+use crate::worker::WorkerIdentity;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;

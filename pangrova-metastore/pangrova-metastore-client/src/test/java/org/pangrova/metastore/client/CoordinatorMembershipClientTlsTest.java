@@ -45,6 +45,20 @@ import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
 import org.pangrova.protocol.meta.v1.CoordinatorRegistration;
 import org.pangrova.protocol.meta.v1.CoordinatorRegister;
 import org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment;
+import org.pangrova.protocol.meta.v1.CurrentAnchorUnavailable;
+import org.pangrova.protocol.meta.v1.CurrentExecutionAnchor;
+import org.pangrova.protocol.meta.v1.ExecutionCoordinatorWork;
+import org.pangrova.protocol.meta.v1.ExecutionCoordinatorWorkAction;
+import org.pangrova.protocol.meta.v1.ExecutionExpectedOwner;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerMissing;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationReceipt;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationResponse;
+import org.pangrova.protocol.meta.v1.ExecutionRenewOwned;
+import org.pangrova.protocol.meta.v1.ExecutionRenewedOwned;
+import org.pangrova.protocol.meta.v1.PersistedExecutionOwnership;
+import org.pangrova.protocol.meta.v1.ResolveExecutionOwnerRequest;
+import org.pangrova.protocol.meta.v1.ResolveExecutionOwnerResponse;
 import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.ReadCoordinatorEnrollmentRequest;
 import org.pangrova.protocol.meta.v1.ReadCoordinatorEnrollmentResponse;
@@ -61,6 +75,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -140,6 +155,263 @@ final class CoordinatorMembershipClientTlsTest {
             assertThrows(IllegalStateException.class,
                     () -> session.requireExistingExecutionOwner(execution, expected, workflow()));
         }
+    }
+
+    @Test
+    void lostRenewalNeedsACommittedClockAndAnOrderedMissingReceipt() throws Exception {
+        try (var fixture = new Fixture()) {
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            var registered = session.register(Optional.empty(), deadline());
+            var client = fixture.client.executionOwner(EXECUTION_ROUTE, registered.getFence(), 1);
+            session.beginDrain(deadline());
+            var service = fixture.execution;
+            service.owner = service.pendingExit();
+            var exit = client.begin(exitAction(service.owner), deadline());
+            assertThrows(StatusRuntimeException.class, exit::submit);
+            assertThrows(IllegalStateException.class, () -> exit.reconcileRenewal(deadline(), Optional.of(session)));
+            var cutoff = Instant.now().truncatedTo(ChronoUnit.MILLIS).plusSeconds(1).plusNanos(500_000);
+            var lost = client.begin(renewalAction("lost-renewal"), cutoff);
+            assertEquals(Status.Code.CANCELLED, assertThrows(StatusRuntimeException.class, lost::submit)
+                    .getStatus().getCode());
+            assertEquals(lost.original(), service.lostRenewal);
+            assertTrue(lost.unresolved());
+
+            long wait = Duration.between(Instant.now(), cutoff.plusMillis(2)).toNanos();
+            var timer = CompletableFuture.delayedExecutor(Math.max(0, wait), TimeUnit.NANOSECONDS);
+            CompletableFuture.runAsync(() -> {}, timer).get(5, TimeUnit.SECONDS);
+            assertFalse(lost.reconcileRenewal(deadline(), Optional.of(session)));
+            fixture.service.renewedAt = cutoff.plusNanos(1_000);
+            service.missingCut = log(session.renew(deadline()).getAppliedRevision());
+            assertFalse(lost.reconcileRenewal(deadline(), Optional.of(session)));
+
+            fixture.service.renewedAt = null;
+            long revision = session.renew(deadline()).getAppliedRevision();
+            assertFalse(lost.reconcileRenewal(deadline(), Optional.of(session)));
+            service.missingCut = log(revision);
+            assertFalse(lost.reconcileRenewal(deadline(), Optional.empty()));
+            service.renewalObserved = cutoff.minusNanos(1_000);
+            assertFalse(lost.reconcileRenewal(deadline(), Optional.of(session)));
+            service.renewalObserved = null;
+            service.renewalResult = ResolveExecutionOwnerResponse.newBuilder().setUnavailable(
+                    CurrentAnchorUnavailable.newBuilder().setReason(CurrentAnchorUnavailable.Reason.NO_QUORUM)).build();
+            assertFalse(lost.reconcileRenewal(deadline(), Optional.of(session)));
+            var fresh = client.begin(renewalAction("new-renewal"), deadline());
+            assertThrows(IllegalStateException.class, fresh::submit);
+            service.renewalResult = null;
+            assertTrue(lost.reconcileRenewal(deadline(), Optional.of(session)));
+            assertFalse(lost.unresolved());
+            assertThrows(IllegalStateException.class, lost::submit);
+            assertThrows(IllegalStateException.class, () -> lost.resolve(deadline()));
+            assertTrue(exit.unresolved());
+            assertEquals(1, service.exitCalls);
+            assertEquals(1, service.renewalCalls);
+            assertEquals(0, service.reads);
+            assertTrue(fresh.submit().getReceipt().hasRenewedOwned());
+            assertEquals(2, service.renewalCalls);
+        }
+    }
+
+    @Test
+    void renewalReconciliationAcceptsExactHistoricalReceiptOnly() throws Exception {
+        try (var fixture = new Fixture()) {
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            var registered = session.register(Optional.empty(), deadline());
+            var client = fixture.client.executionOwner(EXECUTION_ROUTE, registered.getFence(), 1);
+            session.beginDrain(deadline());
+            var service = fixture.execution;
+            var lost = client.begin(renewalAction("lost-renewal"), deadline());
+            assertThrows(StatusRuntimeException.class, lost::submit);
+            var acquired = service.anchor.acquiredAt();
+            var expired = service.pendingExit().getAnchor().toBuilder().setExpiresAt(at(acquired.plusMillis(500)));
+            var receipt = service.renewalReceipt(service.lostRenewal).toBuilder()
+                    .setRenewedOwned(ExecutionRenewedOwned.newBuilder().addAnchors(expired)).build();
+            service.renewalResult = ResolveExecutionOwnerResponse.newBuilder().setReceipt(receipt.toBuilder()
+                    .setOperationId(ByteString.copyFromUtf8("wrong"))).build();
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> lost.reconcileRenewal(deadline(), Optional.of(session))).getStatus().getCode());
+            assertTrue(lost.unresolved());
+            service.renewalResult = ResolveExecutionOwnerResponse.newBuilder().setReceipt(receipt).build();
+            assertTrue(lost.reconcileRenewal(deadline(), Optional.empty()));
+            assertFalse(lost.unresolved());
+            assertThrows(IllegalStateException.class, () -> lost.reconcileRenewal(deadline(), Optional.of(session)));
+            assertEquals(1, service.renewalCalls);
+            assertEquals(0, service.reads);
+        }
+    }
+
+    private static ExecutionOwnerMutationRequest renewalAction(String id) {
+        return ExecutionOwnerMutationRequest.newBuilder().setOperationId(ByteString.copyFromUtf8(id))
+                .setRenewOwned(ExecutionRenewOwned.newBuilder().setLeaseMillis(500)).build();
+    }
+
+    @Test
+    void expiredExitNeedsALaterMembershipRenewalAndTwoOrderedProofs() throws Exception {
+        try (var fixture = new Fixture()) {
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            var registered = session.register(Optional.empty(), deadline());
+            var client = fixture.client.executionOwner(EXECUTION_ROUTE, registered.getFence(), 1);
+            session.markReady(session.readCatalogBaseline(
+                    new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536), deadline()), deadline());
+            session.beginDrain(deadline());
+            var service = fixture.execution;
+            var pending = service.pendingExit();
+            service.owner = pending;
+            var action = exitAction(pending);
+            var cutoff = Instant.now().truncatedTo(ChronoUnit.MILLIS).plusSeconds(1).plusNanos(500_000);
+            var original = client.begin(action, cutoff);
+            assertEquals(Status.Code.UNAVAILABLE,
+                    assertThrows(StatusRuntimeException.class, original::submit).getStatus().getCode());
+            assertEquals(original.original(), service.lostWork);
+            assertTrue(original.unresolved());
+            // Pass the actual original deadline. Neither wall time alone nor a missing response closes the CAS.
+            long wait = Duration.between(Instant.now(), cutoff.plusMillis(2)).toNanos();
+            var timer = CompletableFuture.delayedExecutor(Math.max(0, wait), TimeUnit.NANOSECONDS);
+            CompletableFuture.runAsync(() -> {}, timer).get(5, TimeUnit.SECONDS);
+            assertFalse(original.reconcileCoordinatorWork(deadline(), Optional.empty()));
+            assertFalse(original.reconcileCoordinatorWork(deadline(), Optional.of(session)));
+
+            // This expiry appears late enough only before flooring the replicated clock to milliseconds.
+            fixture.service.renewedAt = cutoff.plusNanos(1_000);
+            var tooEarly = session.renew(deadline());
+            service.missingCut = log(tooEarly.getAppliedRevision());
+            service.ownerCut = service.missingCut;
+            assertFalse(original.reconcileCoordinatorWork(deadline(), Optional.of(session)));
+
+            fixture.service.renewedAt = null;
+            var renewed = session.renew(deadline());
+            assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING, renewed.getLifecycle());
+            long revision = renewed.getAppliedRevision();
+            service.ownerCut = log(revision);
+            assertFalse(original.reconcileCoordinatorWork(deadline(), Optional.of(session)));
+            service.missingCut = log(revision);
+            service.ownerCut = log(revision - 1);
+            assertFalse(original.reconcileCoordinatorWork(deadline(), Optional.of(session)));
+            service.ownerCut = log(revision).toBuilder().setNodeId(2).build();
+            assertFalse(original.reconcileCoordinatorWork(deadline(), Optional.of(session)));
+            service.ownerCut = log(revision);
+            assertFalse(original.reconcileCoordinatorWork(deadline(), Optional.empty()));
+            for (var changed : incompatibleExitRows(pending)) {
+                service.owner = changed;
+                assertFalse(original.reconcileCoordinatorWork(deadline(), Optional.of(session)));
+                assertTrue(original.unresolved());
+            }
+
+            service.owner = pending;
+            var next = client.begin(action.toBuilder().setOperationId(ByteString.copyFromUtf8("new-exit")).build(),
+                    deadline());
+            assertThrows(IllegalStateException.class, next::submit);
+            assertTrue(original.reconcileCoordinatorWork(deadline(), Optional.of(session)));
+            assertFalse(original.unresolved());
+            assertThrows(IllegalStateException.class, original::submit);
+            assertThrows(IllegalStateException.class, () -> original.resolve(deadline()));
+            assertEquals(1, service.exitCalls);
+            assertEquals(pending, client.read(pending.getAnchor().getExecutionId(), deadline()).getObservation()
+                    .getOwner());
+            assertTrue(next.submit().getReceipt().getAnchor().getCoordinatorWork().getExited());
+            assertEquals(2, service.exitCalls);
+        }
+    }
+
+    @Test
+    void expiredReservationNeedsAnUnmarkedGrantAndACoveringHeartbeat() throws Exception {
+        try (var fixture = new Fixture()) {
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            var registered = session.register(Optional.empty(), deadline());
+            var client = fixture.client.executionOwner(EXECUTION_ROUTE, registered.getFence(), 1);
+            session.markReady(session.readCatalogBaseline(
+                    new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536), deadline()), deadline());
+            var service = fixture.execution;
+            var reserved = service.pendingExit();
+            var unmarked = reserved.toBuilder().clearCoordinatorWork().build();
+            service.owner = unmarked;
+            var exit = exitAction(reserved);
+            var action = exit.toBuilder().setOperationId(ByteString.copyFromUtf8("lost-reservation"))
+                    .setReserveCoordinatorWork(exit.getExitCoordinatorWork()).build();
+            var cutoff = Instant.now().plusSeconds(1).truncatedTo(ChronoUnit.MILLIS);
+            var original = client.begin(action, cutoff);
+            assertEquals(Status.Code.UNAVAILABLE,
+                    assertThrows(StatusRuntimeException.class, original::submit).getStatus().getCode());
+            var timer = CompletableFuture.delayedExecutor(Math.max(0, Duration.between(Instant.now(), cutoff).toNanos()),
+                    TimeUnit.NANOSECONDS);
+            CompletableFuture.runAsync(() -> {}, timer).get(5, TimeUnit.SECONDS);
+            service.ownerCut = log(32);
+            service.missingCut = service.ownerCut;
+            assertFalse(original.reconcileCoordinatorWork(deadline(), Optional.of(session)));
+            fixture.service.renewedAt = cutoff;
+            session.renew(deadline());
+            service.owner = reserved;
+            assertFalse(original.reconcileCoordinatorWork(deadline(), Optional.of(session)));
+            service.owner = unmarked;
+            assertTrue(original.reconcileCoordinatorWork(deadline(), Optional.of(session)));
+            assertFalse(original.unresolved());
+            assertThrows(IllegalStateException.class, original::submit);
+            assertEquals(1, service.reserveCalls);
+            assertEquals(0, service.exitCalls);
+        }
+    }
+
+    @Test
+    void workClockRequiresTheSameChannelClusterGroupAndProcessFence() throws Exception {
+        try (var fixture = new Fixture(); var selected = new MetaClientChannel(fixture.config)) {
+            var membership = new CoordinatorMembershipClient(selected.channel(), ROUTE, ID, selected.localLeafSha256());
+            var session = new CoordinatorMembershipSession(membership, REGISTRATION, LEASE);
+            var fence = session.register(Optional.empty(), deadline()).getFence();
+            var local = new ExecutionOwnerClient(selected.channel(), EXECUTION_ROUTE, fence, 1);
+            assertFalse(session.provesWorkDeadline(local, Instant.EPOCH, -1L));
+            var draining = session.beginDrain(deadline());
+            var group = new MetaRoute(ROUTE.clusterIncarnation(), new byte[]{3}, EXECUTION_ROUTE.scopeId(), 1, 1, 1);
+            var cluster = new MetaRoute(new byte[]{3}, ROUTE.groupId(), EXECUTION_ROUTE.scopeId(), 1, 1, 1);
+            var stale = fence.toBuilder().setToken(fence.getToken() + 1).build();
+            for (var other : java.util.List.of(fixture.client.executionOwner(EXECUTION_ROUTE, fence, 1),
+                    new ExecutionOwnerClient(selected.channel(), group, fence, 1),
+                    new ExecutionOwnerClient(selected.channel(), cluster, fence, 1),
+                    new ExecutionOwnerClient(selected.channel(), EXECUTION_ROUTE, stale, 1))) {
+                assertFalse(session.provesWorkDeadline(other, Instant.EPOCH, -1L));
+            }
+            assertFalse(session.provesWorkDeadline(local, Instant.EPOCH, draining.getAppliedRevision() - 1));
+            assertTrue(session.provesWorkDeadline(local, Instant.EPOCH, -1L));
+            session.retire(deadline());
+            assertFalse(session.provesWorkDeadline(local, Instant.EPOCH, -1L));
+        }
+    }
+
+    @Test
+    void renewalCannotProveALeaseStartingAfterTheOriginalDeadline() throws Exception {
+        try (var fixture = new Fixture()) {
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            session.register(Optional.empty(), deadline());
+            fixture.service.renewedAt = Instant.now().plusSeconds(90);
+            assertThrows(IllegalStateException.class, () -> session.renew(deadline()));
+            assertTrue(session.hasUnresolvedOperation());
+            assertFalse(session.registeredLeaseLive());
+        }
+    }
+
+    private static ExecutionOwnerMutationRequest exitAction(PersistedExecutionOwnership row) {
+        var grant = row.getAnchor();
+        var expected = ExecutionExpectedOwner.newBuilder().setOwnerId(grant.getOwnerId())
+                .setOwnerIncarnation(grant.getOwnerIncarnation()).setFencingToken(grant.getFencingToken())
+                .setVersion(row.getVersion());
+        return ExecutionOwnerMutationRequest.newBuilder().setExecutionId(grant.getExecutionId())
+                .setOperationId(ByteString.copyFromUtf8("lost-exit")).setExitCoordinatorWork(
+                        ExecutionCoordinatorWorkAction.newBuilder().setExpected(expected)
+                                .setDomainId(row.getCoordinatorWork().getDomainId())).build();
+    }
+
+    private static java.util.List<PersistedExecutionOwnership> incompatibleExitRows(PersistedExecutionOwnership row) {
+        var grant = row.getAnchor();
+        var work = row.getCoordinatorWork();
+        return java.util.List.of(row.toBuilder().setVersion(row.getVersion() - 1).build(),
+                row.toBuilder().setAnchor(grant.toBuilder().setExpiresAt(at(deadline().truncatedTo(ChronoUnit.MICROS))))
+                        .build(),
+                row.toBuilder().clearCoordinatorWork().build(),
+                row.toBuilder().setCoordinatorWork(work.toBuilder().setExited(true)).build(),
+                row.toBuilder().setCoordinatorWork(work.toBuilder()
+                        .setDomainId("12345678-1234-4234-9234-123456789abd")).build(),
+                row.toBuilder().setAnchor(grant.toBuilder().setFencingToken(10))
+                        .setCoordinatorWork(work.toBuilder().setToken(10)).build(),
+                row.toBuilder().setAnchor(grant.toBuilder().setOwnerIncarnation("other"))
+                        .setCoordinatorWork(work.toBuilder().setIncarnationId("other")).build());
     }
 
     private static MetaCallDeadline workflow() {
@@ -916,6 +1188,7 @@ final class CoordinatorMembershipClientTlsTest {
         volatile Context.CancellableContext cancelAfterRecord;
         volatile AnchorInstant markReadyDeadline;
         volatile AnchorInstant renewDeadline;
+        volatile Instant renewedAt;
         final java.util.Map<ByteString, CoordinatorMembershipMutationRequest> mutationsById = new java.util.HashMap<>();
         final java.util.Map<ByteString, CoordinatorMembershipReceipt> receiptsById = new java.util.HashMap<>();
         CoordinatorMembershipMutationRequest originalMutation;
@@ -988,8 +1261,9 @@ final class CoordinatorMembershipClientTlsTest {
                 case MARK_READY, COMMIT_INVALIDATION -> CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY;
                 default -> throw new IllegalArgumentException("unexpected test action");
             };
+            Instant applied = request.hasRenew() && renewedAt != null ? renewedAt : Instant.now();
             AnchorInstant expiry = previous == null || request.hasRenew()
-                    ? at(Instant.now().plusSeconds(60).truncatedTo(ChronoUnit.MICROS)) : previous.getExpiresAt();
+                    ? at(applied.plus(LEASE).truncatedTo(ChronoUnit.MICROS)) : previous.getExpiresAt();
             current = CoordinatorMembershipReceipt.newBuilder().setOperationId(request.getOperationId())
                     .setIntentSha256(request.getIntentSha256()).setOriginalDeadline(request.getAbsoluteDeadline())
                     .setAppliedRevision(12 + mutations).setFence(fence).setLifecycle(life)
@@ -1185,13 +1459,106 @@ final class CoordinatorMembershipClientTlsTest {
         }
     }
 
-    /** Exact selected read-only transport fixture, not a source admission implementation. */
+    /** Selected mTLS transport for exact ownership observations and interrupted local exits. */
     private static final class ExecutionProofService extends
             org.pangrova.protocol.meta.v1.ExecutionOwnerServiceGrpc.ExecutionOwnerServiceImplBase {
         final ByteString leaf;
         final org.pangrova.execution.api.ownership.ExecutionAnchor anchor;
         volatile int mode;
         volatile int reads;
+
+        volatile ExecutionOwnerMutationRequest lostWork;
+        volatile PersistedExecutionOwnership owner;
+        volatile RaftLogId missingCut = log(15);
+        volatile RaftLogId ownerCut = log(15);
+        volatile int exitCalls;
+        volatile int reserveCalls;
+        volatile int renewalCalls;
+        volatile ExecutionOwnerMutationRequest lostRenewal;
+        volatile ResolveExecutionOwnerResponse renewalResult;
+        volatile Instant renewalObserved;
+
+        ExecutionOwnerMutationReceipt renewalReceipt(ExecutionOwnerMutationRequest request) {
+            return ExecutionOwnerMutationReceipt.newBuilder().setOperationId(request.getOperationId())
+                    .setIntentSha256(request.getIntentSha256()).setOriginalDeadline(request.getAbsoluteDeadline())
+                    .setOwner(request.getOwner()).setAppliedRevision(missingCut.getIndex() + 1)
+                    .setRenewedOwned(ExecutionRenewedOwned.getDefaultInstance()).build();
+        }
+
+        PersistedExecutionOwnership pendingExit() {
+            var grant = CurrentExecutionAnchor.newBuilder().setExecutionId(anchor.executionId())
+                    .setOwnerId(anchor.ownerId()).setOwnerIncarnation(anchor.ownerIncarnation())
+                    .setFencingToken(anchor.fencingToken()).setAcquiredAt(at(anchor.acquiredAt()))
+                    .setExpiresAt(at(anchor.acquiredAt().plusSeconds(1)));
+            var pending = ExecutionCoordinatorWork.newBuilder().setToken(anchor.fencingToken())
+                    .setDomainId("12345678-1234-4234-9234-123456789abc")
+                    .setIncarnationId(anchor.ownerIncarnation()).setExited(false);
+            return PersistedExecutionOwnership.newBuilder().setAnchor(grant).setVersion(4)
+                    .setRecoveryDrainState(0).setRetired(false).setCoordinatorWork(pending).build();
+        }
+
+        @Override public void mutateExecutionOwner(ExecutionOwnerMutationRequest request,
+                StreamObserver<ExecutionOwnerMutationResponse> out) {
+            if (!leaf.equals(TLS_LEAF.get())) throw Status.PERMISSION_DENIED.asRuntimeException();
+            assertEquals(MetaWireCodec.encodeRoute(EXECUTION_ROUTE), request.getRoute());
+            if (request.hasRenewOwned()) {
+                assertEquals(ExecutionOwnerIntentCodec.digest(request), request.getIntentSha256());
+                renewalCalls++;
+                if (lostRenewal == null) {
+                    lostRenewal = request;
+                    out.onError(Status.CANCELLED.asRuntimeException());
+                } else {
+                    assertEquals(ByteString.copyFromUtf8("new-renewal"), request.getOperationId());
+                    out.onNext(ExecutionOwnerMutationResponse.newBuilder().setReceipt(renewalReceipt(request)).build());
+                    out.onCompleted();
+                }
+                return;
+            }
+            if (request.hasReserveCoordinatorWork()) {
+                assertEquals(exitAction(pendingExit()).getExitCoordinatorWork(), request.getReserveCoordinatorWork());
+                assertEquals(ExecutionOwnerIntentCodec.digest(request), request.getIntentSha256());
+                reserveCalls++;
+                lostWork = request;
+                out.onError(Status.UNAVAILABLE.asRuntimeException());
+                return;
+            }
+            assertEquals(exitAction(owner).getExitCoordinatorWork(), request.getExitCoordinatorWork());
+            assertEquals(ExecutionOwnerIntentCodec.digest(request), request.getIntentSha256());
+            exitCalls++;
+            if (lostWork == null) {
+                lostWork = request;
+                out.onError(Status.UNAVAILABLE.asRuntimeException());
+                return;
+            }
+            assertEquals(ByteString.copyFromUtf8("new-exit"), request.getOperationId());
+            owner = owner.toBuilder().setCoordinatorWork(owner.getCoordinatorWork().toBuilder().setExited(true))
+                    .setVersion(owner.getVersion() + 1).build();
+            ownerCut = log(ownerCut.getIndex() + 1);
+            var receipt = ExecutionOwnerMutationReceipt.newBuilder().setOperationId(request.getOperationId())
+                    .setIntentSha256(request.getIntentSha256()).setOriginalDeadline(request.getAbsoluteDeadline())
+                    .setAppliedRevision(ownerCut.getIndex()).setOwner(request.getOwner()).setAnchor(owner);
+            out.onNext(ExecutionOwnerMutationResponse.newBuilder().setReceipt(receipt).build());
+            out.onCompleted();
+        }
+
+        @Override public void resolveExecutionOwner(ResolveExecutionOwnerRequest request,
+                StreamObserver<ResolveExecutionOwnerResponse> out) {
+            if (!leaf.equals(TLS_LEAF.get())) throw Status.PERMISSION_DENIED.asRuntimeException();
+            boolean renewal = request.getOriginal().hasRenewOwned();
+            var lost = renewal ? lostRenewal : lostWork;
+            assertEquals(lost, request.getOriginal());
+            if (renewal && renewalResult != null) {
+                out.onNext(renewalResult);
+                out.onCompleted();
+                return;
+            }
+            var observed = renewal && renewalObserved != null ? renewalObserved : Instant.now();
+            var missing = ExecutionOwnerMissing.newBuilder().setOperationId(lost.getOperationId())
+                    .setIntentSha256(lost.getIntentSha256()).setApplied(missingCut)
+                    .setObservedAt(at(observed.truncatedTo(ChronoUnit.MICROS)));
+            out.onNext(ResolveExecutionOwnerResponse.newBuilder().setMissing(missing).build());
+            out.onCompleted();
+        }
 
         ExecutionProofService(ByteString leaf) {
             this.leaf = leaf;
@@ -1207,7 +1574,12 @@ final class CoordinatorMembershipClientTlsTest {
             assertEquals(anchor.executionId(), request.getExecutionId());
             reads++;
             var response = org.pangrova.protocol.meta.v1.ReadExecutionOwnershipResponse.newBuilder();
-            if (mode == 1) {
+            if (owner != null) {
+                response.setObservation(org.pangrova.protocol.meta.v1.ExecutionOwnershipObservation.newBuilder()
+                        .setRoute(request.getRoute()).setExecutionId(request.getExecutionId()).setApplied(ownerCut)
+                        .setObservedAt(at(Instant.now().truncatedTo(ChronoUnit.MICROS))).setRetirementReady(false)
+                        .setOwner(owner));
+            } else if (mode == 1) {
                 response.setUnavailable(org.pangrova.protocol.meta.v1.CurrentAnchorUnavailable.newBuilder()
                         .setReason(org.pangrova.protocol.meta.v1.CurrentAnchorUnavailable.Reason.NO_QUORUM));
             } else {

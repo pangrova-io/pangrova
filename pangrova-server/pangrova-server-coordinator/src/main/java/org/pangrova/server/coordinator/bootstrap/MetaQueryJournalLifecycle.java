@@ -21,8 +21,10 @@ import org.pangrova.query.lifecycle.QueryJournalLifecyclePort;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.lifecycle.QueryTerminalCleanup;
 
+import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -30,15 +32,19 @@ import java.util.function.Predicate;
 /** Authenticated HTTP and session queries publish their initial and terminal facts to the same authority. */
 final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
     record Authority(MetaQueryJournalPublisher publisher,
-            Function<String, Optional<ExecutionAnchor>> currentGrant, AuthenticationManager authentication) {
+            Function<String, Optional<ExecutionAnchor>> currentGrant, AuthenticationManager authentication,
+            BiPredicate<ExecutionAnchor, Instant> reserveCoordinatorStatement,
+            Consumer<ExecutionAnchor> recordCoordinatorExit) {
         Authority {
+            Objects.requireNonNull(reserveCoordinatorStatement, "reserveCoordinatorStatement");
+            Objects.requireNonNull(recordCoordinatorExit, "recordCoordinatorExit");
             Objects.requireNonNull(publisher, "publisher");
             Objects.requireNonNull(authentication, "authentication");
             Objects.requireNonNull(currentGrant, "currentGrant");
         }
 
         MetaQueryJournalLifecycle open(QueryJournalLifecyclePort local) {
-            return new MetaQueryJournalLifecycle(local, publisher, currentGrant, authentication);
+            return new MetaQueryJournalLifecycle(local, this);
         }
     }
 
@@ -47,13 +53,16 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
     private final AuthenticationManager authentication;
     private final MetaQueryJournalPublisher accepted;
 
-    MetaQueryJournalLifecycle(QueryJournalLifecyclePort local,
-            MetaQueryJournalPublisher accepted,
-            Function<String, Optional<ExecutionAnchor>> currentGrant, AuthenticationManager authentication) {
-        this.currentGrant = Objects.requireNonNull(currentGrant, "currentGrant");
+    private final BiPredicate<ExecutionAnchor, Instant> reserveStatement;
+    private final Consumer<ExecutionAnchor> recordExit;
+
+    private MetaQueryJournalLifecycle(QueryJournalLifecyclePort local, Authority authority) {
+        this.currentGrant = authority.currentGrant();
         this.local = Objects.requireNonNull(local, "local");
-        this.authentication = Objects.requireNonNull(authentication, "authentication");
-        this.accepted = Objects.requireNonNull(accepted, "accepted");
+        this.authentication = authority.authentication();
+        this.accepted = authority.publisher();
+        this.reserveStatement = authority.reserveCoordinatorStatement();
+        this.recordExit = authority.recordCoordinatorExit();
     }
 
     @Override
@@ -175,7 +184,8 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
         var event = new JournalEventContext(binding.eventId(), binding.timestampMillis(), anchor.ownerId());
         var admission = new QueryStateEvent(event, anchor.executionId(), state.getSql(), null,
                 QueryState.QUEUED.name(), state.lineageStart(), receipt);
-        state.bindJournalPublisher(admission, new JournalTerminal(binding, request));
+        state.bindJournalPublisher(admission, grant -> reserveStatement.test(grant, binding.admissionExpiry()),
+                new JournalTerminal(binding, request), recordExit);
     }
 
     /** Per-query publication state lives exactly as long as its state machine.
@@ -209,8 +219,8 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
         }
     }
 
-    @Override public boolean reserveCoordinatorStatement(ExecutionAnchor anchor) {
-        return local.reserveCoordinatorStatement(anchor);
+    @Override public boolean reserveCoordinatorStatement(QueryStateMachine state) {
+        return state.reserveJournalStatement();
     }
 
     @Override public void queued(String queryId, String sql, QuerySession session, QueryStateMachine state,

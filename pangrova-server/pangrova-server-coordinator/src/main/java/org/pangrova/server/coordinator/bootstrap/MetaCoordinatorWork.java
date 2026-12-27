@@ -1,0 +1,68 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.common.lifecycle.ProcessIncarnationStore;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.protocol.meta.v1.ExecutionCoordinatorWorkAction;
+import org.pangrova.protocol.meta.v1.ExecutionExpectedOwner;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationResponse;
+import org.pangrova.protocol.meta.v1.ExecutionOwnershipObservation;
+import org.pangrova.protocol.meta.v1.PersistedExecutionOwnership;
+
+import java.util.Objects;
+
+/** Exact local process and grant evidence shared by statement reservation and physical exit. */
+final class MetaCoordinatorWork {
+    private final ProcessIncarnationStore.Identity process;
+
+    MetaCoordinatorWork(ProcessIncarnationStore.Identity process) {
+        this.process = Objects.requireNonNull(process, "Coordinator process identity");
+    }
+
+    ExecutionCoordinatorWorkAction action(ExecutionExpectedOwner expected) {
+        if (!process.incarnationId().equals(expected.getOwnerIncarnation())) {
+            throw new IllegalStateException("Coordinator work requires this process incarnation");
+        }
+        return ExecutionCoordinatorWorkAction.newBuilder().setExpected(expected)
+                .setDomainId(process.ownershipDomainId()).build();
+    }
+
+    // Unlike ExecutionAnchor, the persisted row can have a zero-length lease after a same-tick yield.
+    boolean matches(ExecutionAnchor grant, PersistedExecutionOwnership owner) {
+        var value = owner.getAnchor();
+        return !owner.getRetired() && owner.getRecoveryDrainState() == 0
+                && grant.executionId().equals(value.getExecutionId())
+                && grant.ownerId().equals(value.getOwnerId())
+                && grant.ownerIncarnation().equals(value.getOwnerIncarnation())
+                && process.incarnationId().equals(value.getOwnerIncarnation())
+                && grant.fencingToken() == value.getFencingToken()
+                && grant.acquiredAt().getEpochSecond() == value.getAcquiredAt().getEpochSecond()
+                && grant.acquiredAt().getNano() == value.getAcquiredAt().getNano();
+    }
+
+    boolean ownsMarker(PersistedExecutionOwnership owner) {
+        var work = owner.getCoordinatorWork();
+        return owner.hasCoordinatorWork() && work.getToken() == owner.getAnchor().getFencingToken()
+                && process.ownershipDomainId().equals(work.getDomainId())
+                && process.incarnationId().equals(work.getIncarnationId());
+    }
+
+    // The SDK checks the original action, version step, process, token, domain and exit state.
+    // The store also holds the exact read cut and the two lease timestamps outside that action.
+    static void requireCommitted(ExecutionOwnerMutationResponse response, ExecutionOwnershipObservation before) {
+        var receipt = response.getReceipt();
+        var persisted = receipt.getAnchor();
+        if (!receipt.hasAnchor() || !persisted.getAnchor().equals(before.getOwner().getAnchor())
+                || Long.compareUnsigned(receipt.getAppliedRevision(), before.getApplied().getIndex()) <= 0) {
+            throw new IllegalStateException("Coordinator work receipt changed its grant or predates the command");
+        }
+    }
+
+    void requireExit(ExecutionOwnershipObservation after, ExecutionOwnerMutationResponse response) {
+        var current = after.getOwner();
+        var confirmed = response.getReceipt().getAnchor();
+        if (current.getVersion() < confirmed.getVersion() || !ownsMarker(current)
+                || !current.getCoordinatorWork().getExited()) {
+            throw new IllegalStateException("Coordinator physical exit is not confirmed on the current grant");
+        }
+    }
+}

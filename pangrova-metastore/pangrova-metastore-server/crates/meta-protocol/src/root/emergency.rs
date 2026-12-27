@@ -335,7 +335,7 @@ impl RootEmergencyIntent {
                     || a.version != expected.version
                     || index.token != expected.token
                     || index.version != expected.version
-                    || a.coordinator_work_token.is_some()
+                    || a.coordinator_work.is_some()
                     || a.quality_parent.is_some()
                     || a.recovery_drain_state != 0
                     || new_token <= expected.token
@@ -361,9 +361,7 @@ impl RootEmergencyIntent {
             recovery_drain_state: 0,
             retired: false,
             query_tenant: None,
-            coordinator_work_token: None,
-            coordinator_work_identity: None,
-            coordinator_work_exited: false,
+            coordinator_work: None,
             quality_parent: None,
         };
         a.encode(1)?;

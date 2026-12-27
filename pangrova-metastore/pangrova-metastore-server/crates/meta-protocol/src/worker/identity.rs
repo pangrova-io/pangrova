@@ -1,6 +1,6 @@
 //! Exact process identity, UUID spelling and the generation/token fence.
 use crate::codec::{CodecError, Cursor};
-use crate::command::{framed, read_text, text};
+use crate::command::{canonical_uuid, framed, read_text, text};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -8,16 +8,6 @@ pub struct WorkerIdentity {
     pub worker_id: String,
     pub admission_domain_id: String,
     pub incarnation_id: String,
-}
-pub(crate) fn canonical_uuid(s: &str) -> bool {
-    s.len() == 36
-        && s.bytes().enumerate().all(|(i, b)| {
-            if [8, 13, 18, 23].contains(&i) {
-                b == b'-'
-            } else {
-                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
-            }
-        })
 }
 pub(super) fn validate_worker_id(worker_id: &str) -> Result<(), CodecError> {
     text(worker_id)?;

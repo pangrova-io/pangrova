@@ -45,7 +45,7 @@ class DeleteTargetedPathTest {
         List<StatementCompletionEvent> events = new CopyOnWriteArrayList<>();
         StatementDispatcher dispatcher = buildDeleteDispatcher(events);
 
-        dispatcher.executeDirect(buildDelete(2), null, "q-del-1", TEST_SESSION);
+        dispatcher.tryDispatch(null, buildDelete(2), "q-del-1", TEST_SESSION).toCompletableFuture().join();
 
         assertThat(events).hasSize(1);
         assertThat(events.get(0).queryId()).isEqualTo("q-del-1");
@@ -67,7 +67,7 @@ class DeleteTargetedPathTest {
         StatementDispatcher dispatcher = buildDeleteDispatcher(events);
         DeleteStatement delete = buildDelete(42);
 
-        dispatcher.executeDirect(delete, null, "q-del-stmt", TEST_SESSION);
+        dispatcher.tryDispatch(null, delete, "q-del-stmt", TEST_SESSION).toCompletableFuture().join();
 
         assertThat(events.get(0).statement()).isSameAs(delete);
     }
@@ -77,7 +77,7 @@ class DeleteTargetedPathTest {
         List<StatementCompletionEvent> events = new CopyOnWriteArrayList<>();
         StatementDispatcher dispatcher = buildDeleteDispatcher(events);
 
-        dispatcher.executeDirect(buildDelete(1), null, "q-del-cat", TEST_SESSION);
+        dispatcher.tryDispatch(null, buildDelete(1), "q-del-cat", TEST_SESSION).toCompletableFuture().join();
 
         assertThat(events.get(0).result().category()).isEqualTo(StatementCategory.DML);
     }

@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
@@ -30,6 +31,7 @@ import org.pangrova.coordinator.scheduler.RemoteTaskDispatcher;
 import org.pangrova.scheduler.placement.TaskScheduler;
 import org.pangrova.scheduler.speculation.SpeculativeStageHandler;
 import org.pangrova.coordinator.worker.WorkerManager;
+import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.parser.api.ast.SetSessionStatement;
 import org.pangrova.coordinator.query.execution.dispatch.task.SetSessionTask;
@@ -193,7 +195,7 @@ final class QueryExecutionBootstrap {
             CircuitBreakerPolicy circuitBreaker, CoordinatorResultService resultSvc,
             CacheAffinityAssigner cacheAffinityAssigner,
             SpeculativeStageHandler speculativeStageHandler,
-            QueryStateJournal stateJournal,
+            QueryStateJournal stateJournal, Predicate<QueryStateMachine> reserveStatement,
             org.pangrova.generation.publication.read.PublishedGenerationBindingResolver publishedReads,
             org.pangrova.coordinator.generation.read.GeneratedValueReadResolver generatedValueReads) {
         this.workerManager = java.util.Objects.requireNonNull(wm, "workerManager must not be null");
@@ -282,7 +284,7 @@ final class QueryExecutionBootstrap {
                             queryDispatcherRef::get));
         }
         var dispatcher = buildStatementDispatcher(
-                scopedCompiler, tt, deps, queryDispatcherRef, this.resultService);
+                scopedCompiler, tt, deps, queryDispatcherRef, this.resultService, reserveStatement);
         var qd = new QueryDispatcher(deps, dispatcher, tracingProvider, writeAuthoritySupplier, originalSdkWrites);
         if (writeCommitTracker != null) {
             qd.setWriteCommitTracker(writeCommitTracker);
@@ -294,7 +296,7 @@ final class QueryExecutionBootstrap {
     private org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher buildStatementDispatcher(
             SqlCompiler compilerSnapshot, CoordinatorTaskTracker tt, QueryDispatcherContext deps,
             AtomicReference<QueryDispatcher> queryDispatcherRef,
-            CoordinatorResultService resultSvc) {
+            CoordinatorResultService resultSvc, Predicate<QueryStateMachine> reserveStatement) {
         if (metadataBootstrap == null) {
             return null;
         }
@@ -410,8 +412,7 @@ final class QueryExecutionBootstrap {
         var context = new org.pangrova.coordinator.query.execution.dispatch.StatementDispatcherContext(
                 resultSvc,
                 List.copyOf(factories), List.of(schemaListener), accessControl, ddlGuard);
-        return new org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher(context,
-                metadataDataSource == null ? null : deps.stateJournal()::reserveCoordinatorStatement);
+        return new org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher(context, reserveStatement);
     }
 
     private static org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction nativeDmlDispatch(

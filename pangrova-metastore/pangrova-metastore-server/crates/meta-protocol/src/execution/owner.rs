@@ -1,6 +1,7 @@
 //! Original execution anchor, global never-reused token, and durable read
 //! window ownership. One co-located scope and the same existing AnchorState /
 //! OwnerIndex and OperationReceipt. No caller-supplied absence or drain proof.
+pub use super::coordinator_work::CoordinatorWork;
 use crate::{
     command::{
         framed, opaque, read_frame, AnchorReceipt, InstantValue, MetaScopeRoute,
@@ -147,6 +148,7 @@ pub struct ExecutionOwnerBudget {
     pub anchors: u64,
     pub protections: u64,
     pub windows: u64,
+    /// Physical rows plus the exact expiry row reserved for each blocked live anchor.
     pub bytes: u64,
     // Original journal pending/accepted/terminal primary and exact idempotency
     // index survive a released anchor. Their occupancy is independent and bounded.
@@ -930,7 +932,8 @@ pub fn plan_window_mutation(
 /// Sole bounded ordered global eligibility index. Only positively closed
 /// original physical read-window ownership and absent/exited work qualify.
 const EXPIRY_TAG: u8 = 53;
-const MAX_EXPIRY_PAYLOAD: usize = 2 + 512 + 12 + 16 + 16 + 64;
+const FIXED_EXPIRY_PAYLOAD: usize = 2 + 12 + 16 + 16 + 64;
+const MAX_EXPIRY_PAYLOAD: usize = FIXED_EXPIRY_PAYLOAD + 512;
 fn ordered_time(t: InstantValue) -> Result<[u8; 12], CodecError> {
     t.validate_micros()?;
     let mut b = [0; 12];
@@ -973,6 +976,28 @@ pub struct ExecutionExpiryIndex {
     pub protection_sha256: [u8; 32],
 }
 impl ExecutionExpiryIndex {
+    /// A blocked live anchor keeps the exact future key and value charge.
+    /// All fields except the execution id use fixed widths, including the
+    /// envelope and both hashes. The record slot is in ExecutionOwnerBudget::records.
+    pub fn reserved_bytes(
+        g: u64,
+        a: &AnchorState,
+        p: &ExecutionProtection,
+    ) -> Result<u64, CodecError> {
+        if a.retired || !Self::blocked(a, p) {
+            return Ok(0);
+        }
+        let id = &a.anchor.execution_id;
+        let key = expiry_key(g, a.anchor.expires_at, id)?;
+        let value = crate::storage::max_encoded_envelope_bytes(FIXED_EXPIRY_PAYLOAD + id.len())?;
+        let total = key.len().checked_add(value).ok_or(CodecError::Bounds)?;
+        u64::try_from(total).map_err(|_| CodecError::Bounds)
+    }
+
+    fn blocked(a: &AnchorState, p: &ExecutionProtection) -> bool {
+        a.coordinator_work_pending() || p.windows != 0
+    }
+
     pub fn for_selected(
         a: &AnchorState,
         ar: u64,
@@ -986,10 +1011,7 @@ impl ExecutionExpiryIndex {
         if ar == 0 || pr == 0 || p.execution_id != a.anchor.execution_id {
             return Err(bad());
         }
-        if a.retired
-            || a.coordinator_work_token.is_some() && !a.coordinator_work_exited
-            || p.windows != 0
-        {
+        if a.retired || Self::blocked(a, p) {
             return Ok(None);
         }
         Ok(Some(Self {
@@ -1139,6 +1161,14 @@ pub enum ExecutionAction {
     Retire {
         old: ExpectedExecution,
     },
+    ReserveCoordinatorWork {
+        old: ExpectedExecution,
+        domain_id: String,
+    },
+    ExitCoordinatorWork {
+        old: ExpectedExecution,
+        domain_id: String,
+    },
     ReplaceExpired {
         old: ExpectedExecution,
         lease_millis: i64,
@@ -1237,6 +1267,24 @@ impl ExecutionOwnerIntent {
                 p.push(8);
                 old.append(p, &self.execution_id)?;
             }
+            ExecutionAction::ReserveCoordinatorWork { old, domain_id }
+            | ExecutionAction::ExitCoordinatorWork { old, domain_id } => {
+                CoordinatorWork::require_domain(domain_id)?;
+                if old.owner_id != self.owner.identity.coordinator_id
+                    || old.owner_incarnation != self.owner.identity.incarnation
+                {
+                    return Err(bad());
+                }
+                p.push(
+                    if matches!(self.action, ExecutionAction::ReserveCoordinatorWork { .. }) {
+                        9
+                    } else {
+                        10
+                    },
+                );
+                old.append(p, &self.execution_id)?;
+                framed(p, domain_id.as_bytes())?;
+            }
             ExecutionAction::ReplaceExpired { old, lease_millis } => {
                 if *lease_millis <= 0 {
                     return Err(bad());
@@ -1287,6 +1335,14 @@ impl ExecutionOwnerIntent {
             },
             8 => ExecutionAction::Retire {
                 old: ExpectedExecution::read(c, &execution_id)?,
+            },
+            9 => ExecutionAction::ReserveCoordinatorWork {
+                old: ExpectedExecution::read(c, &execution_id)?,
+                domain_id: crate::command::read_text(c)?,
+            },
+            10 => ExecutionAction::ExitCoordinatorWork {
+                old: ExpectedExecution::read(c, &execution_id)?,
+                domain_id: crate::command::read_text(c)?,
             },
             2 => ExecutionAction::ReplaceExpired {
                 old: ExpectedExecution::read(c, &execution_id)?,
@@ -1438,6 +1494,7 @@ pub enum ExecutionOwnerOutcome {
         anchor_version: i64,
         recovery_drain_state: u8,
         retired: bool,
+        coordinator_work: Option<CoordinatorWork>,
     },
     RenewedOwned {
         anchors: Vec<AnchorReceipt>,
@@ -1494,6 +1551,7 @@ impl ExecutionOwnerReceipt {
                 anchor_version,
                 recovery_drain_state,
                 retired,
+                coordinator_work,
             } => {
                 self.require_anchor_owner(anchor)?;
                 if *anchor_version <= 0 || *recovery_drain_state > 2 {
@@ -1503,7 +1561,15 @@ impl ExecutionOwnerReceipt {
                 state::append_anchor(anchor, &mut p)?;
                 p.extend(anchor_version.to_be_bytes());
                 p.push(*recovery_drain_state);
-                p.push(u8::from(*retired))
+                p.push(u8::from(*retired));
+                CoordinatorWork::append(
+                    coordinator_work.as_ref(),
+                    anchor,
+                    *anchor_version,
+                    *recovery_drain_state,
+                    *retired,
+                    &mut p,
+                )?;
             }
             ExecutionOwnerOutcome::RenewedOwned { anchors }
             | ExecutionOwnerOutcome::ClaimedExpired { anchors } => {
@@ -1578,6 +1644,7 @@ impl ExecutionOwnerReceipt {
                     1 => true,
                     _ => return Err(CodecError::NonCanonical),
                 },
+                coordinator_work: CoordinatorWork::read(&mut c)?,
             },
             2 | 5 => {
                 let count = usize::try_from(c.u32()?).map_err(|_| CodecError::Bounds)?;
@@ -1630,22 +1697,79 @@ impl ExecutionOwnerReceipt {
             (
                 ExecutionOwnerOutcome::Anchor {
                     anchor,
-                    retired: true,
-                    ..
+                    anchor_version,
+                    recovery_drain_state: 0,
+                    retired: false,
+                    coordinator_work: Some(work),
                 },
-                ExecutionAction::Retire { .. },
-            ) if anchor.execution_id == intent.execution_id => Ok(()),
+                ExecutionAction::ReserveCoordinatorWork { old, domain_id }
+                | ExecutionAction::ExitCoordinatorWork { old, domain_id },
+            ) if anchor.execution_id == intent.execution_id
+                && anchor.owner_id == old.owner_id
+                && anchor.owner_incarnation == old.owner_incarnation
+                && anchor.fencing_token == old.token
+                && Some(*anchor_version) == old.version.checked_add(1)
+                && work.domain_id == *domain_id
+                && work.incarnation_id == old.owner_incarnation
+                && work.token == old.token
+                && work.exited
+                    == matches!(intent.action, ExecutionAction::ExitCoordinatorWork { .. })
+                && (work.exited || anchor.expires_at > anchor.acquired_at) =>
+            {
+                Ok(())
+            }
             (
                 ExecutionOwnerOutcome::Anchor {
                     anchor,
+                    anchor_version: 1,
+                    recovery_drain_state: 0,
                     retired: false,
+                    coordinator_work: None,
+                },
+                ExecutionAction::AcquireFresh { .. } | ExecutionAction::AcquireTenant { .. },
+            ) if anchor.execution_id == intent.execution_id
+                && anchor.expires_at > anchor.acquired_at =>
+            {
+                Ok(())
+            }
+            (
+                ExecutionOwnerOutcome::Anchor {
+                    anchor,
+                    anchor_version,
+                    recovery_drain_state: 1,
+                    retired: false,
+                    coordinator_work,
+                },
+                ExecutionAction::ReplaceExpired { old, .. },
+            ) if anchor.execution_id == intent.execution_id
+                && anchor.fencing_token > old.token
+                && anchor.expires_at > anchor.acquired_at
+                && Some(*anchor_version) == old.version.checked_add(1)
+                && coordinator_work.as_ref().is_none_or(|w| {
+                    w.exited
+                        && w.token <= old.token
+                        && (w.token != old.token || w.incarnation_id == old.owner_incarnation)
+                }) =>
+            {
+                Ok(())
+            }
+            (
+                ExecutionOwnerOutcome::Anchor {
+                    anchor,
+                    anchor_version,
+                    retired,
                     ..
                 },
-                ExecutionAction::AcquireFresh { .. }
-                | ExecutionAction::AcquireTenant { .. }
-                | ExecutionAction::ReplaceExpired { .. }
-                | ExecutionAction::Yield { .. },
-            ) if anchor.execution_id == intent.execution_id => Ok(()),
+                ExecutionAction::Retire { old } | ExecutionAction::Yield { old },
+            ) if anchor.execution_id == intent.execution_id
+                && anchor.owner_id == old.owner_id
+                && anchor.owner_incarnation == old.owner_incarnation
+                && anchor.fencing_token == old.token
+                && Some(*anchor_version) == old.version.checked_add(1)
+                && *retired == matches!(intent.action, ExecutionAction::Retire { .. }) =>
+            {
+                Ok(())
+            }
             (
                 ExecutionOwnerOutcome::ClaimedExpired { anchors },
                 ExecutionAction::ClaimExpired { max_batch, .. },
@@ -1853,6 +1977,20 @@ mod tests {
                 },
             ),
             ("retire", ExecutionAction::Retire { old: own.clone() }),
+            (
+                "reserve-work",
+                ExecutionAction::ReserveCoordinatorWork {
+                    old: own.clone(),
+                    domain_id: "12345678-1234-4234-9234-123456789abc".into(),
+                },
+            ),
+            (
+                "exit-work",
+                ExecutionAction::ExitCoordinatorWork {
+                    old: own.clone(),
+                    domain_id: "12345678-1234-4234-9234-123456789abc".into(),
+                },
+            ),
             ("yield", ExecutionAction::Yield { old: own }),
             ("bulk", ExecutionAction::RenewOwned { lease_millis: 5000 }),
         ] {
@@ -1873,6 +2011,10 @@ mod tests {
                 "replace" => "43bae4939ca6ece15148c08ad7967f7e6b8f8ccdce094d32a52c98019c59b888",
                 "limited" => "8dda656223336918e837868c5c33120f81046eb513ee9052acc697b92e7b87d6",
                 "retire" => "d83a6aab4cde8b703e52d0c7e337efbf9e2bb8770868063b9b7313f7251d02fe",
+                "reserve-work" => {
+                    "6a36448d91a1af25a37084b0b0478e94de138ec6824ef13ace621208091a8c4f"
+                }
+                "exit-work" => "72f1dea924b403afa9a0f4eca1d74342ec56381b712ac97c37df3901d5b1d85b",
                 "yield" => "70b5be1f28a4376e9bc308cf42ff62bc849af5b3078fc0cc62dff98aed0f0a32",
                 "bulk" => "c7fd051a951bca50c2cef547b312b907bc6a185cf2d93d01ea99b6342a9a5d1a",
                 _ => unreachable!(),
@@ -1954,6 +2096,115 @@ mod tests {
             max_batch: 0,
         };
         assert!(bad.digest().is_err());
+    }
+    #[test]
+    fn coordinator_work_receipt_must_match_original_process_and_lifetime() {
+        let grant = ExpectedExecution {
+            owner_id: "coordinator".into(),
+            owner_incarnation: "inc".into(),
+            token: 5,
+            version: 9,
+        };
+        let domain_id = "12345678-1234-4234-9234-123456789abc";
+        let reserve = intent(
+            "coordinator",
+            ExecutionAction::ReserveCoordinatorWork {
+                old: grant.clone(),
+                domain_id: domain_id.into(),
+            },
+        );
+        assert_eq!(
+            ExecutionOwnerIntent::decode_body(&reserve.encode_body().unwrap()).unwrap(),
+            reserve
+        );
+        let marker = CoordinatorWork {
+            token: grant.token,
+            domain_id: domain_id.into(),
+            incarnation_id: grant.owner_incarnation.clone(),
+            exited: false,
+        };
+        let receipt = |work| ExecutionOwnerReceipt {
+            operation_id: reserve.operation_id.clone(),
+            intent_sha256: reserve.digest().unwrap(),
+            absolute_deadline: reserve.absolute_deadline,
+            applied_revision: 20,
+            owner: reserve.owner.clone(),
+            outcome: ExecutionOwnerOutcome::Anchor {
+                anchor: AnchorReceipt {
+                    execution_id: reserve.execution_id.clone(),
+                    owner_id: grant.owner_id.clone(),
+                    owner_incarnation: grant.owner_incarnation.clone(),
+                    fencing_token: grant.token,
+                    acquired_at: t(5),
+                    expires_at: t(15),
+                },
+                anchor_version: grant.version + 1,
+                retired: false,
+                recovery_drain_state: 0,
+                coordinator_work: Some(work),
+            },
+        };
+        let accepted = receipt(marker.clone());
+        let restored =
+            ExecutionOwnerReceipt::decode(&accepted.encode(32768).unwrap(), 32768, 1).unwrap();
+        assert_eq!(restored, accepted);
+        restored.require_replay(&reserve).unwrap();
+        for (version, drain) in [(1, 0), (4, 1), (4, 2)] {
+            let mut invalid = accepted.clone();
+            let ExecutionOwnerOutcome::Anchor {
+                anchor_version,
+                recovery_drain_state,
+                ..
+            } = &mut invalid.outcome
+            else {
+                unreachable!();
+            };
+            *anchor_version = version;
+            *recovery_drain_state = drain;
+            assert!(invalid.encode(32768).is_err());
+        }
+        for invalid in 0..5 {
+            let mut other = marker.clone();
+            match invalid {
+                0 => other.token += 1,
+                1 => other.token -= 1,
+                2 => other.incarnation_id = "different".into(),
+                3 => other.domain_id = domain_id.to_uppercase(),
+                _ => other.domain_id = "00000000-0000-0000-0000-000000000000".into(),
+            }
+            assert!(receipt(other).encode(32768).is_err());
+        }
+        let mut exited = marker;
+        exited.exited = true;
+        let exit_receipt = receipt(exited.clone());
+        assert!(exit_receipt.require_replay(&reserve).is_err());
+        let exit = intent(
+            "coordinator",
+            ExecutionAction::ExitCoordinatorWork {
+                old: grant.clone(),
+                domain_id: domain_id.into(),
+            },
+        );
+        ExecutionOwnerReceipt {
+            intent_sha256: exit.digest().unwrap(),
+            ..exit_receipt
+        }
+        .require_replay(&exit)
+        .unwrap();
+        exited.token -= 1;
+        let inherited = receipt(exited);
+        inherited.encode(32768).unwrap();
+        assert!(inherited.require_replay(&reserve).is_err());
+        let acquire = intent(
+            "coordinator",
+            ExecutionAction::AcquireFresh { lease_millis: 5000 },
+        );
+        assert!(ExecutionOwnerReceipt {
+            intent_sha256: acquire.digest().unwrap(),
+            ..inherited
+        }
+        .require_replay(&acquire)
+        .is_err());
     }
     #[test]
     fn exact_original_window_mutation_greatest_and_positive_release() {

@@ -110,6 +110,18 @@ impl SelectedSlots<'_, '_> {
                     value: slot.encode(revision).map_err(err)?,
                 }))
             }
+            ExecutionAction::ReserveCoordinatorWork { .. } => {
+                // Dispatch keeps the exact existing charge. A tenant string on
+                // the anchor alone does not establish the reservation.
+                let Some(slot) = QuerySlot::for_anchor(after) else {
+                    return Ok(Err(Reject::PermissionDenied));
+                };
+                let (key, value) = self.selected_slot(&slot)?;
+                batch
+                    .compare(Family::Auxiliary, &key, Some(&value))
+                    .map_err(err)?;
+                Ok(Ok(SlotChange::Unchanged))
+            }
             ExecutionAction::ReplaceExpired { .. } | ExecutionAction::Retire { .. } => {
                 if !self.execution_drained(id, Some(batch))? {
                     return Ok(Err(Reject::Protected));
@@ -120,17 +132,24 @@ impl SelectedSlots<'_, '_> {
                 let Some(slot) = before.and_then(QuerySlot::for_anchor) else {
                     return Ok(Ok(SlotChange::Unchanged));
                 };
-                let key = slot.key(g).map_err(err)?;
-                let value = need(self.view, Family::Auxiliary, &key)?;
-                let (r, selected) = QuerySlot::decode(&value).map_err(err)?;
-                prior(r, self.previous.index)?;
-                if selected != slot {
-                    return Err(err("retiring another execution's tenant reservation"));
-                }
+                let (key, value) = self.selected_slot(&slot)?;
                 Ok(Ok(SlotChange::Release { key, value }))
             }
             _ => Ok(Ok(SlotChange::Unchanged)),
         }
+    }
+
+    fn selected_slot(&self, expected: &QuerySlot) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        let key = expected.key(self.generation).map_err(err)?;
+        let value = need(self.view, Family::Auxiliary, &key)?;
+        let (revision, selected) = QuerySlot::decode(&value).map_err(err)?;
+        prior(revision, self.previous.index)?;
+        if selected != *expected {
+            return Err(err(
+                "tenant reservation differs from the selected execution",
+            ));
+        }
+        Ok((key, value))
     }
 
     pub(super) fn execution_drained(

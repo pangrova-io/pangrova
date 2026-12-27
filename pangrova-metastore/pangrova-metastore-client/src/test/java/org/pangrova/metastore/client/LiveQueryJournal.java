@@ -4,6 +4,8 @@ import com.google.protobuf.ByteString;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.LiveCoordinatorWork.ExitOrder;
+import org.pangrova.metastore.client.LiveCoordinatorWork.Step;
 import org.pangrova.metastore.client.LiveJournalTransfer.Delivery;
 import org.pangrova.metastore.client.LiveJournalTransfer.Published;
 import org.pangrova.metastore.client.QueryJournalAcceptedRecordCodec.AcceptedEvent;
@@ -29,12 +31,9 @@ import org.pangrova.metastore.client.SourceIssuerIntentCodec.Property;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.PropertyName;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.ExecutionAcquireFresh;
-import org.pangrova.protocol.meta.v1.ExecutionExpectedOwner;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerRejected;
-import org.pangrova.protocol.meta.v1.ExecutionRetireOwner;
 import org.pangrova.protocol.meta.v1.ExecutionTenantPermit;
-import org.pangrova.protocol.meta.v1.PersistedExecutionOwnership;
 import org.pangrova.protocol.meta.v1.QueryJournalRetainedCondition;
 import org.pangrova.protocol.meta.v1.RootQueryJournalProviderPolicy;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
@@ -49,7 +48,6 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -85,14 +83,16 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
         var query = new FreezeQuery(identity, QUERY, selected, RAW, session.properties());
         var withoutSession = new SourceIssuerIntentCodec.Ordinary();
         var sql = publisher.publish(first, new Request(query, KEY, session.expiresAt(),
-                new FreezeQuery(identity, QUERY, withoutSession, RAW, List.of())), 0, Delivery.DIRECT);
+                new FreezeQuery(identity, QUERY, withoutSession, RAW, List.of()), ExitOrder.BEFORE_TERMINAL),
+                0, Delivery.DIRECT);
 
         // The same tenant has only one permit. This grant requires the SQL journal's actual retirement.
         var next = publisher.begin(ORDINARY);
         var current = sessions.requireIssuerActor(SUBJECT, next.actor(), next.workflow());
         var plain = new FreezeQuery(current, ORDINARY, withoutSession, RAW, List.of());
         var ordinary = publisher.publish(next, new Request(plain, ORDINARY_KEY, next.deadline(),
-                new FreezeQuery(current, ORDINARY, selected, RAW, session.properties())), 2, Delivery.DROP_RECEIPT);
+                new FreezeQuery(current, ORDINARY, selected, RAW, session.properties()), ExitOrder.AFTER_TERMINAL),
+                2, Delivery.DROP_RECEIPT);
         assertNotEquals(sql.accepted().requestFingerprint(), ordinary.accepted().requestFingerprint());
         assertNotEquals(sql.accepted().admissionSha256(), ordinary.accepted().admissionSha256());
 
@@ -101,7 +101,8 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
         return journal;
     }
 
-    private record Request(FreezeQuery query, String key, Instant expiresAt, FreezeQuery otherOrigin) {
+    private record Request(FreezeQuery query, String key, Instant expiresAt, FreezeQuery otherOrigin,
+            ExitOrder exitOrder) {
         EventFields event(DdlOwner owner, String admission, Instant admitted) {
             var eventId = UUID.randomUUID();
             return new EventFields(owner, SUBJECT, key, SourceIssuerIntentCodec.scopedRequestCommitment(query),
@@ -164,28 +165,36 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
             assertEquals(admission, reopened.admission());
 
             var fields = request.event(owner, admission.admissionSha256(), admission.admittedAt());
+            var work = new LiveCoordinatorWork(owners, deadline);
+            var grant = work.requireMissingJournalDenied(query.query());
             var initial = transfer.publish(fields, 0, deadline, workflow, delivery);
             objects.requireObjectCount(previousObjects + 1);
-            var pending = owners.read(query.query(), deadline).getObservation();
-            assertTrue(pending.hasOwner());
-            assertFalse(pending.getRetirementReady());
-            var blocked = owners.begin(retire(pending.getOwner(), "pending"), deadline).submit();
-            assertEquals(ExecutionOwnerRejected.Reason.PROTECTED, blocked.getRejected().getReason(), blocked::toString);
-
+            var reservation = work.reserve(grant, initial.revision());
             assertEquals(owner, membership.requireExistingExecutionOwner(owners, owner.anchor(), workflow).owner());
             var terminal = new TerminalFields(owner, TerminalState.FINISHED, UUID.randomUUID(),
                     Instant.now().toEpochMilli(), fields.acceptanceSha256());
-            var finished = transfer.publish(terminal, initial.revision(), deadline, workflow, delivery);
+            Step exit;
+            Published finished;
+            if (request.exitOrder() == ExitOrder.BEFORE_TERMINAL) {
+                exit = work.exit(reservation, reservation.revision());
+                work.requireProtected(exit.state(), "terminal-pending");
+                finished = transfer.publish(terminal, exit.revision(), deadline, workflow, delivery);
+            } else {
+                finished = transfer.publish(terminal, reservation.revision(), deadline, workflow, delivery);
+                work.requireProtected(reservation.state(), "work-pending");
+                exit = work.exit(reservation, finished.revision());
+            }
             // Reopen both original COMMIT receipts while the process still owns its tenant grant.
             initial.commit().requireKnown(transfer.coordinator(), deadline, workflow);
             finished.commit().requireKnown(transfer.coordinator(), deadline, workflow);
             workflow.requireLive();
             objects.requireObjectCount(previousObjects + 2);
-            var ready = owners.read(query.query(), deadline).getObservation();
-            assertTrue(ready.getRetirementReady(), ready::toString);
-            var done = owners.begin(retire(ready.getOwner(), "finished"), deadline).submit();
-            assertTrue(done.getReceipt().getAnchor().getRetired(), done::toString);
-            return new Completed(fields, initial, terminal, finished, done.getReceipt().getAnchor());
+            // Even after both proofs are present, only the fenced retirement may release the tenant slot.
+            var blocked = owners.begin(tenantRequest(query.query() + "-contender"), deadline).submit();
+            assertEquals(ExecutionOwnerRejected.Reason.TENANT_CAPACITY, blocked.getRejected().getReason(),
+                    blocked::toString);
+            var history = work.retire(reservation, exit, finished.revision());
+            return new Completed(fields, initial, terminal, finished, history);
         }
     }
 
@@ -197,9 +206,7 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
             var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
             var workflow = MetaCallDeadline.start(deadline, LIMIT);
             var accepted = completed.accepted();
-            var observation = owners.read(accepted.owner().anchor().executionId(), deadline).getObservation();
-            assertEquals(completed.retired(), observation.getOwner());
-            assertFalse(observation.getRetirementReady());
+            completed.work().requirePersisted(owners, deadline);
             var issuerActor = issuer.sourceIssuerAuthority(source).currentIssuerActor(deadline, workflow);
             // Custody is historical. Independent status deadlines preserve the original ACK even after restart.
             completed.initial().custody().requireKnown(storage, deadline, workflow);
@@ -229,7 +236,7 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
     }
 
     private record Completed(EventFields accepted, Published initial, TerminalFields terminal, Published finished,
-            PersistedExecutionOwnership retired) {
+            LiveCoordinatorWork.History work) {
         AcceptedRecord expected() {
             var owner = accepted.owner();
             var anchor = owner.anchor();
@@ -245,27 +252,21 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
         }
     }
 
-    private static ExecutionAnchor acquireTenant(ExecutionOwnerClient owners, String id, Instant deadline) {
+    private static ExecutionOwnerMutationRequest tenantRequest(String id) {
         var permit = ExecutionTenantPermit.newBuilder().setTenantId(SUBJECT.tenant()).setMaxConcurrentQueries(1);
-        var request = ExecutionOwnerMutationRequest.newBuilder().setExecutionId(id)
+        return ExecutionOwnerMutationRequest.newBuilder().setExecutionId(id)
                 .setOperationId(ByteString.copyFromUtf8(id + "-acquire"))
-                .setAcquireFresh(ExecutionAcquireFresh.newBuilder().setTenantPermit(permit).setLeaseMillis(60_000));
-        var reply = owners.begin(request.build(), deadline).submit();
+                .setAcquireFresh(ExecutionAcquireFresh.newBuilder().setTenantPermit(permit).setLeaseMillis(60_000))
+                .build();
+    }
+
+    private static ExecutionAnchor acquireTenant(ExecutionOwnerClient owners, String id, Instant deadline) {
+        var reply = owners.begin(tenantRequest(id), deadline).submit();
         assertTrue(reply.hasReceipt(), reply::toString);
         var anchor = reply.getReceipt().getAnchor().getAnchor();
         return new ExecutionAnchor(anchor.getExecutionId(), anchor.getOwnerId(), anchor.getOwnerIncarnation(),
                 anchor.getFencingToken(), MetaWireCodec.decodeInstant(anchor.getAcquiredAt()),
                 MetaWireCodec.decodeInstant(anchor.getExpiresAt()));
-    }
-
-    private static ExecutionOwnerMutationRequest retire(PersistedExecutionOwnership current, String stage) {
-        var anchor = current.getAnchor();
-        var expected = ExecutionExpectedOwner.newBuilder().setOwnerId(anchor.getOwnerId())
-                .setOwnerIncarnation(anchor.getOwnerIncarnation()).setFencingToken(anchor.getFencingToken())
-                .setVersion(current.getVersion());
-        return ExecutionOwnerMutationRequest.newBuilder().setExecutionId(anchor.getExecutionId())
-                .setOperationId(ByteString.copyFromUtf8(anchor.getExecutionId() + "-retire-" + stage))
-                .setRetireOwner(ExecutionRetireOwner.newBuilder().setExpected(expected)).build();
     }
 
     private static String hash(String text) {

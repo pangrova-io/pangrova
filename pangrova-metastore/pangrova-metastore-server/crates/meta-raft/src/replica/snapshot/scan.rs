@@ -387,7 +387,8 @@ impl SnapshotOwner {
         if let Some(watch) = catalog_watch {
             watch.finish().map_err(ioerr)?;
         }
-        if let Some(b) = execution.finish()? {
+        let query_reserved = journal.map(|v| v.finish()).transpose()?.unwrap_or_default();
+        if let Some(b) = execution.finish(query_reserved.pending_exits)? {
             quota.future_records = quota
                 .future_records
                 .checked_add(b.future_records().map_err(ioerr)?)
@@ -456,12 +457,11 @@ impl SnapshotOwner {
                 "local snapshot capability cannot cover complete committed scope receipt budgets",
             ));
         }
-        let journal_reserved = journal.map(|v| v.finish()).transpose()?.unwrap_or_default();
         for (scope, (budget, count, bytes)) in quota.budgets {
             let expected = if scope == meta_protocol::root::directory::EXECUTION_OWNER_SCOPE {
-                journal_reserved
+                query_reserved
             } else {
-                crate::replica::query::snapshot::QueryJournalReservedReceipts::default()
+                crate::replica::query::snapshot::QueryReservedReceipts::default()
             };
             if budget.reserved_count != expected.count || budget.reserved_bytes != expected.bytes {
                 return Err(err(

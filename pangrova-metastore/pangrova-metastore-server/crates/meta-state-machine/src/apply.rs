@@ -252,12 +252,12 @@ pub(crate) fn dispatch_command(
         }
         TypedCommand::ExecutionOwner(c) => corrupt(crate::execution::stage(
             view,
-            generation,
-            previous_id,
+            selected,
             applied,
             c,
             batch,
             capacity,
+            provider()?,
         )),
         TypedCommand::TaskWindow(c) => corrupt(crate::task::window::stage(
             view,

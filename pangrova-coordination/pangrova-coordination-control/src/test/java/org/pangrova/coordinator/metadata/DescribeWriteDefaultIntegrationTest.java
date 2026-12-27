@@ -235,7 +235,8 @@ class DescribeWriteDefaultIntegrationTest {
             var factory = new MetadataExecutionFactory(Map.of(DescribeTableStatement.class, task));
             var dispatcher = new StatementDispatcher(new StatementDispatcherContext(service, List.of(factory),
                     List.of(), access));
-            var dispatch = dispatcher.executeDirect(statement, state, context.queryId(), context);
+            var dispatch = dispatcher.tryDispatch(state, statement, context.queryId(), context)
+                    .toCompletableFuture().join();
             assertThat(dispatch).isNotNull();
             assertThat(state.status().state()).isEqualTo(QueryState.FINISHED);
             assertThat(state.status().disposition()).isEqualTo(ResultDisposition.STREAM);

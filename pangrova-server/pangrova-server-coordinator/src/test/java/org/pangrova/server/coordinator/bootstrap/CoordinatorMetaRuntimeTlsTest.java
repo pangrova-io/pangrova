@@ -313,6 +313,31 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     @Test
+    void existingExecutionRequiresAcknowledgedReadyOrDrainingMembership() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            var runtime = fixture.runtime;
+            assertThatThrownBy(runtime::requireExistingExecutionLease).isInstanceOf(IllegalStateException.class);
+            runtime.start(18080);
+            runtime.requireLive();
+            runtime.requireExistingExecutionLease();
+            var original = runtime.currentProcessFence();
+            fixture.coordinator.loseDrainReply = true;
+            assertThatThrownBy(runtime::beginDrain).isInstanceOf(io.grpc.StatusRuntimeException.class);
+            assertThatThrownBy(runtime::requireExistingExecutionLease).isInstanceOf(IllegalStateException.class);
+
+            runtime.beginDrain();
+            assertThat(fixture.coordinator.drainLookups).hasValue(1);
+            assertThat(runtime.currentProcessFence()).isEqualTo(original);
+            assertThatThrownBy(runtime::requireLive).isInstanceOf(IllegalStateException.class);
+            runtime.requireExistingExecutionLease();
+            runtime.shutdown();
+            assertThatThrownBy(runtime::requireExistingExecutionLease).isInstanceOf(IllegalStateException.class);
+            assertThat(fixture.coordinator.events)
+                    .containsExactly("register", "markReady", "beginDrain", "retire");
+        }
+    }
+
+    @Test
     void startupRenewsWhileInstallingCatalogsAndWaitingForTheFirstWorkerView() throws Exception {
         try (var fixture = new Fixture()) {
             fixture.runtime.configureCatalogBaselineInstaller((BaselineObserver) (baseline, policy, maximum) -> {
@@ -1901,6 +1926,8 @@ final class CoordinatorMetaRuntimeTlsTest {
                     .isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class)
                     .hasMessageContaining("hard lease is not Ready");
             assertThat(fixture.runtime.registeredLeaseLive()).isTrue();
+            assertThatThrownBy(fixture.runtime::requireExistingExecutionLease)
+                    .isInstanceOf(IllegalStateException.class);
             assertThatThrownBy(() -> spaces.create(definition, false))
                     .isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class)
                     .hasMessageContaining("hard lease is not Ready");

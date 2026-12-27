@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
+import io.grpc.Context;
 import io.grpc.Server;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
@@ -14,7 +15,11 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.lifecycle.ProcessIncarnationStore;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.MetaClient;
 import org.pangrova.metastore.client.MetaClientConfig;
@@ -25,6 +30,7 @@ import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
 import org.pangrova.protocol.meta.v1.CurrentAnchorAbsent;
 import org.pangrova.protocol.meta.v1.CurrentExecutionAnchor;
 import org.pangrova.protocol.meta.v1.ExecutionClaimedExpired;
+import org.pangrova.protocol.meta.v1.ExecutionCoordinatorWork;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMissing;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationReceipt;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
@@ -49,17 +55,28 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Exercises grant delivery through the real mTLS client with a controlled execution-owner peer. */
 final class MetaExecutionAnchorStoreTest {
     private static final Duration LEASE = Duration.ofSeconds(30);
+    private static final ProcessIncarnationStore.Identity PROCESS =
+            new ProcessIncarnationStore.Identity("12345678-1234-4234-9234-123456789abc", "one");
     private static final MetaRoute ROUTE = new MetaRoute(new byte[]{1}, new byte[]{2},
             ByteString.copyFromUtf8("system/execution-owner/v1").toByteArray(), 1, 1, 1);
     private static final CoordinatorProcessFence OWNER = CoordinatorProcessFence.newBuilder()
@@ -101,13 +118,17 @@ final class MetaExecutionAnchorStoreTest {
             client = new MetaClient(new MetaClientConfig("localhost", server.getPort(), ROUTE.clusterIncarnation(),
                     ROUTE.groupId(), ca.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(), pin));
         }
-        var owner = client.executionOwner(ROUTE, OWNER, 8);
-        store = new MetaExecutionAnchorStore(() -> {
+        store = storeWithLimit(8);
+    }
+
+    private MetaExecutionAnchorStore storeWithLimit(int maximum) {
+        return new MetaExecutionAnchorStore(() -> {
             if (!service.registered) throw new IllegalStateException("Coordinator retired");
-            return new MetaExecutionAnchorStore.Authority(owner, service.currentFence, () -> {
+            var owner = client.executionOwner(ROUTE, OWNER, maximum);
+            return new MetaExecutionAnchorStore.Authority(owner, service.currentFence, Optional.empty(), () -> {
                 if (!service.ready) throw new IllegalStateException("Coordinator draining");
             });
-        }, 8);
+        }, maximum, PROCESS);
     }
 
     @AfterEach
@@ -153,6 +174,510 @@ final class MetaExecutionAnchorStoreTest {
         assertTrue(store.tryAcquire("query", "coord", "one", LEASE).isEmpty());
         assertFalse(store.release(acquisition.anchor()));
         assertEquals(2, service.mutations.get());
+    }
+
+    private ExecutionAnchor limitedQuery() {
+        return store.tryAcquireLimitedQuery("query", "coord", "one", LEASE, "tenant", 1).orElseThrow().anchor();
+    }
+
+    private enum ConcurrentAction { CURRENT, RESERVE, EXIT, RENEW, FRESH }
+    private enum HeldReply { CLAIM, RESERVE }
+
+    @ParameterizedTest
+    @EnumSource(ConcurrentAction.class)
+    void individualOperationWaitsForLiveBulkClaimWithinOriginalBudget(ConcurrentAction action) throws Exception {
+        store = storeWithLimit(4096);
+        var grant = limitedQuery();
+        if (action == ConcurrentAction.EXIT) {
+            assertTrue(store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+        }
+        try (var calls = new ConcurrentCalls(HeldReply.CLAIM)) {
+            var claim = calls.hold(() -> store.claimExpired("coord", "one", LEASE, 256));
+            int mutations = service.mutations.get();
+            var waiting = calls.queue(() -> {
+                switch (action) {
+                    case CURRENT -> assertEquals(grant, store.current("query").orElseThrow());
+                    case RESERVE -> assertTrue(store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+                    case EXIT -> store.recordCoordinatorExit(grant);
+                    case RENEW -> {
+                        var renewed = store.renewOwned("coord", "one", LEASE);
+                        assertEquals(1, renewed.size());
+                        assertEquals(grant.fencingToken(), renewed.get(0).fencingToken());
+                    }
+                    case FRESH -> assertEquals("other", store.tryAcquireLimitedQuery(
+                            "other", "coord", "one", LEASE, "tenant", 3).orElseThrow().anchor().executionId());
+                }
+                return null;
+            });
+            calls.release();
+            assertEquals(List.of(), claim.get(4, TimeUnit.SECONDS));
+            waiting.get(4, TimeUnit.SECONDS);
+            assertEquals(mutations + (action == ConcurrentAction.CURRENT ? 0 : 1), service.mutations.get());
+            calls.assertOriginalBudget(action == ConcurrentAction.CURRENT
+                    ? service.readDeadline : service.original.getAbsoluteDeadline());
+            if (action == ConcurrentAction.RESERVE) store.recordCoordinatorExit(grant);
+            if (action == ConcurrentAction.RESERVE || action == ConcurrentAction.EXIT) {
+                assertEquals(1, service.exits.get());
+                assertTrue(store.releaseLocallyDrainedQuery(grant));
+                assertEquals(1, service.retirements.get());
+            }
+        }
+    }
+
+    @Test
+    void bulkClaimWaitsForLiveReservationWithinOriginalBudget() throws Exception {
+        store = storeWithLimit(4096);
+        var grant = limitedQuery();
+        try (var calls = new ConcurrentCalls(HeldReply.RESERVE)) {
+            var reservation = calls.hold(() -> store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+            var claim = calls.queue(() -> store.claimExpired("coord", "one", LEASE, 256));
+            calls.release();
+            assertTrue(reservation.get(4, TimeUnit.SECONDS));
+            assertEquals(List.of(), claim.get(4, TimeUnit.SECONDS));
+            assertEquals(3, service.mutations.get());
+            assertTrue(service.original.hasClaimExpired());
+            calls.assertOriginalBudget(service.original.getAbsoluteDeadline());
+            assertEquals(grant, store.current("query").orElseThrow());
+            store.recordCoordinatorExit(grant);
+            assertEquals(1, service.exits.get());
+            assertTrue(store.releaseLocallyDrainedQuery(grant));
+            assertEquals(1, service.retirements.get());
+        }
+    }
+
+    @Test
+    void queuedReadCannotBypassAnUnresolvedBulkClaim() throws Exception {
+        store = storeWithLimit(4096);
+        var grant = limitedQuery();
+        service.reply = Reply.MISSING;
+        try (var calls = new ConcurrentCalls(HeldReply.CLAIM)) {
+            var claim = calls.hold(() -> store.claimExpired("coord", "one", LEASE, 256));
+            int reads = service.reads.get();
+            var current = calls.queue(() -> store.current("query"));
+            calls.release();
+            assertTrue(assertThrows(ExecutionException.class,
+                    () -> claim.get(4, TimeUnit.SECONDS)).getCause() instanceof IllegalStateException);
+            assertTrue(assertThrows(ExecutionException.class,
+                    () -> current.get(4, TimeUnit.SECONDS)).getCause() instanceof IllegalStateException);
+            assertThrows(IllegalStateException.class,
+                    () -> store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+            assertEquals(reads, service.reads.get());
+            assertEquals(2, service.mutations.get());
+            assertEquals(1, service.lookups.get());
+            assertEquals(service.original, service.resolved);
+            service.reply = Reply.LIVE;
+            assertEquals(grant.fencingToken(), store.renewOwned("coord", "one", LEASE).get(0).fencingToken());
+            assertEquals(2, service.lookups.get());
+        }
+    }
+
+    @Test
+    void cancellationWhileWaitingForBulkClaimSendsNoRequest() throws Exception {
+        store = storeWithLimit(4096);
+        limitedQuery();
+        try (var calls = new ConcurrentCalls(HeldReply.CLAIM);
+                var cancelled = Context.current().withCancellation()) {
+            var claim = calls.hold(() -> store.claimExpired("coord", "one", LEASE, 256));
+            int reads = service.reads.get();
+            var waiting = calls.queue(() -> cancelled.call(() ->
+                    store.tryAcquireLimitedQuery("other", "coord", "one", LEASE, "tenant", 3)));
+            cancelled.cancel(null);
+            var failure = assertThrows(ExecutionException.class, () -> waiting.get(2, TimeUnit.SECONDS));
+            assertEquals(Status.Code.CANCELLED, Status.fromThrowable(failure.getCause()).getCode());
+            calls.release();
+            assertEquals(List.of(), claim.get(4, TimeUnit.SECONDS));
+            assertEquals(2, service.mutations.get());
+            assertEquals(reads, service.reads.get());
+            assertEquals(0, service.lookups.get());
+            assertTrue(store.tryAcquireLimitedQuery("other", "coord", "one", LEASE, "tenant", 3).isPresent());
+            assertEquals(3, service.mutations.get());
+        }
+    }
+
+    private final class ConcurrentCalls implements AutoCloseable {
+        private final ExecutorService workers = Executors.newFixedThreadPool(2);
+        private Instant latestDeadline;
+
+        ConcurrentCalls(HeldReply held) {
+            service.held = held;
+        }
+
+        <T> Future<T> hold(Callable<T> action) throws InterruptedException {
+            var result = workers.submit(action);
+            assertTrue(service.arrived.await(3, TimeUnit.SECONDS), "Expected controlled mTLS mutation");
+            return result;
+        }
+
+        <T> Future<T> queue(Callable<T> action) throws InterruptedException {
+            int reads = service.reads.get();
+            int mutations = service.mutations.get();
+            var started = new CountDownLatch(1);
+            var result = workers.submit(() -> {
+                started.countDown();
+                return action.call();
+            });
+            assertTrue(started.await(2, TimeUnit.SECONDS));
+            assertThrows(TimeoutException.class, () -> result.get(100, TimeUnit.MILLISECONDS));
+            // The original eight-second budget must already be running before the first reply is released.
+            latestDeadline = Instant.now().plusSeconds(8);
+            assertThrows(TimeoutException.class, () -> result.get(100, TimeUnit.MILLISECONDS));
+            assertEquals(reads, service.reads.get());
+            assertEquals(mutations, service.mutations.get());
+            assertEquals(0, service.lookups.get());
+            return result;
+        }
+
+        void assertOriginalBudget(AnchorInstant deadline) {
+            assertFalse(Instant.ofEpochSecond(deadline.getEpochSecond(), deadline.getNano()).isAfter(latestDeadline));
+        }
+
+        void release() {
+            service.resume.countDown();
+        }
+
+        @Override
+        public void close() {
+            release();
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    void localCancellationNeverBlocksAReplacementGrantOrTriggersStatus() {
+        try (var cancelled = Context.current().withCancellation()) {
+            cancelled.cancel(null);
+            cancelled.run(() -> {
+                var failure = assertThrows(IllegalStateException.class, this::limitedQuery);
+                assertEquals(Status.Code.CANCELLED, Status.fromThrowable(failure).getCode());
+            });
+        }
+        assertEquals(0, service.mutations.get());
+        assertEquals(0, service.lookups.get());
+        var grant = limitedQuery();
+        assertEquals("query", grant.executionId());
+        assertEquals(1, service.mutations.get());
+        assertEquals(0, service.lookups.get());
+        assertEquals(1, store.renewOwned("coord", "one", LEASE).size());
+        assertEquals(0, service.lookups.get());
+    }
+
+    @Test
+    void oneUnresolvedRenewalDoesNotConsumeTheLastLocalMarkerSlot() {
+        store = storeWithLimit(1);
+        var grant = limitedQuery();
+        service.reply = Reply.MISSING;
+        assertThrows(IllegalStateException.class, () -> store.renewOwned("coord", "one", LEASE));
+        assertTrue(service.original.hasRenewOwned());
+        service.reply = Reply.LIVE;
+        assertTrue(store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+        assertEquals(grant.fencingToken(), service.persisted.getCoordinatorWork().getToken());
+        assertEquals(3, service.mutations.get());
+        assertEquals(1, service.lookups.get());
+    }
+
+    @Test
+    void reservationAndConflictRereadUseExactShorterAdmissionExpiry() {
+        var grant = limitedQuery();
+        var admissionExpiry = Instant.now().plusSeconds(4).truncatedTo(ChronoUnit.MICROS);
+        service.renewBeforeReservation = true;
+        assertTrue(store.reserveCoordinatorStatement(grant, admissionExpiry));
+        var expected = OwnerService.at(admissionExpiry);
+        assertEquals(expected, service.rejectedReservation.getAbsoluteDeadline());
+        assertEquals(expected, service.readDeadline);
+        assertEquals(expected, service.original.getAbsoluteDeadline());
+        assertEquals(3, service.mutations.get());
+    }
+
+    @Test
+    void expiredAdmissionRefusesReservationBeforeAnyOwnershipRpc() {
+        var grant = limitedQuery();
+        int reads = service.reads.get();
+        var failure = assertThrows(StatusRuntimeException.class,
+                () -> store.reserveCoordinatorStatement(grant, Instant.now().minusSeconds(1)));
+        assertEquals(Status.Code.DEADLINE_EXCEEDED, failure.getStatus().getCode());
+        assertEquals(reads, service.reads.get());
+        assertEquals(1, service.mutations.get());
+        assertEquals(0, service.lookups.get());
+        assertFalse(service.persisted.hasCoordinatorWork());
+    }
+
+    @Test
+    void reservationMaySelectTheNewVersionOnlyAfterAConfirmedRenewalConflict() {
+        var grant = limitedQuery();
+        service.renewBeforeReservation = true;
+        assertTrue(store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+        var rejected = service.rejectedReservation;
+        var accepted = service.original;
+        assertEquals(1, rejected.getReserveCoordinatorWork().getExpected().getVersion());
+        assertEquals(2, accepted.getReserveCoordinatorWork().getExpected().getVersion());
+        assertNotEquals(rejected.getOperationId(), accepted.getOperationId());
+        assertEquals(rejected.getAbsoluteDeadline(), accepted.getAbsoluteDeadline());
+        assertEquals(grant.fencingToken(), service.persisted.getCoordinatorWork().getToken());
+        assertEquals(3, service.mutations.get());
+        assertEquals(0, service.lookups.get());
+        assertFalse(store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+        assertEquals(3, service.mutations.get());
+    }
+
+    @Test
+    void reservationConflictCannotFollowAChangedTokenOrAnUnchangedVersion() {
+        var grant = limitedQuery();
+        service.denial = ExecutionOwnerRejected.Reason.CONFLICT;
+        assertFalse(store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+        assertEquals(2, service.mutations.get());
+        service.denial = null;
+        service.renewBeforeReservation = true;
+        service.replaceAfterRenewal = true;
+        assertFalse(store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+        assertEquals(3, service.mutations.get());
+        assertFalse(service.persisted.hasCoordinatorWork());
+    }
+
+    @Test
+    void coordinatorWorkResolvesEachLostReplyBeforeDispatchExitAndRetirement() {
+        var grant = limitedQuery();
+        service.reply = Reply.LOST;
+        assertTrue(store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+        assertEquals(service.original, service.resolved);
+        var reservation = service.original.getReserveCoordinatorWork();
+        assertEquals(1, reservation.getExpected().getVersion());
+        assertEquals(PROCESS.ownershipDomainId(), reservation.getDomainId());
+        assertFalse(store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+        assertFalse(store.release(grant));
+        assertFalse(store.releaseDrainedQuery(grant, true));
+        assertEquals(2, service.mutations.get());
+        assertEquals(grant, store.current("query").orElseThrow());
+        service.ready = false;
+        assertTrue(store.releaseLocallyDrainedQuery(grant));
+        assertTrue(service.persisted.getCoordinatorWork().getExited());
+        assertEquals(1, service.exits.get());
+        assertEquals(3, service.original.getRetireOwner().getExpected().getVersion());
+        assertEquals(3, service.lookups.get());
+        assertEquals(4, service.mutations.get());
+    }
+
+    @Test
+    void coordinatorWorkRequiresReadinessUpToDispatchButOnlyRegistrationForExit() {
+        var grant = limitedQuery();
+        service.drainOnRead = true;
+        assertThrows(IllegalStateException.class,
+                () -> store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+        assertEquals(1, service.mutations.get());
+        service.drainOnRead = false;
+        service.ready = true;
+        service.drainOnMutation = true;
+        assertThrows(IllegalStateException.class,
+                () -> store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+        assertTrue(service.original.hasReserveCoordinatorWork());
+        assertTrue(store.releaseLocallyDrainedQuery(grant));
+        assertEquals(1, service.exits.get());
+        assertEquals(1, service.retirements.get());
+    }
+
+    @Test
+    void lateReservationReceiptCannotRedispatchOrConfirmPhysicalExit() {
+        var grant = limitedQuery();
+        service.workReply = WorkReply.HIDE_COMMITTED;
+        assertThrows(IllegalStateException.class,
+                () -> store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+        var reservation = service.original;
+        assertTrue(reservation.hasReserveCoordinatorWork());
+        assertThrows(IllegalStateException.class,
+                () -> store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+        assertThrows(IllegalStateException.class, () -> store.releaseLocallyDrainedQuery(grant));
+        assertEquals(2, service.mutations.get());
+        service.workReply = WorkReply.LIVE;
+        var renewed = store.renewOwned("coord", "one", LEASE).get(0);
+        assertEquals(reservation, service.resolved);
+        assertFalse(store.reserveCoordinatorStatement(renewed, renewed.expiresAt()));
+        assertEquals(0, service.exits.get());
+        assertTrue(store.releaseLocallyDrainedQuery(renewed));
+        assertEquals(1, service.exits.get());
+    }
+
+    @Test
+    void missingWorkReservationDoesNotBlockAnotherExecutionRenewal() {
+        var other = store.tryAcquire("other", "coord", "one", LEASE).orElseThrow();
+        var query = limitedQuery();
+        service.workReply = WorkReply.DROP_BEFORE_APPLY;
+        assertThrows(IllegalStateException.class,
+                () -> store.reserveCoordinatorStatement(query, query.expiresAt()));
+        assertTrue(service.original.hasReserveCoordinatorWork());
+        assertFalse(service.persisted.hasCoordinatorWork());
+        requireRenewalWithUnsettledWork(query, other);
+    }
+
+    @Test
+    void missingWorkExitDoesNotBlockAnotherExecutionRenewal() {
+        var other = store.tryAcquire("other", "coord", "one", LEASE).orElseThrow();
+        var query = limitedQuery();
+        assertTrue(store.reserveCoordinatorStatement(query, query.expiresAt()));
+        service.workReply = WorkReply.DROP_BEFORE_APPLY;
+        assertThrows(IllegalStateException.class, () -> store.releaseLocallyDrainedQuery(query));
+        assertTrue(service.original.hasExitCoordinatorWork());
+        assertFalse(service.persisted.getCoordinatorWork().getExited());
+        requireRenewalWithUnsettledWork(query, other);
+    }
+
+    private void requireRenewalWithUnsettledWork(ExecutionAnchor query, ExecutionAnchor other) {
+        var original = service.original;
+        assertEquals(original, service.resolved);
+        int mutations = service.mutations.get();
+        for (int tick = 1; tick <= 3; tick++) {
+            // Test an unchanged version, a stale index and a higher index with a regressing leader ID.
+            service.staleRead = tick == 2;
+            service.regressingLeader = tick == 3;
+            var renewed = store.renewOwned("coord", "one", LEASE);
+            assertTrue(service.original.hasRenewOwned());
+            assertEquals(mutations + tick, service.mutations.get());
+            var live = renewed.stream().filter(anchor -> anchor.executionId().equals(other.executionId()))
+                    .findFirst().orElseThrow();
+            assertEquals(other.fencingToken(), live.fencingToken());
+            assertEquals(other.acquiredAt(), live.acquiredAt());
+            assertTrue(live.expiresAt().isAfter(other.expiresAt()));
+            assertEquals(original, service.resolved);
+            assertEquals(1 + tick, service.lookups.get());
+            assertThrows(IllegalStateException.class, () -> store.current(query.executionId()));
+            assertThrows(IllegalStateException.class,
+                    () -> store.reserveCoordinatorStatement(query, query.expiresAt()));
+            assertThrows(IllegalStateException.class, () -> store.releaseLocallyDrainedQuery(query));
+            assertThrows(IllegalStateException.class, () -> store.yieldOwned("coord", "one"));
+            assertEquals(mutations + tick, service.mutations.get());
+        }
+        assertEquals(0, service.exits.get());
+        assertEquals(0, service.retirements.get());
+
+        // With the same token, a strictly newer version and no effect, the old CAS can never apply.
+        service.staleRead = false;
+        service.regressingLeader = false;
+        var grants = store.renewOwned("coord", "one", LEASE);
+        var current = grants.stream().filter(grant -> grant.executionId().equals(query.executionId()))
+                .findFirst().orElseThrow();
+        assertEquals(original, service.resolved);
+        assertEquals(mutations + 4, service.mutations.get());
+        service.workReply = WorkReply.LIVE;
+        assertTrue(store.releaseLocallyDrainedQuery(current));
+        assertEquals(original.hasExitCoordinatorWork() ? 1 : 0, service.exits.get());
+        assertEquals(1, service.retirements.get());
+    }
+
+    @Test
+    void missingExitWaitsForTheOriginalReceiptAndCannotReleaseFromAReadAlone() {
+        var grant = limitedQuery();
+        assertTrue(store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+        service.workReply = WorkReply.HIDE_COMMITTED;
+        assertThrows(IllegalStateException.class, () -> store.releaseLocallyDrainedQuery(grant));
+        var exit = service.original;
+        assertTrue(exit.hasExitCoordinatorWork());
+        assertEquals(2, exit.getExitCoordinatorWork().getExpected().getVersion());
+        assertTrue(service.persisted.getCoordinatorWork().getExited());
+        assertThrows(IllegalStateException.class, () -> store.releaseLocallyDrainedQuery(grant));
+        var stillPending = store.renewOwned("coord", "one", LEASE).get(0);
+        assertEquals(grant.fencingToken(), stillPending.fencingToken());
+        assertEquals(exit, service.resolved);
+        assertEquals(2, service.lookups.get());
+        assertThrows(IllegalStateException.class, () -> store.releaseLocallyDrainedQuery(stillPending));
+        assertEquals(0, service.retirements.get());
+        service.workReply = WorkReply.LIVE;
+        var renewed = store.renewOwned("coord", "one", LEASE).get(0);
+        assertEquals(exit, service.resolved);
+        assertEquals(3, service.lookups.get());
+        assertTrue(store.releaseLocallyDrainedQuery(renewed));
+        assertEquals(1, service.exits.get());
+        assertEquals(1, service.retirements.get());
+    }
+
+    @Test
+    void concurrentRenewalRequiresNewExitVersionAndDefersStaleLeaseRetirement() {
+        var grant = limitedQuery();
+        assertTrue(store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+        service.denial = ExecutionOwnerRejected.Reason.CONFLICT;
+        assertThrows(IllegalStateException.class, () -> store.releaseLocallyDrainedQuery(grant));
+        var rejected = service.original;
+        assertTrue(rejected.hasExitCoordinatorWork());
+        assertEquals(0, service.exits.get());
+        service.denial = null;
+        assertEquals(1, store.renewOwned("coord", "one", LEASE).size());
+        assertFalse(store.releaseLocallyDrainedQuery(grant));
+        assertEquals(3, service.original.getExitCoordinatorWork().getExpected().getVersion());
+        assertFalse(rejected.getOperationId().equals(service.original.getOperationId()));
+        assertEquals(0, service.retirements.get());
+        assertTrue(store.renewOwned("coord", "one", LEASE).isEmpty());
+        assertEquals(1, service.retirements.get());
+        assertEquals(1, service.exits.get());
+    }
+
+    @Test
+    void exitDuringJournalFailureCannotRetireOrWithholdTheLiveOriginalGrant() {
+        var grant = limitedQuery();
+        assertTrue(store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+        service.workReply = WorkReply.HIDE_COMMITTED;
+        assertThrows(IllegalStateException.class, () -> store.recordCoordinatorExit(grant));
+        var exit = service.original;
+        assertTrue(exit.hasExitCoordinatorWork());
+        assertThrows(IllegalStateException.class, () -> store.recordCoordinatorExit(grant));
+        service.workReply = WorkReply.LIVE;
+        var renewed = store.renewOwned("coord", "one", LEASE).get(0);
+        assertEquals(exit, service.resolved);
+        store.recordCoordinatorExit(grant);
+        assertEquals(renewed, store.current("query").orElseThrow());
+        assertEquals(1, service.exits.get());
+        assertEquals(0, service.retirements.get());
+        assertTrue(store.releaseLocallyDrainedQuery(renewed));
+        assertEquals(1, service.exits.get());
+        assertEquals(1, service.retirements.get());
+    }
+
+    @Test
+    void exitDuringJournalFailureIsBoundToTheOriginalExpiredReservation() {
+        var grant = limitedQuery();
+        assertTrue(store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+        service.sameTickClose = true;
+        assertTrue(store.yield(grant));
+        assertTrue(store.current("query").isEmpty());
+        var wrong = new ExecutionAnchor(grant.executionId(), grant.ownerId(), grant.ownerIncarnation(),
+                grant.fencingToken() + 1, grant.acquiredAt(), grant.expiresAt());
+        assertThrows(IllegalStateException.class, () -> store.recordCoordinatorExit(wrong));
+        assertEquals(0, service.exits.get());
+        store.recordCoordinatorExit(grant);
+        store.recordCoordinatorExit(grant);
+        assertEquals(1, service.exits.get());
+        assertEquals(0, service.retirements.get());
+        assertFalse(store.isQueryRetired("query"));
+    }
+
+    @Test
+    void physicalExitSurvivesSameTickYieldWithoutReleasingAnExpiredGrant() {
+        var grant = limitedQuery();
+        assertTrue(store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+        service.sameTickClose = true;
+        assertTrue(store.yield(grant));
+        assertFalse(store.releaseLocallyDrainedQuery(grant));
+        assertTrue(service.original.hasExitCoordinatorWork());
+        assertEquals(3, service.original.getExitCoordinatorWork().getExpected().getVersion());
+        assertFalse(store.releaseLocallyDrainedQuery(grant));
+        assertEquals(1, service.exits.get());
+        assertEquals(0, service.retirements.get());
+        assertFalse(store.isQueryRetired("query"));
+    }
+
+    @Test
+    void foreignWorkOrAReadBeforeConfirmedExitCannotRetireTheGrant() {
+        var grant = limitedQuery();
+        assertTrue(store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+        var real = service.persisted;
+        service.persisted = real.toBuilder().setCoordinatorWork(real.getCoordinatorWork().toBuilder()
+                .setDomainId("12345678-1234-4234-9234-123456789abd")).build();
+        assertFalse(store.releaseLocallyDrainedQuery(grant));
+        assertEquals(0, service.exits.get());
+        service.persisted = real;
+        service.staleRead = true;
+        assertThrows(IllegalStateException.class, () -> store.releaseLocallyDrainedQuery(grant));
+        assertEquals(1, service.exits.get());
+        assertEquals(0, service.retirements.get());
+        service.staleRead = false;
+        assertTrue(store.releaseLocallyDrainedQuery(grant));
+        assertEquals(1, service.exits.get());
     }
 
     @Test
@@ -402,6 +927,10 @@ final class MetaExecutionAnchorStoreTest {
     @Test
     void expiryFencesWholeRosterButExistingWorkCanRenewDuringDrain() {
         assertEquals(1, store.claimExpired("coord", "one", LEASE, 1).size());
+        // A historical renewal must have applied after the original acquisition.
+        var older = service.persisted.getAnchor().toBuilder()
+                .setAcquiredAt(OwnerService.at(Instant.now().minus(LEASE).minusSeconds(1)));
+        service.persisted = service.persisted.toBuilder().setAnchor(older).build();
         service.staleClaim = true;
         service.shift = LEASE.negated();
         assertThrows(IllegalStateException.class, () -> store.claimExpired("coord", "one", LEASE, 1));
@@ -515,16 +1044,25 @@ final class MetaExecutionAnchorStoreTest {
     }
 
     private enum Reply { LIVE, LOST, TIMEOUT, MISSING }
+    private enum WorkReply { LIVE, DROP_BEFORE_APPLY, HIDE_COMMITTED }
 
     private static final class OwnerService extends ExecutionOwnerServiceGrpc.ExecutionOwnerServiceImplBase {
         private static final RaftLogId APPLIED = RaftLogId.newBuilder().setTerm(1).setNodeId(1).setIndex(10).build();
+        private final CountDownLatch arrived = new CountDownLatch(1);
+        private final CountDownLatch resume = new CountDownLatch(1);
+        private volatile HeldReply held;
+        private final AtomicInteger reads = new AtomicInteger();
         private final AtomicInteger mutations = new AtomicInteger();
         private final AtomicInteger acquisitions = new AtomicInteger();
         private final AtomicInteger yields = new AtomicInteger();
         private final AtomicInteger retirements = new AtomicInteger();
+        private final AtomicInteger exits = new AtomicInteger();
         private volatile ExecutionOwnerRejected.Reason denial;
         private final AtomicInteger lookups = new AtomicInteger();
         private volatile Reply reply = Reply.LIVE;
+        private volatile WorkReply workReply = WorkReply.LIVE;
+        private volatile ExecutionOwnerMutationRequest pendingWork;
+        private volatile ExecutionOwnerMutationReceipt workReceipt;
         private volatile boolean ready = true;
         private volatile boolean registered = true;
         private volatile CoordinatorProcessFence currentFence = OWNER;
@@ -535,10 +1073,13 @@ final class MetaExecutionAnchorStoreTest {
         private volatile boolean previousOwner;
         private volatile boolean staleClaim;
         private volatile boolean replaceAfterRenewal;
+        private volatile boolean renewBeforeReservation;
+        private volatile ExecutionOwnerMutationRequest rejectedReservation;
         private volatile boolean loseYield;
         private volatile boolean loseRetirement;
         private volatile boolean retirementReady = true;
         private volatile boolean staleRead;
+        private volatile boolean regressingLeader;
         private volatile boolean sameTickClose;
         private volatile CurrentExecutionAnchor other;
         private volatile PersistedExecutionOwnership persisted;
@@ -551,6 +1092,7 @@ final class MetaExecutionAnchorStoreTest {
         @Override
         public void readExecutionOwnership(ReadExecutionOwnershipRequest request,
                 StreamObserver<ReadExecutionOwnershipResponse> out) {
+            reads.incrementAndGet();
             readDeadline = request.getAbsoluteDeadline();
             var now = Instant.now();
             var observation = ExecutionOwnershipObservation.newBuilder().setRoute(request.getRoute())
@@ -560,7 +1102,9 @@ final class MetaExecutionAnchorStoreTest {
             if (persisted != null && request.getExecutionId().equals(persisted.getAnchor().getExecutionId())) {
                 var expiry = persisted.getAnchor().getExpiresAt();
                 boolean live = Instant.ofEpochSecond(expiry.getEpochSecond(), expiry.getNano()).isAfter(now);
-                observation.setOwner(persisted).setRetirementReady(retirementReady && !persisted.getRetired() && live);
+                boolean joined = !persisted.hasCoordinatorWork() || persisted.getCoordinatorWork().getExited();
+                observation.setOwner(persisted).setRetirementReady(retirementReady && !persisted.getRetired()
+                        && live && joined);
             } else if (previousOwner) {
                 observation.setOwner(PersistedExecutionOwnership.newBuilder().setVersion(1)
                         .setRecoveryDrainState(0).setRetired(false)
@@ -578,6 +1122,15 @@ final class MetaExecutionAnchorStoreTest {
                 StreamObserver<ExecutionOwnerMutationResponse> out) {
             int revision = 10 + mutations.incrementAndGet();
             original = request;
+            if (request.hasReserveCoordinatorWork() && renewBeforeReservation) {
+                renewBeforeReservation = false;
+                rejectedReservation = request;
+                renew(at(Instant.now().plus(LEASE)));
+                out.onNext(ExecutionOwnerMutationResponse.newBuilder().setRejected(
+                        ExecutionOwnerRejected.newBuilder().setReason(ExecutionOwnerRejected.Reason.CONFLICT)).build());
+                out.onCompleted();
+                return;
+            }
             if (denial != null) {
                 out.onNext(ExecutionOwnerMutationResponse.newBuilder()
                         .setRejected(ExecutionOwnerRejected.newBuilder().setReason(denial)).build());
@@ -589,7 +1142,9 @@ final class MetaExecutionAnchorStoreTest {
                     .setAppliedRevision(revision).setOwner(OWNER);
             var now = Instant.now();
             var grant = anchor(now.plus(shift), 9);
-            if (request.hasClaimExpired()) {
+            if (held != null && request.hasClaimExpired()) {
+                result.setClaimedExpired(ExecutionClaimedExpired.getDefaultInstance());
+            } else if (request.hasClaimExpired()) {
                 if (staleClaim) {
                     grant = grant.toBuilder().setExecutionId("stale").setFencingToken(10).build();
                 } else {
@@ -603,6 +1158,24 @@ final class MetaExecutionAnchorStoreTest {
                 result.setClaimedExpired(ExecutionClaimedExpired.newBuilder().addAnchors(grant));
             } else if (request.hasRenewOwned()) {
                 result.setRenewedOwned(renew(grant.getExpiresAt()));
+            } else if (request.hasReserveCoordinatorWork() || request.hasExitCoordinatorWork()) {
+                if (workReply != WorkReply.LIVE) {
+                    pendingWork = request;
+                    if (workReply == WorkReply.DROP_BEFORE_APPLY) {
+                        out.onError(Status.UNAVAILABLE.asRuntimeException());
+                        return;
+                    }
+                }
+                var action = request.hasReserveCoordinatorWork()
+                        ? request.getReserveCoordinatorWork() : request.getExitCoordinatorWork();
+                var work = ExecutionCoordinatorWork.newBuilder().setDomainId(action.getDomainId())
+                        .setToken(action.getExpected().getFencingToken())
+                        .setIncarnationId(action.getExpected().getOwnerIncarnation())
+                        .setExited(request.hasExitCoordinatorWork());
+                persisted = persisted.toBuilder().setVersion(persisted.getVersion() + 1)
+                        .setCoordinatorWork(work).build();
+                if (request.hasExitCoordinatorWork()) exits.incrementAndGet();
+                result.setAnchor(persisted);
             } else if (request.hasYieldOwner() || request.hasRetireOwner()) {
                 if (request.hasRetireOwner()) retirements.incrementAndGet();
                 else yields.incrementAndGet();
@@ -630,6 +1203,22 @@ final class MetaExecutionAnchorStoreTest {
                 result.setAnchor(persisted);
             }
             receipt = result.build();
+            if ((held == HeldReply.CLAIM && request.hasClaimExpired())
+                    || (held == HeldReply.RESERVE && request.hasReserveCoordinatorWork())) {
+                arrived.countDown();
+                try {
+                    assertTrue(resume.await(6, TimeUnit.SECONDS), "Held mTLS response was never released");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                }
+            }
+            if (request.equals(pendingWork)) {
+                // Retain the exact original receipt even after a successful process-wide renewal.
+                workReceipt = receipt;
+                out.onError(Status.UNAVAILABLE.asRuntimeException());
+                return;
+            }
             if (drainOnMutation) ready = false;
             if (replaceOnMutation) currentFence = OWNER.toBuilder().setGeneration(2).setToken(2).build();
             if (retireOnMutation) registered = false;
@@ -659,14 +1248,17 @@ final class MetaExecutionAnchorStoreTest {
         public void resolveExecutionOwner(ResolveExecutionOwnerRequest request,
                 StreamObserver<ResolveExecutionOwnerResponse> out) {
             lookups.incrementAndGet();
-            resolved = request.getOriginal();
+            var target = request.getOriginal();
+            resolved = target;
             var result = ResolveExecutionOwnerResponse.newBuilder();
-            if (reply == Reply.MISSING) {
-                result.setMissing(ExecutionOwnerMissing.newBuilder().setOperationId(original.getOperationId())
-                        .setIntentSha256(original.getIntentSha256()).setObservedAt(at(Instant.now()))
-                        .setApplied(APPLIED));
+            boolean marker = target.equals(pendingWork);
+            if (reply == Reply.MISSING || marker && (workReply != WorkReply.LIVE || workReceipt == null)) {
+                result.setMissing(ExecutionOwnerMissing.newBuilder().setOperationId(target.getOperationId())
+                        .setIntentSha256(target.getIntentSha256()).setObservedAt(at(Instant.now()))
+                        .setApplied(APPLIED.toBuilder().setNodeId(regressingLeader ? 2 : 1)
+                                .setIndex((regressingLeader ? 9 : 10) + mutations.get())));
             } else {
-                result.setReceipt(receipt);
+                result.setReceipt(marker ? workReceipt : receipt);
             }
             out.onNext(result.build());
             out.onCompleted();

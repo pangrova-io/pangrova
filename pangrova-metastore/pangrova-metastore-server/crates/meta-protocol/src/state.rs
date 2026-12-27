@@ -205,25 +205,22 @@ pub struct AnchorState {
     pub recovery_drain_state: u8,
     pub retired: bool,
     pub query_tenant: Option<String>,
-    pub coordinator_work_token: Option<i64>,
-    pub coordinator_work_identity: Option<(String, String)>,
-    pub coordinator_work_exited: bool,
+    pub coordinator_work: Option<crate::execution::owner::CoordinatorWork>,
     pub quality_parent: Option<(String, i64)>,
 }
 impl AnchorState {
+    pub fn coordinator_work_pending(&self) -> bool {
+        self.coordinator_work
+            .as_ref()
+            .is_some_and(|work| !work.exited)
+    }
+
     fn payload(&self) -> Result<Vec<u8>, CodecError> {
         let mut p = Vec::new();
         append_anchor(&self.anchor, &mut p)?;
         if self.version <= 0
             || self.recovery_drain_state > 2
-            || (self.retired
-                && self.coordinator_work_token.is_some()
-                && !self.coordinator_work_exited)
-            || self
-                .coordinator_work_token
-                .is_some_and(|t| t <= 0 || t > self.anchor.fencing_token)
-            || (self.coordinator_work_token.is_none()
-                && (self.coordinator_work_identity.is_some() || self.coordinator_work_exited))
+            || (self.coordinator_work_pending() && self.query_tenant.is_none())
         {
             return Err(CodecError::Inconsistent);
         }
@@ -237,27 +234,14 @@ impl AnchorState {
         } else {
             p.push(0);
         }
-        match self.coordinator_work_token {
-            None => p.push(0),
-            Some(t) => {
-                p.push(1);
-                p.extend(t.to_be_bytes());
-            }
-        }
-        match &self.coordinator_work_identity {
-            None => p.push(0),
-            Some((d, i)) => {
-                text(d)?;
-                text(i)?;
-                if d.contains('\0') || i.contains('\0') {
-                    return Err(CodecError::Bounds);
-                }
-                p.push(1);
-                framed(&mut p, d.as_bytes())?;
-                framed(&mut p, i.as_bytes())?;
-            }
-        }
-        p.push(u8::from(self.coordinator_work_exited));
+        crate::execution::owner::CoordinatorWork::append(
+            self.coordinator_work.as_ref(),
+            &self.anchor,
+            self.version,
+            self.recovery_drain_state,
+            self.retired,
+            &mut p,
+        )?;
         match &self.quality_parent {
             None => p.push(0),
             Some((id, t)) => {
@@ -297,17 +281,7 @@ impl AnchorState {
             } else {
                 None
             },
-            coordinator_work_token: if flag(&mut c)? {
-                Some(c.u64()? as i64)
-            } else {
-                None
-            },
-            coordinator_work_identity: if flag(&mut c)? {
-                Some((read_text(&mut c)?, read_text(&mut c)?))
-            } else {
-                None
-            },
-            coordinator_work_exited: flag(&mut c)?,
+            coordinator_work: crate::execution::owner::CoordinatorWork::read(&mut c)?,
             quality_parent: if flag(&mut c)? {
                 Some((read_text(&mut c)?, c.u64()? as i64))
             } else {
@@ -2126,9 +2100,12 @@ mod tests {
             recovery_drain_state: 2,
             retired: false,
             query_tenant: None,
-            coordinator_work_token: Some(4),
-            coordinator_work_identity: Some(("domain".into(), "incarnation".into())),
-            coordinator_work_exited: true,
+            coordinator_work: Some(crate::execution::owner::CoordinatorWork {
+                token: 4,
+                domain_id: "12345678-1234-4234-9234-123456789abc".into(),
+                incarnation_id: "incarnation".into(),
+                exited: true,
+            }),
             quality_parent: Some(("parent".into(), 4)),
         };
         (
@@ -2139,6 +2116,29 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn pending_work_requires_a_tenant_reservation_before_recovery() {
+        let (mut active, _) = anchor(&command(), "execution", 100);
+        active.quality_parent = None;
+        active.query_tenant = Some("tenant".into());
+        active.recovery_drain_state = 0;
+        let work = active.coordinator_work.as_mut().unwrap();
+        work.exited = false;
+        work.token = active.anchor.fencing_token;
+        work.incarnation_id = active.anchor.owner_incarnation.clone();
+        let encoded = active.encode(10).unwrap();
+        assert_eq!(AnchorState::decode(&encoded).unwrap().1, active);
+        for (version, drain, tenant) in [(1, 0, true), (3, 1, true), (3, 2, true), (3, 0, false)] {
+            let mut invalid = active.clone();
+            invalid.version = version;
+            invalid.recovery_drain_state = drain;
+            if !tenant {
+                invalid.query_tenant = None;
+            }
+            assert_eq!(invalid.encode(10), Err(CodecError::Inconsistent));
+        }
+    }
+
     #[test]
     fn journal_enabled_execution_budget_requires_exact_snapshot_feature() {
         use crate::execution::owner::{budget_key, ExecutionOwnerBudget, EXECUTION_OWNER_FEATURE};

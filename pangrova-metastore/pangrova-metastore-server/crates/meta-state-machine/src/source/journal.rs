@@ -1590,6 +1590,129 @@ impl PinnedJournalAcceptance<'_, '_> {
     }
 }
 
+/// Dispatch and retirement consult the same primary under the execution
+/// transaction. A missing record has different semantics for the two actions.
+fn execution_journal(
+    view: &ReadView<'_>,
+    generation: u64,
+    applied: PersistedLogId,
+    query: &str,
+    max_event_bytes: u64,
+    batch: Option<&mut AtomicBatch>,
+) -> io::Result<Option<(u64, QueryJournalRecord)>> {
+    let key = journal::query_acceptance_key(generation, query).map_err(err)?;
+    let raw = view.read(Family::State, &key).map_err(err)?;
+    if let Some(batch) = batch {
+        batch
+            .compare(Family::State, &key, raw.as_deref())
+            .map_err(err)?;
+    }
+    let Some(bytes) = raw else {
+        return Ok(None);
+    };
+    let (revision, record) = QueryJournalRecord::decode(&bytes, max_event_bytes).map_err(err)?;
+    prior(revision, applied.index)?;
+    record.require_at(applied).map_err(err)?;
+    if record.query_id() != query {
+        return Err(err("execution journal identity mismatch"));
+    }
+    Ok(Some((revision, record)))
+}
+
+/// The proposed execution marker and the journal limit of its owning scope.
+pub(crate) struct WorkReservation<'a> {
+    pub anchor: &'a AnchorState,
+    pub command: &'a owner::ExecutionOwnerCommand,
+    pub deadline: meta_protocol::command::InstantValue,
+    pub max_event_bytes: u64,
+}
+
+/// Only the committed, still open admission of the exact original process
+/// may start local work. A pending terminal transfer already closes admission.
+pub(crate) fn permits_coordinator_work(
+    view: &ReadView<'_>,
+    hard: &crate::SelectedHardState,
+    reservation: WorkReservation<'_>,
+    batch: &mut AtomicBatch,
+    capacity: CommittedCapacity,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<bool> {
+    let WorkReservation {
+        anchor,
+        command,
+        deadline,
+        max_event_bytes,
+    } = reservation;
+    let generation = hard.generation;
+    let applied = hard
+        .applied
+        .ok_or_else(|| err("work before applied baseline"))?;
+    let grant = &anchor.anchor;
+    let Some((revision, record)) = execution_journal(
+        view,
+        generation,
+        applied,
+        &grant.execution_id,
+        max_event_bytes,
+        Some(batch),
+    )?
+    else {
+        return Ok(false);
+    };
+    let Some(accepted) = record.active_accepted() else {
+        return Ok(false);
+    };
+    let original = &accepted.original_owner;
+    if anchor.query_tenant.as_deref() != Some(accepted.subject.tenant.as_str())
+        || original.owner_id != grant.owner_id
+        || original.owner_incarnation != grant.owner_incarnation
+        || original.fence != grant.fencing_token
+        || original.coordinator_certificate_sha256 != command.certificate_sha256
+        || original.coordinator_enrollment_revision != command.enrollment_revision
+    {
+        return Ok(false);
+    }
+    let index = QueryJournalIdempotency::for_record(&record, max_event_bytes).map_err(err)?;
+    let key =
+        journal::query_idempotency_key(generation, &index.principal, index.idempotency_key_sha256)
+            .map_err(err)?;
+    let raw = crate::preimage::need(view, Family::Auxiliary, &key)?;
+    if raw != index.encode(revision).map_err(err)? {
+        return Err(err("coordinator work journal primary/index mismatch"));
+    }
+    batch
+        .compare(Family::Auxiliary, &key, Some(&raw))
+        .map_err(err)?;
+    // Journal acceptance can outlive the admission which authorized it. Recheck from
+    // this same view only for the first dispatch, never for exit or receipt replay.
+    let mut selected =
+        Selected::at_prior_committed(view, generation, applied, hard.membership.clone(), capacity);
+    let Some(admission) = current_admission(
+        &mut selected,
+        &command.route,
+        &grant.execution_id,
+        &accepted.subject,
+        command.observed_at,
+        provider,
+    )?
+    else {
+        return Ok(false);
+    };
+    let horizon = admission.expires_at.min(grant.expires_at);
+    if selected.exhausted
+        || record.require_original_admission(&admission).is_err()
+        || journal::require_start_deadline(command.observed_at, deadline, horizon).is_err()
+    {
+        return Ok(false);
+    }
+    // Execution authorization already compared this exact group from the same view.
+    // The batch rejects a second compare of the same key.
+    let group = directory::group_key(generation, &command.route.group_id).map_err(err)?;
+    selected.raw.remove(&(Family::State, group));
+    selected.compare(batch)?;
+    Ok(true)
+}
+
 /// A request that never reserved a journal event has no pending work here.
 /// An existing reservation holds the charge through the terminal commit.
 pub(crate) fn permits_retirement(
@@ -1600,21 +1723,8 @@ pub(crate) fn permits_retirement(
     max_event_bytes: u64,
     batch: Option<&mut AtomicBatch>,
 ) -> io::Result<bool> {
-    let key = journal::query_acceptance_key(generation, query).map_err(err)?;
-    let raw = view.read(Family::State, &key).map_err(err)?;
-    if let Some(batch) = batch {
-        batch
-            .compare(Family::State, &key, raw.as_deref())
-            .map_err(err)?;
-    }
-    let Some(bytes) = raw else {
-        return Ok(true);
-    };
-    let (revision, record) = QueryJournalRecord::decode(&bytes, max_event_bytes).map_err(err)?;
-    prior(revision, applied.index)?;
-    record.require_at(applied).map_err(err)?;
-    if record.query_id() != query {
-        return Err(err("execution retirement journal identity mismatch"));
-    }
-    Ok(record.terminal())
+    Ok(
+        execution_journal(view, generation, applied, query, max_event_bytes, batch)?
+            .is_none_or(|(_, record)| record.terminal()),
+    )
 }

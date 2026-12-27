@@ -2,6 +2,10 @@ package org.pangrova.coordinator.query.statement;
 import org.pangrova.query.dispatch.StatementResult;
 
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.coordinator.task.CoordinatorTaskTracker;
+import org.pangrova.execution.task.DispatchResult;
+import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.coordinator.query.execution.dispatch.*;
@@ -16,9 +20,13 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
  * Verifies StatementDispatcher rejects operations when AccessControl denies permission.
@@ -47,8 +55,8 @@ class StatementDispatcherAccessControlTest {
         DropTableStatement drop = new DropTableStatement(
                 Identifier.of("catalog", "schema", "orders"), false);
 
-        assertThatThrownBy(() -> dispatcher.executeDirect(
-                drop, null, "q-drop", SESSION_WITH_USER))
+        assertThatThrownBy(() -> dispatcher.tryDispatch(
+                null, drop, "q-drop", SESSION_WITH_USER))
                 .isInstanceOf(AccessDeniedException.class);
     }
 
@@ -60,7 +68,7 @@ class StatementDispatcherAccessControlTest {
                 Identifier.of("catalog", "schema", "orders"), false);
 
         // No AccessControl — permission check skipped, factory executes normally
-        dispatcher.executeDirect(drop, null, "q-no-ac", SESSION_WITH_USER);
+        dispatcher.tryDispatch(null, drop, "q-no-ac", SESSION_WITH_USER).toCompletableFuture().join();
     }
 
     @Test
@@ -71,7 +79,7 @@ class StatementDispatcherAccessControlTest {
                 Identifier.of("catalog", "schema", "orders"), false);
 
         // Null user — permission check skipped, factory executes normally
-        dispatcher.executeDirect(drop, null, "q-null-user", SESSION_NO_USER);
+        dispatcher.tryDispatch(null, drop, "q-null-user", SESSION_NO_USER).toCompletableFuture().join();
     }
 
     @Test
@@ -87,7 +95,7 @@ class StatementDispatcherAccessControlTest {
         var grant = new ExecutionAnchor(SESSION_WITH_USER.queryId(), "coord", "incarnation", 4, now, now.plusSeconds(30));
         var observed = new java.util.concurrent.atomic.AtomicReference<ExecutionAnchor>();
         var dispatcher = new StatementDispatcher(context, proposed -> {
-            observed.set(proposed);
+            observed.set(proposed.journalGrant());
             return false;
         });
         var state = new QueryStateMachine();
@@ -98,6 +106,94 @@ class StatementDispatcherAccessControlTest {
                 .hasMessageContaining("Coordinator statement grant no longer permits execution");
         assertThat(observed.get()).isSameAs(grant);
         assertThat(invoked.get()).isFalse();
+    }
+
+    @Test
+    void cancellationBeforeReservationReturnsPreventsFirstLocalWrite() {
+        var owner = new LocalStatement();
+        var writes = new AtomicInteger();
+        var rejection = catchThrowable(() -> owner.dispatch((statement, context) -> {
+            writes.incrementAndGet();
+            return new StatementResult(List.of(), List.of(), null, StatementCategory.DDL);
+        }, () -> {
+            // Cancellation wins while the successful reservation reply is still outstanding.
+            assertThat(owner.state.tryTransition(QueryState.CANCELLED)).isTrue();
+        }));
+
+        assertThat(writes.get()).isZero();
+        assertThat(rejection).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Connector query admission is closed");
+        assertThat(owner.state.getState()).isEqualTo(QueryState.CANCELLED);
+        owner.requireDrained();
+    }
+
+    @Test
+    void cancellationAfterLocalStartWaitsForPhysicalExit() {
+        var owner = new LocalStatement();
+        var running = new CompletableFuture<StatementResult>();
+        var result = owner.dispatch(new MetadataTask<>() {
+            @Override public StatementResult execute(DropTableStatement statement, StatementExecutionContext context) {
+                throw new AssertionError("Expected the asynchronous statement path");
+            }
+
+            @Override public CompletionStage<StatementResult> start(DropTableStatement statement,
+                    StatementExecutionContext context) {
+                return running;
+            }
+        }, () -> {});
+        assertThat(owner.state.tryTransition(QueryState.CANCELLED)).isTrue();
+        assertThat(owner.tracker.tryClaimQueryCleanup(owner.id)).isFalse();
+
+        var failure = new IllegalStateException("cancelled local task exited");
+        running.completeExceptionally(failure);
+        assertThatThrownBy(() -> result.toCompletableFuture().join()).hasCause(failure);
+        owner.requireDrained();
+    }
+
+    @Test
+    void synchronousLocalStartFailureReleasesTheOriginalOperation() {
+        var owner = new LocalStatement();
+        var failure = new IllegalArgumentException("local statement rejected");
+        assertThatThrownBy(() -> owner.dispatch((statement, context) -> {
+            throw failure;
+        }, () -> {})).isSameAs(failure);
+        owner.requireDrained();
+    }
+
+    private static final class LocalStatement {
+        private final String id = SESSION_WITH_USER.queryId();
+        private final QueryStateMachine state = new QueryStateMachine();
+        private final CoordinatorTaskTracker tracker = new CoordinatorTaskTracker();
+        private final ExecutionAnchor grant;
+        private int reservations;
+
+        private LocalStatement() {
+            var now = Instant.now();
+            grant = new ExecutionAnchor(id, "coord", "incarnation", 4, now, now.plusSeconds(30));
+            state.bindJournalGrant(grant);
+        }
+
+        private CompletionStage<DispatchResult> dispatch(MetadataTask<DropTableStatement> drop, Runnable onReserved) {
+            var issued = state.bindConnectorAuthority(tracker.openQueryIssuance(id));
+            var factory = new MetadataExecutionFactory(Map.of(DropTableStatement.class, drop));
+            var context = new StatementDispatcherContext(null, List.of(factory), List.of(), null);
+            var dispatcher = new StatementDispatcher(context, proposed -> {
+                assertThat(proposed).isSameAs(state);
+                assertThat(proposed.journalGrant()).isSameAs(grant);
+                reservations++;
+                onReserved.run();
+                return true;
+            });
+            var statement = new DropTableStatement(Identifier.of("catalog", "schema", "orders"), false);
+            return dispatcher.tryDispatch(state, statement, id, SESSION_WITH_USER.withQueryAuthority(issued));
+        }
+
+        private void requireDrained() {
+            assertThat(reservations).isOne();
+            assertThat(state.journalGrant()).isSameAs(grant);
+            assertThat(tracker.tryClaimQueryCleanup(id)).isTrue();
+            tracker.retireQueryIssuance(id);
+        }
     }
 
     private static StatementDispatcher buildDispatcher(AccessControl accessControl) {

@@ -851,8 +851,8 @@ class QueryManagerDurableAcceptanceTest {
             throw new AssertionError("A rejected candidate cannot be queued");
         }
 
-        @Override public boolean reserveCoordinatorStatement(ExecutionAnchor anchor) {
-            return local.reserveCoordinatorStatement(anchor);
+        @Override public boolean reserveCoordinatorStatement(QueryStateMachine state) {
+            return local.reserveCoordinatorStatement(state);
         }
         @Override public void purgeExpiredAcceptances() { local.purgeExpiredAcceptances(); }
         @Override public void terminal(QueryTerminalCleanup.Context context) { local.terminal(context); }

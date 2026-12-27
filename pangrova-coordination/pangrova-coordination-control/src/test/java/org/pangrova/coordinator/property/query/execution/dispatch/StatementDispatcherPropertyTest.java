@@ -1,6 +1,10 @@
 package org.pangrova.coordinator.property.query.execution.dispatch;
 
+import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.parser.api.enums.BinaryExpressionOperator;
+import org.pangrova.parser.format.AstPrinter;
+import org.pangrova.planner.analysis.SqlCompiler;
+import org.pangrova.planner.api.exception.PlannerException;
 import org.pangrova.parser.api.ast.statement.tenant.GrantTenantStatement;
 import org.pangrova.parser.api.ast.statement.tenant.RevokeTenantStatement;
 import org.pangrova.query.dispatch.StatementResult;
@@ -836,31 +840,31 @@ class StatementDispatcherPropertyTest {
     // ── Property 5: Unsupported statement rejection ──
 
     /**
-     * Property 5: Unsupported statement rejection — for any unsupported statement
-     * (such as USE BRANCH),
-     * {@code StatementDispatcher.executeDirect()} rejects execution.
-     *
-     * <p>Unsupported statements categorize to UNKNOWN, so {@code isRoutable()} returns
-     * false and {@code executeDirect()} throws before reaching the factory lookup.</p>
-     *
-     * <p><b>Validates: Requirements 8.2</b></p>
+     * An unregistered maintenance statement cannot start local work or produce
+     * a relational plan for the same SQL.
      */
     @Property(tries = 100)
     @Tag("Feature: statement-routing-unification, Property 5: Unsupported statement rejection")
-    void unsupportedStatementsAreRejectedByDispatcher(
-            @ForAll("unsupportedStatements") Statement stmt) {
-        StatementDispatcher dispatcher = buildDispatcher(List.of(), List.of());
+    void unsupportedStatementsCannotExecute(@ForAll("unsupportedStatements") Statement stmt) {
+        var listener = new RecordingCompletionListener();
+        var dispatcher = buildDispatcher(List.of(), List.of(listener));
+        var session = new QuerySession("q-unsupported", Map.of(), TEST_USER, null, Optional.empty(),
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(Map.of(), Map.of(), Map.of()),
+                Map.of(), false, java.util.OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
 
-        assertThatThrownBy(() -> dispatcher.executeDirect(
-                stmt, null, "q-unsupported",
-                new QuerySession("q-unsupported", Map.of(), TEST_USER, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
-                        new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
-                        java.util.Map.of(), false, java.util.OptionalLong.empty(),
-                        java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())))
+        assertThat(dispatcher.isRoutable(stmt)).isFalse();
+        assertThat(dispatcher.tryDispatch(null, stmt, session.queryId(), session)).isNull();
+        assertThat(listener.events).isEmpty();
+
+        // A dispatch miss hands the statement to the relational planner.
+        var compiler = new SqlCompiler();
+        var sql = new AstPrinter().print(stmt);
+        assertThat(compiler.parseToAst(sql)).isEqualTo(stmt);
+        assertThatThrownBy(() -> compiler.compileForPolicyApplication(sql))
                 .as("Unsupported %s must be rejected", stmt.getClass().getSimpleName())
-                .isInstanceOfAny(
-                        UnsupportedOperationException.class,
-                        org.pangrova.common.exception.PangrovaException.class);
+                .isInstanceOfSatisfying(PlannerException.class, failure ->
+                        assertThat(failure.getErrorCode()).isEqualTo(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE));
     }
 
     // ── Property 6: Direct pre-parsed execution equivalence ──
@@ -875,7 +879,7 @@ class StatementDispatcherPropertyTest {
 
     /**
      * Property 6: Direct pre-parsed execution equivalence — for any routable statement
-     * with a registered factory, executing via {@code executeDirect(stmt, ...)} produces
+     * with a registered factory, executing via {@code tryDispatch} produces
      * a result (factory executes successfully and completion events fire).
      *
      * <p>Uses a stub factory that returns a fixed result for all DDL statements.
@@ -886,19 +890,20 @@ class StatementDispatcherPropertyTest {
      */
     @Property(tries = 100)
     @Tag("Feature: statement-routing-unification, Property 6: Direct pre-parsed execution equivalence")
-    void executeDirectProducesResultForRegisteredFactory(
+    void registeredFactoryCompletesPreparsedStatement(
             @ForAll("factoryHandledStatements") Statement stmt) {
         var recordingListener = new RecordingCompletionListener();
         StatementDispatcher dispatcher = buildDispatcher(
                 List.of(new StubDdlFactory()), List.of(recordingListener));
 
-        // executeDirect with null QueryStateMachine — factory executes, events fire
-        dispatcher.executeDirect(
-                stmt, null, "q-direct",
+        var completion = dispatcher.tryDispatch(
+                null, stmt, "q-direct",
                 new QuerySession("q-direct", Map.of(), TEST_USER, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
                         new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
                         java.util.Map.of(), false, java.util.OptionalLong.empty(),
                         java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
+
+        assertThat(completion.toCompletableFuture().join()).isNull();
 
         // Verify factory executed and completion event fired
         assertThat(recordingListener.events)
@@ -927,12 +932,14 @@ class StatementDispatcherPropertyTest {
                 List.of(new StubDdlFactory()), List.of(listener1, listener2));
 
         String queryId = "q-completion-" + stmt.getClass().getSimpleName();
-        dispatcher.executeDirect(
-                stmt, null, queryId,
+        var completion = dispatcher.tryDispatch(
+                null, stmt, queryId,
                 new QuerySession(queryId, Map.of(), TEST_USER, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
                         new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
                         java.util.Map.of(), false, java.util.OptionalLong.empty(),
                         java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
+
+        assertThat(completion.toCompletableFuture().join()).isNull();
 
         // Both listeners must have received exactly one event
         assertThat(listener1.events)

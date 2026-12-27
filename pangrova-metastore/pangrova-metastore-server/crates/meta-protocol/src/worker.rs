@@ -23,7 +23,6 @@ mod transition;
 pub use authority::WorkerAdmissionAuthority;
 pub use budget::WorkerRegistryBudget;
 pub use command::WorkerCommand;
-pub(crate) use identity::canonical_uuid;
 pub use identity::{WorkerFence, WorkerIdentity};
 pub use intent::{RegisterMode, WorkerAction, WorkerIntent};
 pub use keys::{

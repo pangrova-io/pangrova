@@ -29,7 +29,7 @@ use meta_protocol::{
         RootActorEnrollment, RootActorRole, EXECUTION_OWNER_SCOPE,
         SECURITY_SOURCE_PUBLICATION_SCOPE,
     },
-    root::scope::{RegistryProvisionPolicy, RootScopeSpec},
+    root::scope::{RegistryProvisionPolicy, RootScopeSpec, MIN_EXECUTION_RECEIPTS},
     snapshot::{SnapshotFamily, SnapshotLimits},
     source::bootstrap::command::{SourceBootstrapCommand, SourceBootstrapIntent},
     source::bootstrap::import::{SourceBootstrapAction, SourceBootstrapImportPage},
@@ -867,7 +867,7 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
             "fixture/execution-archive",
             32,
         );
-        execution_spec.receipt_budget.max_count = receipt_count.max(13);
+        execution_spec.receipt_budget.max_count = receipt_count.max(MIN_EXECUTION_RECEIPTS);
         let policy_sha256 = execution_spec.commitment().unwrap();
         let pending = root::begin_scope_replicated(
             db,
@@ -913,12 +913,9 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
             "",
         )
         .await;
-        if receipt_count < 13 {
-            // Original official workload expects two ordinary renew slots after
-            // initial acquisition. Provision valid real policy (not old min3), then
-            // consume only genuine typed empty-roster operations, leaving original
-            // acquire and two ordinary renewals (the later S27 charged acquire
-            // introduces its own reserve and must enlarge this setup accordingly).
+        if receipt_count < MIN_EXECUTION_RECEIPTS {
+            // Provision the full production policy, then use genuine typed
+            // empty-roster operations to leave the exact requested allowance.
             let g = generation(db);
             let (_, budget) = ReceiptBudget::decode(&value(
                 db,
@@ -1816,8 +1813,580 @@ async fn actual_selected_sql_roster_fills_original_128_at_required_scan_capacity
     drop(sm);
     drop(db);
 }
+fn check_exit_receipt_limits(
+    before: ReceiptBudget,
+    pending: ReceiptBudget,
+    grant: &AnchorState,
+) -> u64 {
+    let slot = owner::CoordinatorWork::exit_receipt_bytes(grant, pending)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.used_count, before.used_count + 1);
+    assert_eq!(pending.reserved_count, before.reserved_count + 1);
+    assert_eq!(pending.reserved_bytes, before.reserved_bytes + slot);
+    let amount = pending.used_bytes - before.used_bytes;
+    let count = pending.used_count + pending.reserved_count;
+    let bytes = pending.used_bytes + pending.reserved_bytes;
+    let admit = |max_count, max_bytes| {
+        ReceiptBudget {
+            max_count,
+            max_bytes,
+            ..before
+        }
+        .reserve_and_admit_encoded_bytes(amount, 1, slot)
+        .unwrap()
+    };
+    assert!(admit(count - 1, bytes).is_none());
+    assert!(admit(count, bytes - 1).is_none());
+    let full = admit(count, bytes).unwrap();
+    assert!(full.admit_encoded_bytes(1).unwrap().is_none());
+    assert!(full.admit_reserved_encoded_bytes(slot + 1, slot).is_err());
+    let short = full.admit_reserved_encoded_bytes(slot - 1, slot).unwrap();
+    assert_eq!(short.reserved_count, before.reserved_count);
+    assert_eq!(short.reserved_bytes, before.reserved_bytes);
+    assert_eq!(short.used_bytes + short.reserved_bytes, bytes - 1);
+    slot
+}
+
+async fn reject_invalid_work_snapshot(
+    sm: &mut RaftReplica,
+    budget_key: &[u8],
+    anchor_key: &[u8],
+    slot: u64,
+) {
+    let before = sm.applied_state().await.unwrap();
+    let original = sm.qualification_records().await.unwrap();
+    let selected = |key: &[u8]| {
+        &original
+            .iter()
+            .find(|(family, k, _)| *family == SnapshotFamily::State && k.as_slice() == &key[9..])
+            .unwrap()
+            .2
+    };
+    let (br, budget) = ReceiptBudget::decode(selected(budget_key)).unwrap();
+    // Keep the exact journal reserve while omitting the physical exit.
+    let mut missing = budget;
+    missing.reserved_count -= 1;
+    missing.reserved_bytes -= slot;
+    let mut excess = budget;
+    excess.reserved_bytes += 1;
+
+    // After renewal, the original Reserve receipt is older than the selected
+    // anchor. Changing just the domain preserves the index, token and charges.
+    let (ar, mut anchor) = AnchorState::decode(selected(anchor_key)).unwrap();
+    let work = anchor.coordinator_work.as_mut().unwrap();
+    assert!(!work.exited);
+    let other = "12345678-1234-4234-9234-123456789abd";
+    assert_ne!(work.domain_id, other);
+    work.domain_id = other.into();
+    let changed = anchor.encode(ar).unwrap();
+    assert_eq!(changed.len(), selected(anchor_key).len());
+    for (key, replacement, expected) in [
+        (
+            budget_key,
+            missing.encode(br).unwrap(),
+            "journal selected occupancy/receipt reserve closure mismatch",
+        ),
+        (
+            budget_key,
+            excess.encode(br).unwrap(),
+            "snapshot scope receipt future reserve differs from exact records",
+        ),
+        (
+            anchor_key,
+            changed,
+            "Coordinator work differs from retained execution receipt",
+        ),
+    ] {
+        let mut records = original.clone();
+        let row = records
+            .iter_mut()
+            .find(|(family, k, _)| *family == SnapshotFamily::State && k.as_slice() == &key[9..])
+            .unwrap();
+        row.2 = replacement;
+        let next =
+            crate::replica::snapshot::fixture::admin::id(before.0.as_ref().unwrap().index + 1);
+        let denied = match sm
+            .fixture_snapshot(Some(next), before.1.clone(), records)
+            .await
+        {
+            Ok(s) => sm.install_snapshot(&s.meta, s.snapshot).await.unwrap_err(),
+            Err(e) => e,
+        };
+        assert!(denied.to_string().contains(expected), "{denied}");
+        assert_eq!(sm.applied_state().await.unwrap(), before);
+        assert_eq!(sm.qualification_records().await.unwrap(), original);
+    }
+}
+
+/// Use the selected tenant grant and the real committed journal. The reserve,
+/// renewal and exit all run through the owning Raft state machine.
+async fn check_work_exit_budget(
+    db: &GroupDb,
+    sm: &mut RaftReplica,
+    f: &mut QualifiedExecutionFixture,
+    query: &str,
+) -> meta_protocol::command::AnchorReceipt {
+    let g = generation(db);
+    let key = state::authoritative_anchor_key(g, query).unwrap();
+    let primary = || value(db, Family::State, &key);
+    let budget = || {
+        ExecutionOwnerBudget::decode(&value(db, Family::State, &owner::budget_key(g).unwrap()))
+            .unwrap()
+            .1
+    };
+    let receipt_key = state::receipt_budget_key(g, EXECUTION_OWNER_SCOPE).unwrap();
+    let receipts = || {
+        ReceiptBudget::decode(&value(db, Family::State, &receipt_key))
+            .unwrap()
+            .1
+    };
+    let initial = receipts();
+    assert_eq!(initial.reserved_count, 5);
+    let before = budget();
+    let original = primary();
+    let grant = AnchorState::decode(&original).unwrap().1;
+    let expected = |version| owner::ExpectedExecution {
+        owner_id: grant.anchor.owner_id.clone(),
+        owner_incarnation: grant.anchor.owner_incarnation.clone(),
+        token: grant.anchor.fencing_token,
+        version,
+    };
+    let expiry = owner::expiry_key(g, grant.anchor.expires_at, query).unwrap();
+    let row_bytes = (expiry.len() + value(db, Family::Auxiliary, &expiry).len()) as u64;
+    let domain = "12345678-1234-4234-9234-123456789abc";
+    let reserve = ExecutionAction::ReserveCoordinatorWork {
+        old: expected(grant.version),
+        domain_id: domain.into(),
+    };
+    let result = f
+        .operation(db, sm, b"reserve-work", query, reserve.clone(), 5, 20)
+        .await;
+    assert!(
+        matches!(&result, TypedResponse::ExecutionOwner(_)),
+        "{result:?}"
+    );
+    let pending = primary();
+    let marker = u64::try_from(pending.len() - original.len()).unwrap();
+    assert!(marker > 0 && marker < row_bytes);
+    assert!(db.read(Family::Auxiliary, &expiry).unwrap().is_none());
+    let charged = budget();
+    let slot = check_exit_receipt_limits(
+        initial,
+        receipts(),
+        &AnchorState::decode(&pending).unwrap().1,
+    );
+    assert_eq!(charged.bytes, before.bytes + marker);
+    assert_eq!(charged.anchors, before.anchors);
+    assert_eq!(
+        charged.future_records().unwrap(),
+        before.future_records().unwrap()
+    );
+
+    // With a cap of B (the original charge), debiting the hidden row would
+    // wrongly admit reserve and strand exit. Test both sides of B + marker
+    // using the selected physical row sizes and the production admission code.
+    let admit = |limit| {
+        ExecutionOwnerBudget {
+            max_bytes: limit,
+            ..before
+        }
+        .replace_occupancy(before.bytes, charged.bytes, false, false)
+        .unwrap()
+    };
+    assert!(admit(before.bytes).is_none());
+    assert!(admit(charged.bytes - 1).is_none());
+    let exact = admit(charged.bytes).unwrap();
+    assert!(exact
+        .replace_occupancy(0, 1, false, false)
+        .unwrap()
+        .is_none());
+
+    let renewed = f
+        .operation(
+            db,
+            sm,
+            b"renew-work",
+            "",
+            ExecutionAction::RenewOwned {
+                lease_millis: 20_000,
+            },
+            5,
+            30,
+        )
+        .await;
+    assert!(matches!(renewed, TypedResponse::ExecutionOwner(ref r)
+        if matches!(&r.outcome, ExecutionOwnerOutcome::RenewedOwned { anchors }
+            if anchors.len() == 1 && anchors[0].execution_id == query)));
+    assert_eq!(
+        f.operation(db, sm, b"reserve-work", query, reserve, 5, 20)
+            .await,
+        result
+    );
+    let current = AnchorState::decode(&primary()).unwrap().1;
+    assert!(current.coordinator_work_pending());
+    assert_eq!(current.version, grant.version + 2);
+    let next_key = owner::expiry_key(g, current.anchor.expires_at, query).unwrap();
+    assert_ne!(next_key, expiry);
+    assert!(db.read(Family::Auxiliary, &next_key).unwrap().is_none());
+    assert_eq!(budget(), charged);
+    let full = receipts();
+    assert_eq!(full.used_count + full.reserved_count, full.max_count);
+    assert_eq!(full.reserved_bytes, initial.reserved_bytes + slot);
+    assert!(matches!(
+        f.operation(
+            db,
+            sm,
+            b"excess-renewal",
+            "",
+            ExecutionAction::RenewOwned {
+                lease_millis: 20_000,
+            },
+            5,
+            30
+        )
+        .await,
+        TypedResponse::NotAdmitted { .. }
+    ));
+    assert_eq!(receipts(), full);
+    Box::pin(reject_invalid_work_snapshot(sm, &receipt_key, &key, slot)).await;
+
+    let exit = ExecutionAction::ExitCoordinatorWork {
+        old: expected(current.version),
+        domain_id: domain.into(),
+    };
+    let operation = [b'x'; 128];
+    let joined = f
+        .operation(db, sm, &operation, query, exit.clone(), 5, 30)
+        .await;
+    assert!(
+        matches!(&joined, TypedResponse::ExecutionOwner(_)),
+        "{joined:?}"
+    );
+    assert_eq!(
+        f.operation(db, sm, &operation, query, exit, 5, 30).await,
+        joined
+    );
+    let after = receipts();
+    assert_eq!(after.reserved_count, initial.reserved_count);
+    assert_eq!(after.reserved_bytes, initial.reserved_bytes);
+    assert_eq!(after.used_count, full.used_count + 1);
+    assert_eq!(after.used_bytes, full.used_bytes + slot);
+    let materialized = value(db, Family::Auxiliary, &next_key);
+    assert_eq!((next_key.len() + materialized.len()) as u64, row_bytes);
+    assert_eq!(budget(), charged);
+    assert_eq!(
+        exact
+            .replace_occupancy(charged.bytes, budget().bytes, false, false)
+            .unwrap(),
+        Some(exact)
+    );
+    assert!(!sm.qualification_records().await.unwrap().is_empty());
+    current.anchor
+}
+
+// Prepare an Exit after grant expiry, but do not deliver it. The membership
+// service then commits its own clock at exactly the original Exit deadline.
+async fn snapshot_delayed_exit(
+    db: &GroupDb,
+    sm: &mut RaftReplica,
+    f: &mut QualifiedExecutionFixture,
+    query: &str,
+) -> TypedCommand {
+    let g = generation(db);
+    let key = state::authoritative_anchor_key(g, query).unwrap();
+    let grant = AnchorState::decode(&value(db, Family::State, &key))
+        .unwrap()
+        .1;
+    let expected = |version| owner::ExpectedExecution {
+        owner_id: grant.anchor.owner_id.clone(),
+        owner_incarnation: grant.anchor.owner_incarnation.clone(),
+        token: grant.anchor.fencing_token,
+        version,
+    };
+    let domain = "12345678-1234-4234-9234-123456789abc";
+    let reserve = ExecutionAction::ReserveCoordinatorWork {
+        old: expected(grant.version),
+        domain_id: domain.into(),
+    };
+    let reserved = f
+        .operation(db, sm, b"reserve-work", query, reserve, 5, 20)
+        .await;
+    assert!(
+        matches!(reserved, TypedResponse::ExecutionOwner(_)),
+        "{reserved:?}"
+    );
+    let pending = value(db, Family::State, &key);
+    let current = AnchorState::decode(&pending).unwrap().1;
+    assert!(current.coordinator_work_pending());
+    assert!(current.anchor.expires_at < time(&f.root, 25));
+    let exit = ExecutionAction::ExitCoordinatorWork {
+        old: expected(current.version),
+        domain_id: domain.into(),
+    };
+    let delayed = f.command(db, b"delayed-exit", query, exit, 25, 26);
+    let registry = f
+        .root
+        .active_scopes
+        .iter()
+        .find(|r| r.scope_id == COORDINATOR_REGISTRY_SCOPE)
+        .unwrap();
+    let renew = CoordinatorMembershipCommand::from_intent(
+        &CoordinatorMembershipIntent {
+            operation_id: b"renew-before-delayed-exit".to_vec(),
+            certificate_sha256: f.certificate,
+            enrollment_revision: f.enrollment_revision,
+            absolute_deadline: time(&f.root, 30),
+            action: CoordinatorMembershipAction::Renew {
+                expected: f.coordinator.clone(),
+                lease_millis: 60_000,
+            },
+        },
+        registry.clone(),
+        time(&f.root, 26),
+        1,
+        Some(empty_evidence(db, COORDINATOR_REGISTRY_SCOPE)),
+    )
+    .unwrap();
+    let result = apply(sm, &mut f.root, TypedCommand::CoordinatorMembership(renew)).await;
+    let TypedResponse::CoordinatorMembership(receipt) = result else {
+        panic!("membership renewal failed: {result:?}");
+    };
+    assert_eq!(receipt.fence, f.coordinator);
+    let clock = state::clock_key(g, COORDINATOR_REGISTRY_SCOPE).unwrap();
+    let (revision, floor) = state::decode_clock(&value(db, Family::State, &clock)).unwrap();
+    assert_eq!(revision, receipt.applied_revision);
+    assert_eq!(floor, time(&f.root, 26));
+    assert_eq!(
+        receipt.expires_at,
+        state::plus_millis(floor, 60_000).unwrap()
+    );
+    assert_eq!(value(db, Family::State, &key), pending);
+
+    let rows = sm.qualification_records().await.unwrap();
+    let (_, membership) = sm.applied_state().await.unwrap();
+    let next = crate::replica::snapshot::fixture::admin::id(f.root.next_index);
+    let snapshot = sm
+        .fixture_snapshot(Some(next), membership, rows)
+        .await
+        .unwrap();
+    sm.install_snapshot(&snapshot.meta, snapshot.snapshot)
+        .await
+        .unwrap();
+    f.root.next_index += 1;
+    let restored_key = state::authoritative_anchor_key(generation(db), query).unwrap();
+    assert_eq!(value(db, Family::State, &restored_key), pending);
+    delayed
+}
+
+async fn check_delayed_exit(
+    db: &GroupDb,
+    sm: &RaftReplica,
+    f: &mut QualifiedExecutionFixture,
+    delayed: TypedCommand,
+) {
+    let TypedCommand::ExecutionOwner(command) = &delayed else {
+        panic!("expected original execution command");
+    };
+    let intent = command.intent().unwrap();
+    let query = &intent.execution_id;
+    let g = generation(db);
+    let clock = |scope| {
+        let key = state::clock_key(g, scope).unwrap();
+        state::decode_clock(&value(db, Family::State, &key))
+            .unwrap()
+            .1
+    };
+    // Only the membership clock can reject this otherwise unchanged CAS.
+    assert!(clock(meta_protocol::root::directory::ROOT_DIRECTORY_SCOPE) <= command.observed_at);
+    assert!(clock(EXECUTION_OWNER_SCOPE) <= command.observed_at);
+    assert_eq!(clock(COORDINATOR_REGISTRY_SCOPE), intent.absolute_deadline);
+    let key = state::authoritative_anchor_key(g, query).unwrap();
+    let pending = value(db, Family::State, &key);
+    let mut expected = AnchorState::decode(&pending).unwrap().1;
+    assert!(expected.coordinator_work_pending());
+    let budget = state::receipt_budget_key(g, EXECUTION_OWNER_SCOPE).unwrap();
+    let before = value(db, Family::State, &budget);
+    let receipt = state::receipt_key(g, EXECUTION_OWNER_SCOPE, &intent.operation_id).unwrap();
+    assert!(db.read(Family::Auxiliary, &receipt).unwrap().is_none());
+    let rejected = apply(sm, &mut f.root, delayed).await;
+    assert!(
+        matches!(&rejected, TypedResponse::ExecutionOwnerRejected {
+        operation_id, reason: owner::ExecutionOwnerRejection::ClockRegression, ..
+    } if *operation_id == intent.operation_id),
+        "{rejected:?}"
+    );
+    assert!(db.read(Family::Auxiliary, &receipt).unwrap().is_none());
+    assert_eq!(value(db, Family::State, &key), pending);
+    assert_eq!(value(db, Family::State, &budget), before);
+    let fresh = f
+        .operation(db, sm, b"confirmed-exit", query, intent.action, 26, 30)
+        .await;
+    assert!(
+        matches!(fresh, TypedResponse::ExecutionOwner(_)),
+        "{fresh:?}"
+    );
+    expected.version += 1;
+    expected.coordinator_work.as_mut().unwrap().exited = true;
+    assert_eq!(
+        AnchorState::decode(&value(db, Family::State, &key))
+            .unwrap()
+            .1,
+        expected
+    );
+    let after = ReceiptBudget::decode(&value(db, Family::State, &budget))
+        .unwrap()
+        .1;
+    assert_eq!(
+        after.reserved_count + 1,
+        ReceiptBudget::decode(&before).unwrap().1.reserved_count
+    );
+}
+
+#[derive(Debug)]
+enum JournalScenario {
+    SharedReceiptReserve,
+    DelayedExit,
+    ExpiredAdmission,
+    ExcessDeadline,
+    ExcessLease,
+    MissingMembership,
+}
+
+async fn reject_work_without_admission(
+    db: &GroupDb,
+    sm: &RaftReplica,
+    f: &mut QualifiedExecutionFixture,
+    query: &str,
+    admission: &meta_protocol::source::query::OriginalQueryAdmission,
+    batch: BatchLimits,
+    scenario: JournalScenario,
+) {
+    let g = generation(db);
+    let key = state::authoritative_anchor_key(g, query).unwrap();
+    let grant = AnchorState::decode(&value(db, Family::State, &key))
+        .unwrap()
+        .1;
+    let action = ExecutionAction::ReserveCoordinatorWork {
+        old: owner::ExpectedExecution {
+            owner_id: grant.anchor.owner_id,
+            owner_incarnation: grant.anchor.owner_incarnation,
+            token: grant.anchor.fencing_token,
+            version: grant.version,
+        },
+        domain_id: "12345678-1234-4234-9234-123456789abc".into(),
+    };
+    let before = sm.qualification_records().await.unwrap();
+    let (observed, deadline) = match scenario {
+        JournalScenario::ExcessDeadline => (5, 21),
+        JournalScenario::ExcessLease => (5, 30),
+        _ => (20, 30),
+    };
+    let at = time(&f.root, observed);
+    assert!(grant.anchor.expires_at > at);
+    let removed = match scenario {
+        JournalScenario::ExpiredAdmission => {
+            assert_eq!(admission.expires_at, at);
+            None
+        }
+        JournalScenario::ExcessDeadline => {
+            admission.require_live(at).unwrap();
+            assert_eq!(admission.expires_at, time(&f.root, 20));
+            assert!(grant.anchor.expires_at >= time(&f.root, deadline));
+            None
+        }
+        JournalScenario::ExcessLease => {
+            admission.require_live(time(&f.root, deadline)).unwrap();
+            assert!(grant.anchor.expires_at < time(&f.root, deadline));
+            None
+        }
+        JournalScenario::MissingMembership => {
+            admission.require_live(at).unwrap();
+            // Remove only the selected membership in this isolated fixture.
+            // An open journal and a current catalog watermark still remain.
+            let key = meta_protocol::source::acl::AclIdentity::Membership(
+                admission.owner.tenant.clone(),
+                admission.owner.principal.clone(),
+            )
+            .key(g)
+            .unwrap();
+            let raw = value(db, Family::State, &key);
+            let mut remove = meta_storage::AtomicBatch::new(batch);
+            remove.delete(Family::State, &key).unwrap();
+            assert_eq!(
+                db.commit(remove).unwrap(),
+                meta_storage::CommitOutcome::Applied
+            );
+            Some((key, raw))
+        }
+        _ => unreachable!(),
+    };
+    let denied = f
+        .operation(db, sm, b"denied-work", query, action, observed, deadline)
+        .await;
+    assert!(
+        matches!(
+            &denied,
+            TypedResponse::ExecutionOwnerRejected {
+                reason: owner::ExecutionOwnerRejection::PermissionDenied,
+                ..
+            }
+        ),
+        "{denied:?}"
+    );
+    if let Some((key, raw)) = removed {
+        assert!(db.read(Family::State, &key).unwrap().is_none());
+        let mut restore = meta_storage::AtomicBatch::new(batch);
+        restore.put(Family::State, &key, &raw).unwrap();
+        assert_eq!(
+            db.commit(restore).unwrap(),
+            meta_storage::CommitOutcome::Applied
+        );
+    }
+    // No changed anchor, eligibility index, tenant charge or receipt ledger.
+    assert_eq!(sm.qualification_records().await.unwrap(), before);
+}
+
 #[tokio::test]
 async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_reserve() {
+    Box::pin(run_original_query_journal(
+        JournalScenario::SharedReceiptReserve,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn actual_expired_work_rejects_late_exit_after_membership_renewal_and_reopen() {
+    Box::pin(run_original_query_journal(JournalScenario::DelayedExit)).await;
+}
+
+#[tokio::test]
+async fn actual_work_reserve_rejects_expired_admission_on_live_grant() {
+    Box::pin(run_original_query_journal(
+        JournalScenario::ExpiredAdmission,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn actual_work_reserve_rejects_deadline_past_live_admission() {
+    Box::pin(run_original_query_journal(JournalScenario::ExcessDeadline)).await;
+}
+
+#[tokio::test]
+async fn actual_work_reserve_rejects_deadline_past_live_grant() {
+    Box::pin(run_original_query_journal(JournalScenario::ExcessLease)).await;
+}
+
+#[tokio::test]
+async fn actual_work_reserve_rejects_lost_tenant_membership_after_acceptance() {
+    Box::pin(run_original_query_journal(
+        JournalScenario::MissingMembership,
+    ))
+    .await;
+}
+
+async fn run_original_query_journal(scenario: JournalScenario) {
     use meta_protocol::{
         journal::acceptance::{
             self as journal, JournalProviderActor, QueryJournalDraft, QueryJournalRecord,
@@ -1841,7 +2410,7 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
         }
     }
     let folder = std::env::temp_dir().join(format!(
-        "meta-v17-query-journal-native-{}",
+        "meta-v17-query-journal-native-{scenario:?}-{}",
         std::process::id()
     ));
     let mut dir = fs::DirBuilder::new();
@@ -1926,15 +2495,20 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
     .unwrap();
     let initial =
         root::qualify_initial_root(&db, &mut sm, &place, member, apply_limits, snapshot).await;
-    let mut f = qualify_execution_domain(
+    // Saturate the signed receipt budget with the real qualification,
+    // acquisition, accepted journal, work reserve, renewal and reserved exits.
+    let mut f = qualify_execution_domain_replicated_with_receipts(
         &db,
         &mut sm,
         &place,
+        &mut [],
+        &mut Vec::new(),
         initial,
         member,
         snapshot,
         apply_limits,
         &provider,
+        MIN_EXECUTION_RECEIPTS,
     )
     .await;
     let g = generation(&db);
@@ -1982,7 +2556,12 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
             session_id: session,
             open_key_sha256: [24; 32],
             properties: props.clone(),
-            lifetime_ms: 60_000,
+            lifetime_ms: match scenario {
+                JournalScenario::ExpiredAdmission
+                | JournalScenario::ExcessDeadline
+                | JournalScenario::DelayedExit => 16_000,
+                _ => 60_000,
+            },
         },
     };
     let response = source_fixture_command(
@@ -2355,6 +2934,47 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
         TypedResponse::QueryJournal(_)
     ));
     assert_eq!(selected_budget().reserved_count, initial_reserved + 5);
+    if matches!(
+        scenario,
+        JournalScenario::ExpiredAdmission
+            | JournalScenario::ExcessDeadline
+            | JournalScenario::ExcessLease
+            | JournalScenario::MissingMembership
+    ) {
+        Box::pin(reject_work_without_admission(
+            &db, &sm, &mut f, query, &admission, batch, scenario,
+        ))
+        .await;
+        return;
+    }
+    if matches!(scenario, JournalScenario::DelayedExit) {
+        assert!(admission.expires_at < anchor.expires_at);
+        let delayed = Box::pin(snapshot_delayed_exit(&db, &mut sm, &mut f, query)).await;
+        let selected = sm.applied_state().await.unwrap();
+        drop(sm);
+        drop(db);
+        let identity = crate::replica::physical_identity(&place).unwrap();
+        let db = GroupDb::open_existing(&directory, &identity, batch).unwrap();
+        let mut sm = RaftReplica::claim(
+            db.clone(),
+            batch,
+            entry,
+            apply_limits,
+            snapshot,
+            runtime,
+            Arc::new(tokio::sync::Semaphore::new(2)),
+            &place,
+            provider,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sm.applied_state().await.unwrap(), selected);
+        Box::pin(check_delayed_exit(&db, &sm, &mut f, delayed)).await;
+        return;
+    }
+    let renewed = Box::pin(check_work_exit_budget(&db, &mut sm, &mut f, query)).await;
+    assert_eq!(renewed.fencing_token, anchor.fencing_token);
+    assert!(renewed.expires_at > anchor.expires_at);
     let mut changed = wrong.clone();
     if let SqlSessionMutation::Set { property, .. } = &mut changed.mutation {
         *property = SqlProperty::Schema("wrong".into());
@@ -2499,7 +3119,7 @@ async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_r
         assert_eq!(live.transfer, custody.transfer);
         assert!(live
             .valid_through
-            .is_some_and(|expires| expires <= anchor.expires_at));
+            .is_some_and(|expires| expires <= renewed.expires_at));
         assert!(transfer(
             &provider_actor,
             Purpose::LiveOriginalOwner,

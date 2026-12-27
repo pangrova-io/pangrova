@@ -264,7 +264,7 @@ class CoordinatorQualityStatementsTest extends ContainerTestBase {
                 OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
         var statement = new AntlrSqlParser().parse(sql);
         assertThat(dispatcher.isRoutable(statement)).isTrue();
-        dispatcher.executeDirect(statement, null, id, session);
+        dispatcher.tryDispatch(null, statement, id, session).toCompletableFuture().join();
     }
 
     private String target() { return catalog + "." + schema + ".quality_source"; }

@@ -690,12 +690,15 @@ mod tests {
                 expires_at: instant(5),
             },
             version: 2,
-            recovery_drain_state: 2,
+            recovery_drain_state: 0,
             retired: false,
-            query_tenant: None,
-            coordinator_work_token: Some(4),
-            coordinator_work_identity: None,
-            coordinator_work_exited: false,
+            query_tenant: Some("tenant".into()),
+            coordinator_work: Some(crate::execution::owner::CoordinatorWork {
+                token: 4,
+                domain_id: "12345678-1234-4234-9234-123456789abc".into(),
+                incarnation_id: c.intent.owner_incarnation.clone(),
+                exited: false,
+            }),
             quality_parent: None,
         };
         use crate::coordinator::{CoordinatorFence, CoordinatorIdentity};

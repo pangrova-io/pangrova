@@ -312,7 +312,8 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     /** Exact execution-owner authority for the single Meta anchor store. */
     synchronized MetaExecutionAnchorStore.Authority executionAnchorAuthority(int maxAnchors) {
         ExecutionOwnerClient owner = executionOwner(maxAnchors);
-        return new MetaExecutionAnchorStore.Authority(owner, session.expectedPrivatePeerFence(), this::requireLive);
+        return new MetaExecutionAnchorStore.Authority(owner, session.expectedPrivatePeerFence(),
+                java.util.Optional.of(session), this::requireLive);
     }
 
     /** Original selected query-journal client on the same authenticated channel. */
@@ -426,6 +427,15 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     public void requireLive() {
         if (!readyLeaseLive()) {
             throw new IllegalStateException("Coordinator Meta hard lease is not Ready");
+        }
+    }
+
+    /** Only a confirmed drain of this started process can outlive Ready for an existing execution. */
+    void requireExistingExecutionLease() {
+        if (readyLeaseLive()) return;
+        if (!started || !stopping || !drainCommitted || !registeredLeaseLive()) {
+            throw new IllegalStateException(
+                    "Coordinator Meta existing execution requires a live Ready or Draining lease");
         }
     }
 

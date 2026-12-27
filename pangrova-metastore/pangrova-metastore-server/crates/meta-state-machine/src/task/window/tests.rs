@@ -67,9 +67,7 @@ fn execution() -> (TaskWindowIdentity, AnchorState) {
         recovery_drain_state: 0,
         retired: false,
         query_tenant: None,
-        coordinator_work_token: None,
-        coordinator_work_identity: None,
-        coordinator_work_exited: false,
+        coordinator_work: None,
         quality_parent: None,
     };
     (id, anchor)

@@ -50,7 +50,7 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
                 throw new IllegalArgumentException("Journal event differs from the frozen SQL admission");
             }
             var binding = new InitialQueryEvent(ddlOwner, eventId, admission.admittedAt().toEpochMilli(),
-                    acceptanceSha256, admission.original().issuer().owner());
+                    acceptanceSha256, admission.original().issuer().owner(), admission.expiresAt());
             selected.bindAcceptedQuery(new Original(selection, admission, deadline, binding));
         }
     }

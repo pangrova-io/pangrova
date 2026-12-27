@@ -14,6 +14,7 @@ import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 import org.pangrova.common.concurrency.GuardedBy;
 import org.pangrova.common.concurrency.ThreadSafe;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.query.api.lifecycle.QueryExecutionCleanup;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -98,12 +99,19 @@ public final class QueryTerminalCleanup {
         boolean succeeded = false;
         try {
             publishLogicalTerminal(context);
-            awaitingDrain = !tryCleanup(context);
+            awaitingDrain = !owner.drained && !tryDrain(context);
+            if (!awaitingDrain) physicalRelease.accept(context);
             succeeded = !awaitingDrain;
             if (succeeded && context.state().physicalCleanupApplied()) {
                 observeLocalRelease(owner);
             }
         } catch (RuntimeException | Error failure) {
+            if (failure instanceof RuntimeException && !context.state().terminalEffectsApplied()
+                    && context.state().hasJournalPublisher()) {
+                // Expiry can prevent terminal publication indefinitely. A joined statement can still
+                // record its original physical exit, without retiring the grant or releasing admission.
+                ResourceCloser.closeAll(failure, () -> recordPendingExit(owner));
+            }
             LOG.warn("event=query_terminal_cleanup_pending queryId={} state={}",
                     context.queryId(), context.state().getState(), failure);
             if (!context.state().terminalEffectsApplied() || failure instanceof Error) throw failure;
@@ -139,23 +147,33 @@ public final class QueryTerminalCleanup {
         if (context.state().claimTerminalEffects()) observability.accept(context);
     }
 
-    private boolean tryCleanup(Context context) {
-        boolean admitted = context.state().awaitOwnership();
-        if (admitted && context.state().getState() != QueryState.FINISHED) {
+    private void recordPendingExit(Completion owner) {
+        if (owner.exitRecorded) return;
+        if (!owner.drained) owner.drained = tryDrain(owner.context);
+        if (owner.drained) {
+            owner.context.state().recordJournalExit();
+            owner.exitRecorded = true;
+        }
+    }
+
+    private boolean tryDrain(Context context) {
+        var state = context.state();
+        boolean admitted = state.awaitOwnership();
+        var joined = state.joinedResultCleanup();
+        var grant = state.journalGrant();
+        if (state.hasJournalPublisher() && (!admitted || joined.isPresent() || grant == null
+                || !context.queryId().equals(grant.executionId()))) {
+            throw new IllegalStateException("Journal cleanup requires the original admitted query");
+        }
+        if (!admitted) return executionCleanup.tryCleanupUnadmittedQuery(context.queryId());
+        if (state.getState() != QueryState.FINISHED) {
             executionCleanup.cancelDispatchedTasks(context.queryId());
         }
-        var joined = context.state().joinedResultCleanup();
-        boolean ready;
-        if (admitted && joined.isPresent()) {
-            ready = executionCleanup.tryCleanupUnadmittedQuery(context.queryId())
+        if (joined.isPresent()) {
+            return executionCleanup.tryCleanupUnadmittedQuery(context.queryId())
                     && joined.orElseThrow().getAsBoolean();
-        } else if (admitted) {
-            ready = executionCleanup.tryCleanupQuery(context.queryId(), context.state().journalGrant());
-        } else {
-            ready = executionCleanup.tryCleanupUnadmittedQuery(context.queryId());
         }
-        if (ready) physicalRelease.accept(context);
-        return ready;
+        return executionCleanup.tryCleanupQuery(context.queryId(), grant);
     }
 
     /** Queues physical cleanup when an operation exits or an exact receipt is retained. */
@@ -261,6 +279,9 @@ public final class QueryTerminalCleanup {
     private static final class Completion {
         private final Context context;
         private final long startedAt;
+        // Accessed only by the single in-progress cleanup attempt, including across retries.
+        private boolean drained;
+        private boolean exitRecorded;
         @GuardedBy("this")
         private boolean inProgress;
         @GuardedBy("this")

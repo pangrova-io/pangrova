@@ -102,6 +102,7 @@ public final class CoordinatorBootstrap {
     private final CoordinatorDataCatalog dataCatalog = new CoordinatorDataCatalog();
 
     private ProcessIncarnationStore processStore;
+    private MetaExecutionAnchorStore metaExecutionAnchors;
     private MetaDeploymentSettings metaDeployment;
     private MetaCatalogDeploymentProjection metaCatalogProjection;
     private ObjectLocation metaCatalogConfigLocation;
@@ -463,12 +464,11 @@ public final class CoordinatorBootstrap {
         if (metaRuntime != null) {
             query.configureMetaWorkerRegistry(metaRuntime.workerRegistry());
             query.configureMetaCatalogAuthority(new CoordinatorMetaCatalogAuthority(metaRuntime));
-            var anchors = (java.util.function.Function<String,
-                    java.util.Optional<org.pangrova.execution.api.ownership.ExecutionAnchor>>) executionId ->
-                    executionAuthority.backend().current(executionId);
-            query.configureMetaSqlSessionStore(metaSqlSessionStore(metaRuntime, anchors));
+            var anchors = java.util.Objects.requireNonNull(metaExecutionAnchors, "Meta execution authority");
+            query.configureMetaSqlSessionStore(metaSqlSessionStore(metaRuntime, anchors::current));
             query.configureMetaQueryJournal(new MetaQueryJournalLifecycle.Authority(
-                    metaQueryJournalPublisher(metaRuntime), anchors, security.authenticationManager()));
+                    metaQueryJournalPublisher(metaRuntime), anchors::current, security.authenticationManager(),
+                    anchors::reserveCoordinatorStatement, anchors::recordCoordinatorExit));
             query.configureMetaTaskAuthority(metaRuntime::executionAuthorityEpoch,
                     metaTaskSelectionEmitter(() -> metaRuntime, metaSourceFrameLocation, metaSourceFrameAccessor,
                             query.taskTracker(), query.writeCommitTracker()));
@@ -1080,35 +1080,31 @@ public final class CoordinatorBootstrap {
                 throw new IllegalStateException(
                         "maintenance artifact publication requires its durable execution backend");
             }
-            if (metaMode && processStore == null) {
-                processStore = ProcessIncarnationStore.open(admissionStateDirectory);
-                processStore.claimAuthority("coordinator-meta-membership");
-            }
-            return;
+            if (!metaMode) return;
         }
-        String incarnation = java.util.UUID.randomUUID().toString();
-        if (config.role().isQuery() && admissionStateDirectory != null) {
+        String incarnation;
+        if (metaMode || config.role().isQuery() && admissionStateDirectory != null) {
             processStore = ProcessIncarnationStore.open(admissionStateDirectory);
-            processStore.claimAuthority("coordinator-statement");
+            if (config.role().isQuery()) processStore.claimAuthority("coordinator-statement");
             if (metaMode) {
                 processStore.claimAuthority("coordinator-meta-membership");
+            } else {
+                JdbcCoordinatorWorkRecovery.publishRetired(metadataDataSource, processStore);
             }
-            JdbcCoordinatorWorkRecovery.publishRetired(metadataDataSource, processStore);
             incarnation = processStore.identity().incarnationId();
-        } else if (metaMode && processStore == null) {
-            processStore = ProcessIncarnationStore.open(admissionStateDirectory);
-            processStore.claimAuthority("coordinator-meta-membership");
-            incarnation = processStore.identity().incarnationId();
+        } else {
+            incarnation = java.util.UUID.randomUUID().toString();
         }
         org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore executionAnchors;
         if (metaMode) {
-            executionAnchors = new MetaExecutionAnchorStore(() -> {
+            metaExecutionAnchors = new MetaExecutionAnchorStore(() -> {
                 CoordinatorMetaRuntime runtime = metaRuntime;
                 if (runtime == null) {
                     throw new IllegalStateException("Coordinator Meta runtime is not initialized");
                 }
                 return runtime.executionAnchorAuthority(META_EXECUTION_ANCHOR_MAX_ANCHORS);
-            }, META_EXECUTION_ANCHOR_MAX_ANCHORS);
+            }, META_EXECUTION_ANCHOR_MAX_ANCHORS, processStore.identity());
+            executionAnchors = metaExecutionAnchors;
         } else {
             executionAnchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(
                     metadataDataSource);

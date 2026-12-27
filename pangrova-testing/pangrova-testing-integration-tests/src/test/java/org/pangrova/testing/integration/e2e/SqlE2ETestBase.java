@@ -2848,9 +2848,9 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
 
         var context = new org.pangrova.coordinator.query.execution.dispatch.StatementDispatcherContext(
                 resultSvc, List.copyOf(factories), List.of(), currentAccessControl);
-        java.util.function.Predicate<org.pangrova.execution.api.ownership.ExecutionAnchor> reservation =
+        java.util.function.Predicate<org.pangrova.query.lifecycle.QueryStateMachine> reservation =
                 stateStoreDataSource == null ? null
-                        : anchor -> durableQueryStateJournal().reserveCoordinatorStatement(anchor);
+                        : state -> durableQueryStateJournal().reserveCoordinatorStatement(state.journalGrant());
         return new org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher(context, reservation);
     }
 

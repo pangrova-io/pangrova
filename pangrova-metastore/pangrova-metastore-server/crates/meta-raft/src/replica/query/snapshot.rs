@@ -30,11 +30,23 @@ fn err(e: impl std::fmt::Display) -> io::Error {
 fn require_journal_owner(
     original: &DdlExecutionOwner,
     current: &AnchorReceipt,
+    work: Option<&owner::CoordinatorWork>,
     terminal: bool,
 ) -> io::Result<()> {
     original
         .require_query(current.execution_id.as_bytes())
         .map_err(err)?;
+    // Even after receipt archival and a later grant, the journal identifies
+    // the only process that could have reserved the original work.
+    if work.is_some_and(|w| {
+        w.token != original.fence
+            || w.incarnation_id != original.owner_incarnation
+            || (!w.exited && w.token != current.fencing_token)
+    }) {
+        return Err(err(
+            "Coordinator work differs from the original journal owner",
+        ));
+    }
     if terminal && current.fencing_token > original.fence {
         return Ok(());
     }
@@ -53,9 +65,23 @@ fn prior(revision: u64, applied: PersistedLogId) -> io::Result<()> {
     Ok(())
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct QueryJournalReservedReceipts {
+pub struct QueryReservedReceipts {
     pub count: u64,
     pub bytes: u64,
+    pub pending_exits: u64,
+}
+impl QueryReservedReceipts {
+    fn add(&mut self, count: u64, bytes: u64) -> io::Result<()> {
+        self.count = self
+            .count
+            .checked_add(count)
+            .ok_or_else(|| err("query future receipt count overflow"))?;
+        self.bytes = self
+            .bytes
+            .checked_add(bytes)
+            .ok_or_else(|| err("query future receipt bytes overflow"))?;
+        Ok(())
+    }
 }
 pub struct QueryJournalSnapshot<'a, 'b> {
     view: &'a ReadView<'b>,
@@ -72,7 +98,7 @@ pub struct QueryJournalSnapshot<'a, 'b> {
     indexes: u64,
     pair_bytes: u64,
     reserved_growth: u64,
-    reserved_receipts: QueryJournalReservedReceipts,
+    reserved_receipts: QueryReservedReceipts,
     reference_records: usize,
     reference_bytes: usize,
     remaining_records: usize,
@@ -116,6 +142,7 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
             .ok_or_else(|| err("journal receipt budget absent"))?;
         let (rr, receipt) = ReceiptBudget::decode(&receipt_raw).map_err(err)?;
         prior(rr, applied)?;
+        meta_protocol::root::scope::require_execution_receipt_policy(receipt).map_err(err)?;
         let token_raw = view
             .read(Family::State, &owner::token_key(g).map_err(err)?)
             .map_err(err)?
@@ -206,7 +233,7 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
             indexes: 0,
             pair_bytes: 0,
             reserved_growth: 0,
-            reserved_receipts: QueryJournalReservedReceipts::default(),
+            reserved_receipts: QueryReservedReceipts::default(),
             reference_records,
             reference_bytes,
             remaining_records: reference_records,
@@ -467,11 +494,40 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
         let (anchor_revision, anchor) =
             state::AnchorState::decode(&self.need(Family::State, &key)?).map_err(err)?;
         prior(anchor_revision, self.applied)?;
-        require_journal_owner(owner, &anchor.anchor, record.terminal())?;
+        require_journal_owner(
+            owner,
+            &anchor.anchor,
+            anchor.coordinator_work.as_ref(),
+            record.terminal(),
+        )?;
         if anchor.query_tenant.as_deref() != Some(subject.tenant.as_str())
             || (anchor.retired && !record.terminal())
         {
             return Err(err("journal and tenant execution grant disagree"));
+        }
+        // Reserve can only follow the exact accepted record. A terminal
+        // publication can coexist with pending physical work until Exit.
+        if anchor.coordinator_work.is_some() {
+            let QueryJournalRecord::Accepted {
+                accepted_transfer, ..
+            } = record
+            else {
+                return Err(err("Coordinator work precedes journal acceptance"));
+            };
+            if anchor_revision <= accepted_transfer.committed_at.index {
+                return Err(err("Coordinator work differs from accepted journal grant"));
+            }
+        }
+        if anchor.coordinator_work_pending() {
+            let slot = owner::CoordinatorWork::exit_receipt_bytes(&anchor, self.receipt)
+                .map_err(err)?
+                .ok_or_else(|| err("pending Coordinator exit exceeds receipt policy"))?;
+            self.reserved_receipts.add(1, slot)?;
+            self.reserved_receipts.pending_exits = self
+                .reserved_receipts
+                .pending_exits
+                .checked_add(1)
+                .ok_or_else(|| err("query pending exit count overflow"))?;
         }
         let key = query::admission_key(self.g, record.query_id().as_bytes()).map_err(err)?;
         let (ar, original) =
@@ -614,16 +670,7 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
                     self.receipt.max_receipt_payload as usize,
                 )
                 .map_err(err)?;
-                self.reserved_receipts.count = self
-                    .reserved_receipts
-                    .count
-                    .checked_add(count)
-                    .ok_or_else(|| err("journal future receipt count overflow"))?;
-                self.reserved_receipts.bytes = self
-                    .reserved_receipts
-                    .bytes
-                    .checked_add(bytes)
-                    .ok_or_else(|| err("journal future receipt bytes overflow"))?;
+                self.reserved_receipts.add(count, bytes)?;
                 if self.primaries > self.budget.max_journal_records / 2
                     || self.pair_bytes > self.budget.max_journal_bytes
                     || self.reserved_growth > self.budget.max_journal_bytes
@@ -649,9 +696,9 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
         }
         Ok(())
     }
-    /// Same common reserve component; the actual caller sums all domain components
-    /// once and checks the one committed receipt budget exactly, never a second ledger.
-    pub fn finish(self) -> io::Result<QueryJournalReservedReceipts> {
+    /// The selected journal and pending execution exits share one receipt budget.
+    /// The scanner verifies the exact aggregate against each scope's ledger.
+    pub fn finish(self) -> io::Result<QueryReservedReceipts> {
         if !self.provider_seen
             || self.primaries != self.indexes
             || self.primaries.checked_add(self.indexes) != Some(self.budget.journal_records)

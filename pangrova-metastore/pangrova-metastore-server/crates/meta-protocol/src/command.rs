@@ -14,6 +14,16 @@ pub use crate::codec::InstantValue;
 fn java_blank(c: char) -> bool {
     matches!(c,'\u{0009}'..='\u{000d}'|'\u{001c}'..='\u{001f}'|'\u{0020}'|'\u{1680}'|'\u{2000}'..='\u{2006}'|'\u{2008}'..='\u{200a}'|'\u{2028}'..='\u{2029}'|'\u{205f}'|'\u{3000}')
 }
+pub(crate) fn canonical_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| {
+            if [8, 13, 18, 23].contains(&i) {
+                b == b'-'
+            } else {
+                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+            }
+        })
+}
 pub(crate) fn text(s: &str) -> Result<(), CodecError> {
     if s.len() > MAX_TEXT_BYTES || s.chars().all(java_blank) {
         Err(CodecError::Bounds)

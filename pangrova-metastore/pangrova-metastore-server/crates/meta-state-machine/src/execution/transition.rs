@@ -4,9 +4,9 @@
 use meta_protocol::{
     command::{AnchorReceipt, InstantValue},
     execution::owner::{
-        require_scope, ExecutionAction, ExecutionOwnerBudget, ExecutionOwnerIntent,
-        ExecutionOwnerOutcome, ExecutionOwnerReceipt, ExecutionOwnerRejection,
-        ExecutionTokenHighwater, WindowProof,
+        require_scope, CoordinatorWork, ExecutionAction, ExecutionOwnerBudget,
+        ExecutionOwnerIntent, ExecutionOwnerOutcome, ExecutionOwnerReceipt,
+        ExecutionOwnerRejection, ExecutionTokenHighwater, WindowProof,
     },
     state::{self, AnchorState, OwnerIndex},
     storage::CodecError,
@@ -191,14 +191,61 @@ pub(super) fn plan(
                         ExecutionAction::AcquireTenant { tenant_id, .. } => Some(tenant_id.clone()),
                         _ => None,
                     },
-                    coordinator_work_token: None,
-                    coordinator_work_identity: None,
-                    coordinator_work_exited: false,
+                    coordinator_work: None,
                     quality_parent: None,
                 },
                 token,
                 true,
             )
+        }
+        (
+            ExecutionAction::ReserveCoordinatorWork { old, domain_id }
+            | ExecutionAction::ExitCoordinatorWork { old, domain_id },
+            Some(current),
+            Some(index),
+        ) => {
+            if old.require(current, index).is_err()
+                || old.owner_id != owner.coordinator_id
+                || old.owner_incarnation != owner.incarnation
+                || current.anchor.acquired_at > now
+                || current.recovery_drain_state != 0
+            {
+                return Ok(Err(Conflict));
+            }
+            let mut out = current.clone();
+            if matches!(
+                intent.action,
+                ExecutionAction::ReserveCoordinatorWork { .. }
+            ) {
+                if current.anchor.expires_at <= now || current.coordinator_work.is_some() {
+                    return Ok(Err(Conflict));
+                }
+                if current.query_tenant.is_none() {
+                    return Ok(Err(PermissionDenied));
+                }
+                out.coordinator_work = Some(CoordinatorWork {
+                    token: old.token,
+                    domain_id: domain_id.clone(),
+                    incarnation_id: owner.incarnation.clone(),
+                    exited: false,
+                });
+            } else {
+                // Joining the original local work remains valid after lease expiry.
+                // This records the exit only. It cannot renew or retire the grant.
+                let Some(work) = out.coordinator_work.as_mut() else {
+                    return Ok(Err(Conflict));
+                };
+                if work.exited
+                    || work.token != old.token
+                    || work.domain_id != *domain_id
+                    || work.incarnation_id != owner.incarnation
+                {
+                    return Ok(Err(Conflict));
+                }
+                work.exited = true;
+            }
+            out.version = out.version.checked_add(1).ok_or(CodecError::Bounds)?;
+            (out, highwater, false)
         }
         (ExecutionAction::ReplaceExpired { old, lease_millis }, Some(current), Some(index)) => {
             if old.require(current, index).is_err() || current.anchor.expires_at > now {
@@ -207,9 +254,7 @@ pub(super) fn plan(
             if *lease_millis > policy.max_lease_millis {
                 return Ok(Err(Capacity));
             }
-            if current.coordinator_work_token.is_some() && !current.coordinator_work_exited
-                || !window_proof.positively_drained()
-            {
+            if current.coordinator_work_pending() || !window_proof.positively_drained() {
                 return Ok(Err(Protected));
             }
             let (token, next) = highwater.issue()?;
@@ -238,9 +283,7 @@ pub(super) fn plan(
             }
             let mut out = current.clone();
             if matches!(intent.action, ExecutionAction::Retire { .. }) {
-                if !window_proof.positively_drained()
-                    || current.coordinator_work_token.is_some() && !current.coordinator_work_exited
-                {
+                if !window_proof.positively_drained() || current.coordinator_work_pending() {
                     return Ok(Err(Protected));
                 }
                 out.retired = true;

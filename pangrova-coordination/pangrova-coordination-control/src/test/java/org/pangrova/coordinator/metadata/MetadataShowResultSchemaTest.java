@@ -121,7 +121,7 @@ class MetadataShowResultSchemaTest {
             var state = new QueryStateMachine();
             var factory = new MetadataExecutionFactory(Map.of(statement.getClass(), task));
             var dispatcher = new StatementDispatcher(new StatementDispatcherContext(service, List.of(factory), List.of(), null));
-            var result = dispatcher.executeDirect(statement, state, id, session(id));
+            var result = dispatcher.tryDispatch(state, statement, id, session(id)).toCompletableFuture().join();
             assertThat(result).isNotNull();
             assertThat(state.status().state()).isEqualTo(QueryState.FINISHED);
             assertThat(state.status().disposition()).isEqualTo(ResultDisposition.STREAM);

@@ -11,6 +11,8 @@ import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.CurrentAnchorUnavailable;
 import org.pangrova.protocol.meta.v1.CurrentExecutionAnchor;
+import org.pangrova.protocol.meta.v1.ExecutionCoordinatorWork;
+import org.pangrova.protocol.meta.v1.ExecutionExpectedOwner;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationReceipt;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationResponse;
@@ -24,6 +26,7 @@ import org.pangrova.protocol.meta.v1.ResolveExecutionOwnerResponse;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.Arrays;
 import java.util.Objects;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -38,6 +41,10 @@ import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.require;
 public final class ExecutionOwnerClient {
     private static final ByteString SCOPE = ByteString.copyFromUtf8("system/execution-owner/v1");
     private static final int MAX_FRAME = RegistryClient.MAX_CHANNEL_MESSAGE_BYTES;
+    // ExecutionOwnerTransport accepts ORDINARY_WIRE_BYTES for both the mutation and its status lookup.
+    private static final int MAX_REQUEST_BYTES = 16 * 1024;
+    private static final AnchorInstant MAX_STATUS_DEADLINE =
+            MetaWireCodec.encodeInstant(Instant.MAX.truncatedTo(ChronoUnit.MICROS));
     private static final Duration CAP = Duration.ofSeconds(10);
     private static final MethodDescriptor<ReadExecutionOwnershipRequest, ReadExecutionOwnershipResponse> READ =
             MetaWireCodec.boundedResponse(ExecutionOwnerServiceGrpc.getReadExecutionOwnershipMethod(),
@@ -64,8 +71,10 @@ public final class ExecutionOwnerClient {
                 "Missing exact selected execution owner scope/bound");
     }
 
-    boolean sharesSelectedCoordinator(Channel channel, CoordinatorProcessFence expectedOwner) {
-        return selected == channel && owner.equals(expectedOwner);
+    boolean sharesSelectedCoordinator(Channel channel, MetaRoute registry, CoordinatorProcessFence expectedOwner) {
+        return selected == channel && owner.equals(expectedOwner)
+                && Arrays.equals(route.clusterIncarnation(), registry.clusterIncarnation())
+                && Arrays.equals(route.groupId(), registry.groupId());
     }
 
     boolean matches(MetaRoute expectedRoute, CoordinatorProcessFence expectedOwner, int expectedCap) {
@@ -107,6 +116,9 @@ public final class ExecutionOwnerClient {
                             require(!persisted.getRetired() || !live, "Retired ownership still live at observed cut");
                             require(!observation.getRetirementReady() || live,
                                     "Expired owner marked ready at observed cut");
+                            require(!observation.getRetirementReady() || !persisted.hasCoordinatorWork()
+                                    || persisted.getCoordinatorWork().getExited(),
+                                    "Coordinator work still active at retirement cut");
                         }
                         case MISSING -> { }
                         default -> throw new IllegalArgumentException("Missing exact ownership status");
@@ -128,17 +140,30 @@ public final class ExecutionOwnerClient {
                 .clearIntentSha256().build();
         var original = draft.toBuilder().setIntentSha256(ExecutionOwnerIntentCodec.digest(draft)).build();
         requireOriginal(original);
+        // Reserve the outer framing and the widest representable status time before admitting this intent.
+        requireRequestSize(statusRequest(original, MAX_STATUS_DEADLINE));
         return new ExecutionOwnerOperation(this, original);
     }
 
     /** Local bounded suppression only, never an ownership or missing-receipt authority. */
     synchronized void claim(ExecutionOwnerOperation operation, String execution) {
-        if (pending.containsKey(execution) || pending.size() >= maxAnchors
-                || (execution.isEmpty() ? !pending.isEmpty() : pending.containsKey(""))) {
+        if (pending.containsKey(execution) || !canClaim(operation, execution)) {
             throw new IllegalStateException(
                     "Original execution operation still unresolved or local pending bound reached");
         }
         pending.put(execution, operation);
+    }
+
+    // A single renewal can coexist with up to maxAnchors work markers in either arrival order.
+    // Inspect immutable action tags only, without acquiring another operation's lock.
+    private boolean canClaim(ExecutionOwnerOperation operation, String execution) {
+        if (execution.isEmpty()) {
+            return pending.isEmpty() || operation.isRenewal()
+                    && pending.values().stream().allMatch(ExecutionOwnerOperation::isCoordinatorWork);
+        }
+        var bulk = pending.get("");
+        if (bulk == null) return pending.size() < maxAnchors;
+        return bulk.isRenewal() && operation.isCoordinatorWork() && pending.size() - 1 < maxAnchors;
     }
 
     synchronized void releaseClaim(ExecutionOwnerOperation operation, String execution) {
@@ -147,10 +172,10 @@ public final class ExecutionOwnerClient {
         }
     }
 
-    ExecutionOwnerMutationResponse mutate(ExecutionOwnerMutationRequest original) {
+    ExecutionOwnerMutationResponse mutate(ExecutionOwnerMutationRequest original, Runnable onDispatch) {
         requireOriginal(original);
         Instant absolute = MetaWireCodec.decodeInstant(original.getAbsoluteDeadline());
-        return unary(MUTATE, original, absolute, response -> {
+        return unary(MUTATE, original, absolute, onDispatch, response -> {
             switch (response.getResultCase()) {
                 case RECEIPT -> requireReceipt(original, response.getReceipt());
                 case REJECTED -> MetaReasonChecks.executionOwnerRejection(response.getRejected(), original,
@@ -163,8 +188,8 @@ public final class ExecutionOwnerClient {
 
     ResolveExecutionOwnerResponse resolve(ExecutionOwnerMutationRequest original, Instant statusDeadline) {
         requireOriginal(original);
-        var request = ResolveExecutionOwnerRequest.newBuilder().setOriginal(original)
-                .setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline.truncatedTo(ChronoUnit.MICROS))).build();
+        var request = statusRequest(original,
+                MetaWireCodec.encodeInstant(statusDeadline.truncatedTo(ChronoUnit.MICROS)));
         return unary(RESOLVE, request, MetaWireCodec.decodeInstant(request.getStatusDeadline()), response -> {
             switch (response.getResultCase()) {
                 case RECEIPT -> requireReceipt(original, response.getReceipt());
@@ -180,6 +205,16 @@ public final class ExecutionOwnerClient {
                 default -> throw new IllegalArgumentException("Missing execution resolve result");
             }
         });
+    }
+
+    private static ResolveExecutionOwnerRequest statusRequest(ExecutionOwnerMutationRequest original,
+            AnchorInstant deadline) {
+        return ResolveExecutionOwnerRequest.newBuilder().setOriginal(original).setStatusDeadline(deadline).build();
+    }
+
+    private static void requireRequestSize(Message request) {
+        int size = request.getSerializedSize();
+        require(size >= 0 && size <= MAX_REQUEST_BYTES, "Execution owner request exceeds method bound");
     }
 
     private void requireOriginal(ExecutionOwnerMutationRequest request) {
@@ -203,7 +238,7 @@ public final class ExecutionOwnerClient {
         if (original.hasRenewOwned()) {
             if (receipt.hasOwnedLeaseCapacity()) return;
             require(receipt.hasRenewedOwned(), "Unexpected atomic renewal result");
-            requireBulkRoster(receipt.getRenewedOwned().getAnchorsList(), maxAnchors, 0);
+            requireBulkRoster(original, receipt.getRenewedOwned().getAnchorsList());
             return;
         }
         if (original.hasYieldOwned()) {
@@ -215,12 +250,15 @@ public final class ExecutionOwnerClient {
         }
         if (original.hasClaimExpired()) {
             require(receipt.hasClaimedExpired(), "Unexpected expired claim result");
-            requireBulkRoster(receipt.getClaimedExpired().getAnchorsList(),
-                    original.getClaimExpired().getMaxBatch(), original.getClaimExpired().getLeaseMillis());
+            requireBulkRoster(original, receipt.getClaimedExpired().getAnchorsList());
             return;
         }
         require(receipt.hasAnchor(), "Missing exact individual execution receipt");
-        var persisted = receipt.getAnchor();
+        requireIndividualReceipt(original, receipt.getAnchor());
+    }
+
+    private void requireIndividualReceipt(ExecutionOwnerMutationRequest original,
+            PersistedExecutionOwnership persisted) {
         var anchor = persisted.getAnchor();
         requirePersisted(persisted, original.getExecutionId());
         require(persisted.getRetired() == original.hasRetireOwner(), "Inconsistent execution retirement receipt");
@@ -229,6 +267,7 @@ public final class ExecutionOwnerClient {
         var expires = MetaWireCodec.decodeInstant(anchor.getExpiresAt());
         switch (original.getActionCase()) {
             case ACQUIRE_FRESH -> require(persisted.getVersion() == 1 && persisted.getRecoveryDrainState() == 0
+                    && !persisted.hasCoordinatorWork()
                     && expires.equals(acquired.plusMillis(original.getAcquireFresh().getLeaseMillis())),
                     "Different fresh execution receipt");
             case REPLACE_EXPIRED -> {
@@ -237,22 +276,47 @@ public final class ExecutionOwnerClient {
                         && anchor.getFencingToken() > old.getFencingToken() && persisted.getRecoveryDrainState() == 1
                         && expires.equals(acquired.plusMillis(original.getReplaceExpired().getLeaseMillis())),
                         "Different exact replacement receipt");
+                if (persisted.hasCoordinatorWork()) {
+                    requireWorkGrant(persisted.getCoordinatorWork(), old.getFencingToken(), old.getOwnerIncarnation());
+                }
             }
             case YIELD_OWNER, RETIRE_OWNER -> {
                 var old = original.hasRetireOwner()
                         ? original.getRetireOwner().getExpected() : original.getYieldOwner().getExpected();
-                require(old.getVersion() < Long.MAX_VALUE && persisted.getVersion() == old.getVersion() + 1
-                        && anchor.getFencingToken() == old.getFencingToken()
-                        && anchor.getOwnerId().equals(old.getOwnerId())
-                        && anchor.getOwnerIncarnation().equals(old.getOwnerIncarnation())
-                        && !expires.isAfter(Instant.now()), "Different exact released owner");
+                requireSameGrant(old, persisted);
+                require(!expires.isAfter(Instant.now()), "Different exact released owner");
+            }
+            case RESERVE_COORDINATOR_WORK, EXIT_COORDINATOR_WORK -> {
+                var action = original.hasExitCoordinatorWork()
+                        ? original.getExitCoordinatorWork() : original.getReserveCoordinatorWork();
+                requireSameGrant(action.getExpected(), persisted);
+                var work = persisted.getCoordinatorWork();
+                // A historical receipt can arrive after expiry. Only reserve needs a positive lease interval.
+                require(persisted.hasCoordinatorWork() && persisted.getRecoveryDrainState() == 0
+                        && work.getToken() == anchor.getFencingToken()
+                        && work.getDomainId().equals(action.getDomainId())
+                        && work.getExited() == original.hasExitCoordinatorWork()
+                        && (work.getExited() || expires.isAfter(acquired)), "Different exact Coordinator work");
             }
             default -> throw new IllegalArgumentException("Unexpected individual execution action");
         }
     }
 
-    private void requireBulkRoster(List<CurrentExecutionAnchor> anchors, int bound, long claimLeaseMillis) {
+    private static void requireSameGrant(ExecutionExpectedOwner old, PersistedExecutionOwnership persisted) {
+        var anchor = persisted.getAnchor();
+        require(old.getVersion() < Long.MAX_VALUE && persisted.getVersion() == old.getVersion() + 1
+                && anchor.getFencingToken() == old.getFencingToken()
+                && anchor.getOwnerId().equals(old.getOwnerId())
+                && anchor.getOwnerIncarnation().equals(old.getOwnerIncarnation()), "Different exact execution grant");
+    }
+
+    private void requireBulkRoster(ExecutionOwnerMutationRequest original, List<CurrentExecutionAnchor> anchors) {
+        boolean renewal = original.hasRenewOwned();
+        int bound = renewal ? maxAnchors : original.getClaimExpired().getMaxBatch();
         require(anchors.size() <= bound && anchors.size() <= maxAnchors, "Oversized atomic owner roster");
+        long leaseMillis = renewal ? original.getRenewOwned().getLeaseMillis()
+                : original.getClaimExpired().getLeaseMillis();
+        Instant deadline = MetaWireCodec.decodeInstant(original.getAbsoluteDeadline());
         ByteString previous = null;
         Instant commonExpiry = null;
         var tokens = new HashSet<Long>();
@@ -261,10 +325,16 @@ public final class ExecutionOwnerClient {
             requireOwn(anchor);
             var acquired = MetaWireCodec.decodeInstant(anchor.getAcquiredAt());
             var expires = MetaWireCodec.decodeInstant(anchor.getExpiresAt());
+            // A renewal preserves acquisition and sets expiry from its apply time. A delayed receipt
+            // may already be expired, so compare to the original command deadline even during lookup.
+            if (renewal) {
+                Instant applied = expires.minusMillis(leaseMillis);
+                require(!applied.isBefore(acquired) && applied.isBefore(deadline), "Invalid renewal apply time");
+            }
             ByteString id = ByteString.copyFromUtf8(anchor.getExecutionId());
             require(tokens.add(anchor.getFencingToken()) && expires.isAfter(acquired)
                     && (commonExpiry == null || commonExpiry.equals(expires))
-                    && (claimLeaseMillis == 0 || expires.equals(acquired.plusMillis(claimLeaseMillis)))
+                    && (renewal || expires.equals(acquired.plusMillis(leaseMillis)))
                     && (previous == null || ByteString.unsignedLexicographicalComparator()
                             .compare(previous, id) < 0), "Different atomic roster, token or grant expiry");
             previous = id;
@@ -282,7 +352,23 @@ public final class ExecutionOwnerClient {
                 && value.hasRetired() && (!value.getRetired() || value.getVersion() > 1)
                 && value.getRecoveryDrainState() >= 0 && value.getRecoveryDrainState() <= 2,
                 "Missing exact persisted ownership fields");
-        requireAnchor(value.getAnchor(), executionId);
+        var anchor = value.getAnchor();
+        requireAnchor(anchor, executionId);
+        if (!value.hasCoordinatorWork()) return;
+        var work = value.getCoordinatorWork();
+        ExecutionOwnerIntentCodec.requireWorkDomain(work.getDomainId());
+        AnchorIdentity.requireProcess(anchor.getOwnerId(), work.getIncarnationId());
+        require(work.hasToken() && work.getToken() > 0 && work.hasExited() && value.getVersion() > 1,
+                "Invalid persisted Coordinator work");
+        requireWorkGrant(work, anchor.getFencingToken(), anchor.getOwnerIncarnation());
+        require(work.getExited() || (!value.getRetired() && value.getRecoveryDrainState() == 0),
+                "Retired or recovering execution with active Coordinator work");
+    }
+
+    private static void requireWorkGrant(ExecutionCoordinatorWork work, long token, String incarnation) {
+        // A replacement can retain an earlier marker only once the original process has exited.
+        require(work.getToken() == token ? work.getIncarnationId().equals(incarnation)
+                : work.getToken() < token && work.getExited(), "Coordinator work does not match execution grant");
     }
 
     private static void requireAnchor(CurrentExecutionAnchor anchor, String executionId) {
@@ -317,7 +403,13 @@ public final class ExecutionOwnerClient {
 
     private <Q extends Message, S extends Message> S unary(MethodDescriptor<Q, S> method, Q request, Instant absolute,
             Consumer<S> validation) {
-        return MetaUnaryInvoker.invoke(selected, method, request, absolute, CAP,
+        return unary(method, request, absolute, () -> {}, validation);
+    }
+
+    private <Q extends Message, S extends Message> S unary(MethodDescriptor<Q, S> method, Q request, Instant absolute,
+            Runnable onDispatch, Consumer<S> validation) {
+        requireRequestSize(request);
+        return MetaUnaryInvoker.invoke(selected, method, request, MetaCallDeadline.start(absolute, CAP), onDispatch,
                 "Invalid exact execution owner result", validation);
     }
 }

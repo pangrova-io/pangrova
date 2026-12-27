@@ -11,6 +11,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.UUID;
 
 import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.require;
 
@@ -20,6 +21,7 @@ final class ExecutionOwnerIntentCodec {
             "PANGROVA-META-EXECUTION-OWNER-INTENT-V1\0".getBytes(StandardCharsets.US_ASCII);
     private static final int NANOS_PER_MICRO = 1_000;
     private static final int MAX_TENANT_BYTES = 128;
+    private static final int UUID_TEXT_LENGTH = 36;
 
     private ExecutionOwnerIntentCodec() {}
 
@@ -80,6 +82,7 @@ final class ExecutionOwnerIntentCodec {
                     require(request.getRetireOwner().hasExpected(), "Missing exact owner to retire");
                     expected(out, request.getRetireOwner().getExpected());
                 }
+                case RESERVE_COORDINATOR_WORK, EXIT_COORDINATOR_WORK -> coordinatorWork(out, request);
                 default -> throw new IllegalArgumentException("Missing execution owner action");
             }
             return WorkerRegistryIntentCodec.sha256(ByteString.copyFrom(buffer.toByteArray()));
@@ -105,6 +108,25 @@ final class ExecutionOwnerIntentCodec {
                 "Invalid tenant concurrency limit");
         frame(out, bytes);
         out.writeInt(permit.getMaxConcurrentQueries());
+    }
+
+    private static void coordinatorWork(DataOutputStream out, ExecutionOwnerMutationRequest request)
+            throws IOException {
+        boolean exit = request.hasExitCoordinatorWork();
+        var action = exit ? request.getExitCoordinatorWork() : request.getReserveCoordinatorWork();
+        var owner = request.getOwner().getIdentity();
+        var old = action.getExpected();
+        require(action.hasExpected() && old.getOwnerId().equals(owner.getCoordinatorId())
+                && old.getOwnerIncarnation().equals(owner.getIncarnation()), "Missing exact Coordinator predecessor");
+        requireWorkDomain(action.getDomainId());
+        out.writeByte(exit ? 10 : 9);
+        expected(out, old);
+        frame(out, action.getDomainId().getBytes(StandardCharsets.UTF_8));
+    }
+
+    static void requireWorkDomain(String domain) {
+        require(domain.length() == UUID_TEXT_LENGTH && UUID.fromString(domain).toString().equals(domain)
+                && !domain.equals("00000000-0000-0000-0000-000000000000"), "Invalid Coordinator work domain");
     }
 
     private static void expected(DataOutputStream out, ExecutionExpectedOwner old) throws IOException {

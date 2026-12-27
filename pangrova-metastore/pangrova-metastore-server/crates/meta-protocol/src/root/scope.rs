@@ -351,6 +351,61 @@ impl RegistryProvisionPolicy {
         }
     }
 }
+/// A qualified provider, ten journal progress receipts, and ownership
+/// acquisition, Coordinator work reserve, exit and retirement.
+pub const MIN_EXECUTION_RECEIPTS: u64 = 11 + 4;
+
+/// Provisioning and snapshot restore must accept the same receipt capacity.
+pub fn require_execution_receipt_policy(budget: ReceiptBudget) -> Result<(), CodecError> {
+    budget.validate()?;
+    let journal_bytes = minimum_journal_receipt_bytes(budget)?;
+    if budget.max_count < 11 || budget.max_bytes < journal_bytes {
+        return Err(CodecError::Bounds);
+    }
+    let owner_bytes = crate::execution::owner::CoordinatorWork::lifecycle_receipt_bytes(
+        budget.max_receipt_payload as usize,
+    )?;
+    if budget.max_count < MIN_EXECUTION_RECEIPTS
+        || budget.max_bytes
+            < journal_bytes
+                .checked_add(owner_bytes)
+                .ok_or(CodecError::Bounds)?
+    {
+        return Err(CodecError::Bounds);
+    }
+    Ok(())
+}
+
+fn minimum_journal_receipt_bytes(budget: ReceiptBudget) -> Result<u64, CodecError> {
+    // Independent finite receipt capacity must be able to complete one
+    // worst-size initial+terminal accepted workflow after qualification.
+    let slot = crate::journal::command::QueryJournalReceipt::progress_storage_bytes(
+        &"𐀀".repeat(128),
+        budget.max_receipt_payload as usize,
+    )?;
+    let qualified = crate::journal::command::QueryJournalReceipt {
+        operation_id: vec![1; 32],
+        intent_sha256: [2; 32],
+        absolute_deadline: InstantValue {
+            epoch_second: 1,
+            nano: 0,
+        },
+        applied_revision: 1,
+        outcome: crate::journal::command::QueryJournalOutcome::Qualified {
+            policy_sha256: [3; 32],
+            acceptance_sha256: [4; 32],
+        },
+    };
+    let qualified_bytes = crate::state::operation_receipt_storage_bytes(
+        crate::root::directory::EXECUTION_OWNER_SCOPE,
+        &crate::state::OperationReceipt::QueryJournal(qualified),
+        budget.max_receipt_payload as usize,
+    )?;
+    slot.checked_mul(10)
+        .and_then(|v| v.checked_add(qualified_bytes))
+        .ok_or(CodecError::Bounds)
+}
+
 #[derive(Clone, Debug)]
 pub struct RootScopeSpec {
     pub policy: RegistryProvisionPolicy,
@@ -407,39 +462,7 @@ impl RootScopeSpec {
                 self.archive_namespace.provider,
                 &self.archive_namespace.key_prefix,
             )?;
-            // Independent finite receipt capacity must be able to complete one
-            // worst-size initial+terminal accepted workflow after qualification.
-            let slot = crate::journal::command::QueryJournalReceipt::progress_storage_bytes(
-                &"𐀀".repeat(128),
-                self.receipt_budget.max_receipt_payload as usize,
-            )?;
-            let qualified = crate::journal::command::QueryJournalReceipt {
-                operation_id: vec![1; 32],
-                intent_sha256: [2; 32],
-                absolute_deadline: InstantValue {
-                    epoch_second: 1,
-                    nano: 0,
-                },
-                applied_revision: 1,
-                outcome: crate::journal::command::QueryJournalOutcome::Qualified {
-                    policy_sha256: [3; 32],
-                    acceptance_sha256: [4; 32],
-                },
-            };
-            let qualified_bytes = crate::state::operation_receipt_storage_bytes(
-                crate::root::directory::EXECUTION_OWNER_SCOPE,
-                &crate::state::OperationReceipt::QueryJournal(qualified),
-                self.receipt_budget.max_receipt_payload as usize,
-            )?;
-            if self.receipt_budget.max_count < 11
-                || self.receipt_budget.max_bytes
-                    < slot
-                        .checked_mul(10)
-                        .and_then(|v| v.checked_add(qualified_bytes))
-                        .ok_or(CodecError::Bounds)?
-            {
-                return Err(CodecError::Bounds);
-            }
+            require_execution_receipt_policy(self.receipt_budget)?;
         }
         if self.receipt_budget.used_count != 0
             || self.receipt_budget.used_bytes != 0
@@ -745,6 +768,44 @@ mod tests {
             authority_epoch: 1,
         }
     }
+    #[test]
+    fn execution_policy_covers_journal_and_complete_local_work_lifecycle() {
+        let mut budget = intent().spec.receipt_budget;
+        let journal = minimum_journal_receipt_bytes(budget).unwrap();
+        let owner = crate::execution::owner::CoordinatorWork::lifecycle_receipt_bytes(
+            budget.max_receipt_payload as usize,
+        )
+        .unwrap();
+        budget.max_count = MIN_EXECUTION_RECEIPTS;
+        budget.max_bytes = journal + owner;
+        require_execution_receipt_policy(budget).unwrap();
+        for count in [10, 11, MIN_EXECUTION_RECEIPTS - 1] {
+            assert_eq!(
+                require_execution_receipt_policy(ReceiptBudget {
+                    max_count: count,
+                    ..budget
+                }),
+                Err(CodecError::Bounds)
+            );
+        }
+        for bytes in [journal - 1, journal, budget.max_bytes - 1] {
+            assert_eq!(
+                require_execution_receipt_policy(ReceiptBudget {
+                    max_bytes: bytes,
+                    ..budget
+                }),
+                Err(CodecError::Bounds)
+            );
+        }
+        assert_eq!(
+            require_execution_receipt_policy(ReceiptBudget {
+                max_receipt_payload: 1024,
+                ..budget
+            }),
+            Err(CodecError::Bounds)
+        );
+    }
+
     #[test]
     fn group_capacity_is_committed_and_never_overcommits() {
         let start = GroupScopeCapacity {

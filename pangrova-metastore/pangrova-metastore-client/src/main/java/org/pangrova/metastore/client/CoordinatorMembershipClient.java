@@ -65,7 +65,7 @@ public final class CoordinatorMembershipClient {
     }
 
     boolean sharesSelectedExecutionOwner(ExecutionOwnerClient owner, CoordinatorProcessFence expected) {
-        return owner.sharesSelectedCoordinator(channel, expected);
+        return owner.sharesSelectedCoordinator(channel, route, expected);
     }
 
     /** Reopen the current exact self-enrollment on this selected TLS channel. */

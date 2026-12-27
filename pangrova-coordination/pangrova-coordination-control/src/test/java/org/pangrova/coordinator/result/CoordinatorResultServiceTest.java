@@ -8,6 +8,7 @@ import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactor
 import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;
 import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher;
 import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcherContext;
+import org.pangrova.coordinator.query.execution.dispatch.dag.runtime.DAGCompletionEvaluator;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.Statement;
 import org.pangrova.parser.api.ast.statement.DropTableStatement;
@@ -162,9 +163,9 @@ class CoordinatorResultServiceTest {
         StatementDispatcher dispatcher = dispatcher((stmt, ctx) -> new StatementResult(
                 List.of(), List.of(), "catalog.schema.table", StatementCategory.DML));
 
-        DispatchResult result = dispatcher.executeDirect(
+        DispatchResult result = dispatcher.tryDispatch(sm,
                 new DropTableStatement(Identifier.of("catalog", "schema", "table"), false),
-                sm, QUERY_ID, session());
+                QUERY_ID, session()).toCompletableFuture().join();
 
         assertThat(result).isNull();
         assertThat(sm.getState()).isEqualTo(QueryState.FINISHED);
@@ -179,9 +180,9 @@ class CoordinatorResultServiceTest {
         StatementDispatcher dispatcher = dispatcher((stmt, ctx) -> new StatementResult(
                 List.of(), List.of("result"), null, StatementCategory.DDL));
 
-        DispatchResult result = dispatcher.executeDirect(
+        DispatchResult result = dispatcher.tryDispatch(sm,
                 new DropTableStatement(Identifier.of("catalog", "schema", "table"), false),
-                sm, QUERY_ID, session());
+                QUERY_ID, session()).toCompletableFuture().join();
 
         assertThat(result).isNotNull();
         assertThat(sm.getState()).isEqualTo(QueryState.FINISHED);
@@ -202,9 +203,9 @@ class CoordinatorResultServiceTest {
                 List.of(TypedRow.builder().putString("mv_name", "mv").build()),
                 List.of("mv_name"), null, StatementCategory.DDL));
 
-        DispatchResult result = dispatcher.executeDirect(
+        DispatchResult result = dispatcher.tryDispatch(sm,
                 new DropTableStatement(Identifier.of("catalog", "schema", "table"), false),
-                sm, QUERY_ID, session());
+                QUERY_ID, session()).toCompletableFuture().join();
 
         assertThat(result).isNotNull();
         assertThat(sm.getState()).isEqualTo(QueryState.FINISHED);
@@ -213,9 +214,11 @@ class CoordinatorResultServiceTest {
     }
 
     private DispatchResult publishStatement(QueryStateMachine state, List<TypedRow> rows, List<String> columns) {
-        return dispatcher((stmt, context) -> new StatementResult(rows, columns, null, StatementCategory.DDL))
-                .executeDirect(new DropTableStatement(Identifier.of("catalog", "schema", "table"), false),
-                        state, QUERY_ID, session());
+        var dispatcher = dispatcher((stmt, context) -> new StatementResult(rows, columns, null, StatementCategory.DDL));
+        var completion = dispatcher.tryDispatch(state,
+                new DropTableStatement(Identifier.of("catalog", "schema", "table"), false),
+                QUERY_ID, session()).toCompletableFuture();
+        return DAGCompletionEvaluator.awaitResult(completion, QUERY_ID, () -> completion.cancel(false));
     }
 
     private StatementDispatcher dispatcher(MetadataTask<Statement> task) {

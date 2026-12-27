@@ -120,6 +120,12 @@ Only the applied position advances. The session, domain budget, receipt
 ledger and source clock remain unchanged. Corrupt durable state and broken
 internal invariants quarantine the physical group.
 
+An execution scope needs capacity for at least 15 receipts. One qualifies
+the journal provider, ten cover the initial and terminal journal transfers,
+and four cover acquisition, local reservation, physical exit and retirement.
+The byte limit must also cover their largest valid encoded keys and values.
+Provision additional space for lease renewals and concurrent queries.
+
 A FILE storage profile can exceed the storage limit even if each property
 is valid. The planner checks the encoded profile receipt, including its
 envelope, against the source cell limit and the committed receipt budget
@@ -498,9 +504,9 @@ oversized frames (`INVALID_ARGUMENT`/`RESOURCE_EXHAUSTED`), explicit per-service
 admission limits (`RESOURCE_EXHAUSTED`), reverse backup authority and the
 peer-listener surface. An in-band `unavailable` on a mutation does not prove
 that the mutation was not submitted; clients resolve the original operation
-under a fresh status deadline, and only an explicit typed rejection establishes
-a definite non-commit. Java clients validate generated reason enums with
-exhaustive switches and reject `UNRECOGNIZED` values instead of relying on
+under a fresh status deadline. An explicit typed rejection proves that
+the operation did not commit. A missing receipt alone leaves it unresolved.
+Java clients validate generated reason enums with exhaustive switches and reject `UNRECOGNIZED` values instead of relying on
 numeric ranges.
 
 The execution owner records the tenant of a limited query on its anchor.
@@ -529,7 +535,77 @@ receipt cannot establish a new foreground authorization.
 For the initial journal event, reservation, start, verification and commit
 each read the admission and its original freeze receipt from one view.
 The receipt must identify the same revision, admission digest and time
-interval. The execution grant must belong to the same tenant. A lease yield or expiry keeps the reservation.
+interval. The execution grant must belong to the same tenant. A lease yield
+or expiry keeps the reservation.
+
+Before a Coordinator executes a statement locally, it reserves that work
+on the accepted query's execution anchor. The write checks the open journal
+record, its idempotency index, the tenant slot, the process credential and
+the exact grant version together. It also rechecks the current source policy,
+tenant membership, original admission and freeze receipt in the same view.
+The Coordinator cannot start new local work after admission expires, even
+if it still holds a live execution lease. Both standalone and session SQL
+carry the frozen admission expiry from the first journal event to the
+reservation. The earliest of that expiry, the operation deadline and the
+observed lease expiry bounds the conditional write. A conflict read and
+any subsequent write retain that limit.
+
+The marker records the process domain,
+incarnation and original fencing token. A second reservation is rejected.
+The same process can confirm physical exit after a lease expires. The
+confirmation advances the version without extending the lease or issuing
+a new token. A successor can retain a predecessor's completed marker.
+Until exit is confirmed, the execution stays out of the takeover index.
+The reservation retains the space to restore that index and to record
+the exit receipt, even when unrelated operations fill the remaining
+capacity. Snapshot verification recomputes both charges from the
+execution anchor and the accepted query. For each retained work receipt,
+the verifier checks the current execution record by ID. A renewal or
+handoff cannot change the original process domain or undo a confirmed
+exit. Receipts already archived need no additional lookup during this check.
+
+The execution client checks that the complete status request, including
+the original mutation and a new deadline, fits the 16 KiB request limit.
+An operation cancelled before dispatch has no pending status. One renewal
+may proceed alongside local work reservations and exits. If a reservation
+receives an explicit conflict, the Coordinator can make one new reservation
+against a newer version of the same grant with a longer lease. It keeps
+the original time limit and verifies that no reservation exists.
+
+Within a Coordinator, bulk takeover and yield wait for in-flight ownership
+operations to finish. Reads and individual mutations can proceed together.
+Queueing consumes the original operation budget. Before sending a queued
+request, the Coordinator checks cancellation, the remaining budget and
+any unresolved operation that could affect the request.
+
+An unresolved reservation or exit blocks further actions on that execution.
+Other queries can still renew their leases. The client looks up the original
+operation without resending it. If the receipt is missing, a second read
+must cover the full Raft log position of that lookup. It must show the
+same grant with no marker for a reservation, or the original unexited
+marker for an exit. A newer grant version prevents a late conditional
+write. At the same version, cleanup requires both an expired execution
+lease and proof that the committed registry clock has reached the original
+operation deadline.
+
+The client obtains that proof from the live Ready or Draining membership
+receipt for the original channel, cluster, group and process fence. It
+subtracts the fixed lease duration from the acknowledged expiry and rounds
+down to whole milliseconds, the precision of the durable heartbeat. The
+missing-receipt lookup must cover the membership revision. A delayed
+proposal with an earlier timestamp would regress the registry clock.
+A proposal at or beyond the deadline cannot apply. This proof only clears
+the local block. It cannot authorize dispatch or certify physical exit.
+
+For a bulk renewal, an exact receipt or a missing receipt covered by
+that clock proof clears the outstanding request. The Coordinator still
+needs a fresh successful renewal before publishing the current leases.
+
+If the terminal journal write fails, cleanup can still cancel and drain
+the original work. After drain, the same process can confirm exit with
+a new operation ID. The terminal event stays pending and the tenant
+charge remains in place until the normal retirement checks succeed.
+
 An ownership observation can report readiness to retire. The mutation
 checks the current owner, token, version, coordinator work, read windows,
 task windows and journal again in the selected generation. Unfinished

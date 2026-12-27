@@ -817,7 +817,11 @@ final class QueryBootstrap {
         queryDispatcher = queryExecutionBootstrap.buildQueryDispatcher(workerManager, taskTracker,
                 compiler, taskScheduler, indexedReads, resolveCircuitBreaker(),
                         controlPlaneResultService,
-                cacheAffinityAssigner, speculativeStageHandler, stateJournal, publishedReads, generatedValueReads);
+                cacheAffinityAssigner, speculativeStageHandler, stateJournal,
+                metaQueryJournal != null ? org.pangrova.query.lifecycle.QueryStateMachine::reserveJournalStatement
+                        : metadataDataSource == null ? null
+                                : state -> stateJournal.reserveCoordinatorStatement(state.journalGrant()),
+                publishedReads, generatedValueReads);
         this.remoteTaskDispatcher = queryExecutionBootstrap.remoteTaskDispatcher();
         if (stateJournal != null) {
             taskTracker.addExecutionDrainListener(actual -> {

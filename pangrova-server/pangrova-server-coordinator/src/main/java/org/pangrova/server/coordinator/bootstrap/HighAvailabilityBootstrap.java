@@ -76,13 +76,13 @@ final class HighAvailabilityBootstrap {
         this.config = config;
         this.coordinatorRegistry = coordinatorRegistry;
         this.catalogRegistry = catalogRegistry;
-        durableExecutionAnchors = dataSource != null;
-        if (durableExecutionAnchors && executionAuthority == null) {
+        durableExecutionAnchors = executionAuthority != null;
+        if (dataSource != null && !durableExecutionAnchors) {
             throw new IllegalStateException("durable HA requires the process-wide execution authority binding");
         }
         var anchors = durableExecutionAnchors ? executionAuthority.backend()
                 : new org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore();
-        artifactExecutions = durableExecutionAnchors
+        artifactExecutions = dataSource != null
                 ? new PostgresGenerationStores(modelAuthority, CoordinatorTableWriteAuthority.create())
                         .builds(dataSource)
                 : null;

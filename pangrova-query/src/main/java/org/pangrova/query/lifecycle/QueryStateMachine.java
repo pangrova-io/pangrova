@@ -312,13 +312,18 @@ public class QueryStateMachine {
     private final List<QueryStateChangeListener> listeners = new CopyOnWriteArrayList<>();
     private volatile Runnable beforeTerminalTransition = () -> { };
     private volatile java.util.function.Supplier<QueryOperation> transitionOperations;
-    private volatile java.util.function.Consumer<QueryStateEvent> terminalPublisher;
+    private volatile JournalPublisher journalPublisher;
 
-    /** Bind the authority that already committed this query admission. The
-     * terminal event and execution release must use that same authority. */
+    private record JournalPublisher(ExecutionAnchor grant, java.util.function.Predicate<ExecutionAnchor> reserve,
+            java.util.function.Consumer<QueryStateEvent> terminal, java.util.function.Consumer<ExecutionAnchor> exit) {}
+
+    /** Bind dispatch, terminal publication and physical exit to the original accepted query. */
     public synchronized void bindJournalPublisher(QueryStateEvent accepted,
-            java.util.function.Consumer<QueryStateEvent> terminal) {
+            java.util.function.Predicate<ExecutionAnchor> reserve,
+            java.util.function.Consumer<QueryStateEvent> terminal, java.util.function.Consumer<ExecutionAnchor> exit) {
+        java.util.Objects.requireNonNull(reserve, "reserve");
         java.util.Objects.requireNonNull(terminal, "terminal");
+        java.util.Objects.requireNonNull(exit, "exit");
         if (journalGrant == null || !journalGrant.executionId().equals(accepted.queryId())
                 || !QueryState.QUEUED.name().equals(accepted.state()) || accepted.acceptance() == null
                 || !accepted.queryId().equals(accepted.acceptance().receipt().queryId())
@@ -326,23 +331,45 @@ public class QueryStateMachine {
             throw new IllegalStateException("Journal publisher requires a new admission on the exact grant");
         }
         admissionJournalFact = accepted;
-        terminalPublisher = terminal;
+        journalPublisher = new JournalPublisher(journalGrant, reserve, terminal, exit);
         retainJournalOwnership();
     }
 
     public boolean hasJournalPublisher() {
-        return terminalPublisher != null;
+        return journalPublisher != null;
+    }
+
+    /** A renewed grant cannot replace the admission bound at acceptance. Invoke the owner outside the monitor. */
+    public boolean reserveJournalStatement() {
+        JournalPublisher writer;
+        synchronized (this) {
+            writer = journalPublisher;
+            if (writer == null || writer.grant() != journalGrant || !hasJournalOwnership()
+                    || connectorAdmissionClosed()) {
+                return false;
+            }
+        }
+        return writer.reserve().test(writer.grant());
     }
 
     /** The original terminal event is frozen before invoking external IO. */
     public void publishJournalTerminal(QueryStateEvent terminal) {
-        var writer = terminalPublisher;
+        var writer = journalPublisher;
         if (writer == null || terminal == null || terminalJournalFact != terminal
                 || !admissionJournalFact.queryId().equals(terminal.queryId())
                 || !isTerminal() || !getState().name().equals(terminal.state())) {
             throw new IllegalStateException("Terminal event does not belong to the accepted query");
         }
-        writer.accept(terminal);
+        writer.terminal().accept(terminal);
+    }
+
+    /** Only the terminal cleanup owner may record a joined execution while publication is pending. */
+    void recordJournalExit() {
+        var writer = journalPublisher;
+        if (writer == null || writer.grant() != journalGrant || !isTerminal() || !hasJournalOwnership()) {
+            throw new IllegalStateException("Physical exit requires the original accepted execution");
+        }
+        writer.exit().accept(writer.grant());
     }
 
     private volatile QueryStateEvent admissionJournalFact;

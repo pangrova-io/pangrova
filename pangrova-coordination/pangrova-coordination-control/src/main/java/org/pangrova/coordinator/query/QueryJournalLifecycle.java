@@ -41,8 +41,8 @@ final class QueryJournalLifecycle
         this.audit = audit;
     }
     QueryStateJournal journal() { return journal; }
-    @Override public boolean reserveCoordinatorStatement(ExecutionAnchor anchor) {
-        return journal.reserveCoordinatorStatement(anchor);
+    @Override public boolean reserveCoordinatorStatement(QueryStateMachine state) {
+        return journal.reserveCoordinatorStatement(state.journalGrant());
     }
     @Override public void setOwner(String owner) { coordinatorId = owner; }
     @Override public Optional<Predicate<ExecutionAnchor>> durableRetirement() {

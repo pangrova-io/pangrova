@@ -29,22 +29,31 @@ fn prior(rev: u64, manifest: &SnapshotManifest) -> io::Result<()> {
     }
     Ok(())
 }
+fn selected_anchor(
+    view: &ReadView<'_>,
+    g: u64,
+    manifest: &SnapshotManifest,
+    id: &str,
+) -> io::Result<(u64, AnchorState)> {
+    let raw = need(
+        view,
+        Family::State,
+        &state::authoritative_anchor_key(g, id).map_err(err)?,
+    )?;
+    let (r, a) = AnchorState::decode(&raw).map_err(err)?;
+    prior(r, manifest)?;
+    if a.anchor.execution_id != id {
+        return Err(err("execution selected anchor identity mismatch"));
+    }
+    Ok((r, a))
+}
 fn primary(
     view: &ReadView<'_>,
     g: u64,
     manifest: &SnapshotManifest,
     id: &str,
 ) -> io::Result<(u64, AnchorState)> {
-    let (raw,) = (need(
-        view,
-        Family::State,
-        &state::authoritative_anchor_key(g, id).map_err(err)?,
-    )?,);
-    let (r, a) = AnchorState::decode(&raw).map_err(err)?;
-    prior(r, manifest)?;
-    if a.anchor.execution_id != id {
-        return Err(err("execution selected anchor identity mismatch"));
-    }
+    let (r, a) = selected_anchor(view, g, manifest, id)?;
     let key = state::authoritative_owner_index_key(
         g,
         &a.anchor.owner_id,
@@ -69,6 +78,60 @@ fn primary(
     token.require_issued(a.anchor.fencing_token).map_err(err)?;
     Ok((r, a))
 }
+
+// Check each retained witness against its primary with one point read. The
+// reverse direction would incorrectly require already archived receipts.
+fn require_work_history(
+    view: &ReadView<'_>,
+    g: u64,
+    manifest: &SnapshotManifest,
+    receipt: &model::ExecutionOwnerReceipt,
+) -> io::Result<()> {
+    let model::ExecutionOwnerOutcome::Anchor {
+        anchor,
+        anchor_version,
+        recovery_drain_state,
+        retired,
+        coordinator_work: Some(original),
+    } = &receipt.outcome
+    else {
+        return Ok(());
+    };
+    let (revision, current) = selected_anchor(view, g, manifest, &anchor.execution_id)?;
+    let Some(work) = &current.coordinator_work else {
+        return Err(err("execution anchor lost retained Coordinator work"));
+    };
+    let consistent = if revision == receipt.applied_revision {
+        current.version == *anchor_version
+            && current.anchor == *anchor
+            && current.recovery_drain_state == *recovery_drain_state
+            && current.retired == *retired
+            && work == original
+    } else {
+        // Renewal and yield change the lease. A later owner can inherit
+        // completed work, but cannot replace its identity or reopen it.
+        let grant = &current.anchor;
+        let same_grant = grant.fencing_token == anchor.fencing_token
+            && grant.owner_id == anchor.owner_id
+            && grant.owner_incarnation == anchor.owner_incarnation
+            && grant.acquired_at == anchor.acquired_at;
+        revision > receipt.applied_revision
+            && current.version > *anchor_version
+            && !*retired
+            && (same_grant || (grant.fencing_token > anchor.fencing_token && work.exited))
+            && work.token == original.token
+            && work.domain_id == original.domain_id
+            && work.incarnation_id == original.incarnation_id
+            && (!original.exited || work.exited)
+    };
+    if !consistent || current.query_tenant.is_none() {
+        return Err(err(
+            "Coordinator work differs from retained execution receipt",
+        ));
+    }
+    Ok(())
+}
+
 fn protection(
     view: &ReadView<'_>,
     g: u64,
@@ -180,6 +243,7 @@ pub(in crate::replica) struct ExecutionAccounting {
     expiries: u64,
     expected_expiries: u64,
     charged: u64,
+    pending_exits: u64,
     slots: u64,
     task_windows: u64,
     task_window_slots: u64,
@@ -230,6 +294,12 @@ impl ExecutionAccounting {
                 if a.retired && p.windows != 0 {
                     return Err(err("retired anchor has live read windows"));
                 }
+                if a.coordinator_work_pending() {
+                    self.pending_exits = self
+                        .pending_exits
+                        .checked_add(1)
+                        .ok_or_else(|| err("execution pending work count overflow"))?;
+                }
                 if a.query_tenant.is_some() && !a.retired {
                     self.charged = self
                         .charged
@@ -241,7 +311,14 @@ impl ExecutionAccounting {
                     .map_err(err)?;
                 let actual = view.read(Family::Auxiliary, &key).map_err(err)?;
                 match (expected, actual) {
-                    (None, None) => (),
+                    (None, None) => {
+                        let reserved =
+                            ExecutionExpiryIndex::reserved_bytes(g, a, &p).map_err(err)?;
+                        self.bytes = self
+                            .bytes
+                            .checked_add(reserved)
+                            .ok_or_else(|| err("execution expiry reservation overflow"))?;
+                    }
                     (Some(index), Some(raw)) if index.encode().map_err(err)? == raw => {
                         self.expected_expiries = self
                             .expected_expiries
@@ -419,6 +496,7 @@ impl ExecutionAccounting {
                 )?)
                 .map_err(err)?;
                 r.require_issued(token).map_err(err)?;
+                require_work_history(view, g, manifest, r)?;
                 None
             }
             _ => None,
@@ -444,7 +522,15 @@ impl ExecutionAccounting {
         }
         Ok(())
     }
-    pub(in crate::replica) fn finish(self) -> io::Result<Option<ExecutionOwnerBudget>> {
+    pub(in crate::replica) fn finish(
+        self,
+        journal_exits: u64,
+    ) -> io::Result<Option<ExecutionOwnerBudget>> {
+        if self.pending_exits != journal_exits {
+            return Err(err(
+                "pending Coordinator work lacks accepted journal custody",
+            ));
+        }
         if self.task_window_rows != self.expected_task_window_rows {
             return Err(err(
                 "task window snapshot row count differs from selected roots",

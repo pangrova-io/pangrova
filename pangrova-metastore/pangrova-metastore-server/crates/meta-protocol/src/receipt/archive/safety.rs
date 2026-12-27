@@ -791,6 +791,7 @@ fn original_mixed_roster_counts_exact_nonempty_anchor_and_holds_acquire() {
         outcome: ExecutionOwnerOutcome::Anchor {
             anchor: anchor.clone(),
             anchor_version: 1,
+            coordinator_work: None,
             recovery_drain_state: 0,
             retired: false,
         },

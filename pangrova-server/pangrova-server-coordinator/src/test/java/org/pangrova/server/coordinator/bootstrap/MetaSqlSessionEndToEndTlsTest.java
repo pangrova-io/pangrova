@@ -25,6 +25,8 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.common.lifecycle.ProcessIncarnationStore;
+import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.testinfra.SignedOidcIssuer;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.filesystem.api.object.ExactObjectReadStream;
@@ -43,10 +45,20 @@ import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.SourceIssuerAuthorityClient;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
+import org.pangrova.protocol.meta.v1.CoordinatorMemberLifecycle;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
 import org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment;
+import org.pangrova.protocol.meta.v1.CurrentExecutionAnchor;
 import org.pangrova.protocol.meta.v1.CurrentSourceActorObservation;
+import org.pangrova.protocol.meta.v1.ExecutionCoordinatorWork;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationReceipt;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationResponse;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerRejected;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerServiceGrpc;
+import org.pangrova.protocol.meta.v1.ExecutionOwnershipObservation;
+import org.pangrova.protocol.meta.v1.PersistedExecutionOwnership;
 import org.pangrova.protocol.meta.v1.QueryJournalAcceptedEvent;
 import org.pangrova.protocol.meta.v1.QueryJournalAcceptedFrameClaim;
 import org.pangrova.protocol.meta.v1.QueryJournalAcceptanceObservation;
@@ -67,6 +79,8 @@ import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.ReadCurrentJournalProviderActorRequest;
 import org.pangrova.protocol.meta.v1.ReadCurrentSourceActorRequest;
 import org.pangrova.protocol.meta.v1.ReadCurrentSourceActorResponse;
+import org.pangrova.protocol.meta.v1.ReadExecutionOwnershipRequest;
+import org.pangrova.protocol.meta.v1.ReadExecutionOwnershipResponse;
 import org.pangrova.protocol.meta.v1.ReadQueryJournalAcceptanceRequest;
 import org.pangrova.protocol.meta.v1.ReadQueryJournalAcceptanceResponse;
 import org.pangrova.protocol.meta.v1.ReadQueryJournalTransferRequest;
@@ -104,6 +118,7 @@ import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.journal.QueryAcceptance;
 import org.pangrova.query.api.journal.QueryAcceptanceAdmission;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
+import org.pangrova.query.api.lifecycle.QueryExecutionCleanup;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.api.session.SqlSessionAdmission;
 import org.pangrova.query.api.session.SqlSessionState;
@@ -305,6 +320,37 @@ final class MetaSqlSessionEndToEndTlsTest {
     }
 
     @Test
+    void ordinaryReservationDoesNotOutliveFrozenAdmission() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)))) {
+            var process = new ProcessIncarnationStore.Identity(UUID.randomUUID().toString(), INCARNATION);
+            var anchors = new MetaExecutionAnchorStore(() -> new MetaExecutionAnchorStore.Authority(
+                    fixture.coordinatorClient.executionOwner(fixture.executionRoute, fixture.state.currentFence, 8),
+                    fixture.state.currentFence, Optional.empty(), fixture::requireReady), 8, process);
+            var local = org.pangrova.coordinator.query.QueryManagerCollaborators.journal(
+                    new InMemoryQueryStateJournal(), null);
+            var lifecycle = new MetaQueryJournalLifecycle.Authority(fixture.provider,
+                    id -> Optional.ofNullable(fixture.state.anchors.get(id)), fixture.authentication,
+                    anchors::reserveCoordinatorStatement, fixture.exits::add).open(local);
+            lifecycle.setOwner(COORDINATOR_ID);
+            String queryId = UUID.randomUUID().toString();
+            String sql = "SELECT 1";
+            var request = ordinaryRequest(fixture, sql);
+            var proof = proof(issuer, fixture.authentication, queryId, request.requestFingerprint());
+            var prepared = lifecycle.prepareOrdinary(ordinarySession(queryId, proof), request,
+                    Optional.of(proof), false);
+            var state = new QueryStateMachine();
+            state.bindSql(org.pangrova.parser.syntax.SqlDiagnostics.forReporting(sql));
+            var anchor = fixture.registerAnchor(queryId);
+            state.bindJournalGrant(anchor);
+            assertThat(prepared.accept(state, anchor, QueryAcceptance.DEFAULT_RETENTION_MS).newExecution()).isTrue();
+            var frozen = fixture.state.admissions.get(queryId);
+            assertThat(anchor.expiresAt()).isAfter(frozen.expiresAt());
+            assertThat(lifecycle.reserveCoordinatorStatement(state)).isTrue();
+            assertThat(fixture.work.reserved.getAbsoluteDeadline()).isEqualTo(at(frozen.expiresAt()));
+        }
+    }
+
+    @Test
     void signedOrdinaryQueryPublishesOneOriginalPairAndReplaysWithoutASession() throws Exception {
         try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)))) {
             var journal = new InMemoryQueryStateJournal();
@@ -455,11 +501,21 @@ final class MetaSqlSessionEndToEndTlsTest {
             state.bindJournalGrant(anchor);
             var journal = new org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal();
             var local = org.pangrova.coordinator.query.QueryManagerCollaborators.journal(journal, null);
-            var lifecycle = new MetaQueryJournalLifecycle(local, fixture.provider,
-                    id -> Optional.ofNullable(fixture.state.anchors.get(id)), fixture.authentication);
+            var reservation = new java.util.concurrent.atomic.AtomicReference<ExecutionAnchor>();
+            var lifecycle = new MetaQueryJournalLifecycle.Authority(fixture.provider,
+                    id -> Optional.ofNullable(fixture.state.anchors.get(id)), fixture.authentication,
+                    (grant, expiry) -> {
+                        var frozen = fixture.state.admissions.get(queryId);
+                        assertThat(expiry).isEqualTo(frozen.expiresAt());
+                        assertThat(at(expiry)).isNotEqualTo(frozen.original().getAbsoluteDeadline());
+                        return reservation.compareAndSet(null, grant);
+                    }, fixture.exits::add).open(local);
             lifecycle.setOwner(COORDINATOR_ID);
             QueryAcceptanceAdmission accepted = lifecycle.acceptSession(queryId, sql, session, state,
                     request, 600_000L, anchor);
+            assertThat(lifecycle.reserveCoordinatorStatement(state)).isTrue();
+            assertThat(reservation.get()).isSameAs(anchor);
+            assertThat(lifecycle.reserveCoordinatorStatement(state)).isFalse();
             assertThat(state.journalEvent(QueryState.QUEUED, () -> {
                 throw new AssertionError("Missing original admission fact");
             }).sql()).isEqualTo("SET [redacted]");
@@ -571,6 +627,143 @@ final class MetaSqlSessionEndToEndTlsTest {
     }
 
     @Test
+    void drainCompletesOnlyTheOriginalAcceptedExecution() throws Exception {
+        try (var fixture = new Fixture()) {
+            var opened = fixture.openSession();
+            String queryId = UUID.randomUUID().toString();
+            String sql = "SELECT 1";
+            var anchor = fixture.registerAnchor(queryId);
+            var session = fixture.session(queryId, opened, opened.properties(), sql);
+            var request = fixture.acceptanceRequest(session, "draining-" + queryId);
+            var journal = new InMemoryQueryStateJournal();
+            var lifecycle = fixture.lifecycle(journal);
+            var state = new QueryStateMachine();
+            state.bindSql(org.pangrova.parser.syntax.SqlDiagnostics.forReporting(sql));
+            state.bindJournalGrant(anchor);
+            assertThat(lifecycle.acceptSession(queryId, sql, session, state, request, 600_000L, anchor)
+                    .newExecution()).isTrue();
+            var original = fixture.state.journal(queryId);
+            assertCommittedInOrder(original, 0);
+
+            String next = UUID.randomUUID().toString();
+            var nextAnchor = fixture.registerAnchor(next);
+            var nextSession = fixture.session(next, opened, opened.properties(), sql);
+            fixture.state.membership = CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING;
+            assertAcceptedDenied(fixture, next, nextSession, nextAnchor, sql);
+            assertSqlSessionFailure(() -> fixture.provider.replayRetained(session, request, sql),
+                    SqlSessionFailureReason.UNAVAILABLE);
+            assertThat(fixture.state.freezeWrites).hasValue(1);
+            assertThat(fixture.state.journals).containsOnlyKeys(queryId);
+
+            state.toFinisher().run();
+            var context = new QueryTerminalCleanup.Context(queryId, state, "finished");
+            fixture.state.coordinatorEnrolled = false;
+            assertSqlSessionFailure(() -> lifecycle.terminal(context), SqlSessionFailureReason.UNAVAILABLE);
+            fixture.state.coordinatorEnrolled = true;
+            fixture.state.currentEnrollmentLeaf = fixture.state.issuerLeaf;
+            assertThatThrownBy(() -> lifecycle.terminal(context)).isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("terminal owner differs");
+            fixture.state.currentEnrollmentLeaf = fixture.state.coordinatorLeaf;
+            fixture.state.coordinatorEnrollmentRevision++;
+            assertThatThrownBy(() -> lifecycle.terminal(context)).isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("terminal owner differs");
+            fixture.state.coordinatorEnrollmentRevision--;
+            var fence = fixture.state.currentFence;
+            fixture.state.afterEnrollment = () -> fixture.state.currentFence = fence.toBuilder().setToken(2).build();
+            assertThatThrownBy(() -> lifecycle.terminal(context)).isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("terminal owner differs");
+            fixture.state.currentFence = fence;
+            fixture.state.afterEnrollment = () -> { };
+            fixture.state.anchors.put(queryId, new ExecutionAnchor(queryId, COORDINATOR_ID, INCARNATION,
+                    anchor.fencingToken() + 1, anchor.acquiredAt(), anchor.expiresAt()));
+            assertThatThrownBy(() -> lifecycle.terminal(context)).isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("terminal owner differs");
+            fixture.state.anchors.put(queryId, new ExecutionAnchor(queryId, COORDINATOR_ID, INCARNATION,
+                    anchor.fencingToken(), anchor.acquiredAt(), Instant.now().minusMillis(1)));
+            assertSqlSessionFailure(() -> lifecycle.terminal(context), SqlSessionFailureReason.UNAVAILABLE);
+            assertThat(fixture.state.terminalReservations).hasValue(0);
+            assertThat(fixture.objects.puts).hasValue(1);
+
+            fixture.state.anchors.put(queryId, new ExecutionAnchor(queryId, COORDINATOR_ID, INCARNATION,
+                    anchor.fencingToken(), anchor.acquiredAt(), anchor.expiresAt().plusSeconds(10)));
+            lifecycle.terminal(context);
+            lifecycle.terminal(context);
+            assertCommittedInOrder(original.terminal, original.committedRevision);
+            assertThat(fixture.state.terminalReservations).hasValue(1);
+            assertThat(fixture.state.terminalStarts).hasValue(1);
+            assertThat(fixture.state.terminalCommits).hasValue(1);
+            assertThat(fixture.objects.puts).hasValue(2);
+            assertThat(journal.latestQueryEvent(queryId)).isEmpty();
+        }
+    }
+
+    @Test
+    void expiredGrantStillDrainsOriginalWorkWhileTerminalStaysPending() throws Exception {
+        try (var fixture = new Fixture()) {
+            var opened = fixture.openSession();
+            String queryId = UUID.randomUUID().toString();
+            String sql = "SET 'schema' = 'analytics'";
+            var anchor = fixture.registerAnchor(queryId);
+            var session = fixture.session(queryId, opened, opened.properties(), sql);
+            var request = fixture.acceptanceRequest(session, "expired-" + queryId);
+            var journal = new InMemoryQueryStateJournal();
+            var lifecycle = fixture.lifecycle(journal);
+            var state = new QueryStateMachine();
+            state.bindSql(org.pangrova.parser.syntax.SqlDiagnostics.forReporting(sql));
+            state.bindJournalGrant(anchor);
+            var tracker = new CoordinatorTaskTracker();
+            var scope = state.bindConnectorAuthority(tracker.openQueryIssuance(queryId));
+            assertThat(lifecycle.acceptSession(queryId, sql, session, state, request, 600_000L, anchor)
+                    .newExecution()).isTrue();
+            assertThat(lifecycle.reserveCoordinatorStatement(state)).isTrue();
+            var progress = new ArrayList<String>();
+            var execution = new QueryExecutionCleanup() {
+                @Override public void cancelDispatchedTasks(String id) {
+                    assertThat(tracker.sealQueryIssuance(id)).isEmpty();
+                    progress.add("cancel");
+                }
+
+                @Override public boolean tryCleanupQuery(String id, ExecutionAnchor grant) {
+                    assertThat(grant).isSameAs(anchor);
+                    if (!tracker.tryClaimQueryCleanup(id)) return false;
+                    scope.cleanupMetadata().requireSuccess();
+                    progress.add("drain");
+                    return true;
+                }
+
+                @Override public boolean tryCleanupUnadmittedQuery(String id) {
+                    throw new AssertionError("Accepted query requires its original execution");
+                }
+            };
+            var cleanup = new QueryTerminalCleanup(execution, lifecycle::terminal,
+                    ignored -> progress.add("published"), ignored -> progress.add("retired"), System::nanoTime);
+            try (var operation = scope.enterOperation()) {
+                // An expired lease disappears from the live-owner projection.
+                fixture.state.anchors.remove(queryId);
+                assertThat(state.tryTransition(QueryState.CANCELLED)).isTrue();
+                assertThatThrownBy(() -> cleanup.complete(queryId, state, "expired"))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("live original grant");
+                assertThat(progress).containsExactly("cancel");
+                assertThat(fixture.exits).isEmpty();
+            }
+            assertThatThrownBy(() -> cleanup.complete(queryId, state, "expired"))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("live original grant");
+            assertThat(fixture.exits).containsExactly(anchor);
+            assertThatThrownBy(() -> cleanup.complete(queryId, state, "expired"))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("live original grant");
+            assertThat(fixture.exits).containsExactly(anchor);
+            assertThat(progress).containsExactly("cancel", "cancel", "drain");
+            assertThat(cleanup.isPending(queryId)).isTrue();
+            assertThat(state.terminalEffectsApplied()).isFalse();
+            assertThat(state.physicalCleanupApplied()).isFalse();
+            assertThat(state.status().drained()).isFalse();
+            assertThat(fixture.state.terminalReservations).hasValue(0);
+            assertThat(fixture.objects.puts).hasValue(1);
+            assertThat(journal.latestQueryEvent(queryId)).isEmpty();
+        }
+    }
+
+    @Test
     void missingTerminalAckCannotReenterProviderTransfer() throws Exception {
         checkTerminalRecovery(TerminalFault.MISSING_ACK, "STARTED");
     }
@@ -598,8 +791,9 @@ final class MetaSqlSessionEndToEndTlsTest {
             state.bindJournalGrant(anchor);
             var journal = new org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal();
             var local = org.pangrova.coordinator.query.QueryManagerCollaborators.journal(journal, null);
-            var lifecycle = new MetaQueryJournalLifecycle(local, fixture.provider,
-                    id -> Optional.of(anchor), fixture.authentication);
+            var lifecycle = new MetaQueryJournalLifecycle.Authority(fixture.provider,
+                    id -> Optional.of(anchor), fixture.authentication,
+                    (grant, expiry) -> anchor.equals(grant), fixture.exits::add).open(local);
             lifecycle.setOwner(COORDINATOR_ID);
             assertThat(lifecycle.acceptSession(queryId, sql, session, state, request, 600_000L, anchor)
                     .newExecution()).isTrue();
@@ -723,9 +917,9 @@ final class MetaSqlSessionEndToEndTlsTest {
             state.coordinatorEnrollmentRevision++;
             assertSqlSessionFailure(replay, SqlSessionFailureReason.UNAVAILABLE);
             state.coordinatorEnrollmentRevision--;
-            state.membershipReady = false;
+            state.membership = CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED;
             assertSqlSessionFailure(replay, SqlSessionFailureReason.UNAVAILABLE);
-            state.membershipReady = true;
+            state.membership = CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY;
             state.afterEnrollment = () -> state.currentFence = original.toBuilder().setToken(2).build();
             assertSqlSessionFailure(replay, SqlSessionFailureReason.UNAVAILABLE);
             assertThat(state.freezeWrites).hasValue(1);
@@ -758,6 +952,28 @@ final class MetaSqlSessionEndToEndTlsTest {
                     SqlSessionFailureReason.UNAVAILABLE);
             assertThat(fixture.objects.puts.get()).isEqualTo(1);
             assertThat(journal.phase).isEqualTo("ACKNOWLEDGED");
+        }
+    }
+
+    @Test
+    void drainDuringInitialPutPreservesOnlyOriginalCustody() throws Exception {
+        try (var fixture = new Fixture()) {
+            var opened = fixture.openSession();
+            String queryId = UUID.randomUUID().toString();
+            var anchor = fixture.registerAnchor(queryId);
+            String sql = "SELECT 1";
+            var session = fixture.session(queryId, opened, opened.properties(), sql);
+            var request = fixture.acceptanceRequest(session, "drain-in-flight");
+            fixture.objects.afterPut = () ->
+                    fixture.state.membership = CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING;
+            assertThatThrownBy(() -> fixture.provider.accept(queryId, sql, session, request, 600_000L, anchor))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("Coordinator is not ready");
+            var original = fixture.state.journal(queryId);
+            assertThat(original.phase).isEqualTo("ACKNOWLEDGED");
+            assertThat(original.acknowledged.version()).isEqualTo("journal-v1");
+            assertThat(original.acknowledgedReads).isZero();
+            assertThat(original.accepted).isFalse();
+            assertThat(fixture.objects.puts).hasValue(1);
         }
     }
 
@@ -823,7 +1039,7 @@ final class MetaSqlSessionEndToEndTlsTest {
             var opened = fixture.openSession();
             var queryId = UUID.randomUUID().toString();
             var anchor = fixture.registerAnchor(queryId);
-            fixture.state.membershipReady = false;
+            fixture.state.membership = CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED;
             var session = fixture.session(queryId, opened, opened.properties(), "SET 'schema' = 'analytics'");
             assertAcceptedDenied(fixture, queryId, session, anchor, "SET 'schema' = 'analytics'");
             assertThat(fixture.state.journal(queryId)).isNull();
@@ -1007,6 +1223,8 @@ final class MetaSqlSessionEndToEndTlsTest {
         final MetaSqlSessionStore store;
         final MetaQueryJournalPublisher provider;
         final AuthenticationManager authentication;
+        final List<ExecutionAnchor> exits = new ArrayList<>();
+        final WorkService work;
 
         Fixture() throws Exception {
             this(List.of());
@@ -1030,6 +1248,7 @@ final class MetaSqlSessionEndToEndTlsTest {
             state = new State(leafHex(coordinator.certificateChain()),
                     leafHex(issuerIdentity.certificateChain()), leafHex(providerIdentity.certificateChain()),
                     location, sourceRoute, executionRoute);
+            work = new WorkService(state);
             var ssl = GrpcSslContexts.forServer(serverIdentity.certificateChain().toFile(),
                     serverIdentity.privateKey().toFile()).trustManager(authority.root().toFile())
                     .clientAuth(ClientAuth.REQUIRE).build();
@@ -1037,6 +1256,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                     .sslContext(ssl)
                     .intercept(new LeafInterceptor())
                     .addService(new SourceService(state))
+                    .addService(work)
                     .addService(new JournalService(state, objects))
                     .build().start();
             String serverPin = leafHex(serverIdentity.certificateChain());
@@ -1073,8 +1293,8 @@ final class MetaSqlSessionEndToEndTlsTest {
                     CoordinatorMetaSqlSessionAdmission.issuerClient(issuer));
             store = new MetaSqlSessionStore(issuer, ignored -> Optional.empty(), admission);
             provider = new MetaQueryJournalPublisher(
-                    new MetaQueryJournalPublisher.Authorities(process, objects::requireLive,
-                            state::readyQueryOwner, sourceRoute, issuer,
+                    new MetaQueryJournalPublisher.Authorities(process, this::requireReady,
+                            this::requireExistingExecution, state::readyQueryOwner, sourceRoute, issuer,
                             coordinatorClient.queryJournalAuthority(executionRoute),
                             issuerClient.queryJournalAuthority(executionRoute),
                             providerClient.queryJournalAuthority(executionRoute)),
@@ -1082,10 +1302,21 @@ final class MetaSqlSessionEndToEndTlsTest {
             authentication = new AuthenticationManager(authenticators);
         }
 
+        private void requireReady() {
+            if (!state.ready()) throw new IllegalStateException("Coordinator is not ready");
+            objects.requireLive();
+        }
+
+        private void requireExistingExecution() {
+            if (!state.existingExecutionLive()) throw new IllegalStateException("Coordinator hard lease unavailable");
+            objects.requireLive();
+        }
+
         MetaQueryJournalLifecycle lifecycle(InMemoryQueryStateJournal journal) {
             var local = org.pangrova.coordinator.query.QueryManagerCollaborators.journal(journal, null);
             var lifecycle = new MetaQueryJournalLifecycle.Authority(provider,
-                    id -> Optional.ofNullable(state.anchors.get(id)), authentication).open(local);
+                    id -> Optional.ofNullable(state.anchors.get(id)), authentication,
+                    (grant, expiry) -> grant.equals(state.anchors.get(grant.executionId())), exits::add).open(local);
             lifecycle.setOwner(COORDINATOR_ID);
             return lifecycle;
         }
@@ -1097,8 +1328,9 @@ final class MetaSqlSessionEndToEndTlsTest {
         }
 
         ExecutionAnchor registerAnchor(String queryId) {
+            var now = Instant.now().truncatedTo(ChronoUnit.MICROS);
             var anchor = new ExecutionAnchor(queryId, COORDINATOR_ID, INCARNATION, 7L,
-                    Instant.now().minusSeconds(1), Instant.now().plusSeconds(120));
+                    now.minusSeconds(1), now.plusSeconds(120));
             state.anchors.put(queryId, anchor);
             return anchor;
         }
@@ -1171,7 +1403,7 @@ final class MetaSqlSessionEndToEndTlsTest {
         volatile long issuerEnrollmentRevision = 7L;
         volatile boolean providerEnrolled = true;
         volatile long providerEnrollmentRevision = 9L;
-        volatile boolean membershipReady = true;
+        volatile CoordinatorMemberLifecycle membership = CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY;
         volatile boolean budgetProvisioned = true;
         volatile boolean journalPolicyQualified = true;
         volatile boolean competingClose;
@@ -1197,8 +1429,16 @@ final class MetaSqlSessionEndToEndTlsTest {
         final Map<String, JournalState> journals = new ConcurrentHashMap<>();
         final Map<String, String> idempotency = new ConcurrentHashMap<>();
 
+        boolean ready() {
+            return membership == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY;
+        }
+
+        boolean existingExecutionLive() {
+            return ready() || membership == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING;
+        }
+
         QueryOwnerEndpoint readyQueryOwner() {
-            if (!membershipReady) throw new IllegalStateException("Coordinator is not ready");
+            if (!ready()) throw new IllegalStateException("Coordinator is not ready");
             var identity = currentFence.getIdentity();
             return new QueryOwnerEndpoint(identity.getCoordinatorId(), identity.getIncarnation(),
                     "coordinator.example", 18080);
@@ -1374,6 +1614,63 @@ final class MetaSqlSessionEndToEndTlsTest {
         byte[] rest() { return bytes(remaining()); }
     }
 
+    /** One accepted execution on the same controlled mTLS peer as the issued admission. */
+    private static final class WorkService extends ExecutionOwnerServiceGrpc.ExecutionOwnerServiceImplBase {
+        private final State state;
+        private volatile ExecutionOwnerMutationRequest reserved;
+
+        WorkService(State state) { this.state = state; }
+
+        private PersistedExecutionOwnership.Builder owner(String id) {
+            var anchor = state.anchors.get(id);
+            return PersistedExecutionOwnership.newBuilder().setVersion(1).setRetired(false)
+                    .setRecoveryDrainState(0).setAnchor(CurrentExecutionAnchor.newBuilder()
+                            .setExecutionId(id).setOwnerId(anchor.ownerId())
+                            .setOwnerIncarnation(anchor.ownerIncarnation())
+                            .setFencingToken(anchor.fencingToken()).setAcquiredAt(at(anchor.acquiredAt()))
+                            .setExpiresAt(at(anchor.expiresAt())));
+        }
+
+        @Override
+        public void readExecutionOwnership(ReadExecutionOwnershipRequest request,
+                StreamObserver<ReadExecutionOwnershipResponse> out) {
+            var observation = ExecutionOwnershipObservation.newBuilder().setRoute(request.getRoute())
+                    .setApplied(log(state.nextApplied())).setExecutionId(request.getExecutionId())
+                    .setObservedAt(at(Instant.now().truncatedTo(ChronoUnit.MICROS)))
+                    .setOwner(owner(request.getExecutionId())).setRetirementReady(false);
+            out.onNext(ReadExecutionOwnershipResponse.newBuilder().setObservation(observation).build());
+            out.onCompleted();
+        }
+
+        @Override
+        public void mutateExecutionOwner(ExecutionOwnerMutationRequest request,
+                StreamObserver<ExecutionOwnerMutationResponse> out) {
+            var response = ExecutionOwnerMutationResponse.newBuilder();
+            var frozen = state.admissions.get(request.getExecutionId());
+            var deadline = request.getAbsoluteDeadline();
+            var end = Instant.ofEpochSecond(deadline.getEpochSecond(), deadline.getNano());
+            if (!state.coordinatorLeaf.equals(CLIENT_LEAF.get()) || !state.currentFence.equals(request.getOwner())
+                    || !request.hasReserveCoordinatorWork() || reserved != null || frozen == null
+                    || end.isAfter(frozen.expiresAt())) {
+                response.setRejected(ExecutionOwnerRejected.newBuilder()
+                        .setReason(ExecutionOwnerRejected.Reason.PERMISSION_DENIED));
+            } else {
+                reserved = request;
+                var action = request.getReserveCoordinatorWork();
+                var expected = action.getExpected();
+                var work = ExecutionCoordinatorWork.newBuilder().setDomainId(action.getDomainId())
+                        .setToken(expected.getFencingToken()).setIncarnationId(expected.getOwnerIncarnation())
+                        .setExited(false);
+                response.setReceipt(ExecutionOwnerMutationReceipt.newBuilder().setOwner(request.getOwner())
+                        .setOperationId(request.getOperationId()).setIntentSha256(request.getIntentSha256())
+                        .setOriginalDeadline(deadline).setAppliedRevision(state.nextApplied())
+                        .setAnchor(owner(request.getExecutionId()).setVersion(2).setCoordinatorWork(work)));
+            }
+            out.onNext(response.build());
+            out.onCompleted();
+        }
+    }
+
     private static final class SourceService extends SourceAuthorityServiceGrpc.SourceAuthorityServiceImplBase {
         private final State state;
         SourceService(State state) { this.state = state; }
@@ -1464,7 +1761,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                 if (current == null || current.closed() || current.revision() != expectedRevision) {
                     return unavailableReason(SourceAuthorityUnavailable.Reason.CONFLICT);
                 }
-                if (!state.coordinatorEnrolled || !state.membershipReady || !state.budgetProvisioned
+                if (!state.coordinatorEnrolled || !state.ready() || !state.budgetProvisioned
                         || !state.journalPolicyQualified
                         || !Arrays.equals(coordinatorCert, hexBytes(state.coordinatorLeaf).toByteArray())
                         || coordinatorRevision != state.coordinatorEnrollmentRevision) {
@@ -1897,7 +2194,7 @@ final class MetaSqlSessionEndToEndTlsTest {
         private QueryJournalMutationResponse reserve(QueryJournalMutationRequest request, byte[] body) {
             if (body.length == 0 || body[0] != 2) throw new IllegalArgumentException("reserve body");
             var draft = decodeDraft(body);
-            if (!state.coordinatorEnrolled || !state.membershipReady || !state.budgetProvisioned
+            if (!state.coordinatorEnrolled || !state.ready() || !state.budgetProvisioned
                     || !state.journalPolicyQualified || !state.tenantActive) {
                 return unavailable(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
             }
@@ -1986,7 +2283,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                 String certificate, long enrollment) {
             var anchor = state.anchors.get(queryId);
             var identity = state.currentFence.getIdentity();
-            return state.membershipReady && anchor != null && anchor.expiresAt().isAfter(Instant.now())
+            return state.existingExecutionLive() && anchor != null && anchor.expiresAt().isAfter(Instant.now())
                     && owner.equals(anchor.ownerId()) && incarnation.equals(anchor.ownerIncarnation())
                     && owner.equals(identity.getCoordinatorId()) && incarnation.equals(identity.getIncarnation())
                     && anchor.fencingToken() == fence && state.coordinatorLeaf.equals(certificate)
@@ -2128,6 +2425,7 @@ final class MetaSqlSessionEndToEndTlsTest {
             boolean terminal = actionTag(request) >= 7;
             var journal = state.transfer(queryId, terminal);
             if (journal == null || reader.remaining() != 0 || !journal.phase.equals("VERIFIED")
+                    || (!terminal && !state.ready())
                     || !currentOwner(queryId, ownerId, ownerIncarnation, fence, cert, certRevision)
                     || !journal.event.draftSha().equals(draftSha)
                     || !journal.event.eventId().equals(eventId)
@@ -2512,6 +2810,7 @@ final class MetaSqlSessionEndToEndTlsTest {
         volatile boolean failPut;
         volatile boolean failOpen;
         volatile boolean loseForegroundOnPut;
+        volatile Runnable afterPut = () -> { };
         int liveChecksBeforeInterrupt;
         Duration putBudget;
         Duration statBudget;
@@ -2556,6 +2855,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                             revisions.put(path, revision);
                             contents.put(path, bytes);
                             puts.incrementAndGet();
+                            afterPut.run();
                             yield revision;
                         }
                         case "statReservedRevision" -> {

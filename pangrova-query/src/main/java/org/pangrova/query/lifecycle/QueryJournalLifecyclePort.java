@@ -15,7 +15,7 @@ import java.util.function.Predicate;
 public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
 
     /** Fences server-authored statements before their first control-plane side effect. */
-    boolean reserveCoordinatorStatement(ExecutionAnchor anchor);
+    boolean reserveCoordinatorStatement(QueryStateMachine state);
 
     void queued(String queryId, String sql, QuerySession session, QueryStateMachine state, ExecutionAnchor anchor);
 

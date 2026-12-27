@@ -10,6 +10,8 @@ use meta_protocol::{
     root::{anchor::ROOT_RECOVERY_EXECUTION_ID, directory::EXECUTION_OWNER_SCOPE},
 };
 
+const DOMAIN: &str = "12345678-1234-4234-9234-123456789abc";
+
 fn t(v: i64) -> InstantValue {
     InstantValue {
         epoch_second: v,
@@ -42,6 +44,19 @@ fn budget() -> ExecutionOwnerBudget {
         protections: 0,
         windows: 0,
         bytes: 0,
+    }
+}
+
+fn receipt_budget() -> state::ReceiptBudget {
+    state::ReceiptBudget {
+        max_roster_anchors: 3,
+        max_receipt_payload: 32768,
+        max_count: 4,
+        max_bytes: 65536,
+        used_count: 0,
+        used_bytes: 0,
+        reserved_count: 0,
+        reserved_bytes: 0,
     }
 }
 
@@ -87,16 +102,7 @@ fn authenticated_bulk_renewal_original_complete_roster_no_expired_revival() {
     policy.anchors = 3;
     policy.protections = 3;
     policy.bytes = 300;
-    let rb = state::ReceiptBudget {
-        max_roster_anchors: 3,
-        max_receipt_payload: 32768,
-        max_count: 4,
-        max_bytes: 65536,
-        used_count: 0,
-        used_bytes: 0,
-        reserved_count: 0,
-        reserved_bytes: 0,
-    };
+    let rb = receipt_budget();
     let anchor = |name: &str, token: i64, expiry: i64| AnchorState {
         anchor: AnchorReceipt {
             execution_id: name.into(),
@@ -110,9 +116,7 @@ fn authenticated_bulk_renewal_original_complete_roster_no_expired_revival() {
         recovery_drain_state: 1,
         retired: false,
         query_tenant: None,
-        coordinator_work_token: None,
-        coordinator_work_identity: None,
-        coordinator_work_exited: false,
+        coordinator_work: None,
         quality_parent: None,
     };
     let mut roster = vec![
@@ -217,13 +221,19 @@ fn global_token_never_reuses_and_exact_expired_recovery_keeps_custody() {
     .unwrap();
     assert_eq!(first.anchor.anchor.fencing_token, 2);
     let mut old = first.anchor.clone();
-    old.coordinator_work_token = Some(2);
-    old.coordinator_work_identity = Some(("old-domain".into(), "old-process".into()));
+    old.version = 2;
+    old.query_tenant = Some("tenant".into());
+    old.coordinator_work = Some(CoordinatorWork {
+        token: 2,
+        domain_id: DOMAIN.into(),
+        incarnation_id: old.anchor.owner_incarnation.clone(),
+        exited: false,
+    });
     let expected = ExpectedExecution {
         owner_id: "a".into(),
         owner_incarnation: "inc".into(),
         token: 2,
-        version: 1,
+        version: old.version,
     };
     let claim = intent(
         "b",
@@ -234,7 +244,7 @@ fn global_token_never_reuses_and_exact_expired_recovery_keeps_custody() {
     );
     let index = OwnerIndex {
         token: 2,
-        version: 1,
+        version: old.version,
     };
     assert!(matches!(
         plan(
@@ -249,7 +259,7 @@ fn global_token_never_reuses_and_exact_expired_recovery_keeps_custody() {
         .unwrap(),
         Err(ExecutionOwnerRejection::Protected)
     ));
-    old.coordinator_work_exited = true;
+    old.coordinator_work.as_mut().unwrap().exited = true;
     let live = ExecutionReadWindow {
         read_id: [1; 16],
         execution_id: "execution".into(),
@@ -306,12 +316,10 @@ fn global_token_never_reuses_and_exact_expired_recovery_keeps_custody() {
     .unwrap();
     assert_eq!(replaced.anchor.anchor.fencing_token, 3);
     assert_eq!(replaced.anchor.recovery_drain_state, 1);
-    assert_eq!(replaced.anchor.coordinator_work_token, Some(2));
-    assert_eq!(
-        replaced.anchor.coordinator_work_identity,
-        old.coordinator_work_identity
-    );
-    assert!(replaced.anchor.coordinator_work_exited);
+    assert_eq!(replaced.anchor.coordinator_work, old.coordinator_work);
+    let work = replaced.anchor.coordinator_work.as_ref().unwrap();
+    assert_eq!(work.token, 2);
+    assert!(work.exited);
     assert!(WindowProof::verify("execution", Some(&protection), &[], 4).is_err());
     assert!(WindowProof::verify("execution", None, &[(5, live, ix)], 4).is_err());
     assert_eq!(
@@ -352,12 +360,18 @@ fn expiry_index_requires_positive_window_and_work_drain_and_exact_pair_revision(
     assert!(key >= expiry_range(7, t(11)).unwrap().1);
     assert!(idx.require(&a, 1, &p, 1).is_err());
     let mut blocked = a.clone();
-    blocked.coordinator_work_token = Some(1);
-    blocked.coordinator_work_identity = Some(("old-domain".into(), "old-process".into()));
+    blocked.version = 2;
+    blocked.query_tenant = Some("tenant".into());
+    blocked.coordinator_work = Some(CoordinatorWork {
+        token: 1,
+        domain_id: DOMAIN.into(),
+        incarnation_id: blocked.anchor.owner_incarnation.clone(),
+        exited: false,
+    });
     assert!(ExecutionExpiryIndex::for_selected(&blocked, 3, &p, 1)
         .unwrap()
         .is_none());
-    blocked.coordinator_work_exited = true;
+    blocked.coordinator_work.as_mut().unwrap().exited = true;
     assert!(ExecutionExpiryIndex::for_selected(&blocked, 4, &p, 1)
         .unwrap()
         .is_some());
@@ -445,6 +459,261 @@ fn original_windows_survive_missing_anchor_and_preserve_same_read_id() {
         ExecutionProtection::decode(&s.encode(3).unwrap()).unwrap(),
         (3, s)
     );
+}
+
+fn tenant_grant() -> ExecutionPlan {
+    plan(
+        &intent(
+            "a",
+            ExecutionAction::AcquireTenant {
+                lease_millis: 2000,
+                tenant_id: "tenant-a".into(),
+                max_concurrent_queries: 1,
+            },
+        ),
+        t(10),
+        None,
+        None,
+        &WindowProof::verify("execution", None, &[], 4).unwrap(),
+        ExecutionTokenHighwater::initial(),
+        budget(),
+    )
+    .unwrap()
+    .unwrap()
+}
+
+fn expected_owner(current: &ExecutionPlan) -> ExpectedExecution {
+    let grant = &current.anchor.anchor;
+    ExpectedExecution {
+        owner_id: grant.owner_id.clone(),
+        owner_incarnation: grant.owner_incarnation.clone(),
+        token: grant.fencing_token,
+        version: current.anchor.version,
+    }
+}
+
+fn change(
+    current: &ExecutionPlan,
+    action: ExecutionAction,
+    now: i64,
+) -> Result<ExecutionPlan, ExecutionOwnerRejection> {
+    plan(
+        &intent("a", action),
+        t(now),
+        Some(&current.anchor),
+        Some(OwnerIndex {
+            token: current.anchor.anchor.fencing_token,
+            version: current.anchor.version,
+        }),
+        &WindowProof::verify("execution", None, &[], 4).unwrap(),
+        current.token,
+        budget(),
+    )
+    .unwrap()
+}
+
+fn reserve_work(current: &ExecutionPlan) -> ExecutionAction {
+    ExecutionAction::ReserveCoordinatorWork {
+        old: expected_owner(current),
+        domain_id: DOMAIN.into(),
+    }
+}
+
+fn exit_work(current: &ExecutionPlan) -> ExecutionAction {
+    ExecutionAction::ExitCoordinatorWork {
+        old: expected_owner(current),
+        domain_id: DOMAIN.into(),
+    }
+}
+
+#[test]
+fn work_blocks_retirement_until_exact_exit_and_never_allocates_a_fence() {
+    let acquired = tenant_grant();
+    let reserved = change(&acquired, reserve_work(&acquired), 11).unwrap();
+    assert!(!reserved.allocated);
+    assert_eq!(reserved.token, acquired.token);
+    let mut expected = acquired.anchor.clone();
+    expected.version += 1;
+    expected.coordinator_work = Some(CoordinatorWork {
+        token: expected.anchor.fencing_token,
+        domain_id: DOMAIN.into(),
+        incarnation_id: "inc".into(),
+        exited: false,
+    });
+    assert_eq!(reserved.anchor, expected);
+    assert!(reserved.anchor.coordinator_work_pending());
+    let protection = ExecutionProtection::empty("execution".into()).unwrap();
+    assert!(
+        ExecutionExpiryIndex::for_selected(&reserved.anchor, 2, &protection, 1)
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        change(
+            &reserved,
+            ExecutionAction::Retire {
+                old: expected_owner(&reserved)
+            },
+            11
+        ),
+        Err(ExecutionOwnerRejection::Protected)
+    ));
+    let joined = change(&reserved, exit_work(&reserved), 11).unwrap();
+    expected.version += 1;
+    expected.coordinator_work.as_mut().unwrap().exited = true;
+    assert_eq!(joined.anchor, expected);
+    assert_eq!(joined.token, acquired.token);
+    assert!(!joined.allocated);
+    assert!(!joined.anchor.coordinator_work_pending());
+    assert!(matches!(
+        change(&joined, reserve_work(&joined), 11),
+        Err(ExecutionOwnerRejection::Conflict)
+    ));
+    let expiry = ExecutionExpiryIndex::for_selected(&joined.anchor, 3, &protection, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(expiry.eligible_after, t(12));
+    let retired = change(
+        &joined,
+        ExecutionAction::Retire {
+            old: expected_owner(&joined),
+        },
+        11,
+    )
+    .unwrap();
+    assert!(retired.anchor.retired);
+    assert_eq!(
+        retired.anchor.coordinator_work,
+        joined.anchor.coordinator_work
+    );
+}
+
+#[test]
+fn work_reservation_requires_the_original_live_undrained_grant() {
+    let mut acquired = tenant_grant();
+    for now in [9, 12, 13] {
+        assert!(matches!(
+            change(&acquired, reserve_work(&acquired), now),
+            Err(ExecutionOwnerRejection::Conflict)
+        ));
+    }
+    assert!(matches!(
+        change(&acquired, exit_work(&acquired), 11),
+        Err(ExecutionOwnerRejection::Conflict)
+    ));
+    let mut stale = expected_owner(&acquired);
+    stale.version += 1;
+    let mut wrong = expected_owner(&acquired);
+    wrong.token += 1;
+    for old in [stale, wrong] {
+        assert!(matches!(
+            change(
+                &acquired,
+                ExecutionAction::ReserveCoordinatorWork {
+                    old,
+                    domain_id: DOMAIN.into(),
+                },
+                11
+            ),
+            Err(ExecutionOwnerRejection::Conflict)
+        ));
+    }
+    acquired.anchor.recovery_drain_state = 1;
+    assert!(matches!(
+        change(&acquired, reserve_work(&acquired), 11),
+        Err(ExecutionOwnerRejection::Conflict)
+    ));
+    acquired.anchor.recovery_drain_state = 0;
+    acquired.anchor.query_tenant = None;
+    assert!(matches!(
+        change(&acquired, reserve_work(&acquired), 11),
+        Err(ExecutionOwnerRejection::PermissionDenied)
+    ));
+    let mut replaced = tenant_grant();
+    let stale = reserve_work(&replaced);
+    replaced.anchor.anchor.owner_incarnation = "other-process".into();
+    assert!(matches!(
+        change(&replaced, stale, 11),
+        Err(ExecutionOwnerRejection::Conflict)
+    ));
+}
+
+#[test]
+fn concurrent_renewal_preserves_work_and_fences_the_previous_exit_version() {
+    let acquired = tenant_grant();
+    let mut reserved = change(&acquired, reserve_work(&acquired), 11).unwrap();
+    let stale_exit = exit_work(&reserved);
+    let mut cmd = intent("a", ExecutionAction::RenewOwned { lease_millis: 3000 });
+    cmd.execution_id.clear();
+    let index = OwnerIndex {
+        token: reserved.anchor.anchor.fencing_token,
+        version: reserved.anchor.version,
+    };
+    let policy = ExecutionOwnerBudget {
+        anchors: 1,
+        protections: 1,
+        bytes: 300,
+        ..budget()
+    };
+    let renewal = plan_owned_leases(
+        &cmd,
+        t(11),
+        4,
+        &[(reserved.anchor.clone(), index)],
+        reserved.token,
+        policy,
+        receipt_budget(),
+    )
+    .unwrap();
+    assert_eq!(renewal.changed.len(), 1);
+    let renewed = &renewal.changed[0];
+    assert_eq!(renewed.coordinator_work, reserved.anchor.coordinator_work);
+    assert_eq!(renewed.version, reserved.anchor.version + 1);
+    assert_eq!(renewed.anchor.expires_at, t(14));
+    reserved.anchor = renewed.clone();
+    assert!(matches!(
+        change(&reserved, stale_exit, 12),
+        Err(ExecutionOwnerRejection::Conflict)
+    ));
+    let exited = change(&reserved, exit_work(&reserved), 12).unwrap();
+    assert_eq!(exited.anchor.anchor, renewed.anchor);
+    assert!(exited.anchor.coordinator_work.as_ref().unwrap().exited);
+}
+
+#[test]
+fn only_exact_work_can_exit_after_expiry_without_reviving_the_lease() {
+    let acquired = tenant_grant();
+    let reserved = change(&acquired, reserve_work(&acquired), 11).unwrap();
+    let wrong_domain = ExecutionAction::ExitCoordinatorWork {
+        old: expected_owner(&reserved),
+        domain_id: "12345678-1234-4234-9234-123456789abd".into(),
+    };
+    for action in [reserve_work(&reserved), exit_work(&acquired), wrong_domain] {
+        assert!(matches!(
+            change(&reserved, action, 11),
+            Err(ExecutionOwnerRejection::Conflict)
+        ));
+    }
+    for now in [12, 13] {
+        let exited = change(&reserved, exit_work(&reserved), now).unwrap();
+        assert_eq!(exited.anchor.anchor, acquired.anchor.anchor);
+        assert!(exited.anchor.coordinator_work.as_ref().unwrap().exited);
+        assert!(!exited.anchor.retired);
+        assert!(matches!(
+            change(&exited, exit_work(&exited), now),
+            Err(ExecutionOwnerRejection::Conflict)
+        ));
+        assert!(matches!(
+            change(
+                &exited,
+                ExecutionAction::Retire {
+                    old: expected_owner(&exited)
+                },
+                now
+            ),
+            Err(ExecutionOwnerRejection::Conflict)
+        ));
+    }
 }
 
 #[test]
