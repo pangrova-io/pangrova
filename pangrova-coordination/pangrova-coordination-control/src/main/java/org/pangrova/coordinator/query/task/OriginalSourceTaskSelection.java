@@ -6,6 +6,7 @@ import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan;
 import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.Partition;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.LanceWriteBinding;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -99,6 +100,7 @@ public final class OriginalSourceTaskSelection {
         }
         LanceWriteBinding original = OriginalSourceTaskEvidence.logicalInput(
                 bindingBytes, executionId, tenant, target, binding.getLance().getExpectedReadVersion());
+        SourceSnapshotCodec.decodeCurrentExtent(original.getBaseSnapshot(), original.getCatalog());
         if (!OriginalArrowInputTaskPlan.reopen(original, issued).equals(bound)) {
             throw new IllegalArgumentException(
                     "Original source task differs from its exact original write binding allocation");

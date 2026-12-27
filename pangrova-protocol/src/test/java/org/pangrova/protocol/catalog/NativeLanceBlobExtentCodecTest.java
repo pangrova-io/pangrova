@@ -70,6 +70,22 @@ class NativeLanceBlobExtentCodecTest {
                     .setIncarnationId("00000000-0000-0000-0000-000000000006")).build();
 
     @Test
+    void currentExtentParentRequiresOriginalDeploymentAndExactScope() {
+        for (var provider : List.of(StorageType.S3, StorageType.OSS)) {
+            var f = fixture(provider, 3, 4096);
+            var accepted = f.selection().getAcceptedSnapshot();
+            var current = SourceSnapshotCodec.decodeCurrentExtent(accepted, f.catalog());
+            assertThat(SourceSnapshotCodec.encodeExtent(current, f.catalog())).isEqualTo(accepted);
+            var unscoped = accepted.toBuilder().clearExactRevisionScopeSha256().build();
+            var previous = accepted.toBuilder().setAcceptedOriginCatalogRevision(2).build();
+            for (var invalid : List.of(unscoped, previous)) {
+                assertThatThrownBy(() -> SourceSnapshotCodec.decodeCurrentExtent(invalid, f.catalog()))
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+        }
+    }
+
+    @Test
     void exactTypedDataAndManagedPayloadProofsKeepOriginalCellPlanAndRangeForBothProviders() {
         for (var provider : List.of(StorageType.S3, StorageType.OSS)) {
             var f = fixture(provider, 3, 4096);

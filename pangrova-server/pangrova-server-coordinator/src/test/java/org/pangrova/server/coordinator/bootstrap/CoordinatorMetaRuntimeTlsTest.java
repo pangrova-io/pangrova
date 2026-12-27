@@ -925,6 +925,32 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     @Test
+    void productionRegistrarRejectsMissingSourceGenerationBeforeAnyUpload() throws Exception {
+        requireInvalidParentRejectedBeforeUpload(0, true, "Invalid accepted source snapshot");
+    }
+
+    @Test
+    void productionRegistrarRejectsMismatchedManifestBeforeAnyUpload() throws Exception {
+        requireInvalidParentRejectedBeforeUpload(1, false, "manifest path differs");
+    }
+
+    private void requireInvalidParentRejectedBeforeUpload(long generation, boolean matchingManifest, String reason)
+            throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var harness = new OriginalTaskHarness(fixture.runtime, 1, generation, matchingManifest);
+            var emitter = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
+                    harness.location, harness.accessor, harness.tasks, harness.writes, id -> null);
+            assertThatThrownBy(() -> emitter.emit(harness.request, harness.worker))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(reason);
+            assertThat(harness.accessor.puts).hasValue(0);
+            assertThat(harness.accessor.verifiedHeads).hasValue(0);
+            assertThat(fixture.sourceAuthority.registrations).hasValue(0);
+        }
+    }
+
+    @Test
     void productionRegistrarRejects257PartitionsBeforeUploadingEitherFrame() throws Exception {
         try (var fixture = new Fixture()) {
             fixture.runtime.start(18080);
@@ -953,6 +979,11 @@ final class CoordinatorMetaRuntimeTlsTest {
         final SubmitTaskRequest request;
 
         private OriginalTaskHarness(CoordinatorMetaRuntime runtime, int partitionCount) throws Exception {
+            this(runtime, partitionCount, 1, true);
+        }
+
+        private OriginalTaskHarness(CoordinatorMetaRuntime runtime, int partitionCount, long generation,
+                boolean matchingManifest) throws Exception {
             var table = new QualifiedTableName("catalog", "db", "records");
             var schema = ProtocolChecksums.sha256(new byte[]{1});
             var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("catalog")
@@ -965,7 +996,13 @@ final class CoordinatorMetaRuntimeTlsTest {
                     .setLogicalSchemaSha256(ProtocolChecksums.sha256(logical)).setMaximumRows(2)
                     .setMaximumObjectBytes(4096).setMaximumTotalBytes(8192).setMaximumObjects(2).build();
             var payload = ByteString.copyFromUtf8("exact original output fixture");
+            String membershipId = "11".repeat(32);
             var snapshot = AcceptedSourceSnapshotRef.newBuilder().setCatalog(catalog)
+                    .setTableId("records-id").setTableGeneration(generation).setAcceptedOriginCatalogRevision(1)
+                    .setMembershipId(membershipId).setNamingScheme("V2").setSizeBytes(payload.size())
+                    .setManifestRelativePath("_pangrova/prepared/"
+                            + (matchingManifest ? membershipId : "22".repeat(32)) + ".manifest")
+                    .setManifestSha256(ProtocolChecksums.sha256(payload))
                     .setDatasetUri("s3://bucket/table.lance").setVersion(1).setTenantId("tenant-1")
                     .setPhysicalSchemaSha256(schema).setClosureProfileValue(2)
                     .setExactRevisionScopeSha256(schema.getDigest()).build();

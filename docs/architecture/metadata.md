@@ -995,8 +995,11 @@ and do not participate in the partition identity.
 
 Before uploading an original Source task, the Coordinator checks the
 execution, task and worker selectors against the 128-byte UTF-8 limit for
-this RPC. It also checks the millisecond deadline, frame sizes and the
-partition count (1 through 256). Registration checks the length and SHA-256
+this RPC. It validates the accepted Lance parent snapshot against its catalog
+deployment, including the table ID and generation, manifest identity and exact
+storage scope. A missing generation or scope stops the operation before either
+frame is uploaded. The Coordinator also checks the millisecond deadline, frame
+sizes and partition count (1 through 256). Registration checks the length and SHA-256
 of both immutable references against the original task and write binding.
 These limits apply to the task selector. They do not change historical
 receipt decoding.
