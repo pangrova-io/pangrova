@@ -24,9 +24,6 @@ import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRe
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationCatalog;
 import org.pangrova.persistence.indexing.postgresql.build.JdbcIndexBuildClaimRepository;
 
-import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores;
-import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
-import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 import org.pangrova.coordinator.ai.branch.BranchTtlCleanupTask;
 import org.pangrova.coordinator.metadata.MetadataBootstrap;
 import org.pangrova.common.exception.BootstrapFailedException;
@@ -48,7 +45,6 @@ import org.pangrova.protocol.catalog.IcebergEqualityReadQualification;
 import org.pangrova.protocol.catalog.LanceOssBlobReadQualification;
 import org.pangrova.server.bootstrap.MetaEnrollmentReadiness;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
-import org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.jdbc.datasource.PooledDataSourceFactory;
 import org.pangrova.persistence.streaming.postgresql.JdbcRunningStreamFeed;
@@ -96,9 +92,7 @@ public final class CoordinatorBootstrap {
     private CoordinatorOriginalResultRelease originalResultRelease;
     private CoordinatorOriginalAdaptiveRelease originalAdaptiveRelease;
     private IcebergOriginalSdkWriteRuntime originalIcebergRuntime;
-    private final CurrentModelAuthority modelAuthority = new JdbcCurrentModelAuthority();
-    private final PostgresGenerationStores artifactStores = new PostgresGenerationStores(modelAuthority,
-            CoordinatorTableWriteAuthority.create());
+    private CoordinatorJdbcStores jdbcStores;
     private final org.pangrova.server.coordinator.bootstrap.lifecycle.CoordinatorLifecycleAdmission lifecycle =
             new org.pangrova.server.coordinator.bootstrap.lifecycle.CoordinatorLifecycleAdmission();
     private final CountDownLatch shutdownCompleted = new CountDownLatch(1);
@@ -531,7 +525,7 @@ public final class CoordinatorBootstrap {
         ha = new HighAvailabilityBootstrap(config,
                 externalQueryOwner ? java.util.Optional.empty() : java.util.Optional.of(ensureDistributedLease()),
                 metaDeployment == null ? coordinatorRegistry : null,
-                metadataDataSource, executionAuthority, modelAuthority,
+                metadataDataSource, executionAuthority, jdbcStores == null ? null : jdbcStores.models(),
                 metadataBootstrap == null ? null : metadataBootstrap.catalogRegistry(),
                 observability.metricsProvider());
         query = buildQueryBootstrap();
@@ -629,7 +623,7 @@ public final class CoordinatorBootstrap {
         var quarantine = WriteCommitComponentFactory.createQuarantineStore(metadataDataSource);
         var recovery = WriteCommitComponentFactory.createRecoveryService(journal, catalogs, quarantine);
         var resolver = GeneratedValueMaterializationCoordinator.writeAuthoritySupplier(
-                catalogs, metadataDataSource, null, modelAuthority,
+                catalogs, metadataDataSource, null, jdbcStores.models(),
                         new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
                         AuthorizationTransactionGate::lockPublication,
                         CoordinatorTableWriteAuthority.create());
@@ -661,13 +655,16 @@ public final class CoordinatorBootstrap {
                 throw new IllegalStateException("Retained event history requires its durable original mTLS read owner");
             }
         }
-        var paimonSourceAuthority = paimonCatalogFactory.map(PaimonAuthoritativeCatalogFactory::datasetSourceAuthority);
+        // Keep JDBC-backed format classes out of the dedicated QUERY runtime, including method handles.
+        java.util.Optional<org.pangrova.coordinator.feature.TrainingDatasetStatementService.PaimonSourceAuthority>
+                paimonSourceAuthority = paimonCatalogFactory.isEmpty() ? java.util.Optional.empty()
+                        : paimonCatalogFactory.map(PaimonAuthoritativeCatalogFactory::datasetSourceAuthority);
         var result = new QueryBootstrap(config,
                 observability.tracingProvider(), observability.metricsProvider(),
                 security.accessControl(),
                 metadataBootstrap, moduleBootstrap, metadataDataSource, streamingBootstrap,
                 ha.haService(),
-                secretResolver, dataCatalog.stores(), modelAuthority, paimonSourceAuthority,
+                secretResolver, dataCatalog.stores(), jdbcStores, paimonSourceAuthority,
                 releasePolicies, metaRuntime);
         var blobRoles = snapshotBlobReadRoles();
         if (blobRoles.flight() != null) {
@@ -712,7 +709,7 @@ public final class CoordinatorBootstrap {
                 throw new IllegalStateException("Original Iceberg requires its durable private query host");
             }
             originalIcebergRuntime = originalIcebergWriteDeployment.openRuntime(
-                    connectorHandleFactory, secretResolver, modelAuthority, metadataDataSource,
+                    connectorHandleFactory, secretResolver, jdbcStores.models(), metadataDataSource,
                     metadataBootstrap.catalogRegistry()::getCatalogDescriptor,
                     ha.haService()::currentDurableExecutionAnchor);
             originalRoles.add(originalIcebergRuntime);
@@ -738,9 +735,7 @@ public final class CoordinatorBootstrap {
             return null;
         }
         return new org.pangrova.server.coordinator.http.endpoint.copy.CopySourceReadResource(
-                new org.pangrova.persistence.file.postgresql.copy.JdbcCopySourceReadAdmissions(
-                        metadataDataSource, accessControl,
-                        new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence()),
+                CoordinatorJdbcStores.copySourceReads(metadataDataSource, accessControl),
                 ha.haService());
     }
 
@@ -931,8 +926,8 @@ public final class CoordinatorBootstrap {
             SchemaMigrationRunner.migrate(metadataDataSource);
             coordinatorRegistry = java.util.Objects.requireNonNull(coordinationProvider.registry(),
                     "coordinator registry");
-            dataCatalog.publish(DataCatalogStores.jdbc(
-                    metadataDataSource, artifactStores.builds(metadataDataSource)));
+            jdbcStores = new CoordinatorJdbcStores(metadataDataSource);
+            dataCatalog.publish(jdbcStores.dataCatalog());
             var jdbcDeployments = new PostgresCatalogDeploymentRepository(metadataDataSource);
             CatalogDeploymentRepository deployments = metaDeployment == null
                     ? jdbcDeployments : java.util.Objects.requireNonNull(metaCatalogProjection,
@@ -947,7 +942,7 @@ public final class CoordinatorBootstrap {
                     ? java.util.List.of() : compactionDeployment.paimonLookupMor()).catalogPolicy();
             nativeDatasetControl = new NativeDatasetControlBootstrap(config.internalAuthSecret(),
                     () -> query, () -> ha == null ? null : ha.haService(), metadataDataSource,
-                    modelAuthority, secretResolver,
+                    jdbcStores.models(), secretResolver,
                     new PaimonMowPlacement(compactionDeployment == null ? java.util.List.of()
                             : compactionDeployment.paimonMow()).catalogPolicy(), dynamicHashPlacement,
                     lookupMorPlacement);
@@ -1002,7 +997,7 @@ public final class CoordinatorBootstrap {
                             org.pangrova.protocol.catalog.PaimonCatalogFormat.class).orElse(null)
                     : originalSdkWriteDeployment.acquireFormat(connectorHandleFactory);
             paimonCatalogFactory = PaimonAuthoritativeCatalogFactory.create(metadataDataSource, secretResolver,
-                    modelAuthority, java.util.Optional.ofNullable(paimonFormatLease).map(
+                    jdbcStores.models(), java.util.Optional.ofNullable(paimonFormatLease).map(
                             org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease::scopedService),
                     tableStores.control(), new PaimonMowPlacement(compactionDeployment == null ? java.util.List.of()
                             : compactionDeployment.paimonMow()).catalogPolicy(), dynamicHashPlacement,
@@ -1120,7 +1115,7 @@ public final class CoordinatorBootstrap {
                 throw new IllegalStateException(
                         "Generated ANN requires a combined Coordinator and signed Native writer");
             }
-            indexing.installGeneratedAnnInput(artifactStores.generatedPublications(metadataDataSource),
+            indexing.installGeneratedAnnInput(jdbcStores.generations().generatedPublications(metadataDataSource),
                     this::measureGeneratedAnnModel, java.util.Optional.ofNullable(snapshotGeneratedValuesRead())
                             .map(CoordinatorGeneratedValuesReadDeployment::enrollment));
         }
@@ -1274,11 +1269,11 @@ public final class CoordinatorBootstrap {
                     new JdbcIndexBuildClaimRepository(metadataDataSource),
                     catalogRegistry, metricsProvider, accessControl,
                     config.baseIndexPath(), distributedLease,
-                    artifactStores.builds(
+                    jdbcStores.generations().builds(
                             metadataDataSource),
-                    IndexingBootstrap.publicationRouter(artifactStores.indexPublications(metadataDataSource),
-                            artifactStores.generatedPublications(metadataDataSource),
-                            artifactStores.tabularPublications(metadataDataSource)),
+                    IndexingBootstrap.publicationRouter(jdbcStores.generations().indexPublications(metadataDataSource),
+                            jdbcStores.generations().generatedPublications(metadataDataSource),
+                            jdbcStores.generations().tabularPublications(metadataDataSource)),
                     maintenanceLeaderElection, config.indexingConfig(), config.artifactPublicationSettings(),
                     secretResolver);
             LOG.info("event=phase_started phase=indexing");
@@ -1295,7 +1290,7 @@ public final class CoordinatorBootstrap {
             org.pangrova.observability.api.metrics.MetricsProvider metricsProvider =
                     observability != null ? observability.metricsProvider() : null;
             moduleBootstrap.startIndexQuery(indexMetadataStore, metricsProvider,
-                    artifactStores.builds(metadataDataSource));
+                    jdbcStores.generations().builds(metadataDataSource));
             LOG.info("event=phase_started phase=index_query");
         } catch (Exception e) {
             LOG.warn("event=phase_failed phase=index_query error={}", e.getMessage(), e);

@@ -7,7 +7,6 @@ import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFact
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 
 import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores;
-import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 
 import javax.sql.DataSource;
 
@@ -70,8 +69,7 @@ final class QueryMaterializationFactory {
         this.dependencies = dependencies;
         publicOssBlobRest = java.util.Objects.requireNonNull(publicOss);
         publicOssTensor = java.util.Objects.requireNonNull(publicTensor);
-        artifactStores = new PostgresGenerationStores(dependencies.modelAuthority(),
-                CoordinatorTableWriteAuthority.create());
+        artifactStores = dependencies.jdbcStores() == null ? null : dependencies.jdbcStores().generations();
     }
 
     private org.pangrova.coordinator.scheduler.placement.GeneratedValuesWorkerPlacement.Enrollment
@@ -123,7 +121,7 @@ final class QueryMaterializationFactory {
         }
         var coordinator = new GeneratedValueMaterializationCoordinator(catalog, service,
                 dependencies.metadataDataSource(), new JdbcWriteCommitJournal(
-                        dependencies.metadataDataSource()), dependencies.modelAuthority(),
+                        dependencies.metadataDataSource()), dependencies.jdbcStores().models(),
                 new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
                 org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication,
                 CoordinatorTableWriteAuthority.create(), dependencies.synchronousGeneratedWrites()
@@ -187,9 +185,7 @@ final class QueryMaterializationFactory {
             return null;
         }
         var database = dependencies.metadataDataSource();
-        var lifecycle = DataCatalogStores.trainingDatasets(database, artifactStores.builds(database),
-                artifactStores.authority(),
-                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence());
+        var lifecycle = dependencies.jdbcStores().trainingDatasets();
         var storage = trainingDatasetStorage(audit);
         return compiler -> new TrainingDatasetStatementService(dependencies.dataCatalogStores().features(),
                 lifecycle, dependencies.artifactBuildStore(), dependencies.accessControl(), compiler,
@@ -286,7 +282,7 @@ final class QueryMaterializationFactory {
             AccessControl accessControl,
             org.pangrova.ai.control.embedding.EmbeddingModelRegistry
                     embeddingModelRegistry,
-            CurrentModelAuthority modelAuthority,
+            CoordinatorJdbcStores jdbcStores,
             org.pangrova.security.api.secret.SecretResolver secretResolver,
             java.util.Optional<TrainingDatasetStatementService.PaimonSourceAuthority> paimonSourceAuthority,
             CoordinatorQueryReleasePolicies releasePolicies,
@@ -294,6 +290,7 @@ final class QueryMaterializationFactory {
         Dependencies {
             Objects.requireNonNull(releasePolicies, "releasePolicies");
             if (metadataDataSource != null) {
+                Objects.requireNonNull(jdbcStores, "jdbcStores");
                 Objects.requireNonNull(trainingFiles, "Durable Dataset exports require FILE services");
             }
         }

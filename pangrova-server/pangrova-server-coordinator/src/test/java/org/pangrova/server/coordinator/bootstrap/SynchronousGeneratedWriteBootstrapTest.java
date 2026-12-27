@@ -3,7 +3,6 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy;
-import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 
 import java.util.Optional;
 import java.util.Set;
@@ -38,7 +37,7 @@ class SynchronousGeneratedWriteBootstrapTest {
     private static QueryMaterializationFactory.Dependencies dependencies(CoordinatorBootstrapConfig config,
             Optional<SynchronousGeneratedWritePolicy> policy) {
         return new QueryMaterializationFactory.Dependencies(config, null, null, null, null, null, null,
-                null, null, null, ModelAuthorityFixtures.models(), null, Optional.empty(),
+                null, null, null, null, null, Optional.empty(),
                 new CoordinatorQueryReleasePolicies(policy, Optional.empty()), null);
     }
 }

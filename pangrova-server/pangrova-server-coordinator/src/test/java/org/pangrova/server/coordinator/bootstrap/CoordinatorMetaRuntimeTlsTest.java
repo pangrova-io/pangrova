@@ -2184,7 +2184,8 @@ final class CoordinatorMetaRuntimeTlsTest {
                 defaults.transport(), defaults.workerHealth(), null,
                 CoordinatorBootstrapConfig.SecurityConfig.internalRequestsOnly("training-read-internal-secret"), null);
         return new QueryBootstrap(config, new NoOpTracingProvider(), null, access, null, null,
-                database, null, null, null, null, ModelAuthorityFixtures.models(), Optional.empty(),
+                database, null, null, null, null, new CoordinatorJdbcStores(database, ModelAuthorityFixtures.models()),
+                Optional.empty(),
                 CoordinatorQueryReleasePolicies.unavailable(), fixture.runtime);
     }
 

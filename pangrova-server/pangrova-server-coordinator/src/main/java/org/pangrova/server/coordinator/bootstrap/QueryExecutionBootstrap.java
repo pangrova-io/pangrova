@@ -251,9 +251,7 @@ final class QueryExecutionBootstrap {
         }
         if (metadataDataSource != null && accessControl != null && coordinationService != null) {
             rtd.setCopySourceBinder(new CopySourceTaskBinder(
-                    new org.pangrova.persistence.file.postgresql.copy.JdbcCopySourceReadAdmissions(metadataDataSource,
-                            accessControl,
-                            new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence()),
+                    CoordinatorJdbcStores.copySourceReads(metadataDataSource, accessControl),
                     coordinationService::requireExecutionAnchor));
         }
         this.remoteTaskDispatcher = rtd;

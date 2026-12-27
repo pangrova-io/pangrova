@@ -8,7 +8,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 : "${META_SERVER_BIN:?absolute path to the built Rust meta-server required}"
 [[ "$("$JAVA_HOME/bin/javac" -version)" == 'javac 17.'* ]]
 [[ "$META_SERVER_BIN" = /* && -x "$META_SERVER_BIN" && -s "$META_TEST_CLASSPATH_FILE" ]]
-cp="$(cat "$META_TEST_CLASSPATH_FILE")"
+cp="$("${PYTHON:-python3}" -B "$here/query_classpath.py" "$META_TEST_CLASSPATH_FILE")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/pangrova-query-host.XXXXXXXX")"
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir "$tmp/classes" "$tmp/data"

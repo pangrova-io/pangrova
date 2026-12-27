@@ -30,7 +30,6 @@ import org.pangrova.coordinator.query.scheduling.CoordinatorSpeculativeQueryInve
 import org.pangrova.coordinator.query.scheduling.CoordinatorSpeculativeTaskRegistry;
 import org.pangrova.coordinator.query.scheduling.CoordinatorSpeculativeAttemptCanceller;
 import org.pangrova.coordinator.query.scheduling.CoordinatorSpeculativeAttemptDispatcher;
-import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 
 import java.util.concurrent.ScheduledExecutorService;
@@ -105,7 +104,7 @@ final class QueryBootstrap {
     private final QueryDurableRecovery durableRecovery;
     private final org.pangrova.security.api.secret.SecretResolver secretResolver;
     private final org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores dataCatalogStores;
-    private final CurrentModelAuthority modelAuthority;
+    private final CoordinatorJdbcStores jdbcStores;
     private final java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority;
     private org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole blobFlightRole;
 
@@ -211,7 +210,6 @@ final class QueryBootstrap {
     }
 
     private final CoordinatorQueryReleasePolicies releasePolicies;
-    private final PostgresGenerationStores artifactStores;
 
     private WorkerManager workerManager;
     private WorkerRegistry workerRegistry;
@@ -586,7 +584,8 @@ final class QueryBootstrap {
                    MetadataBootstrap metadataBootstrap, ModuleIntegrationBootstrap moduleBootstrap,
                    javax.sql.DataSource metadataDataSource, CurrentModelAuthority modelAuthority) {
         this(config, tracingProvider, metricsProvider, accessControl,
-                metadataBootstrap, moduleBootstrap, metadataDataSource, null, null, null, null, modelAuthority,
+                metadataBootstrap, moduleBootstrap, metadataDataSource, null, null, null, null,
+                metadataDataSource == null ? null : new CoordinatorJdbcStores(metadataDataSource, modelAuthority),
                 java.util.Optional.empty(), CoordinatorQueryReleasePolicies.unavailable(), null);
     }
 
@@ -599,7 +598,7 @@ final class QueryBootstrap {
                    HighAvailabilityCoordinationService coordinationService,
                    org.pangrova.security.api.secret.SecretResolver secretResolver,
                    org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores dataCatalogStores,
-                   CurrentModelAuthority modelAuthority,
+                   CoordinatorJdbcStores jdbcStores,
                    java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority,
                    CoordinatorQueryReleasePolicies releasePolicies, CoordinatorMetaRuntime metaRuntime) {
         this.config = config;
@@ -622,10 +621,10 @@ final class QueryBootstrap {
                 config, metadataDataSource, coordinationService);
         this.secretResolver = secretResolver;
         this.dataCatalogStores = dataCatalogStores;
-        this.modelAuthority = java.util.Objects.requireNonNull(modelAuthority, "modelAuthority");
+        this.jdbcStores = metadataDataSource == null ? null
+                : java.util.Objects.requireNonNull(jdbcStores, "jdbcStores");
         this.paimonSourceAuthority = java.util.Objects.requireNonNull(paimonSourceAuthority, "paimonSourceAuthority");
         this.releasePolicies = java.util.Objects.requireNonNull(releasePolicies, "releasePolicies");
-        artifactStores = new PostgresGenerationStores(modelAuthority, CoordinatorTableWriteAuthority.create());
     }
 
     void start() {
@@ -674,16 +673,15 @@ final class QueryBootstrap {
         taskScheduler = QueryPlacementFactory.create(
                 moduleBootstrap != null ? moduleBootstrap.getTenantStore() : null, config.query().placementProvider());
         if (metadataDataSource != null) {
-            artifactBuildStore = artifactStores.builds(
+            artifactBuildStore = jdbcStores.generations().builds(
                     metadataDataSource);
         }
         embeddingModelRegistry = runtimeFactory.createEmbeddingModelRegistry();
         auditEmitter = runtimeFactory.createAuditEmitter();
-        stageImports = StageImportRuntime.create(new StageImportRuntime.Dependencies(
+        stageImports = new StageImportRuntime.Dependencies(
                 metadataDataSource, catalog, accessControl, config, workerManager, auditEmitter,
                 moduleBootstrap == null ? null : moduleBootstrap.getTenantResolver(), coordinationService,
-                fileServices),
-                releasePolicies.exactStage(), secretResolver);
+                fileServices).open(releasePolicies.exactStage(), secretResolver);
         wireExecutionContext(compiler, createIndexedReads(moduleBootstrap, catalog, skipRatios), catalog);
         var queryManagerResult = runtimeFactory.buildQueryManager(
                 queryDispatcher, stateJournal, auditEmitter,
@@ -775,7 +773,7 @@ final class QueryBootstrap {
                 new QueryMaterializationFactory.Dependencies(
                         config, moduleBootstrap, metadataDataSource, artifactBuildStore,
                         workerManager, taskScheduler, cacheAffinityAssigner,
-                        dataCatalogStores, accessControl, embeddingModelRegistry, modelAuthority, secretResolver,
+                        dataCatalogStores, accessControl, embeddingModelRegistry, jdbcStores, secretResolver,
                         paimonSourceAuthority, releasePolicies,
                         fileServices == null ? null : new QueryMaterializationFactory.TrainingFiles(
                                 fileServices.spaces(), fileServices.profiles(), fileServices.subjects())),
@@ -815,7 +813,8 @@ final class QueryBootstrap {
                 featureViewService, materializationFactory.createTrainingDataset(
                         catalog, auditEmitter(), this::validateArtifactSnapshot),
                 embeddingModelRegistry,
-                durableRecovery::resolveShuffleOwner, metadataDataSource, auditEmitter, modelAuthority, sqlSessions,
+                durableRecovery::resolveShuffleOwner, metadataDataSource, auditEmitter,
+                jdbcStores == null ? null : jdbcStores.models(), sqlSessions,
                 fileServices);
         queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (metaCatalogAuthority != null) {
@@ -998,10 +997,10 @@ final class QueryBootstrap {
                         taskTracker, config.coordinatorId(), activeControlTerm,
                         new org.pangrova.coordinator.generation.GenerationExecutionOwnership(
                                 service, config.coordinatorId()),
-                        artifactStores.stages(
+                        jdbcStores.generations().stages(
                                 metadataDataSource),
-                        artifactStores.exchanges(metadataDataSource),
-                        artifactStores.multipart(metadataDataSource),
+                        jdbcStores.generations().exchanges(metadataDataSource),
+                        jdbcStores.generations().multipart(metadataDataSource),
                         queryDispatcher.dagEngine(), this::validateArtifactSnapshot,
                         this::prepareArtifactReadReceipts, this::terminalExportInventory, this::computeExportInventory,
                         this::typedOssWorkers),
@@ -1325,7 +1324,7 @@ final class QueryBootstrap {
                         ? org.pangrova.coordinator.query.task.report.GenerationWorkReportSink.rejecting()
                         : new org.pangrova.coordinator.query.task.report.DurableGenerationWorkReportSink(
                                 artifactBuildStore,
-                                artifactStores.stages(
+                                jdbcStores.generations().stages(
                                         metadataDataSource));
         TaskStatusReceiver receiver = new TaskStatusReceiver(new TaskStatusReceiverContext(
                 queryManager, taskTracker, workerManager,

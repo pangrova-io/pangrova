@@ -97,34 +97,36 @@ final class StageImportRuntime implements AutoCloseable {
         CoordinatorMetaFileAuthority metaAuthority() {
             return files.metaAuthority();
         }
-    }
 
-    /** Only an independently verified deployment can replace governed preparation with an exact-only host. */
-    static StageImportRuntime create(Dependencies deps, Optional<TrustedExactStageRelease> release,
-            SecretResolver secrets) {
-        if (Boolean.getBoolean(EXACT_CLIENT_PROPERTY)
-                && release.flatMap(TrustedExactStageRelease::frozenNativeChild).isEmpty()) {
-            throw new IllegalStateException("Exact Stage clients require an independently qualified Native writer");
+        /** Only an independently verified deployment can replace governed preparation with an exact-only host. */
+        StageImportRuntime open(Optional<TrustedExactStageRelease> release,
+                SecretResolver secrets) {
+            if (Boolean.getBoolean(EXACT_CLIENT_PROPERTY)
+                    && release.flatMap(TrustedExactStageRelease::frozenNativeChild).isEmpty()) {
+                throw new IllegalStateException("Exact Stage clients require an independently qualified Native writer");
+            }
+            if (release.isEmpty()) return governed();
+            if (!System.getProperty(BACKEND_PROPERTY, "").isBlank()) {
+                throw new IllegalStateException("A Stage host must have one publication mode");
+            }
+            var exact = release.orElseThrow();
+            exact.requireDeployment(config);
+            var child = exact.frozenNativeChild()
+                    .map(installed -> new TrustedFrozenStageNativeChildRelease(exact));
+            return createPrivateExact(this, exact.file(), exact.keys(), secrets, Optional.of(exact.qualification()),
+                    exact.frozenRead(), child);
         }
-        if (release.isEmpty()) return create(deps);
-        if (!System.getProperty(BACKEND_PROPERTY, "").isBlank()) {
-            throw new IllegalStateException("A Stage host must have one publication mode");
-        }
-        var exact = release.orElseThrow();
-        exact.requireDeployment(deps.config());
-        var child = exact.frozenNativeChild()
-                .map(installed -> new TrustedFrozenStageNativeChildRelease(exact));
-        return createPrivateExact(deps, exact.file(), exact.keys(), secrets, Optional.of(exact.qualification()),
-                exact.frozenRead(), child);
-    }
 
-    /** Requires explicit operator-selected physical managed backend; absent configuration advertises nothing. */
-    static StageImportRuntime create(Dependencies deps) {
-        String backend = System.getProperty(BACKEND_PROPERTY, "");
-        if (backend.isBlank()) return null;
-        if (!Sha256Digests.isSha256Hex(backend)) throw new IllegalArgumentException("Invalid managed Stage backend");
-        return new StageImportRuntime(deps, backend, StagePublicationMode.GOVERNED_CONTENT, null, null,
-                Optional.empty(), Optional.empty(), Optional.empty());
+        /** Requires explicit operator-selected physical managed backend; absent configuration advertises nothing. */
+        private StageImportRuntime governed() {
+            String backend = System.getProperty(BACKEND_PROPERTY, "");
+            if (backend.isBlank()) return null;
+            if (!Sha256Digests.isSha256Hex(backend)) {
+                throw new IllegalArgumentException("Invalid managed Stage backend");
+            }
+            return new StageImportRuntime(this, backend, StagePublicationMode.GOVERNED_CONTENT, null, null,
+                    Optional.empty(), Optional.empty(), Optional.empty());
+        }
     }
 
     /** Explicit private host assembly; never selected by public deployment configuration or automatic startup. */

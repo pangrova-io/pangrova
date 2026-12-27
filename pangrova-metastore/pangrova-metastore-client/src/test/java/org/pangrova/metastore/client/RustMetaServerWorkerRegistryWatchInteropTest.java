@@ -77,6 +77,7 @@ import org.pangrova.protocol.meta.v1.WorkerMutationResponse;
 import org.pangrova.protocol.meta.v1.WorkerProcessFence;
 import org.pangrova.protocol.meta.v1.WorkerProcessIdentity;
 import org.pangrova.protocol.meta.v1.WorkerRegistration;
+import org.pangrova.protocol.meta.v1.WorkerRegistryServiceGrpc;
 import org.pangrova.protocol.meta.v1.WorkerUnavailable;
 import org.pangrova.protocol.meta.v1.WorkerWatchCursor;
 import org.pangrova.protocol.meta.v1.WorkerWatchPage;
@@ -616,6 +617,9 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
 
             var coordSessionA = readyCoordinator(coordAClient, coordRoute, "coordinator-a", "inc-one");
             var coordSessionB = readyCoordinator(coordBClient, coordRoute, "coordinator-b", "inc-two");
+            LiveCoordinatorAuthority.verifyReady(alphaClient, coordRoute, coordSessionA);
+            LiveCoordinatorAuthority.verifyForeignInstallation(coordBClient, coordRoute,
+                    coordSessionB.expectedPrivatePeerFence(), coordSessionA);
             var tenantMembership = LiveTenantMembership.verify(coordAClient.sourceCatalogAuthority(sourceRoute));
             var coordinatorTls = new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
                     coordAId.certificateChain(), coordAId.privateKey(), userLeafHex);
@@ -652,12 +656,9 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             WorkerWatchCursor listCursor;
             try (RegistryListSession session = coordAClient.listWorkers(workerRoute, freshList, 16)) {
                 int pages = 0;
-                String firstPageToken = null;
+                ListWorkersRequest firstContinuation = null;
                 while (true) {
                     ListWorkersResponse response = session.nextPage();
-                    if (firstPageToken == null && response.hasPage() && response.getPage().hasNextPageToken()) {
-                        firstPageToken = response.getPage().getNextPageToken().toStringUtf8();
-                    }
                     assertTrue(response.hasPage(), "List page expected: " + response);
                     var page = response.getPage();
                     assertTrue(page.getMembersCount() <= 1);
@@ -675,14 +676,19 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                         break;
                     }
                     assertTrue(page.hasNextPageToken() && !page.getNextPageToken().isEmpty());
+                    if (firstContinuation == null) {
+                        firstContinuation = freshList.toBuilder().setPageToken(page.getNextPageToken()).build();
+                    }
                 }
                 assertEquals(3, pages, "fixed-cut List must page three committed Workers");
                 // Canonical registration keys frame the Worker ID with its big-endian length first.
                 assertEquals(List.of("worker-beta", "worker-alpha", "worker-gamma"), listed);
                 assertEquals(1, pageApplied.stream().distinct().count(), "all List pages share one fixed cut");
-                assertNotNull(firstPageToken);
+                assertNotNull(firstContinuation);
+                assertTrue(continueList(coordAClient, firstContinuation).hasResyncRequired(),
+                        "A consumed List token must not be reusable on its original route");
             }
-            // Consumed page token cannot be used as a fresh List; typed client validates exact route/start.
+            // A stale route is a separate rejection from a consumed page token.
             ListWorkersResponse staleRouteResponse = listOnce(coordAClient, staleRoute(workerRoute), deadline(10));
             assertTrue(staleRouteResponse.hasResyncRequired(), "stale route List must resync: " + staleRouteResponse);
             // Worker mTLS identity is not a Coordinator for List/Watch or another Worker point read.
@@ -833,6 +839,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 assertEquals(1, response.getPage().getEventsCount());
                 sameMember.acknowledge(response.getPage().getNext());
             }
+            var pendingList = pendingListPage(coordAClient, alphaClient, workerRoute);
             coordAClient.close();
             coordBClient.close();
             adminFinal.close();
@@ -849,6 +856,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             assertEquals(workerRoles.getOrdinaryScoped(), retained.getOrdinaryScoped());
             assertTrue(Long.compareUnsigned(retained.getApplied().getIndex(), workerRoles.getApplied().getIndex()) > 0);
             MetaClient coordAfter = client(clients, authority, coordAId, userPort, userLeafHex);
+            assertTrue(continueList(coordAfter, pendingList).hasResyncRequired(),
+                    "Restart must invalidate the unconsumed List token for its original Coordinator");
             tenantMembership.requirePersisted(coordAfter.sourceCatalogAuthority(sourceRoute));
             var issuerAfter = client(clients, authority, issuerId, userPort, userLeafHex);
             var journalAfter = client(clients, authority, journalId, userPort, userLeafHex);
@@ -1029,6 +1038,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         // Prepare a renewal under the old fence and send it only after replacement.
         var prior = original.coordinatorMembershipClient(registry, previous.getIdentity());
         var end = deadline(10);
+        LiveCoordinatorAuthority.verifyDraining(prior, previous);
         var enrollment = prior.readEnrollment(end);
         assertTrue(enrollment.hasEnrollment(), enrollment::toString);
         assertEquals(previous, enrollment.getEnrollment().getMemberFence());
@@ -1055,6 +1065,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         assertTrue(Long.compareUnsigned(registered.getAppliedRevision(), retired.getAppliedRevision()) > 0);
         assertFalse(session.readyLeaseLive());
 
+        LiveCoordinatorAuthority.verifyDisplaced(original, registry, previous);
         var rejected = prior.mutate(stale);
         assertTrue(rejected.hasRejected(), rejected::toString);
         assertEquals(CoordinatorMembershipOutcome.Rejection.FENCED, rejected.getRejected().getReason());
@@ -1097,6 +1108,35 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
     private static CoordinatorMembershipMutationRequest.Builder membershipAction() {
         return CoordinatorMembershipMutationRequest.newBuilder()
                 .setOperationId(ByteString.copyFromUtf8(UUID.randomUUID().toString()));
+    }
+
+    private static ListWorkersRequest pendingListPage(MetaClient owner, MetaClient other, MetaRoute route) {
+        var request = freshList(route, deadline(60), 1);
+        try (var session = owner.listWorkers(route, request, 16)) {
+            var first = session.nextPage();
+            assertTrue(first.hasPage() && first.getPage().hasNextPageToken(), first::toString);
+            var next = request.toBuilder().setPageToken(first.getPage().getNextPageToken()).build();
+            var second = continueList(owner, next);
+            assertTrue(second.hasPage() && second.getPage().hasNextPageToken(), second::toString);
+            assertEquals(first.getPage().getCut(), second.getPage().getCut());
+            var pending = request.toBuilder().setPageToken(second.getPage().getNextPageToken()).build();
+            // The service checks the caller certificate before consuming a known handle.
+            var denied = continueList(other, pending);
+            assertTrue(denied.hasUnavailable(), denied::toString);
+            assertEquals(WorkerUnavailable.Reason.PERMISSION_DENIED, denied.getUnavailable().getReason());
+            return pending;
+        }
+    }
+
+    /** A typed List session only accepts a fresh start and owns its continuation internally. */
+    private static ListWorkersResponse continueList(MetaClient client, ListWorkersRequest request) {
+        assertTrue(request.hasPageToken() && !request.getPageToken().isEmpty());
+        var budget = MetaCallDeadline.start(MetaWireCodec.decodeInstant(request.getAbsoluteDeadline()),
+                Duration.ofSeconds(5));
+        var response = WorkerRegistryServiceGrpc.newBlockingStub(client.channel())
+                .withDeadlineAfter(budget.remainingNanos(), TimeUnit.NANOSECONDS).listWorkers(request);
+        budget.requireLive();
+        return RegistryReplyCodec.list(request, response);
     }
 
     private static ListWorkersResponse listOnce(MetaClient client, MetaRoute route, Instant deadline) {

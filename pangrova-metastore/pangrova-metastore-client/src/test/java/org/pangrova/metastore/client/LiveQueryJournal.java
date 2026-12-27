@@ -54,7 +54,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Live Rust journal and fenced retirement. Only the provider's physical storage is test-local. */
 record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjects objects,
-        Completed session, Completed ordinary) {
+        Completed session, Completed ordinary, Completed assignment, LiveSessionAssignment retained) {
     private static final Duration LIMIT = Duration.ofSeconds(10);
     private static final String QUERY = "journal-query";
     private static final Owner SUBJECT = new Owner("tenant-a", "lake-owner");
@@ -96,17 +96,35 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
         assertNotEquals(sql.accepted().requestFingerprint(), ordinary.accepted().requestFingerprint());
         assertNotEquals(sql.accepted().admissionSha256(), ordinary.accepted().admissionSha256());
 
-        var journal = new LiveQueryJournal(source, execution, objects, sql, ordinary);
-        journal.requirePersisted(owners, issuer, provider);
+        var setting = publisher.begin("journal-set");
+        var writer = sessions.requireIssuerActor(SUBJECT, setting.actor(), setting.workflow());
+        var initial = new OpenSession(UUID.randomUUID(), hash("set-open-key"), session.properties(), 10_000L);
+        var created = sessions.mutateSession(writer, initial, setting.deadline(), setting.workflow());
+        var head = assertInstanceOf(SessionCommitted.class, created, created::toString);
+        var statement = hash("SET 'schema' = 'analytics'");
+        var set = new FreezeQuery(writer, "journal-set", new SourceIssuerIntentCodec.Session(head.session(), 0),
+                statement, head.properties());
+        var retained = new LiveSessionAssignment(initial, set, head.expiresAt());
+        var assignment = publisher.publish(setting, new Request(set, hash("set-operation"), head.expiresAt(),
+                new FreezeQuery(writer, set.query(), withoutSession, statement, List.of()), ExitOrder.AFTER_TERMINAL,
+                Optional.of(retained)), 4, Delivery.DIRECT);
+
+        var journal = new LiveQueryJournal(source, execution, objects, sql, ordinary, assignment, retained);
+        journal.verifyRecords(owners, issuer, provider);
         return journal;
     }
 
     private record Request(FreezeQuery query, String key, Instant expiresAt, FreezeQuery otherOrigin,
-            ExitOrder exitOrder) {
+            ExitOrder exitOrder, Optional<LiveSessionAssignment> assignment) {
+        Request(FreezeQuery query, String key, Instant expiresAt, FreezeQuery otherOrigin, ExitOrder exitOrder) {
+            this(query, key, expiresAt, otherOrigin, exitOrder, Optional.empty());
+        }
+
         EventFields event(DdlOwner owner, String admission, Instant admitted) {
             var eventId = UUID.randomUUID();
             return new EventFields(owner, SUBJECT, key, SourceIssuerIntentCodec.scopedRequestCommitment(query),
-                    admission, Optional.empty(), true, 600_000L, eventId, admitted.toEpochMilli(),
+                    admission, assignment.map(value -> SourceIssuerIntentCodec.assignmentStatementCommitment(
+                            admission, LiveSessionAssignment.ASSIGNMENT)), true, 600_000L, eventId, admitted.toEpochMilli(),
                     QueryJournalIntentCodec.eventAcceptanceSha256(admission, eventId));
         }
     }
@@ -171,8 +189,17 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
             objects.requireObjectCount(previousObjects + 1);
             var reservation = work.reserve(grant, initial.revision());
             assertEquals(owner, membership.requireExistingExecutionOwner(owners, owner.anchor(), workflow).owner());
+            request.assignment().ifPresent(assignment -> assignment.apply(issuer, owner, deadline, workflow));
             var terminal = new TerminalFields(owner, TerminalState.FINISHED, UUID.randomUUID(),
                     Instant.now().toEpochMilli(), fields.acceptanceSha256());
+            // Keep the issued claim unchanged while the same original record acquires its terminal event.
+            var provider = transfer.provider();
+            var actor = provider.currentProviderActor(deadline, workflow);
+            var initialRead = reader.readAcceptance(source, SUBJECT, request.key(), fields.requestFingerprint(),
+                    attempt.actor(), provider, actor, deadline, workflow);
+            var before = assertInstanceOf(VerifiedAcceptance.class, initialRead, initialRead::toString);
+            assertTrue(before.record().terminal().isEmpty());
+            assertEquals(initial.reference(), before.record().accepted().reference());
             Step exit;
             Published finished;
             if (request.exitOrder() == ExitOrder.BEFORE_TERMINAL) {
@@ -184,6 +211,18 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
                 work.requireProtected(reservation.state(), "work-pending");
                 exit = work.exit(reservation, finished.revision());
             }
+            var stale = provider.redeemAcceptedFrame(before, actor, deadline, workflow);
+            assertEquals(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED,
+                    assertInstanceOf(Unavailable.class, stale, stale::toString).reason());
+            before.requireLive(workflow);
+            var updated = reader.readAcceptance(source, SUBJECT, request.key(), fields.requestFingerprint(),
+                    attempt.actor(), provider, actor, deadline, workflow);
+            var after = assertInstanceOf(VerifiedAcceptance.class, updated, updated::toString);
+            var readback = provider.redeemAcceptedFrame(after, actor, deadline, workflow);
+            var frame = assertInstanceOf(VerifiedAcceptedFrame.class, readback, readback::toString);
+            assertEquals(finished.revision(), frame.observation().getPrimaryRevision());
+            assertEquals(before.record().accepted(), frame.record().accepted());
+            assertEquals(finished.reference(), frame.record().terminal().orElseThrow().reference());
             // Reopen both original COMMIT receipts while the process still owns its tenant grant.
             initial.commit().requireKnown(transfer.coordinator(), deadline, workflow);
             finished.commit().requireKnown(transfer.coordinator(), deadline, workflow);
@@ -199,10 +238,16 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
     }
 
     /** Fresh role-4 and role-8 reads, including after restart. Never replay START or create a replacement. */
-    void requirePersisted(ExecutionOwnerClient owners, MetaClient issuer, MetaClient provider) throws IOException {
+    void requirePersisted(ExecutionOwnerClient owners, MetaClient issuer, MetaClient provider)
+            throws IOException, InterruptedException {
+        verifyRecords(owners, issuer, provider);
+        retained.verifyAfterRestart(issuer.sourceIssuerAuthority(source));
+    }
+
+    private void verifyRecords(ExecutionOwnerClient owners, MetaClient issuer, MetaClient provider) throws IOException {
         var reader = issuer.queryJournalAuthority(execution);
         var storage = provider.queryJournalAuthority(execution);
-        for (var completed : List.of(session, ordinary)) {
+        for (var completed : List.of(session, ordinary, assignment)) {
             var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
             var workflow = MetaCallDeadline.start(deadline, LIMIT);
             var accepted = completed.accepted();
@@ -233,7 +278,7 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
             frame.requireLive(workflow);
             verifyHistory(issuer, reader, storage, completed);
         }
-        objects.requireObjectCount(4);
+        objects.requireObjectCount(6);
     }
 
     private void verifyHistory(MetaClient issuer, QueryJournalAuthorityClient reader,
@@ -271,7 +316,8 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
             var last = new TerminalEvent(terminal.state().tag(), terminal.eventId(), terminal.timestampMillis(),
                     finished.reference());
             return new AcceptedRecord(original, SUBJECT, accepted.idempotencySha256(), accepted.requestFingerprint(),
-                    accepted.admissionSha256(), Optional.empty(), true, accepted.retentionMillis(), first,
+                    accepted.admissionSha256(), accepted.assignmentStatementSha256(), true, accepted.retentionMillis(),
+                    first,
                     Optional.of(last));
         }
     }

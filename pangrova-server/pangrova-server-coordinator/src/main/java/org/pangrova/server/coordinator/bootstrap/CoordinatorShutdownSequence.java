@@ -109,7 +109,9 @@ final class CoordinatorShutdownSequence {
         // All query writers/readers and HTTP entries have actually exited before any shared backend retires.
         lifecycle.step("ha", present(owners.ha(), HighAvailabilityBootstrap::shutdown));
         lifecycle.step("modules", present(owners.moduleBootstrap(), CoordinatorShutdownSequence::closeModules));
-        lifecycle.step("dataset-control", present(owners.nativeDatasetControl(), NativeDatasetControlBootstrap::close));
+        lifecycle.step("dataset-control", () -> {
+            if (owners.nativeDatasetControl() != null) owners.nativeDatasetControl().close();
+        });
         lifecycle.step("metadata", present(owners.metadataBootstrap(), MetadataBootstrap::shutdown));
         lifecycle.step("paimon-format", present(owners.paimonFormatLease(),
                 org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease::close));

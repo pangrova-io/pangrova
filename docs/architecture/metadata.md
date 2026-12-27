@@ -1494,6 +1494,15 @@ migration support from `pangrova-metastore-jdbc-support`. The catalog
 and coordination control modules declare the driver only for tests.
 The catalog module also limits its own HikariCP and Flyway dependencies
 to tests.
+
+The Coordinator creates one `CoordinatorJdbcStores` after successful schema migration.
+The catalog, query dispatcher and materialization services share its model authority
+and generation stores. The dedicated Meta QUERY process skips this wiring. It can
+open and close authenticated sessions, execute catalog discovery and recover
+signed query receipts without the PostgreSQL providers, shared metastore JDBC
+libraries, database driver, connection pool or migration resources on its runtime
+classpath. This scope excludes database-backed control and data operations.
+
 Server owns generation bootstrap and cross-domain provider composition; Metadata
 Catalog contributes the catalog and table-control policy projection. `PostgresCurrentGenerationAuthority`
 still has a private constructor and is resolved through current authority plus the
