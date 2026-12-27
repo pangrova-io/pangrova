@@ -525,6 +525,22 @@ impl<'a, 'b> Selected<'a, 'b> {
         incarnation: &str,
         fence: i64,
     ) -> io::Result<Option<AnchorState>> {
+        Ok(self
+            .execution_anchor(execution, |selected| {
+                selected.owner_id == owner
+                    && selected.owner_incarnation == incarnation
+                    && selected.fencing_token == fence
+            })?
+            .map(|(_, anchor)| anchor))
+    }
+
+    /// The authoritative execution and its reverse row share one revision.
+    /// A caller requiring an exact original owner can reject a successor before reading its index.
+    pub(super) fn execution_anchor(
+        &mut self,
+        execution: &str,
+        accepts: impl FnOnce(&meta_protocol::command::AnchorReceipt) -> bool,
+    ) -> io::Result<Option<(u64, AnchorState)>> {
         if state::execution_owner_scope(execution).map_err(err)?
             != meta_protocol::root::directory::EXECUTION_OWNER_SCOPE
         {
@@ -537,27 +553,31 @@ impl<'a, 'b> Selected<'a, 'b> {
         };
         let (revision, anchor) = AnchorState::decode(&raw).map_err(err)?;
         prior(revision, self.previous)?;
-        if anchor.anchor.execution_id != execution
-            || anchor.anchor.owner_id != owner
-            || anchor.anchor.owner_incarnation != incarnation
-            || anchor.anchor.fencing_token != fence
-        {
+        if anchor.anchor.execution_id != execution || !accepts(&anchor.anchor) {
             return Ok(None);
         }
         let Some(raw) = self.get_family(
             Family::Auxiliary,
-            state::authoritative_owner_index_key(self.generation, owner, incarnation, execution)
-                .map_err(err)?,
+            state::authoritative_owner_index_key(
+                self.generation,
+                &anchor.anchor.owner_id,
+                &anchor.anchor.owner_incarnation,
+                execution,
+            )
+            .map_err(err)?,
         )?
         else {
             return Ok(None);
         };
         let (index_rev, index) = state::OwnerIndex::decode(&raw).map_err(err)?;
         prior(index_rev, self.previous)?;
-        if index_rev != revision || index.token != fence || index.version != anchor.version {
+        if index_rev != revision
+            || index.token != anchor.anchor.fencing_token
+            || index.version != anchor.version
+        {
             return Err(err("global execution anchor/owner index mismatch"));
         }
-        Ok(Some(anchor))
+        Ok(Some((revision, anchor)))
     }
     pub(super) fn source_policy(&mut self) -> io::Result<Option<SourceScopePolicy>> {
         let Some(raw) = self.get(source_scope_policy_key(self.generation).map_err(err)?)? else {

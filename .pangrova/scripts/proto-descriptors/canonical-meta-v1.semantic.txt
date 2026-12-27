@@ -3625,10 +3625,12 @@ file {
     field { name: "terminal" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.QueryJournalTerminalEvent" json_name: "terminal" }
     field { name: "original_replay_valid_through" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "originalReplayValidThrough" }
     field { name: "frame_claim" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.QueryJournalAcceptedFrameClaim" json_name: "frameClaim" }
+    field { name: "execution_retired" number: 20 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 4 json_name: "executionRetired" proto3_optional: true }
     oneof_decl { name: "_primary_revision" }
     oneof_decl { name: "_maximum_event_bytes" }
     oneof_decl { name: "_original_retention_ms" }
     oneof_decl { name: "_explicit_key" }
+    oneof_decl { name: "_execution_retired" }
   }
   message_type {
     name: "ReadQueryJournalAcceptanceResponse"

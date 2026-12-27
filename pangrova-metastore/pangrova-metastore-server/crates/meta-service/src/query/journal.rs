@@ -166,7 +166,7 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
                 publication.check(self.clock.as_ref())?;
                 Ok(R::Condition(code))
             };
-            let cut = match self
+            let (cut, execution_retired) = match self
                 .root
                 .read_query_journal_acceptance(
                     intent.clone(),
@@ -177,7 +177,10 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
                 )
                 .await?
             {
-                JournalAcceptanceRead::Selected(v) => v,
+                JournalAcceptanceRead::Selected {
+                    cut,
+                    execution_retired,
+                } => (cut, execution_retired),
                 JournalAcceptanceRead::PendingHeld(publication) => {
                     return condition(1, publication)
                 }
@@ -227,6 +230,7 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
                 terminal: t,
                 original_replay_valid_through: v.original_replay_valid_through.map(wire_time),
                 frame_claim: Some(claim),
+                execution_retired,
             });
             check_publication(sealed_deadline, self.clock.as_ref(), now, cut.expires)?;
             Ok(result)

@@ -116,6 +116,35 @@ final class QueryJournalIntentCodecTest {
     }
 
     @Test
+    void retainedTargetUsesTheOriginalLengthAndDigestButNeverTrustsTheReadPath() {
+        String scope = "05".repeat(32);
+        var event = UUID.fromString("08080808-0808-0808-0808-080808080808");
+        byte[] bytes = "original body".getBytes(StandardCharsets.UTF_8);
+        var written = QueryJournalIntentCodec.providerTarget("journal", scope, StorageType.S3, "query", event, bytes);
+        var original = new ObjectRef(written.target().acknowledged("v1"), written.contentSha256());
+        var expected = QueryJournalIntentCodec.providerTarget("journal", scope, StorageType.S3, "query", event, original);
+        assertThat(expected).isEqualTo(written);
+        expected.requireMatches(original, bytes.length);
+        var otherPath = new ExactObjectRevision.Target(StorageType.OSS, "35".repeat(32), "wrong/path", bytes.length);
+        var foreign = new ObjectRef(otherPath.acknowledged("v1"), original.contentSha256());
+        var derived = QueryJournalIntentCodec.providerTarget("journal", scope, StorageType.S3, "query", event, foreign);
+        assertThat(derived).isEqualTo(written);
+        assertThatThrownBy(() -> derived.requireMatches(foreign, bytes.length))
+                .isInstanceOf(IllegalArgumentException.class);
+        for (var mismatch : List.of(
+                QueryJournalIntentCodec.providerTarget("journal", scope, StorageType.S3, "other", event, original),
+                QueryJournalIntentCodec.providerTarget("journal", scope, StorageType.S3, "query", new UUID(1, 2), original),
+                QueryJournalIntentCodec.providerTarget("other", scope, StorageType.S3, "query", event, original))) {
+            assertThatThrownBy(() -> mismatch.requireMatches(original, bytes.length))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> QueryJournalIntentCodec.providerTarget("journal/../other", scope,
+                StorageType.S3, "query", event, original)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> expected.requireMatches(original, bytes.length - 1L))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void canonicalProviderEventIsPrefixOfOriginalReserveAndTargetIdentity() {
         var event = UUID.fromString("08080808-0808-0808-0808-080808080808");
         var fields = new QueryJournalIntentCodec.EventFields(OWNER,

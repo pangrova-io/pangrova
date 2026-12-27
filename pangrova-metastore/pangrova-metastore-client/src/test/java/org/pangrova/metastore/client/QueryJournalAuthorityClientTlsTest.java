@@ -37,6 +37,7 @@ import org.pangrova.protocol.meta.v1.QueryJournalMutationResponse;
 import org.pangrova.protocol.meta.v1.QueryJournalProgressOutcome;
 import org.pangrova.protocol.meta.v1.QueryJournalProviderPolicyObservation;
 import org.pangrova.protocol.meta.v1.QueryJournalServiceGrpc;
+import org.pangrova.protocol.meta.v1.QueryJournalTerminalEvent;
 import org.pangrova.protocol.meta.v1.QueryJournalTransferObservation;
 import org.pangrova.protocol.meta.v1.QueryJournalTransferPurpose;
 import org.pangrova.protocol.meta.v1.RaftLogId;
@@ -65,6 +66,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -116,6 +118,31 @@ final class QueryJournalAuthorityClientTlsTest {
                 .concat(body.substring(Short.BYTES + excess.size()));
         assertEquals(body.size(), changed.size());
         assertThrows(IOException.class, () -> QueryJournalAcceptedRecordCodec.decode(changed, 65536));
+    }
+
+    @Test
+    void retainedEventsRebuildTheOriginalBytesWithoutAnExecutionLease() throws IOException {
+        var service = new FixtureService();
+        var draft = service.draft;
+        var anchor = new ExecutionAnchor("query-historical", "c".repeat(4096), "worker-1", 99,
+                Instant.ofEpochSecond(1), Instant.ofEpochSecond(10));
+        var owner = new SourceCatalogIntentCodec.DdlOwner(anchor, "37".repeat(32), 27);
+        var queued = QueryJournalAcceptedRecordCodec.decode(service.acceptedBody(null, owner), 65536);
+        var expected = new QueryJournalIntentCodec.EventFields(owner, draft.subject(), draft.idempotencySha256(),
+                draft.requestFingerprint(), draft.admissionSha256(), Optional.empty(), draft.explicitKey(),
+                draft.retentionMillis(), EVENT, draft.timestampMillis(), EVENT_ACCEPTANCE);
+        assertArrayEquals(expected.canonicalBytes(), QueryJournalIntentCodec.acceptedBytes(queued));
+        assertThrows(IllegalArgumentException.class, () -> QueryJournalIntentCodec.terminalBytes(queued));
+        long timestamp = draft.timestampMillis() + 1;
+        var statement = Optional.of("ab".repeat(32));
+        var original = QueryJournalAcceptedRecordCodec.decode(service.acceptedBody(timestamp, owner, statement), 65536);
+        var assigned = new QueryJournalIntentCodec.EventFields(owner, draft.subject(), draft.idempotencySha256(),
+                draft.requestFingerprint(), draft.admissionSha256(), statement, draft.explicitKey(),
+                draft.retentionMillis(), EVENT, draft.timestampMillis(), EVENT_ACCEPTANCE);
+        var terminal = new QueryJournalIntentCodec.TerminalFields(owner, QueryJournalIntentCodec.TerminalState.FINISHED,
+                new UUID(1, 1), timestamp, EVENT_ACCEPTANCE);
+        assertArrayEquals(assigned.canonicalBytes(), QueryJournalIntentCodec.acceptedBytes(original));
+        assertArrayEquals(terminal.canonicalBytes(), QueryJournalIntentCodec.terminalBytes(original));
     }
 
     @Test
@@ -217,6 +244,7 @@ final class QueryJournalAuthorityClientTlsTest {
             assertEquals(draft.idempotencySha256(), selected.record().originalKeySha256());
             assertEquals(draft.requestFingerprint(), selected.record().originalScopedRequestSha256());
             selected.requireLive(workflow);
+            assertEquals(Optional.empty(), selected.executionRetired(workflow));
             assertThrows(IllegalArgumentException.class, () -> journal.readQueryHistory(SOURCE_ROUTE,
                     draft.subject(), AnchorIdentity.ROOT_RECOVERY_EXECUTION, issuer, provider, actor, deadline, workflow));
             assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, () ->
@@ -227,6 +255,43 @@ final class QueryJournalAuthorityClientTlsTest {
                 assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, () ->
                         journal.readQueryHistory(SOURCE_ROUTE, draft.subject(), queryId, issuer, provider, actor,
                                 deadline, workflow)).getStatus().getCode());
+            }
+        }
+    }
+
+    @Test
+    void retirementEvidenceRequiresTheSameWorkflowAndACommittedTerminalOnTheIdLookup() throws Exception {
+        try (var f = new Fixture()) {
+            Instant deadline = Instant.now().plusSeconds(20);
+            var workflow = workflow(deadline);
+            var journal = f.issuerClient.queryJournalAuthority(ROUTE);
+            var provider = f.client.queryJournalAuthority(ROUTE);
+            var issuer = f.issuerClient.sourceIssuerAuthority(SOURCE_ROUTE).currentIssuerActor(deadline, workflow);
+            var actor = provider.currentProviderActor(deadline, workflow);
+            var draft = f.service.draft;
+            String queryId = draft.owner().anchor().executionId();
+            f.service.mode = 19;
+            var live = assertInstanceOf(QueryJournalAuthorityClient.VerifiedAcceptance.class,
+                    journal.readQueryHistory(SOURCE_ROUTE, draft.subject(), queryId, issuer, provider, actor,
+                            deadline, workflow));
+            assertEquals(Optional.of(false), live.executionRetired(workflow));
+            f.service.mode = 20;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, () ->
+                    journal.readQueryHistory(SOURCE_ROUTE, draft.subject(), queryId, issuer, provider, actor,
+                            deadline, workflow)).getStatus().getCode());
+            f.service.mode = 21;
+            var retired = assertInstanceOf(QueryJournalAuthorityClient.VerifiedAcceptance.class,
+                    journal.readQueryHistory(SOURCE_ROUTE, draft.subject(), queryId, issuer, provider, actor,
+                            deadline, workflow));
+            assertEquals(Optional.of(true), retired.executionRetired(workflow));
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, () ->
+                    retired.executionRetired(workflow(deadline))).getStatus().getCode());
+            for (int mode : new int[] {19, 21}) {
+                f.service.mode = mode;
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, () ->
+                        journal.readAcceptance(SOURCE_ROUTE, draft.subject(), draft.idempotencySha256(),
+                                draft.requestFingerprint(), issuer, provider, actor, deadline, workflow))
+                        .getStatus().getCode());
             }
         }
     }
@@ -394,7 +459,8 @@ final class QueryJournalAuthorityClientTlsTest {
             Instant now = Instant.now().minusMillis(5);
             var expires = at(now.plusSeconds(4));
             var acceptance = acceptedEvent();
-            ByteString body = acceptedBody();
+            long terminalTimestamp = now.toEpochMilli();
+            ByteString body = mode == 21 ? acceptedBody(terminalTimestamp) : acceptedBody();
             if (request.hasQueryId() && (!request.getOriginalIdempotencyKeySha256().isEmpty()
                     || !request.getOriginalScopedRequestSha256().isEmpty())) {
                 out.onError(Status.INVALID_ARGUMENT.asRuntimeException());
@@ -426,6 +492,18 @@ final class QueryJournalAuthorityClientTlsTest {
                     .setCanonicalOriginalAcceptedBody(body).setAccepted(acceptance).setFrameClaim(claim);
             if (mode == 17) selected.setOriginalIdempotencyKeySha256(bytes(draft.requestFingerprint()));
             if (mode == 18) selected.setFrameClaim(claim.setOriginalScopedRequestSha256(key));
+            if (mode == 19 || mode == 20) selected.setExecutionRetired(mode == 20);
+            if (mode == 21) {
+                var horizon = at(Instant.ofEpochMilli(terminalTimestamp + draft.retentionMillis()));
+                byte[] reference = SourceCatalogIntentCodec.encode(stream -> ImmutableRootRefCodec.writeObject(stream,
+                        new ObjectRef(draft.target().target().acknowledged("original-terminal"), CONTENT)));
+                var terminal = QueryJournalTerminalEvent.newBuilder().setStateValue(1)
+                        .setEventId(bytes("0000000000000001".repeat(2))).setTimestampMs(terminalTimestamp)
+                        .setCanonicalImmutableRef(ByteString.copyFrom(reference));
+                claim.setOriginalReplayValidThrough(horizon).setTerminalRefSha256(bytes(Sha256Digests.sha256Hex(reference)));
+                selected.setTerminal(terminal).setOriginalReplayValidThrough(horizon)
+                        .setFrameClaim(claim).setExecutionRetired(true);
+            }
             out.onNext(ReadQueryJournalAcceptanceResponse.newBuilder().setObservation(selected).build());
             out.onCompleted();
         }
@@ -477,13 +555,19 @@ final class QueryJournalAuthorityClientTlsTest {
         }
 
         private ByteString acceptedBody(Long terminalTimestamp, SourceCatalogIntentCodec.DdlOwner historical) {
+            return acceptedBody(terminalTimestamp, historical, Optional.empty());
+        }
+
+        private ByteString acceptedBody(Long terminalTimestamp, SourceCatalogIntentCodec.DdlOwner historical,
+                Optional<String> statement) {
             try (var bytes = new ByteArrayOutputStream(); var out = new DataOutputStream(bytes)) {
                 SourceCatalogIntentCodec.writeOwner(out, historical);
                 SourceIssuerIntentCodec.writeOwner(out, draft.subject());
                 out.write(HexFormat.of().parseHex(draft.idempotencySha256()));
                 out.write(HexFormat.of().parseHex(draft.requestFingerprint()));
                 out.write(HexFormat.of().parseHex(draft.admissionSha256()));
-                out.writeByte(0);
+                out.writeBoolean(statement.isPresent());
+                if (statement.isPresent()) out.write(HexFormat.of().parseHex(statement.orElseThrow()));
                 out.writeBoolean(draft.explicitKey());
                 out.writeLong(draft.retentionMillis());
                 SourceIssuerIntentCodec.writeUuid(out, draft.eventId());

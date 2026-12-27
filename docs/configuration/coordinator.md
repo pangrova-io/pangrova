@@ -290,6 +290,14 @@ with a distinct event identifier. The local query state retains the
 redacted admission and the exact terminal fact for cleanup. Meta is the
 only durable journal for these two events.
 
+Coordinators that serve receipt recovery must share the same query peer
+signing key and have access to the original versioned journal route. Retain
+both immutable object versions throughout the receipt window. Rotation that
+invalidates an outstanding ticket prevents recovery with that ticket. The
+Coordinator stores a digest of the route ticket and omits stack traces and
+Flight endpoints from the terminal frame. A missing or damaged version
+prevents recovery even if the recorded state is still available.
+
 For a selected SET, the Coordinator derives the assignment commitment from
 the original statement. Execution reads the original admission with the current issuer and
 checks its query identity, deadline and commitment. It never freezes that

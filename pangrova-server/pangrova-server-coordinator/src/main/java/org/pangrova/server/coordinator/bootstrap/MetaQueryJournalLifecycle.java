@@ -18,6 +18,7 @@ import org.pangrova.query.api.journal.QueryAcceptanceAdmission;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 import org.pangrova.query.api.journal.QueryStateEvent;
 import org.pangrova.query.api.journal.TaskStateEvent;
+import org.pangrova.query.api.session.BranchSelection;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.api.session.SqlSessionAdmission;
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort;
@@ -230,7 +231,7 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
 
     /** Per-query publication state lives exactly as long as its state machine.
      * A cleanup retry can resolve an uncertain write but cannot re-enter START. */
-    private final class JournalTerminal implements Consumer<QueryStateEvent> {
+    private final class JournalTerminal implements QueryStateMachine.TerminalPublisher {
         private final InitialQueryEvent binding;
         private final QueryAcceptanceRequest request;
         private final ReservationAttempt attempt = new ReservationAttempt();
@@ -243,17 +244,22 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
         }
 
         @Override
+        public void requireBranchCapacity(BranchSelection selection) {
+            MetaQueryReceiptFrame.requireBranchCapacity(binding.owner(), selection, binding.maximumEventBytes());
+        }
+
+        @Override
         public void accept(QueryStateEvent event) {
             if (committed) return;
             var state = TerminalState.valueOf(event.state());
             var id = event.context().eventId();
             long timestamp = event.context().timestampMs();
             if (attempt.dispatched()) {
-                accepted.confirmTerminal(binding, request, state, id, timestamp);
+                accepted.confirmTerminal(binding, request, state, id, timestamp, event.terminalOutcome());
             } else {
                 var grant = currentGrant.apply(event.queryId()).orElseThrow(
                         () -> new IllegalStateException("Journal terminal requires the live original grant"));
-                accepted.terminal(binding.owner(), grant, state, id, timestamp, binding.acceptanceSha256(), attempt);
+                accepted.terminal(binding, grant, state, id, timestamp, event.terminalOutcome(), attempt);
             }
             committed = true;
         }
@@ -365,6 +371,11 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
     }
 
     @Override public Optional<ReceiptRecovery> recoverReceipt(String queryId, String principal, String ticket) {
-        return local.recoverReceipt(queryId, principal, ticket);
+        return recoverReceipt(queryId, principal, ticket, null);
+    }
+
+    @Override public Optional<ReceiptRecovery> recoverReceipt(String queryId, String principal, String ticket,
+            String tenantClaim) {
+        return accepted.recoverReceipt(queryId, principal, tenantClaim, ticket);
     }
 }

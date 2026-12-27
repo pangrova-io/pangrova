@@ -2246,6 +2246,7 @@ async fn check_delayed_exit(
 #[derive(Debug)]
 enum JournalScenario {
     SharedReceiptReserve,
+    RetirementHistory,
     DelayedExit,
     ExpiredAdmission,
     ExcessDeadline,
@@ -2351,6 +2352,14 @@ async fn reject_work_without_admission(
 async fn actual_original_query_journal_custody_set_and_terminal_shared_receipt_reserve() {
     Box::pin(run_original_query_journal(
         JournalScenario::SharedReceiptReserve,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn actual_history_requires_selected_retirement_after_terminal_and_handoff() {
+    Box::pin(run_original_query_journal(
+        JournalScenario::RetirementHistory,
     ))
     .await;
 }
@@ -2513,7 +2522,11 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         snapshot,
         apply_limits,
         &provider,
-        MIN_EXECUTION_RECEIPTS,
+        if matches!(scenario, JournalScenario::RetirementHistory) {
+            MIN_EXECUTION_RECEIPTS + 3
+        } else {
+            MIN_EXECUTION_RECEIPTS
+        },
     )
     .await;
     let g = generation(&db);
@@ -3003,7 +3016,36 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         Box::pin(check_delayed_exit(&db, &sm, &mut f, delayed)).await;
         return;
     }
-    let renewed = Box::pin(check_work_exit_budget(&db, &mut sm, &mut f, query)).await;
+    let renewed = if matches!(scenario, JournalScenario::RetirementHistory) {
+        // Keep capacity for the later handoff and physical retirement.
+        let response = f
+            .operation(
+                &db,
+                &sm,
+                b"renew-history",
+                "",
+                ExecutionAction::RenewOwned {
+                    lease_millis: 20_000,
+                },
+                5,
+                30,
+            )
+            .await;
+        assert!(
+            matches!(&response, TypedResponse::ExecutionOwner(_)),
+            "{response:?}"
+        );
+        AnchorState::decode(&value(
+            &db,
+            Family::State,
+            &state::authoritative_anchor_key(g, query).unwrap(),
+        ))
+        .unwrap()
+        .1
+        .anchor
+    } else {
+        Box::pin(check_work_exit_budget(&db, &mut sm, &mut f, query)).await
+    };
     assert_eq!(renewed.fencing_token, anchor.fencing_token);
     assert!(renewed.expires_at > anchor.expires_at);
     let mut changed = wrong.clone();
@@ -3128,6 +3170,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         .unwrap() else {
             panic!("queued history while terminal is in flight")
         };
+        assert_eq!(queued.execution_retired(), Some(false));
         let queued = queued.frames(journal_cert, None).unwrap().unwrap();
         assert!(queued.accepted.acceptance.terminal.is_none());
         assert!(queued.terminal_frame.is_none());
@@ -3435,6 +3478,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         assert!(matches!(conflict_at(replay_end),
       meta_state_machine::source::SelectedQueryJournalAcceptance::ReceiptExpired(floor) if floor > replay_end));
         let actual = current();
+        assert_eq!(actual.execution_retired(), None);
         assert_eq!(&actual.observation().acceptance, record.accepted().unwrap());
         let claim = actual.frames(journal_cert, None).unwrap().unwrap();
         assert_eq!(claim.issuer, actor);
@@ -3455,6 +3499,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         let Selection::Accepted(by_id) = history_at(observed, apply_limits) else {
             panic!("missing retained query history");
         };
+        assert_eq!(by_id.execution_retired(), Some(false));
         assert_eq!(
             by_id.frames(journal_cert, None).unwrap().as_ref(),
             Some(&claim)
@@ -3682,6 +3727,119 @@ async fn run_original_query_journal(scenario: JournalScenario) {
     );
     drop(closure);
     drop(view);
+    if matches!(scenario, JournalScenario::RetirementHistory) {
+        let key = state::authoritative_anchor_key(g, query).unwrap();
+        let expected = || {
+            let anchor = AnchorState::decode(&value(&db, Family::State, &key))
+                .unwrap()
+                .1;
+            owner::ExpectedExecution {
+                owner_id: anchor.anchor.owner_id,
+                owner_incarnation: anchor.anchor.owner_incarnation,
+                token: anchor.anchor.fencing_token,
+                version: anchor.version,
+            }
+        };
+        let observed = time(&f.root, 8);
+        let read_history = |index| {
+            let selected = db.read_view().unwrap();
+            let Selection::Accepted(row) = read_query_journal_acceptance(
+                &selected,
+                g,
+                id(index),
+                &history,
+                &actor,
+                observed,
+                membership.clone(),
+                apply_limits,
+                &provider,
+            )
+            .unwrap() else {
+                panic!("expected retained history after execution transition");
+            };
+            let retired = row.execution_retired();
+            assert!(row.frames(journal_cert, None).unwrap().is_some());
+            retired
+        };
+        let yielded = f
+            .operation(
+                &db,
+                &sm,
+                b"history-yield",
+                query,
+                ExecutionAction::Yield { old: expected() },
+                8,
+                50,
+            )
+            .await;
+        assert!(
+            matches!(&yielded, TypedResponse::ExecutionOwner(_)),
+            "{yielded:?}"
+        );
+        assert_eq!(read_history(f.root.next_index - 1), Some(false));
+        let old = expected();
+        let token = old.token;
+        let replaced = f
+            .operation(
+                &db,
+                &sm,
+                b"history-replace",
+                query,
+                ExecutionAction::ReplaceExpired {
+                    old,
+                    lease_millis: 10_000,
+                },
+                8,
+                50,
+            )
+            .await;
+        assert!(
+            matches!(&replaced, TypedResponse::ExecutionOwner(_)),
+            "{replaced:?}"
+        );
+        assert!(expected().token > token);
+        assert_eq!(read_history(f.root.next_index - 1), Some(false));
+        let retired = f
+            .operation(
+                &db,
+                &sm,
+                b"history-retire",
+                query,
+                ExecutionAction::Retire { old: expected() },
+                8,
+                50,
+            )
+            .await;
+        assert!(
+            matches!(&retired, TypedResponse::ExecutionOwner(_)),
+            "{retired:?}"
+        );
+        let applied = f.root.next_index - 1;
+        assert_eq!(read_history(applied), Some(true));
+
+        // Neither a missing grant nor a missing reverse index is a drain proof.
+        let last = expected();
+        let index =
+            state::authoritative_owner_index_key(g, &last.owner_id, &last.owner_incarnation, query)
+                .unwrap();
+        for (family, key) in [(Family::State, key), (Family::Auxiliary, index)] {
+            let raw = value(&db, family, &key);
+            let mut remove = meta_storage::AtomicBatch::new(batch);
+            remove.delete(family, &key).unwrap();
+            assert_eq!(
+                db.commit(remove).unwrap(),
+                meta_storage::CommitOutcome::Applied
+            );
+            assert_eq!(read_history(applied), None);
+            let mut restore = meta_storage::AtomicBatch::new(batch);
+            restore.put(family, &key, &raw).unwrap();
+            assert_eq!(
+                db.commit(restore).unwrap(),
+                meta_storage::CommitOutcome::Applied
+            );
+            assert_eq!(read_history(applied), Some(true));
+        }
+    }
     drop(sm);
     drop(db);
 }

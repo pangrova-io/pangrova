@@ -3,6 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
@@ -12,6 +13,7 @@ import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient;
+import org.pangrova.metastore.client.QueryJournalAuthorityClient.VerifiedAcceptedFrame;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient.VerifiedTransfer;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient.ReservationAttempt;
 import org.pangrova.metastore.client.QueryJournalIntentCodec;
@@ -38,6 +40,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.UUID;
+import java.util.function.LongSupplier;
 
 /** Publishes one accepted or terminal binary event through its original immutable provider slot. */
 final class MetaQueryJournalTransfer {
@@ -72,8 +76,8 @@ final class MetaQueryJournalTransfer {
     }
 
     /** Recompute identity only. Retained confirmation must not open the provider or start a new transfer. */
-    void requireReference(ProviderEvent event, ObjectRef observed) {
-        var target = target(event, event.canonicalBytes());
+    void requireReference(ProviderEvent event, byte[] content, ObjectRef observed) {
+        var target = target(event, content);
         target.requireMatches(observed, target.target().sizeBytes());
     }
 
@@ -82,26 +86,26 @@ final class MetaQueryJournalTransfer {
                 location.profile().type(), event.owner().anchor().executionId(), event.eventId(), content);
     }
 
-    void publishInitial(EventFields event, Instant deadline, MetaCallDeadline workflow, Runnable requireCurrent)
+    int publishInitial(EventFields event, byte[] content, Instant deadline, MetaCallDeadline workflow,
+            Runnable requireCurrent)
             throws IOException {
-        publish(event, deadline, workflow, new ReservationAttempt(), () -> {
+        return publish(event, content, deadline, workflow, new ReservationAttempt(), () -> {
             requireReady.run();
             requireCurrent.run();
         });
     }
 
-    void publishTerminal(TerminalFields event, Instant deadline, MetaCallDeadline workflow,
+    void publishTerminal(TerminalFields event, byte[] content, Instant deadline, MetaCallDeadline workflow,
             ReservationAttempt attempt) throws IOException {
-        publish(event, deadline, workflow, attempt, requireExistingExecution);
+        publish(event, content, deadline, workflow, attempt, requireExistingExecution);
     }
 
     /** The foreground budget is never restarted after a network or object-store operation. */
-    private void publish(ProviderEvent event, Instant deadline, MetaCallDeadline workflow,
+    private int publish(ProviderEvent event, byte[] content, Instant deadline, MetaCallDeadline workflow,
             ReservationAttempt attempt, Runnable requireReservation) throws IOException {
         workflow.limit(deadline);
         boolean terminal = event.terminal();
         Runnable requireLive = terminal ? requireExistingExecution : requireReady;
-        var content = event.canonicalBytes();
         var target = target(event, content);
         String prefix = location.baseKey() + "/";
         String key = target.target().objectKey();
@@ -163,7 +167,10 @@ final class MetaQueryJournalTransfer {
         Instant expiry = decode(observation.getObservationExpiresAt());
         workflow.limit(expiry);
         provider.requireProviderActor(actorProof, workflow);
-        verifyContent(accessor, selected, original, workflow, requireLive);
+        readOriginal(accessor, original, () -> selected.remainingNanos(workflow), () -> {
+            requireLive.run();
+            selected.requirePhysicalVerification(workflow);
+        });
         selected.requirePhysicalVerification(workflow);
         requireLive.run();
         provider.requireProviderActor(actorProof, workflow);
@@ -172,6 +179,7 @@ final class MetaQueryJournalTransfer {
         requireLive.run();
         committed("commit", coordinator.mutate(
                 QueryJournalIntentCodec.commit(selector, event.owner(), terminal, expiry), workflow), verified);
+        return Math.toIntExact(observation.getProviderPolicy().getMaximumEventBytes());
     }
 
     private VerifiedTransfer readTransfer(ProviderEvent event, EncodedJournalIntent reservation, ObjectTarget target,
@@ -243,20 +251,48 @@ final class MetaQueryJournalTransfer {
         }
     }
 
-    private void verifyContent(ObjectStoreAccessor accessor, VerifiedTransfer selected, ObjectRef original,
-            MetaCallDeadline workflow, Runnable requireLive) throws IOException {
+    /** Read only the original version in the selected claim under both observation budgets. */
+    byte[] readFrame(VerifiedAcceptedFrame selected, boolean terminal, MetaCallDeadline workflow,
+            Runnable requireCurrent) throws IOException {
+        var record = selected.record();
+        var reference = terminal ? record.terminal().orElseThrow().reference() : record.accepted().reference();
+        UUID eventId = terminal ? record.terminal().orElseThrow().eventId() : record.accepted().eventId();
+        validatePolicy(selected.observation().getProviderPolicy(), reference.revision().sizeBytes());
+        var expected = QueryJournalIntentCodec.providerTarget(location.baseKey(), location.revisionScopeSha256(),
+                location.profile().type(), record.owner().queryId(), eventId, reference);
+        expected.requireMatches(reference, MetaQueryReceiptFrame.MAX_BYTES);
+        Runnable checkpoint = () -> {
+            requireCurrent.run();
+            selected.requireLive(workflow);
+        };
+        checkpoint.run();
+        try {
+            var bytes = readOriginal(accessorProvider.accessor(location.profile()), reference,
+                    () -> selected.remainingNanos(workflow), checkpoint);
+            checkpoint.run();
+            return bytes;
+        } catch (PangrovaException failure) {
+            // A missing version of a committed event is a custody failure, never an absent receipt.
+            switch (failure.getErrorCode()) {
+                case FILE_OBJECT_NOT_FOUND, FILE_OBJECT_PRECONDITION_FAILED, FILE_STORAGE_UNAVAILABLE,
+                        FILE_STORAGE_NOT_CONFIGURED, FILE_PATH_INVALID, FILE_LIMIT_EXCEEDED ->
+                    throw new IOException("Cannot verify the original journal object", failure);
+                default -> throw failure;
+            }
+        }
+    }
+
+    private byte[] readOriginal(ObjectStoreAccessor accessor, ObjectRef original, LongSupplier remaining,
+            Runnable checkpoint) throws IOException {
         var cancellation = ManagedExecutorFactory.newSingleThreadScheduledExecutor("coordinator-meta-journal");
         try {
-            ExactObjectRangeTransfer.readVerifiedReserved(accessor, location, original.revision(),
-                    original.contentSha256(), selected.exactTarget().target().sizeBytes(), bytes -> {
-                        if (bytes != selected.exactTarget().target().sizeBytes()) {
+            long length = original.revision().sizeBytes();
+            return ExactObjectRangeTransfer.readVerifiedReserved(accessor, location, original.revision(),
+                    original.contentSha256(), length, bytes -> {
+                        if (bytes != length) {
                             throw new IllegalStateException("Journal readback differs from the admitted byte count");
                         }
-                    },
-                    () -> Duration.ofNanos(selected.remainingNanos(workflow)), cancellation, () -> {
-                        requireLive.run();
-                        selected.requirePhysicalVerification(workflow);
-                    });
+                    }, () -> Duration.ofNanos(remaining.getAsLong()), cancellation, checkpoint);
         } finally {
             cancellation.shutdownNow();
         }

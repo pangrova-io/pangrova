@@ -794,6 +794,18 @@ If a cancellation response cannot be established with the original owner, the
 SDK can check for physical retirement with a read. It does not replay the
 cancellation request.
 
+In Meta mode, recovery requires current membership in the original tenant
+and the original signed route ticket. A new ticket for the same query and
+principal on a different endpoint cannot recover the receipt. The serving
+Coordinator verifies the retained event versions even when the issuing
+Coordinator is offline. Lease expiry or transfer of ownership alone cannot
+establish physical release. If the authority or the referenced objects are
+unavailable, recovery fails with HTTP 503. Keep the original ticket private. A missing execution proof or
+a change to the journal during verification can also return HTTP 503.
+Only `QUERY_RECOVERY_PENDING` confirms a known receipt awaiting retirement.
+A failed query can report `[diagnostic omitted]` when its diagnostic text
+cannot be encoded within the accepted event size limit.
+
 Java SDK applications use `client.openResult(endpoint, deadlineEpochMs)` in
 try-with-resources. Read the schema with `columns()`, advance with `next()`,
 and read values with zero-based `value(column)`. The cursor decodes values

@@ -958,6 +958,7 @@ pub enum SelectedQueryJournalAcceptance<'view, 'db> {
 
 pub struct PinnedJournalAcceptance<'view, 'db> {
     observation: QueryJournalAcceptanceObservation,
+    execution_retired: Option<bool>,
     execution: &'view MetaScopeRoute,
     issuer: &'view meta_protocol::source::transport::SourceTransportActor,
     crypto: &'view rustls::crypto::CryptoProvider,
@@ -1057,6 +1058,85 @@ fn current_scope_clock(
     prior(rev, selected.previous)?;
     Ok(now >= clock)
 }
+/// A pending event still needs its original publisher. Only a completed
+/// journal can retain a historical identity after a later grant.
+pub fn require_journal_owner(
+    original: &published::DdlExecutionOwner,
+    current: &meta_protocol::command::AnchorReceipt,
+    work: Option<&owner::CoordinatorWork>,
+    terminal: bool,
+) -> io::Result<()> {
+    original
+        .require_query(current.execution_id.as_bytes())
+        .map_err(err)?;
+    // Even after receipt archival and a later grant, the journal identifies
+    // the only process that could have reserved the original work.
+    if work.is_some_and(|w| {
+        w.token != original.fence
+            || w.incarnation_id != original.owner_incarnation
+            || (!w.exited && w.token != current.fencing_token)
+    }) {
+        return Err(err(
+            "Coordinator work differs from the original journal owner",
+        ));
+    }
+    if terminal && current.fencing_token > original.fence {
+        return Ok(());
+    }
+    if current.fencing_token != original.fence
+        || current.owner_id != original.owner_id
+        || current.owner_incarnation != original.owner_incarnation
+    {
+        return Err(err("journal owner differs from its execution grant"));
+    }
+    Ok(())
+}
+
+/// A retained terminal fact can precede physical cleanup. Only a later
+/// committed Retire and release of the original tenant slot prove completion.
+fn selected_retirement(
+    selected: &mut Selected<'_, '_>,
+    original: &journal::QueryJournalAcceptance,
+    primary_revision: u64,
+    now: meta_protocol::command::InstantValue,
+) -> io::Result<Option<bool>> {
+    let query = &original.original_owner.execution_id;
+    let Some((revision, anchor)) = selected.execution_anchor(query, |_| true)? else {
+        // Missing anchor evidence cannot turn a historical status into a drained receipt.
+        return Ok(None);
+    };
+    let terminal = original.terminal.is_some();
+    require_journal_owner(
+        &original.original_owner,
+        &anchor.anchor,
+        anchor.coordinator_work.as_ref(),
+        terminal,
+    )?;
+    if anchor.query_tenant.as_deref() != Some(original.subject.tenant.as_str()) {
+        return Err(err("journal and tenant execution grant disagree"));
+    }
+    if !anchor.retired {
+        return Ok(Some(false));
+    }
+    if !terminal
+        || revision <= primary_revision
+        || anchor.version <= 1
+        || anchor.anchor.expires_at > now
+        || anchor.coordinator_work_pending()
+    {
+        return Err(err("invalid journal execution retirement"));
+    }
+    let slot = meta_protocol::execution::tenant::QuerySlot {
+        tenant_id: original.subject.tenant.clone(),
+        execution_id: query.clone(),
+    };
+    let key = slot.key(selected.generation).map_err(err)?;
+    if selected.get_family(Family::Auxiliary, key)?.is_some() {
+        return Err(err("retired journal execution still owns a tenant slot"));
+    }
+    Ok((!selected.exhausted).then_some(true))
+}
+
 /// Read on the genuine current AuthenticationIssuer TLS channel only. The
 /// current issuer selects and authenticates the exact request independently;
 /// historical accepted identity does not need or renew the old anchor.
@@ -1198,11 +1278,18 @@ pub fn read_query_journal_acceptance<'view, 'db>(
     if fingerprint.is_some_and(|sha| sha != acceptance.request_fingerprint) {
         return Ok(Conflict(valid_through));
     }
+    let execution_retired = match intent.selector {
+        QueryJournalAcceptanceSelector::QueryId(_) => {
+            selected_retirement(&mut selected, acceptance, pr, now)?
+        }
+        QueryJournalAcceptanceSelector::Original { .. } => None,
+    };
     // The provider selection has always had its own bounded read allowance.
     // Start it empty on this same pin. Issuer reads cannot consume its budget
     // or pre-populate its independent provider and policy checks.
     let provider_view = selected_for_read(view, g, applied, selected.membership, limits);
     Ok(Accepted(PinnedJournalAcceptance {
+        execution_retired,
         observation: QueryJournalAcceptanceObservation {
             primary_revision: pr,
             acceptance: acceptance.clone(),
@@ -1563,6 +1650,11 @@ fn current_provider(
 /// acceptance and a separately authorized provider. Both frame identities
 /// bind the same canonical body, policy and provider.
 impl PinnedJournalAcceptance<'_, '_> {
+    /// Point-in-time execution status. This is not a capability to fetch a frame.
+    pub fn execution_retired(&self) -> Option<bool> {
+        self.execution_retired
+    }
+
     pub fn observation(&self) -> &QueryJournalAcceptanceObservation {
         &self.observation
     }

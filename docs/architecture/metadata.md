@@ -240,6 +240,29 @@ exhausted read budget cannot establish absence. The response binds the
 original digests, subject, query ID and event references to the retained
 body and the provider claim. This read grants no execution ownership.
 
+Only the query ID selector can return `execution_retired`. The same pinned
+view checks the execution anchor, owner index, tenant, fencing token and
+retirement revision against the journal. A positive result requires the
+committed terminal event, physical work completion and release of the tenant
+slot. Missing evidence is distinct from a verified retirement. Lease expiry
+and takeover do not establish retirement.
+
+For receipt recovery the Coordinator redeems the issuer claim with the
+selected provider and reads the exact retained object versions. Each
+Coordinator frame begins with the canonical event and carries a versioned
+payload. The initial payload records whether a route ticket was issued and,
+when present, its SHA-256 digest. The terminal payload records result
+availability, optional client-safe diagnostics and an optional branch change.
+The reader checks the provider scope, key, length, digest and event identity
+within the original read deadline. The provider limit and the 128 KiB
+Coordinator frame limit both apply. The Coordinator keeps the event size
+limit verified at acceptance for the original terminal write and its
+confirmation. A failed query can still publish its terminal state when
+diagnostics are too large or contain invalid Unicode. In that case the
+stored message is `[diagnostic omitted]`. The error code and type are
+preserved when both fit. Branch changes must fit in full before the
+Coordinator exposes them.
+
 Archive access is scoped to the operation. Peer listeners receive
 snapshot installation and recovery capabilities. Live groups receive
 recovery and cold receipt admission capabilities. These interfaces
@@ -1466,6 +1489,11 @@ connection and do not begin, commit or close its transaction. The canonical hist
 `pangrova-metastore-migrations` artifact, consumed by Metadata as a runtime dependency.
 Its `db/migration` location, filenames, versions and bytes are unchanged;
 `META-INF/pangrova/schema-migrations.tsv` records their original hashes.
+The JDBC host provides the PostgreSQL driver and obtains pooling and
+migration support from `pangrova-metastore-jdbc-support`. The catalog
+and coordination control modules declare the driver only for tests.
+The catalog module also limits its own HikariCP and Flyway dependencies
+to tests.
 Server owns generation bootstrap and cross-domain provider composition; Metadata
 Catalog contributes the catalog and table-control policy projection. `PostgresCurrentGenerationAuthority`
 still has a private constructor and is resolved through current authority plus the

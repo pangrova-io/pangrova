@@ -1,4 +1,5 @@
-use super::{require_journal_owner, AnchorReceipt, DdlExecutionOwner};
+use super::require_journal_owner;
+use meta_protocol::{command::AnchorReceipt, source::publication::DdlExecutionOwner};
 use meta_protocol::{command::InstantValue, execution::owner::ExecutionTokenHighwater};
 
 fn original() -> (DdlExecutionOwner, AnchorReceipt) {

@@ -57,7 +57,6 @@ import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.transport.http.EmbeddedHttpServerFactory;
 import org.pangrova.worker.file.FileSpaceFileResource;
-import org.pangrova.worker.file.JdbcFileDirectoryPageSource;
 import org.pangrova.worker.file.ObjectStoreAccessorFactory;
 import org.pangrova.worker.http.endpoint.InternalAuthFilter;
 import org.pangrova.worker.http.endpoint.WorkerExceptionMapper;
@@ -126,7 +125,7 @@ class OssStageDirectoryRefreshIntegrationTest {
                 assertThat(first).extracting(FileStat::size).containsExactly(11L, 19L, 5L);
                 assertThat(first).allSatisfy(file -> assertThat(file.immutableVersionId()).isNull());
 
-                try (var retained = JdbcFileDirectoryPageSource.open(source, original, 1,
+                try (var retained = PostgresDirectorySnapshot.open(source, original, 1,
                         Instant.now().plusSeconds(30))) {
                     assertThat(retained.nextPage()).containsExactly(first.get(0));
                     oss.requests.clear();
@@ -154,7 +153,7 @@ class OssStageDirectoryRefreshIntegrationTest {
 
     private static void verifyReopened(DataSource source, FileDirectoryReference reference,
             List<FileStat> expected) {
-        try (var reopened = JdbcFileDirectoryPageSource.open(source, reference, 1,
+        try (var reopened = PostgresDirectorySnapshot.open(source, reference, 1,
                 Instant.now().plusSeconds(30))) {
             for (FileStat file : expected) {
                 assertThat(reopened.nextPage()).containsExactly(file);

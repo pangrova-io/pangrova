@@ -50,7 +50,10 @@ fn expiry(
 }
 #[derive(Clone, Debug)]
 pub enum JournalAcceptanceRead {
-    Selected(JournalReadCut<SelectedJournalClaim>),
+    Selected {
+        cut: JournalReadCut<SelectedJournalClaim>,
+        execution_retired: Option<bool>,
+    },
     PendingHeld(ReadPublication),
     Conflict(ReadPublication),
     ReceiptExpired(ReadPublication),
@@ -136,6 +139,7 @@ pub(crate) async fn read_acceptance(
                     return Ok(Err(ReadFailure::PermissionDenied))
                 }
             };
+            let execution_retired = accepted.execution_retired();
             let Some(value) = accepted.frames(provider_cert, None)? else {
                 return Ok(Err(ReadFailure::PermissionDenied));
             };
@@ -143,12 +147,15 @@ pub(crate) async fn read_acceptance(
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
             };
-            Ok(Ok(JournalAcceptanceRead::Selected(JournalReadCut {
-                applied,
-                observed,
-                expires,
-                value,
-            })))
+            Ok(Ok(JournalAcceptanceRead::Selected {
+                cut: JournalReadCut {
+                    applied,
+                    observed,
+                    expires,
+                    value,
+                },
+                execution_retired,
+            }))
         },
     )
     .await?;

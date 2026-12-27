@@ -278,12 +278,18 @@ public final class SourceCatalogIntentCodec {
 
     static void writeOwner(DataOutputStream out, DdlOwner owner) throws IOException {
         var anchor = owner.anchor();
-        text(out, anchor.executionId(), MAX_OWNER_TEXT);
-        text(out, anchor.ownerId(), MAX_OWNER_TEXT);
-        text(out, anchor.ownerIncarnation(), MAX_OWNER_TEXT);
-        out.writeLong(anchor.fencingToken());
-        out.write(digestBytes(owner.coordinatorCertificate()));
-        out.writeLong(owner.enrollmentRevision());
+        writeOwner(out, anchor.executionId(), anchor.ownerId(), anchor.ownerIncarnation(),
+                anchor.fencingToken(), owner.coordinatorCertificate(), owner.enrollmentRevision());
+    }
+
+    static void writeOwner(DataOutputStream out, String queryId, String coordinatorId, String incarnation,
+            long token, String certificate, long enrollmentRevision) throws IOException {
+        text(out, queryId, MAX_OWNER_TEXT);
+        text(out, coordinatorId, MAX_OWNER_TEXT);
+        text(out, incarnation, MAX_OWNER_TEXT);
+        out.writeLong(token);
+        out.write(digestBytes(certificate));
+        out.writeLong(enrollmentRevision);
     }
 
     private static void writeActor(DataOutputStream out, ProviderActor actor) throws IOException {

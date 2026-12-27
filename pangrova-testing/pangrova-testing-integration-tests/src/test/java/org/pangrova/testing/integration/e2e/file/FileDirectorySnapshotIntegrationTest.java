@@ -26,7 +26,6 @@ import org.pangrova.file.api.enums.FileSpaceType;
 import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.testkit.postgres.PostgresTestDatabases;
-import org.pangrova.worker.file.JdbcFileDirectoryPageSource;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -35,7 +34,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
-/** Production migrations/publisher and Worker reader over actual PostgreSQL snapshots. */
+/** Production migrations and directory publication observed by an independent PostgreSQL reader. */
 @E2ETest
 @Testcontainers
 class FileDirectorySnapshotIntegrationTest {
@@ -43,7 +42,7 @@ class FileDirectorySnapshotIntegrationTest {
     static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine");
     private static final Instant MODIFIED = Instant.parse("2001-02-03T04:05:06.123456Z");
     private PGSimpleDataSource authority;
-    private PGSimpleDataSource worker;
+    private PGSimpleDataSource readerSource;
     private JdbcFileSpaceRegistry spaces;
     private JdbcFileDirectoryIndex index;
     private FileSpace stage;
@@ -57,12 +56,12 @@ class FileDirectorySnapshotIntegrationTest {
         administrator.setPassword(POSTGRES.getPassword());
         authority = PostgresTestDatabases.create(administrator, "directory");
         SchemaMigrationRunner.migrate(authority);
-        worker = new PGSimpleDataSource();
-        worker.setURL(authority.getURL());
-        worker.setUser(authority.getUser());
-        worker.setPassword(authority.getPassword());
+        readerSource = new PGSimpleDataSource();
+        readerSource.setURL(authority.getURL());
+        readerSource.setUser(authority.getUser());
+        readerSource.setPassword(authority.getPassword());
         application = "reader_" + authority.getCurrentSchema();
-        worker.setApplicationName(application);
+        readerSource.setApplicationName(application);
         spaces = new JdbcFileSpaceRegistry(authority);
         index = new JdbcFileDirectoryIndex(authority);
         stage = spaces.create(definition(), false);
@@ -77,7 +76,7 @@ class FileDirectorySnapshotIntegrationTest {
         publish(files);
         var observed = new ArrayList<FileStat>();
         try (var reader = open(index.reference(stage), 97)) {
-            assertThat(activeWorkerTransactions()).isEqualTo(1);
+            assertThat(activeReaderTransactions()).isEqualTo(1);
             while (true) {
                 var page = reader.nextPage();
                 assertThat(page).hasSizeLessThanOrEqualTo(97);
@@ -100,13 +99,13 @@ class FileDirectorySnapshotIntegrationTest {
             statement.execute("GRANT USAGE ON SCHEMA " + authority.getCurrentSchema() + " TO " + role);
             statement.execute("GRANT SELECT ON file_space_registry,file_directory_index TO " + role);
         }
-        worker.setUser(role);
-        worker.setPassword(password);
+        readerSource.setUser(role);
+        readerSource.setPassword(password);
         try (var reader = open(index.reference(stage), 10)) {
             assertThat(reader.nextPage()).containsExactly(file("a", 1));
         }
         assertThatThrownBy(() -> {
-            try (var connection = worker.getConnection(); var statement = connection.createStatement()) {
+            try (var connection = readerSource.getConnection(); var statement = connection.createStatement()) {
                 statement.executeUpdate("DELETE FROM file_directory_index");
             }
         }).isInstanceOf(java.sql.SQLException.class).hasMessageContaining("permission denied");
@@ -207,7 +206,7 @@ class FileDirectorySnapshotIntegrationTest {
             lockIndex(locker);
             var read = executor.submit(reader::nextPage);
             await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
-                    assertThat(workerSessions("wait_event_type='Lock'")).isEqualTo(1));
+                    assertThat(readerSessions("wait_event_type='Lock'")).isEqualTo(1));
             reader.cancel();
             assertThatThrownBy(() -> read.get(5, TimeUnit.SECONDS))
                     .isInstanceOf(ExecutionException.class).hasCauseInstanceOf(PangrovaException.class);
@@ -224,7 +223,7 @@ class FileDirectorySnapshotIntegrationTest {
     void queryDeadlineCancelsBlockedIoWithoutPublishingEof() throws Exception {
         publish(List.of());
         var executor = Executors.newSingleThreadExecutor();
-        try (var reader = JdbcFileDirectoryPageSource.open(worker, index.reference(stage), 10,
+        try (var reader = PostgresDirectorySnapshot.open(readerSource, index.reference(stage), 10,
                 Instant.now().plusSeconds(3)); var locker = authority.getConnection()) {
             lockIndex(locker);
             var read = executor.submit(reader::nextPage);
@@ -245,7 +244,7 @@ class FileDirectorySnapshotIntegrationTest {
         for (int size : List.of(0, 1001)) {
             assertThatThrownBy(() -> open(reference, size)).isInstanceOf(IllegalArgumentException.class);
         }
-        assertThatThrownBy(() -> JdbcFileDirectoryPageSource.open(worker, reference, 10, Instant.EPOCH))
+        assertThatThrownBy(() -> PostgresDirectorySnapshot.open(readerSource, reference, 10, Instant.EPOCH))
                 .isInstanceOf(PangrovaException.class);
         var reader = open(reference, 10);
         reader.close();
@@ -254,8 +253,8 @@ class FileDirectorySnapshotIntegrationTest {
         assertReleased();
     }
 
-    private JdbcFileDirectoryPageSource open(FileDirectoryReference reference, int pageSize) {
-        return JdbcFileDirectoryPageSource.open(worker, reference, pageSize, Instant.now().plusSeconds(30));
+    private PostgresDirectorySnapshot open(FileDirectoryReference reference, int pageSize) {
+        return PostgresDirectorySnapshot.open(readerSource, reference, pageSize, Instant.now().plusSeconds(30));
     }
 
     private void publish(List<FileStat> files) {
@@ -269,13 +268,13 @@ class FileDirectorySnapshotIntegrationTest {
         index.publish(token);
     }
 
-    private int activeWorkerTransactions() throws Exception { return workerSessions("backend_xmin IS NOT NULL"); }
+    private int activeReaderTransactions() throws Exception { return readerSessions("backend_xmin IS NOT NULL"); }
     private void assertReleased() {
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
-                assertThat(workerSessions("true")).isZero());
+                assertThat(readerSessions("true")).isZero());
     }
 
-    private int workerSessions(String predicate) throws Exception {
+    private int readerSessions(String predicate) throws Exception {
         try (var connection = authority.getConnection();
                 var query = connection.prepareStatement("SELECT count(*) FROM pg_stat_activity "
                         + "WHERE application_name=? AND " + predicate)) {

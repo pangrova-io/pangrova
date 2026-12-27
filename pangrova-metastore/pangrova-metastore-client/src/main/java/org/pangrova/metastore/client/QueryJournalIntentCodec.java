@@ -2,8 +2,12 @@ package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
+import org.pangrova.metastore.client.QueryJournalAcceptedRecordCodec.AcceptedRecord;
+import org.pangrova.metastore.client.QueryJournalAcceptedRecordCodec.HistoricalOwner;
 
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -140,19 +144,9 @@ public final class QueryJournalIntentCodec {
 
         private void write(DataOutputStream out) throws IOException {
             SourceCatalogIntentCodec.writeOwner(out, owner);
-            SourceIssuerIntentCodec.writeOwner(out, subject);
-            out.write(digestBytes(idempotencySha256));
-            out.write(digestBytes(requestFingerprint));
-            out.write(digestBytes(admissionSha256));
-            out.writeBoolean(assignmentStatementSha256.isPresent());
-            if (assignmentStatementSha256.isPresent()) {
-                out.write(digestBytes(assignmentStatementSha256.orElseThrow()));
-            }
-            out.writeBoolean(explicitKey);
-            out.writeLong(retentionMillis);
-            SourceIssuerIntentCodec.writeUuid(out, eventId);
-            out.writeLong(timestampMillis);
-            out.write(digestBytes(acceptanceSha256));
+            new AcceptedPayload(subject, idempotencySha256, requestFingerprint, admissionSha256,
+                    assignmentStatementSha256, explicitKey, retentionMillis, eventId, timestampMillis,
+                    acceptanceSha256).write(out);
         }
 
         @Override
@@ -204,9 +198,22 @@ public final class QueryJournalIntentCodec {
 
     /** Exact query journal provider object target for one canonical event body. */
     public static ObjectTarget providerTarget(String keyPrefix, String scopeSha256,
-            org.pangrova.common.enums.StorageType provider, String queryId, UUID eventId,
-            byte[] content) {
+            StorageType provider, String queryId, UUID eventId, byte[] content) {
         Objects.requireNonNull(content);
+        return providerTarget(keyPrefix, scopeSha256, provider, queryId, eventId, content.length,
+                Sha256Digests.sha256Hex(content));
+    }
+
+    /** Derive the expected target from policy and event identity, never the supplied object's path. */
+    public static ObjectTarget providerTarget(String keyPrefix, String scopeSha256,
+            StorageType provider, String queryId, UUID eventId, ObjectRef original) {
+        Objects.requireNonNull(original);
+        return providerTarget(keyPrefix, scopeSha256, provider, queryId, eventId, original.revision().sizeBytes(),
+                original.contentSha256());
+    }
+
+    private static ObjectTarget providerTarget(String keyPrefix, String scopeSha256, StorageType provider,
+            String queryId, UUID eventId, long contentLength, String contentDigest) {
         AnchorIdentity.requireOrdinaryExecution(queryId);
         requireEvent(eventId);
         digestBytes(scopeSha256);
@@ -217,13 +224,12 @@ public final class QueryJournalIntentCodec {
                 || !keyPrefix.matches("[A-Za-z0-9/_.=-]+")) {
             throw invalid();
         }
-        String contentDigest = org.pangrova.common.crypto.Sha256Digests.sha256Hex(content);
-        String queryDigest = org.pangrova.common.crypto.Sha256Digests.sha256Hex(
+        String queryDigest = Sha256Digests.sha256Hex(
                 queryId.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         String event = eventId.toString().replace("-", "");
         String objectKey = keyPrefix + "/" + queryDigest + "/" + event + "/" + contentDigest + ".json";
         return new ObjectTarget(new org.pangrova.common.file.ExactObjectRevision.Target(
-                provider, scopeSha256, objectKey, content.length), contentDigest);
+                provider, scopeSha256, objectKey, contentLength), contentDigest);
     }
 
     public record ProviderActor(String certificateSha256, long enrollmentRevision) {
@@ -356,6 +362,52 @@ public final class QueryJournalIntentCodec {
         }));
     }
 
+    /** Rebuild the accepted object's event prefix without inventing a lease for its historical owner. */
+    public static byte[] acceptedBytes(AcceptedRecord record) {
+        var event = record.accepted();
+        return encode(out -> {
+            writeHistoricalOwner(out, record.owner());
+            new AcceptedPayload(record.subject(), record.originalKeySha256(), record.originalScopedRequestSha256(),
+                    record.sqlAdmissionSha256(), record.assignmentStatementSha256(), record.explicitKey(),
+                    record.retentionMillis(), event.eventId(), event.timestampMillis(), event.acceptanceSha256())
+                    .write(out);
+        });
+    }
+
+    /** Rebuild only a committed terminal event. A queued record has no such object. */
+    public static byte[] terminalBytes(AcceptedRecord record) {
+        var event = record.terminal().orElseThrow(QueryJournalIntentCodec::invalid);
+        return encode(out -> {
+            writeHistoricalOwner(out, record.owner());
+            writeTerminalPayload(out, event.state(), event.eventId(), event.timestampMillis());
+        });
+    }
+
+    private static void writeHistoricalOwner(DataOutputStream out, HistoricalOwner owner) throws IOException {
+        SourceCatalogIntentCodec.writeOwner(out, owner.queryId(), owner.coordinatorId(), owner.coordinatorIncarnation(),
+                owner.originalFence(), owner.originalCertificateSha256(), owner.originalEnrollmentRevision());
+    }
+
+    private record AcceptedPayload(SourceIssuerIntentCodec.Owner subject, String idempotencySha256,
+            String requestFingerprint, String admissionSha256, Optional<String> assignmentStatementSha256,
+            boolean explicitKey, long retentionMillis, UUID eventId, long timestampMillis, String acceptanceSha256) {
+        private void write(DataOutputStream out) throws IOException {
+            SourceIssuerIntentCodec.writeOwner(out, subject);
+            out.write(digestBytes(idempotencySha256));
+            out.write(digestBytes(requestFingerprint));
+            out.write(digestBytes(admissionSha256));
+            out.writeBoolean(assignmentStatementSha256.isPresent());
+            if (assignmentStatementSha256.isPresent()) {
+                out.write(digestBytes(assignmentStatementSha256.orElseThrow()));
+            }
+            out.writeBoolean(explicitKey);
+            out.writeLong(retentionMillis);
+            SourceIssuerIntentCodec.writeUuid(out, eventId);
+            out.writeLong(timestampMillis);
+            out.write(digestBytes(acceptanceSha256));
+        }
+    }
+
     private static void writeDraft(DataOutputStream out, Draft value) throws IOException {
         new EventFields(value.owner(), value.subject(), value.idempotencySha256(), value.requestFingerprint(),
                 value.admissionSha256(), value.assignmentStatementSha256(), value.explicitKey(),
@@ -368,10 +420,22 @@ public final class QueryJournalIntentCodec {
         out.write(ImmutableRootRefCodec.encodeTarget(value.target(), MAX_OBJECT_BYTES));
     }
 
+    /** Owner bytes followed by the state tag, event UUID and timestamp, all fixed width after the owner. */
+    public static int terminalEventSize(SourceCatalogIntentCodec.DdlOwner owner) {
+        int ownerBytes = encode(out -> SourceCatalogIntentCodec.writeOwner(out, owner)).length;
+        return ownerBytes + Byte.BYTES + 3 * Long.BYTES;
+    }
+
     private static void writeTerminalFields(DataOutputStream out, SourceCatalogIntentCodec.DdlOwner owner,
             TerminalState state, UUID eventId, long timestampMillis) throws IOException {
         SourceCatalogIntentCodec.writeOwner(out, owner);
-        out.writeByte(state.tag());
+        writeTerminalPayload(out, state.tag(), eventId, timestampMillis);
+    }
+
+    private static void writeTerminalPayload(DataOutputStream out, int state, UUID eventId, long timestampMillis)
+            throws IOException {
+        if (state < TerminalState.FINISHED.tag() || state > TerminalState.CANCELLED.tag()) throw invalid();
+        out.writeByte(state);
         SourceIssuerIntentCodec.writeUuid(out, eventId);
         out.writeLong(timestampMillis);
     }

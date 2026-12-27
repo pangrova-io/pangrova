@@ -1,7 +1,6 @@
 //! Selected full-generation journal closure; exact pair, provider and future
 //! reserve accounting in one pinned ReadView, no provider I/O.
 use meta_protocol::{
-    command::AnchorReceipt,
     execution::owner::{self, ExecutionOwnerBudget, ExecutionTokenHighwater},
     journal::acceptance::{
         self as journal, CommittedJournalTransfer, JournalPairOccupancy, JournalRelativeRecord,
@@ -15,48 +14,15 @@ use meta_protocol::{
         EXECUTION_OWNER_SCOPE,
     },
     source::input::FrameTransferPhase,
-    source::publication::DdlExecutionOwner,
     source::query::{self, OriginalQueryAdmission},
     state::{self, ReceiptBudget},
     storage::PersistedLogId,
 };
+use meta_state_machine::source::require_journal_owner;
 use meta_storage::{Family, ReadView};
 use std::io;
 fn err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
-}
-/// A pending event still needs its original publisher. Only a completed
-/// journal can retain a historical identity after a later grant.
-fn require_journal_owner(
-    original: &DdlExecutionOwner,
-    current: &AnchorReceipt,
-    work: Option<&owner::CoordinatorWork>,
-    terminal: bool,
-) -> io::Result<()> {
-    original
-        .require_query(current.execution_id.as_bytes())
-        .map_err(err)?;
-    // Even after receipt archival and a later grant, the journal identifies
-    // the only process that could have reserved the original work.
-    if work.is_some_and(|w| {
-        w.token != original.fence
-            || w.incarnation_id != original.owner_incarnation
-            || (!w.exited && w.token != current.fencing_token)
-    }) {
-        return Err(err(
-            "Coordinator work differs from the original journal owner",
-        ));
-    }
-    if terminal && current.fencing_token > original.fence {
-        return Ok(());
-    }
-    if current.fencing_token != original.fence
-        || current.owner_id != original.owner_id
-        || current.owner_incarnation != original.owner_incarnation
-    {
-        return Err(err("journal owner differs from its execution grant"));
-    }
-    Ok(())
 }
 fn prior(revision: u64, applied: PersistedLogId) -> io::Result<()> {
     if revision == 0 || revision > applied.index {

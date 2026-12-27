@@ -23,6 +23,7 @@ import org.pangrova.metastore.client.SourceIssuerAuthorityClient;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
 import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
+import org.pangrova.server.coordinator.http.endpoint.LiveReceiptRecovery;
 import org.pangrova.transport.client.FlightResultFetcher;
 
 import java.io.IOException;
@@ -52,7 +53,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 /** Real Coordinator Bootstrap, OIDC, HTTP and versioned journal for the Rust host qualification. */
 public final class LiveMetaQueryHost {
     private static final String WRITER = "dedicated-meta-host";
-    private static final String READER = "dedicated-history-reader";
+    public static final String READER = "dedicated-history-reader";
     private static final String PRINCIPAL = "lake-owner";
     private static final String TENANT = "tenant-a";
     private static final String SESSIONS = "/v1/sql-sessions";
@@ -68,50 +69,62 @@ public final class LiveMetaQueryHost {
                 "https://fixture.invalid", "us-east-1", Map.of(), Map.of());
     }
 
-    /** Both Coordinators own distinct accessors. The observer outlives both and reads exact versions only. */
-    public record JournalStorage(ObjectLocation location, Supplier<ObjectStoreAccessorProvider> newProvider,
-            Supplier<ObjectStoreAccessorProvider> unusedProvider, Supplier<List<ExactObjectRevision>> inventory,
+    /** Each host owns its own provider. Only the parent process runs the independent inventory and byte checks. */
+    public record Routes(ObjectLocation location, Supplier<ObjectStoreAccessorProvider> newProvider,
+            Supplier<ObjectStoreAccessorProvider> unusedProvider) {}
+
+    public record JournalStorage(ObjectLocation location, Supplier<List<ExactObjectRevision>> inventory,
             BiFunction<ExactObjectRevision, Duration, byte[]> readExact) {
         List<ExactObjectRevision> versions() {
             return inventory.get();
         }
     }
 
-    public record Published(CoordinatorProcessIdentity identity, UUID sessionId, LiveQueryJournalReadback journal) {
+    public record Assignment(UUID sessionId, String queryId, QueryOwnerEndpoint endpoint) {}
+
+    public record Published(CoordinatorProcessIdentity identity, Assignment assignment, LiveQueryJournalReadback journal,
+            LiveReceiptRecovery receipts) {
         public void requireClosed(MetaClient issuer, MetaRoute sourceRoute) {
             var reader = issuer.sourceIssuerAuthority(sourceRoute);
             var deadline = MetaCallDeadline.absoluteAfter(CALL);
             var workflow = MetaCallDeadline.start(deadline, CALL);
             var actor = reader.currentIssuerActor(deadline, workflow);
             var result = reader.readClosedHead(new SourceIssuerIntentCodec.Owner(TENANT, PRINCIPAL),
-                    sessionId, actor, deadline, workflow);
+                    assignment.sessionId(), actor, deadline, workflow);
             assertInstanceOf(SourceIssuerAuthorityClient.VerifiedSessionRead.class, result).requireClosedHead(workflow);
         }
     }
 
     public record Configuration(Path directory, MetaDeploymentSettings.CoordinatorIdentity identity,
-            MetaSqlSessionSettings sessions, JournalStorage storage, Consumer<CoordinatorProcessIdentity> enroll) {}
+            MetaSqlSessionSettings sessions, Routes routes, Consumer<CoordinatorProcessIdentity> enroll) {}
 
     @FunctionalInterface
     private interface Verification<T> {
         T run(CoordinatorBootstrap host, CoordinatorProcessIdentity identity, SignedOidcIssuer issuer) throws Exception;
     }
 
-    public static Published verify(Configuration setup) throws Exception {
-        return withHost(WRITER, setup, (host, identity, issuer) -> {
+    public static Published verify(Configuration setup, JournalStorage storage) throws Exception {
+        var receipts = new LiveReceiptRecovery(UUID.randomUUID().toString());
+        return withHost(WRITER, setup, receipts, (host, identity, issuer) -> {
             int port = host.getHttpPort();
-            var sessionId = verifySessions(issuer, port);
-            assertThat(setup.storage().versions()).isEmpty();
-            return new Published(identity, sessionId, verifyShowCatalogs(issuer, port, setup.storage(), host));
+            assertThat(storage.versions()).isEmpty();
+            var journal = verifyShowCatalogs(issuer, port, storage, host);
+            var assignment = verifySessions(issuer, port);
+            var versions = storage.versions();
+            assertThat(versions).hasSize(4).containsAll(journal.versions());
+            assertThat(versions).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
+            var inventory = new LiveQueryJournalReadback(journal.grant(), journal.initial(), journal.terminal(),
+                    journal.originalEndpoint(), journal.outcome(), versions);
+            return new Published(identity, assignment, inventory, receipts);
         });
     }
 
     /** Serve a diagnostic read on a separately enrolled Coordinator with no local copy of the submitted query. */
-    public static void verifyHistory(Configuration setup, Published original) throws Exception {
-        withHost(READER, setup, (host, identity, issuer) -> {
-            assertThat(identity.getCoordinatorId()).isNotEqualTo(original.identity().getCoordinatorId());
-            assertThat(identity.getIncarnation()).isNotEqualTo(original.identity().getIncarnation());
-            String id = original.journal().grant().executionId();
+    public static void verifyHistory(Configuration setup, LiveReceiptRecovery receipts,
+            String id, QueryOwnerEndpoint original, Assignment assignment, Runnable removeVersion) throws Exception {
+        withHost(READER, setup, receipts, (host, identity, issuer) -> {
+            assertThat(identity.getCoordinatorId()).isNotEqualTo(original.coordinatorId());
+            assertThat(identity.getIncarnation()).isNotEqualTo(original.incarnation());
             assertThat(host.getQueryManager().getStateMachine(id)).isNull();
             var client = HttpClient.newHttpClient();
             String base = "http://127.0.0.1:" + host.getHttpPort() + "/v1/query/";
@@ -127,17 +140,39 @@ public final class LiveMetaQueryHost {
             assertEquals(json.valueToTree(Map.of("query_id", id, "state", "FINISHED")), json.readTree(body));
             assertThat(host.getQueryManager().getStateMachine(id)).isNull();
             System.out.println("PASS history 401/403/404 and exact query_id plus FINISHED without local state");
-            assertThat(setup.storage().versions()).isEqualTo(original.journal().versions());
+            receipts.verify(host.queryOwnerEndpoint(host.getHttpPort()), original, id, PRINCIPAL, member, outsider);
+            assertThat(host.getQueryManager().getStateMachine(id)).isNull();
+            var uri = URI.create("http://127.0.0.1:" + host.getHttpPort() + SESSIONS + "/" + assignment.sessionId()
+                    + "/receipts/" + assignment.queryId());
+            var saved = execute(client, bearer(HttpRequest.newBuilder(uri).GET(), member), 200);
+            var revision = json.readValue(saved, SqlSessionRevisionResponse.class);
+            assertEquals(assignment.sessionId(), revision.sessionId());
+            assertEquals(1L, revision.revision());
+            assertThat(revision.properties()).containsEntry("schema", "analytics");
+            assertThat(host.getQueryManager().getStateMachine(assignment.queryId())).isNull();
+            receipts.verify(host.queryOwnerEndpoint(host.getHttpPort()), assignment.endpoint(), assignment.queryId(),
+                    PRINCIPAL, member, outsider);
+            assertThat(host.getQueryManager().getStateMachine(assignment.queryId())).isNull();
+            System.out.println("PASS SET assignment and signed receipt recovered after close and restart");
+
+            removeVersion.run();
+            LiveReceiptRecovery.verifyMissingFrame(client, URI.create(base + id + "/receipt-recovery"),
+                    member, original.routeTicket());
+            var history = execute(client, bearer(HttpRequest.newBuilder(path).GET(), member), 200);
+            assertEquals(json.readTree(body), json.readTree(history));
+            assertThat(host.getQueryManager().getStateMachine(id)).isNull();
+            System.out.println("PASS exact terminal version loss returned 503 and retained diagnostic history");
             return identity;
         });
     }
 
-    private static <T> T withHost(String id, Configuration setup, Verification<T> verification) throws Exception {
+    private static <T> T withHost(String id, Configuration setup, LiveReceiptRecovery receipts,
+            Verification<T> verification) throws Exception {
         var selected = setup.identity();
-        var storage = setup.storage();
+        var storage = setup.routes();
         try (var issuer = new SignedOidcIssuer()) {
             var ledger = setup.directory().resolve(id);
-            var config = dedicatedQueryConfig(issuer, id);
+            var config = dedicatedQueryConfig(issuer, id, receipts.peerKey());
             var host = new CoordinatorBootstrap(config, ledger);
             host.configureMetaDeployment(selected);
             host.configureMetaSqlSession(setup.sessions());
@@ -203,7 +238,22 @@ public final class LiveMetaQueryHost {
         var client = HttpClient.newHttpClient();
         var token = issuer.token("pangrova", true, PRINCIPAL);
         String base = "http://127.0.0.1:" + port + "/v1/query/";
-        var receipt = submitShow(client, base, token);
+        SubmitQueryResponse receipt;
+        var barrier = new AcceptedQueryBarrier(host.getQueryManager());
+        try (barrier) {
+            receipt = submitShow(client, base, token);
+            barrier.requirePlanning(receipt);
+            var initial = storage.versions();
+            assertThat(initial).hasSize(1);
+            String path = base + receipt.queryId();
+            var queued = readState(client, path + "/state?history=true", token);
+            assertEquals(QueryStatusResponse.historical(receipt.queryId(), "QUEUED"), queued);
+            LiveReceiptRecovery.verifyPending(client, URI.create(path + "/receipt-recovery"), token,
+                    receipt.ownerEndpoint().routeTicket());
+            barrier.requirePlanning(receipt);
+            assertThat(storage.versions()).isEqualTo(initial);
+        }
+        barrier.requireResumed();
         var local = host.getQueryManager().getStateMachine(receipt.queryId());
         assertThat(local).isNotNull();
         assertThat(receipt.ownerEndpoint().routeTicket()).isNotBlank();
@@ -230,7 +280,7 @@ public final class LiveMetaQueryHost {
         assertThat(storage.versions()).isEqualTo(pair);
         System.out.println("PASS real SHOW CATALOGS, Flight consumed, FINISHED/drained, two immutable "
                 + "MinIO versions, explicit replay without a second transfer");
-        return LiveQueryJournalReadback.capture(local, receipt.queryId(), pair);
+        return LiveQueryJournalReadback.capture(local, receipt, pair);
     }
 
     private static SubmitQueryResponse submitShow(HttpClient client, String base, String token) throws Exception {
@@ -246,7 +296,7 @@ public final class LiveMetaQueryHost {
         return JsonMapperFactory.shared().readValue(execute(client, request, 200), QueryStatusResponse.class);
     }
 
-    private static UUID verifySessions(SignedOidcIssuer issuer, int port) throws Exception {
+    private static Assignment verifySessions(SignedOidcIssuer issuer, int port) throws Exception {
         var client = HttpClient.newHttpClient();
         var member = issuer.token("pangrova", true, PRINCIPAL);
         var outsider = issuer.token("pangrova", true, "lake-owne");
@@ -262,11 +312,42 @@ public final class LiveMetaQueryHost {
         assertEquals(first, json.<SqlSessionRevisionResponse>readValue(replay));
         var head = execute(client, bearer(HttpRequest.newBuilder(selected).GET(), member), 200);
         assertEquals(first, json.<SqlSessionRevisionResponse>readValue(head));
+        String base = "http://127.0.0.1:" + port + "/v1/query/";
+        String body = """
+                {"query":"SET 'schema' = 'analytics'","sql_session":{"session_id":"%s","revision":%d}}
+                """.formatted(first.sessionId(), first.revision());
+        var submit = bearer(HttpRequest.newBuilder(URI.create(base + "submit")), member)
+                .header("Idempotency-Key", "session-set-schema").header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body));
+        var accepted = JsonMapperFactory.shared().readValue(execute(client, submit, 200), SubmitQueryResponse.class);
+        String path = base + accepted.queryId() + "/state";
+        var ready = readState(client, path + "?afterVersion=0&waitMs=5000&until=RESULT_OR_TERMINAL", member);
+        assertThat(ready.error()).as(ready.toString()).isNull();
+        assertThat(ready.resultEndpoint()).isNotNull();
+        try (var fetcher = new FlightResultFetcher();
+             var cursor = fetcher.open(ready.resultEndpoint(), System.currentTimeMillis() + 5_000)) {
+            assertThat(cursor.next()).isTrue();
+            assertEquals(first.sessionId().toString(), cursor.value(0).toString());
+            assertEquals(Long.toString(first.revision() + 1), cursor.value(1).toString());
+            assertThat(cursor.next()).isFalse();
+        }
+        await().atMost(CALL).until(() -> Boolean.TRUE.equals(readState(client, path, member).drained()));
+        assertEquals("FINISHED", readState(client, path, member).state());
+        String updated = execute(client, bearer(HttpRequest.newBuilder(selected).GET(), member), 200);
+        SqlSessionRevisionResponse revision = json.readValue(updated);
+        assertEquals(first.revision() + 1, revision.revision());
+        assertThat(revision.properties()).containsEntry("schema", "analytics");
+        assertEquals(accepted, JsonMapperFactory.shared().readValue(execute(client, submit, 200),
+                SubmitQueryResponse.class));
         execute(client, bearer(HttpRequest.newBuilder(selected).DELETE(), outsider), 403);
         execute(client, bearer(HttpRequest.newBuilder(selected).DELETE(), member), 204);
         execute(client, bearer(HttpRequest.newBuilder(selected).DELETE(), member), 204);
+        var receipt = URI.create(selected + "/receipts/" + accepted.queryId());
+        var stored = execute(client, bearer(HttpRequest.newBuilder(receipt).GET(), member), 200);
+        assertEquals(revision, json.<SqlSessionRevisionResponse>readValue(stored));
+        System.out.println("PASS SET advanced exactly once, Flight consumed and receipt verified after close");
         System.out.println("PASS real host HTTP OIDC 401/403, authenticated OPEN/REPLAY/HEAD/CLOSE");
-        return first.sessionId();
+        return new Assignment(first.sessionId(), accepted.queryId(), accepted.ownerEndpoint());
     }
 
     private static HttpRequest.Builder bearer(HttpRequest.Builder request, String token) {
@@ -285,14 +366,15 @@ public final class LiveMetaQueryHost {
         return response.body();
     }
 
-    private static CoordinatorBootstrapConfig dedicatedQueryConfig(SignedOidcIssuer issuer, String id) {
+    private static CoordinatorBootstrapConfig dedicatedQueryConfig(
+            SignedOidcIssuer issuer, String id, String peerKey) {
         var security = SecurityConfigurationLoader.load(PangrovaConfiguration.fromYaml(Map.of(
                 "security.enabled", "true",
                 "security.auth.type", "OAUTH2",
                 "security.auth.properties.issuer-uri", issuer.uri(),
                 "security.auth.properties.audience", "pangrova",
                 "coordinator.internal-auth-secret", UUID.randomUUID().toString(),
-                "coordinator.query-peer-key", UUID.randomUUID().toString())));
+                "coordinator.query-peer-key", peerKey)));
         return new CoordinatorBootstrapConfig(new CoordinatorBootstrapConfig.CoreConfig(id, 0,
                 CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, CoordinatorDeploymentRole.QUERY, "127.0.0.1"),
                 new CoordinatorBootstrapConfig.FeatureFlags(false, true, false, false, false, false, true, false),

@@ -1,4 +1,4 @@
-package org.pangrova.worker.file;
+package org.pangrova.testing.integration.e2e.file;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -18,16 +18,11 @@ import org.pangrova.file.api.directory.FileDirectoryReference;
 import org.pangrova.filesystem.api.object.FileStat;
 
 /**
- * Worker-owned, bounded reads of the published PostgreSQL directory index.
- *
- * <p>One read-only repeatable-read transaction pins the directory across refresh,
- * rename and drop. The admitted definition and published generation must both
- * match before that snapshot opens; a refresh or name reuse cannot rebind a scan.
- * This class is a storage reader, not an authorization boundary or a SQL execution
- * implementation. Callers must bind
- * an authorized reference and retain this owner until {@link #close()} succeeds.</p>
+ * Integration fixture for paging through one committed PostgreSQL directory generation.
+ * A read-only repeatable-read transaction pins the rows across refresh, rename and drop.
+ * Both the admitted definition and the generation must match before the first page.
  */
-public final class JdbcFileDirectoryPageSource implements AutoCloseable {
+final class PostgresDirectorySnapshot implements AutoCloseable {
     private static final int MAX_PAGE_SIZE = 1000;
     private static final int MAX_QUERY_SECONDS = 30;
 
@@ -40,7 +35,7 @@ public final class JdbcFileDirectoryPageSource implements AutoCloseable {
     private String after = "";
     private boolean exhausted;
 
-    private JdbcFileDirectoryPageSource(FileDirectoryReference reference, int pageSize, Instant deadline) {
+    private PostgresDirectorySnapshot(FileDirectoryReference reference, int pageSize, Instant deadline) {
         this.reference = Objects.requireNonNull(reference, "reference");
         this.deadline = Objects.requireNonNull(deadline, "deadline");
         if (pageSize < 1 || pageSize > MAX_PAGE_SIZE) {
@@ -49,11 +44,11 @@ public final class JdbcFileDirectoryPageSource implements AutoCloseable {
         this.pageSize = pageSize;
     }
 
-    /** Opens a pinned snapshot; the supplied data source owns connection acquisition timeouts. */
-    public static JdbcFileDirectoryPageSource open(DataSource source, FileDirectoryReference reference,
+    /** The supplied data source bounds connection acquisition. */
+    static PostgresDirectorySnapshot open(DataSource source, FileDirectoryReference reference,
             int pageSize, Instant deadline) {
         Objects.requireNonNull(source, "source");
-        var reader = new JdbcFileDirectoryPageSource(reference, pageSize, deadline);
+        var reader = new PostgresDirectorySnapshot(reference, pageSize, deadline);
         reader.initialize(source);
         return reader;
     }
@@ -72,8 +67,8 @@ public final class JdbcFileDirectoryPageSource implements AutoCloseable {
         }
     }
 
-    /** Returns at most the configured page size; an empty page means EOF, never a transient gap. */
-    public synchronized List<FileStat> nextPage() {
+    /** An empty page denotes the end of the pinned generation. */
+    synchronized List<FileStat> nextPage() {
         if (exhausted) {
             return List.of();
         }
@@ -119,8 +114,8 @@ public final class JdbcFileDirectoryPageSource implements AutoCloseable {
         }
     }
 
-    /** Requests cancellation of an entered JDBC query; callers still join and close its owner. */
-    public void cancel() {
+    /** Callers join and close the reader after requesting cancellation. */
+    void cancel() {
         cancelled.set(true);
         PreparedStatement query = activeQuery;
         if (query != null) {

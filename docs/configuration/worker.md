@@ -585,6 +585,10 @@ the private transport rejects the task before it opens a provider upload.
 
 ## FileSpace storage credentials
 
+The Worker requires no PostgreSQL driver or database credentials for
+directory paging. The PostgreSQL snapshot reader used to verify directory
+publication runs only in the integration tests.
+
 Volume/Stage file access uses the Worker's `ObjectStoreAccessorFactory`, separately
 from the governed FILE-column settings below. FileSpace currently supports LOCAL
 and S3; governed FILE-column OSS support does not enable OSS FileSpace transfers.

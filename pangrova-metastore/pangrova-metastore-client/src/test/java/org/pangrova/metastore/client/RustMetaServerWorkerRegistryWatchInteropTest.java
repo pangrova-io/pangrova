@@ -600,7 +600,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 live.history().verify(new LiveQueryHostScenario.Deployment(work, rootRoute, reader, issuerId, journalId,
                         identity -> enroll(admin, actor(readerLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
                                 identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
-                                "enroll-history-reader", deadline(10))));
+                                "enroll-history-reader", deadline(10))), original.journal());
                 restarted.stopGracefully();
                 return;
             }

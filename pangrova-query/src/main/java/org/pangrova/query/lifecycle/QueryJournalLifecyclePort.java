@@ -16,6 +16,12 @@ import java.util.function.Predicate;
 /** Query lifecycle facts recorded into the sole configured state journal. */
 public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
 
+    /** Recover a signed receipt under the authenticated caller's current tenant claim. */
+    default Optional<ReceiptRecovery> recoverReceipt(String queryId, String principal, String ticket,
+            String tenantClaim) {
+        return recoverReceipt(queryId, principal, ticket);
+    }
+
     /** Fences server-authored statements before their first control-plane side effect. */
     boolean reserveCoordinatorStatement(QueryStateMachine state);
 

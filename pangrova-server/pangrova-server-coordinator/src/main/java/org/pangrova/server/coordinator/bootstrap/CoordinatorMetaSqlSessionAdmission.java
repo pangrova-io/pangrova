@@ -44,14 +44,14 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
     /** Exact original query owner and frozen SourceAuthority admission for one session revision. */
     record Admitted(SourceCatalogIntentCodec.DdlOwner ddlOwner, FrozenAdmission admission,
             Instant deadline, SqlSessionAdmission selection) {
-        void bind(SqlSessionAdmission selected, String acceptanceSha256, UUID eventId) {
+        void bind(SqlSessionAdmission selected, String acceptanceSha256, UUID eventId, int maximumEventBytes) {
             var expected = org.pangrova.metastore.client.QueryJournalIntentCodec
                     .eventAcceptanceSha256(admission.admissionSha256(), eventId);
             if (!expected.equals(acceptanceSha256)) {
                 throw new IllegalArgumentException("Journal event differs from the frozen SQL admission");
             }
             var binding = new InitialQueryEvent(ddlOwner, eventId, admission.admittedAt().toEpochMilli(),
-                    acceptanceSha256, admission.original().issuer().owner(), admission.expiresAt());
+                    acceptanceSha256, admission.original().issuer().owner(), admission.expiresAt(), maximumEventBytes);
             selected.bindAcceptedQuery(new Original(selection, admission, deadline, binding));
         }
     }

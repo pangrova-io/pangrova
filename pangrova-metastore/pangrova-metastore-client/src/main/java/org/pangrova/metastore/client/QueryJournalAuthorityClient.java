@@ -433,6 +433,13 @@ public final class QueryJournalAuthorityClient {
 
         public QueryJournalAcceptedRecordCodec.AcceptedRecord record() { return record; }
 
+        /** Only an ID lookup can prove retirement. Missing evidence does not establish a drain. */
+        public Optional<Boolean> executionRetired(MetaCallDeadline sameWorkflow) {
+            requireLive(sameWorkflow);
+            return observation.hasExecutionRetired() ? Optional.of(observation.getExecutionRetired())
+                    : Optional.empty();
+        }
+
         public void requireLive(MetaCallDeadline sameWorkflow) {
             if (workflow != sameWorkflow || !expiry.live(Instant.now(), System.nanoTime())) throw invalid();
             workflow.requireLive();
@@ -518,7 +525,9 @@ public final class QueryJournalAuthorityClient {
                 || !value.getSourceRoute().equals(request.getSourceRoute())
                 || !value.getTenant().equals(request.getTenant())
                 || !value.getPrincipal().equals(request.getPrincipal())
-                || !matchesSelector(request, value)) {
+                || !matchesSelector(request, value)
+                || (value.hasExecutionRetired() && !request.hasQueryId())
+                || (value.getExecutionRetired() && !value.hasTerminal())) {
             throw invalid();
         }
         var cap = readExpiry(value.getExecutionRoute(), value.getApplied(), value.hasPrimaryRevision(),

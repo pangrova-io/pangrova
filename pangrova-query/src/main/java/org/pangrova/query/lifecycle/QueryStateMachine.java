@@ -31,6 +31,7 @@ import org.pangrova.query.api.error.QueryFailure;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.query.api.journal.QueryStateEvent;
+import org.pangrova.query.api.session.BranchSelection;
 
 /**
  * Single state-transition owner for query lifecycle.
@@ -71,7 +72,7 @@ public class QueryStateMachine {
     private final String auditPrincipal;
     private volatile String sql;
     private volatile QueryAuditRecord terminalAudit;
-    private volatile org.pangrova.query.api.session.BranchSelection branchSelection;
+    private volatile BranchSelection branchSelection;
     private volatile org.pangrova.connector.api.write.CommittedWrite committedWrite;
     private volatile Instant executionStartedAt;
 
@@ -100,11 +101,15 @@ public class QueryStateMachine {
         return committedWrite;
     }
 
-    public void selectBranch(org.pangrova.query.api.session.BranchSelection selection) {
-        this.branchSelection = java.util.Objects.requireNonNull(selection);
+    /** Check the exact journal budget before exposing a branch selection to this query's caller. */
+    public void selectBranch(BranchSelection selection) {
+        java.util.Objects.requireNonNull(selection);
+        var writer = journalPublisher;
+        if (writer != null) writer.terminal().requireBranchCapacity(selection);
+        this.branchSelection = selection;
     }
 
-    public org.pangrova.query.api.session.BranchSelection branchSelection() {
+    public BranchSelection branchSelection() {
         return branchSelection;
     }
     private final CompletableFuture<ResultEndpoint> resultEndpointReady =
@@ -314,13 +319,19 @@ public class QueryStateMachine {
     private volatile java.util.function.Supplier<QueryOperation> transitionOperations;
     private volatile JournalPublisher journalPublisher;
 
+    /** A journal with a bounded event format must admit branch changes before they become visible. */
+    @FunctionalInterface
+    public interface TerminalPublisher extends java.util.function.Consumer<QueryStateEvent> {
+        default void requireBranchCapacity(BranchSelection selection) {}
+    }
+
     private record JournalPublisher(ExecutionAnchor grant, java.util.function.Predicate<ExecutionAnchor> reserve,
-            java.util.function.Consumer<QueryStateEvent> terminal, java.util.function.Consumer<ExecutionAnchor> exit) {}
+            TerminalPublisher terminal, java.util.function.Consumer<ExecutionAnchor> exit) {}
 
     /** Bind dispatch, terminal publication and physical exit to the original accepted query. */
     public synchronized void bindJournalPublisher(QueryStateEvent accepted,
             java.util.function.Predicate<ExecutionAnchor> reserve,
-            java.util.function.Consumer<QueryStateEvent> terminal, java.util.function.Consumer<ExecutionAnchor> exit) {
+            TerminalPublisher terminal, java.util.function.Consumer<ExecutionAnchor> exit) {
         java.util.Objects.requireNonNull(reserve, "reserve");
         java.util.Objects.requireNonNull(terminal, "terminal");
         java.util.Objects.requireNonNull(exit, "exit");
@@ -815,7 +826,7 @@ public class QueryStateMachine {
     /** Coherent state, result disposition, authority and physical-release evidence for one query owner. */
     public record Status(long version, QueryState state, QueryFailure error,
                          ResultDisposition disposition, ResultEndpoint endpoint, boolean drained,
-                         org.pangrova.query.api.session.BranchSelection branchSelection,
+                         BranchSelection branchSelection,
                          org.pangrova.connector.api.write.CommittedWrite committedWrite) {
         public Status {
             if (disposition == null || disposition == ResultDisposition.UNAVAILABLE) {

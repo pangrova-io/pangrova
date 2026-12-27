@@ -1002,7 +1002,12 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     /** Resolves an authenticated receipt after a live owner cannot answer. */
     public Optional<org.pangrova.query.api.journal.QueryStateJournalReader.ReceiptRecovery> recoverReceipt(
             String queryId, String principal, String ticket) {
-        return journalLifecycle.recoverReceipt(queryId, principal, ticket);
+        return recoverReceipt(queryId, principal, ticket, null);
+    }
+
+    public Optional<org.pangrova.query.api.journal.QueryStateJournalReader.ReceiptRecovery> recoverReceipt(
+            String queryId, String principal, String ticket, String tenantClaim) {
+        return journalLifecycle.recoverReceipt(queryId, principal, ticket, tenantClaim);
     }
 
     public void setLocalCoordinatorId(String coordinatorId) {

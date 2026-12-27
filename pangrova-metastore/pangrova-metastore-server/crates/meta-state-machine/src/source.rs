@@ -23,11 +23,11 @@ pub use file::registry::read_file_registry;
 pub use journal::{
     qualify_query_journal_start, qualify_query_journal_transport,
     read_current_query_journal_provider_actor, read_query_journal_acceptance,
-    read_query_journal_transfer, JournalTransferReadPurpose, QueryJournalAcceptanceObservation,
-    QueryJournalAcceptanceReadIntent, QueryJournalAcceptanceSelector,
-    QueryJournalAcceptedFrameIdentity, QueryJournalAcceptedFrameObservation,
-    QueryJournalTransferObservation, QueryJournalTransferReadIntent, SelectedJournalClaim,
-    SelectedQueryJournalAcceptance,
+    read_query_journal_transfer, require_journal_owner, JournalTransferReadPurpose,
+    QueryJournalAcceptanceObservation, QueryJournalAcceptanceReadIntent,
+    QueryJournalAcceptanceSelector, QueryJournalAcceptedFrameIdentity,
+    QueryJournalAcceptedFrameObservation, QueryJournalTransferObservation,
+    QueryJournalTransferReadIntent, SelectedJournalClaim, SelectedQueryJournalAcceptance,
 };
 pub use meta_protocol::source::acl::{FileAclCheck, FileAclObject};
 pub use read::{

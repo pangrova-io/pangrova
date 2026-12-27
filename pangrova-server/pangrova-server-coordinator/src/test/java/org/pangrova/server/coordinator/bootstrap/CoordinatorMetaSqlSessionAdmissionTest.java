@@ -69,10 +69,11 @@ final class CoordinatorMetaSqlSessionAdmissionTest {
         var event = UUID.randomUUID();
         var acceptance = org.pangrova.metastore.client.QueryJournalIntentCodec
                 .eventAcceptanceSha256(committed.admissionSha256(), event);
-        assertThatThrownBy(() -> issued.bind(other, acceptance, event)).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> issued.bind(admitted, acceptance, UUID.randomUUID()))
+        assertThatThrownBy(() -> issued.bind(other, acceptance, event, 65_536))
                 .isInstanceOf(IllegalArgumentException.class);
-        issued.bind(admitted, acceptance, event);
+        assertThatThrownBy(() -> issued.bind(admitted, acceptance, UUID.randomUUID(), 65_536))
+                .isInstanceOf(IllegalArgumentException.class);
+        issued.bind(admitted, acceptance, event, 65_536);
         var original = admitted.acceptedQuery().orElseThrow();
         assertThatThrownBy(() -> other.bindAcceptedQuery(original)).isInstanceOf(IllegalArgumentException.class);
         assertThat(other.acceptedQuery()).isEmpty();
@@ -82,7 +83,8 @@ final class CoordinatorMetaSqlSessionAdmissionTest {
         assertThat(lookup.get(second)).isEqualTo("original");
         var changed = new CoordinatorMetaSqlSessionAdmission.Admitted(
                 owner, committed, now.plusSeconds(1), admitted);
-        assertThatThrownBy(() -> changed.bind(admitted, acceptance, event)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> changed.bind(admitted, acceptance, event, 65_536))
+                .isInstanceOf(IllegalStateException.class);
         assertThat(admitted.acceptedQuery()).containsSame(original);
     }
 
@@ -104,8 +106,9 @@ final class CoordinatorMetaSqlSessionAdmissionTest {
         var event = UUID.randomUUID();
         var acceptance = org.pangrova.metastore.client.QueryJournalIntentCodec
                 .eventAcceptanceSha256(committed.admissionSha256(), event);
-        issued.bind(selected, acceptance, event);
-        assertThatThrownBy(() -> issued.bind(selected, acceptance, event)).isInstanceOf(IllegalStateException.class);
+        issued.bind(selected, acceptance, event, 65_536);
+        assertThatThrownBy(() -> issued.bind(selected, acceptance, event, 65_536))
+                .isInstanceOf(IllegalStateException.class);
         var admission = new CoordinatorMetaSqlSessionAdmission(process(), id -> Optional.of(anchor),
                 (original, deadline, statusDeadline) -> {
                     assertThat(original).isEqualTo(request);

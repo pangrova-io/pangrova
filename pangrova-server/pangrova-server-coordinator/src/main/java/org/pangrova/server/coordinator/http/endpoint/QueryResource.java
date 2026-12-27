@@ -215,7 +215,8 @@ public final class QueryResource {
                 || !queryPeers.authenticatesReceipt(ticket, queryId, identity.principal())) {
             return queryNotFound(queryId);
         }
-        var recovery = queryManager.recoverReceipt(queryId, identity.principal(), ticket);
+        var recovery = queryManager.recoverReceipt(queryId, identity.principal(), ticket,
+                identity.attributes().get("tenant_id"));
         if (recovery.isEmpty()) return queryNotFound(queryId);
         var receipt = recovery.orElseThrow();
         if (receipt.pending()) {

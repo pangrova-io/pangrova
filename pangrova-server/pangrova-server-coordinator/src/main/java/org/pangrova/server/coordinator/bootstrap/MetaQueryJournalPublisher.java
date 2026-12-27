@@ -35,6 +35,10 @@ import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.journal.QueryAcceptance;
 import org.pangrova.query.api.journal.QueryAcceptanceAdmission;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
+import org.pangrova.query.api.journal.QueryStateJournalReader.ReceiptRecovery;
+import org.pangrova.query.api.journal.QueryTerminalOutcome;
+import org.pangrova.metastore.client.SourceAuthorityActorClient.VerifiedCurrentActor;
+import org.pangrova.metastore.client.QueryJournalAuthorityClient.VerifiedAcceptance;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.api.session.SqlSessionAdmission;
 import org.pangrova.query.api.session.SqlSessionState;
@@ -196,7 +200,7 @@ final class MetaQueryJournalPublisher {
             var frozen = issued.admission();
             var fields = publishInitial(issued.ddlOwner(), frozen, request, retentionMs,
                     assignmentStatementSha256(sql, frozen.admissionSha256()), deadline, workflow, requireCurrent);
-            issued.bind(admitted, fields.acceptanceSha256(), fields.eventId());
+            issued.bind(admitted, fields.acceptanceSha256(), fields.eventId(), fields.maximumEventBytes());
             return new QueryAcceptanceAdmission(true,
                     QueryAcceptance.pending(request, queryId, retentionMs));
         } catch (IOException failure) {
@@ -219,7 +223,7 @@ final class MetaQueryJournalPublisher {
     }
 
     /** Both foreground origins use the same immutable initial event and physical writer. */
-    private EventFields publishInitial(DdlOwner owner, SourceIssuerIntentCodec.FrozenAdmission frozen,
+    private InitialQueryEvent publishInitial(DdlOwner owner, SourceIssuerIntentCodec.FrozenAdmission frozen,
             QueryAcceptanceRequest request, long retentionMs, Optional<String> assignment,
             Instant deadline, MetaCallDeadline workflow, Runnable requireCurrent) throws IOException {
         var original = frozen.original();
@@ -235,8 +239,10 @@ final class MetaQueryJournalPublisher {
                 request.requestFingerprint(), frozen.admissionSha256(), assignment, request.explicitKey(),
                 retentionMs, eventId, frozen.admittedAt().toEpochMilli(),
                 QueryJournalIntentCodec.eventAcceptanceSha256(frozen.admissionSha256(), eventId));
-        transfer.publishInitial(fields, journalDeadline, workflow, requireCurrent);
-        return fields;
+        int limit = transfer.publishInitial(fields, MetaQueryReceiptFrame.initial(fields, ticket(request)),
+                journalDeadline, workflow, requireCurrent);
+        return new InitialQueryEvent(owner, fields.eventId(), fields.timestampMillis(),
+                fields.acceptanceSha256(), subject, frozen.expiresAt(), limit);
     }
 
     Optional<QueryAcceptance> retainedOrdinary(SourceIssuerIntentCodec.Owner subject, QueryAcceptanceRequest request) {
@@ -270,24 +276,78 @@ final class MetaQueryJournalPublisher {
             throw new IllegalStateException("Meta issued a different foreground query");
         }
         try {
-            var fields = publishInitial(owner, frozen.admission(), request, retentionMs,
+            return publishInitial(owner, frozen.admission(), request, retentionMs,
                     Optional.empty(), deadline, workflow, requireCurrent);
-            return new InitialQueryEvent(owner, fields.eventId(), fields.timestampMillis(),
-                    fields.acceptanceSha256(), subject, frozen.admission().expiresAt());
         } catch (IOException failure) {
             throw new IllegalStateException("Meta query journal event provider I/O failed", failure);
         }
     }
 
     record InitialQueryEvent(DdlOwner owner, UUID eventId, long timestampMillis,
-            String acceptanceSha256, SourceIssuerIntentCodec.Owner subject, Instant admissionExpiry) {
+            String acceptanceSha256, SourceIssuerIntentCodec.Owner subject, Instant admissionExpiry,
+            int maximumEventBytes) {
         InitialQueryEvent {
             Objects.requireNonNull(admissionExpiry, "admissionExpiry");
+            if (maximumEventBytes <= 0) throw new IllegalArgumentException("Invalid journal event limit");
         }
     }
 
     /** A historical read needs current membership, never a lease on the original Coordinator. */
     Optional<QueryState> history(String queryId, String principal, String claim) {
+        return readHistory(queryId, principal, claim, (accepted, actor, selected) ->
+                Optional.of(recordedState(accepted.record())));
+    }
+
+    private static String ticket(QueryAcceptanceRequest request) {
+        return request.ownerEndpoint() == null ? null : request.ownerEndpoint().routeTicket();
+    }
+
+    private static QueryState recordedState(AcceptedRecord record) {
+        if (record.terminal().isEmpty()) return QueryState.QUEUED;
+        int tag = record.terminal().orElseThrow().state();
+        for (var state : TerminalState.values()) {
+            if (state.tag() == tag) return QueryState.valueOf(state.name());
+        }
+        throw new QueryRejectedException("Meta query history is unavailable");
+    }
+
+    Optional<ReceiptRecovery> recoverReceipt(String queryId, String principal, String claim, String ticket) {
+        if (ticket == null || ticket.isBlank()) return Optional.empty();
+        return readHistory(queryId, principal, claim, (accepted, actor, selected) -> {
+            var workflow = selected.workflow();
+            var provider = authorities.providerJournal();
+            var result = provider.redeemAcceptedFrame(accepted, actor, selected.active().expiresAt(), workflow);
+            if (!(result instanceof QueryJournalAuthorityClient.VerifiedAcceptedFrame frames)) {
+                throw new QueryRejectedException("Meta query receipt is unavailable");
+            }
+            Runnable current = () -> {
+                selected.requireCurrent().run();
+                provider.requireProviderActor(actor, workflow);
+            };
+            var record = frames.record();
+            var initial = transfer.readFrame(frames, false, workflow, current);
+            if (!MetaQueryReceiptFrame.matches(initial, QueryJournalIntentCodec.acceptedBytes(record), ticket)) {
+                return Optional.empty();
+            }
+            boolean retired = accepted.executionRetired(workflow).orElseThrow(
+                    () -> new QueryRejectedException("Meta execution retirement evidence is unavailable"));
+            if (!retired) {
+                return Optional.of(new ReceiptRecovery(null, null));
+            }
+            var terminal = transfer.readFrame(frames, true, workflow, current);
+            var outcome = MetaQueryReceiptFrame.outcome(terminal, QueryJournalIntentCodec.terminalBytes(record));
+            frames.requireLive(workflow);
+            return Optional.of(new ReceiptRecovery(recordedState(record).name(), outcome));
+        });
+    }
+
+    @FunctionalInterface
+    private interface HistoryReader<T> {
+        Optional<T> read(VerifiedAcceptance accepted, VerifiedCurrentActor actor,
+                MetaTenantMembership.Selection selected) throws IOException;
+    }
+
+    private <T> Optional<T> readHistory(String queryId, String principal, String claim, HistoryReader<T> reader) {
         var selected = authorities.tenants().resolve(principal, claim, callTimeout);
         var workflow = selected.workflow();
         var deadline = selected.active().expiresAt();
@@ -302,13 +362,10 @@ final class MetaQueryJournalPublisher {
             selected.requireCurrent().run();
             if (result instanceof QueryJournalAuthorityClient.VerifiedAcceptance accepted) {
                 accepted.requireLive(workflow);
-                var terminal = accepted.record().terminal();
-                if (terminal.isEmpty()) return Optional.of(QueryState.QUEUED);
-                int tag = terminal.orElseThrow().state();
-                for (var state : TerminalState.values()) {
-                    if (state.tag() == tag) return Optional.of(QueryState.valueOf(state.name()));
-                }
-                throw new QueryRejectedException("Meta query history is unavailable");
+                var value = reader.read(accepted, actor, selected);
+                selected.requireCurrent().run();
+                accepted.requireLive(workflow);
+                return value;
             }
             if (result instanceof QueryJournalAuthorityClient.RetainedCondition condition
                     && (condition.condition() == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_ABSENT
@@ -316,7 +373,7 @@ final class MetaQueryJournalPublisher {
                 return Optional.empty();
             }
             throw new QueryRejectedException("Meta query history is unavailable");
-        } catch (StatusRuntimeException | IOException failure) {
+        } catch (StatusRuntimeException | IOException | IllegalStateException | IllegalArgumentException failure) {
             throw new QueryRejectedException("Meta query history is unavailable");
         }
     }
@@ -474,8 +531,9 @@ final class MetaQueryJournalPublisher {
     }
 
     /** A renewed lease can bound new work. It cannot replace the accepted execution or its original process. */
-    void terminal(DdlOwner original, ExecutionAnchor current, TerminalState state, UUID eventId,
-            long timestampMillis, String originalAcceptanceSha256, ReservationAttempt attempt) {
+    void terminal(InitialQueryEvent binding, ExecutionAnchor current, TerminalState state, UUID eventId,
+            long timestampMillis, QueryTerminalOutcome outcome, ReservationAttempt attempt) {
+        var original = binding.owner();
         requireProcess(authorities.requireExistingExecution());
         var deadline = boundedDeadline(MetaCallDeadline.absoluteAfter(callTimeout), current.expiresAt());
         var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
@@ -487,9 +545,10 @@ final class MetaQueryJournalPublisher {
                 || !original.anchor().acquiredAt().equals(current.acquiredAt())) {
             throw new IllegalStateException("Meta query journal terminal owner differs from the original execution");
         }
-        var fields = new TerminalFields(original, state, eventId, timestampMillis, originalAcceptanceSha256);
+        var fields = new TerminalFields(original, state, eventId, timestampMillis, binding.acceptanceSha256());
         try {
-            transfer.publishTerminal(fields, deadline, workflow, attempt);
+            var content = MetaQueryReceiptFrame.forPublication(fields, outcome, binding.maximumEventBytes());
+            transfer.publishTerminal(fields, content, deadline, workflow, attempt);
         } catch (IOException failure) {
             throw new IllegalStateException("Meta query journal terminal provider I/O failed", failure);
         }
@@ -503,7 +562,7 @@ final class MetaQueryJournalPublisher {
 
     /** After an uncertain result only the retained original pair can confirm publication. */
     void confirmTerminal(InitialQueryEvent binding, QueryAcceptanceRequest request,
-            TerminalState state, UUID eventId, long timestampMillis) {
+            TerminalState state, UUID eventId, long timestampMillis, QueryTerminalOutcome outcome) {
         try {
             var deadline = MetaCallDeadline.absoluteAfter(callTimeout);
             var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
@@ -533,9 +592,11 @@ final class MetaQueryJournalPublisher {
                     record.originalScopedRequestSha256(), record.sqlAdmissionSha256(),
                     record.assignmentStatementSha256(), record.explicitKey(), record.retentionMillis(),
                     binding.eventId(), binding.timestampMillis(), binding.acceptanceSha256());
-            transfer.requireReference(fields, initial.reference());
-            transfer.requireReference(new TerminalFields(binding.owner(), state, eventId, timestampMillis,
-                    binding.acceptanceSha256()), terminal.reference());
+            transfer.requireReference(fields, MetaQueryReceiptFrame.initial(fields, ticket(request)),
+                    initial.reference());
+            var last = new TerminalFields(binding.owner(), state, eventId, timestampMillis, binding.acceptanceSha256());
+            var content = MetaQueryReceiptFrame.forPublication(last, outcome, binding.maximumEventBytes());
+            transfer.requireReference(last, content, terminal.reference());
             accepted.requireLive(workflow);
         } catch (IOException | IllegalArgumentException | StatusRuntimeException failure) {
             throw new IllegalStateException("Meta query journal terminal event cannot be confirmed", failure);

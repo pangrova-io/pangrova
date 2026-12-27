@@ -148,23 +148,23 @@
             <artifactId>slf4j-api</artifactId>
         </dependency>
 
-        <!-- HikariCP connection pool (production DataSource) -->
+        <!-- PostgreSQL migration and pooled-session tests use the production JDBC stack. -->
         <dependency>
             <groupId>com.zaxxer</groupId>
             <artifactId>HikariCP</artifactId>
+            <scope>test</scope>
         </dependency>
 
-        <!-- Flyway database migration -->
         <dependency>
             <groupId>org.flywaydb</groupId>
             <artifactId>flyway-core</artifactId>
+            <scope>test</scope>
         </dependency>
 
-        <!-- PostgreSQL JDBC driver (production) -->
         <dependency>
             <groupId>org.postgresql</groupId>
             <artifactId>postgresql</artifactId>
-            <scope>runtime</scope>
+            <scope>test</scope>
         </dependency>
 
         <!-- Caffeine for L1 cache -->

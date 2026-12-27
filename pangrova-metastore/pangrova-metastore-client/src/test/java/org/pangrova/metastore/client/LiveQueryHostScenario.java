@@ -36,7 +36,7 @@ record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String j
 
     record Witness<T>(CoordinatorProcessFence member, ByteString certificate, long enrollmentRevision, T journal) {}
 
-    record Publication<T>(CoordinatorProcessIdentity identity, Read<T> read, History history) {
+    record Publication<T>(CoordinatorProcessIdentity identity, Read<T> read, History<T> history) {
         /** Reopen all three mTLS channels for each observation. No proof survives the restart. */
         Witness<T> observe(Deployment deployment, MetaRoute registry, MetaRoute source, MetaRoute execution,
                 Instant deadline) throws Exception {
@@ -58,8 +58,8 @@ record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String j
     }
 
     @FunctionalInterface
-    interface History {
-        void verify(Deployment deployment) throws Exception;
+    interface History<T> {
+        void verify(Deployment deployment, T journal) throws Exception;
     }
 
     @FunctionalInterface

@@ -98,6 +98,20 @@ public final class VersionedTestBucket implements AutoCloseable {
         }).toList();
     }
 
+    /** Only the private fixture can remove one of its own verified immutable versions. */
+    public void removeExact(ExactObjectRevision revision) {
+        assertThat(server.isRunning()).isTrue();
+        assertEquals("http://" + server.getHost() + ":" + server.getMappedPort(9000), location.profile().endpoint());
+        assertEquals(bucket, location.profile().bucket());
+        assertEquals(StorageType.S3, revision.provider());
+        assertEquals(location.revisionScopeSha256(), revision.scopeSha256());
+        assertThat(revision.objectKey()).startsWith(location.baseKey() + "/");
+        assertThat(versions()).containsOnlyOnce(revision);
+        var removed = client.deleteObject(request -> request.bucket(bucket).key(revision.objectKey())
+                .versionId(revision.versionId()));
+        assertEquals(revision.versionId(), removed.versionId());
+    }
+
     public byte[] readExact(ExactObjectRevision revision, Duration timeout) {
         assertEquals(StorageType.S3, revision.provider());
         assertEquals(location.revisionScopeSha256(), revision.scopeSha256());

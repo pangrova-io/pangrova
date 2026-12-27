@@ -13,7 +13,7 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/pangrova-query-host.XXXXXXXX")"
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir "$tmp/classes" "$tmp/data"
 "$JAVA_HOME/bin/javac" -encoding UTF-8 -proc:none --release 17 -cp "$cp" \
-    -d "$tmp/classes" "$here/LiveQueryHostQualification.java"
+    -d "$tmp/classes" "$here/LiveQueryHostQualification.java" "$here/LiveHistoryProcess.java"
 export PANGROVA_REQUIRE_META_INTEROP=1
 "$JAVA_HOME/bin/java" --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED \
     -Djava.io.tmpdir="$tmp" -Dpangrova.meta.server.bin="$META_SERVER_BIN" \

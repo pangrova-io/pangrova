@@ -25,6 +25,9 @@ import org.pangrova.common.client.query.SubmitQueryRequest;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.enums.ResultDisposition;
+import org.pangrova.query.api.error.QueryFailure;
+import org.pangrova.query.api.journal.QueryTerminalOutcome;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
@@ -767,6 +770,37 @@ final class MetaSqlSessionEndToEndTlsTest {
             assertThat(anchor.expiresAt()).isAfter(frozen.expiresAt());
             assertThat(lifecycle.reserveCoordinatorStatement(state)).isTrue();
             assertThat(fixture.work.reserved.getAbsoluteDeadline()).isEqualTo(at(frozen.expiresAt()));
+        }
+    }
+
+    @Test
+    void largeFailureStillPublishesUnderTheSelectedProviderLimit() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)))) {
+            var lifecycle = fixture.lifecycle(new InMemoryQueryStateJournal());
+            String queryId = UUID.randomUUID().toString();
+            String sql = "SELECT 1";
+            var request = ordinaryRequest(fixture, sql);
+            var proof = proof(issuer, fixture.authentication, queryId, request.requestFingerprint());
+            var prepared = lifecycle.prepareOrdinary(ordinarySession(queryId, proof), request, Optional.of(proof), false);
+            var state = new QueryStateMachine();
+            state.bindSql(org.pangrova.parser.syntax.SqlDiagnostics.forReporting(sql));
+            var anchor = fixture.registerAnchor(queryId);
+            state.bindJournalGrant(anchor);
+            assertThat(prepared.accept(state, anchor, QueryAcceptance.DEFAULT_RETENTION_MS,
+                    Optional.of(fixture.tenant(proof.identity()))).newExecution()).isTrue();
+            var branch = new org.pangrova.query.api.session.BranchSelection("sales.table", "界".repeat(25_000));
+            assertThatThrownBy(() -> state.selectBranch(branch)).isInstanceOf(IllegalArgumentException.class);
+            assertThat(state.branchSelection()).isNull();
+            var error = new QueryFailure("EXECUTION_FAILED", "USER_ERROR", "界".repeat(25_000));
+            assertThat(state.tryTransitionToFailed(error)).isTrue();
+            var context = new QueryTerminalCleanup.Context(queryId, state, "failure");
+            lifecycle.terminal(context);
+            lifecycle.terminal(context);
+            var initial = fixture.state.journal(queryId);
+            assertCommittedInOrder(initial.terminal, initial.committedRevision);
+            assertThat(fixture.state.terminalCommits).hasValue(1);
+            assertThat(state.getError()).contains(error);
+            assertThat(lifecycle.lookupForPrincipal(queryId, PRINCIPAL, TENANT)).contains(QueryState.FAILED);
         }
     }
 
@@ -2931,8 +2965,11 @@ final class MetaSqlSessionEndToEndTlsTest {
                     QueryJournalIntentCodec.TerminalState.values()[terminalState - 1], eventId, timestamp,
                     accepted.draft().acceptanceSha());
             var location = state.location;
+            var error = terminalState == QueryJournalIntentCodec.TerminalState.FAILED.tag()
+                    ? new QueryFailure("EXECUTION_FAILED", "USER_ERROR", "[diagnostic omitted]") : null;
             var target = QueryJournalIntentCodec.providerTarget(location.baseKey(), location.revisionScopeSha256(),
-                    location.profile().type(), queryId, eventId, fields.canonicalBytes());
+                    location.profile().type(), queryId, eventId, MetaQueryReceiptFrame.terminal(fields,
+                            new QueryTerminalOutcome(ResultDisposition.NONE, error, null)));
             Instant deadline = Instant.ofEpochSecond(request.getAbsoluteDeadline().getEpochSecond(),
                     request.getAbsoluteDeadline().getNano());
             var expected = fields.reserve(target, deadline);
