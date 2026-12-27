@@ -33,12 +33,13 @@ final class WorkerMetaMembership implements WorkerMembership {
     private final WorkerExecutionAuthorityClient executionAuthority;
     private boolean closed;
 
-    WorkerMetaMembership(MetaDeploymentSettings settings, ProcessIncarnationStore process) {
-        Objects.requireNonNull(settings, "settings");
+    WorkerMetaMembership(MetaDeploymentSettings.WorkerIdentity selected, ProcessIncarnationStore process) {
+        Objects.requireNonNull(selected, "selected");
         Objects.requireNonNull(process, "process");
-        this.deployment = new MetaClientDeployment(settings);
+        this.deployment = new MetaClientDeployment(selected.deployment());
         ScheduledExecutorService created = null;
         try {
+            deployment.client().requireLocalLeafSha256(selected.leafSha256());
             created = ManagedExecutorFactory.newSingleThreadScheduledExecutor("worker-meta-membership");
             this.scheduler = created;
             this.membership = new WorkerMetaMembershipDeployment(deployment.client(), deployment.route(),

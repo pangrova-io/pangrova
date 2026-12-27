@@ -40,6 +40,13 @@ public final class MetaClient implements AutoCloseable {
         registryClient = new RegistryClient(selected.channel());
     }
 
+    /** Require the leaf selected for this channel to match the enrolled process. */
+    public void requireLocalLeafSha256(String expectedHex) {
+        if (!java.util.HexFormat.of().formatHex(selected.localLeafSha256().toByteArray()).equals(expectedHex)) {
+            throw new IllegalStateException("Meta channel identity differs from the enrolled process");
+        }
+    }
+
     /** Raw shared channel for internal collaborators and same-channel transport tests. */
     Channel channel() { return selected.channel(); }
 

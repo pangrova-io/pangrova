@@ -3,6 +3,8 @@ package org.pangrova.server.bootstrap;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.config.MetaDeploymentSettings;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -10,6 +12,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardWatchEventKinds;
 import java.nio.file.attribute.PosixFilePermission;
+import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.time.Duration;
 import java.util.UUID;
@@ -17,6 +20,7 @@ import java.util.concurrent.TimeUnit;
 
 /** Explicit deployment synchronization only; the first authenticated Meta RPC remains authoritative. */
 public final class MetaEnrollmentReadiness {
+    private static final Logger LOG = LoggerFactory.getLogger(MetaEnrollmentReadiness.class);
     private static final LinkOption NOFOLLOW = LinkOption.NOFOLLOW_LINKS;
     private static final Duration MAX_WAIT = Duration.ofMinutes(10);
 
@@ -24,7 +28,8 @@ public final class MetaEnrollmentReadiness {
 
     /** Wait for the operator's exact newly published process and configured original TLS leaf. */
     public static void await(Path directory, ProcessIncarnationStore.Identity process,
-            MetaDeploymentSettings settings, Duration timeout) throws Exception {
+            MetaDeploymentSettings settings, Duration timeout) throws IOException, CertificateException,
+            InterruptedException {
         String digest;
         try (var input = Files.newInputStream(settings.certificateChain())) {
             var leaf = CertificateFactory.getInstance("X.509").generateCertificate(input);
@@ -33,7 +38,8 @@ public final class MetaEnrollmentReadiness {
         await(directory, process, digest, timeout);
     }
 
-    static void await(Path directory, ProcessIncarnationStore.Identity process,
+    /** Await a marker for the exact leaf selected before startup, without reopening a mutable certificate path. */
+    public static void await(Path directory, ProcessIncarnationStore.Identity process,
             String digest, Duration timeout) throws IOException, InterruptedException {
         if (timeout.isZero() || timeout.isNegative() || timeout.compareTo(MAX_WAIT) > 0
                 || !digest.matches("[0-9a-f]{64}")) {
@@ -52,6 +58,8 @@ public final class MetaEnrollmentReadiness {
         long nanos = timeout.toNanos();
         try (var watcher = directory.getFileSystem().newWatchService()) {
             directory.register(watcher, StandardWatchEventKinds.ENTRY_CREATE);
+            LOG.info("event=meta_enrollment_wait admissionDomainId={} incarnationId={} leafSha256={}",
+                    process.ownershipDomainId(), process.incarnationId(), digest);
             while (true) {
                 if (System.nanoTime() - start >= nanos) break;
                 if (Files.exists(marker, NOFOLLOW)) {

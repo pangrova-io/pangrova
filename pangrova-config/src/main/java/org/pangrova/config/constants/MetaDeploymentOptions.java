@@ -27,6 +27,12 @@ public final class MetaDeploymentOptions {
             "Original enrolled service PEM leaf and certificate chain");
     public static final ConfigOption<String> PRIVATE_KEY = required("meta.client.private-key",
             "Original enrolled service PEM private key file");
+    public static final ConfigOption<String> WORKER_CERTIFICATE_CHAIN = required(
+            "meta.client.worker.certificate-chain", "Enrolled Worker PEM leaf and certificate chain");
+    public static final ConfigOption<String> WORKER_PRIVATE_KEY = required(
+            "meta.client.worker.private-key", "Enrolled Worker PEM private key file");
+    public static final ConfigOption<String> WORKER_ENROLLMENT_READY_DIRECTORY = required(
+            "meta.client.worker.enrollment-ready-directory", "Protected Worker enrollment synchronization directory");
     public static final ConfigOption<String> PEER_CERTIFICATE_SHA256 = required("meta.client.peer-certificate-sha256",
             "Exact operator-selected Meta endpoint leaf SHA-256 in lowercase hexadecimal");
     public static final ConfigOption<String> AUTHENTICATION_ISSUER_CERTIFICATE_CHAIN = required(

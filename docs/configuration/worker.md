@@ -219,18 +219,68 @@ Worker-wide limit; it cannot borrow ordinary stage or Shuffle capacity.
 | `worker.port` | int | `8081` | Listen port for the worker HTTP server |
 | `worker.advertised-host` | string | — | Hostname advertised to the coordinator for control and result fetching. Set explicitly when auto-detection fails (e.g. behind NAT) |
 | `worker.id` | string | `"worker-1"` | Unique identifier for this worker instance |
-| `worker.coordinator-url` | string | — | URL of the coordinator to register with. Required for registration |
+| `worker.coordinator-url` | string | — | Coordinator endpoint for status reports and result delivery. Also used for HTTP registration when Meta is absent |
 | `worker.heartbeat-interval` | duration | `"10s"` | Interval between heartbeat reports to the coordinator. Must be smaller than `coordinator.worker.heartbeat-timeout` |
 
 ## Meta hard membership
 
-When `meta.client.*` is configured, `PangrovaWorkerMain` installs the hard
-Meta membership authority: Register, MarkReady, Renew, BeginDrain and
-Unregister use the one typed mTLS `WorkerRegistryService` channel described in
+The standalone Worker process, the configuration-based `EmbeddedWorker`
+entry point and the combined Coordinator and Worker process all select Meta
+membership when the configuration contains any `meta.client.*` key. Supply
+the full route and TLS settings below. Incomplete settings fail startup.
+Omit the entire `meta.client.*` section to keep HTTP registration.
+To embed a Meta Worker, call `EmbeddedWorker.start(PangrovaConfiguration, int)`.
+The overload that takes a prebuilt `WorkerBootstrapConfig` has no Meta settings.
+
+Enroll the Worker separately and set `meta.client.worker.certificate-chain`
+and `meta.client.worker.private-key` in every topology. Move any existing
+Worker credentials from the unqualified certificate and key settings to
+these two keys. In a combined configuration, keep the Coordinator credentials
+at `meta.client.certificate-chain` and `meta.client.private-key` and supply
+the [Coordinator's required SQL roles and journal storage](coordinator.md#meta-mode).
+The Worker shares the endpoint, CA, server pin and initial route with the Coordinator.
+It requires a distinct leaf key pair from the Coordinator, AuthenticationIssuer
+and QueryJournalProvider. Copying a certificate to another path still fails
+the public key check.
+
+### Synchronize each Worker start
+
+1. Provision a fresh Worker leaf certificate and key pair. Preserve
+   `worker.admission.state-directory` across restarts. Set
+   `meta.client.worker.enrollment-ready-directory` to an existing local
+   directory using its canonical path. The directory and marker must deny
+   writes from the group and other users.
+2. Start the Worker. It locks the admission directory and durably publishes
+   a fresh incarnation. Read `admissionDomainId` and `incarnationId` from
+   the `meta_enrollment_wait` log event. Confirm that `leafSha256` matches
+   the intended Worker certificate before enrolling this process.
+3. Have the root administrator enroll this leaf for the exact `worker.id`,
+   admission domain UUID and incarnation UUID with the Worker role, current
+   registry authority epoch and only the `system/worker-registry/v1` scope.
+   An earlier process's leaf or enrollment cannot be reused.
+4. After confirming the current enrollment, create an empty regular file
+   named `<admission-domain-uuid>.<incarnation-uuid>.<leaf-sha256>.ready` in
+   the readiness directory with the same owner as the directory. Use the
+   lowercase hexadecimal SHA-256 of the DER-encoded Worker leaf certificate.
+
+The Worker waits up to ten minutes before its first authenticated root
+route request. A stale marker cannot release the new process. An invalid
+marker for the current process, a timeout or an interruption stops startup.
+The marker only signals readiness. MetaServer still authorizes each operation.
+If the channel's actual certificate differs from the selected leaf, the Worker
+closes the channel before sending any request. Restart with a fresh enrollment
+to rotate the certificate. A shutdown during the wait cancels startup, releases
+the process lock and closes an already running Standalone Coordinator.
+
+### Registration and task admission
+
+Register, MarkReady, Renew, BeginDrain and Unregister use the typed mTLS
+`WorkerRegistryService` channel described in
 [Rust MetaServer on bare metal](../deployment/meta-server-bare-metal.md).
-HTTP registration and the legacy HTTP Worker heartbeat sender are not started
-in this mode. The Worker still requires `worker.coordinator-url` and
+The Worker still uses `worker.coordinator-url` and
 `worker.internal-auth-secret` for task status reporting and result delivery.
+The shared secret must contain at least 32 UTF-8 bytes in Meta mode.
+An embedded Worker can derive the URL from the local Coordinator port.
 
 The Worker selects the exact `system/worker-registry/v1` route from the
 configured root on startup and derives its Meta identity from the durable local
@@ -241,8 +291,8 @@ channel and supplies that fence as the `ReplaceWorker` predecessor. Known
 absence permits an initial registration; an unauthorized, unavailable, malformed,
 fenced or non-local predecessor fails startup closed. Drain fences local task
 admission, keeps the hard lease alive while physical tasks drain, then
-unregisters the exact incarnation. Missing, partial or malformed `meta.client.*`
-values fail startup; there is no plaintext or HTTP fallback.
+unregisters the exact incarnation. If enrollment or TLS verification fails,
+the Worker fails startup without attempting HTTP registration.
 
 Meta mode does not start the legacy HTTP heartbeat sender. In its place,
 `WorkerHeartbeatBootstrap` schedules one bounded soft telemetry sender at
@@ -291,8 +341,9 @@ absent in Meta mode, and the legacy handshake remains in use when Meta is not se
 | `meta.client.directory-revision` | decimal | — | Exact nonzero route directory revision |
 | `meta.client.authority-epoch` | decimal | — | Exact nonzero scope authority epoch |
 | `meta.client.root-ca` | path | — | Operator PEM CA |
-| `meta.client.certificate-chain` | path | — | Enrolled service PEM leaf and chain |
-| `meta.client.private-key` | path | — | Enrolled service PEM private key |
+| `meta.client.worker.certificate-chain` | path | — | Enrolled Worker PEM leaf and certificate chain |
+| `meta.client.worker.private-key` | path | — | Dedicated Worker PEM private key |
+| `meta.client.worker.enrollment-ready-directory` | path | — | Protected local directory for exact process enrollment signals |
 | `meta.client.peer-certificate-sha256` | hex | — | Pinned Meta server leaf SHA-256 |
 
 ## worker.transport

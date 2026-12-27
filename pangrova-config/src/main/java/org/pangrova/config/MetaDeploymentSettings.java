@@ -2,10 +2,19 @@ package org.pangrova.config;
 
 import org.pangrova.config.constants.MetaDeploymentOptions;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.PublicKey;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateException;
+import java.security.cert.CertificateFactory;
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.Optional;
 
 /** Neutral explicit initial route and credential material; only the actual Meta service grants authority. */
 public record MetaDeploymentSettings(String host, int port, byte[] clusterIncarnation, byte[] groupId, byte[] scopeId,
@@ -13,6 +22,7 @@ public record MetaDeploymentSettings(String host, int port, byte[] clusterIncarn
         Path privateKey, String peerCertificateSha256) {
     private static final int MAX_PORT = 65_535;
     private static final int MAX_IDENTIFIER_BYTES = 128;
+    private static final int MAX_CHAIN_BYTES = 256 * 1024;
 
     public MetaDeploymentSettings {
         Objects.requireNonNull(host);
@@ -37,8 +47,39 @@ public record MetaDeploymentSettings(String host, int port, byte[] clusterIncarn
 
     /** Missing or malformed settings fail startup; no default endpoint, credentials or route. */
     public static MetaDeploymentSettings from(PangrovaConfiguration config) {
-        return new MetaDeploymentSettings(config.getString(MetaDeploymentOptions.HOST),
-                config.getInt(MetaDeploymentOptions.PORT),
+        return from(config, MetaDeploymentOptions.CERTIFICATE_CHAIN, MetaDeploymentOptions.PRIVATE_KEY);
+    }
+
+    /** Identity captured at role selection and required for both the enrollment signal and the mTLS channel. */
+    public record WorkerIdentity(MetaDeploymentSettings deployment, String leafSha256) {}
+
+    /** Selects the dedicated Worker identity whenever the host config contains any Meta client setting. */
+    public static Optional<WorkerIdentity> selectWorker(PangrovaConfiguration config) {
+        if (config.toMap().keySet().stream().noneMatch(key -> key.startsWith("meta.client."))) {
+            return Optional.empty();
+        }
+        var worker = from(config, MetaDeploymentOptions.WORKER_CERTIFICATE_CHAIN,
+                MetaDeploymentOptions.WORKER_PRIVATE_KEY);
+        Certificate leaf = readLeaf(worker.certificateChain(), MetaDeploymentOptions.WORKER_CERTIFICATE_CHAIN);
+        PublicKey workerKey = leaf.getPublicKey();
+        worker.requireSeparateRole(config, workerKey, MetaDeploymentOptions.CERTIFICATE_CHAIN,
+                MetaDeploymentOptions.PRIVATE_KEY);
+        worker.requireSeparateRole(config, workerKey, MetaDeploymentOptions.AUTHENTICATION_ISSUER_CERTIFICATE_CHAIN,
+                MetaDeploymentOptions.AUTHENTICATION_ISSUER_PRIVATE_KEY);
+        worker.requireSeparateRole(config, workerKey, MetaDeploymentOptions.QUERY_JOURNAL_PROVIDER_CERTIFICATE_CHAIN,
+                MetaDeploymentOptions.QUERY_JOURNAL_PROVIDER_PRIVATE_KEY);
+        try {
+            var digest = MessageDigest.getInstance("SHA-256").digest(leaf.getEncoded());
+            return Optional.of(new WorkerIdentity(worker, HexFormat.of().formatHex(digest)));
+        } catch (CertificateException | NoSuchAlgorithmException failure) {
+            throw new IllegalStateException("Cannot bind Worker Meta certificate identity", failure);
+        }
+    }
+
+    private static MetaDeploymentSettings from(PangrovaConfiguration config,
+            ConfigOption<String> certificate, ConfigOption<String> key) {
+        return new MetaDeploymentSettings(required(config, MetaDeploymentOptions.HOST),
+                required(config, MetaDeploymentOptions.PORT),
                 decode(config.getString(MetaDeploymentOptions.CLUSTER)),
                 decode(config.getString(MetaDeploymentOptions.GROUP)),
                 decode(config.getString(MetaDeploymentOptions.SCOPE)),
@@ -46,9 +87,46 @@ public record MetaDeploymentSettings(String host, int port, byte[] clusterIncarn
                 epoch(config.getString(MetaDeploymentOptions.DIRECTORY_REVISION)),
                 epoch(config.getString(MetaDeploymentOptions.AUTHORITY_EPOCH)),
                 path(config, MetaDeploymentOptions.ROOT_CA),
-                path(config, MetaDeploymentOptions.CERTIFICATE_CHAIN),
-                path(config, MetaDeploymentOptions.PRIVATE_KEY),
+                path(config, certificate),
+                path(config, key),
                 config.getString(MetaDeploymentOptions.PEER_CERTIFICATE_SHA256));
+    }
+
+    private static <T> T required(PangrovaConfiguration config, ConfigOption<T> option) {
+        return config.getOptional(option).orElseThrow(
+                () -> new IllegalArgumentException("Missing explicit Meta setting: " + option.key()));
+    }
+
+    private void requireSeparateRole(PangrovaConfiguration config, PublicKey workerKey,
+            ConfigOption<String> certificate, ConfigOption<String> key) {
+        if (config.getOptional(certificate).isEmpty() && config.getOptional(key).isEmpty()) {
+            return;
+        }
+        Path otherChain = material(path(config, certificate));
+        Path otherKey = material(path(config, key));
+        if (workerKey.equals(readLeaf(otherChain, certificate).getPublicKey())) {
+            throw new IllegalArgumentException("Worker Meta public key is shared with " + certificate.key());
+        }
+        try {
+            if (Files.isSameFile(privateKey, otherKey)) {
+                throw new IllegalArgumentException("Worker Meta private key is shared with " + key.key());
+            }
+        } catch (IOException failure) {
+            throw new IllegalArgumentException("Cannot verify Worker Meta key separation for " + key.key(), failure);
+        }
+    }
+
+    private static Certificate readLeaf(Path chain, ConfigOption<String> option) {
+        try (var input = Files.newInputStream(chain)) {
+            byte[] bytes = input.readNBytes(MAX_CHAIN_BYTES + 1);
+            if (bytes.length == 0 || bytes.length > MAX_CHAIN_BYTES) {
+                throw new IllegalArgumentException("Invalid Meta certificate chain size for " + option.key());
+            }
+            return CertificateFactory.getInstance("X.509").generateCertificate(
+                    new ByteArrayInputStream(bytes));
+        } catch (IOException | CertificateException failure) {
+            throw new IllegalArgumentException("Invalid Meta certificate chain for " + option.key(), failure);
+        }
     }
 
     private static Path path(PangrovaConfiguration config, ConfigOption<String> option) {
