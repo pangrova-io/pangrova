@@ -2,6 +2,7 @@ use super::*;
 
 mod ack_abandon;
 mod quorum;
+mod snapshot;
 
 fn snapshot_artifact_path(dir: &Path, storage_name: &str, manifest_sha: &[u8; 32]) -> PathBuf {
     dir.join(storage_name)

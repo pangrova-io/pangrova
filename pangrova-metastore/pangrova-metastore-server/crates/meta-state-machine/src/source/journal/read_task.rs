@@ -1,0 +1,292 @@
+//! Table-free reads reuse an open query admission, never an INSERT or local work grant.
+//! The transport verifies the Coordinator signature over the complete task and approval.
+//! A Worker independently checks its exact request before executing the allowed plan.
+use super::*;
+use meta_protocol::{
+    command::InstantValue,
+    source::{
+        task::{decode_canonical_attempt, TaskFrameRole},
+        transport::SourceTransportActor,
+    },
+    task::window::execution_roots_range,
+    worker::{WorkerIdentity, WorkerLifecycle},
+};
+
+/// Additional signed fields. The same signature must cover every field of
+/// WorkerExecutionProofIntent and the table-free purpose, including all three digests.
+#[derive(Clone, Debug)]
+pub struct ReadTaskApproval {
+    pub tenant: String,
+    pub principal: String,
+    pub acceptance_sha256: [u8; 32],
+    pub coordinator_certificate_sha256: [u8; 32],
+    pub coordinator_enrollment_revision: u64,
+    pub worker_id: String,
+    pub expires_at: InstantValue,
+}
+
+impl ReadTaskApproval {
+    fn matches(
+        &self,
+        intent: &WorkerExecutionProofIntent,
+        accepted: &journal::QueryJournalAcceptance,
+    ) -> bool {
+        let owner = &accepted.original_owner;
+        accepted.terminal.is_none()
+            && accepted.assignment_statement_sha256.is_none()
+            && accepted.accepted.acceptance_sha256 == self.acceptance_sha256
+            && accepted.subject.tenant == self.tenant
+            && accepted.subject.principal == self.principal
+            && owner.execution_id == intent.execution
+            && owner.owner_id == intent.owner_id
+            && owner.owner_incarnation == intent.owner_incarnation
+            && owner.fence == intent.fencing_token
+            && owner.coordinator_certificate_sha256 == self.coordinator_certificate_sha256
+            && owner.coordinator_enrollment_revision == self.coordinator_enrollment_revision
+    }
+}
+
+fn attempt_matches(intent: &WorkerExecutionProofIntent, identity: &WorkerIdentity) -> bool {
+    let Ok(attempt) =
+        decode_canonical_attempt(&intent.canonical_attempt_body, &intent.attempt_sha256)
+    else {
+        return false;
+    };
+    let (Some(worker), Some(owner)) = (attempt.worker_execution_identity, attempt.execution_owner)
+    else {
+        return false;
+    };
+    attempt.query_or_job_id == intent.execution
+        && attempt.task_id == intent.task_id
+        && attempt.control_epoch == intent.original_control_epoch
+        && attempt.stage_id >= 0
+        && attempt.partition_id >= 0
+        && attempt.plan_epoch != 0
+        && attempt.fencing_token != 0
+        && owner.owner_id == intent.owner_id
+        && owner.owner_incarnation == intent.owner_incarnation
+        && owner.fencing_token == intent.fencing_token as u64
+        && worker.admission_domain_id == identity.admission_domain_id
+        && worker.incarnation_id == identity.incarnation_id
+}
+
+fn ready_worker(
+    selected: &mut Selected<'_, '_>,
+    transport: &SourceTransportActor,
+    source: &MetaScopeRoute,
+    intent: &WorkerExecutionProofIntent,
+    worker_id: &str,
+    now: InstantValue,
+) -> io::Result<Option<WorkerMember>> {
+    let cert = transport.certificate_sha256;
+    if !selected.require_transport_subject(
+        &RootActorRole::Worker,
+        cert,
+        None,
+        transport,
+        source,
+        selected.applied,
+    )? {
+        return Ok(None);
+    }
+    let Some(raw) =
+        selected.get(directory::actor_enrollment_key(selected.generation, cert).map_err(err)?)?
+    else {
+        return Ok(None);
+    };
+    let (revision, actor) = RootActorEnrollment::decode(&raw).map_err(err)?;
+    prior(revision, selected.previous)?;
+    let identity = actor.worker_identity().map_err(err)?;
+    if revision != transport.enrollment_revision
+        || identity.worker_id != worker_id
+        || !attempt_matches(intent, &identity)
+    {
+        return Ok(None);
+    }
+    let Some(member) = selected.registered_worker(&identity, now)? else {
+        return Ok(None);
+    };
+    if member.fence.identity != identity
+        || member.registration.identity != identity
+        || member.qualified_worker_pool_id != actor.qualified_worker_pool_id
+        || revision > member.registration_revision
+        || member.lifecycle != WorkerLifecycle::Ready
+        || member.expires_at <= now
+    {
+        return Ok(None);
+    }
+    Ok(Some(member))
+}
+
+/// Deny competing work even when only its reservation exists. A window is
+/// detected by a single bounded lookup, without loading a plan or its slots.
+fn no_other_work(
+    selected: &mut Selected<'_, '_>,
+    anchor: &AnchorState,
+    intent: &WorkerExecutionProofIntent,
+) -> io::Result<bool> {
+    let g = selected.generation;
+    let query = &intent.execution;
+    if anchor.retired
+        || anchor.recovery_drain_state != 0
+        || anchor.coordinator_work.is_some()
+        || anchor.quality_parent.is_some()
+        || selected.subject(query.as_bytes())?.is_some()
+        || selected
+            .get(published::original_journal_key(g, query).map_err(err)?)?
+            .is_some()
+        || selected
+            .get(published::original_task_plan_key(g, query).map_err(err)?)?
+            .is_some()
+        || selected
+            .get(published::original_task_key(g, query, &intent.task_id).map_err(err)?)?
+            .is_some()
+        || selected
+            .get(
+                published::original_task_frame_key(g, query, &TaskFrameRole::Logical)
+                    .map_err(err)?,
+            )?
+            .is_some()
+        || !selected.has_record_capacity()
+    {
+        return Ok(false);
+    }
+    let remaining = selected.max_bytes.saturating_sub(selected.bytes);
+    if remaining == 0 {
+        return Ok(false);
+    }
+    let (lo, hi) = execution_roots_range(g, query).map_err(err)?;
+    let page = selected
+        .view
+        .state_cursor(StateFamily::State, ScanStart::Inclusive(&lo), Some(&hi))
+        .map_err(err)?
+        .next_page(1, remaining)
+        .map_err(err)?;
+    Ok(page.records.is_empty() && !page.has_more)
+}
+
+/// Check an already authenticated table-free approval against one applied view.
+/// This is never a fallback when a write selection or its signature failed.
+pub fn read_accepted_task_authority(
+    view: &ReadView<'_>,
+    g: u64,
+    applied: PersistedLogId,
+    source_route: &MetaScopeRoute,
+    execution_route: &MetaScopeRoute,
+    intent: &WorkerExecutionProofIntent,
+    approval: &ReadTaskApproval,
+    transport: &SourceTransportActor,
+    now: InstantValue,
+    membership: PersistedStoredMembership,
+    limits: crate::ApplyLimits,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<SelectedWorkerExecutionProof>> {
+    if !intent.validate()
+        || state::execution_owner_scope(&intent.execution).ok() != Some(EXECUTION_OWNER_SCOPE)
+        || approval.expires_at.validate().is_err()
+        || approval.expires_at <= now
+        || execution_route.authority_epoch != intent.original_control_epoch
+    {
+        return Ok(None);
+    }
+    let mut selected = selected_for_read(view, g, applied, membership, limits);
+    let Some((source, _)) = selected.active_route(SECURITY_SOURCE_PUBLICATION_SCOPE)? else {
+        return Ok(None);
+    };
+    let Some((execution, _)) = selected.active_route(EXECUTION_OWNER_SCOPE)? else {
+        return Ok(None);
+    };
+    if source != *source_route
+        || execution != *execution_route
+        || !current_scope_clock(&mut selected, EXECUTION_OWNER_SCOPE, now)?
+    {
+        return Ok(None);
+    }
+    let Some(floor) = selected_floor_deadline(&mut selected, &execution, now, applied)? else {
+        return Ok(None);
+    };
+    let Some(worker) = ready_worker(
+        &mut selected,
+        transport,
+        &source,
+        intent,
+        &approval.worker_id,
+        now,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some((policy, _)) = selected_journal_policy(&mut selected, provider)? else {
+        return Ok(None);
+    };
+    let max = policy.policy.maximum_event_bytes;
+    let Some((revision, record)) = selected_record(&mut selected, &intent.execution, max)? else {
+        return Ok(None);
+    };
+    let Some(accepted) = record.active_accepted() else {
+        return Ok(None);
+    };
+    if !approval.matches(intent, accepted) {
+        return Ok(None);
+    }
+    let expected = QueryJournalIdempotency::for_record(&record, max).map_err(err)?;
+    let index = selected_index(
+        &mut selected,
+        &expected.principal,
+        expected.idempotency_key_sha256,
+    )?;
+    if selected.exhausted {
+        return Ok(None);
+    }
+    if index != Some((revision, expected)) {
+        return Err(err("table-free task journal primary/index mismatch"));
+    }
+    let Some(owner) = selected.ddl_owner_purpose(
+        &accepted.original_owner,
+        &execution,
+        now,
+        CoordinatorPurpose::ExistingExecutionRead,
+    )?
+    else {
+        return Ok(None);
+    };
+    if owner.anchor.query_tenant.as_deref() != Some(&accepted.subject.tenant)
+        || !no_other_work(&mut selected, &owner.anchor, intent)?
+    {
+        return Ok(None);
+    }
+    let Some(admission) = current_admission(
+        &mut selected,
+        &execution,
+        &intent.execution,
+        &accepted.subject,
+        now,
+        provider,
+    )?
+    else {
+        return Ok(None);
+    };
+    let expires_at = owner_expiry(&owner, Some(&admission))
+        .min(worker.expires_at)
+        .min(approval.expires_at)
+        .min(floor);
+    if selected.exhausted
+        || expires_at <= now
+        || admission.origin != meta_protocol::source::query::QueryOrigin::Ordinary
+        || record.require_original_admission(&admission).is_err()
+    {
+        return Ok(None);
+    }
+    Ok(Some(SelectedWorkerExecutionProof {
+        expires_at,
+        // There is no separate task mutation. This is the original committed acceptance revision.
+        task_revision: revision,
+        worker_enrollment_revision: transport.enrollment_revision,
+        worker_registration_revision: worker.registration_revision,
+        execution_route: execution,
+        worker_fence: worker.fence,
+    }))
+}
+
+#[cfg(test)]
+mod tests;

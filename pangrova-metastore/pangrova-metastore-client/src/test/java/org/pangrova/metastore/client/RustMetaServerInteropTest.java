@@ -281,16 +281,11 @@ final class RustMetaServerInteropTest {
                         assertEquals(revokedReceipt.appliedRevision(),
                                 ((RootRecoveryAuthorityClient.ActorReceipt) revokeReplay).appliedRevision());
 
-                        // 3. QueryJournalService is live on the Rust listener (returns PERMISSION_DENIED, never UNIMPLEMENTED)
+                        // 3. A fresh root has no released execution scope. The live service returns a
+                        // typed availability result before it can evaluate the provider role.
                         MetaRoute execRoute = new MetaRoute(CLUSTER, GROUP,
                                 "system/execution-owner/v1".getBytes(StandardCharsets.UTF_8), 1, genesisRev, 1);
-                        var journal = adminClient.queryJournalAuthority(execRoute);
-                        Instant jDeadline = Instant.now().plusSeconds(5).truncatedTo(ChronoUnit.MICROS);
-                        StatusRuntimeException deniedJournal = assertThrows(StatusRuntimeException.class,
-                                () -> journal.currentProviderActor(jDeadline,
-                                        MetaCallDeadline.start(jDeadline, Duration.ofSeconds(10))));
-                        assertEquals(Status.Code.PERMISSION_DENIED, deniedJournal.getStatus().getCode(),
-                                "QueryJournalService must be mounted on live Rust meta-server");
+                        LiveJournalQualification.requireUnreleased(adminClient, execRoute);
                     }
 
                     // 4. Unauthorized Java client (valid CA, unenrolled leaf) fails closed with UNAVAILABLE/PERMISSION_DENIED

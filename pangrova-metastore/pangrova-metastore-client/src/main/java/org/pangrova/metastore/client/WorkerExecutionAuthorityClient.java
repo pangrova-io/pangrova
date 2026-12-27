@@ -1,6 +1,7 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 
 import io.grpc.CallOptions;
 import io.grpc.Channel;
@@ -96,6 +97,16 @@ public final class WorkerExecutionAuthorityClient {
      * fence.
      */
     public SelectedTask read(TaskAdmissionSealRequest seal, WorkerLease localLease, Duration cap) {
+        return read(seal, localLease, cap, ByteString.EMPTY);
+    }
+
+    /** Bind the exact detached approval to the Worker read and verify its digest in the response. */
+    public SelectedTask read(TaskAdmissionSealRequest seal, WorkerLease localLease, Duration cap,
+            ByteString approval) {
+        if (approval.size() > SubmitTaskRequest.MAX_TABLE_FREE_APPROVAL_BYTES) throw denied();
+        approval = MetaWireCodec.snapshot(approval);
+        var approvalDigest = approval.isEmpty() ? ByteString.EMPTY
+                : ByteString.copyFrom(Sha256Digests.sha256().digest(approval.toByteArray()));
         if (!localLease.hasFence() || !localLease.hasRegistrationRevision()
                 || localLease.getLifecycle() != org.pangrova.protocol.meta.v1.WorkerLifecycle.WORKER_READY
                 || !localLease.hasCommittedExpiresAt()) {
@@ -149,6 +160,7 @@ public final class WorkerExecutionAuthorityClient {
                         .setCanonicalAttemptBody(attempt.toByteString())
                         .setOriginalRequestSha256(requestSha)
                         .setAdmissionSealSha256(sealSha)
+                        .setTableFreeApproval(approval)
                         .setOriginalControlEpoch(attempt.getControlEpoch())
                         .setStatusDeadline(
                                 MetaWireCodec.encodeInstant(statusDeadline))
@@ -203,6 +215,7 @@ public final class WorkerExecutionAuthorityClient {
                 || !v.getAttemptSha256().equals(attemptSha)
                 || !v.getOriginalRequestSha256().equals(requestSha)
                 || !v.getAdmissionSealSha256().equals(sealSha)
+                || !v.getTableFreeApprovalSha256().equals(approvalDigest)
                 || !v.hasOriginalControlEpoch()
                 || v.getOriginalControlEpoch() != attempt.getControlEpoch()
                 || !v.hasObservedAt()

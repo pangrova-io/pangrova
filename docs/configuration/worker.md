@@ -260,7 +260,17 @@ the public key check.
 3. Have the root administrator enroll this leaf for the exact `worker.id`,
    admission domain UUID and incarnation UUID with the Worker role, current
    registry authority epoch and only the `system/worker-registry/v1` scope.
-   An earlier process's leaf or enrollment cannot be reused.
+   An earlier process's leaf or enrollment cannot be reused. Use the
+   [administrator enrollment command](coordinator.md#meta-enrollment-and-readiness)
+   with `inspect-role worker` and then the following arguments. Retain the
+   original arguments for `resolve-enrollment` if the response is lost.
+
+   ```bash
+   java -cp "$SERVER_CP" org.pangrova.server.bootstrap.MetaEnrollmentCommand \
+     admin.yml "$ADMIN_REVISION" enroll worker "$OPERATION_UUID" "$DEADLINE" \
+     "$REGISTRY_EPOCH" "$LEAF_SHA256" "$WORKER_ID" "$PROCESS_UUID" "$DOMAIN_UUID"
+   ```
+
 4. After confirming the current enrollment, create an empty regular file
    named `<admission-domain-uuid>.<incarnation-uuid>.<leaf-sha256>.ready` in
    the readiness directory with the same owner as the directory. Use the

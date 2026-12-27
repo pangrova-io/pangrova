@@ -18,6 +18,8 @@ message TaskSubmission {
     pangrova.protocol.v2.TaskRequest task = 1;
     CopyTaskSubmission copy = 2;
   }
+  // Detached from the Native task and its canonical seal. Forbidden on COPY.
+  bytes table_free_approval = 3;
 }
 
 message CopyTaskSubmission {

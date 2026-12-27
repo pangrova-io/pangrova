@@ -91,6 +91,9 @@ final class LiveTaskWindowRecovery {
         var committed = replacement.submit();
         assertTrue(committed.hasReceipt(), committed::toString);
         assertEquals(2, committed.getReceipt().getReplaced().getNewAttemptNumber());
+        var foreign = worker.executionOwner(route, owner, 8).taskWindows().resolve(original, deadline());
+        assertTrue(foreign.hasUnavailable(), foreign::toString);
+        assertEquals(TaskWindowUnavailable.Reason.PERMISSION_DENIED, foreign.getUnavailable().getReason());
         assertEquals(committed.getReceipt(), recovery.resolve(original, deadline()).getReceipt());
         assertThrows(IllegalStateException.class, replacement::submit);
         assertEquals(TaskWindowUnavailable.Reason.STALE_ATTEMPT, delayed.submit().getUnavailable().getReason());

@@ -148,6 +148,43 @@ the same view. On restart a complete prefix must match the signed digest,
 even before the external receipt arrives. Serving still requires independent
 provenance verification and activation.
 
+A Root administrator can run `org.pangrova.server.bootstrap.MetaSourceBootstrapCommand`
+on the server bootstrap classpath with the isolated administrator configuration
+described in [Meta enrollment](../configuration/coordinator.md#meta-enrollment-and-readiness).
+The signing authorities supply the artifacts. Preserve each original JSON
+file before submission and use the same administrator identity and root
+route for resolution.
+
+```bash
+command=org.pangrova.server.bootstrap.MetaSourceBootstrapCommand
+java -cp "$SERVER_CP" "$command" admin.yml submit qualification qualification.json
+java -cp "$SERVER_CP" "$command" admin.yml submit page page-0.json
+java -cp "$SERVER_CP" "$command" admin.yml resolve page page-0.json
+java -cp "$SERVER_CP" "$command" admin.yml submit completion completion.json
+```
+
+Each regular file is limited to 2 MiB. The top-level `request` contains
+`administratorRevision`, `originalDeadline` (UTC ISO-8601, microsecond
+precision), `pending` and `policy`. Use the exact JSON representations of
+the SDK's `SourceBootstrapCodec.Pending` and `SourceBootstrapCodec.SourcePolicy`
+records with Base64 for byte arrays. The remaining top-level fields depend
+on the operation.
+
+| Operation | Other fields |
+|---|---|
+| `qualification` | `operationId`, `signerPublicKey`, `signature` over the catalog configuration acceptance body |
+| `page` | Zero-based `ordinal` and `signedPage` for one exact ordered page |
+| `completion` | `signedEvidence` from the independent readback |
+
+Give each submission its own deadline within ten seconds. The command
+compares the pending route, creation and membership log IDs and group
+descriptor digest before submitting. Wait for each confirmed receipt before
+moving to the next page or completing the import. Use `resolve` with the
+unchanged file after a lost reply. It has a separate read deadline and
+can look up an expired original without resubmitting it. An absent receipt
+does not prove failure. The operator still needs to complete scope recovery
+and verify activation before ordinary traffic.
+
 The bootstrap RPC reports a conflict for a correctly signed page with
 inconsistent totals or roster membership. Exhausting an import budget
 returns a capacity error. A failed identity or signature check returns
@@ -334,7 +371,9 @@ remains bounded by both its original submission time plus the requested
 duration and the expiry in the receipt. A delayed response cannot extend it.
 
 The Worker checks cancellation, interruption and its remaining time before
-dispatch. A request refused locally creates no pending operation. A live
+dispatch. When the pinned channel reconnects, a renewal waits for transport
+readiness within its original deadline. This wait sends no RPC and does not
+extend the lease. A request refused locally creates no pending operation. A live
 Ready lease keeps its original expiry. If the response is lost after
 dispatch, resolve the original operation before sending another mutation.
 A positive renewal receipt with a stale revision or a different process
@@ -535,6 +574,31 @@ registry is the exact root or target scope already selected, that selection
 also supplies its route and lifecycle. A different registry still requires
 its own lookup. The service checks the original request budget, lease and
 proof expiry again after bounding the encoded reply and before publishing it.
+
+A table-free task carries a separate Coordinator approval bound to its
+original execution, Worker identity, attempt, network request, admission seal
+and accepted journal event. Before signing, the Coordinator reads the live
+execution anchor and matches the original execution, owner, process
+incarnation, fencing token and acquisition time. A renewal may extend the
+lease. Approval ends at the earliest of the task deadline, the observed
+lease expiry and five seconds from the start of selection. A missing or
+replaced owner prevents signing. Meta validates the signature against the original
+enrolled Coordinator leaf. It checks the Worker transport identity and Ready
+lease, the execution owner, active tenant membership, the original SQL
+admission and its receipt, and the matching open journal record and index in
+the same view. A terminal transfer, local statement reservation, conflicting
+write authority or task window closes this path. The proof revision refers
+to the journal acceptance. Its reply echoes the SHA-256 digest of the exact
+approval. The complete proof request remains bounded to 4 KiB and the
+approval to 3 KiB.
+
+An empty approval selects the existing source task path. A nonempty approval
+never grants access to tables or writes. Invalid or expired approval cannot
+select a different authorization path. The Coordinator and Worker must both
+verify the table-free plan and bind the canonical request before execution.
+The planning pass binds the authenticated subject even when there are no
+relations. Requests for table data, columns, metadata, row filters or masks
+still fail at their individual authorization checks.
 
 Execution ownership and Worker task proofs share an execution service while
 retaining different authorization rules and message limits. Missing state at
@@ -739,6 +803,11 @@ checks to the same certificate, actor registration and live lease. For a
 Worker point lookup, a clock rollback after the final authorization invalidates
 the result. A permanent Worker identity is useful for fencing a revoked
 process. Its identity alone never confers access.
+
+After Watch acknowledges a complete cut, the Coordinator can use its Ready
+Workers while telemetry is still in flight. It applies the new membership
+and transport fences immediately and never copies telemetry from the old
+cut. An incomplete or expired cut cannot supply placement candidates.
 
 A soft telemetry sample cannot extend a Worker lease. Publication checks
 the current authorization deadline after acquiring the sample lock. After
@@ -1266,6 +1335,17 @@ digest. The Coordinator rechecks the policy under the original workflow
 deadline before acknowledging the installation. This policy authorizes the
 configuration namespace only. User access still requires a current
 SourceAuthority ACL decision.
+
+For an authenticated `ALTER CATALOG` on the dedicated query host, the
+Coordinator binds the installed descriptor digest to the current ACL
+observation, the original SQL admission and the execution owner. It reserves
+the next revision with the original catalog incarnation. The separate
+configuration provider claims the upload once, acknowledges the exact
+object version and reads the transfer back under the same policy. Only
+after verifying that version against the canonical descriptor can the
+Coordinator publish the revision. An unknown upload outcome cannot authorize
+another upload. A successful publication becomes visible to the local
+projection through catalog synchronization.
 
 The server verifies the route, active tenant, exact membership, direct
 roles, all applicable role grants and the current authorization revision

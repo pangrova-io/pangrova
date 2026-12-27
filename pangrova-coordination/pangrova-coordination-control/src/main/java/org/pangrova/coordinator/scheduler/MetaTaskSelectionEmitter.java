@@ -11,5 +11,6 @@ import org.pangrova.protocol.rest.task.SubmitTaskRequest;
  */
 @FunctionalInterface
 public interface MetaTaskSelectionEmitter {
-    void emit(SubmitTaskRequest exactRequest, WorkerInfo worker);
+    /** Return only the detached approval for a table-free read, empty for registered writes. */
+    com.google.protobuf.ByteString emit(SubmitTaskRequest exactRequest, WorkerInfo worker);
 }

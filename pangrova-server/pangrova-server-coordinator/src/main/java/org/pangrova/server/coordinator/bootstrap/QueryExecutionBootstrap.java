@@ -313,8 +313,13 @@ final class QueryExecutionBootstrap {
         }
         if (metadataBootstrap == null) {
             if (metaCatalogAuthority == null) return null;
-            metadataFactory = new MetadataExecutionFactory(metaSessionTasks(
+            var tasks = new java.util.HashMap<>(metaSessionTasks(
                     metaCatalogAuthority, metaCatalogProjection, sqlSessions));
+            if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
+                tasks.put(org.pangrova.parser.api.ast.statement.AlterCatalogStatement.class,
+                        new MetaAlterCatalogTask(authority, metaCatalogProjection));
+            }
+            metadataFactory = new MetadataExecutionFactory(tasks);
             return statementDispatcher(resultSvc, reserveStatement, List.of(metadataFactory), List.of());
         }
         CatalogRegistry catalog = metadataBootstrap.catalogRegistry();

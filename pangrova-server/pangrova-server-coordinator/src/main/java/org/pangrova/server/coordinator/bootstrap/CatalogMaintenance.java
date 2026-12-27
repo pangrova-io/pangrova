@@ -166,7 +166,7 @@ final class CatalogMaintenance implements AutoCloseable {
     }
 
     private void startInvalidationCleanupSchedule() {
-        if (invalidationPoller == null) {
+        if (invalidationPoller == null || !invalidationPoller.allowsCleanup()) {
             return;
         }
         invalidationCleanupTask = invalidationCleanupScheduler.scheduleWithFixedDelay(

@@ -307,6 +307,10 @@ public final class PangrovaCoordinatorMain {
         var keys = configuration.toMap().keySet();
         boolean catalogConfigRoute = keys.stream()
                 .anyMatch(key -> key.startsWith("meta.catalog-config-provider.storage."));
+        if (selected.orElseThrow().catalogConfigProvider().isPresent() && !catalogConfigRoute) {
+            throw new IllegalArgumentException(
+                    "CatalogConfigProvider requires the explicit meta.catalog-config-provider.storage.* route");
+        }
         boolean sourceFrameRoute = keys.stream()
                 .anyMatch(key -> key.startsWith("meta.source-frame-provider.storage."));
         bootstrap.configureMetaObjectLocations(

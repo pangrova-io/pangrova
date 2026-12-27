@@ -897,6 +897,23 @@ final class RegistryClientTlsTest {
         }
     }
 
+    @Test void disconnectedRenewalConsumesOnlyItsOriginalPreDispatchBudget() throws Exception {
+        try (var f = new Fixture()) {
+            var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofSeconds(30));
+            session.register(Optional.empty(), Instant.now().plusSeconds(4));
+            var ready = session.markReady(Instant.now().plusSeconds(4));
+            var channel = (io.grpc.ManagedChannel) f.client.channel();
+            var disconnected = new java.util.concurrent.CountDownLatch(1);
+            channel.notifyWhenStateChanged(io.grpc.ConnectivityState.READY, disconnected::countDown);
+            assertTrue(f.server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS));
+            assertTrue(disconnected.await(5, TimeUnit.SECONDS));
+            assertEquals(Status.Code.DEADLINE_EXCEEDED, assertThrows(StatusRuntimeException.class,
+                    () -> session.renew(Instant.now().plusMillis(300))).getStatus().getCode());
+            assertFalse(session.unresolved());
+            assertEquals(ready, session.admissionReadyLease().orElseThrow());
+        }
+    }
+
     @Test void expiredWorkerRenewalPreservesReadyUntilAnActualDispatch() throws Exception {
         try (var f = new Fixture()) {
             var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofSeconds(30));

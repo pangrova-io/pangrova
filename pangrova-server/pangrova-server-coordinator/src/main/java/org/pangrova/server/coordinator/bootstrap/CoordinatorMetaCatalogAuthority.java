@@ -62,7 +62,18 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
         return load(Optional.of(tenantId), principal, tenantId);
     }
 
-    private CatalogAccess load(Optional<String> tenant, String principal, String claim) {
+    Access requireAlter(UserIdentity user, String name) {
+        if (user == null || user.principal() == null || user.principal().isBlank()) {
+            throw new AccessDeniedException("Catalog alteration requires an authenticated principal");
+        }
+        var access = load(Optional.empty(), user.principal(), user.attributes().get("tenant_id"));
+        if (!access.evaluate(acl -> acl.canAlterCatalog(name))) {
+            throw new AccessDeniedException("Catalog alteration requires ALTER_CATALOG");
+        }
+        return access;
+    }
+
+    private Access load(Optional<String> tenant, String principal, String claim) {
         final CoordinatorMetaRuntime runtime = selected.get();
         if (runtime == null) {
             throw new CatalogBackendException("Meta catalog ACL authority is not initialized");
@@ -117,7 +128,10 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
                 Set.copyOf(catalog.allowedTenants()));
     }
 
-    private static final class Access implements CatalogAccess {
+    static final class Access implements CatalogAccess {
+        CoordinatorMetaRuntime runtime() { return runtime; }
+        String tenant() { return evaluate(SourceCatalogAclView.Observation::tenant); }
+
         private final CoordinatorMetaRuntime runtime;
         private final SourceCatalogAuthorityClient.VerifiedCatalogAcl verified;
 

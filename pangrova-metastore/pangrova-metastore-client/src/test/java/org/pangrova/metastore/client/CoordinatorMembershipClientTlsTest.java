@@ -1033,6 +1033,80 @@ final class CoordinatorMembershipClientTlsTest {
     }
 
     @Test
+    void readyReadAwaitsOnlyTheCurrentVerifiedCatalogInstallation() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.service.nonemptyInterval = true;
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            session.register(deadline());
+            var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
+            session.markReady(session.readCatalogBaseline(limits, deadline()), deadline());
+            var changed = session.pollCatalogInvalidation(65536, deadline());
+            assertFalse(session.readyLeaseLive());
+            assertTrue(session.registeredLeaseLive());
+            var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+            try {
+                var entered = new java.util.concurrent.CountDownLatch(1);
+                var waiting = executor.submit(() -> {
+                    var workflow = MetaCallDeadline.start(deadline(), Duration.ofSeconds(10));
+                    entered.countDown();
+                    session.requireConfirmedReady(workflow);
+                    return session.readyLeaseLive();
+                });
+                assertTrue(entered.await(2, TimeUnit.SECONDS));
+                assertThrows(java.util.concurrent.TimeoutException.class,
+                        () -> waiting.get(100, TimeUnit.MILLISECONDS));
+                session.renew(deadline());
+                assertFalse(session.readyLeaseLive());
+                assertFalse(waiting.isDone());
+                session.commitInvalidation(changed, deadline());
+                assertTrue(waiting.get(2, TimeUnit.SECONDS));
+                assertTrue(session.readyLeaseLive());
+            } finally {
+                executor.shutdownNow();
+                assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+            }
+        }
+    }
+
+    @Test
+    void catalogInstallationCannotExtendAReaderBudgetOrSurviveLostCommit() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.service.nonemptyInterval = true;
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            session.register(deadline());
+            var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
+            session.markReady(session.readCatalogBaseline(limits, deadline()), deadline());
+            var changed = session.pollCatalogInvalidation(65536, deadline());
+            var timeout = Duration.ofMillis(50);
+            var shortRead = MetaCallDeadline.start(MetaCallDeadline.absoluteAfter(timeout), timeout);
+            assertThrows(IllegalStateException.class, () -> session.requireConfirmedReady(shortRead));
+            assertFalse(session.readyLeaseLive());
+            var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+            try {
+                var entered = new java.util.concurrent.CountDownLatch(1);
+                var waiting = executor.submit(() -> {
+                    var workflow = MetaCallDeadline.start(deadline(), Duration.ofSeconds(10));
+                    entered.countDown();
+                    return assertThrows(IllegalStateException.class, () -> session.requireConfirmedReady(workflow));
+                });
+                assertTrue(entered.await(2, TimeUnit.SECONDS));
+                assertThrows(java.util.concurrent.TimeoutException.class,
+                        () -> waiting.get(100, TimeUnit.MILLISECONDS));
+                fixture.service.lostAck = true;
+                assertThrows(StatusRuntimeException.class, () -> session.commitInvalidation(changed, deadline()));
+                assertTrue(session.hasUnresolvedOperation());
+                assertFalse(session.readyLeaseLive());
+                assertTrue(session.resolvePending(deadline()).isPresent());
+                assertTrue(session.readyLeaseLive());
+                assertTrue(waiting.get(2, TimeUnit.SECONDS) != null);
+            } finally {
+                executor.shutdownNow();
+                assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+            }
+        }
+    }
+
+    @Test
     void changedJournalFencesThroughInstallationAndUnknownCommitResolvesOnlyTheOriginal() throws Exception {
         try (var fixture = new Fixture()) {
             fixture.service.nonemptyInterval = true;

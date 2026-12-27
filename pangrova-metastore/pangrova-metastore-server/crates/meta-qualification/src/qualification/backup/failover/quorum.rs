@@ -249,10 +249,11 @@ pub(super) async fn run() {
     }
     let first_leader = wait_root_leader(&groups, admin_leaf, clock.clone()).await;
 
+    let mut settings = Vec::new();
     let mut servings: Vec<Option<runtime::RunningUserHost>> = (0..3).map(|_| None).collect();
     for node in 0..3usize {
         let host = hosts[node].take().unwrap();
-        let cfg = root_config_node(
+        let mut validated = root_config_node(
             dir,
             node as u64,
             &storage_names[node],
@@ -262,9 +263,12 @@ pub(super) async fn run() {
             provider_leaf,
         )
         .validate()
-        .unwrap()
-        .take_user_listener()
         .unwrap();
+        let cfg = validated.take_user_listener().unwrap();
+        settings.push(
+            meta_server::qualification_support::QualificationPeerHost::from_validated(validated)
+                .unwrap(),
+        );
         servings[node] = Some(
             host.start_user_listener(ROOT_GROUP, cfg, clock.clone(), crypto.clone())
                 .await
@@ -418,7 +422,7 @@ pub(super) async fn run() {
     groups[old_leader] = Some(rejoined_group);
     let current_leader = wait_root_leader(&groups, admin_leaf, clock.clone()).await;
     provider.set_root_addr(user_addrs[current_leader]);
-    wait_group_status(
+    let active = wait_group_status(
         groups[current_leader].as_ref().expect("live root leader"),
         admin_leaf,
         clock.clone(),
@@ -496,6 +500,24 @@ pub(super) async fn run() {
         |status| matches!(status, RootBackupRecoveryStatus::Released(id) if *id == released_at),
         "released state visible on root leader",
     )
+    .await;
+
+    let RootBackupRecoveryStatus::Active(plan) = active else {
+        unreachable!("active capture was verified before release")
+    };
+    let leader = groups[released_leader].as_ref().unwrap();
+    let follower = groups[(released_leader + 1) % groups.len()]
+        .as_ref()
+        .unwrap();
+    Box::pin(snapshot::transfer(
+        dir,
+        &settings[released_leader],
+        leader,
+        follower,
+        &plan,
+        &counters,
+        released_at,
+    ))
     .await;
 
     // Full three-voter process restart through ordinary serve authority must

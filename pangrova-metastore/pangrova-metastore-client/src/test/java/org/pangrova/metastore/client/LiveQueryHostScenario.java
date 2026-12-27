@@ -11,6 +11,7 @@ import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.HexFormat;
+import java.util.Optional;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -19,7 +20,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Inputs to a host qualification on the same authenticated Rust cluster as the registry test. */
 record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String journalScope,
-        String journalPrefix, WorkerStart worker, Start<T> host) {
+        String journalPrefix, Optional<CatalogSeed> seed, WorkerStart worker, Start<T> host) {
+
+    interface CatalogSeed {
+        void create(CoordinatorMembershipSession session, MetaRoute source, MetaRoute execution,
+                MetaClient coordinator, MetaClient issuer, MetaClient provider) throws Exception;
+
+        void verifyRestart(CoordinatorMembershipSession reader) throws Exception;
+    }
+
     record WorkerDeployment(Path directory, MetaRoute root, MetaRoute registry, MetaClientConfig worker,
             String leafSha256, ByteString fixtureInventory,
             Consumer<WorkerProcessIdentity> enroll) {}
@@ -32,6 +41,7 @@ record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String j
     /** The Coordinator receives only its designated service identities. */
     record Deployment(Path directory, MetaRoute root, MetaClientConfig coordinator,
             TestTlsAuthority.Identity issuer, TestTlsAuthority.Identity provider,
+            Optional<TestTlsAuthority.Identity> catalogProvider,
             Consumer<CoordinatorProcessIdentity> enroll) {
         private MetaClient connect(TestTlsAuthority.Identity account) {
             return new MetaClient(new MetaClientConfig(coordinator.hostname(), coordinator.port(),

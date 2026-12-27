@@ -105,6 +105,7 @@ mod config;
 mod genesis;
 mod limits;
 mod live;
+mod peer_recovery;
 mod provider;
 mod recovery;
 

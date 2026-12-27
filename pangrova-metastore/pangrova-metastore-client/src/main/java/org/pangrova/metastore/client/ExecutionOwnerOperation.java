@@ -38,10 +38,7 @@ public final class ExecutionOwnerOperation {
         if (state != State.UNSENT) {
             throw new IllegalStateException("Original execution owner operation already entered");
         }
-        var result = client.mutate(original, () -> {
-            client.claim(this, original.getExecutionId());
-            state = State.ENTERED;
-        });
+        var result = client.mutate(original, this::enter);
         if (result.hasReceipt() || result.hasRejected()) settle();
         return result;
     }
@@ -119,7 +116,12 @@ public final class ExecutionOwnerOperation {
                 && work.getIncarnationId().equals(expected.getOwnerIncarnation());
     }
 
-    private void settle() {
+    private synchronized void enter() {
+        client.claim(this, original.getExecutionId());
+        state = State.ENTERED;
+    }
+
+    private synchronized void settle() {
         client.releaseClaim(this, original.getExecutionId());
         state = State.SETTLED;
     }

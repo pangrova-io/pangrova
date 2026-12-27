@@ -1846,7 +1846,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                     new MetaQueryJournalPublisher.Authorities(process, this::requireReady,
                             this::requireExistingExecution, state::readyQueryOwner, sourceRoute, issuer,
                             new MetaTenantMembership(coordinatorClient.sourceCatalogAuthority(sourceRoute),
-                                    this::requireReady),
+                                    ignored -> requireReady()),
                             coordinatorClient.queryJournalAuthority(executionRoute),
                             issuerClient.queryJournalAuthority(executionRoute),
                             providerClient.queryJournalAuthority(executionRoute)),
@@ -1866,7 +1866,7 @@ final class MetaSqlSessionEndToEndTlsTest {
             // The first actor proof is used to read the receipt. The second authorizes a fresh write.
             long lastLive = cutoff.get() + (cutoff == state.issuerReads || cutoff == state.providerReads ? 1 : 0);
             var source = coordinatorClient.sourceCatalogAuthority(sourceRoute);
-            var membership = new MetaTenantMembership(source, () -> {
+            var membership = new MetaTenantMembership(source, ignored -> {
                 requireReady();
                 if (cutoff.get() > lastLive) throw new IllegalStateException("Membership no longer current");
             });
@@ -1881,7 +1881,7 @@ final class MetaSqlSessionEndToEndTlsTest {
 
         private MetaSqlSessionMembership sessionMembership() {
             var source = coordinatorClient.sourceCatalogAuthority(sourceRoute);
-            return new MetaSqlSessionMembership(store, new MetaTenantMembership(source, this::requireReady));
+            return new MetaSqlSessionMembership(store, new MetaTenantMembership(source, ignored -> requireReady()));
         }
 
         QueryRuntimeFactory queryRuntime(SignedOidcIssuer issuer, String peerKey) {
@@ -1942,7 +1942,8 @@ final class MetaSqlSessionEndToEndTlsTest {
             objects.requireLive();
         }
 
-        private void requireExistingExecution() {
+        private void requireExistingExecution(MetaCallDeadline workflow) {
+            workflow.requireLive();
             if (!state.existingExecutionLive()) throw new IllegalStateException("Coordinator hard lease unavailable");
             objects.requireLive();
         }

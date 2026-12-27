@@ -30,13 +30,21 @@ public final class SubmitTaskRequest {
     public static final int MAX_HTTP_BODY_BYTES = 128 * 1024 * 1024;
 
     private static final int SHA256_BYTES = 32;
+    public static final int MAX_TABLE_FREE_APPROVAL_BYTES = 3072;
 
     private final TaskRequest taskRequest;
     private final CopySourceReadHttp.RedeemRequest copySourceRead;
     private final ByteString copyTaskBytes;
+    private final ByteString tableFreeApproval;
 
     private SubmitTaskRequest(TaskRequest taskRequest, ByteString copyTaskBytes,
                               CopySourceReadHttp.RedeemRequest copySourceRead) {
+        this(taskRequest, copyTaskBytes, copySourceRead, ByteString.EMPTY);
+    }
+
+    private SubmitTaskRequest(TaskRequest taskRequest, ByteString copyTaskBytes,
+            CopySourceReadHttp.RedeemRequest copySourceRead, ByteString approval) {
+        this.tableFreeApproval = approval;
         this.taskRequest = Objects.requireNonNull(taskRequest, "taskRequest must not be null");
         if (taskRequest.getSerializedSize() == 0) {
             throw new IllegalArgumentException("Canonical TaskRequest must not be empty");
@@ -60,8 +68,13 @@ public final class SubmitTaskRequest {
         if (!envelope.getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("Unexpected fields in task submission");
         }
+        var approval = envelope.getTableFreeApproval();
+        if (!approval.isEmpty()) {
+            if (!envelope.hasTask()) throw new IllegalArgumentException("Approval requires an ordinary task");
+            requireReadTask(envelope.getTask(), approval);
+        }
         return switch (envelope.getPayloadCase()) {
-            case TASK -> from(envelope.getTask());
+            case TASK -> new SubmitTaskRequest(envelope.getTask(), null, null, approval);
             case COPY -> decodeCopy(envelope.getCopy());
             case PAYLOAD_NOT_SET -> throw new IllegalArgumentException("Task submission payload is required");
         };
@@ -104,6 +117,9 @@ public final class SubmitTaskRequest {
         if (taskRequest == bound) {
             return this;
         }
+        if (!tableFreeApproval.isEmpty()) {
+            throw new IllegalArgumentException("Cannot rebind a task after approval");
+        }
         if (copySourceRead == null) {
             return from(bound);
         }
@@ -116,7 +132,31 @@ public final class SubmitTaskRequest {
 
     /** Serializes the task once into the HTTP body. */
     public byte[] encode() {
+        return encode(tableFreeApproval);
+    }
+
+    public ByteString tableFreeApproval() {
+        return tableFreeApproval;
+    }
+
+    private static void requireReadTask(TaskRequest task, ByteString approval) {
+        if (approval.size() > MAX_TABLE_FREE_APPROVAL_BYTES
+                || task.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ) {
+            throw new IllegalArgumentException("Invalid table-free task approval");
+        }
+    }
+
+    /** Attach a detached approval after final binding, leaving the Native request unchanged. */
+    public byte[] encode(ByteString approval) {
+        if (!tableFreeApproval.isEmpty() && !tableFreeApproval.equals(approval)) {
+            throw new IllegalArgumentException("Cannot replace task approval");
+        }
         var envelope = TaskSubmission.newBuilder();
+        if (!approval.isEmpty()) {
+            if (copySourceRead != null) throw new IllegalArgumentException("COPY cannot carry a read approval");
+            requireReadTask(taskRequest, approval);
+            envelope.setTableFreeApproval(approval);
+        }
         if (copySourceRead == null) {
             return encodeEnvelope(envelope.setTask(taskRequest).build());
         }
@@ -183,13 +223,14 @@ public final class SubmitTaskRequest {
         return this == other
                 || other instanceof SubmitTaskRequest that
                 && taskRequest.equals(that.taskRequest)
+                && tableFreeApproval.equals(that.tableFreeApproval)
                 && Objects.equals(copySourceRead, that.copySourceRead)
                 && Objects.equals(copyTaskBytes, that.copyTaskBytes);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(taskRequest, copySourceRead, copyTaskBytes);
+        return Objects.hash(taskRequest, copySourceRead, copyTaskBytes, tableFreeApproval);
     }
 
     @Override

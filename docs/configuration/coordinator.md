@@ -102,8 +102,17 @@ process serves queries under its registered Meta identity and cannot
 elect itself as control leader. It resolves tenant membership and catalog
 privileges through Meta. `SHOW CATALOGS` requires a published baseline even
 for an empty result. The deployment does not install table connectors,
-a maintenance scheduler or the PostgreSQL journal reclaimer. Data access,
-writes and operations requiring a row filter or column mask are unavailable.
+a maintenance scheduler or the PostgreSQL journal reclaimer. Table access,
+data writes and operations requiring a row filter or column mask are unavailable.
+
+An authenticated Meta SQL session can use `ALTER CATALOG` to update
+properties on an installed catalog. It requires a current catalog-level
+`ALTER_CATALOG` grant or an implying privilege, the dedicated configuration
+provider identity and the versioned storage route described below. It cannot
+switch the connector or the native format owner. An unconfirmed publication
+requires reconciliation against the original transfer before further action.
+This path does not create or drop catalogs.
+
 Use the existing JDBC-backed deployment for workloads that require these
 services. Setting `metadata.enabled=true` still requires the configured
 metadata store. An unavailable store never selects this mode.
@@ -123,6 +132,11 @@ policy before sending `MarkReady`. Only the original acknowledgement can
 publish the read-only deployment projection. Local admission also requires
 a live confirmed Ready lease and successful initial discovery under
 `system/worker-registry/v1`. An unresolved renewal suspends admission.
+A tenant read can wait for the in-flight renewal of its original registration
+within both the remaining request budget and the original lease lifetime.
+It rechecks readiness before using the observation. An unresolved outcome,
+interruption, shutdown or deadline expiry prevents admission. The wait does
+not initiate another renewal or tenant read.
 
 On shutdown, the Coordinator drains and retires its exact member. If the
 lease task has already confirmed the original drain, shutdown proceeds to
@@ -161,6 +175,36 @@ the previous process.
    `<admission-domain-uuid>.<incarnation-uuid>.<leaf-sha256>.ready`.
    The file and directory must have the same owner.
 
+Run the enrollment command from an administrator host using the Java
+server bootstrap classpath. Use a separate `admin.yml` containing the exact
+initial root route, endpoint, CA, pin and the Root administrator's own
+`meta.client.certificate-chain` and `meta.client.private-key`. Never put
+the administrator's key on the process awaiting enrollment. Supply the
+administrator's current enrollment revision. The command loads this file
+directly without role defaults or environment overrides.
+
+```bash
+command=org.pangrova.server.bootstrap.MetaEnrollmentCommand
+java -cp "$SERVER_CP" "$command" admin.yml "$ADMIN_REVISION" inspect-role coordinator
+java -cp "$SERVER_CP" "$command" admin.yml "$ADMIN_REVISION" enroll coordinator \
+  "$OPERATION_UUID" "$DEADLINE" "$REGISTRY_EPOCH" "$LEAF_SHA256" "$COORDINATOR_ID" "$PROCESS_UUID"
+```
+
+Use a fresh lowercase operation UUID and a UTC ISO-8601 deadline with at most
+microsecond precision, at most ten seconds ahead. Record all arguments before
+submission. The command checks the current administrator, checks the four
+active scopes and compares the registry authority epoch before submitting.
+`inspect-role` reads the registry's current archive role slot with no pending
+recovery expected. This diagnostic grants no privileges.
+
+If the response is lost, replace only `enroll` with `resolve-enrollment`.
+Keep the original deadline even after expiry. Resolution uses its own bounded
+read budget. A missing receipt or unavailable service leaves the outcome
+unknown. Never signal readiness or submit a new operation on that basis.
+The `meta_enrollment_receipt` log records the operation, revision, leaf and
+intent digest. A receipt proves the original commit. The starting process
+must still confirm current membership with Meta.
+
 The Coordinator waits up to ten minutes before its first Meta route
 request. A marker for a previous launch cannot release it. An invalid
 signal for this launch, interruption, timeout or a change of the selected
@@ -185,6 +229,19 @@ baseline contains catalogs, the operator must configure the exact versioned
 catalog config provider route under `meta.catalog-config-provider.storage.*`;
 a missing or unsupported provider fails startup before `MarkReady`.
 
+Catalog configuration writes require a separately enrolled
+`CatalogConfigProvider` (role 7). Configure this write identity only on
+the dedicated Meta QUERY host with `metadata.enabled=false`. Set both
+`meta.client.catalog-config-provider.certificate-chain` and
+`meta.client.catalog-config-provider.private-key` together with the explicit
+`meta.catalog-config-provider.storage.*` route. Use a distinct key pair from
+the Coordinator, Worker, AuthenticationIssuer and QueryJournalProvider.
+The provider shares the selected Meta endpoint, CA and server certificate pin.
+Startup verifies its actual client certificate, source route and current Root
+enrollment. A partial identity, a different route or an unverified role stops startup.
+A storage route alone supports descriptor reads. Omitting the provider identity
+leaves catalog configuration writes disabled.
+
 The Coordinator polls the catalog invalidation journal independently of
 lease renewal, with a one-second delay between polls. An empty interval
 leaves the cursor unchanged. A nonempty interval must be contiguous and the
@@ -193,6 +250,16 @@ read suspends admission. A subsequent valid observation is required to
 resume. A resynchronization request or a superseded installation requires
 a fresh baseline. If a membership mutation has an unknown outcome, the
 Coordinator resolves its original receipt before attempting another change.
+
+When a Meta Coordinator also uses PostgreSQL table projections, it replays the
+retained database invalidation log from the beginning on startup. These entries
+invalidate cached tables and catalogs. Only the verified Meta catalog journal
+changes the installed catalog roster. The projection reader never borrows or
+updates a database Coordinator registration, even when the IDs match.
+The Meta cursor cannot establish a safe deletion point for the database log,
+so this reader cannot prune or publish entries. Monitor retained log size while
+these projections remain deployed. The configured control lease still governs
+maintenance and DDL.
 
 In explicit Meta mode, SQL metadata visibility (`SHOW CATALOGS`, `SHOW SCHEMAS`,
 `SHOW TABLES` and `DESCRIBE CATALOG`) reads the typed
@@ -418,6 +485,8 @@ synthetic record or fallback provider is used.
 | `meta.client.authentication-issuer.private-key` | path | — | Enrolled AuthenticationIssuer PEM private key; required in Meta mode for SQL session admission |
 | `meta.client.query-journal-provider.certificate-chain` | path | — | Enrolled QueryJournalProvider service PEM leaf and chain on the selected Meta endpoint; required in Meta mode for accepted query assignments |
 | `meta.client.query-journal-provider.private-key` | path | — | Enrolled QueryJournalProvider PEM private key; required in Meta mode for accepted query assignments |
+| `meta.client.catalog-config-provider.certificate-chain` | path | — | Optional dedicated CatalogConfigProvider PEM leaf and chain for catalog configuration writes |
+| `meta.client.catalog-config-provider.private-key` | path | — | Dedicated CatalogConfigProvider PEM private key required with its certificate chain |
 | `meta.query-journal-provider.storage.*` | — | Exact versioned S3/OSS route (provider, credentials, HTTPS endpoint, region, root URI, scope name, path style, SSE, S3 expected owner) used with the dedicated QueryJournalProvider channel and configured accessor to store and verify immutable accepted query journal events; required in Meta mode |
 | `meta.catalog-config-provider.storage.*` | — | Exact versioned S3/OSS route (provider, credentials, HTTPS endpoint, region, root URI, scope name, path style, SSE, S3 expected owner) used to materialize verified catalog descriptors |
 | `meta.source-frame-provider.storage.*` | — | Exact versioned S3/OSS route (provider, credentials, HTTPS endpoint, region, root URI, scope name, path style, SSE, S3 expected owner) used to upload immutable original SourceAuthority logical/request task frames; required before original task dispatch |

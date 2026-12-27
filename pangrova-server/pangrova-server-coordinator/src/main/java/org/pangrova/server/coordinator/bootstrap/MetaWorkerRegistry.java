@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import com.google.protobuf.ByteString;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.MemoryPressure;
 import org.pangrova.common.file.StagePreparationCapability;
 import org.pangrova.common.enums.StagePublicationMode;
@@ -9,18 +11,24 @@ import org.pangrova.coordination.api.membership.WorkerRegistrationIdentity;
 import org.pangrova.coordination.api.membership.WorkerShuffleDeployment;
 import org.pangrova.coordination.api.membership.WorkerSnapshot;
 import org.pangrova.coordinator.worker.WorkerInfo;
-import org.pangrova.coordinator.worker.WorkerManager;
+import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.RegistryDiscovery;
+import org.pangrova.metastore.client.WorkerPrivatePeerVerification;
 import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Member;
 import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Lifecycle;
 import org.pangrova.metastore.client.WorkerRegistryWatchProjection.Snapshot;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
+import org.pangrova.protocol.meta.v1.WorkerPrivatePeerPurpose;
+import org.pangrova.protocol.meta.v1.WorkerProcessIdentity;
 import org.pangrova.protocol.meta.v1.WorkerRegistration;
 import org.pangrova.protocol.meta.v1.WorkerStagePreparation;
+import org.pangrova.protocol.meta.v1.WorkerUnavailable;
 import org.pangrova.protocol.rest.worker.HeartbeatRequest;
 import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.scheduler.api.enums.HealthState;
+import org.pangrova.server.coordinator.http.endpoint.FileCustodyPeerAuthority;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -32,6 +40,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Read-only Coordinator Worker discovery backed by the authoritative Meta
@@ -39,7 +48,7 @@ import java.util.Set;
  * replace it only after the SDK has checked and acknowledged every page.
  */
 @org.pangrova.common.concurrency.ThreadSafe
-final class MetaWorkerRegistry implements WorkerManager.ExternalWorkerRegistry {
+final class MetaWorkerRegistry implements FileCustodyPeerAuthority {
 
     private static final Logger LOG = LoggerFactory.getLogger(MetaWorkerRegistry.class);
 
@@ -50,15 +59,50 @@ final class MetaWorkerRegistry implements WorkerManager.ExternalWorkerRegistry {
     @javax.annotation.concurrent.GuardedBy("this")
     private Snapshot activeView;
 
-    /** Binds the installed shuffle policy before the selected Worker route is resolved after Ready. */
-    MetaWorkerRegistry(WorkerShuffleDeployment shuffleDeployment) {
+    private final Supplier<CoordinatorProcessFence> readyCoordinator;
+    private final Duration callBudget;
+
+    MetaWorkerRegistry(WorkerShuffleDeployment shuffleDeployment, Supplier<CoordinatorProcessFence> readyCoordinator,
+            Duration callBudget) {
         this.shuffleDeployment = Objects.requireNonNull(shuffleDeployment, "shuffleDeployment");
+        this.readyCoordinator = Objects.requireNonNull(readyCoordinator, "readyCoordinator");
+        this.callBudget = Objects.requireNonNull(callBudget, "callBudget");
     }
 
-    /** Binds one selected Meta discovery stream to the Coordinator's installed shuffle policy. */
-    MetaWorkerRegistry(RegistryDiscovery discovery, WorkerShuffleDeployment shuffleDeployment) {
-        this(shuffleDeployment);
-        install(discovery);
+    /** No registration or discovery lock is held while Meta verifies the presented certificate. */
+    @Override
+    public boolean verifyFileCustodyPeer(byte[] originalLeafSha256, WorkerRegistrationIdentity expected) {
+        RegistryDiscovery selected;
+        synchronized (this) {
+            selected = discovery;
+        }
+        if (selected == null) throw new IllegalStateException("Worker discovery unavailable");
+        var coordinator = readyCoordinator.get();
+        var identity = WorkerProcessIdentity.newBuilder().setWorkerId(expected.workerId())
+                .setAdmissionDomainId(expected.admissionDomainId()).setIncarnationId(expected.incarnationId()).build();
+        var result = selected.verifyWorkerPrivatePeer(ByteString.copyFrom(originalLeafSha256), coordinator,
+                Optional.of(identity), WorkerPrivatePeerPurpose.WORKER_PRIVATE_PEER_PURPOSE_EXISTING_FILE_CUSTODY,
+                MetaCallDeadline.absoluteAfter(callBudget));
+        if (result instanceof WorkerPrivatePeerVerification.Unavailable unavailable) {
+            if (unavailable.reason().getReason() == WorkerUnavailable.Reason.PERMISSION_DENIED) return false;
+            throw new IllegalStateException("Worker FILE custody peer authority unavailable");
+        }
+        if (!coordinator.equals(readyCoordinator.get())) return false;
+        var view = selected.selected().orElseThrow(() -> new IllegalStateException("Worker view expired"));
+        var member = view.members().get(expected.workerId());
+        if (member == null || member.transportFenced() || member.lease().lifecycle() != Lifecycle.READY
+                || !member.lease().expiresAt().isAfter(Instant.now())) return false;
+        var observed = ((WorkerPrivatePeerVerification.Verified) result).claim();
+        var lease = observed.getLease();
+        var inventory = member.registration().registration().getCapabilityInventory();
+        return observed.getCut().getGeneration() == view.cut().generation()
+                && observed.getCut().getActivationVersion() == view.cut().activation()
+                && lease.getFence().equals(member.lease().fence().wireFence())
+                && lease.getRegistrationRevision() == member.lease().staticRevision()
+                && lease.getRegistrationRecordSha256().equals(member.lease().staticSha256())
+                && Long.compareUnsigned(lease.getRevision(), member.lease().revision()) >= 0
+                && observed.getCapabilityInventorySha256().equals(
+                        ByteString.copyFrom(Sha256Digests.sha256().digest(inventory.toByteArray())));
     }
 
     /** Installs the sole selected discovery only after the current Ready membership can resolve its route. */
@@ -101,12 +145,7 @@ final class MetaWorkerRegistry implements WorkerManager.ExternalWorkerRegistry {
             } else {
                 telemetryDeadline = now.plus(remaining.dividedBy(2)).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
             }
-            List<CachedWorker> converted = new ArrayList<>(snapshot.members().size());
-            for (Member member : snapshot.members().values()) {
-                convert(member, now, telemetryDeadline).ifPresent(worker ->
-                        converted.add(new CachedWorker(worker, member.lease().expiresAt())));
-            }
-            List<CachedWorker> published = List.copyOf(converted);
+            var published = convert(snapshot, now, Optional.of(telemetryDeadline));
             if (selected.selected().orElse(null) != snapshot) {
                 throw new IllegalStateException("Worker registry view expired before publication");
             }
@@ -129,11 +168,23 @@ final class MetaWorkerRegistry implements WorkerManager.ExternalWorkerRegistry {
     }
 
     synchronized List<WorkerInfo> activeWorkerInfos(Instant now) {
-        if (activeView == null || !activeView.cut().expiresAt().isAfter(now)
-                || discovery.selected().orElse(null) != activeView) {
+        Snapshot current = activeView == null ? null : discovery.selected().orElse(null);
+        if (current == null || !current.cut().expiresAt().isAfter(now)) {
             active = List.of();
             activeView = null;
             return List.of();
+        }
+        if (current != activeView) {
+            // Watch has committed a complete new cut while refresh is fetching advisory samples.
+            // Materialize only that cut, with no network calls or telemetry from the previous lease.
+            var roster = convert(current, now, Optional.empty());
+            if (discovery.selected().orElse(null) != current) {
+                active = List.of();
+                activeView = null;
+                return List.of();
+            }
+            active = roster;
+            activeView = current;
         }
         List<WorkerInfo> result = new ArrayList<>(active.size());
         for (CachedWorker cached : active) {
@@ -191,7 +242,16 @@ final class MetaWorkerRegistry implements WorkerManager.ExternalWorkerRegistry {
         return 0;
     }
 
-    private Optional<WorkerInfo> convert(Member member, Instant now, Instant deadline) {
+    private List<CachedWorker> convert(Snapshot snapshot, Instant now, Optional<Instant> telemetryDeadline) {
+        List<CachedWorker> converted = new ArrayList<>(snapshot.members().size());
+        for (Member member : snapshot.members().values()) {
+            convert(member, now, telemetryDeadline).ifPresent(worker ->
+                    converted.add(new CachedWorker(worker, member.lease().expiresAt())));
+        }
+        return List.copyOf(converted);
+    }
+
+    private Optional<WorkerInfo> convert(Member member, Instant now, Optional<Instant> telemetryDeadline) {
         var lease = member.lease();
         if (lease.lifecycle() != Lifecycle.READY || member.transportFenced()
                 || !lease.expiresAt().isAfter(now)) {
@@ -209,7 +269,8 @@ final class MetaWorkerRegistry implements WorkerManager.ExternalWorkerRegistry {
             throw new IllegalArgumentException("Meta Worker capability inventory cannot be decoded", invalid);
         }
         CapabilityInventoryCodec.validate(inventory);
-        SoftSample sample = telemetry(member, deadline).orElse(SoftSample.empty());
+        SoftSample sample = telemetryDeadline.flatMap(deadline -> telemetry(member, deadline))
+                .orElse(SoftSample.empty());
         return Optional.of(new WorkerInfo(
                 member.workerId(), registration.getHost(), registration.getHttpPort(),
                 registration.getTransportPort(), registration.getResultPort(),

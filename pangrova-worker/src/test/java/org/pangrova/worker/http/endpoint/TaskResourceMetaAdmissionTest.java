@@ -1,5 +1,6 @@
 package org.pangrova.worker.http.endpoint;
 
+import com.google.protobuf.ByteString;
 import jakarta.ws.rs.core.Response;
 import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
@@ -209,6 +210,185 @@ class TaskResourceMetaAdmissionTest {
             assertThat(authority.calls).isEqualTo(1);
             assertThat(authority.seal)
                     .isEqualTo(CanonicalTaskAdmissionSeals.create(request.taskRequest()));
+        }
+    }
+
+    @Test
+    void tableFreeApprovalMustReachItsDedicatedAuthorityAndRemainOutsideTheSeal() throws Exception {
+        try (var manager = TaskManager.forHttpWiringOnly()) {
+            var authority = new ReadAuthority();
+            manager.configureMetaTaskAdmission(authority);
+            try (var resource = withResults(manager, authority)) {
+                var request = approved(manager, "read-only");
+                var seal = CanonicalTaskAdmissionSeals.create(request.taskRequest());
+                try (var response = submit(resource, request)) {
+                    assertThat(response.getStatus()).isEqualTo(200);
+                    var ack = TaskSubmitAck.parseFrom((byte[]) response.getEntity());
+                    assertThat(ack.getAdmitted().getResultEndpoint().getTicket()).isNotBlank();
+                }
+                assertThat(authority.calls).isEqualTo(1);
+                assertThat(authority.approval).isEqualTo(APPROVAL);
+                assertThat(authority.seal).isEqualTo(seal);
+                try (var cancel = resource.cancelTask("read-only", seal.toByteArray())) {
+                    // This HTTP-only fixture has no Native collector to certify physical drain.
+                    assertThat(cancel.getStatus()).isEqualTo(202);
+                }
+                try (var replay = submit(resource, request)) {
+                    assertThat(replay.getStatus()).isEqualTo(409);
+                }
+                assertThat(authority.calls).isEqualTo(2);
+            }
+        }
+    }
+
+    @Test
+    void approvalCannotFallThroughToLegacyOrdinaryOrDirectAdmission() throws Exception {
+        try (var manager = TaskManager.forHttpWiringOnly()) {
+            var request = approved(manager, "requires-meta");
+            try (var legacy = withResults(manager, null); var response = submit(legacy, request)) {
+                assertThat(response.getStatus()).isEqualTo(409);
+            }
+            assertDirectApprovalRejected(manager, request);
+            var authority = new RecordingAuthority(new TaskAdmissionProof(7L, Instant.now().plusSeconds(30)));
+            manager.configureMetaTaskAdmission(authority);
+            try (var resource = withResults(manager, authority); var response = submit(resource, request)) {
+                assertThat(response.getStatus()).isEqualTo(409);
+            }
+            assertDirectApprovalRejected(manager, request);
+            assertThat(authority.calls).isZero();
+            assertThat(manager.resolveWorkerTaskId("requires-meta")).isNull();
+        }
+    }
+
+    @Test
+    void verifiedApprovalCannotMoveToAnotherEnvelopeOrAuthority() throws Exception {
+        try (var manager = TaskManager.forHttpWiringOnly(); var body = manager.admitTaskBody()) {
+            var authority = new ReadAuthority();
+            manager.configureMetaTaskAdmission(authority);
+            var request = approved(manager, "exact-request");
+            assertThatThrownBy(() -> manager.verifyNetworkAdmission(request, new ReadAuthority()))
+                    .isInstanceOf(TaskAdmissionAuthorityException.class);
+            assertThat(authority.calls).isZero();
+            var verified = manager.verifyNetworkAdmission(request, authority);
+            var other = SubmitTaskRequest.decode(SubmitTaskRequest.from(request.taskRequest())
+                    .encode(ByteString.copyFromUtf8("replacement")));
+            body.reserve(other.encode().length);
+            var validated = new org.pangrova.protocol.rest.task.ValidatedTaskSubmission(other);
+            assertThatThrownBy(() -> verified.submit(validated, body))
+                    .isInstanceOf(TaskAdmissionAuthorityException.class);
+            assertThat(authority.calls).isEqualTo(1);
+            assertThat(manager.resolveWorkerTaskId("exact-request")).isNull();
+        }
+    }
+
+    @Test
+    void nonLiteralOrForeignWorkerNeverUsesTheApproval() throws Exception {
+        try (var manager = TaskManager.forHttpWiringOnly(); var foreign = TaskManager.forHttpWiringOnly()) {
+            var authority = new ReadAuthority();
+            manager.configureMetaTaskAdmission(authority);
+            try (var resource = withResults(manager, authority)) {
+                var invalid = request(manager, "plain", "other-query", 7);
+                try (var response = submit(resource, SubmitTaskRequest.decode(invalid.encode(APPROVAL)))) {
+                    assertThat(response.getStatus()).isEqualTo(400);
+                }
+                try (var response = submit(resource, approved(foreign, "wrong-worker"))) {
+                    assertThat(response.getStatus()).isEqualTo(409);
+                }
+                assertThat(authority.calls).isZero();
+                assertThat(manager.resolveWorkerTaskId("plain")).isNull();
+                assertThat(manager.resolveWorkerTaskId("wrong-worker")).isNull();
+                assertThatThrownBy(() -> manager.verifyControlEpochForAdmission(7L))
+                        .isInstanceOf(ControlEpochFenceException.class);
+            }
+        }
+    }
+
+    @Test
+    void deniedOrStaleTableFreeApprovalCannotAdmitOrAdvanceAnEpoch() throws Exception {
+        try (var manager = TaskManager.forHttpWiringOnly()) {
+            var authority = new ReadAuthority();
+            manager.configureMetaTaskAdmission(authority);
+            try (var resource = withResults(manager, authority)) {
+                var request = approved(manager, "unverified");
+                authority.proof = new TaskAdmissionProof(7L, Instant.now().minusSeconds(1));
+                try (var response = submit(resource, request)) {
+                    assertThat(response.getStatus()).isEqualTo(503);
+                    assertRejected(response, "proof expired");
+                }
+                authority.proof = new TaskAdmissionProof(8L, Instant.now().plusSeconds(30));
+                try (var response = submit(resource, request)) {
+                    assertThat(response.getStatus()).isEqualTo(409);
+                    assertRejected(response, "foreign original control epoch");
+                }
+                authority.proof = null;
+                try (var response = submit(resource, request)) {
+                    assertThat(response.getStatus()).isEqualTo(409);
+                    assertRejected(response, "denied approval");
+                }
+                assertThat(authority.calls).isEqualTo(3);
+                assertThat(manager.resolveWorkerTaskId("unverified")).isNull();
+                assertThatThrownBy(() -> manager.verifyControlEpochForAdmission(7L))
+                        .isInstanceOf(ControlEpochFenceException.class);
+            }
+        }
+    }
+
+    private static void assertDirectApprovalRejected(TaskManager manager, SubmitTaskRequest request) {
+        assertThatThrownBy(() -> manager.submitTask(request)).isInstanceOf(TaskAdmissionAuthorityException.class);
+        try (var body = manager.admitTaskBody()) {
+            body.reserve(request.encode().length);
+            var validated = new org.pangrova.protocol.rest.task.ValidatedTaskSubmission(request);
+            assertThatThrownBy(() -> manager.submitValidatedTask(validated, body))
+                    .isInstanceOf(TaskAdmissionAuthorityException.class);
+        }
+    }
+
+    private static final ByteString APPROVAL = ByteString.copyFromUtf8("detached-approval");
+
+    private static SubmitTaskRequest approved(TaskManager manager, String taskId) throws Exception {
+        // Real SqlCompiler / PlanFragment output of SELECT 1 + 2 AS result.
+        byte[] plan = java.util.HexFormat.of().parseHex(
+                "1a30122e0a240a220a020a0012120a06726573756c7412080a042a02100218022a0812060a040a022803"
+                        + "1206726573756c74321210332a0e50616e67726f76612f302e312e3052020801");
+        var task = CanonicalTaskRequestTestFixture.builder(taskId, "ordinary", 0, 0, TaskKind.TASK_KIND_READ, plan);
+        task.getAttemptBuilder().setControlEpoch(7)
+                .setWorkerExecutionIdentity(manager.workerExecutionIdentity().toProto());
+        task.setTraceContext(org.pangrova.protocol.v2.TraceContext.getDefaultInstance());
+        task.getResourceGrantBuilder().setShuffleBufferBytes(65536);
+        task.getSecurityBuilder().setPolicyContextHash("a".repeat(64));
+        task.getExecutionOptionsBuilder().setDirectResultOutput(true)
+                .putSessionProperties("pangrova.policy_context_hash", "a".repeat(64));
+        return SubmitTaskRequest.decode(SubmitTaskRequest.from(task.build()).encode(APPROVAL));
+    }
+
+    private static TaskResource withResults(TaskManager manager, TaskAdmissionAuthority authority) {
+        byte[] key = new byte[32];
+        new java.security.SecureRandom().nextBytes(key);
+        var tickets = new org.pangrova.worker.result.ResultReadTickets(key);
+        return new TaskResource(manager, TestExchangeTransport.INSTANCE, "127.0.0.1", 9090, null,
+                new TaskResource.ResultTicketTransport("grpc", tickets), authority);
+    }
+
+    private static final class ReadAuthority implements TaskAdmissionAuthority.TableFree {
+        private TaskAdmissionProof proof = new TaskAdmissionProof(7L, Instant.now().plusSeconds(30));
+        private int calls;
+        private TaskAdmissionSealRequest seal;
+        private ByteString approval;
+
+        @Override
+        public TaskAdmissionProof verify(TaskAdmissionSealRequest observed) {
+            throw new AssertionError("Detached approval must never use the original source path");
+        }
+
+        @Override
+        public TaskAdmissionProof verifyTableFree(TaskAdmissionSealRequest observed, ByteString evidence) {
+            calls++;
+            seal = observed;
+            approval = evidence;
+            if (proof == null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED, "denied approval");
+            }
+            return proof;
         }
     }
 

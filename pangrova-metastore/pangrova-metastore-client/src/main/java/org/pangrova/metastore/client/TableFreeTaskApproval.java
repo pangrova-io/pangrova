@@ -1,0 +1,114 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.PrivateKey;
+import java.security.Signature;
+import java.security.cert.X509Certificate;
+import java.security.spec.MGF1ParameterSpec;
+import java.security.spec.PSSParameterSpec;
+import java.time.Instant;
+import java.util.HexFormat;
+
+/** Detached approval for one sealed network read. Only the live Meta observation permits admission. */
+@Internal
+public final class TableFreeTaskApproval {
+    private static final int RSA_PSS_SHA256 = 0x0804;
+    private static final int ECDSA_P256_SHA256 = 0x0403;
+    private static final int ED25519 = 0x0807;
+
+    private TableFreeTaskApproval() {}
+
+    /** Sign one approved task with the enrolled Coordinator leaf and original admission commitment. */
+    public static ByteString sign(MetaRoute root, TaskAdmissionSealRequest seal, String tenant,
+            String principal, String acceptanceSha256, String workerId, long enrollmentRevision,
+            Instant expiresAt, X509Certificate leaf, PrivateKey key) {
+        var attempt = seal.getAttempt();
+        var owner = attempt.getExecutionOwner();
+        var request = seal.getCanonicalRequestChecksum();
+        if (!Sha256Digests.isSha256Hex(acceptanceSha256) || enrollmentRevision == 0
+                || !expiresAt.isAfter(Instant.now()) || expiresAt.toEpochMilli() > seal.getDeadlineEpochMs()
+                || !attempt.hasWorkerExecutionIdentity() || owner.getFencingToken() <= 0
+                || attempt.getControlEpoch() <= 0 || request.getDigest().size() != 32
+                || request.getAlgorithm() != org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256) {
+            throw new IllegalArgumentException("Incomplete original task approval");
+        }
+        try {
+            leaf.checkValidity();
+            var envelope = new ByteArrayOutputStream();
+            var fields = new DataOutputStream(envelope);
+            text(fields, tenant);
+            text(fields, principal);
+            fields.write(HexFormat.of().parseHex(acceptanceSha256));
+            text(fields, workerId);
+            fields.writeLong(enrollmentRevision);
+            fields.writeLong(expiresAt.toEpochMilli());
+            frame(fields, leaf.getEncoded());
+
+            var message = new ByteArrayOutputStream();
+            var binding = new DataOutputStream(message);
+            binding.writeBytes("pangrova.table-free-task.v1");
+            binding.writeByte(0);
+            frame(binding, MetaWireCodec.encodeRoute(root).toByteArray());
+            text(binding, attempt.getQueryOrJobId());
+            text(binding, attempt.getTaskId());
+            text(binding, owner.getOwnerId());
+            text(binding, owner.getOwnerIncarnation());
+            binding.writeLong(owner.getFencingToken());
+            binding.writeLong(attempt.getControlEpoch());
+            binding.write(Sha256Digests.sha256().digest(attempt.toByteArray()));
+            request.getDigest().writeTo(binding);
+            binding.write(Sha256Digests.sha256().digest(seal.toByteArray()));
+            envelope.writeTo(binding);
+
+            int scheme = switch (key.getAlgorithm()) {
+                case "RSA" -> RSA_PSS_SHA256;
+                case "EC" -> ECDSA_P256_SHA256;
+                case "EdDSA", "Ed25519" -> ED25519;
+                default -> throw new IllegalArgumentException("Unsupported Coordinator signing key");
+            };
+            var signer = switch (scheme) {
+                case RSA_PSS_SHA256 -> Signature.getInstance("RSASSA-PSS");
+                case ECDSA_P256_SHA256 -> Signature.getInstance("SHA256withECDSA");
+                case ED25519 -> Signature.getInstance("Ed25519");
+                default -> throw new IllegalArgumentException("Unsupported approval scheme");
+            };
+            if (scheme == RSA_PSS_SHA256) {
+                signer.setParameter(new PSSParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, 32, 1));
+            }
+            signer.initSign(key);
+            signer.update(message.toByteArray());
+            byte[] signature = signer.sign();
+            fields.writeShort(scheme);
+            fields.writeShort(signature.length);
+            fields.write(signature);
+            if (envelope.size() > SubmitTaskRequest.MAX_TABLE_FREE_APPROVAL_BYTES) {
+                throw new IllegalArgumentException("Task approval exceeds the wire limit");
+            }
+            return ByteString.copyFrom(envelope.toByteArray());
+        } catch (GeneralSecurityException | IOException failure) {
+            throw new IllegalStateException("Cannot sign the original table-free task", failure);
+        }
+    }
+
+    private static void text(DataOutputStream out, String value) throws IOException {
+        if (value.isBlank()) throw new IllegalArgumentException("Missing task approval identity");
+        frame(out, value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static void frame(DataOutputStream out, byte[] bytes) throws IOException {
+        out.writeInt(bytes.length);
+        out.write(bytes);
+    }
+}

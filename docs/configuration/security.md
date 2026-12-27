@@ -127,6 +127,13 @@ options unset for deployments that do not use the original-task receipt route.
   from a task request. A receipt requires a live registration **and** an already-issued task;
   neither an enrollment nor a successful TLS handshake substitutes for those authorities.
 
+When the private FILE listener uses MetaServer membership, the Worker must present its
+Meta-enrolled leaf on that listener. For each file receipt, publication proof or completion,
+the Coordinator checks the roster pin and the exact live registration, then calls
+`VerifyWorkerPrivatePeer` with purpose `EXISTING_FILE_CUSTODY`. A revoked leaf, changed process,
+expired lease or unavailable authority blocks the operation. The original task and publication
+checks still apply. This check does not enable the listener or provision its durable owners.
+
 ### Verified multipart training exports
 
 To select verified multipart for an ordered training export, configure the destination catalog

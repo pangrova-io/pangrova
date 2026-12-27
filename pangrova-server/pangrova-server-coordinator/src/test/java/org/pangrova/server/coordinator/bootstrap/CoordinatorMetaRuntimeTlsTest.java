@@ -62,6 +62,7 @@ import org.pangrova.protocol.meta.v1.SourceMetadataPrivilege;
 import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.protocol.meta.v1.SourceTaskProgressOutcome;
+import org.pangrova.protocol.meta.v1.SourceTenantMembershipObservation;
 import org.pangrova.protocol.rest.file.StageImportSourceHttp;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
@@ -142,6 +143,7 @@ import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.StageResourceGrant;
+import org.pangrova.query.api.exception.QueryRejectedException;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
@@ -192,6 +194,13 @@ import org.pangrova.protocol.meta.v1.ResolveScopeRouteResponse;
 import org.pangrova.protocol.meta.v1.WatchWorkersRequest;
 import org.pangrova.protocol.meta.v1.WatchWorkersResponse;
 import org.pangrova.protocol.meta.v1.WorkerLease;
+import org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange;
+import org.pangrova.protocol.http.TaskFileCustodyRequest;
+import org.pangrova.protocol.meta.v1.VerifyWorkerPrivatePeerRequest;
+import org.pangrova.protocol.meta.v1.VerifyWorkerPrivatePeerResponse;
+import org.pangrova.protocol.meta.v1.WorkerPrivatePeerObservation;
+import org.pangrova.protocol.meta.v1.WorkerPrivatePeerPurpose;
+import org.pangrova.server.coordinator.http.endpoint.CoordinatorTaskResource;
 import org.pangrova.protocol.meta.v1.WorkerLifecycle;
 import org.pangrova.protocol.meta.v1.WorkerListPage;
 import org.pangrova.protocol.meta.v1.WorkerMemberObservation;
@@ -236,7 +245,9 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -362,26 +373,85 @@ final class CoordinatorMetaRuntimeTlsTest {
         }
     }
 
+    private static MetaCallDeadline executionBudget() {
+        var cap = Duration.ofSeconds(3);
+        return MetaCallDeadline.start(MetaCallDeadline.absoluteAfter(cap), cap);
+    }
+
+    @Test
+    void pinnedFileCustodyRequiresCurrentMetaPeerBeforeOriginalTaskLookup() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            var worker = fixture.authority.issue("custody-worker", "localhost", false);
+            var leaf = certificate(worker.certificateChain());
+            var wrong = certificate(fixture.issuerIdentity.certificateChain());
+            fixture.runtime.start(18080);
+            var registry = fixture.runtime.workerRegistry();
+            var identity = registry.getWorker("worker-a").orElseThrow().registrationIdentity();
+            String pin = fingerprint(worker.certificateChain());
+            var service = fixture.workers;
+            service.expectedPeer = ByteString.copyFrom(HexFormat.of().parseHex(pin));
+            service.expectedCaller = fixture.runtime.currentProcessFence();
+            var observed = new AtomicReference<String>();
+            var exchange = new OrdinaryFileCustodyExchange(id -> {
+                observed.set(id);
+                return null;
+            }, new NativeWriteCommitTracker(), ignored -> { throw new AssertionError("No issued task"); });
+            var custody = CoordinatorTaskResource.FileCustody.registered(Map.of(pin, identity), registry,
+                    Duration.ofSeconds(30), exchange);
+            var payload = TaskFileCustodyRequest.newBuilder().setTaskId("issued-file").build().toByteArray();
+            assertThatThrownBy(() -> custody.receive(wrong, new java.io.ByteArrayInputStream(payload)))
+                    .isInstanceOf(jakarta.ws.rs.ForbiddenException.class);
+            assertThat(service.privateReads).hasValue(0);
+            assertThatThrownBy(() -> custody.receive(leaf, new java.io.ByteArrayInputStream(payload)))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(observed.getAndSet(null)).isEqualTo("issued-file");
+            assertThat(service.privateReads).hasValue(1);
+
+            service.privateDenial = WorkerUnavailable.Reason.PERMISSION_DENIED;
+            assertThatThrownBy(() -> custody.receive(leaf, new java.io.ByteArrayInputStream(payload)))
+                    .isInstanceOf(jakarta.ws.rs.ForbiddenException.class);
+            service.privateDenial = WorkerUnavailable.Reason.UNAVAILABLE;
+            assertThatThrownBy(() -> custody.receive(leaf, new java.io.ByteArrayInputStream(payload)))
+                    .isInstanceOf(jakarta.ws.rs.ServiceUnavailableException.class);
+            service.privateDenial = null;
+            service.changedPeerInventory = true;
+            assertThatThrownBy(() -> custody.receive(leaf, new java.io.ByteArrayInputStream(payload)))
+                    .isInstanceOf(jakarta.ws.rs.ForbiddenException.class);
+            assertThat(service.privateReads).hasValue(4);
+            assertThat(observed.get()).isNull();
+        }
+    }
+
+    private static java.security.cert.X509Certificate certificate(Path path) throws Exception {
+        try (var input = Files.newInputStream(path)) {
+            return (java.security.cert.X509Certificate) CertificateFactory.getInstance("X.509")
+                    .generateCertificate(input);
+        }
+    }
+
     @Test
     void existingExecutionRequiresAcknowledgedReadyOrDrainingMembership() throws Exception {
         try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
             var runtime = fixture.runtime;
-            assertThatThrownBy(runtime::requireExistingExecutionLease).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> runtime.requireExistingExecutionLease(executionBudget()))
+                    .isInstanceOf(IllegalStateException.class);
             runtime.start(18080);
             runtime.requireLive();
-            runtime.requireExistingExecutionLease();
+            runtime.requireExistingExecutionLease(executionBudget());
             var original = runtime.currentProcessFence();
             fixture.coordinator.loseDrainReply = true;
             assertThatThrownBy(runtime::beginDrain).isInstanceOf(io.grpc.StatusRuntimeException.class);
-            assertThatThrownBy(runtime::requireExistingExecutionLease).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> runtime.requireExistingExecutionLease(executionBudget()))
+                    .isInstanceOf(IllegalStateException.class);
 
             runtime.beginDrain();
             assertThat(fixture.coordinator.drainLookups).hasValue(1);
             assertThat(runtime.currentProcessFence()).isEqualTo(original);
             assertThatThrownBy(runtime::requireLive).isInstanceOf(IllegalStateException.class);
-            runtime.requireExistingExecutionLease();
+            runtime.requireExistingExecutionLease(executionBudget());
             runtime.shutdown();
-            assertThatThrownBy(runtime::requireExistingExecutionLease).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> runtime.requireExistingExecutionLease(executionBudget()))
+                    .isInstanceOf(IllegalStateException.class);
             assertThat(fixture.coordinator.events)
                     .containsExactly("register", "markReady", "beginDrain", "retire");
         }
@@ -579,6 +649,33 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     @Test
+    void completedWatchKeepsReadyWorkersVisibleDuringSoftTelemetry() throws Exception {
+        try (var fixture = manualWorkerRefresh()) {
+            fixture.runtime.start(18080);
+            var registry = fixture.runtime.workerRegistry();
+            var original = registry.activeWorkerInfos();
+            assertThat(original).hasSize(1);
+            var service = fixture.workers;
+            var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+            service.blockTelemetry = new java.util.concurrent.CountDownLatch(1);
+            try {
+                var refresh = executor.submit(() -> registry.refresh(MetaCallDeadline.absoluteAfter(Duration.ofSeconds(5))));
+                assertThat(service.telemetryEntered.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                assertThat(service.watches).hasValue(1);
+                assertThat(registry.activeWorkerInfos()).extracting(WorkerInfo::workerId).containsExactly("worker-a");
+                assertThat(refresh.isDone()).isFalse();
+                service.blockTelemetry.countDown();
+                refresh.get(3, java.util.concurrent.TimeUnit.SECONDS);
+                assertThat(registry.activeWorkerInfos()).extracting(WorkerInfo::workerId).containsExactly("worker-a");
+                assertThat(service.lists).hasValue(1);
+            } finally {
+                service.blockTelemetry.countDown();
+                executor.shutdownNow();
+            }
+        }
+    }
+
+    @Test
     void workerTransportFenceAndInvalidCursorRequireAFreshListBeforePlacement() throws Exception {
         try (var fixture = manualWorkerRefresh()) {
             fixture.runtime.start(18080);
@@ -672,7 +769,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                         assertThat(selectedWorker).isEqualTo(worker);
                         emitted[0] = seal;
                         calls.incrementAndGet();
-                    });
+                    }, null);
             emitter.emit(request, worker);
             assertThat(calls).hasValue(1);
             assertThat(emitted[0]).isEqualTo(expected);
@@ -680,7 +777,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                     .isEqualTo(CanonicalTaskAdmissionSeals.create(request.taskRequest())
                             .getCanonicalRequestChecksum().getDigest());
 
-            var failed = new CoordinatorMetaTaskSelectionEmitter(() -> fixture.runtime, null);
+            var failed = new CoordinatorMetaTaskSelectionEmitter(() -> fixture.runtime, null, null);
             assertThatThrownBy(() -> failed.emit(request, worker))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("externally provisioned original SourceAuthority task records");
@@ -699,7 +796,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             fixture.runtime.start(18080);
             var harness = OriginalTaskHarness.create(fixture.runtime);
             var emitter = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
-                    harness.location, harness.accessor, harness.tasks, harness.writes);
+                    harness.location, harness.accessor, harness.tasks, harness.writes, id -> null);
             emitter.emit(harness.request, harness.worker);
             assertThat(fixture.sourceAuthority.registrations).hasValue(1);
             var first = fixture.sourceAuthority.last;
@@ -741,7 +838,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             fixture.runtime.start(18080);
             var harness = OriginalTaskHarness.create(fixture.runtime);
             var emitter = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
-                    harness.location, harness.accessor, harness.tasks, harness.writes);
+                    harness.location, harness.accessor, harness.tasks, harness.writes, id -> null);
             var foreignWorker = new WorkerInfo("worker-a", "worker.example", 8090, 8091, 0,
                     org.pangrova.scheduler.api.enums.HealthState.ACTIVE,
                     org.pangrova.common.enums.MemoryPressure.NONE, 0.1, 0, 4L * 1024 * 1024 * 1024,
@@ -788,7 +885,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             assertThat(fixture.sourceAuthority.registrations).hasValue(2);
 
             var missingRoute = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
-                    null, null, harness.tasks, harness.writes);
+                    null, null, harness.tasks, harness.writes, id -> null);
             assertThatThrownBy(() -> missingRoute.emit(harness.request, harness.worker))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("meta.source-frame-provider.storage.*");
@@ -833,7 +930,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             fixture.runtime.start(18080);
             var harness = new OriginalTaskHarness(fixture.runtime, 257);
             var emitter = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
-                    harness.location, harness.accessor, harness.tasks, harness.writes);
+                    harness.location, harness.accessor, harness.tasks, harness.writes, id -> null);
             assertThatThrownBy(() -> emitter.emit(harness.request, harness.worker))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("registration inputs")
@@ -1086,13 +1183,18 @@ final class CoordinatorMetaRuntimeTlsTest {
         volatile boolean denied;
         volatile boolean unavailable;
 
+        volatile ByteString catalogLeaf = ByteString.EMPTY;
+
         @Override
         public void readCurrentSourceActor(ReadCurrentSourceActorRequest request,
                 StreamObserver<ReadCurrentSourceActorResponse> out) {
-            if (!"authentication-issuer".equals(CLIENT_LEAF.get())
-                    || request.getExpectedRole()
-                    != org.pangrova.protocol.meta.v1.RootEnrollmentRole
-                        .ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER) {
+            boolean writer = "catalog-config-provider".equals(CLIENT_LEAF.get()) && !catalogLeaf.isEmpty()
+                    && request.getExpectedRole() == org.pangrova.protocol.meta.v1.RootEnrollmentRole
+                            .ROOT_ENROLLMENT_ROLE_CATALOG_CONFIG_PROVIDER;
+            boolean issuer = "authentication-issuer".equals(CLIENT_LEAF.get())
+                    && request.getExpectedRole() == org.pangrova.protocol.meta.v1.RootEnrollmentRole
+                            .ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER;
+            if (!writer && !issuer) {
                 out.onNext(ReadCurrentSourceActorResponse.getDefaultInstance());
                 out.onCompleted();
                 return;
@@ -1104,10 +1206,10 @@ final class CoordinatorMetaRuntimeTlsTest {
                             .setRootRoute(request.getRoute().toBuilder().setScopeId(
                                     ByteString.copyFromUtf8("system/root-directory/v1")))
                             .setRegistryRoute(request.getRoute()).setApplied(log(100))
-                            .setObservedAt(at(now.minusMillis(10))).setExpiresAt(at(now.plusSeconds(2)))
-                            .setRole(org.pangrova.protocol.meta.v1.RootEnrollmentRole
-                                    .ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER)
-                            .setCertificateSha256(ByteString.copyFrom(
+                            .setObservedAt(at(now.minusMillis(10)))
+                            .setExpiresAt(writer ? request.getAbsoluteDeadline() : at(now.plusSeconds(2)))
+                            .setRole(request.getExpectedRole())
+                            .setCertificateSha256(writer ? catalogLeaf : ByteString.copyFrom(
                                     HexFormat.of().parseHex("11".repeat(32))))
                             .setEnrollmentRevision(7)
                             .setEnrollmentSha256(ByteString.copyFrom(
@@ -1165,6 +1267,21 @@ final class CoordinatorMetaRuntimeTlsTest {
                     != SourceMetadataPrivilege.SOURCE_METADATA_PRIVILEGE_UNSPECIFIED
                     || request.hasFileCheck();
             aclExpiresAt = now.plus(aclLifetime);
+            if (request.getMembershipOnly() && request.getResolveTenantFromPrincipal()) {
+                var membership = SourceTenantMembershipObservation.newBuilder()
+                        .setRoute(request.getRoute()).setApplied(log(100))
+                        .setObservedAt(at(now)).setObservationExpiresAt(at(aclExpiresAt))
+                        .setAuthorizationRevision(catalogAclRevision)
+                        .setPrincipal(request.getPrincipal()).setTenant(requestTenant)
+                        .setMaxConcurrentQueries(2).setMaxQueuedQueries(4)
+                        .setMaxDailyQueryCount(100).setMaxDailyScanBytes(1024);
+                var reply = ReadSourceCatalogAclResponse.newBuilder().setMembership(membership).build();
+                deliverAcl.accept(() -> {
+                    out.onNext(reply);
+                    out.onCompleted();
+                });
+                return;
+            }
             var observation = SourceCatalogAclObservation.newBuilder()
                     .setRoute(request.getRoute()).setApplied(log(100))
                     .setObservedAt(at(now)).setObservationExpiresAt(at(aclExpiresAt))
@@ -1839,8 +1956,43 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     @Test
+    void catalogConfigProviderUsesOnlyItsEnrolledMtlsChannelAndClosesWithRuntime() throws Exception {
+        try (var fixture = new MetaAuthorityFixture(true)) {
+            var runtime = new CoordinatorMetaRuntime(fixture.selected, COORDINATOR_ID, INCARNATION,
+                    "coordinator.example", NATIVE, TUNING, fixture.sqlSessionSettings);
+            var authority = runtime.catalogConfigProviderAuthority();
+            try (runtime) {
+                assertThat(runtime.hasCatalogConfigProvider()).isTrue();
+                Instant deadline = Instant.now().plusSeconds(3);
+                var workflow = MetaCallDeadline.start(deadline, Duration.ofSeconds(3));
+                var proof = authority.currentProviderActor(deadline, workflow);
+                var actor = authority.requireProviderActor(proof, workflow);
+                assertThat(actor.certificate()).isEqualTo(fixture.selected.catalogConfigProvider()
+                        .orElseThrow().leafSha256());
+                assertThatThrownBy(() -> runtime.sourceCatalogAuthority().requireProviderActor(proof, workflow))
+                        .isInstanceOf(io.grpc.StatusRuntimeException.class);
+                assertThatThrownBy(() -> runtime.sourceCatalogAuthority().currentProviderActor(deadline, workflow))
+                        .isInstanceOf(io.grpc.StatusRuntimeException.class);
+            }
+            assertThat(runtime.hasCatalogConfigProvider()).isFalse();
+            assertThatThrownBy(runtime::catalogConfigProviderAuthority).isInstanceOf(IllegalStateException.class);
+            var end = Instant.now().plusSeconds(3);
+            assertThatThrownBy(() -> authority.currentProviderActor(end,
+                    MetaCallDeadline.start(end, Duration.ofSeconds(3))))
+                    .isInstanceOf(io.grpc.StatusRuntimeException.class);
+            fixture.sourceAuthority.catalogLeaf = fixture.clientLeaf;
+            assertThatThrownBy(() -> new CoordinatorMetaRuntime(fixture.selected, COORDINATOR_ID, INCARNATION,
+                    "coordinator.example", NATIVE, TUNING, fixture.sqlSessionSettings))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("enrollment differs");
+        }
+    }
+
+    @Test
     void dedicatedIssuerAndJournalProviderChannelsUseSelectedMtls() throws Exception {
         try (var fixture = new Fixture()) {
+            assertThat(fixture.runtime.hasCatalogConfigProvider()).isFalse();
+            assertThatThrownBy(fixture.runtime::catalogConfigProviderAuthority)
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("CatalogConfigProvider");
             Instant deadline = Instant.now().plusSeconds(5).truncatedTo(ChronoUnit.MICROS);
             var issuerActor = fixture.runtime.sourceIssuerAuthority().currentIssuerActor(deadline,
                     MetaCallDeadline.start(deadline, Duration.ofSeconds(10)));
@@ -2324,7 +2476,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                     .isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class)
                     .hasMessageContaining("hard lease is not Ready");
             assertThat(fixture.runtime.registeredLeaseLive()).isTrue();
-            assertThatThrownBy(fixture.runtime::requireExistingExecutionLease)
+            assertThatThrownBy(() -> fixture.runtime.requireExistingExecutionLease(executionBudget()))
                     .isInstanceOf(IllegalStateException.class);
             assertThatThrownBy(() -> spaces.create(definition, false))
                     .isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class)
@@ -2514,6 +2666,168 @@ final class CoordinatorMetaRuntimeTlsTest {
                     "dir/file.txt", "read"))
                     .isInstanceOf(org.pangrova.file.api.exception.FileStorageException.class);
             fixture.sourceAuthority.catalogAclUnavailable = false;
+        }
+    }
+
+    private static MetaTenantMembership tenantReader(Fixture fixture) {
+        return new MetaTenantMembership(fixture.runtime.sourceCatalogAuthority(), fixture.runtime::requireTenantReady);
+    }
+
+    private static void holdNextRenewal(Fixture fixture, CountDownLatch release) throws InterruptedException {
+        var entered = new CountDownLatch(1);
+        fixture.coordinator.beforeRenewalReply.set(() -> {
+            entered.countDown();
+            await().pollInterval(Duration.ofMillis(10)).atMost(Duration.ofSeconds(3))
+                    .until(() -> release.getCount() == 0);
+        });
+        assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(fixture.runtime.readyLeaseLive()).isFalse();
+        assertThatThrownBy(fixture.runtime::requireLive).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void tenantReadWaitsOnlyForTheRenewalAlreadyInFlight() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            var reader = tenantReader(fixture);
+            var executor = ManagedExecutorFactory.newSingleThreadExecutor("meta-tenant-before-read");
+            var release = new CountDownLatch(1);
+            try {
+                holdNextRenewal(fixture, release);
+                var pending = executor.submit(() -> reader.resolve("alice", "tenant-a", Duration.ofSeconds(5)));
+                assertThatThrownBy(() -> pending.get(75, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+                assertThat(fixture.sourceAuthority.aclReads).hasValue(0);
+                release.countDown();
+                var selection = pending.get(2, TimeUnit.SECONDS);
+                assertThat(selection.active().tenant()).isEqualTo("tenant-a");
+                selection.requireCurrent().run();
+                assertThat(fixture.sourceAuthority.aclReads).hasValue(1);
+            } finally {
+                release.countDown();
+                executor.shutdownNow();
+                assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
+    @Test
+    void tenantObservationRechecksTheSameReceiptWithoutAnotherRead() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            var reader = tenantReader(fixture);
+            var reply = new java.util.concurrent.CompletableFuture<Runnable>();
+            fixture.sourceAuthority.deliverAcl = reply::complete;
+            var executor = ManagedExecutorFactory.newSingleThreadExecutor("meta-tenant-after-read");
+            var release = new CountDownLatch(1);
+            try {
+                var pending = executor.submit(() -> reader.resolve("alice", "tenant-a", Duration.ofSeconds(5)));
+                var deliver = reply.get(2, TimeUnit.SECONDS);
+                holdNextRenewal(fixture, release);
+                deliver.run();
+                assertThatThrownBy(() -> pending.get(75, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+                release.countDown();
+                var selection = pending.get(2, TimeUnit.SECONDS);
+                assertThat(selection.active().principal()).isEqualTo("alice");
+                fixture.runtime.beginDrain();
+                assertThatThrownBy(selection.requireCurrent()::run).isInstanceOf(QueryRejectedException.class);
+                assertThat(fixture.sourceAuthority.aclReads).hasValue(1);
+            } finally {
+                release.countDown();
+                executor.shutdownNow();
+                assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
+    @Test
+    void tenantReadCannotOutwaitTheOriginalWorkflowOrDispatchAfterTimeout() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            var reader = tenantReader(fixture);
+            var executor = ManagedExecutorFactory.newSingleThreadExecutor("meta-tenant-timeout");
+            var release = new CountDownLatch(1);
+            try {
+                holdNextRenewal(fixture, release);
+                var pending = executor.submit(() -> reader.resolve("alice", "tenant-a", Duration.ofMillis(200)));
+                assertThatThrownBy(() -> pending.get(50, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+                assertThatThrownBy(() -> pending.get(1, TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(QueryRejectedException.class);
+                assertThat(fixture.runtime.readyLeaseLive()).isFalse();
+                release.countDown();
+                await().pollInterval(Duration.ofMillis(10)).atMost(Duration.ofSeconds(2))
+                        .until(fixture.runtime::readyLeaseLive);
+                assertThat(fixture.sourceAuthority.aclReads).hasValue(0);
+            } finally {
+                release.countDown();
+                executor.shutdownNow();
+                assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
+    @Test
+    void interruptedTenantReaderPreservesInterruptAndCannotCancelRenewal() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            var reader = tenantReader(fixture);
+            var executor = ManagedExecutorFactory.newSingleThreadExecutor("meta-tenant-interrupt");
+            var release = new CountDownLatch(1);
+            try {
+                holdNextRenewal(fixture, release);
+                var waiter = new java.util.concurrent.CompletableFuture<Thread>();
+                var pending = executor.submit(() -> {
+                    waiter.complete(Thread.currentThread());
+                    assertThatThrownBy(() -> reader.resolve("alice", "tenant-a", Duration.ofSeconds(5)))
+                            .isInstanceOf(QueryRejectedException.class);
+                    return Thread.currentThread().isInterrupted();
+                });
+                Thread thread = waiter.get(1, TimeUnit.SECONDS);
+                assertThatThrownBy(() -> pending.get(50, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+                thread.interrupt();
+                assertThat(pending.get(1, TimeUnit.SECONDS)).isTrue();
+                assertThat(fixture.runtime.readyLeaseLive()).isFalse();
+                release.countDown();
+                await().pollInterval(Duration.ofMillis(10)).atMost(Duration.ofSeconds(2))
+                        .until(fixture.runtime::readyLeaseLive);
+                assertThat(fixture.sourceAuthority.aclReads).hasValue(0);
+            } finally {
+                release.countDown();
+                executor.shutdownNow();
+                assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
+    @Test
+    void tenantReadDoesNotJoinStatusLookupForAnUnresolvedRenewal() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            var reader = tenantReader(fixture);
+            var executor = ManagedExecutorFactory.newSingleThreadExecutor("meta-tenant-unresolved");
+            var release = new CountDownLatch(1);
+            try {
+                holdNextRenewal(fixture, release);
+                fixture.coordinator.withholdRenewal = true;
+                int renewals = fixture.coordinator.renews.get();
+                var pending = executor.submit(() -> reader.resolve("alice", "tenant-a", Duration.ofSeconds(5)));
+                assertThatThrownBy(() -> pending.get(50, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+                release.countDown();
+                assertThatThrownBy(() -> pending.get(1, TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(QueryRejectedException.class);
+                await().atMost(Duration.ofSeconds(2)).until(() -> fixture.coordinator.renewalLookups.get() > 0);
+                assertThatThrownBy(() -> reader.resolve("alice", "tenant-a", Duration.ofSeconds(5)))
+                        .isInstanceOf(QueryRejectedException.class);
+                assertThat(fixture.coordinator.renews).hasValue(renewals);
+                fixture.coordinator.withholdRenewal = false;
+                await().pollInterval(Duration.ofMillis(10)).atMost(Duration.ofSeconds(2))
+                        .until(fixture.runtime::readyLeaseLive);
+                assertThat(fixture.sourceAuthority.aclReads).hasValue(0);
+            } finally {
+                fixture.coordinator.withholdRenewal = false;
+                release.countDown();
+                executor.shutdownNow();
+                assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+            }
         }
     }
 
@@ -3265,6 +3579,10 @@ final class CoordinatorMetaRuntimeTlsTest {
         final MetaDeploymentSettings.CoordinatorIdentity selected;
 
         MetaAuthorityFixture() throws Exception {
+            this(false);
+        }
+
+        MetaAuthorityFixture(boolean catalogWriter) throws Exception {
             authority = new TestTlsAuthority(temporary);
             serverIdentity = authority.issue("meta", "localhost", false);
             clientIdentity = authority.issue("coordinator", "localhost", false);
@@ -3280,11 +3598,18 @@ final class CoordinatorMetaRuntimeTlsTest {
             var ssl = GrpcSslContexts.forServer(serverIdentity.certificateChain().toFile(),
                     serverIdentity.privateKey().toFile()).trustManager(authority.root().toFile())
                     .clientAuth(ClientAuth.REQUIRE).build();
+            var roles = new java.util.HashMap<>(Map.of(
+                    fingerprint(clientIdentity.certificateChain()), "coordinator",
+                    fingerprint(issuerIdentity.certificateChain()), "authentication-issuer",
+                    fingerprint(providerIdentity.certificateChain()), "query-journal-provider"));
+            var writer = catalogWriter ? authority.issue("catalog-config-provider", "localhost", false) : null;
+            if (writer != null) {
+                String leaf = fingerprint(writer.certificateChain());
+                roles.put(leaf, "catalog-config-provider");
+                sourceAuthority.catalogLeaf = ByteString.copyFrom(HexFormat.of().parseHex(leaf));
+            }
             server = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
-                    .sslContext(ssl).intercept(new LeafInterceptor(Map.of(
-                            fingerprint(clientIdentity.certificateChain()), "coordinator",
-                            fingerprint(issuerIdentity.certificateChain()), "authentication-issuer",
-                            fingerprint(providerIdentity.certificateChain()), "query-journal-provider")))
+                    .sslContext(ssl).intercept(new LeafInterceptor(roles))
                     .addService(root).addService(coordinator).addService(workers)
                     .addService(sourceAuthority)
                     .addService(new JournalService(fingerprint(providerIdentity.certificateChain())))
@@ -3294,7 +3619,17 @@ final class CoordinatorMetaRuntimeTlsTest {
                     "system/root-directory/v1".getBytes(StandardCharsets.US_ASCII), 1, 1, 1,
                     authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(),
                     fingerprint(serverIdentity.certificateChain()));
-            selected = settings.coordinatorIdentity(temporary.toRealPath());
+            if (writer == null) {
+                selected = settings.coordinatorIdentity(temporary.toRealPath());
+            } else {
+                var values = PangrovaCoordinatorMainTest.catalogWriterConfig(authority.root(), clientIdentity,
+                        issuerIdentity, providerIdentity, writer, temporary.toRealPath());
+                values.put("meta.client.port", Integer.toString(port));
+                values.put("meta.client.group-id", HexFormat.of().formatHex(GROUP));
+                values.put("meta.client.peer-certificate-sha256", fingerprint(serverIdentity.certificateChain()));
+                selected = MetaDeploymentSettings.selectCoordinator(
+                        org.pangrova.config.PangrovaConfiguration.fromYaml(values)).orElseThrow();
+            }
         }
 
         @Override
@@ -3344,7 +3679,8 @@ final class CoordinatorMetaRuntimeTlsTest {
                 case "system/coordinator-registry/v1" -> "coordinator".equals(CLIENT_LEAF.get());
                 case "system/worker-registry/v1" -> "coordinator".equals(CLIENT_LEAF.get()) && member != null
                         && member.getLifecycle() == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY;
-                case "system/security-source-publication/v1" -> "authentication-issuer".equals(CLIENT_LEAF.get());
+                case "system/security-source-publication/v1" -> "authentication-issuer".equals(CLIENT_LEAF.get())
+                        || "catalog-config-provider".equals(CLIENT_LEAF.get());
                 case "system/execution-owner/v1" -> "query-journal-provider".equals(CLIENT_LEAF.get());
                 default -> false;
             };
@@ -3718,14 +4054,51 @@ final class CoordinatorMetaRuntimeTlsTest {
         final AtomicInteger emptyLists = new AtomicInteger();
         final java.util.concurrent.CountDownLatch listEntered = new java.util.concurrent.CountDownLatch(1);
         volatile java.util.concurrent.CountDownLatch blockList;
+        final java.util.concurrent.CountDownLatch telemetryEntered = new java.util.concurrent.CountDownLatch(1);
+        volatile java.util.concurrent.CountDownLatch blockTelemetry;
         volatile boolean unavailable;
         volatile boolean includeWorker = true;
         volatile WorkerSoftTelemetry softSample;
         final AnchorInstant memberRegisteredAt = at(Instant.now().minusMillis(20));
 
+        final AtomicInteger privateReads = new AtomicInteger();
+        volatile ByteString expectedPeer;
+        volatile CoordinatorProcessFence expectedCaller;
+        volatile WorkerUnavailable.Reason privateDenial;
+        volatile boolean changedPeerInventory;
+
+        @Override
+        public void verifyWorkerPrivatePeer(VerifyWorkerPrivatePeerRequest request,
+                StreamObserver<VerifyWorkerPrivatePeerResponse> out) {
+            privateReads.incrementAndGet();
+            var result = VerifyWorkerPrivatePeerResponse.newBuilder();
+            var member = listed;
+            if (!"coordinator".equals(CLIENT_LEAF.get()) || !request.getOriginalLeafSha256().equals(expectedPeer)
+                    || request.getPurpose() != WorkerPrivatePeerPurpose.WORKER_PRIVATE_PEER_PURPOSE_EXISTING_FILE_CUSTODY
+                    || !request.getExpected().equals(member.getRegistration().getIdentity())) {
+                result.setUnavailable(WorkerUnavailable.newBuilder().setReason(WorkerUnavailable.Reason.PERMISSION_DENIED));
+            } else if (privateDenial != null) {
+                result.setUnavailable(WorkerUnavailable.newBuilder().setReason(privateDenial));
+            } else {
+                var cut = WorkerReadCut.newBuilder().setRoute(request.getRoute()).setGeneration(1)
+                        .setActivationVersion(1).setApplied(log(5))
+                        .setObservedAt(at(Instant.now().minusMillis(10))).setExpiresAt(request.getAbsoluteDeadline());
+                byte[] inventory = Sha256Digests.sha256().digest(
+                        member.getRegistration().getCapabilityInventory().toByteArray());
+                if (changedPeerInventory) inventory[0] ^= 1;
+                result.setObservation(WorkerPrivatePeerObservation.newBuilder().setCut(cut).setLease(member.getLease())
+                        .setCoordinator(expectedCaller).setPurpose(request.getPurpose())
+                        .setOriginalLeafSha256(expectedPeer).setRootApplied(log(5)).setRootEnrollmentRevision(3)
+                        .setRootAuthorityEpoch(1).setCapabilityInventorySha256(ByteString.copyFrom(inventory)));
+            }
+            out.onNext(result.build());
+            out.onCompleted();
+        }
+
         @Override
         public void readWorkerSoftTelemetry(ReadWorkerSoftTelemetryRequest request,
                 StreamObserver<ReadWorkerSoftTelemetryResponse> out) {
+            awaitRelease(blockTelemetry, telemetryEntered);
             Instant now = Instant.now();
             var cut = WorkerReadCut.newBuilder().setRoute(request.getRoute()).setGeneration(1)
                     .setActivationVersion(1).setApplied(log(5))
@@ -3743,19 +4116,23 @@ final class CoordinatorMetaRuntimeTlsTest {
             out.onCompleted();
         }
 
+        private static void awaitRelease(java.util.concurrent.CountDownLatch release,
+                java.util.concurrent.CountDownLatch entered) {
+            if (release == null) return;
+            entered.countDown();
+            try {
+                if (!release.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                    throw io.grpc.Status.DEADLINE_EXCEEDED.asRuntimeException();
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw io.grpc.Status.CANCELLED.asRuntimeException();
+            }
+        }
+
         @Override
         public void listWorkers(ListWorkersRequest request, StreamObserver<ListWorkersResponse> out) {
-            if (blockList != null) {
-                listEntered.countDown();
-                try {
-                    if (!blockList.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
-                        throw io.grpc.Status.DEADLINE_EXCEEDED.asRuntimeException();
-                    }
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                    throw io.grpc.Status.CANCELLED.asRuntimeException();
-                }
-            }
+            awaitRelease(blockList, listEntered);
             if (unavailable) {
                 deniedLists.incrementAndGet();
                 out.onNext(ListWorkersResponse.newBuilder().setUnavailable(

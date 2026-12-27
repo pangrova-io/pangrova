@@ -355,6 +355,14 @@ public final class SourceCatalogAclView {
                     .toList();
         }
 
+        /** Match catalog administration grants only, excluding schema, table and column grants. */
+        public boolean canAlterCatalog(String catalog) {
+            if (catalog == null || catalog.isBlank() || findCatalog(catalog).isEmpty()) return false;
+            return roleGrants.stream().flatMap(role -> role.grants().stream())
+                    .anyMatch(grant -> "CATALOG".equals(grant.objectType()) && grant.implies("ALTER_CATALOG")
+                            && grant.coversScope(catalog, null, null));
+        }
+
         public boolean canAccessCatalog(String catalog) {
             return authorized(Privilege.SELECT, catalog, null, null);
         }

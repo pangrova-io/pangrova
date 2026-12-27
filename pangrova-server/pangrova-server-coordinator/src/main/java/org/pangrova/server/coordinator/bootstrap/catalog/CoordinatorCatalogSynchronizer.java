@@ -55,6 +55,15 @@ public final class CoordinatorCatalogSynchronizer implements Runnable, AutoClose
         this.callBudget = callBudget;
     }
 
+    /** Bind an original provider write to the currently installed policy and configured object route. */
+    public synchronized CatalogConfigPublication writer() {
+        if (closed || next != Next.POLL || installedPolicy == null || !session.readyLeaseLive()
+                || !(installer instanceof MetaCatalogBaselineInstaller selected)) {
+            throw new IllegalStateException("No current writable catalog policy");
+        }
+        return selected.writer(installedPolicy);
+    }
+
     /** Verifies the catalog cut and storage policy before marking this Coordinator ready. */
     public synchronized void installBaseline() {
         if (closed) throw new IllegalStateException("Catalog synchronization is closed");

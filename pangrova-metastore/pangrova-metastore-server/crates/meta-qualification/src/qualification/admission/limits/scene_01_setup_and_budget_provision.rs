@@ -327,7 +327,7 @@
     // The enrollment, anchor and role grants above are separate proposals.
     // Select the recovery owner only after all three grants commit. A host
     // sampled before the grants can already be a follower at dispatch.
-    let first_leader = recover_on_current_leader(
+    let initial_recovery = recover_on_current_leader(
         &groups,
         &servings,
         &user_addrs,
@@ -335,8 +335,18 @@
         admin_leaf,
         clock.clone(),
         "initial-root",
-    )
-    .await;
+    );
+    let first_leader = match scenario {
+        Scenario::Admissions => initial_recovery.await,
+        Scenario::PeerRecovery => Box::pin(peer_recovery::observe(
+            &provider,
+            &groups,
+            &user_addrs,
+            peer_recovery::Phase::Initial,
+            initial_recovery,
+        ))
+        .await,
+    };
     let admin_channel = mtls_channel(dir, user_addrs[first_leader], "admin").await;
     let mut admin = RecoveryControl::new(admin_channel.clone());
     assert!(
@@ -528,7 +538,7 @@
         3,
     )
     .await;
-    let recover_leader = recover_on_current_leader(
+    let source_recovery = recover_on_current_leader(
         &groups,
         &servings,
         &user_addrs,
@@ -536,12 +546,32 @@
         admin_leaf,
         clock.clone(),
         "source-scope",
-    )
-    .await;
+    );
+    let recover_leader = match scenario {
+        Scenario::Admissions => source_recovery.await,
+        Scenario::PeerRecovery => Box::pin(peer_recovery::observe(
+            &provider,
+            &groups,
+            &user_addrs,
+            peer_recovery::Phase::Source,
+            source_recovery,
+        ))
+        .await,
+    };
     assert_eq!(
         recover_leader, first_leader,
         "root leader changed during source-scope setup"
     );
+    if scenario == Scenario::PeerRecovery {
+        drop(groups);
+        for serving in servings.into_iter().flatten() {
+            serving.shutdown().await.unwrap();
+        }
+        provider_stop.send(()).unwrap();
+        drop(provider);
+        provider_task.await.unwrap();
+        return;
+    }
     active_nonroot.push(source_route.clone());
 
     // Immutable budget creation semantics: exact replay returns the original

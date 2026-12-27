@@ -10,6 +10,7 @@ import org.pangrova.config.MetaSqlSessionSettings;
 import org.pangrova.coordination.api.membership.WorkerShuffleDeployment;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.coordinator.worker.WorkerManager;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.CoordinatorCatalogBaselineClient;
@@ -19,6 +20,7 @@ import org.pangrova.metastore.client.MetaClient;
 import org.pangrova.metastore.client.MetaClientConfig;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient;
 import org.pangrova.metastore.client.RegistryDiscovery;
+import org.pangrova.metastore.client.SourceCatalogAuthorityClient;
 import org.pangrova.metastore.client.SourceIssuerAuthorityClient;
 import org.pangrova.metastore.client.SourcePublicationAuthorityClient;
 import org.pangrova.protocol.meta.v1.CoordinatorMemberLifecycle;
@@ -78,6 +80,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     private final MetaClient client;
     private final MetaClient issuerClient;
     private final MetaClient providerClient;
+    private final MetaClient catalogConfigClient;
     private final MetaRoute rootRoute;
     private final MetaRoute coordinatorRegistryRoute;
     private final MetaRoute sourceRoute;
@@ -124,6 +127,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         MetaClientDeployment opened = new MetaClientDeployment(settings);
         MetaClient openedIssuer = null;
         MetaClient openedProvider = null;
+        MetaClient openedCatalog = null;
         ScheduledExecutorService createdScheduler = null;
         try {
             opened.client().requireLocalLeafSha256(selected.leafSha256());
@@ -141,23 +145,44 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                     selectedRoot, SOURCE_SCOPE, MetaCallDeadline.absoluteAfter(tuning.callBudget()));
             this.executionRoute = openedProvider.resolveScopeRoute(selectedRoot, EXECUTION_SCOPE,
                     MetaCallDeadline.absoluteAfter(tuning.callBudget()));
+            if (selected.catalogConfigProvider().isPresent()) {
+                var role = selected.catalogConfigProvider().orElseThrow();
+                openedIssuer.requireLocalLeafSha256(role.issuerLeafSha256());
+                openedProvider.requireLocalLeafSha256(role.journalLeafSha256());
+                openedCatalog = dedicated(settings, role.certificateChain(), role.privateKey());
+                openedCatalog.requireLocalLeafSha256(role.leafSha256());
+                verifyCatalogProvider(openedCatalog, role.leafSha256());
+            }
+            this.catalogConfigClient = openedCatalog;
             this.deployment = opened;
             this.client = opened.client();
-            this.workerRegistry = new MetaWorkerRegistry(shuffleDeployment);
+            this.workerRegistry = new MetaWorkerRegistry(shuffleDeployment, () -> {
+                requireLive();
+                return currentProcessFence();
+            }, tuning.callBudget());
             createdScheduler = ManagedExecutorFactory.newScheduledThreadPool("coordinator-meta", 3);
             this.scheduler = createdScheduler;
         } catch (RuntimeException | Error failure) {
-            if (createdScheduler != null) {
-                createdScheduler.shutdownNow();
-            }
-            if (openedProvider != null) {
-                openedProvider.close();
-            }
-            if (openedIssuer != null) {
-                openedIssuer.close();
-            }
-            opened.close();
+            ResourceCloser.closeAll(failure,
+                    ResourceCloser.present(createdScheduler, ScheduledExecutorService::shutdownNow),
+                    ResourceCloser.present(openedCatalog, MetaClient::close),
+                    ResourceCloser.present(openedProvider, MetaClient::close),
+                    ResourceCloser.present(openedIssuer, MetaClient::close),
+                    opened::close);
             throw failure;
+        }
+    }
+
+    private void verifyCatalogProvider(MetaClient selected, String leaf) {
+        var deadline = MetaCallDeadline.absoluteAfter(tuning.callBudget());
+        var workflow = MetaCallDeadline.start(deadline, tuning.callBudget());
+        if (!sourceRoute.equals(selected.resolveScopeRoute(rootRoute, SOURCE_SCOPE, deadline))) {
+            throw new IllegalStateException("CatalogConfigProvider resolved a different source route");
+        }
+        var authority = selected.sourceCatalogAuthority(sourceRoute);
+        var proof = authority.currentProviderActor(deadline, workflow);
+        if (!leaf.equals(authority.requireProviderActor(proof, workflow).certificate())) {
+            throw new IllegalStateException("CatalogConfigProvider enrollment differs from the selected leaf");
         }
     }
 
@@ -300,6 +325,16 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         return response.getEnrollment();
     }
 
+    /** Re-read the live grant on the execution route before signing a remote read. */
+    ExecutionAnchor currentReadOwner(String executionId, Instant deadline) {
+        requireLive();
+        var live = client.readCurrentExecutionAnchor(executionRoute, executionId, deadline,
+                java.util.OptionalLong.empty()).orElseThrow(
+                        () -> new IllegalStateException("Read execution no longer has a live owner"));
+        requireLive();
+        return live;
+    }
+
     /** Original selected execution-owner client bound to the current own process fence. */
     synchronized ExecutionOwnerClient executionOwner(int maxAnchors) {
         if (session == null || closed || retired) {
@@ -380,8 +415,26 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         return client.managedIcebergCatalogAuthority(sourceRoute);
     }
 
+    org.pangrova.server.coordinator.bootstrap.catalog.CatalogConfigPublication catalogWriter() {
+        requireLive();
+        return catalogs.writer();
+    }
+
+    /** Whether dedicated catalog configuration custody is available in this deployment. */
+    public boolean hasCatalogConfigProvider() {
+        return catalogConfigClient != null && !stopping && !closed && !retired;
+    }
+
+    /** Dedicated role for catalog configuration custody. Each write still requires a current actor proof. */
+    public synchronized SourceCatalogAuthorityClient catalogConfigProviderAuthority() {
+        if (!hasCatalogConfigProvider()) {
+            throw new IllegalStateException("Dedicated Meta CatalogConfigProvider is unavailable");
+        }
+        return catalogConfigClient.sourceCatalogAuthority(sourceRoute);
+    }
+
     /** Selected source catalog/ACL read client on the same authenticated channel. */
-    synchronized org.pangrova.metastore.client.SourceCatalogAuthorityClient sourceCatalogAuthority() {
+    synchronized SourceCatalogAuthorityClient sourceCatalogAuthority() {
         if (closed || retired) {
             throw new IllegalStateException("Coordinator Meta runtime is closed");
         }
@@ -432,10 +485,29 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         }
     }
 
+    void requireTenantReady(MetaCallDeadline workflow) {
+        requireConfirmedReady(workflow);
+    }
+
+    private void requireConfirmedReady(MetaCallDeadline workflow) {
+        CoordinatorMembershipSession selected = session;
+        if (selected == null || !started || stopping || closed || retired) {
+            throw new IllegalStateException("Coordinator Meta authority is not Ready");
+        }
+        selected.requireConfirmedReady(workflow);
+        if (selected != session || stopping || closed || retired) {
+            throw new IllegalStateException("Coordinator Meta authority changed");
+        }
+    }
+
     /** Only a confirmed drain of this started process can outlive Ready for an existing execution. */
-    void requireExistingExecutionLease() {
-        if (readyLeaseLive()) return;
-        if (!started || !stopping || !drainCommitted || !registeredLeaseLive()) {
+    void requireExistingExecutionLease(MetaCallDeadline workflow) {
+        workflow.requireLive();
+        if (!stopping) {
+            requireConfirmedReady(workflow);
+            return;
+        }
+        if (!started || !drainCommitted || !registeredLeaseLive()) {
             throw new IllegalStateException(
                     "Coordinator Meta existing execution requires a live Ready or Draining lease");
         }
@@ -647,6 +719,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                         selectedDiscovery.close();
                     }
                 },
+                ResourceCloser.present(catalogConfigClient, MetaClient::close),
                 providerClient::close,
                 issuerClient::close,
                 deployment::close);

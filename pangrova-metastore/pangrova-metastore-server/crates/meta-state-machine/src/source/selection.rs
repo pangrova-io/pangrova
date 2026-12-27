@@ -609,6 +609,43 @@ impl<'a, 'b> Selected<'a, 'b> {
         }
         Ok(Some(q))
     }
+    /// Select the exact joined registration and lease under this registry clock.
+    pub(super) fn registered_worker(
+        &mut self,
+        identity: &registry::WorkerIdentity,
+        now: meta_protocol::command::InstantValue,
+    ) -> io::Result<Option<WorkerMember>> {
+        let Some(raw) = self.get(
+            registry::registration_key(self.generation, WORKER_REGISTRY_SCOPE, identity)
+                .map_err(err)?,
+        )?
+        else {
+            return Ok(None);
+        };
+        let registration = WorkerRegistrationRecord::decode(&raw).map_err(err)?;
+        prior(registration.revision, self.previous)?;
+        let Some(raw) = self.get(
+            registry::lease_key(self.generation, WORKER_REGISTRY_SCOPE, identity).map_err(err)?,
+        )?
+        else {
+            return Ok(None);
+        };
+        let lease = WorkerLeaseRecord::decode(&raw).map_err(err)?;
+        prior(lease.revision, self.previous)?;
+        let member = WorkerMember::join_records(registration, lease).map_err(err)?;
+        let Some(raw) =
+            self.get(state::clock_key(self.generation, WORKER_REGISTRY_SCOPE).map_err(err)?)?
+        else {
+            return Ok(None);
+        };
+        let (cr, floor) = state::decode_clock(&raw).map_err(err)?;
+        prior(cr, self.previous)?;
+        if floor > now || member.registered_at > floor {
+            return Ok(None);
+        }
+        Ok(Some(member))
+    }
+
     pub(super) fn stage_worker(
         &mut self,
         expected: &StageWorker,
@@ -642,43 +679,9 @@ impl<'a, 'b> Selected<'a, 'b> {
         if !self.actor_process(&enrollment, enrollment_revision)? {
             return Ok(None);
         }
-        let Some(raw) = self.get(
-            registry::registration_key(
-                self.generation,
-                WORKER_REGISTRY_SCOPE,
-                &expected.fence.identity,
-            )
-            .map_err(err)?,
-        )?
-        else {
+        let Some(member) = self.registered_worker(&expected.fence.identity, now)? else {
             return Ok(None);
         };
-        let registration = WorkerRegistrationRecord::decode(&raw).map_err(err)?;
-        prior(registration.revision, self.previous)?;
-        let Some(raw) = self.get(
-            registry::lease_key(
-                self.generation,
-                WORKER_REGISTRY_SCOPE,
-                &expected.fence.identity,
-            )
-            .map_err(err)?,
-        )?
-        else {
-            return Ok(None);
-        };
-        let lease = WorkerLeaseRecord::decode(&raw).map_err(err)?;
-        prior(lease.revision, self.previous)?;
-        let member = WorkerMember::join_records(registration, lease).map_err(err)?;
-        let Some(raw) =
-            self.get(state::clock_key(self.generation, WORKER_REGISTRY_SCOPE).map_err(err)?)?
-        else {
-            return Ok(None);
-        };
-        let (cr, floor) = state::decode_clock(&raw).map_err(err)?;
-        prior(cr, self.previous)?;
-        if floor > now || member.registered_at > floor {
-            return Ok(None);
-        }
         // This must be a real current typed source release installed by the
         // dedicated original signer. Absence is never inferred from telemetry,
         // root worker certificate, or the incoming request.

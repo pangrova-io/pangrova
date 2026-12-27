@@ -89,7 +89,7 @@ record LiveCatalogChange(CoordinatorMembershipReceipt member, WorkerWatchPositio
         var anchor = LiveQueryJournal.acquireTenant(owners, QUERY, end);
         var owner = session.requireNewQueryOwner(owners, anchor, workflow).owner();
         var draft = alter(prior, owner, policy.observation());
-        var subject = attest(issuer.sourceIssuerAuthority(source), draft, end, workflow);
+        var subject = attest(issuer.sourceIssuerAuthority(source), draft, "ALTER CATALOG lake", end, workflow);
         var writer = new Writer(coordinator.sourceCatalogAuthority(source), provider.sourceCatalogAuthority(source),
                 draft, subject, policy.observation(), end, workflow);
         var saved = writer.save(directory);
@@ -176,15 +176,15 @@ record LiveCatalogChange(CoordinatorMembershipReceipt member, WorkerWatchPositio
                 new CatalogDraft(update, target, hash));
     }
 
-    private static String attest(SourceIssuerAuthorityClient client, DraftIntent draft, Instant end,
+    static String attest(SourceIssuerAuthorityClient client, DraftIntent draft, String statement, Instant end,
             MetaCallDeadline workflow) {
         Instant authenticated = Instant.now();
         var identity = client.requireIssuerActor(USER, client.currentIssuerActor(end, workflow), workflow);
         var open = new OpenSession(UUID.randomUUID(), hash("catalog-open"), List.of(), 300_000L);
         var opened = client.mutateSession(identity, open, end, workflow);
         var session = assertInstanceOf(SessionCommitted.class, opened, opened::toString);
-        var intent = new FreezeQuery(identity, QUERY, new Session(session.session(), session.revision()),
-                hash("ALTER CATALOG lake"), session.properties());
+        var intent = new FreezeQuery(identity, draft.queryId(), new Session(session.session(), session.revision()),
+                hash(statement), session.properties());
         var frozen = client.freeze(intent, end, workflow);
         var selected = assertInstanceOf(VerifiedAdmission.class, frozen, frozen::toString);
         var attestation = client.issueSubject(identity, selected, authenticated, end,
@@ -192,10 +192,35 @@ record LiveCatalogChange(CoordinatorMembershipReceipt member, WorkerWatchPositio
         return assertInstanceOf(SubjectCommitted.class, attestation, attestation::toString).attestationSha256();
     }
 
-    private record Writer(SourceCatalogAuthorityClient coordinator, SourceCatalogAuthorityClient provider,
+    interface Storage {
+        ObjectRef put(ObjectTarget target) throws IOException;
+        void verify(ObjectRef original) throws IOException;
+    }
+
+    record Writer(SourceCatalogAuthorityClient coordinator, SourceCatalogAuthorityClient provider,
             DraftIntent original, String subject, CoordinatorCatalogConfigPolicy policy, Instant end,
             MetaCallDeadline workflow) {
         SourceAuthorityMutationReceipt save(Path directory) throws IOException {
+            return save(new Storage() {
+                @Override
+                public ObjectRef put(ObjectTarget target) throws IOException {
+                    var version = UUID.randomUUID().toString();
+                    Path physical = directory.resolve(target.target().objectKey()).resolve(version);
+                    Files.createDirectories(physical.getParent());
+                    Files.write(physical, configuration(), StandardOpenOption.CREATE_NEW, StandardOpenOption.SYNC);
+                    return new ObjectRef(target.target().acknowledged(version), target.contentSha256());
+                }
+
+                @Override
+                public void verify(ObjectRef original) throws IOException {
+                    var revision = original.revision();
+                    var physical = directory.resolve(revision.objectKey()).resolve(revision.versionId());
+                    assertArrayEquals(configuration(), Files.readAllBytes(physical));
+                }
+            });
+        }
+
+        SourceAuthorityMutationReceipt save(Storage storage) throws IOException {
             var selected = provider.currentProviderActor(end, workflow);
             var actor = provider.requireProviderActor(selected, workflow);
             var start = new Start(actor);
@@ -204,19 +229,14 @@ record LiveCatalogChange(CoordinatorMembershipReceipt member, WorkerWatchPositio
             var entering = provider.mutate(original, subject, start, end, workflow);
             var entry = assertInstanceOf(Entered.class, entering, entering::toString);
             var proof = entry.claimStart(original, subject, start, end, workflow);
-            var target = original.draft().target();
-            var version = UUID.randomUUID().toString();
-            Path physical = directory.resolve(target.target().objectKey()).resolve(version);
-            Files.createDirectories(physical.getParent());
-            Files.write(physical, configuration(), StandardOpenOption.CREATE_NEW, StandardOpenOption.SYNC);
-            var ref = new ObjectRef(target.target().acknowledged(version), target.contentSha256());
+            var ref = storage.put(original.draft().target());
             var ack = provider.mutate(original, subject, new Ack(actor, proof, ref), end, workflow);
             assertInstanceOf(Committed.class, ack, ack::toString);
             var live = transfer(start, LIVE);
             assertEquals(ref, live.acknowledged().orElseThrow());
             assertEquals(ref, transfer(start, CUSTODY).acknowledged().orElseThrow());
             live.requireLiveVerification(workflow);
-            assertArrayEquals(configuration(), Files.readAllBytes(physical));
+            storage.verify(ref);
             var draft = original.draft();
             var verify = new Verify(actor, proof, ref, draft.projection(), draft.configurationFingerprint());
             var checked = provider.mutate(original, subject, verify, end, workflow);

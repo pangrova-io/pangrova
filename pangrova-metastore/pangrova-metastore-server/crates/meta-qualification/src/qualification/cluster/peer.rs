@@ -18,7 +18,8 @@ use openraft::{
     type_config::alias::{LogIdOf, VoteOf},
     RaftNetworkV2,
 };
-use std::{path::Path, sync::Arc, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{sync::Arc, time::Duration};
 use tonic::{transport::Channel, Code};
 use wire::meta_peer_service_client::MetaPeerServiceClient;
 
@@ -144,13 +145,14 @@ async fn denied_unary(
 }
 
 pub(super) async fn verify(
-    dir: &Path,
+    cluster: &super::SignedRootCluster,
     hosts: &[RunningHost],
     leader: &RunningGroup,
     authority: Arc<LocalRootAuthority>,
     settings: ValidatedHost,
     genesis: PersistedLogId,
 ) {
+    let dir = &cluster.root.0;
     let settings = QualificationPeerHost::from_validated(settings).unwrap();
     let sender = leader.placement().node_id;
     assert_eq!(leader.placement(), &settings.group().placement);
@@ -221,6 +223,64 @@ pub(super) async fn verify(
             ..route.clone()
         };
         denied_unary(&mut valid, &stale, &vote, &id).await;
+        let expected = cluster
+            .verified
+            .manifest()
+            .expected_membership(limits.membership)
+            .unwrap();
+        assert_eq!(expected, cut.membership);
+        let claim = wire::PeerRootGenesisAppliedRequest {
+            route: Some(route.clone()),
+            signed_manifest_sha256: cluster.verified.body_sha256().to_vec(),
+            root_genesis_sha256: cluster.verified.manifest().root_genesis_sha256.to_vec(),
+            initial_membership_sha256: Sha256::digest(expected.encode(limits.membership).unwrap())
+                .to_vec(),
+            genesis_committed_at: Some(crate::qualification::wire::wire_log(genesis)),
+        };
+        assert_eq!(
+            wrong
+                .read_root_genesis_applied(claim.clone())
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+        let proof = valid
+            .read_root_genesis_applied(claim.clone())
+            .await
+            .unwrap()
+            .into_inner();
+        let node = descriptor
+            .replica_nodes
+            .iter()
+            .find(|n| n.placement.node_id == to)
+            .unwrap();
+        assert_eq!(
+            proof.reversed_route,
+            Some(wire::PeerRoute {
+                sender_node_id: route.target_node_id,
+                target_node_id: route.sender_node_id,
+                sender_storage_generation: route.target_storage_generation,
+                target_storage_generation: route.sender_storage_generation,
+                ..route.clone()
+            })
+        );
+        assert_eq!(proof.process_incarnation, node.process_incarnation);
+        assert_eq!(proof.peer_certificate_sha256, node.peer_certificate_sha256);
+        assert_eq!(
+            proof.initial_membership_log_id,
+            Some(crate::qualification::wire::wire_log(
+                endpoint.membership_log_id
+            ))
+        );
+        assert_eq!(proof.genesis_committed_at, claim.genesis_committed_at);
+        assert_eq!(proof.applied, Some(id.clone()));
+        assert_eq!(proof.signed_manifest_sha256, claim.signed_manifest_sha256);
+        assert_eq!(proof.root_genesis_sha256, claim.root_genesis_sha256);
+        assert_eq!(
+            proof.initial_membership_sha256,
+            claim.initial_membership_sha256
+        );
         let header = snapshot::header(&descriptor, genesis, &cut, limits, route, vote, id);
         snapshot::denied_and_interrupted(&mut wrong, &mut valid, header).await;
         assert_eq!(requests(&target, "vote_requests_total"), votes);

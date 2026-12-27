@@ -244,6 +244,11 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
         }
 
         @Override
+        public String acceptanceSha256() {
+            return binding.acceptanceSha256();
+        }
+
+        @Override
         public void requireBranchCapacity(BranchSelection selection) {
             MetaQueryReceiptFrame.requireBranchCapacity(binding.owner(), selection, binding.maximumEventBytes());
         }

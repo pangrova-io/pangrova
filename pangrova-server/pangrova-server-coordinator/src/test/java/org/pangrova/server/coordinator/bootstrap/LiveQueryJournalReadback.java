@@ -47,11 +47,13 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 
-/** Reopen the exact original SHOW acceptance using only observations made independently of its storage read. */
+/** Reopen the exact original SQL acceptance using only observations made independently of its storage read. */
 public record LiveQueryJournalReadback(ExecutionAnchor grant, JournalEventContext initial,
         JournalEventContext terminal, QueryOwnerEndpoint originalEndpoint, QueryTerminalOutcome outcome,
-        List<ExactObjectRevision> versions) {
+        List<ExactObjectRevision> versions, Optional<SourceIssuerIntentCodec.Session> selection) {
     static final String KEY = "show-catalogs-original";
+    static final String ALTER_KEY = "alter-lake";
+    static final String ALTER = "ALTER CATALOG lake SET PROPERTIES ('client.note' = 'edition-two')";
     private static final Duration CALL = Duration.ofSeconds(5);
     private static final SourceIssuerIntentCodec.Owner SUBJECT =
             new SourceIssuerIntentCodec.Owner("tenant-a", "lake-owner");
@@ -61,7 +63,7 @@ public record LiveQueryJournalReadback(ExecutionAnchor grant, JournalEventContex
     }
 
     static LiveQueryJournalReadback capture(QueryStateMachine local, SubmitQueryResponse receipt,
-            List<ExactObjectRevision> versions) {
+            List<ExactObjectRevision> versions, Optional<SourceIssuerIntentCodec.Session> selection) {
         String query = receipt.queryId();
         var accepted = local.journalEvent(QueryState.QUEUED, () -> {
             throw new AssertionError("The host never retained the accepted event");
@@ -77,9 +79,10 @@ public record LiveQueryJournalReadback(ExecutionAnchor grant, JournalEventContex
         assertEquals(receipt.ownerEndpoint(), accepted.acceptance().receipt().ownerEndpoint());
         assertEquals(local.journalGrant().ownerId(), receipt.ownerEndpoint().coordinatorId());
         assertEquals(local.journalGrant().ownerIncarnation(), receipt.ownerEndpoint().incarnation());
-        assertEquals(new QueryTerminalOutcome(ResultDisposition.UNAVAILABLE, null, null), finished.terminalOutcome());
+        var expected = selection.isPresent() ? ResultDisposition.NONE : ResultDisposition.UNAVAILABLE;
+        assertEquals(new QueryTerminalOutcome(expected, null, null), finished.terminalOutcome());
         return new LiveQueryJournalReadback(local.journalGrant(), accepted.context(), finished.context(),
-                receipt.ownerEndpoint(), finished.terminalOutcome(), versions);
+                receipt.ownerEndpoint(), finished.terminalOutcome(), versions, selection);
     }
 
     public record Journal(AcceptedRecord record, long revision, QueryJournalProviderPolicyObservation policy) {}
@@ -93,16 +96,24 @@ public record LiveQueryJournalReadback(ExecutionAnchor grant, JournalEventContex
         var workflow = MetaCallDeadline.start(deadline, CALL);
         var issuerActor = issuer.sourceIssuerAuthority(source).currentIssuerActor(deadline, workflow);
         var providerActor = storage.currentProviderActor(deadline, workflow);
-        String key = QueryRequestFingerprint.keyDigest(KEY);
+        String key = QueryRequestFingerprint.keyDigest(selection.isPresent() ? ALTER_KEY : KEY);
         var conflict = reader.readAcceptance(source, SUBJECT, key, fingerprint("SHOW SCHEMAS"), issuerActor,
                 storage, providerActor, deadline, workflow);
         assertEquals(QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_CONFLICT,
                 assertInstanceOf(RetainedCondition.class, conflict, conflict::toString).condition());
-        String scoped = fingerprint("SHOW CATALOGS");
+        String scoped = fingerprint(selection.isPresent() ? ALTER : "SHOW CATALOGS");
         var result = reader.readAcceptance(source, SUBJECT, key, scoped, issuerActor, storage, providerActor,
                 deadline, workflow);
         var proof = assertInstanceOf(VerifiedAcceptance.class, result, result::toString);
         proof.requireLive(workflow);
+        if (selection.isPresent()) {
+            var history = reader.readQueryHistory(source, SUBJECT, grant.executionId(), issuerActor, storage,
+                    providerActor, deadline, workflow);
+            var byId = assertInstanceOf(VerifiedAcceptance.class, history, history::toString);
+            byId.requireLive(workflow);
+            assertEquals(proof.record(), byId.record());
+            assertEquals(Optional.of(true), byId.executionRetired(workflow));
+        }
         var read = storage.redeemAcceptedFrame(proof, providerActor, deadline, workflow);
         var frame = assertInstanceOf(VerifiedAcceptedFrame.class, read, read::toString);
         frame.requireLive(workflow);
@@ -148,8 +159,10 @@ public record LiveQueryJournalReadback(ExecutionAnchor grant, JournalEventContex
         return new Journal(record, frame.observation().getPrimaryRevision(), policy);
     }
 
-    private static String fingerprint(String sql) {
-        return SourceIssuerIntentCodec.scopedRequestCommitment(SUBJECT, new SourceIssuerIntentCodec.Ordinary(),
+    private String fingerprint(String sql) {
+        SourceIssuerIntentCodec.QueryOrigin origin = selection.isPresent()
+                ? selection.orElseThrow() : new SourceIssuerIntentCodec.Ordinary();
+        return SourceIssuerIntentCodec.scopedRequestCommitment(SUBJECT, origin,
                 QueryRequestFingerprint.request(new SubmitQueryRequest(sql, Map.of())));
     }
 

@@ -51,6 +51,13 @@ public final class MetaDeploymentOptions {
             "meta.client.query-journal-provider.private-key",
             "Enrolled QueryJournalProvider PEM private key for accepted query assignments");
 
+    public static final ConfigOption<String> CATALOG_CONFIG_PROVIDER_CERTIFICATE_CHAIN = required(
+            "meta.client.catalog-config-provider.certificate-chain",
+            "Enrolled CatalogConfigProvider PEM leaf and certificate chain for catalog configuration writes");
+    public static final ConfigOption<String> CATALOG_CONFIG_PROVIDER_PRIVATE_KEY = required(
+            "meta.client.catalog-config-provider.private-key",
+            "Enrolled CatalogConfigProvider PEM private key for catalog configuration writes");
+
     private static ConfigOption<String> required(String key, String description) {
         return ConfigOptions.key(key).stringType().withDescription(description).build();
     }

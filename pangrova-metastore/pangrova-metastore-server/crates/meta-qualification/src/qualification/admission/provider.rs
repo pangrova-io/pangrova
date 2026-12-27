@@ -18,6 +18,7 @@ pub(super) struct ProviderStub {
     pub(super) verify_calls: Arc<AtomicU64>,
     pub(super) read_calls: Arc<AtomicU64>,
     pub(super) reverse_reads: Arc<AtomicU64>,
+    pub(super) retained: peer_recovery::RetainedRead,
 }
 
 impl ProviderStub {
@@ -112,6 +113,7 @@ pub(super) async fn start_provider(
         verify_calls: Arc::new(AtomicU64::new(0)),
         read_calls: Arc::new(AtomicU64::new(0)),
         reverse_reads: Arc::new(AtomicU64::new(0)),
+        retained: peer_recovery::RetainedRead::default(),
     };
     let provider_listener = TcpListener::bind(provider_addr).await.unwrap();
     let provider_dir = dir;
@@ -326,6 +328,11 @@ impl wire::meta_backup_provider_service_server::MetaBackupProviderService for Pr
             &caller_leaf,
         )
         .await?;
+        if req.offset == Some(0) && req.length == Some(1) {
+            self.retained
+                .authorized(req.absolute_deadline.as_ref().unwrap())
+                .await?;
+        }
         let original = req
             .original
             .as_ref()

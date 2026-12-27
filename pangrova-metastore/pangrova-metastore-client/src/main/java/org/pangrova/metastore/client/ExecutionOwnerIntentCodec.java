@@ -96,7 +96,8 @@ final class ExecutionOwnerIntentCodec {
     }
 
     static byte[] tenantIdBytes(String tenant) {
-        require(tenant != null && !tenant.isEmpty() && tenant.length() <= MAX_TENANT_BYTES
+        if (tenant == null) throw new IllegalArgumentException("Invalid tenant identity");
+        require(!tenant.isEmpty() && tenant.length() <= MAX_TENANT_BYTES
                 && tenant.equals(tenant.strip())
                 && !Character.isSpaceChar(tenant.codePointAt(0))
                 && !Character.isSpaceChar(tenant.codePointBefore(tenant.length()))

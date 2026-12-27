@@ -1,5 +1,6 @@
 package org.pangrova.worker.task.admission;
 
+import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 
@@ -17,4 +18,10 @@ public interface TaskAdmissionAuthority {
      * @return verified original control epoch and proof expiry
      */
     TaskAdmissionProof verify(TaskAdmissionSealRequest seal);
+
+    /** Only implementations with independent table-free approval verification may accept those tasks. */
+    interface TableFree extends TaskAdmissionAuthority {
+        /** Verifies the exact detached approval against the original network seal and current Ready membership. */
+        TaskAdmissionProof verifyTableFree(TaskAdmissionSealRequest seal, ByteString approval);
+    }
 }

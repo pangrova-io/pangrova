@@ -104,6 +104,7 @@ impl Placement<'_> {
         node: usize,
         cert: &str,
         qualified: &QualifiedGroupProvision,
+        peer: SocketAddr,
     ) {
         let mut client = Client::new(mtls_channel(self.dir, self.root_peer, cert).await);
         denied(
@@ -154,6 +155,47 @@ impl Placement<'_> {
                 .encode()
                 .unwrap()
         );
+
+        let descriptor = &self.pending.original.manifest.descriptor;
+        let target = &descriptor.replica_nodes[node];
+        let claim = wire::PeerLocalGroupReadinessRequest {
+            cluster_incarnation: target.placement.cluster_incarnation.clone(),
+            group_id: target.placement.group_id.clone(),
+            node_id: Some(target.placement.node_id),
+            storage_generation: Some(target.placement.storage_generation),
+            process_incarnation: target.process_incarnation.clone(),
+            root_applied: Some(wire_log(applied)),
+            qualification_sha256: Sha256::digest(&reply.canonical_qualified_group_witness).to_vec(),
+            absolute_deadline: Some(wire_time(shift(self.clock.now().unwrap(), 5))),
+        };
+        let mut local = Client::new(mtls_channel(self.dir, peer, cert).await);
+        let mut stale = claim.clone();
+        stale.qualification_sha256[0] ^= 1;
+        denied(local.read_local_group_readiness(stale).await);
+        let mut other = Client::new(mtls_channel(self.dir, peer, "admin").await);
+        denied(other.read_local_group_readiness(claim.clone()).await);
+        let ready = local
+            .read_local_group_readiness(claim.clone())
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(ready.original, Some(claim));
+        assert_eq!(
+            ready.responder_certificate_sha256,
+            target.peer_certificate_sha256
+        );
+        assert_eq!(
+            ready.group_membership,
+            Some(wire_log(descriptor.membership_log_id))
+        );
+        assert_eq!(
+            ready.bootstrap_committed,
+            Some(wire_log(qualified.bootstrap_committed))
+        );
+        assert!(applied.at_or_before(from_wire_log(ready.root_applied.as_ref().unwrap())));
+        assert!(qualified
+            .bootstrap_committed
+            .at_or_before(from_wire_log(ready.local_applied.as_ref().unwrap())));
     }
 
     fn collector(&self, node: usize) -> wire::PeerGroupBootstrapAppliedRequest {

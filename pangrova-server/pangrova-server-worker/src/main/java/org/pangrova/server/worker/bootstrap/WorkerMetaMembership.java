@@ -1,5 +1,6 @@
 package org.pangrova.server.worker.bootstrap;
 
+import com.google.protobuf.ByteString;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.config.MetaDeploymentSettings;
@@ -14,6 +15,7 @@ import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.worker.enums.TaskAdmissionAuthorityReason;
 import org.pangrova.worker.exception.TaskAdmissionAuthorityException;
 import org.pangrova.worker.bootstrap.membership.WorkerMembership;
+import org.pangrova.worker.task.admission.TaskAdmissionAuthority;
 import org.pangrova.worker.task.admission.TaskAdmissionProof;
 
 import java.time.Duration;
@@ -22,7 +24,7 @@ import java.util.Optional;
 import java.util.concurrent.ScheduledExecutorService;
 
 /** Production Worker hard-membership adapter over the sole typed Meta mTLS channel. */
-final class WorkerMetaMembership implements WorkerMembership {
+final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAuthority.TableFree {
     static final Duration LEASE = Duration.ofSeconds(30);
     static final Duration CALL_CAP = Duration.ofSeconds(5);
     static final Duration RENEWAL = Duration.ofSeconds(10);
@@ -82,10 +84,23 @@ final class WorkerMetaMembership implements WorkerMembership {
 
     @Override
     public TaskAdmissionProof verify(TaskAdmissionSealRequest seal) {
+        return readSelection(seal, ByteString.EMPTY);
+    }
+
+    @Override
+    public TaskAdmissionProof verifyTableFree(TaskAdmissionSealRequest seal, ByteString approval) {
+        if (approval == null || approval.isEmpty()) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Table-free Worker task approval is required");
+        }
+        return readSelection(seal, approval);
+    }
+
+    private TaskAdmissionProof readSelection(TaskAdmissionSealRequest seal, ByteString approval) {
         Objects.requireNonNull(seal, "seal");
         try {
             var lease = membership.currentReadyLease();
-            var selected = executionAuthority.read(seal, lease, CALL_CAP);
+            var selected = executionAuthority.read(seal, lease, CALL_CAP, approval);
             selected.requireFresh();
             membership.requireSameMembership(lease);
             membership.currentReadyLease();

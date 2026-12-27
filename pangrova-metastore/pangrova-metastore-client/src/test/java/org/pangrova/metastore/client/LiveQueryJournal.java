@@ -65,13 +65,13 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
 
     static LiveQueryJournal verify(Path work, RootQueryJournalProviderPolicy policy, MetaRoute source,
             MetaRoute execution, MetaClient coordinator, CoordinatorMembershipSession membership,
-            MetaClient issuer, MetaClient provider) throws IOException {
+            MetaClient issuer, MetaClient provider, Optional<LiveReadTask> readTask) throws IOException {
         var objects = new LocalJournalObjects(work, policy);
         var owners = coordinator.executionOwner(execution, membership.expectedPrivatePeerFence(), 8);
         var transfer = new LiveJournalTransfer(execution, coordinator, provider, objects);
         var sessions = issuer.sourceIssuerAuthority(source);
         var publisher = new Publisher(source, sessions, issuer.queryJournalAuthority(execution),
-                membership, owners, transfer);
+                membership, owners, transfer, readTask);
 
         var first = publisher.begin(QUERY);
         var identity = sessions.requireIssuerActor(SUBJECT, first.actor(), first.workflow());
@@ -132,7 +132,8 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
     private record Attempt(Instant deadline, MetaCallDeadline workflow, DdlOwner owner, VerifiedCurrentActor actor) {}
 
     private record Publisher(MetaRoute source, SourceIssuerAuthorityClient issuer, QueryJournalAuthorityClient reader,
-            CoordinatorMembershipSession membership, ExecutionOwnerClient owners, LiveJournalTransfer transfer) {
+            CoordinatorMembershipSession membership, ExecutionOwnerClient owners, LiveJournalTransfer transfer,
+            Optional<LiveReadTask> readTask) {
         Attempt begin(String id) {
             var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
             var workflow = MetaCallDeadline.start(deadline, LIMIT);
@@ -187,7 +188,13 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
             var grant = work.requireMissingJournalDenied(query.query());
             var initial = transfer.publish(fields, 0, deadline, workflow, delivery);
             objects.requireObjectCount(previousObjects + 1);
+            if (QUERY.equals(query.query())) {
+                readTask.ifPresent(task -> task.requireSessionDenied(fields, deadline));
+            }
+            var active = readTask.filter(task -> ORDINARY.equals(query.query()))
+                    .map(task -> task.verifyOpen(source, fields, deadline));
             var reservation = work.reserve(grant, initial.revision());
+            active.ifPresent(LiveReadTask.Active::requireDenied);
             assertEquals(owner, membership.requireExistingExecutionOwner(owners, owner.anchor(), workflow).owner());
             request.assignment().ifPresent(assignment -> assignment.apply(issuer, owner, deadline, workflow));
             var terminal = new TerminalFields(owner, TerminalState.FINISHED, UUID.randomUUID(),
@@ -211,6 +218,7 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
                 work.requireProtected(reservation.state(), "work-pending");
                 exit = work.exit(reservation, finished.revision());
             }
+            active.ifPresent(LiveReadTask.Active::requireDenied);
             var stale = provider.redeemAcceptedFrame(before, actor, deadline, workflow);
             assertEquals(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED,
                     assertInstanceOf(Unavailable.class, stale, stale::toString).reason());

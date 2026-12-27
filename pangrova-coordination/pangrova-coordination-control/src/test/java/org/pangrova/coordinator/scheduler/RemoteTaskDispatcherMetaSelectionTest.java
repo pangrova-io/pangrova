@@ -96,6 +96,7 @@ class RemoteTaskDispatcherMetaSelectionTest {
             emitted.incrementAndGet();
             emittedRequest.set(request);
             if (failure != null) throw failure;
+            return com.google.protobuf.ByteString.EMPTY;
         });
         return dispatcher;
     }

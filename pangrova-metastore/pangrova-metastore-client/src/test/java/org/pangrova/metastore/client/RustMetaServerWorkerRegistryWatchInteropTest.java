@@ -107,6 +107,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -149,8 +150,25 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         qualify(temporary, Optional.empty());
     }
 
-    /** Both qualifications use identical signed genesis, scope provisioning and real Rust process transitions. */
+    @Test
+    void workerRequiresLiveTableFreeApprovalFromTheOriginalQuery() throws Exception {
+        qualify(temporary, Optional.empty(), Scenario.READ_TASK);
+    }
+
+    @Test
+    void workerWatchRequiresLiveReaderAndRelistsCompactedHistory() throws Exception {
+        qualify(temporary, Optional.empty(), Scenario.WATCH);
+    }
+
+    private enum Scenario { REGISTRY, READ_TASK, WATCH }
+
+    /** Each qualification uses identical signed genesis, scope provisioning and real Rust process transitions. */
     static <T> void qualify(Path temporary, Optional<LiveQueryHostScenario<T>> host) throws Exception {
+        qualify(temporary, host, Scenario.REGISTRY);
+    }
+
+    private static <T> void qualify(Path temporary, Optional<LiveQueryHostScenario<T>> host, Scenario workload)
+            throws Exception {
         Path binary = locateMetaServerBinary();
         if (binary == null || !Files.isExecutable(binary)) {
             if (host.isPresent() || "1".equals(System.getenv("PANGROVA_REQUIRE_META_INTEROP"))) {
@@ -410,6 +428,14 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             assertEquals(qualification.appliedRevision(), savedQualification.appliedRevision());
             assertArrayEquals(catalogOutcome.acceptanceSha256(), assertInstanceOf(
                     SourceBootstrapAuthorityClient.CatalogConfig.class, savedQualification.outcome()).acceptanceSha256());
+            if (workload == Scenario.READ_TASK) {
+                Instant changed = bootstrapDeadline.minusMillis(1);
+                Instant check = deadline(10);
+                requireBootstrapDenied(bootstrap.installCatalogConfigQualification(sourceRoute, qualificationId,
+                        sourcePolicy, catalogPub, acceptanceBody, catalogSignature, changed, call(changed)));
+                requireBootstrapDenied(bootstrap.resolveCatalogConfigQualification(sourceRoute, qualificationId,
+                        sourcePolicy, catalogPub, acceptanceBody, catalogSignature, changed, check, call(check)));
+            }
             byte[] pageBody = SourceBootstrapCodec.pageSignedBody(pendingState, sourcePolicy,
                     sourcePolicy.initialAuthority(), 0, sourceRows);
             byte[] signedPage = SourceBootstrapCodec.encodePage(pendingState, sourcePolicy,
@@ -424,6 +450,11 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                             pageDeadline, pageStatus, call(pageStatus)));
             assertEquals(importedPage.appliedRevision(), savedPage.appliedRevision());
             assertArrayEquals(importedPage.intentSha256(), savedPage.intentSha256());
+            if (workload == Scenario.READ_TASK) {
+                Instant check = deadline(10);
+                requireBootstrapDenied(bootstrap.resolveImportPage(sourceRoute, pendingState, sourcePolicy, 0,
+                        signedPage, pageDeadline.minusMillis(1), check, call(check)));
+            }
             var observedCut = new SourceBootstrapCodec.LogId(sourcePending.created().getTerm(),
                     sourcePending.created().getNodeId(), sourcePending.created().getIndex());
             byte[] evidenceBody = SourceBootstrapCodec.evidenceSignedBody(pendingState, observedCut, sourcePolicy,
@@ -459,7 +490,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
 
             // 4. Provision and activate the Worker Registry scope (source and pending worker both staged).
             var workerProvision = provisionScope(rootAdmin, rootRoute, "provision-worker-registry",
-                    workerPolicyProto(300_000, 8, 8, 1_048_576, 256), fill(22), "archive/worker");
+                    workerPolicyProto(300_000, 8, 8, 1_048_576, workload == Scenario.WATCH ? 5 : 256),
+                    fill(22), "archive/worker");
             MetaRoute workerRoute = workerProvision.provisionedRoute();
             assertEquals(WORKER_SCOPE, ByteString.copyFrom(workerRoute.scopeId()));
             var workerPending = pending(rootAdmin.readScopeStatus(WORKER_SCOPE, deadline(10), call(deadline(10))));
@@ -549,7 +581,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 enroll(rootAdmin, actor(alphaLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER,
                         "worker-alpha", alphaInc, DOMAIN, List.of(WORKER_SCOPE)), "enroll-worker-alpha", deadline(10));
             }
-            enroll(rootAdmin, actor(betaLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER,
+            var enrolledBeta = enroll(rootAdmin, actor(betaLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER,
                     "worker-beta", betaInc, DOMAIN, List.of(WORKER_SCOPE)), "enroll-worker-beta", deadline(10));
             enroll(rootAdmin, actor(gammaLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER,
                     "worker-gamma", gammaInc, DOMAIN, List.of(WORKER_SCOPE)), "enroll-worker-gamma", deadline(10));
@@ -564,6 +596,20 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
 
             if (host.isPresent()) {
                 var enrolled = rootAdmin;
+                Optional<TestTlsAuthority.Identity> catalogProvider = Optional.empty();
+                if (host.orElseThrow().seed().isPresent()) {
+                    var config = authority.issueForMappedEndpoint("catalog-config", "localhost", loopback);
+                    var leaf = HexFormat.of().parseHex(leafSha256Hex(config.certificateChain()));
+                    enroll(rootAdmin, actor(leaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_CATALOG_CONFIG_PROVIDER,
+                            "config", "inc-config", null, List.of(SOURCE_SCOPE)), "enroll-config", deadline(10));
+                    var writer = client(clients, authority, coordAId, userPort, userLeafHex);
+                    var registration = coordinatorRegistration("coordinator-a", "inc-one");
+                    var membership = writer.coordinatorMembership(coordRoute, registration, Duration.ofSeconds(180));
+                    host.orElseThrow().seed().orElseThrow().create(membership, sourceRoute, execution, writer,
+                            client(clients, authority, issuerId, userPort, userLeafHex),
+                            client(clients, authority, config, userPort, userLeafHex));
+                    catalogProvider = Optional.of(config);
+                }
                 var workerTls = new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
                         alphaId.certificateChain(), alphaId.privateKey(), userLeafHex);
                 var worker = new LiveQueryHostScenario.WorkerDeployment(work, rootRoute, workerRoute, workerTls,
@@ -579,7 +625,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     var coordinator = new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
                             hostId.certificateChain(), hostId.privateKey(), userLeafHex);
                     var deployment = new LiveQueryHostScenario.Deployment(work, rootRoute, coordinator, issuerId, journalId,
-                            identity -> enroll(enrolled, actor(hostLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+                            catalogProvider, identity -> enroll(enrolled, actor(hostLeaf,
+                                    RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
                                     identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
                                     "enroll-dedicated-host", deadline(10)));
                     var live = host.orElseThrow().host().start(deployment);
@@ -593,6 +640,13 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     restarted.awaitListenerReady(Duration.ofSeconds(30));
                     assertEquals(original, live.observe(deployment, coordRoute, sourceRoute, execution, deadline(10)));
 
+                    if (host.orElseThrow().seed().isPresent()) {
+                        var audit = client(clients, authority, coordBId, userPort, userLeafHex);
+                        var registration = coordinatorRegistration("coordinator-b", "inc-two");
+                        var reader = audit.coordinatorMembership(coordRoute, registration, Duration.ofSeconds(180));
+                        host.orElseThrow().seed().orElseThrow().verifyRestart(reader);
+                    }
+
                     var readerId = authority.issueForMappedEndpoint("query-reader", "localhost", loopback);
                     var readerLeaf = HexFormat.of().parseHex(leafSha256Hex(readerId.certificateChain()));
                     assertFalse(java.util.Arrays.equals(hostLeaf, readerLeaf));
@@ -601,7 +655,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     var admin = client(clients, authority, adminId, userPort, userLeafHex)
                             .rootRecoveryAuthority(rootRoute, adminRev);
                     live.history().verify(new LiveQueryHostScenario.Deployment(work, rootRoute, reader, issuerId, journalId,
-                            identity -> enroll(admin, actor(readerLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+                            Optional.empty(), identity -> enroll(admin, actor(readerLeaf,
+                                    RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
                                     identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
                                     "enroll-history-reader", deadline(10))), original.journal());
                 }
@@ -633,20 +688,104 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     coordAId.certificateChain(), coordAId.privateKey(), userLeafHex);
             var issuerClient = client(clients, authority, issuerId, userPort, userLeafHex);
             var journalClient = client(clients, authority, journalId, userPort, userLeafHex);
-            var journal = LiveQueryJournal.verify(work, executionSpec.getExecutionOwner().getJournalProvider(),
-                    sourceRoute, execution, coordAClient, coordSessionA, issuerClient, journalClient);
+            LiveJournalQualification.requireReleasedProvider(execution, journalClient, journalLeaf, adminFinal);
+            Duration hardLease = Duration.ofSeconds(180);
+            if (workload == Scenario.READ_TASK) {
+                var alpha = workerSession(alphaClient, workerRoute, "worker-alpha", DOMAIN, alphaInc, hardLease,
+                        inventory, true);
+                var beta = workerSession(betaClient, workerRoute, "worker-beta", DOMAIN, betaInc, hardLease,
+                        inventory, true).current().orElseThrow();
+                LiveWorkerAuthority.verifyScope(rootAdmin, alphaClient.rootRecoveryAuthority(rootRoute, adminRev),
+                        workerRoute);
+                var revoker = rootAdmin;
+                var task = LiveReadTask.create(rootRoute, workerRoute, execution, alpha, alphaClient, betaClient,
+                        beta, () -> LiveWorkerAuthority.verifyPeers(coordAClient,
+                                coordSessionA.expectedPrivatePeerFence(), workerRoute, beta, betaLeaf, alphaLeaf,
+                                () -> revokeWorker(revoker, enrolledBeta)), coordinatorTls);
+                LiveQueryJournal.verify(work, executionSpec.getExecutionOwner().getJournalProvider(),
+                        sourceRoute, execution, coordAClient, coordSessionA, issuerClient, journalClient,
+                        Optional.of(task));
+                LiveCurrentAnchor.verify(execution, coordAClient, alphaClient,
+                        coordAClient.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8),
+                        coordBClient.executionOwner(execution, coordSessionB.expectedPrivatePeerFence(), 8));
+                LiveWorkerAuthority.verifyReceipt(alphaClient, workerRoute, alpha.current().orElseThrow(), hardLease);
+                var roleDeadline = deadline(10);
+                var retained = readWorkerRoles(rootAdmin, workerRoute, roleDeadline, call(roleDeadline));
+                assertEquals(workerRoles.getCurrent(), retained.getCurrent());
+                assertEquals(workerRoles.getOrdinaryScoped(), retained.getOrdinaryScoped());
+                for (var active : clients) {
+                    active.close();
+                }
+                server.stopGracefully();
+                return;
+            }
+            if (workload == Scenario.WATCH) {
+                var journal = LiveQueryJournal.verify(work, executionSpec.getExecutionOwner().getJournalProvider(),
+                        sourceRoute, execution, coordAClient, coordSessionA, issuerClient, journalClient, Optional.empty());
+                // A successful retirement must release the only tenant-a slot to the next query.
+                LiveTenantCapacity.verify(
+                        coordAClient.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8),
+                        coordBClient.executionOwner(execution, coordSessionB.expectedPrivatePeerFence(), 8),
+                        coordinatorTls, execution);
+                // Keep the original window probe before Worker registration. Its execution is independent
+                // of the journal and catalog scenarios and uses the same Ready Coordinator and raw Worker TLS.
+                LiveTaskWindowRecovery.verify(execution, coordAClient, alphaClient,
+                        coordSessionA.expectedPrivatePeerFence(), coordinatorTls);
+                var lease = Duration.ofSeconds(180);
+                var alpha = workerSession(alphaClient, workerRoute, "worker-alpha", DOMAIN, alphaInc, lease,
+                        inventory, true);
+                try (var lagging = watchReader(coordAClient, workerRoute);
+                        var current = watchReader(coordAClient, workerRoute);
+                        var retiring = watchReader(coordBClient, workerRoute)) {
+                    var before = lagging.resync(deadline(15));
+                    workerSession(betaClient, workerRoute, "worker-beta", DOMAIN, betaInc, lease, inventory, true);
+                    workerSession(gammaClient, workerRoute, "worker-gamma", DOMAIN, gammaInc, lease, inventory, true);
+                    requireWatchPage(coordAClient, workerRoute, before, 4);
+                    // Three Register + Ready pairs overtake the signed five-event history.
+                    workerSession(deltaClient, workerRoute, "worker-delta", DOMAIN, deltaInc, lease, inventory, true);
+                    var restored = requireCompactedRelist(coordAClient, workerRoute, lagging, before);
+                    assertEquals(restored.members(), current.resync(deadline(15)).members());
+                    var renewed = alpha.renew(deadline(10));
+                    var resumed = lagging.follow(deadline(15));
+                    assertEquals(restored.cursor().after().orElseThrow().sequence() + 1,
+                            resumed.cursor().after().orElseThrow().sequence());
+                    var member = resumed.members().get("worker-alpha");
+                    assertEquals(renewed.getRevision(), member.lease().revision());
+                    assertEquals(restored.members().get("worker-alpha").registration(), member.registration());
+                    assertEquals(resumed.members(), current.resync(deadline(15)).members());
+
+                    var ready = retiring.resync(deadline(15));
+                    requireWatchPage(coordBClient, workerRoute, ready, 0);
+                    var end = deadline(15);
+                    var prior = lagging.resync(end);
+                    requireRetiredReaderDenied(coordBClient, workerRoute, retiring, ready, coordSessionB);
+                    // A real Coordinator transition advances the log without changing any Worker event.
+                    var later = current.resync(end);
+                    assertTrue(Long.compareUnsigned(later.cut().applied().index(), prior.cut().applied().index()) > 0);
+                    alignWorkerViews(prior, later, lagging::resync, current, end);
+                    assertEquals(lagging.selected().orElseThrow().cut().applied(),
+                            current.selected().orElseThrow().cut().applied());
+                }
+                for (var active : clients) {
+                    active.close();
+                }
+                var restarted = restartRegistryServer(binary, configPath, processes, server);
+                var adminAfter = client(clients, authority, adminId, userPort, userLeafHex);
+                requireRestartedRoles(adminAfter.rootRecoveryAuthority(rootRoute, adminRev), workerRoute, workerRoles);
+                var coordAfter = client(clients, authority, coordAId, userPort, userLeafHex);
+                var issuerAfter = client(clients, authority, issuerId, userPort, userLeafHex);
+                var journalAfter = client(clients, authority, journalId, userPort, userLeafHex);
+                journal.requirePersisted(coordAfter.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8),
+                        issuerAfter, journalAfter);
+                LiveTenantCapacity.requirePersisted(
+                        coordAfter.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8));
+                restarted.stopGracefully();
+                return;
+            }
             journalClient.close();
             var change = LiveCatalogChange.publish(work, sourceRoute, execution, coordAClient, coordSessionA,
                     issuerClient, configClient, coordBClient, coordSessionB);
             configClient.close();
-            // A successful retirement must release the only tenant-a slot to the next query.
-            LiveTenantCapacity.verify(
-                    coordAClient.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8),
-                    coordBClient.executionOwner(execution, coordSessionB.expectedPrivatePeerFence(), 8),
-                    coordinatorTls, execution);
-            LiveTaskWindowRecovery.verify(execution, coordAClient, alphaClient, coordSessionA.expectedPrivatePeerFence(),
-                    coordinatorTls);
-            Duration hardLease = Duration.ofSeconds(180);
             var alpha = workerSession(alphaClient, workerRoute, "worker-alpha", DOMAIN, alphaInc, hardLease,
                     inventory, true);
             var beta = workerSession(betaClient, workerRoute, "worker-beta", DOMAIN, betaInc, hardLease,
@@ -731,8 +870,12 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     4 * 1024 * 1024, Duration.ofSeconds(30));
             var discoveryB = coordBClient.registryDiscovery(workerRoute, 1, MAX_PAGE_BYTES, 16,
                     4 * 1024 * 1024, Duration.ofSeconds(30));
-            Snapshot snapA = discoveryA.resync(deadline(15));
-            Snapshot snapB = discoveryB.resync(deadline(15));
+            Instant listEnd = deadline(15);
+            var firstA = discoveryA.resync(listEnd);
+            var firstB = discoveryB.resync(listEnd);
+            alignWorkerViews(firstA, firstB, discoveryA::resync, discoveryB, listEnd);
+            Snapshot snapA = discoveryA.selected().orElseThrow();
+            Snapshot snapB = discoveryB.selected().orElseThrow();
             assertEquals(snapA.cut().applied(), snapB.cut().applied());
             assertEquals(snapA.members(), snapB.members());
             assertEquals(List.of("worker-alpha", "worker-beta", "worker-gamma"),
@@ -745,7 +888,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     inventory, true);
             alpha.renew(deadline(10));
             alpha.renew(deadline(10));
-            Snapshot watchedA = discoveryA.follow(deadline(15));
+            Instant watchEnd = deadline(15);
+            Snapshot watchedA = discoveryA.follow(watchEnd);
             assertEquals(4, watchedA.members().size());
             assertTrue(watchedA.members().containsKey("worker-delta"));
             assertEquals(WorkerRegistryWatchProjection.Lifecycle.READY,
@@ -754,8 +898,10 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             // Second client still holds its old fixed revision until an explicit fresh List.
             assertEquals(snapB.cut(), discoveryB.selected().orElseThrow().cut());
             assertEquals(3, discoveryB.selected().orElseThrow().members().size());
-            Snapshot reconciledB = discoveryB.resync(deadline(15));
-            assertEquals(watchedA.cut().applied(), reconciledB.cut().applied());
+            var listedB = discoveryB.resync(watchEnd);
+            alignWorkerViews(watchedA, listedB, discoveryA::follow, discoveryB, watchEnd);
+            Snapshot reconciledB = discoveryB.selected().orElseThrow();
+            assertEquals(discoveryA.selected().orElseThrow().cut().applied(), reconciledB.cut().applied());
             assertEquals(watchedA.members(), reconciledB.members());
 
             // Bounded slow-watch: one event per page, unacknowledged page cannot advance, ack then disconnect/resume.
@@ -854,29 +1000,15 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             coordAClient.close();
             coordBClient.close();
             adminFinal.close();
-            server.stopGracefully();
-            LiveMetaServerProcess restarted = LiveMetaServerProcess.start(binary, List.of("serve",
-                    configPath.toString(), hex(GROUP), hex(PROCESS)));
-            processes.add(restarted);
-            restarted.awaitListenerReady(Duration.ofSeconds(30));
+            var restarted = restartRegistryServer(binary, configPath, processes, server);
             MetaClient adminAfter = client(clients, authority, adminId, userPort, userLeafHex);
-            Instant roleDeadline = deadline(10);
-            var retained = readWorkerRoles(adminAfter.rootRecoveryAuthority(rootRoute, adminRev),
-                    workerRoute, roleDeadline, call(roleDeadline));
-            assertEquals(workerRoles.getCurrent(), retained.getCurrent());
-            assertEquals(workerRoles.getOrdinaryScoped(), retained.getOrdinaryScoped());
-            assertTrue(Long.compareUnsigned(retained.getApplied().getIndex(), workerRoles.getApplied().getIndex()) > 0);
+            requireRestartedRoles(adminAfter.rootRecoveryAuthority(rootRoute, adminRev), workerRoute, workerRoles);
             MetaClient coordAfter = client(clients, authority, coordAId, userPort, userLeafHex);
             assertTrue(continueList(coordAfter, pendingList).hasResyncRequired(),
                     "Restart must invalidate the unconsumed List token for its original Coordinator");
             change.verifyRestart(coordAfter, coordRoute);
             tenantMembership.requirePersisted(coordAfter.sourceCatalogAuthority(sourceRoute));
             var issuerAfter = client(clients, authority, issuerId, userPort, userLeafHex);
-            var journalAfter = client(clients, authority, journalId, userPort, userLeafHex);
-            journal.requirePersisted(coordAfter.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8),
-                    issuerAfter, journalAfter);
-            LiveTenantCapacity.requirePersisted(
-                    coordAfter.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8));
             LiveSqlSession.requireClosed(issuerAfter.sourceIssuerAuthority(sourceRoute), closedSession);
             LiveManagedIcebergCatalog.requirePersisted(coordAfter, sourceRoute, publications);
             try (RegistryWatchSession staleSeal = coordAfter.watchWorkers(workerRoute,
@@ -1058,11 +1190,21 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 .setExpected(previous).setLeaseMillis(180_000)).build();
         var stale = prior.prepare(renewal, enrollment.getEnrollment(), end);
         var retire = membershipAction().setRetire(CoordinatorRetire.newBuilder().setExpected(previous)).build();
-        var result = prior.mutate(prior.prepare(retire, enrollment.getEnrollment(), end));
+        var retiring = prior.prepare(retire, enrollment.getEnrollment(), end);
+        var differentDeadline = prior.prepare(retire, enrollment.getEnrollment(), end.minusMillis(1));
+        var result = prior.mutate(retiring);
         assertTrue(result.hasReceipt(), result::toString);
         CoordinatorMembershipReceipt retired = result.getReceipt();
         assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, retired.getLifecycle());
         assertEquals(previous, retired.getFence());
+        assertEquals(retiring.getOperationId(), differentDeadline.getOperationId());
+        assertFalse(retiring.getIntentSha256().equals(differentDeadline.getIntentSha256()));
+        var foreign = prior.resolve(differentDeadline, deadline(10));
+        assertTrue(foreign.hasUnavailable(), foreign::toString);
+        assertEquals(WorkerUnavailable.Reason.PERMISSION_DENIED, foreign.getUnavailable().getReason());
+        var resolved = prior.resolve(retiring, deadline(10));
+        assertTrue(resolved.hasReceipt(), resolved::toString);
+        assertEquals(retired, resolved.getReceipt());
 
         var predecessor = next.readEnrollment(deadline(10));
         assertTrue(predecessor.hasEnrollment(), predecessor::toString);
@@ -1166,6 +1308,108 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 .setFresh(StartWorkerList.getDefaultInstance()).build();
     }
 
+    // Independent ReadIndex calls may bracket unrelated floor or receipt maintenance. Compare the
+    // original Worker views before advancing only the lagging reader, within the original deadline.
+    private static void alignWorkerViews(Snapshot firstA, Snapshot firstB, Function<Instant, Snapshot> advanceA,
+            RegistryDiscovery discoveryB, Instant deadline) {
+        var budget = MetaCallDeadline.start(deadline, Duration.ofSeconds(15));
+        budget.limit(firstA.cut().expiresAt());
+        budget.limit(firstB.cut().expiresAt());
+        Snapshot earlier = firstA;
+        Snapshot later = firstB;
+        boolean advanceFirst = true;
+        while (true) {
+            assertEquals(firstA.cut().route(), later.cut().route());
+            assertEquals(firstA.cut().generation(), later.cut().generation());
+            assertEquals(firstA.cut().activation(), later.cut().activation());
+            assertEquals(firstA.cursor().after(), later.cursor().after());
+            assertEquals(firstA.members(), later.members());
+            var previous = earlier.cut().applied();
+            var current = later.cut().applied();
+            assertTrue(WorkerRegistryWatchProjection.covers(previous, current),
+                    () -> "Worker observation regressed from " + previous + " to " + current);
+            budget.requireLive();
+            if (previous.equals(current)) return;
+            earlier = later;
+            later = advanceFirst ? advanceA.apply(deadline) : discoveryB.resync(deadline);
+            advanceFirst = !advanceFirst;
+        }
+    }
+
+    private static LiveMetaServerProcess restartRegistryServer(Path binary, Path configPath,
+            List<LiveMetaServerProcess> processes, LiveMetaServerProcess server) throws Exception {
+        server.stopGracefully();
+        var restarted = LiveMetaServerProcess.start(binary, List.of("serve",
+                configPath.toString(), hex(GROUP), hex(PROCESS)));
+        processes.add(restarted);
+        restarted.awaitListenerReady(Duration.ofSeconds(30));
+        return restarted;
+    }
+
+    private static void requireRestartedRoles(RootRecoveryAuthorityClient admin, MetaRoute workerRoute,
+            RootSnapshotSlotObservation workerRoles) {
+        Instant roleDeadline = deadline(10);
+        var retained = readWorkerRoles(admin, workerRoute, roleDeadline, call(roleDeadline));
+        assertEquals(workerRoles.getCurrent(), retained.getCurrent());
+        assertEquals(workerRoles.getOrdinaryScoped(), retained.getOrdinaryScoped());
+        assertTrue(Long.compareUnsigned(retained.getApplied().getIndex(), workerRoles.getApplied().getIndex()) > 0);
+    }
+
+    private static RegistryDiscovery watchReader(MetaClient client, MetaRoute registry) {
+        return client.registryDiscovery(registry, 1, MAX_PAGE_BYTES, 16, 4 * 1024 * 1024, Duration.ofSeconds(30));
+    }
+
+    private static void requireWatchPage(MetaClient client, MetaRoute registry, Snapshot before, int expected) {
+        try (var session = client.watchWorkers(registry,
+                watchRequest(registry, deadline(10), toWireCursor(before.cursor()), 5))) {
+            var reply = session.nextPage();
+            assertTrue(reply.hasPage(), reply::toString);
+            assertEquals(expected, reply.getPage().getEventsCount());
+            assertFalse(reply.getPage().getHasMore());
+            session.acknowledge(reply.getPage().getNext());
+        }
+    }
+
+    private static Snapshot requireCompactedRelist(MetaClient client, MetaRoute registry,
+            RegistryDiscovery discovery, Snapshot before) {
+        assertEquals(before, discovery.selected().orElseThrow());
+        try (var stale = client.watchWorkers(registry,
+                watchRequest(registry, deadline(10), toWireCursor(before.cursor()), 5))) {
+            var reply = stale.nextPage();
+            assertTrue(reply.hasResyncRequired(), reply::toString);
+        }
+        assertThrows(IllegalStateException.class, () -> discovery.follow(deadline(15)));
+        assertTrue(discovery.selected().isEmpty());
+        var restored = discovery.resync(deadline(15));
+        assertEquals(before.cursor().after().orElseThrow().sequence() + 6,
+                restored.cursor().after().orElseThrow().sequence());
+        assertEquals(List.of("worker-alpha", "worker-beta", "worker-delta", "worker-gamma"),
+                restored.members().keySet().stream().sorted().toList());
+        return restored;
+    }
+
+    private static void requireRetiredReaderDenied(MetaClient client, MetaRoute registry, RegistryDiscovery discovery,
+            Snapshot before, CoordinatorMembershipSession coordinator) {
+        var fence = coordinator.expectedPrivatePeerFence();
+        var draining = coordinator.beginDrain(deadline(10));
+        assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING, draining.getLifecycle());
+        assertEquals(fence, draining.getFence());
+        var retired = coordinator.retire(deadline(10));
+        assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, retired.getLifecycle());
+        assertEquals(fence, retired.getFence());
+        assertEquals(before, discovery.selected().orElseThrow());
+        try (var denied = client.watchWorkers(registry,
+                watchRequest(registry, deadline(10), toWireCursor(before.cursor()), 5))) {
+            var reply = denied.nextPage();
+            assertTrue(reply.hasUnavailable(), reply::toString);
+            assertEquals(WorkerUnavailable.Reason.PERMISSION_DENIED, reply.getUnavailable().getReason());
+        }
+        assertThrows(IllegalStateException.class, () -> discovery.follow(deadline(15)));
+        assertTrue(discovery.selected().isEmpty());
+        assertThrows(IllegalStateException.class, () -> discovery.resync(deadline(15)));
+        assertTrue(discovery.selected().isEmpty());
+    }
+
     private static WatchWorkersRequest watchRequest(MetaRoute route, Instant deadline, WorkerWatchCursor cursor,
             int maxEvents) {
         return WatchWorkersRequest.newBuilder().setRoute(MetaWireCodec.encodeRoute(route))
@@ -1241,6 +1485,11 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         return new SourceBootstrapCodec.LogId(log.getTerm(), log.getNodeId(), log.getIndex());
     }
 
+    private static void requireBootstrapDenied(SourceBootstrapAuthorityClient.Resolution result) {
+        assertEquals(RootRecoveryUnavailableReason.ROOT_RECOVERY_UNAVAILABLE_REASON_PERMISSION_DENIED,
+                assertInstanceOf(SourceBootstrapAuthorityClient.Unavailable.class, result).reason());
+    }
+
     private static RootEnrollActor actor(byte[] leaf, RootEnrollmentRole role, String logical, String process,
             String domain, List<ByteString> scopes) {
         var builder = RootEnrollActor.newBuilder().setCertificateSha256(ByteString.copyFrom(leaf)).setRole(role)
@@ -1250,7 +1499,23 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         return builder.build();
     }
 
-    private static void enroll(RootRecoveryAuthorityClient admin, RootEnrollActor actor, String operation,
+    private static void revokeWorker(RootRecoveryAuthorityClient admin, RootRecoveryAuthorityClient.ActorReceipt actor) {
+        var operation = "revoke-worker-beta".getBytes(StandardCharsets.UTF_8);
+        var deadline = deadline(10);
+        var result = admin.revoke(operation, actor.certificateSha256(), actor.appliedRevision(), deadline, call(deadline));
+        var revoked = assertInstanceOf(RootRecoveryAuthorityClient.ActorReceipt.class, result, result::toString);
+        assertFalse(revoked.active());
+        assertArrayEquals(actor.certificateSha256(), revoked.certificateSha256());
+        var status = deadline(10);
+        var original = admin.resolveRevoke(operation, actor.certificateSha256(), actor.appliedRevision(),
+                deadline, status, call(status));
+        var saved = assertInstanceOf(RootRecoveryAuthorityClient.ActorReceipt.class, original, original::toString);
+        assertEquals(revoked.appliedRevision(), saved.appliedRevision());
+        assertArrayEquals(revoked.intentSha256(), saved.intentSha256());
+    }
+
+    private static RootRecoveryAuthorityClient.ActorReceipt enroll(RootRecoveryAuthorityClient admin,
+            RootEnrollActor actor, String operation,
             Instant deadline) {
         var result = admin.enroll(operation.getBytes(StandardCharsets.UTF_8), actor, deadline, call(deadline));
         var receipt = assertInstanceOf(RootRecoveryAuthorityClient.ActorReceipt.class, result, () -> "enroll " + operation + ": " + result);
@@ -1261,6 +1526,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 admin.resolveEnroll(operation.getBytes(StandardCharsets.UTF_8), actor, deadline, status, call(status)));
         assertEquals(receipt.appliedRevision(), saved.appliedRevision());
         assertArrayEquals(receipt.intentSha256(), saved.intentSha256());
+        return receipt;
     }
 
     private static RootSnapshotSlotObservation qualifyScopedArchiveRole(RootRecoveryAuthorityClient admin,
@@ -1301,7 +1567,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         var observed = assertInstanceOf(SnapshotSlot.class, result, result::toString).observation();
         assertFalse(observed.hasScopedArchive() || observed.hasPolicyRecordSha256() || observed.hasPending());
         var install = observed.getCurrent();
-        assertTrue(install.getActive() && install.hasQualified());
+        assertTrue(install.getActive() && install.hasQualified(), install::toString);
         assertEquals(1, install.getRole().getCapabilities());
         var retention = observed.getOrdinaryScoped();
         assertTrue(retention.getActive() && retention.hasScopedOrdinary());

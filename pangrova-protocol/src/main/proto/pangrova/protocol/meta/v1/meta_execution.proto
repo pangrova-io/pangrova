@@ -61,6 +61,8 @@ message ReadWorkerExecutionAuthorityRequest {
   optional uint64 original_control_epoch = 11;
   AnchorInstant status_deadline = 12;
   bytes canonical_attempt_body = 13;
+  // Nonempty selects signed table-free execution exclusively. Never implies write authority.
+  bytes table_free_approval = 14;
 }
 
 message WorkerExecutionAuthorityObservation {
@@ -79,6 +81,7 @@ message WorkerExecutionAuthorityObservation {
   bytes original_request_sha256 = 13;
   bytes admission_seal_sha256 = 14;
   optional uint64 original_control_epoch = 15;
+  bytes table_free_approval_sha256 = 16;
 }
 
 message ReadWorkerExecutionAuthorityResponse {

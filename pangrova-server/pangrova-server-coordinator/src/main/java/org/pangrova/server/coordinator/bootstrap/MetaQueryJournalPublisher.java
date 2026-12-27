@@ -55,6 +55,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -73,7 +74,8 @@ final class MetaQueryJournalPublisher {
     private static final Duration MAX_CALL_TIMEOUT = Duration.ofSeconds(10);
 
     /** Exact selected channels/roles; never an inferred or fallback authority. */
-    record Authorities(MetaQueryOwner process, Runnable requireReady, Runnable requireExistingExecution,
+    record Authorities(MetaQueryOwner process, Runnable requireReady,
+            Consumer<MetaCallDeadline> requireExistingExecution,
             Supplier<QueryOwnerEndpoint> readyOwner, MetaRoute sourceRoute, SourceIssuerAuthorityClient issuer,
             MetaTenantMembership tenants,
             QueryJournalAuthorityClient coordinatorJournal, QueryJournalAuthorityClient issuerJournal,
@@ -122,7 +124,7 @@ final class MetaQueryJournalPublisher {
         return new Authorities(MetaQueryOwner.from(runtime),
                 runtime::requireLive, runtime::requireExistingExecutionLease, runtime::readyQueryOwner,
                 runtime.sourceRoute(), runtime.sourceIssuerAuthority(),
-                new MetaTenantMembership(runtime.sourceCatalogAuthority(), runtime::requireLive),
+                new MetaTenantMembership(runtime.sourceCatalogAuthority(), runtime::requireTenantReady),
                 runtime.coordinatorQueryJournalAuthority(), runtime.issuerQueryJournalAuthority(),
                 runtime.queryJournalProviderAuthority());
     }
@@ -534,9 +536,9 @@ final class MetaQueryJournalPublisher {
     void terminal(InitialQueryEvent binding, ExecutionAnchor current, TerminalState state, UUID eventId,
             long timestampMillis, QueryTerminalOutcome outcome, ReservationAttempt attempt) {
         var original = binding.owner();
-        requireProcess(authorities.requireExistingExecution());
         var deadline = boundedDeadline(MetaCallDeadline.absoluteAfter(callTimeout), current.expiresAt());
         var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
+        requireProcess(() -> authorities.requireExistingExecution().accept(workflow));
         var process = authorities.process();
         var fence = process.currentProcessFence();
         var selected = process.requireOwner(current, original.anchor().executionId(), deadline);

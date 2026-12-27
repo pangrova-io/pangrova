@@ -69,11 +69,8 @@ final class CoordinatorMetaAccessControl implements AccessControl {
         return new AuthorizationDeniedException("Meta authorization does not cover " + capability);
     }
 
-    @Override
-    public ReadAuthorization beginReadAuthorization(UserIdentity user) {
-        throw unsupported("table read policies");
-    }
-
+    // The standard read pass binds the authenticated subject even for a plan without relations.
+    // Each actual table, metadata, filter and mask request must still fail closed here.
     @Override
     public void checkCanSelectFromTable(UserIdentity user, String catalog, String schema, String table) {
         throw unsupported("table data");
@@ -112,7 +109,9 @@ final class CoordinatorMetaAccessControl implements AccessControl {
 
     @Override
     public void checkCanAlterCatalog(UserIdentity user, String catalog) {
-        throw unsupported("ALTER CATALOG");
+        if (!catalogs.requireAlter(user, catalog).runtime().hasCatalogConfigProvider()) {
+            throw unsupported("ALTER CATALOG");
+        }
     }
 
     @Override

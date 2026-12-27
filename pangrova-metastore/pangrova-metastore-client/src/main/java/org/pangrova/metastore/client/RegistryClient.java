@@ -88,7 +88,12 @@ final class RegistryClient {
 
     private final Channel channel;
 
-    RegistryClient(Channel channel) { this.channel = Objects.requireNonNull(channel); }
+    private final MetaClientChannel transport;
+
+    RegistryClient(MetaClientChannel transport) {
+        this.transport = Objects.requireNonNull(transport);
+        channel = transport.channel();
+    }
 
     WorkerMutationRequest prepareMutation(MetaRoute route, WorkerMutationRequest request) {
         RegistryReplyCodec.requireRoute(route, request.getRoute(), request.getAbsoluteDeadline());
@@ -102,6 +107,8 @@ final class RegistryClient {
         boolean registration = registrationMutation(request);
         requireWire(request, registration ? MAX_REGISTRATION_REQUEST : MAX_CONTROL_FRAME);
         RegistryReplyCodec.mutationRequest(request);
+        // Wait only before handing off this renewal. An entered operation still requires exact resolution.
+        if (request.hasRenew()) transport.awaitReady(deadline);
         var method = registration ? MUTATE_REGISTRATION : MUTATE;
         return MetaUnaryInvoker.invoke(channel, method, request, deadline, onDispatch, INVALID_RESPONSE,
                 response -> RegistryReplyCodec.mutation(request, response));

@@ -27,11 +27,32 @@ public final class JdbcCoordinationProviderFactory implements CoordinationProvid
     @Override
     public CoordinationProvider open(DataSource metadata, Function<String, String> setting) {
         LOG.warn("event=coordination_spof_posture backend=jdbc "
-                + "message=\"multi-coordinator lease, registry and journal require a highly available database\"");
-        return new Provider(new JdbcDistributedLease(metadata), new JdbcCoordinatorRegistry(metadata));
+                + "message=\"multi-coordinator lease requires a highly available database\"");
+        return new Provider(metadata);
     }
 
-    private record Provider(DistributedLease lease, CoordinatorRegistry registry) implements CoordinationProvider {
+    private static final class Provider implements CoordinationProvider {
+        private final DataSource metadata;
+        private final DistributedLease lease;
+        private CoordinatorRegistry registry;
+
+        Provider(DataSource metadata) {
+            this.metadata = metadata;
+            this.lease = new JdbcDistributedLease(metadata);
+        }
+
+        @Override
+        public DistributedLease lease() {
+            return lease;
+        }
+
+        // A control lease may be selected independently of the membership authority.
+        @Override
+        public synchronized CoordinatorRegistry registry() {
+            if (registry == null) registry = new JdbcCoordinatorRegistry(metadata);
+            return registry;
+        }
+
         @Override
         public void close() {
             // Both repositories borrow the pool owned by the server.

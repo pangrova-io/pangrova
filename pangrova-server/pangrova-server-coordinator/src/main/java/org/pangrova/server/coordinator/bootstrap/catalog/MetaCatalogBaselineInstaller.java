@@ -100,6 +100,13 @@ public final class MetaCatalogBaselineInstaller implements CoordinatorCatalogSyn
         return publication;
     }
 
+    CatalogConfigPublication writer(org.pangrova.protocol.meta.v1.CoordinatorCatalogConfigPolicy policy) {
+        if (configuredLocation == null || accessor == null) {
+            throw new IllegalStateException("No original catalog configuration provider");
+        }
+        return new CatalogConfigPublication(configuredLocation, accessor, policy);
+    }
+
     private List<MetaCatalogDeploymentProjection.Entry> load(
             List<CoordinatorCatalogRecord> records, MetaCallDeadline workflow,
             CatalogConfigProviderPolicy policy) {
@@ -121,7 +128,7 @@ public final class MetaCatalogBaselineInstaller implements CoordinatorCatalogSyn
                 var verified = CatalogCellVerifier.verify(record);
                 var descriptor = materialize(verified, workflow, cancellation);
                 descriptors.add(new MetaCatalogDeploymentProjection.Entry(descriptor,
-                        HexFormat.of().formatHex(verified.commitment().toByteArray())));
+                        HexFormat.of().formatHex(verified.commitment().toByteArray()), verified.nativeFormatOwner()));
             }
         } finally {
             cancellation.shutdownNow();

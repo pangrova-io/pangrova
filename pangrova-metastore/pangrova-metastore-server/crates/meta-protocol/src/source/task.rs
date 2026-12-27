@@ -645,6 +645,23 @@ pub fn canonical_attempt(
     prost::Message::encode_to_vec(attempt)
 }
 
+/// Exact canonical attempt shared by authenticated task selections.
+pub fn decode_canonical_attempt(
+    raw: &[u8],
+    expected_sha256: &Hash,
+) -> Result<meta_capability::original_v2::pangrova::protocol::v2::TaskAttemptId, CodecError> {
+    use meta_capability::original_v2::pangrova::protocol::v2::TaskAttemptId;
+    use prost::Message;
+    if raw.is_empty() || raw.len() > 2048 || sha(raw) != *expected_sha256 {
+        return Err(CodecError::Inconsistent);
+    }
+    let v = TaskAttemptId::decode(raw).map_err(|_| CodecError::NonCanonical)?;
+    if canonical_attempt(&v) != raw {
+        return Err(CodecError::NonCanonical);
+    }
+    Ok(v)
+}
+
 /// Compare the exact original admitted attempt bytes with current selected Worker and owner.
 pub fn require_selected_worker_attempt(
     raw: &[u8],
@@ -652,15 +669,7 @@ pub fn require_selected_worker_attempt(
     plan: &OriginalSourceTaskPlan,
     epoch: u64,
 ) -> Result<(), CodecError> {
-    use meta_capability::original_v2::pangrova::protocol::v2::TaskAttemptId;
-    use prost::Message;
-    if raw.is_empty() || raw.len() > 2048 || sha(raw) != task.attempt_sha256 {
-        return Err(CodecError::Inconsistent);
-    }
-    let v = TaskAttemptId::decode(raw).map_err(|_| CodecError::NonCanonical)?;
-    if canonical_attempt(&v) != raw {
-        return Err(CodecError::NonCanonical);
-    }
+    let v = decode_canonical_attempt(raw, &task.attempt_sha256)?;
     let p = &plan.authority;
     let owner = v.execution_owner.as_ref().ok_or(CodecError::Inconsistent)?;
     let worker = v

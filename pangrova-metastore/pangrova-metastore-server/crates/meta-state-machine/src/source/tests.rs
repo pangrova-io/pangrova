@@ -16,7 +16,7 @@ fn t(epoch_second: i64) -> InstantValue {
         nano: 0,
     }
 }
-fn execution_anchor(expires_at: InstantValue) -> AnchorState {
+pub(super) fn execution_anchor(expires_at: InstantValue) -> AnchorState {
     AnchorState {
         anchor: meta_protocol::command::AnchorReceipt {
             execution_id: "query".into(),
@@ -35,7 +35,7 @@ fn execution_anchor(expires_at: InstantValue) -> AnchorState {
     }
 }
 
-fn source_test_db(name: &str) -> (std::path::PathBuf, GroupDb, BatchLimits) {
+pub(super) fn source_test_db(name: &str) -> (std::path::PathBuf, GroupDb, BatchLimits) {
     let root = std::env::temp_dir().join(format!("meta-source-{name}-{}", std::process::id()));
     let mut directory = std::fs::DirBuilder::new();
     #[cfg(unix)]

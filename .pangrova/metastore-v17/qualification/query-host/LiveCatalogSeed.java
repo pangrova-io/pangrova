@@ -1,0 +1,185 @@
+package org.pangrova.metastore.client;
+
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.config.MetaDeploymentSettings;
+import org.pangrova.config.PangrovaConfiguration;
+import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
+import org.pangrova.filesystem.s3.object.VersionedTestBucket;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
+import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.enums.CatalogType;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.CatalogDraft;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.CatalogProjection;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.DraftIntent;
+import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
+import org.pangrova.protocol.meta.v1.CoordinatorMemberLifecycle;
+import org.pangrova.server.coordinator.bootstrap.catalog.CatalogInstallationFixtures;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.time.Duration;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** Publish a first revision with the real SDK before a separately enrolled SQL process alters it. */
+record LiveCatalogSeed(VersionedTestBucket bucket) implements LiveQueryHostScenario.CatalogSeed {
+    private static final String QUERY = "catalog-create";
+    private static final Duration LIMIT = Duration.ofSeconds(10);
+    private static final HexFormat HEX = HexFormat.of();
+
+    private static CatalogDescriptor descriptor(long revision) {
+        var properties = revision == 1 ? Map.of("warehouse", "s3://bucket/lake")
+                : Map.of("warehouse", "s3://bucket/lake", "client.note", "edition-two");
+        return new CatalogDescriptor("lake", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE, properties,
+                "original", Set.of("tenant-a"), "lance-inc", revision, CatalogDeploymentUse.SERVING);
+    }
+
+    @Override
+    public void create(CoordinatorMembershipSession session, MetaRoute source, MetaRoute execution,
+            MetaClient coordinator, MetaClient issuer, MetaClient provider) throws IOException {
+        var end = MetaCallDeadline.absoluteAfter(LIMIT);
+        var workflow = MetaCallDeadline.start(end, LIMIT);
+        var location = bucket.location();
+        assertTrue(bucket.versions().isEmpty());
+        var registered = session.register(end);
+        assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED, registered.getLifecycle());
+        var baseline = session.readCatalogBaseline(
+                new CoordinatorCatalogBaselineClient.Limits(128, 65_536, 128, 262_144), end);
+        assertTrue(baseline.records().isEmpty());
+        var policy = session.readCatalogConfigPolicy(baseline);
+        var observed = policy.observation();
+        assertEquals(location.revisionScopeSha256(), HEX.formatHex(observed.getScopeSha256().toByteArray()));
+        assertEquals(location.baseKey(), observed.getKeyPrefix());
+        session.confirmCatalogConfigPolicy(baseline, policy);
+        var ready = session.markReady(baseline, end);
+        var owners = coordinator.executionOwner(execution, ready.getFence(), 8);
+        var anchor = LiveQueryJournal.acquireTenant(owners, QUERY, end);
+        var owner = session.requireNewQueryOwner(owners, anchor, workflow).owner();
+        var original = descriptor(1);
+        var bytes = CatalogInstallationFixtures.encode(original);
+        var path = path(original, bytes);
+        var projection = new CatalogProjection(original.name(), original.provider(), original.incarnationId(),
+                CatalogCellVerifier.CatalogType.CONNECTOR, CatalogCellVerifier.CatalogState.ACTIVE,
+                CatalogCellVerifier.CatalogUse.SERVING, 1, List.of("tenant-a"), Optional.empty(), Optional.empty());
+        var fingerprint = CatalogDeploymentFingerprint.checksum(original.sourceDeclaration()).getDigest();
+        try (var access = bucket.newProvider()) {
+            var accessor = access.accessor(location.profile());
+            var intent = ReservedObjectTransfer.preflight(accessor, location, path, bytes.length,
+                    Sha256Digests.sha256Hex(bytes));
+            var target = new ObjectTarget(intent.target(), intent.sha256());
+            var draft = new DraftIntent(QUERY, "tenant-a", "lake-owner", owner, Optional.empty(),
+                    new CatalogDraft(projection, target, HEX.formatHex(fingerprint.toByteArray())));
+            var subject = LiveCatalogChange.attest(issuer.sourceIssuerAuthority(source), draft,
+                    "CREATE CATALOG lake WITH (connector = 'lance', warehouse = 's3://bucket/lake')", end, workflow);
+            var writer = new LiveCatalogChange.Writer(coordinator.sourceCatalogAuthority(source),
+                    provider.sourceCatalogAuthority(source), draft, subject, observed, end, workflow);
+            var saved = writer.save(new LiveCatalogChange.Storage() {
+                @Override
+                public ObjectRef put(ObjectTarget reserved) throws IOException {
+                    assertEquals(target, reserved);
+                    var actual = ReservedObjectTransfer.putOriginal(accessor, location, path, reserved.target(),
+                            new ByteArrayInputStream(bytes), "application/json",
+                            Duration.ofNanos(workflow.remainingNanos()));
+                    return new ObjectRef(actual, reserved.contentSha256());
+                }
+
+                @Override
+                public void verify(ObjectRef acknowledged) {
+                    assertEquals(List.of(acknowledged.revision()), bucket.versions());
+                    assertArrayEquals(bytes, bucket.readExact(acknowledged.revision(),
+                            Duration.ofNanos(workflow.remainingNanos())));
+                }
+            });
+            assertTrue(saved.hasCatalogChanged(), saved::toString);
+        }
+        var current = owners.read(QUERY, end).getObservation();
+        assertTrue(current.getRetirementReady(), current::toString);
+        var exit = owners.begin(LiveCoordinatorWork.retireRequest(current.getOwner(), "catalog").build(), end).submit();
+        assertTrue(exit.hasReceipt() && exit.getReceipt().getAnchor().getRetired(), exit::toString);
+        session.beginDrain(end);
+        assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, session.retire(end).getLifecycle());
+        System.out.println("PASS initial catalog revision published through authenticated SDK and MinIO");
+    }
+
+    private static String path(CatalogDescriptor descriptor, byte[] bytes) {
+        return Sha256Digests.sha256Hex(descriptor.name()) + "/" + Sha256Digests.sha256Hex(descriptor.incarnationId())
+                + "/" + descriptor.revision() + "/" + Sha256Digests.sha256Hex(bytes) + ".json";
+    }
+
+    @Override
+    public void verifyRestart(CoordinatorMembershipSession reader) throws IOException {
+        var end = MetaCallDeadline.absoluteAfter(LIMIT);
+        reader.register(end);
+        var baseline = reader.readCatalogBaseline(
+                new CoordinatorCatalogBaselineClient.Limits(128, 65_536, 128, 262_144), end);
+        assertEquals(1, baseline.records().size());
+        var current = CatalogCellVerifier.verify(baseline.records().get(0));
+        var expected = descriptor(2);
+        assertEquals(expected.name(), current.name());
+        assertEquals(expected.incarnationId(), current.incarnation());
+        assertEquals(expected.revision(), current.descriptorRevision());
+        var fingerprint = CatalogDeploymentFingerprint.checksum(expected.sourceDeclaration()).getDigest();
+        assertEquals(HEX.formatHex(fingerprint.toByteArray()), current.configurationFingerprintSha256());
+        var policy = reader.readCatalogConfigPolicy(baseline);
+        reader.confirmCatalogConfigPolicy(baseline, policy);
+        var versions = bucket.versions();
+        assertEquals(2, versions.size());
+        for (long revision : List.of(1L, 2L)) {
+            var descriptor = descriptor(revision);
+            var bytes = CatalogInstallationFixtures.encode(descriptor);
+            String key = bucket.location().baseKey() + "/" + path(descriptor, bytes);
+            var exact = versions.stream().filter(version -> key.equals(version.objectKey())).findFirst().orElseThrow();
+            assertArrayEquals(bytes, bucket.readExact(exact, LIMIT));
+            if (revision == 2) {
+                assertEquals(exact, current.config().revision());
+                assertEquals(Sha256Digests.sha256Hex(bytes), current.config().contentSha256());
+            }
+        }
+        reader.markReady(baseline, end);
+        reader.beginDrain(end);
+        assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, reader.retire(end).getLifecycle());
+        System.out.println("PASS independent restart observed revision 2 and both exact MinIO versions");
+    }
+
+    static MetaDeploymentSettings.CoordinatorIdentity selectWriter(LiveQueryHostScenario.Deployment deployment) {
+        var tls = deployment.coordinator();
+        var root = deployment.root();
+        var provider = deployment.catalogProvider().orElseThrow();
+        var configuration = PangrovaConfiguration.fromYaml(Map.ofEntries(
+                Map.entry("meta.client.host", tls.hostname()),
+                Map.entry("meta.client.port", Integer.toString(tls.port())),
+                Map.entry("meta.client.cluster-incarnation", HEX.formatHex(root.clusterIncarnation())),
+                Map.entry("meta.client.group-id", HEX.formatHex(root.groupId())),
+                Map.entry("meta.client.scope-id", HEX.formatHex(root.scopeId())),
+                Map.entry("meta.client.owner-epoch", Long.toString(root.ownerEpoch())),
+                Map.entry("meta.client.directory-revision", Long.toString(root.directoryRevision())),
+                Map.entry("meta.client.authority-epoch", Long.toString(root.authorityEpoch())),
+                Map.entry("meta.client.root-ca", tls.rootCa().toString()),
+                Map.entry("meta.client.certificate-chain", tls.certificateChain().toString()),
+                Map.entry("meta.client.private-key", tls.privateKey().toString()),
+                Map.entry("meta.client.peer-certificate-sha256", tls.peerCertificateSha256()),
+                Map.entry("meta.client.coordinator.enrollment-ready-directory", deployment.directory().toString()),
+                Map.entry("meta.client.authentication-issuer.certificate-chain",
+                        deployment.issuer().certificateChain().toString()),
+                Map.entry("meta.client.authentication-issuer.private-key", deployment.issuer().privateKey().toString()),
+                Map.entry("meta.client.query-journal-provider.certificate-chain",
+                        deployment.provider().certificateChain().toString()),
+                Map.entry("meta.client.query-journal-provider.private-key",
+                        deployment.provider().privateKey().toString()),
+                Map.entry("meta.client.catalog-config-provider.certificate-chain",
+                        provider.certificateChain().toString()),
+                Map.entry("meta.client.catalog-config-provider.private-key", provider.privateKey().toString())));
+        return MetaDeploymentSettings.selectCoordinator(configuration).orElseThrow();
+    }
+}

@@ -47,7 +47,8 @@ public final class PemMutualTls {
         }
     }
 
-    private static PrivateKey privateKey(Path path) throws Exception {
+    /** Load the explicitly selected PKCS#8 key for the same enrolled transport identity. */
+    public static PrivateKey privateKey(Path path) throws IOException, java.security.GeneralSecurityException {
         requireReadable(path);
         String pem = Files.readString(path, StandardCharsets.US_ASCII);
         Matcher matcher = PRIVATE_KEY.matcher(pem);

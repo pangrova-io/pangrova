@@ -1,29 +1,71 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.ProvisionRootScope;
 import org.pangrova.protocol.meta.v1.QueryJournalAction;
 import org.pangrova.protocol.meta.v1.QueryJournalMutationRequest;
 import org.pangrova.protocol.meta.v1.QueryJournalServiceGrpc;
+import org.pangrova.protocol.meta.v1.ReadCurrentJournalProviderActorRequest;
 import org.pangrova.protocol.meta.v1.RootQueryJournalProviderPolicy;
+import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.security.KeyPair;
 import java.security.Signature;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.HexFormat;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Signed journal provider evidence for the test's pending execution scope. */
 final class LiveJournalQualification {
     private LiveJournalQualification() {}
+
+    static void requireUnreleased(MetaClient admin, MetaRoute execution) {
+        requireActorFailure(admin, execution, SourceAuthorityUnavailable.Reason.UNAVAILABLE, Status.Code.UNAVAILABLE);
+    }
+
+    static void requireReleasedProvider(MetaRoute execution, MetaClient provider, byte[] leaf, MetaClient admin) {
+        var limit = Duration.ofSeconds(5);
+        var deadline = MetaCallDeadline.absoluteAfter(limit);
+        var workflow = MetaCallDeadline.start(deadline, limit);
+        var journal = provider.queryJournalAuthority(execution);
+        var actor = journal.requireProviderActor(journal.currentProviderActor(deadline, workflow), workflow);
+        assertEquals(HexFormat.of().formatHex(leaf), actor.certificateSha256());
+        // The enrolled root administrator has a trusted certificate but no provider role on this same route.
+        requireActorFailure(admin, execution, SourceAuthorityUnavailable.Reason.PERMISSION_DENIED,
+                Status.Code.PERMISSION_DENIED);
+    }
+
+    private static void requireActorFailure(MetaClient admin, MetaRoute execution,
+            SourceAuthorityUnavailable.Reason reason, Status.Code status) {
+        var limit = Duration.ofSeconds(5);
+        var deadline = MetaCallDeadline.absoluteAfter(limit);
+        var workflow = MetaCallDeadline.start(deadline, limit);
+        var request = ReadCurrentJournalProviderActorRequest.newBuilder()
+                .setExecutionRoute(MetaWireCodec.encodeRoute(execution))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build();
+        var wire = QueryJournalServiceGrpc.newBlockingStub(admin.channel())
+                .withDeadlineAfter(workflow.remainingNanos(), TimeUnit.NANOSECONDS)
+                .readCurrentJournalProviderActor(request);
+        assertTrue(wire.hasUnavailable(), wire::toString);
+        assertEquals(reason, wire.getUnavailable().getReason(), wire::toString);
+        var journal = admin.queryJournalAuthority(execution);
+        var denied = assertThrows(StatusRuntimeException.class, () -> journal.currentProviderActor(deadline, workflow));
+        assertEquals(status, denied.getStatus().getCode(), denied::toString);
+    }
 
     static void qualify(MetaClientConfig tls, ProvisionRootScope spec, RootRecoveryAuthorityClient.PendingScope pending,
             KeyPair signer, byte[] administrator, long revision) throws Exception {

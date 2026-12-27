@@ -37,7 +37,7 @@ public final class MetaClient implements AutoCloseable {
     public MetaClient(MetaClientConfig config) {
         selected = new MetaClientChannel(Objects.requireNonNull(config));
         anchorClient = new CurrentAnchorClient(selected.channel());
-        registryClient = new RegistryClient(selected.channel());
+        registryClient = new RegistryClient(selected);
     }
 
     /** Require the leaf selected for this channel to match the enrolled process. */

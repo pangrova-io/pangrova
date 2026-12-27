@@ -5,6 +5,7 @@ import org.pangrova.worker.task.admission.TaskAdmissionAuthority;
 import org.pangrova.worker.task.admission.TaskAdmissionProof;
 import org.pangrova.worker.task.admission.WorkerAdmissionFences;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.TableFreeReadTaskContract;
 import org.pangrova.protocol.enums.ReportedTaskState;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -287,6 +288,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
 
     /** Direct canonical submission for in-process Worker execution. */
     public String submitTask(SubmitTaskRequest request) {
+        requireDirectSubmission(request);
         if (metaTaskAdmissionAuthority != null) {
             verifyTaskAdmission(request.taskRequest());
         }
@@ -346,19 +348,69 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
     /** Submits a validated network task after requiring the configured Meta selection proof. */
     public TaskAdmission submitValidatedTask(
             ValidatedTaskSubmission request, TaskBodyAdmission body) {
+        requireDirectSubmission(request.submission());
         if (metaTaskAdmissionAuthority != null) {
             verifyTaskAdmission(request.submission().taskRequest());
         }
         return submissionHandler.submitValidatedTask(request, body);
     }
 
-    /** Internal: the HTTP admission path already verified this exact task through Meta. */
-    @org.pangrova.common.api.annotation.Internal
-    public TaskAdmission submitValidatedTask(
-            ValidatedTaskSubmission request, TaskBodyAdmission body, TaskAdmissionProof proof) {
-        bindVerifiedTaskAdmission(
-                request.submission().taskRequest().getAttempt().getControlEpoch(), proof);
-        return submissionHandler.submitValidatedTask(request, body);
+    private static void requireDirectSubmission(SubmitTaskRequest request) {
+        if (!request.tableFreeApproval().isEmpty()) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Detached task approval requires the selected Meta network admission");
+        }
+    }
+
+    /** Checks the actual network envelope through this manager's own selected Meta channel. */
+    public NetworkAdmission verifyNetworkAdmission(SubmitTaskRequest request, TaskAdmissionAuthority selected) {
+        var authority = metaTaskAdmissionAuthority;
+        if (authority == null || selected != authority) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Network admission requires the selected Meta task authority");
+        }
+        var task = request.taskRequest();
+        var approval = request.tableFreeApproval();
+        TaskAdmissionProof proof;
+        if (approval.isEmpty()) {
+            var seal = CanonicalTaskAdmissionSeals.create(task);
+            CanonicalTaskAdmissionSeals.validate(seal, seal.getAttempt().getTaskId());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = authority.verify(seal);
+        } else {
+            if (!(authority instanceof TaskAdmissionAuthority.TableFree reads)
+                    || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Table-free approval requires a dedicated Meta authority");
+            }
+            var seal = TableFreeReadTaskContract.require(task);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = reads.verifyTableFree(seal, approval);
+        }
+        bindVerifiedTaskAdmission(task.getAttempt().getControlEpoch(), proof);
+        return new NetworkAdmission(request, proof);
+    }
+
+    /** A verified proof cannot be reused on another manager, task or detached approval. */
+    public final class NetworkAdmission {
+        private final SubmitTaskRequest original;
+        private final TaskAdmissionProof proof;
+
+        private NetworkAdmission(SubmitTaskRequest original, TaskAdmissionProof proof) {
+            this.original = original;
+            this.proof = proof;
+        }
+
+        /** Recheck proof freshness after result-ticket preparation and before reserving resources. */
+        public TaskAdmission submit(ValidatedTaskSubmission request, TaskBodyAdmission body) {
+            if (original != request.submission()) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Meta admission does not match the verified network submission");
+            }
+            bindVerifiedTaskAdmission(original.taskRequest().getAttempt().getControlEpoch(), proof);
+            return submissionHandler.submitValidatedTask(request, body);
+        }
     }
 
     void scheduleTaskSetup(TaskBodyAdmission body, Runnable setup) {

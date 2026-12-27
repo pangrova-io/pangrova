@@ -4333,6 +4333,7 @@ artifacts:
         - pangrova-common
         - pangrova-config
         - pangrova-metastore-api
+        - pangrova-metastore-client
         - pangrova-protocol
     exportedPackages:
       - org.pangrova.server.bootstrap

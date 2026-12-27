@@ -323,6 +323,10 @@ public class QueryStateMachine {
     @FunctionalInterface
     public interface TerminalPublisher extends java.util.function.Consumer<QueryStateEvent> {
         default void requireBranchCapacity(BranchSelection selection) {}
+
+        default String acceptanceSha256() {
+            throw new IllegalStateException("Journal has no original admission commitment");
+        }
     }
 
     private record JournalPublisher(ExecutionAnchor grant, java.util.function.Predicate<ExecutionAnchor> reserve,
@@ -344,6 +348,15 @@ public class QueryStateMachine {
         admissionJournalFact = accepted;
         journalPublisher = new JournalPublisher(journalGrant, reserve, terminal, exit);
         retainJournalOwnership();
+    }
+
+    /** Only the publisher installed for this original live admission can supply its commitment. */
+    public synchronized String journalAcceptanceSha256(QueryStateEvent accepted) {
+        if (journalPublisher == null || admissionJournalFact != accepted || !hasJournalOwnership()
+                || terminalJournalFact != null || journalPublisher.grant() != journalGrant) {
+            throw new IllegalStateException("No active admission for task selection");
+        }
+        return journalPublisher.terminal().acceptanceSha256();
     }
 
     public boolean hasJournalPublisher() {

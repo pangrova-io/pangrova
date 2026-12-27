@@ -11,6 +11,7 @@ import io.grpc.ForwardingClientCallListener.SimpleForwardingClientCallListener;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient.Committed;
@@ -85,6 +86,8 @@ record LiveJournalTransfer(MetaRoute execution, MetaClient writer, MetaClient st
         var original = read(event, reserve, reserved, deadline, workflow);
         assertEquals(QueryJournalTransferPhase.QUERY_JOURNAL_TRANSFER_RESERVED, original.observation().getPhase());
         assertTrue(original.acknowledged().isEmpty());
+        requireTransferDenied(selector, terminal,
+                QueryJournalTransferPurpose.QUERY_JOURNAL_TRANSFER_ORIGINAL_STARTED_CUSTODY, deadline, workflow);
 
         var startDeadline = MetaWireCodec.decodeInstant(original.observation().getObservationExpiresAt());
         var start = QueryJournalIntentCodec.start(selector, actor, terminal, startDeadline);
@@ -97,6 +100,10 @@ record LiveJournalTransfer(MetaRoute execution, MetaClient writer, MetaClient st
                 () -> entered.claimStart(selector, proof, original, terminal, startDeadline, workflow));
         provider.requireProviderActor(proof, workflow);
         assertTrue(original.remainingNanos(workflow) > 0);
+        var startedProof = custodyRead(selector, terminal, started, startDeadline, workflow);
+        assertEquals(QueryJournalTransferPhase.QUERY_JOURNAL_TRANSFER_STARTED, startedProof.observation().getPhase());
+        assertEquals(digest(startSha), startedProof.observation().getOriginalStartSha256());
+        assertTrue(startedProof.acknowledged().isEmpty());
         var physical = objects.putOriginal(original.exactTarget(), event.canonicalBytes());
 
         // The immutable version has already been written. Only custody ACK has its own deadline.
@@ -121,6 +128,13 @@ record LiveJournalTransfer(MetaRoute execution, MetaClient writer, MetaClient st
         assertEquals(startDeadline, MetaWireCodec.decodeInstant(observation.getOriginalStartDeadline()));
         var reference = selected.acknowledged().orElseThrow();
         assertEquals(physical, reference);
+        var acknowledgedProof = custodyRead(selector, terminal, acknowledged, startDeadline, workflow);
+        assertEquals(QueryJournalTransferPhase.QUERY_JOURNAL_TRANSFER_ACKNOWLEDGED,
+                acknowledgedProof.observation().getPhase());
+        assertEquals(reference, acknowledgedProof.acknowledged().orElseThrow());
+        var forbidden = assertThrows(StatusRuntimeException.class,
+                () -> acknowledgedProof.requirePhysicalVerification(workflow));
+        assertEquals(Status.Code.DATA_LOSS, forbidden.getStatus().getCode());
         var expiry = MetaWireCodec.decodeInstant(observation.getObservationExpiresAt());
         workflow.limit(expiry);
         provider.requireProviderActor(proof, workflow);
@@ -137,7 +151,28 @@ record LiveJournalTransfer(MetaRoute execution, MetaClient writer, MetaClient st
                 QueryJournalIntentCodec.commit(otherDraft, event.owner(), terminal, expiry), workflow);
         committed.requireDenied(coordinator,
                 QueryJournalIntentCodec.commit(selector, event.owner(), terminal, expiry.minusMillis(1)), workflow);
+        requireTransferDenied(selector, terminal, QueryJournalTransferPurpose.QUERY_JOURNAL_TRANSFER_LIVE_ORIGINAL_OWNER,
+                expiry, workflow);
+        requireTransferDenied(selector, terminal,
+                QueryJournalTransferPurpose.QUERY_JOURNAL_TRANSFER_ORIGINAL_STARTED_CUSTODY, expiry, workflow);
         return new Published(reference, custody, committed);
+    }
+
+    private VerifiedTransfer custodyRead(Selector selector, boolean terminal, long revision,
+            Instant deadline, MetaCallDeadline workflow) throws IOException {
+        var response = provider().readTransfer(selector, terminal,
+                QueryJournalTransferPurpose.QUERY_JOURNAL_TRANSFER_ORIGINAL_STARTED_CUSTODY, deadline, workflow);
+        var proof = assertInstanceOf(VerifiedTransfer.class, response, response::toString);
+        proof.requireLive(workflow);
+        assertEquals(revision, proof.observation().getPrimaryRevision());
+        return proof;
+    }
+
+    private void requireTransferDenied(Selector selector, boolean terminal, QueryJournalTransferPurpose purpose,
+            Instant deadline, MetaCallDeadline workflow) throws IOException {
+        var response = provider().readTransfer(selector, terminal, purpose, deadline, workflow);
+        assertEquals(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED,
+                assertInstanceOf(Unavailable.class, response, response::toString).reason());
     }
 
     private VerifiedTransfer read(ProviderEvent event, EncodedJournalIntent reserve, long revision,

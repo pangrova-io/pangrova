@@ -1732,6 +1732,7 @@ file {
     field { name: "original_control_epoch" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "originalControlEpoch" proto3_optional: true }
     field { name: "status_deadline" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "statusDeadline" }
     field { name: "canonical_attempt_body" number: 13 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalAttemptBody" }
+    field { name: "table_free_approval" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tableFreeApproval" }
     oneof_decl { name: "_fencing_token" }
     oneof_decl { name: "_original_control_epoch" }
   }
@@ -1752,6 +1753,7 @@ file {
     field { name: "original_request_sha256" number: 13 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalRequestSha256" }
     field { name: "admission_seal_sha256" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "admissionSealSha256" }
     field { name: "original_control_epoch" number: 15 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "originalControlEpoch" proto3_optional: true }
+    field { name: "table_free_approval_sha256" number: 16 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tableFreeApprovalSha256" }
     oneof_decl { name: "_task_revision" }
     oneof_decl { name: "_worker_enrollment_revision" }
     oneof_decl { name: "_worker_registration_revision" }

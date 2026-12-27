@@ -43,7 +43,12 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
 
     /** Exact original query owner and frozen SourceAuthority admission for one session revision. */
     record Admitted(SourceCatalogIntentCodec.DdlOwner ddlOwner, FrozenAdmission admission,
-            Instant deadline, SqlSessionAdmission selection) {
+            Instant deadline, SqlSessionAdmission selection, Foreground foreground) {
+        Admitted(SourceCatalogIntentCodec.DdlOwner ddlOwner, FrozenAdmission admission,
+                Instant deadline, SqlSessionAdmission selection) {
+            this(ddlOwner, admission, deadline, selection, null);
+        }
+
         void bind(SqlSessionAdmission selected, String acceptanceSha256, UUID eventId, int maximumEventBytes) {
             var expected = org.pangrova.metastore.client.QueryJournalIntentCodec
                     .eventAcceptanceSha256(admission.admissionSha256(), eventId);
@@ -52,7 +57,7 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
             }
             var binding = new InitialQueryEvent(ddlOwner, eventId, admission.admittedAt().toEpochMilli(),
                     acceptanceSha256, admission.original().issuer().owner(), admission.expiresAt(), maximumEventBytes);
-            selected.bindAcceptedQuery(new Original(selection, admission, deadline, binding));
+            selected.bindAcceptedQuery(new Original(selection, admission, deadline, binding, foreground));
         }
     }
 
@@ -65,19 +70,53 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
                 .orElseThrow(() -> new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE));
     }
 
-    /** A selector only. The issuer and the live server observation are required at each SET. */
+    /** Only the original authenticated SQL session can attest the exact new descriptor. */
+    static String attestCatalog(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
+            SourceCatalogIntentCodec.DraftIntent draft, Instant expires, MetaCallDeadline workflow) {
+        var original = original(selection);
+        var guard = original.foreground;
+        var issuer = original.request.issuer();
+        if (guard == null || !original.binding.owner().equals(draft.owner())
+                || !issuer.owner().equals(new Owner(draft.tenant(), draft.principal()))
+                || !draft.queryId().equals(selection.queryId())) {
+            throw new SecurityException("Missing original catalog DDL admission");
+        }
+        guard.requireCurrent().run();
+        var current = client.currentIssuerActor(expires, workflow);
+        if (!issuer.equals(client.requireIssuerActor(issuer.owner(), current, workflow))) {
+            throw new SecurityException("Catalog DDL issuer has changed");
+        }
+        var response = client.readAdmission(original.request, original.deadline, expires, workflow);
+        if (!(response instanceof SourceIssuerAuthorityClient.VerifiedAdmission selected)
+                || !original.commitment.equals(selected.admission().admissionSha256())) {
+            throw new SecurityException("Catalog DDL requires the live original admission");
+        }
+        guard.requireCurrent().run();
+        var subject = client.issueSubject(issuer, selected, guard.verifiedAt(), expires,
+                SourceCatalogIntentCodec.statementSha256(draft), expires, workflow);
+        if (!(subject instanceof SourceIssuerAuthorityClient.SubjectCommitted committed)) {
+            throw new SecurityException("Catalog DDL subject was not attested");
+        }
+        return committed.attestationSha256();
+    }
+
+    /** The dispatching session must still hold its original foreground proof. */
+    private record Foreground(Instant verifiedAt, Runnable requireCurrent) {}
+
     private static final class Original extends SqlSessionAdmission.OriginalQuery {
         private final FreezeQuery request;
         private final Instant deadline;
         private final String commitment;
 
         private final InitialQueryEvent binding;
+        private final Foreground foreground;
 
         private Original(SqlSessionAdmission selection, FrozenAdmission admission, Instant deadline,
-                InitialQueryEvent binding) {
+                InitialQueryEvent binding, Foreground foreground) {
             super(selection, admission.original().query(),
                     SourceIssuerIntentCodec.scopedRequestCommitment(admission.original()));
             this.binding = binding;
+            this.foreground = foreground;
             this.request = admission.original();
             this.deadline = deadline;
             this.commitment = admission.admissionSha256();
@@ -201,12 +240,13 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
             throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         }
         requireCurrent.run();
+        var foreground = new Foreground(Instant.now(), requireCurrent);
         try {
             var frozen = live(client.freeze(query, deadline, workflow), workflow);
             if (!frozen.original().equals(query) || !frozen.expiresAt().isAfter(Instant.now())) {
                 throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
             }
-            return new Admitted(ddlOwner, frozen, deadline, admitted);
+            return new Admitted(ddlOwner, frozen, deadline, admitted, foreground);
         } catch (SqlSessionException failure) {
             throw failure;
         } catch (RuntimeException failure) {

@@ -37,6 +37,25 @@ final class SourceCatalogAclViewTest {
     }
 
     @Test
+    void alterationRequiresCatalogGrantAndVisibleOriginal() {
+        var roster = List.of(catalog("lake", List.of("tenant-a")));
+        for (String privilege : List.of("OWNER", "ALL", "ALTER_CATALOG")) {
+            var acl = observation(List.of(), List.of(),
+                    List.of(grant(1, privilege, "CATALOG", "*", null, "*", null)), roster);
+            assertTrue(acl.canAlterCatalog("lake"));
+            assertFalse(acl.canAlterCatalog("absent"));
+        }
+        var denied = observation(List.of(), List.of(), List.of(
+                grant(1, "ALTER_CATALOG", "SCHEMA", "lake", null, null, null),
+                grant(2, "OWNER", "TABLE", "lake", null, null, null),
+                grant(3, "SELECT", "CATALOG", "lake", null, null, null),
+                grant(4, "ALL", "CATALOG", "other", null, null, null),
+                grant(5, "ALTER_CATALOG", "CATALOG", "lake", "raw", null, null),
+                grant(6, "ALTER_CATALOG", "CATALOG", "lake", null, null, "secret")), roster);
+        assertFalse(denied.canAlterCatalog("lake"));
+    }
+
+    @Test
     void exactPrivilegeHierarchyWildcardsAndObjectTypesMatchOriginalAclSemantics() {
         var grants = List.of(
                 grant(1, "SELECT", "TABLE", "lake", "raw", "events", null),

@@ -93,7 +93,8 @@ public final class LiveWorkerMembership {
             System.out.println("PASS WorkerMetaMembership and Rust agreed on the original and renewed Ready lease");
             started = true;
             return () -> {
-                try {
+                AutoCloseable release = () -> process.closeAfterDrain(worker::close);
+                try (release) {
                     await().atMost(WorkerMetaMembership.CALL_CAP).until(worker::admissionOpen);
                     worker.requireLive();
                     assertFalse(fenced.get());
@@ -107,8 +108,6 @@ public final class LiveWorkerMembership {
                     assertTrue(retired.getRevision() > draining.getRevision());
                     assertFalse(worker.admissionOpen());
                     System.out.println("PASS same Worker fenced new admissions and retired with the original fence");
-                } finally {
-                    process.closeAfterDrain(worker::close);
                 }
             };
         } finally {

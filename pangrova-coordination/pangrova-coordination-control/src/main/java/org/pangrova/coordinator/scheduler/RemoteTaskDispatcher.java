@@ -268,14 +268,12 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
 
     private DispatchResult doDispatch(SubmitTaskRequest stamped, WorkerInfo worker) {
         requireEncryptedCopyTaskTransport(stamped, worker);
-        byte[] body = stamped.encode();
+        byte[] body = null;
         long deadline = System.nanoTime() + EPOCH_CATCHUP_TIMEOUT_NANOS;
-        boolean selected = false;
         for (boolean epochRetry = false; ; epochRetry = true) {
             verifyControlIdentityStillCurrent(stamped, worker);
-            if (!selected) {
-                emitMetaTaskSelection(stamped, worker);
-                selected = true;
+            if (body == null) {
+                body = selectedBody(stamped, worker);
             }
             HttpResponse<byte[]> response = sendPost(stamped, worker, body, deadline, epochRetry);
             if (response.statusCode() != HTTP_EPOCH_AHEAD) {
@@ -496,13 +494,13 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
         var stamped = alreadyBound ? request
                 : bindSourceInput(bindControlIdentity(bindWorkerIdentity(request, worker)));
         requireEncryptedCopyTaskTransport(stamped, worker);
+        byte[] body;
         try {
             verifyControlIdentityStillCurrent(stamped, worker);
-            emitMetaTaskSelection(stamped, worker);
+            body = selectedBody(stamped, worker);
         } catch (RuntimeException failure) {
             return CompletableFuture.failedFuture(classifyAndWrap(failure, worker.host()));
         }
-        byte[] body = stamped.encode();
         long deadline = System.nanoTime() + EPOCH_CATCHUP_TIMEOUT_NANOS;
 
         return sendAsyncWithEpochCatchup(stamped, worker, body, deadline, false)
@@ -517,11 +515,12 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
                 });
     }
 
-    private void emitMetaTaskSelection(SubmitTaskRequest stamped, WorkerInfo worker) {
-        MetaTaskSelectionEmitter emitter = metaTaskSelectionEmitter;
-        if (emitter != null) {
-            emitter.emit(stamped, worker);
+    private byte[] selectedBody(SubmitTaskRequest stamped, WorkerInfo worker) {
+        if (!stamped.tableFreeApproval().isEmpty()) {
+            throw new IllegalStateException("Task selection must originate at dispatch");
         }
+        MetaTaskSelectionEmitter emitter = metaTaskSelectionEmitter;
+        return emitter == null ? stamped.encode() : stamped.encode(emitter.emit(stamped, worker));
     }
 
     private void requireEncryptedCopyTaskTransport(SubmitTaskRequest request, WorkerInfo worker) {

@@ -76,6 +76,7 @@ public final class PostgresInvalidationPoller implements AutoCloseable,
     // ── Fields ───────────────────────────────────────────────────────
 
     private final DataSource dataSource;
+    private final boolean projectionOnly;
     private final MetadataCache cache;
     private final long pollIntervalSeconds;
     private final ScheduledExecutorService scheduler;
@@ -140,6 +141,23 @@ public final class PostgresInvalidationPoller implements AutoCloseable,
     PostgresInvalidationPoller(DataSource dataSource, MetadataCache cache, long pollIntervalSeconds,
             InvalidationProgressRegistry progressRegistry, Optional<String> reportingCoordinatorId,
             CatalogInvalidationListener catalogListener) {
+        this(dataSource, cache, pollIntervalSeconds, progressRegistry, reportingCoordinatorId, catalogListener, false);
+    }
+
+    /**
+     * Replays retained projection invalidations from the beginning for an externally registered reader.
+     * Its membership cut cannot establish which database entries other readers have processed.
+     * Catalog deployment changes are installed by the external authority.
+     */
+    public static PostgresInvalidationPoller projectionReader(DataSource source, MetadataCache cache) {
+        return new PostgresInvalidationPoller(source, cache, DEFAULT_POLL_INTERVAL_SECONDS,
+                null, Optional.empty(), null, true);
+    }
+
+    private PostgresInvalidationPoller(DataSource dataSource, MetadataCache cache, long pollIntervalSeconds,
+            InvalidationProgressRegistry progressRegistry, Optional<String> reportingCoordinatorId,
+            CatalogInvalidationListener catalogListener, boolean projectionOnly) {
+        this.projectionOnly = projectionOnly;
         this.reportingCoordinatorId = Objects.requireNonNull(reportingCoordinatorId, "reportingCoordinatorId");
         if (reportingCoordinatorId.isPresent() && (reportingCoordinatorId.get().isBlank()
                 || progressRegistry == null)) {
@@ -231,6 +249,7 @@ public final class PostgresInvalidationPoller implements AutoCloseable,
      * @param invalidationType TABLE or CATALOG level invalidation
      */
     public void writeInvalidation(String cacheKey, InvalidationType invalidationType) {
+        if (projectionOnly) throw new IllegalStateException("Projection reader cannot publish invalidations");
         Objects.requireNonNull(cacheKey, "cacheKey must not be null");
         Objects.requireNonNull(invalidationType, "invalidationType must not be null");
         try (Connection conn = dataSource.getConnection();
@@ -403,6 +422,11 @@ public final class PostgresInvalidationPoller implements AutoCloseable,
 
     // ── TTL Cleanup ──────────────────────────────────────────────────
 
+    /** Only a journal participant may schedule expiration of processed log entries. */
+    public boolean allowsCleanup() {
+        return !projectionOnly;
+    }
+
     private static final String SQL_CLEANUP =
             "DELETE FROM invalidation_log WHERE created_at < CURRENT_TIMESTAMP - INTERVAL '24 hours' AND id <= ?";
 
@@ -415,6 +439,7 @@ public final class PostgresInvalidationPoller implements AutoCloseable,
      */
     @Override
     public int cleanup() {
+        if (!allowsCleanup()) return 0;
         long safetyBound = lastProcessedId.get();
         if (progressRegistry != null) {
             // Expiration is owned by registry maintenance. Never delete past any

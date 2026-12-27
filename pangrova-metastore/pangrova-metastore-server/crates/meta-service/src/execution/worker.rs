@@ -1,7 +1,8 @@
 //! Exact Worker role2 task proof on the existing ExecutionOwnerService.
 use super::*;
-use meta_raft::replica::WorkerExecutionProofIntent;
+use meta_raft::replica::{SignedReadTaskApproval, WorkerExecutionProofIntent};
 use prost::Message;
+use sha2::{Digest, Sha256};
 fn digest(v: Vec<u8>) -> Result<[u8; 32], Status> {
     let parsed: [u8; 32] = v
         .try_into()
@@ -11,6 +12,25 @@ fn digest(v: Vec<u8>) -> Result<[u8; 32], Status> {
     }
     Ok(parsed)
 }
+
+fn task_approval(
+    root: &meta_protocol::command::MetaScopeRoute,
+    raw: Vec<u8>,
+) -> Result<(Option<SignedReadTaskApproval>, Vec<u8>), ReadFailure> {
+    if raw.is_empty() {
+        return Ok((None, Vec::new()));
+    }
+    if raw.len() > SignedReadTaskApproval::MAX_BYTES {
+        return Err(ReadFailure::PermissionDenied);
+    }
+    let digest = Sha256::digest(&raw).to_vec();
+    let signed = SignedReadTaskApproval {
+        canonical_root_route: wire_route(root.clone()).encode_to_vec(),
+        raw,
+    };
+    Ok((Some(signed), digest))
+}
+
 impl ExecutionOwnerService {
     pub(super) async fn original_worker_execution_authority(
         &self,
@@ -52,6 +72,7 @@ impl ExecutionOwnerService {
                 .try_acquire()
                 .map_err(|_| ReadFailure::Unavailable)?;
             let deadline = ReadDeadline::for_request(self.clock.as_ref(), absolute)?;
+            let (approval, approval_digest) = task_approval(&root, w.table_free_approval)?;
             // The state machine takes ownership of the task and its canonical
             // attempt body. Only these fixed-width fields are echoed.
             let WorkerExecutionProofIntent {
@@ -67,6 +88,7 @@ impl ExecutionOwnerService {
                     root,
                     registry,
                     intent,
+                    approval,
                     certificate,
                     deadline,
                     self.clock.clone(),
@@ -88,6 +110,7 @@ impl ExecutionOwnerService {
                 original_request_sha256: request_sha256.to_vec(),
                 admission_seal_sha256: seal_sha256.to_vec(),
                 original_control_epoch: Some(original_control_epoch),
+                table_free_approval_sha256: approval_digest,
             };
             if observation.encoded_len() > transport::WORKER_PROOF_BYTES {
                 return Err(ReadFailure::Unavailable);
@@ -100,5 +123,40 @@ impl ExecutionOwnerService {
         Ok(Response::new(wire::ReadWorkerExecutionAuthorityResponse {
             result: Some(result),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meta_protocol::{command::MetaScopeRoute, root::directory::ROOT_DIRECTORY_SCOPE};
+
+    #[test]
+    fn only_empty_approval_selects_the_original_write_path() {
+        let root = MetaScopeRoute {
+            cluster_incarnation: b"cluster".to_vec(),
+            group_id: b"group".to_vec(),
+            scope_id: ROOT_DIRECTORY_SCOPE.to_vec(),
+            owner_epoch: 1,
+            directory_revision: 2,
+            authority_epoch: 3,
+        };
+        let (old, hash) = task_approval(&root, Vec::new()).unwrap();
+        assert!(old.is_none() && hash.is_empty());
+        for size in [1, SignedReadTaskApproval::MAX_BYTES] {
+            let raw = vec![5; size];
+            let (signed, hash) = task_approval(&root, raw.clone()).unwrap();
+            let signed = signed.unwrap();
+            assert_eq!(signed.raw, raw);
+            assert_eq!(hash, Sha256::digest(&raw).to_vec());
+            assert_eq!(
+                route(wire::ReadRoute::decode(&*signed.canonical_root_route).unwrap()).unwrap(),
+                root
+            );
+        }
+        assert!(matches!(
+            task_approval(&root, vec![1; SignedReadTaskApproval::MAX_BYTES + 1]),
+            Err(ReadFailure::PermissionDenied)
+        ));
     }
 }

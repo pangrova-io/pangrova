@@ -1,7 +1,9 @@
 //! Single pinned root read for one originally admitted Worker task; the fixed
 //! source and execution routes are selected here, never generic caller lookup.
+mod approval;
 use super::*;
 use crate::replica::ReadPublication;
+pub use approval::SignedReadTaskApproval;
 use meta_state_machine::source::{SelectedWorkerExecutionProof, WorkerExecutionProofIntent};
 #[derive(Clone, Debug)]
 pub struct WorkerExecutionAuthorityObservation {
@@ -19,6 +21,7 @@ pub(crate) async fn read_worker_execution_authority(
     root_route: MetaScopeRoute,
     registry: MetaScopeRoute,
     intent: WorkerExecutionProofIntent,
+    approval: Option<SignedReadTaskApproval>,
     certificate: [u8; 32],
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
@@ -70,20 +73,44 @@ pub(crate) async fn read_worker_execution_authority(
                     Err(e) => return Ok(Err(e)),
                 };
             let membership = crate::codec::stored_from_library(&selected.applied.1);
-            let Some(v) = meta_state_machine::source::read_worker_execution_authority(
-                view,
-                selected.generation,
-                applied,
-                &source,
-                &execution,
-                &intent,
-                &actor,
-                observed,
-                membership,
-                inner.apply_limits,
-                inner.crypto_provider()?,
-            )?
-            else {
+            let provider = inner.crypto_provider()?;
+            let proof = match approval {
+                Some(signed) => {
+                    // Entry into this domain is explicit. A failed signature or a
+                    // rejected approval cannot fall through to INSERT authorization.
+                    let Some(approved) = signed.verify(&intent, provider) else {
+                        return Ok(Err(ReadFailure::PermissionDenied));
+                    };
+                    meta_state_machine::source::read_accepted_task_authority(
+                        view,
+                        selected.generation,
+                        applied,
+                        &source,
+                        &execution,
+                        &intent,
+                        &approved,
+                        &actor,
+                        observed,
+                        membership,
+                        inner.apply_limits,
+                        provider,
+                    )?
+                }
+                None => meta_state_machine::source::read_worker_execution_authority(
+                    view,
+                    selected.generation,
+                    applied,
+                    &source,
+                    &execution,
+                    &intent,
+                    &actor,
+                    observed,
+                    membership,
+                    inner.apply_limits,
+                    provider,
+                )?,
+            };
+            let Some(v) = proof else {
                 return Ok(Err(ReadFailure::PermissionDenied));
             };
             let expires_at = deadline

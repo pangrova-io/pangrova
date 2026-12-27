@@ -41,6 +41,7 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
 /** Publishes one accepted or terminal binary event through its original immutable provider slot. */
@@ -51,13 +52,14 @@ final class MetaQueryJournalTransfer {
     private final QueryJournalAuthorityClient coordinator;
     private final QueryJournalAuthorityClient provider;
     private final Runnable requireReady;
-    private final Runnable requireExistingExecution;
+    private final Consumer<MetaCallDeadline> requireExistingExecution;
     private final ObjectLocation location;
     private final ObjectStoreAccessorProvider accessorProvider;
     private final Duration custodyTimeout;
 
     MetaQueryJournalTransfer(QueryJournalAuthorityClient coordinator, QueryJournalAuthorityClient provider,
-            Runnable requireReady, Runnable requireExistingExecution, ObjectLocation location,
+            Runnable requireReady, Consumer<MetaCallDeadline> requireExistingExecution,
+            ObjectLocation location,
             ObjectStoreAccessorProvider accessorProvider, Duration custodyTimeout) {
         this.coordinator = Objects.requireNonNull(coordinator);
         this.provider = Objects.requireNonNull(provider);
@@ -97,7 +99,7 @@ final class MetaQueryJournalTransfer {
 
     void publishTerminal(TerminalFields event, byte[] content, Instant deadline, MetaCallDeadline workflow,
             ReservationAttempt attempt) throws IOException {
-        publish(event, content, deadline, workflow, attempt, requireExistingExecution);
+        publish(event, content, deadline, workflow, attempt, () -> requireExistingExecution.accept(workflow));
     }
 
     /** The foreground budget is never restarted after a network or object-store operation. */
@@ -105,7 +107,7 @@ final class MetaQueryJournalTransfer {
             ReservationAttempt attempt, Runnable requireReservation) throws IOException {
         workflow.limit(deadline);
         boolean terminal = event.terminal();
-        Runnable requireLive = terminal ? requireExistingExecution : requireReady;
+        Runnable requireLive = terminal ? requireReservation : requireReady;
         var target = target(event, content);
         String prefix = location.baseKey() + "/";
         String key = target.target().objectKey();

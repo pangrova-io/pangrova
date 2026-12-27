@@ -13,6 +13,7 @@ import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.coordination.api.leadership.MaintenanceLeadershipListener;
 import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
 import org.pangrova.metadata.cache.TieredMetadataCache;
+import org.pangrova.persistence.catalog.postgresql.invalidation.PostgresInvalidationPoller;
 import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
 import org.pangrova.persistence.coordination.postgresql.membership.JdbcCoordinatorRegistry;
 import static org.awaitility.Awaitility.await;
@@ -115,6 +116,45 @@ class CoordinatorInvalidationProgressTest {
                     assertThat(registry.getCoordinator("query").orElseThrow().lastProcessedInvalidationId()).isEqualTo(2));
             assertThat(cache.getTable("first", "schema", "marker")).isPresent();
             assertThat(cache.getTable("second", "schema", "marker")).isEmpty();
+        }
+    }
+
+    @Test
+    void metaProjectionCannotBorrowAnOldRegistrationOrPruneTheJournal() throws Exception {
+        DataSource source = SharedPostgresContainer.migratedDataSource("meta_projection_registration");
+        insertAgedEntries(source);
+        try (var conn = source.getConnection(); var stmt = conn.prepareStatement(
+                "INSERT INTO invalidation_log(cache_key, invalidation_type, created_at, updated_at)"
+                        + " VALUES (?, 'TABLE', NOW() - INTERVAL '2 days', NOW())")) {
+            stmt.setString(1, String.join("\u001F", "third", "schema", "marker"));
+            stmt.executeUpdate();
+        }
+        var registry = new JdbcCoordinatorRegistry(source);
+        registry.register(coordinator("query", System.currentTimeMillis(), -1));
+        registry.updateLastProcessedInvalidationId("query", 1);
+        var cache = new TieredMetadataCache();
+        for (String catalog : List.of("first", "second", "third")) {
+            cache.putTable(catalog, "schema", "marker", new org.pangrova.metadata.api.object.TableMetadata(
+                    catalog, "schema", "marker", List.of(), null, null, null, null, null));
+        }
+        try (var reader = PostgresInvalidationPoller.projectionReader(source, cache)) {
+            assertThat(reader.allowsCleanup()).isFalse();
+            reader.validateSchema();
+            reader.start();
+            await().atMost(Duration.ofSeconds(5)).until(() -> reader.getLastProcessedId() == 3);
+            assertThat(cache.getTable("first", "schema", "marker")).isEmpty();
+            assertThat(cache.getTable("second", "schema", "marker")).isEmpty();
+            assertThat(cache.getTable("third", "schema", "marker")).isEmpty();
+            assertThat(registry.getCoordinator("query").orElseThrow().lastProcessedInvalidationId()).isEqualTo(1);
+            assertThat(reader.cleanup()).isZero();
+            assertThatThrownBy(() -> reader.writeInvalidation("third",
+                    org.pangrova.metadata.api.enums.InvalidationType.CATALOG))
+                    .isInstanceOf(IllegalStateException.class);
+            try (var connection = source.getConnection(); var statement = connection.createStatement();
+                    var rows = statement.executeQuery("SELECT COUNT(*) FROM invalidation_log")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getLong(1)).isEqualTo(3);
+            }
         }
     }
 

@@ -1,6 +1,6 @@
 # Query host qualification
 
-This standalone check starts the Rust MetaServer, an authenticated Java query Coordinator and a versioned MinIO bucket. It uses the registry interop fixture to sign and activate the tenant, its query limits, the session roster and the original four ACL records. The catalog is empty. The fixture enrolls the exact Worker admission domain and incarnation from an exclusive local ledger. It starts the production `WorkerMetaMembership` against Rust over mTLS. A separate connection checks the original and automatically renewed Ready leases. A valid task seal bound to this Worker but never selected by the Coordinator must receive an explicit denial from Rust. The Coordinator must discover the same execution identity. After the Rust restart the Worker stops admitting tasks, drains and retires with the same fence. The registry inventory and service addresses are test fixtures. These local statements exercise membership without starting Native or dispatching Worker tasks.
+This standalone check starts the Rust MetaServer, an authenticated Java query Coordinator and a versioned MinIO bucket. It uses the registry interop fixture to sign and activate the tenant, its query limits, the session roster and the original four ACL records. The default and Native Worker modes start with an empty catalog. The fixture enrolls the exact Worker admission domain and incarnation from an exclusive local ledger. It starts the production `WorkerMetaMembership` against Rust over mTLS. A separate connection checks the original and automatically renewed Ready leases. A valid task seal bound to this Worker but never selected by the Coordinator must receive an explicit denial from Rust. The Coordinator must discover the same execution identity. After the Rust restart the Worker stops admitting tasks, drains and retires with the same fence. The registry inventory and service addresses are test fixtures. These local statements exercise membership without starting Native or dispatching Worker tasks.
 
 The writer must reach Ready without a JDBC data source or the legacy Coordinator registry. The check exercises authenticated SQL sessions and submits an ordinary `SHOW CATALOGS` with an explicit key. A synchronous submission observer attaches a state listener before the asynchronous dispatch starts. While planning is paused, the original HTTP receipt must resolve to status 503 and `QUERY_RECOVERY_PENDING`, history must show only `QUEUED`, and the single accepted object version must remain unchanged. After releasing the listener the check consumes the Flight result, observes terminal drain and replays the same key. Both sides of the Rust restart require a signed-in issuer and provider, an explicit conflict on a different SQL statement, the original journal acceptance and terminal record, and a byte-for-byte read of both exact version IDs. A second query issues a session-scoped `SET`. The writer consumes its Flight row, checks one revision advance, replays the same key and recovers the assignment after closing the session. The two queries create exactly four distinct immutable versions.
 
@@ -51,4 +51,41 @@ bash .pangrova/metastore-v17/qualification/query-host/run.sh
 
 `query_classpath.py` selects a dedicated runtime from the reactor classpath. It removes the metastore PostgreSQL providers, JDBC API and support, migrations, PostgreSQL driver, HikariCP, Flyway and JDBC test containers. It then checks the remaining directories and archives for embedded database classes and the migration manifest. Both Coordinator processes use this same restricted classpath. The combined Coordinator build still includes database-backed services.
 
-The script compiles only the three qualification sources, creates a private working directory and exits on any assertion failure. It does not edit reactor outputs. The original registry test keeps its full catalog, scope, watch, lease and recovery checks. The optional host qualification runs separately from that test.
+The script compiles only the standalone qualification sources, creates a private working directory and exits on any assertion failure. It does not edit reactor outputs. The original registry test keeps its full catalog, scope, watch, lease and recovery checks. The optional host qualification runs separately from that test.
+
+### Catalog configuration publication
+
+Run `bash .pangrova/metastore-v17/qualification/query-host/run.sh --catalog-alter`
+with the same environment to exercise a dedicated catalog writer. This mode
+and `--native-worker` run separately. Each run starts with a fresh cluster.
+
+The catalog run creates a second versioned MinIO bucket. A separately
+enrolled Coordinator uses the SDK to create the first `lake` revision.
+The SQL host gets its own Coordinator identity and a distinct enrolled
+CatalogConfigProvider certificate. It must see the catalog in `SHOW CATALOGS`.
+After `SET`, a nonmember must receive HTTP 403. The active member submits
+`ALTER CATALOG lake SET PROPERTIES ('client.note' = 'edition-two')` against
+that session revision and resubmits the same idempotency key. The same query
+receipt must return, with six journal objects in all.
+
+After Rust restarts, an independently enrolled Coordinator checks the
+revision, deployment fingerprint, exact object version and digest in its
+baseline. The bucket must contain exactly the two original configurations
+with their canonical bytes. The history reader still verifies the original
+session, query history and receipt in its own JVM. It receives the catalog
+read location and has no catalog publication identity.
+
+### Native Worker process
+
+Pass `--native-worker` to `run.sh` and set `META_WORKER_CLASSPATH_FILE` to
+the absolute path of a separate Worker runtime classpath file with the
+matching JNI library. This mode starts the standard Worker, enrolls its
+durable identity and waits for Native readiness. The constant SELECT must
+return one value of 3 at that Worker's registered Flight endpoint. The
+query must finish and drain. Explicit replay must leave the six original
+journal versions intact before the isolated version-loss check. Worker
+shutdown must retire that exact durable identity. The check requires an
+orderly process exit and observes Meta unregistration, Native shutdown
+and Worker shutdown completion in that order. Reacquiring the local
+admission lock alone cannot establish a successful drain. Run the membership
+scenario separately to exercise denial of an unselected task.

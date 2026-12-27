@@ -53,11 +53,17 @@ public record MetaDeploymentSettings(String host, int port, byte[] clusterIncarn
 
     /** Coordinator identity selected before publishing the process UUID for Root enrollment. */
     public record CoordinatorIdentity(MetaDeploymentSettings deployment, String leafSha256,
-            Path enrollmentReadyDirectory) {
+            Path enrollmentReadyDirectory, Optional<CatalogConfigProviderIdentity> catalogConfigProvider) {
         public CoordinatorIdentity {
             Objects.requireNonNull(deployment, "deployment");
+            Objects.requireNonNull(catalogConfigProvider, "catalogConfigProvider");
             if (leafSha256 == null || !leafSha256.matches("[0-9a-f]{64}")) {
                 throw new IllegalArgumentException("Invalid Coordinator Meta leaf fingerprint");
+            }
+            if (catalogConfigProvider.isPresent()
+                    && MessageDigest.isEqual(HexFormat.of().parseHex(leafSha256),
+                            HexFormat.of().parseHex(catalogConfigProvider.orElseThrow().leafSha256()))) {
+                throw new IllegalArgumentException("CatalogConfigProvider cannot use the Coordinator identity");
             }
             enrollmentReadyDirectory = enrollmentReadyDirectory.toAbsolutePath();
             if (!Files.isDirectory(enrollmentReadyDirectory, LinkOption.NOFOLLOW_LINKS)) {
@@ -67,10 +73,51 @@ public record MetaDeploymentSettings(String host, int port, byte[] clusterIncarn
         }
     }
 
+    /** Selected only from explicit dedicated material. Pin all participating leaves until channels open. */
+    public static final class CatalogConfigProviderIdentity {
+        private final Path certificateChain;
+        private final Path privateKey;
+        private final String leafSha256;
+        private final String issuerLeafSha256;
+        private final String journalLeafSha256;
+
+        private CatalogConfigProviderIdentity(PangrovaConfiguration config) {
+            var certificate = MetaDeploymentOptions.CATALOG_CONFIG_PROVIDER_CERTIFICATE_CHAIN;
+            var provider = from(config, certificate, MetaDeploymentOptions.CATALOG_CONFIG_PROVIDER_PRIVATE_KEY);
+            certificateChain = provider.certificateChain();
+            privateKey = provider.privateKey();
+            Certificate leaf = readLeaf(certificateChain, certificate);
+            leafSha256 = fingerprint(leaf);
+            var key = leaf.getPublicKey();
+            provider.requireSeparateRole(config, key, MetaDeploymentOptions.CERTIFICATE_CHAIN,
+                    MetaDeploymentOptions.PRIVATE_KEY);
+            issuerLeafSha256 = provider.requireSeparateRole(config, key,
+                    MetaDeploymentOptions.AUTHENTICATION_ISSUER_CERTIFICATE_CHAIN,
+                    MetaDeploymentOptions.AUTHENTICATION_ISSUER_PRIVATE_KEY).orElseThrow(() ->
+                            new IllegalArgumentException("Missing explicit meta.client.authentication-issuer"));
+            journalLeafSha256 = provider.requireSeparateRole(config, key,
+                    MetaDeploymentOptions.QUERY_JOURNAL_PROVIDER_CERTIFICATE_CHAIN,
+                    MetaDeploymentOptions.QUERY_JOURNAL_PROVIDER_PRIVATE_KEY).orElseThrow(() ->
+                            new IllegalArgumentException("Missing explicit meta.client.query-journal-provider"));
+            provider.requireSeparateRole(config, key, MetaDeploymentOptions.WORKER_CERTIFICATE_CHAIN,
+                    MetaDeploymentOptions.WORKER_PRIVATE_KEY);
+        }
+
+        public Path certificateChain() { return certificateChain; }
+        public Path privateKey() { return privateKey; }
+        public String leafSha256() { return leafSha256; }
+        public String issuerLeafSha256() { return issuerLeafSha256; }
+        public String journalLeafSha256() { return journalLeafSha256; }
+    }
+
     /** Pins the configured Coordinator certificate for the operator signal and the actual client channel. */
     public CoordinatorIdentity coordinatorIdentity(Path directory) {
+        return coordinatorIdentity(directory, Optional.empty());
+    }
+
+    private CoordinatorIdentity coordinatorIdentity(Path directory, Optional<CatalogConfigProviderIdentity> provider) {
         var leaf = readLeaf(certificateChain, MetaDeploymentOptions.CERTIFICATE_CHAIN);
-        return new CoordinatorIdentity(this, fingerprint(leaf), directory);
+        return new CoordinatorIdentity(this, fingerprint(leaf), directory, provider);
     }
 
     /** Rejects partial Meta configuration before opening any Coordinator resources. */
@@ -85,7 +132,10 @@ public record MetaDeploymentSettings(String host, int port, byte[] clusterIncarn
         var option = MetaDeploymentOptions.COORDINATOR_ENROLLMENT_READY_DIRECTORY;
         String value = required(config, option);
         if (value.isBlank()) throw new IllegalArgumentException("Missing explicit Meta setting: " + option.key());
-        return Optional.of(deployment.coordinatorIdentity(Path.of(value)));
+        boolean writer = config.toMap().keySet().stream()
+                .anyMatch(key -> key.startsWith("meta.client.catalog-config-provider."));
+        return Optional.of(deployment.coordinatorIdentity(Path.of(value),
+                writer ? Optional.of(new CatalogConfigProviderIdentity(config)) : Optional.empty()));
     }
 
     /** Identity captured at role selection and required for both the enrollment signal and the mTLS channel. */
@@ -106,6 +156,8 @@ public record MetaDeploymentSettings(String host, int port, byte[] clusterIncarn
                 MetaDeploymentOptions.AUTHENTICATION_ISSUER_PRIVATE_KEY);
         worker.requireSeparateRole(config, workerKey, MetaDeploymentOptions.QUERY_JOURNAL_PROVIDER_CERTIFICATE_CHAIN,
                 MetaDeploymentOptions.QUERY_JOURNAL_PROVIDER_PRIVATE_KEY);
+        worker.requireSeparateRole(config, workerKey, MetaDeploymentOptions.CATALOG_CONFIG_PROVIDER_CERTIFICATE_CHAIN,
+                MetaDeploymentOptions.CATALOG_CONFIG_PROVIDER_PRIVATE_KEY);
         return Optional.of(new WorkerIdentity(worker, fingerprint(leaf)));
     }
 
@@ -139,23 +191,25 @@ public record MetaDeploymentSettings(String host, int port, byte[] clusterIncarn
                 () -> new IllegalArgumentException("Missing explicit Meta setting: " + option.key()));
     }
 
-    private void requireSeparateRole(PangrovaConfiguration config, PublicKey workerKey,
+    private Optional<String> requireSeparateRole(PangrovaConfiguration config, PublicKey selectedKey,
             ConfigOption<String> certificate, ConfigOption<String> key) {
         if (config.getOptional(certificate).isEmpty() && config.getOptional(key).isEmpty()) {
-            return;
+            return Optional.empty();
         }
         Path otherChain = material(path(config, certificate));
         Path otherKey = material(path(config, key));
-        if (workerKey.equals(readLeaf(otherChain, certificate).getPublicKey())) {
-            throw new IllegalArgumentException("Worker Meta public key is shared with " + certificate.key());
+        var otherLeaf = readLeaf(otherChain, certificate);
+        if (selectedKey.equals(otherLeaf.getPublicKey())) {
+            throw new IllegalArgumentException("Meta public key is shared with " + certificate.key());
         }
         try {
             if (Files.isSameFile(privateKey, otherKey)) {
-                throw new IllegalArgumentException("Worker Meta private key is shared with " + key.key());
+                throw new IllegalArgumentException("Meta private key is shared with " + key.key());
             }
         } catch (IOException failure) {
-            throw new IllegalArgumentException("Cannot verify Worker Meta key separation for " + key.key(), failure);
+            throw new IllegalArgumentException("Cannot verify Meta key separation for " + key.key(), failure);
         }
+        return Optional.of(fingerprint(otherLeaf));
     }
 
     private static Certificate readLeaf(Path chain, ConfigOption<String> option) {

@@ -309,7 +309,7 @@
     }
     placement.check_revoked(0, target_peers[0]).await;
     placement
-        .check_active(0, &target_cert_names[0], &qualified)
+        .check_active(0, &target_cert_names[0], &qualified, target_peers[0])
         .await;
     let status_reply = groups_client
         .read_root_group_status(wire::ReadRootGroupStatusRequest {
@@ -466,6 +466,7 @@
             restarted_node,
             &target_cert_names[restarted_node],
             &qualified,
+            target_peers[restarted_node],
         )
         .await;
     let resolved = groups_client

@@ -365,7 +365,7 @@ impl SignedRootCluster {
         let sender = leader.placement().node_id as usize;
         let peer_settings = self.validated_host(sender as u64);
         peer::verify(
-            &self.root.0,
+            self,
             &hosts,
             &leader,
             authorities[sender].clone(),

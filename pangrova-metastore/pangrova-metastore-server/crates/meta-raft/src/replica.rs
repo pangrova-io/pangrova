@@ -146,7 +146,7 @@ pub use meta_state_machine::source::{
     CatalogAclCheck, EffectiveCatalogAcl, FileAclCheck, FileAclObject, WorkerExecutionProofIntent,
 };
 pub use root::group::{PendingRootGroupActivation, RootGroupObservation, RootGroupStatus};
-pub use source::authority::worker::WorkerExecutionAuthorityObservation;
+pub use source::authority::worker::{SignedReadTaskApproval, WorkerExecutionAuthorityObservation};
 pub use source::authority::{
     CatalogAclReadObservation, CurrentSourceActorObservation, OriginalSqlSessionRead,
     SelectedSqlSessionObservation, SourceAuthorityOriginal, SourceAuthorityStatus,

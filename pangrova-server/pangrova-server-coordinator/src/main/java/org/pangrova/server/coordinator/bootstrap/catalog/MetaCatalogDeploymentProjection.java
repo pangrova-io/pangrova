@@ -28,7 +28,12 @@ import java.util.concurrent.atomic.AtomicReference;
 @Internal
 public final class MetaCatalogDeploymentProjection implements CatalogDeploymentRepository, CatalogProjection {
     /** The exact Meta commitment also covers the configuration object and provider receipt. */
-    record Entry(CatalogDescriptor descriptor, String commitment) {
+    record Entry(CatalogDescriptor descriptor, String commitment,
+            Optional<org.pangrova.metastore.client.CatalogCellVerifier.NativeFormatOwner> nativeOwner) {
+        Entry(CatalogDescriptor descriptor, String commitment) {
+            this(descriptor, commitment, Optional.empty());
+        }
+
         Entry {
             Objects.requireNonNull(descriptor, "descriptor");
             if (!Sha256Digests.isSha256Hex(commitment)) {
@@ -39,6 +44,15 @@ public final class MetaCatalogDeploymentProjection implements CatalogDeploymentR
 
     /** A verified empty baseline is distinct from a node that has not yet published a baseline. */
     private record Roster(boolean installed, Map<String, Entry> entries) {}
+
+    Entry currentEntry(String name, String expectedCommitment) {
+        var selected = current.get();
+        var entry = selected.entries().get(name);
+        if (!selected.installed() || entry == null || !entry.commitment().equals(expectedCommitment)) {
+            throw new CatalogBackendException("Catalog no longer matches its approved revision");
+        }
+        return entry;
+    }
 
     private final AtomicReference<Roster> current = new AtomicReference<>(new Roster(false, Map.of()));
     private final Map<CatalogDeploymentIdentity, Entry> history = new ConcurrentHashMap<>();

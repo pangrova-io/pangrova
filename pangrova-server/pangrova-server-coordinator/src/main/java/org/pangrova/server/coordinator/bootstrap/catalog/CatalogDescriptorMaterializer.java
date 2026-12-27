@@ -90,8 +90,7 @@ final class CatalogDescriptorMaterializer {
         var frame = new CatalogConfigurationFrame(CONFIG_FORMAT, descriptor.name(), descriptor.incarnationId(),
                 descriptor.revision(), descriptor.type(), descriptor.provider(), descriptor.state(),
                 descriptor.deploymentUse(),
-                descriptor.allowedTenants().stream().sorted((a, b) -> Arrays.compareUnsigned(
-                        a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8))).toList(),
+                tenants(descriptor),
                 CatalogStorageContractFrame.fromOriginal(descriptor.storageContract()), descriptor.properties(),
                 descriptor.comment());
         byte[] bytes = CanonicalJsonMapper.writeValueAsBytes(frame);
@@ -99,6 +98,11 @@ final class CatalogDescriptorMaterializer {
             throw new IOException("Immutable original catalog config exceeds bound");
         }
         return bytes;
+    }
+
+    static List<String> tenants(CatalogDescriptor descriptor) {
+        return descriptor.allowedTenants().stream().sorted((a, b) -> Arrays.compareUnsigned(
+                        a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8))).toList();
     }
 
     /** Same original unresolved-deployment fingerprint used by connector/task authorization. */
@@ -179,7 +183,7 @@ final class CatalogDescriptorMaterializer {
         return owner.get().internalMetaManaged() == selectsMetaCatalogType(descriptor.properties());
     }
 
-    private static boolean selectsMetaCatalogType(Map<String, String> properties) {
+    static boolean selectsMetaCatalogType(Map<String, String> properties) {
         for (String key : List.of("type", "catalog-type")) {
             String value = properties.get(key);
             if (value != null && "meta".equalsIgnoreCase(value.trim())) return true;

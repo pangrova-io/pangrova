@@ -19,7 +19,6 @@ import org.pangrova.observability.logging.LogContext;
 import org.pangrova.observability.sdk.tracing.otel.CurrentSpanIds;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.client.enums.ResultProtocol;
-import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.http.TaskAdmitted;
 import org.pangrova.protocol.http.TaskRuntimeFilterDelivery;
 import org.pangrova.protocol.catalog.TaskRuntimeFilterWire;
@@ -30,13 +29,11 @@ import org.pangrova.protocol.http.TaskSubmitAck;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
 import org.pangrova.protocol.v2.ExchangeInputBinding;
-import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.shuffle.exchange.ExchangeTransport;
 import org.pangrova.transport.http.SizeLimitedInputStream;
 import org.pangrova.worker.task.TaskManager;
 import org.pangrova.worker.task.admission.TaskAdmissionAuthority;
-import org.pangrova.worker.task.admission.TaskAdmissionProof;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -234,20 +231,14 @@ public final class TaskResource implements Closeable {
         // In Meta mode verify the exact original canonical task through the selected
         // authority before any admission side effect. Otherwise classify a missing or
         // stale control epoch through the legacy fail-closed fencing path first.
-        TaskAdmissionProof proof = null;
-        if (taskAdmissionAuthority != null) {
-            TaskAdmissionSealRequest seal;
+        TaskManager.NetworkAdmission verified = null;
+        if (taskAdmissionAuthority != null || !request.tableFreeApproval().isEmpty()) {
             try {
-                seal = CanonicalTaskAdmissionSeals.create(request.taskRequest());
-                CanonicalTaskAdmissionSeals.validate(seal, seal.getAttempt().getTaskId());
+                verified = taskManager.verifyNetworkAdmission(request, taskAdmissionAuthority);
             } catch (IllegalArgumentException invalidRequest) {
                 return CompletableFuture.completedFuture(rejectSubmit(
                         Response.Status.BAD_REQUEST.getStatusCode(), invalidRequest.getMessage()));
             }
-            taskManager.verifyAdmissionDeadline(request.taskRequest().getDeadlineEpochMs());
-            proof = taskAdmissionAuthority.verify(seal);
-            taskManager.bindVerifiedTaskAdmission(
-                    request.taskRequest().getAttempt().getControlEpoch(), proof);
         } else {
             taskManager.verifyControlEpochForAdmission(
                     request.taskRequest().getAttempt().getControlEpoch());
@@ -263,9 +254,9 @@ public final class TaskResource implements Closeable {
         }
         taskManager.verifyExecutionOwnerForAdmission(request);
         ResultEndpoint endpoint = resultEndpoint(validated);
-        var ownership = proof == null
+        var ownership = verified == null
                 ? taskManager.submitValidatedTask(validated, body)
-                : taskManager.submitValidatedTask(validated, body, proof);
+                : verified.submit(validated, body);
         var attempt = request.taskRequest().getAttempt();
         String taskId = attempt.getTaskId();
         String query = attempt.getQueryOrJobId();

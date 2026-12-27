@@ -27,6 +27,8 @@ import java.time.temporal.ChronoUnit;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
@@ -247,14 +249,14 @@ public final class CoordinatorMembershipSession {
             // Fence a changed interval first so that renewal cannot republish
             // the old catalog. The gate never acquires the mutation monitor.
             boolean changed = !result.records().isEmpty();
-            long selectedEpoch = changed ? gate.fenceChanged(epoch) : epoch;
+            if (changed) epoch = gate.fenceChanged(epoch);
             synchronized (this) {
                 requireAvailable();
                 requireLive();
                 result.requireLive();
                 if (catalogCut != previousCut) throw new IllegalStateException("Superseded local catalog poll");
-                gate.requirePoll(selectedEpoch, changed);
-                return result.boundToReadEpoch(selectedEpoch);
+                gate.requirePoll(epoch, changed);
+                return result.boundToReadEpoch(epoch);
             }
         } catch (RuntimeException failure) {
             if (poll) gate.invalidateIfCurrent(epoch);
@@ -288,20 +290,24 @@ public final class CoordinatorMembershipSession {
     /** A pending interval owns its local publication until the same original receipt is known. */
     public synchronized CoordinatorMembershipReceipt commitInvalidation(
             VerifiedCoordinatorCatalogInvalidation installed, Instant deadline, CatalogPublication publication) {
-        requireAvailable();
-        requireLive();
-        if (catalogCut == null || current.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY
-                || installed.localReadEpoch() != gate.epoch()) {
-            throw new IllegalStateException("Exact current local invalidation installation required");
+        try {
+            requireAvailable();
+            requireLive();
+            if (catalogCut == null || current.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY
+                    || installed.localReadEpoch() != gate.epoch()) {
+                throw new IllegalStateException("Exact current local invalidation installation required");
+            }
+            installed.requireLive();
+            var page = installed.page();
+            return enter(base().setCommitInvalidation(CoordinatorCommitInvalidation.newBuilder()
+                    .setExpected(current.getFence()).setProgress(page.getProgress())
+                    .setCompletedSeal(page.getCompletedSeal())).build(),
+                    boundedDeadline(deadline, installed.cut(), installed.workflowDeadline()),
+                    () -> requireCurrentInstall(installed.localReadEpoch(), installed::requireLive),
+                    new PendingCatalogInstall(installed.cut(), installed.localReadEpoch(), publication));
+        } finally {
+            gate.finishInstallation(installed.localReadEpoch());
         }
-        installed.requireLive();
-        var page = installed.page();
-        return enter(base().setCommitInvalidation(CoordinatorCommitInvalidation.newBuilder()
-                .setExpected(current.getFence()).setProgress(page.getProgress())
-                .setCompletedSeal(page.getCompletedSeal())).build(),
-                boundedDeadline(deadline, installed.cut(), installed.workflowDeadline()),
-                () -> requireCurrentInstall(installed.localReadEpoch(), installed::requireLive),
-                new PendingCatalogInstall(installed.cut(), installed.localReadEpoch(), publication));
     }
 
     private static Instant boundedDeadline(Instant requested, WorkerReadCut cut, MetaCallDeadline workflow) {
@@ -326,6 +332,8 @@ public final class CoordinatorMembershipSession {
         @GuardedBy("this")
         private boolean catalogReady;
         @GuardedBy("this")
+        private ReadyTransition transition;
+        @GuardedBy("this")
         private long epoch = 1;
 
         synchronized long epoch() {
@@ -334,6 +342,7 @@ public final class CoordinatorMembershipSession {
 
         synchronized long invalidate() {
             ready = null;
+            finishTransition();
             catalogReady = false;
             epoch = Math.incrementExact(epoch);
             return epoch;
@@ -345,7 +354,10 @@ public final class CoordinatorMembershipSession {
 
         synchronized long fenceChanged(long expected) {
             requirePoll(expected, false);
-            return invalidate();
+            var previous = ready;
+            long selected = invalidate();
+            if (previous != null) transition = new ReadyTransition(previous, selected);
+            return selected;
         }
 
         synchronized void requirePoll(long expected, boolean changed) {
@@ -354,9 +366,27 @@ public final class CoordinatorMembershipSession {
             }
         }
 
-        synchronized void suspendForRpc() {
+        synchronized void suspendForRpc(boolean renew) {
+            if (renew && ready != null) transition = new ReadyTransition(ready, 0);
             ready = null;
             registered = null;
+        }
+
+        synchronized void finishRenewal() {
+            // A renewal concurrent with a changed interval cannot restore the old catalog cut.
+            if (transition != null && (transition.installation == 0 || registered == null)) finishTransition();
+        }
+
+        synchronized void finishInstallation(long selectedEpoch) {
+            if (transition != null && transition.installation == selectedEpoch) finishTransition();
+        }
+
+        private void finishTransition() {
+            if (transition != null) {
+                transition.confirmed = ready;
+                transition.completed.countDown();
+                transition = null;
+            }
         }
 
         synchronized boolean publish(Admission member, PendingCatalogInstall install, boolean liveInstall) {
@@ -369,6 +399,38 @@ public final class CoordinatorMembershipSession {
             registered = member;
             ready = catalogReady ? member : null;
             return catalogReady;
+        }
+    }
+
+    // A waiter joins only an already selected renewal or a verified nonempty interval.
+    // Failure completes it without a grant. Later resolution cannot revive that waiter.
+    private static final class ReadyTransition {
+        private final Admission previous;
+        private final long installation;
+        private final CountDownLatch completed = new CountDownLatch(1);
+        private Admission confirmed;
+
+        ReadyTransition(Admission previous, long installation) {
+            this.previous = previous;
+            this.installation = installation;
+        }
+
+        Admission await(MetaCallDeadline workflow) {
+            long remaining = Math.min(previous.deadline().remainingNanos(), workflow.remainingNanos());
+            try {
+                if (!completed.await(remaining, TimeUnit.NANOSECONDS)) {
+                    throw new IllegalStateException("Coordinator Ready transition wait expired");
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Coordinator Ready transition wait interrupted", interrupted);
+            }
+            previous.deadline().requireLive();
+            if (confirmed == null || !previous.fence().equals(confirmed.fence())
+                    || Long.compareUnsigned(confirmed.revision(), previous.revision()) <= 0) {
+                throw new IllegalStateException("Original Coordinator Ready transition was not confirmed");
+            }
+            return confirmed;
         }
     }
 
@@ -410,6 +472,18 @@ public final class CoordinatorMembershipSession {
         return observed != null && observed.live() && observed == gate.ready;
     }
 
+    /** Recheck Ready for a tenant read or an accepted query, joining at most one selected transition. */
+    public void requireConfirmedReady(MetaCallDeadline workflow) {
+        Admission admitted;
+        ReadyTransition transition;
+        synchronized (gate) {
+            admitted = gate.ready;
+            transition = gate.transition;
+        }
+        if (admitted == null && transition != null) admitted = transition.await(workflow);
+        requireSourceAdmission(admitted, true, workflow);
+    }
+
     /**
      * Select exactly one pending-status lookup or a fresh renewal under the current
      * mutation owner. The absolute budget is sampled only after any competing
@@ -424,8 +498,12 @@ public final class CoordinatorMembershipSession {
     public synchronized CoordinatorMembershipReceipt renew(Instant deadline) {
         requireAvailable();
         requireLive();
-        return enter(base().setRenew(CoordinatorRenew.newBuilder().setExpected(current.getFence())
-                .setLeaseMillis(leaseMillis)).build(), deadline);
+        try {
+            return enter(base().setRenew(CoordinatorRenew.newBuilder().setExpected(current.getFence())
+                    .setLeaseMillis(leaseMillis)).build(), deadline);
+        } finally {
+            gate.finishRenewal();
+        }
     }
 
     /** Stop membership readiness without claiming physical drain. */
@@ -615,7 +693,7 @@ public final class CoordinatorMembershipSession {
 
     private CoordinatorMembershipReceipt enter(CoordinatorMembershipMutationRequest action, Instant deadline,
             Runnable beforeMutation, PendingCatalogInstall install) {
-        gate.suspendForRpc();
+        gate.suspendForRpc(action.hasRenew());
         // One cap covers both the exact enrollment round trip and mutation. A catalog workflow
         // may materialize for longer outside this monitor, but cannot monopolize hard renewal here.
         long started = monotonicClock.getAsLong();

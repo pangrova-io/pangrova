@@ -325,6 +325,90 @@ class PangrovaCoordinatorMainTest {
         }
     }
 
+    @Test
+    void catalogWriterRequiresADedicatedIdentityAndAnExplicitStorageRoute(@TempDir Path directory) throws Exception {
+        String chain = "meta.client.catalog-config-provider.certificate-chain";
+        String key = "meta.client.catalog-config-provider.private-key";
+        assertThatThrownBy(() -> configured(Map.of(chain, "orphaned")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("meta.client.host");
+        try (var tls = new TestTlsAuthority(directory)) {
+            var coordinator = tls.issue("coordinator", "localhost", false);
+            var issuer = tls.issue("issuer", "localhost", false);
+            var journal = tls.issue("journal", "localhost", false);
+            var writer = tls.issue("writer", "localhost", false);
+            var ready = Files.createDirectory(directory.resolve("ready")).toRealPath();
+            var settings = catalogWriterConfig(tls.root(), coordinator, issuer, journal, writer, ready);
+            var selected = MetaDeploymentSettings.selectCoordinator(PangrovaConfiguration.fromYaml(settings))
+                    .orElseThrow().catalogConfigProvider().orElseThrow();
+            assertThat(selected.certificateChain()).isEqualTo(writer.certificateChain());
+            assertThat(selected.privateKey()).isEqualTo(writer.privateKey());
+            assertThat(selected.toString()).doesNotContain(writer.privateKey().toString());
+            configured(settings).shutdown();
+            var readOnly = new HashMap<>(settings);
+            readOnly.remove(chain);
+            readOnly.remove(key);
+            assertThat(MetaDeploymentSettings.selectCoordinator(PangrovaConfiguration.fromYaml(readOnly))
+                    .orElseThrow().catalogConfigProvider()).isEmpty();
+            configured(readOnly).shutdown();
+            for (var conflict : List.of(Map.of("coordinator.role", "COMBINED"),
+                    Map.of("coordinator.role", "MAINTENANCE"), Map.of("metadata.enabled", "true"),
+                    Map.of("metadata.jdbc-url", "jdbc:postgresql://invalid/unused"),
+                    Map.of("metadata.enabled", "true", "metadata.jdbc-url", "jdbc:postgresql://invalid/unused"))) {
+                var mixed = new HashMap<>(settings);
+                mixed.putAll(conflict);
+                assertThatThrownBy(() -> configured(mixed)).isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("CatalogConfigProvider requires a dedicated Meta QUERY");
+            }
+            readOnly.put("coordinator.role", "COMBINED");
+            readOnly.put("metadata.enabled", "true");
+            readOnly.put("metadata.jdbc-url", "jdbc:postgresql://invalid/unused");
+            configured(readOnly).shutdown();
+            var noRoute = new HashMap<>(settings);
+            noRoute.keySet().removeIf(name -> name.startsWith("meta.catalog-config-provider.storage."));
+            assertThatThrownBy(() -> configured(noRoute)).isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("meta.catalog-config-provider.storage.");
+            for (String absent : List.of(chain, key)) {
+                var incomplete = new HashMap<>(settings);
+                incomplete.remove(absent);
+                assertThatThrownBy(() -> configured(incomplete)).isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining(absent);
+                incomplete.put(absent, " ");
+                assertThatThrownBy(() -> configured(incomplete)).isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining(absent);
+            }
+            for (var other : List.of(coordinator, issuer, journal)) {
+                var reused = new HashMap<>(settings);
+                Path copied = Files.createTempFile(directory, "copied", ".pem");
+                Files.write(copied, Files.readAllBytes(other.certificateChain()));
+                reused.put(chain, copied.toString());
+                assertThatThrownBy(() -> configured(reused)).isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("public key is shared");
+                reused.put(chain, writer.certificateChain().toString());
+                reused.put(key, other.privateKey().toString());
+                assertThatThrownBy(() -> configured(reused)).isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("private key is shared");
+            }
+        }
+    }
+
+    static Map<String, String> catalogWriterConfig(Path ca, TestTlsAuthority.Identity coordinator,
+            TestTlsAuthority.Identity issuer, TestTlsAuthority.Identity journal,
+            TestTlsAuthority.Identity writer, Path ready) {
+        var base = metaConfig(ca, coordinator, issuer, journal, ready);
+        var settings = new HashMap<>(base);
+        settings.put("coordinator.role", "QUERY");
+        settings.put("metadata.enabled", "false");
+        settings.put("meta.client.catalog-config-provider.certificate-chain", writer.certificateChain().toString());
+        settings.put("meta.client.catalog-config-provider.private-key", writer.privateKey().toString());
+        base.forEach((key, value) -> {
+            if (key.startsWith("meta.query-journal-provider.storage.")) {
+                settings.put(key.replace("query-journal-provider", "catalog-config-provider"),
+                        value.replace("query-journal", "catalog-config"));
+            }
+        });
+        return settings;
+    }
+
     private static CoordinatorBootstrap configured(Map<String, String> values) {
         var configuration = PangrovaConfiguration.fromYaml(values);
         return PangrovaCoordinatorMain.configuredBootstrap(configuration,

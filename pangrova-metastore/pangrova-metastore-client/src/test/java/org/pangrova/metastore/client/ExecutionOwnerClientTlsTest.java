@@ -81,6 +81,12 @@ final class ExecutionOwnerClientTlsTest {
             .setGeneration(1).setToken(1).build();
 
     @Test
+    void tenantEncodingRejectsMissingIdentityBeforeCreatingAnIntent() {
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> ExecutionOwnerIntentCodec.tenantIdBytes(null));
+    }
+
+    @Test
     void exactRustAllSixStableIntentGoldens() {
         var request = ExecutionOwnerMutationRequest.newBuilder().setOperationId(ByteString.copyFromUtf8("op"))
                 .setExecutionId("execution").setOwner(OWNER).setAbsoluteDeadline(at(Instant.ofEpochSecond(30)));

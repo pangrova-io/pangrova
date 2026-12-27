@@ -13,9 +13,10 @@ import org.pangrova.security.api.identity.UserIdentity;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.OptionalLong;
+import java.util.function.Consumer;
 
 /** One Ready Coordinator point read per authenticated query or SQL session request. */
-record MetaTenantMembership(SourceCatalogAuthorityClient client, Runnable requireReady) {
+record MetaTenantMembership(SourceCatalogAuthorityClient client, Consumer<MetaCallDeadline> requireReady) {
     MetaTenantMembership {
         Objects.requireNonNull(client, "client");
         Objects.requireNonNull(requireReady, "requireReady");
@@ -35,22 +36,23 @@ record MetaTenantMembership(SourceCatalogAuthorityClient client, Runnable requir
         try {
             var deadline = MetaCallDeadline.absoluteAfter(timeout);
             var workflow = MetaCallDeadline.start(deadline, timeout);
-            requireReady.run();
+            requireReady.accept(workflow);
             var result = client.readTenantMembership(principal, OptionalLong.empty(), deadline, workflow);
             if (!(result instanceof VerifiedTenantMembership observed)) throw unavailable();
-            requireCurrent(observed, principal, claim);
+            requireCurrent(observed, principal, claim, workflow);
             if (!(observed instanceof ActiveTenantMembership active)) {
                 throw new AuthorizationDeniedException("Active tenant membership is required");
             }
-            return new Selection(active, workflow, () -> requireCurrent(active, principal, claim));
+            return new Selection(active, workflow, () -> requireCurrent(active, principal, claim, workflow));
         } catch (StatusRuntimeException | IllegalStateException | IllegalArgumentException failure) {
             throw unavailable();
         }
     }
 
-    private void requireCurrent(VerifiedTenantMembership observed, String principal, String claim) {
+    private void requireCurrent(VerifiedTenantMembership observed, String principal, String claim,
+            MetaCallDeadline workflow) {
         try {
-            requireReady.run();
+            requireReady.accept(workflow);
             observed.requireLive();
         } catch (StatusRuntimeException | IllegalStateException failure) {
             throw unavailable();

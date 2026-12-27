@@ -46,6 +46,7 @@ import org.pangrova.protocol.catalog.LanceOssBlobReadQualification;
 import org.pangrova.server.bootstrap.MetaEnrollmentReadiness;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
+import org.pangrova.persistence.catalog.postgresql.invalidation.PostgresInvalidationPoller;
 import org.pangrova.persistence.jdbc.datasource.PooledDataSourceFactory;
 import org.pangrova.persistence.streaming.postgresql.JdbcRunningStreamFeed;
 import org.pangrova.streaming.api.checkpoint.RunningStreamFeed;
@@ -189,6 +190,11 @@ public final class CoordinatorBootstrap {
         if (!java.util.Arrays.equals(settings.scopeId(),
                 "system/root-directory/v1".getBytes(java.nio.charset.StandardCharsets.US_ASCII))) {
             throw new IllegalArgumentException("Meta hosts must configure the exact selected initial root route");
+        }
+        if (selected.catalogConfigProvider().isPresent() && (config.role() != CoordinatorDeploymentRole.QUERY
+                || config.metadataEnabled() || config.metadataJdbcConfig() != null)) {
+            throw new IllegalArgumentException(
+                    "CatalogConfigProvider requires a dedicated Meta QUERY process without JDBC metadata");
         }
         metaDeployment = selected;
         metaCatalogProjection = new MetaCatalogDeploymentProjection();
@@ -536,13 +542,13 @@ public final class CoordinatorBootstrap {
             var anchors = java.util.Objects.requireNonNull(metaExecutionAnchors, "Meta execution authority");
             query.configureMetaSqlSessionStore(new MetaSqlSessionMembership(
                     metaSqlSessionStore(metaRuntime, anchors::current),
-                    new MetaTenantMembership(metaRuntime.sourceCatalogAuthority(), metaRuntime::requireLive)));
+                    new MetaTenantMembership(metaRuntime.sourceCatalogAuthority(), metaRuntime::requireTenantReady)));
             query.configureMetaQueryJournal(new MetaQueryJournalLifecycle.Authority(
                     metaQueryJournalPublisher(metaRuntime), anchors::current, security.authenticationManager(),
                     anchors::reserveCoordinatorStatement, anchors::recordCoordinatorExit));
             query.configureMetaTaskAuthority(metaRuntime::executionAuthorityEpoch,
-                    (tasks, writes) -> metaTaskSelectionEmitter(() -> metaRuntime,
-                            metaSourceFrameLocation, metaSourceFrameAccessor, tasks, writes));
+                    (tasks, writes) -> metaTaskSelectionEmitter(() -> metaRuntime, metaSourceFrameLocation,
+                            metaSourceFrameAccessor, tasks, writes, id -> query.queryManager().getStateMachine(id)));
         }
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (nativeIndexOutput != null) query.configureNativeIndexOutput(nativeIndexOutput);
@@ -924,12 +930,15 @@ public final class CoordinatorBootstrap {
             coordinationProvider = CoordinatorLeaseBootstrap.resolve(metadataDataSource);
             distributedLease = java.util.Objects.requireNonNull(coordinationProvider.lease(), "coordination lease");
             SchemaMigrationRunner.migrate(metadataDataSource);
-            coordinatorRegistry = java.util.Objects.requireNonNull(coordinationProvider.registry(),
-                    "coordinator registry");
+            if (metaDeployment == null) {
+                coordinatorRegistry = java.util.Objects.requireNonNull(coordinationProvider.registry(),
+                        "coordinator registry");
+            }
             jdbcStores = new CoordinatorJdbcStores(metadataDataSource);
             dataCatalog.publish(jdbcStores.dataCatalog());
-            var jdbcDeployments = new PostgresCatalogDeploymentRepository(metadataDataSource);
-            CatalogDeploymentRepository deployments = metaDeployment == null
+            var jdbcDeployments = metaDeployment == null
+                    ? new PostgresCatalogDeploymentRepository(metadataDataSource) : null;
+            CatalogDeploymentRepository deployments = jdbcDeployments != null
                     ? jdbcDeployments : java.util.Objects.requireNonNull(metaCatalogProjection,
                             "Meta catalog deployment projection must be configured");
             var tables = new PostgresTableProjectionRepository(metadataDataSource);
@@ -1002,7 +1011,7 @@ public final class CoordinatorBootstrap {
                     tableStores.control(), new PaimonMowPlacement(compactionDeployment == null ? java.util.List.of()
                             : compactionDeployment.paimonMow()).catalogPolicy(), dynamicHashPlacement,
                     lookupMorPlacement);
-            if (metaDeployment == null) {
+            if (jdbcDeployments != null) {
                 jdbc.catalogSeedDirectory().ifPresent(directory ->
                         StartupCatalogs.install(directory, jdbcDeployments, connectorHandleFactory));
             } else if (jdbc.catalogSeedDirectory().isPresent()) {
@@ -1067,25 +1076,28 @@ public final class CoordinatorBootstrap {
         if (metadataBootstrap != null) {
             moduleBootstrap.catalogMaintenance().setVersionObserver(metadataBootstrap.versionObserver());
         }
-        // Wire invalidation poller for leader-gated TTL cleanup (Task 1.9) and for
-        // converging this coordinator's catalog registry on peer catalog mutations.
         if (metadataDataSource != null && metadataBootstrap != null) {
-            var invalidationPoller = CoordinatorInvalidationProgress.createPoller(metadataDataSource,
-                    metadataBootstrap.metadataCache(), coordinatorRegistry, config.role(), config.coordinatorId(),
-                    catalog -> {
-                        var report = metadataBootstrap.catalogRegistry().reconcileCatalog(catalog);
-                        if (!report.loadFailed().isEmpty()) {
-                            // Not acknowledging the entry makes the poller re-apply it, so a
-                            // transient load failure cannot leave this peer without the catalog.
-                            throw new IllegalStateException("Catalog '" + catalog
-                                    + "' failed to load on invalidation; the poller must retry");
-                        }
-                    });
+            // The Meta catalog installer is the sole deployment owner. Database projection events
+            // still invalidate cached tables, but their IDs have no relation to Meta progress.
+            var invalidationPoller = metaDeployment != null
+                    ? PostgresInvalidationPoller.projectionReader(metadataDataSource, metadataBootstrap.metadataCache())
+                    : CoordinatorInvalidationProgress.createPoller(metadataDataSource,
+                            metadataBootstrap.metadataCache(),
+                            coordinatorRegistry, config.role(), config.coordinatorId(), this::reconcileCatalog);
             moduleBootstrap.catalogMaintenance().setInvalidationPoller(invalidationPoller);
             invalidationPoller.validateSchema();
             if (!config.role().isQuery()) {
                 invalidationPoller.start();
             }
+        }
+    }
+
+    private void reconcileCatalog(String catalog) {
+        var report = metadataBootstrap.catalogRegistry().reconcileCatalog(catalog);
+        if (!report.loadFailed().isEmpty()) {
+            // Leave the entry unacknowledged until every local handle has loaded.
+            throw new IllegalStateException("Catalog '" + catalog
+                    + "' failed to load on invalidation; the poller must retry");
         }
     }
 
@@ -1170,15 +1182,16 @@ public final class CoordinatorBootstrap {
                 executionAnchors, config.coordinatorId(), incarnation, EXECUTION_OWNER_LEASE_TTL);
     }
 
-    /** Production task-selection wiring: the real original SourceAuthority registrar, never a placeholder. */
+    /** Bind read approvals and original write registration to the same Coordinator task tracker. */
     static CoordinatorMetaTaskSelectionEmitter metaTaskSelectionEmitter(
             java.util.function.Supplier<CoordinatorMetaRuntime> runtime,
             ObjectLocation frameLocation, ObjectStoreAccessorProvider frameAccessor,
             org.pangrova.coordinator.task.CoordinatorTaskTracker taskTracker,
-            org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker writeTracker) {
+            org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker writeTracker,
+            java.util.function.Function<String, org.pangrova.query.lifecycle.QueryStateMachine> states) {
         return new CoordinatorMetaTaskSelectionEmitter(runtime,
-                new CoordinatorMetaOriginalSourceTaskRegistrar(frameLocation, frameAccessor,
-                        taskTracker, writeTracker));
+                new CoordinatorMetaOriginalSourceTaskRegistrar(frameLocation, frameAccessor, taskTracker, writeTracker),
+                new CoordinatorReadTaskApproval(taskTracker, states));
     }
 
     private void requireMetaSqlSessionConfiguration() {
