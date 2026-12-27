@@ -1196,8 +1196,27 @@ membership grants no access. Other principals do not consume the request's
 Bootstrap and snapshot verification derive the same physical key from
 each membership record.
 
-A request without a target returns the complete tenant-visible serving
-catalog roster in UTF-8 byte order after reconciling catalog occupancy.
+For a SQL session operation, the Coordinator sets `membership_only` and
+`resolve_tenant_from_principal` on `SourceAuthorityService.ReadSourceCatalogAcl`.
+The request omits explicit tenants, catalog targets, privileges and FILE checks.
+Meta uses the same principal prefix and selects the authorization revision,
+current tenant status, Coordinator Ready lease and recovery floor in one
+read view. No catalog roster or role grants are loaded. A successful
+observation includes the principal and either both the active tenant and
+its signed concurrency ceiling, or neither for a missing membership or
+inactive tenant. Zero is a valid ceiling. An ambiguous principal, missing
+tenant record, incomplete read or expired authority prevents publication.
+An optional expected authorization revision must match.
+
+The client bounds this response to 16 KiB and checks the original route,
+principal, applied position and observation lifetime. The session operation
+uses the same deadline and monotonic budget on the issuer channel. Meta
+checks the owner and current active membership again for the session read
+or mutation. The observation grants no catalog access or execution slot.
+
+An ordinary catalog request without a target returns the complete
+tenant-visible serving roster in UTF-8 byte order after reconciling
+catalog occupancy.
 An explicit target check reads the committed budget and at most the named
 catalog. This projection cannot stand in for a complete roster. The role
 and grant checks still apply to the original target. A storage profile

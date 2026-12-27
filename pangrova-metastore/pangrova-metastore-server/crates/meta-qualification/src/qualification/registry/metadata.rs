@@ -20,6 +20,15 @@ fn current(route: &MetaScopeRoute, deadline: InstantValue) -> wire::ReadSourceCa
     }
 }
 
+fn membership_read(
+    mut request: wire::ReadSourceCatalogAclRequest,
+) -> wire::ReadSourceCatalogAclRequest {
+    request.tenant.clear();
+    request.resolve_tenant_from_principal = true;
+    request.membership_only = true;
+    request
+}
+
 fn profile(
     mut request: wire::ReadSourceCatalogAclRequest,
     tenant: Option<&str>,
@@ -88,6 +97,7 @@ pub(super) async fn denied(channel: &Channel, route: &MetaScopeRoute, deadline: 
     let request = current(route, deadline);
     for target in [
         request.clone(),
+        membership_read(request.clone()),
         select(request.clone(), "lake-owner"),
         profile(request, None, "media"),
     ] {
@@ -244,6 +254,55 @@ pub(super) async fn check_memberships(
     member: &wire::CoordinatorMembershipReceipt,
 ) {
     let mut client = Client::new(channel.clone());
+    // The signed tenant roster includes entries without any catalog roles.
+    // Membership-only reads must not depend on those unrelated privileges.
+    let base = membership_read(current(route, deadline));
+    for (principal, active) in [("alice", true), ("ali", true), ("alic", false)] {
+        let mut request = base.clone();
+        request.principal = principal.into();
+        let result = read(&mut client, request).await;
+        let Acl::Membership(value) = result else {
+            panic!("expected selected tenant membership for {principal}: {result:?}");
+        };
+        assert_eq!(value.principal, principal);
+        assert_eq!(value.authorization_revision, 1);
+        assert_eq!(value.route, base.route);
+        assert!(value.applied.unwrap().index.unwrap() >= member.applied_revision.unwrap());
+        let observed = from_wire_time(value.observed_at.as_ref().unwrap());
+        let expires = from_wire_time(value.observation_expires_at.as_ref().unwrap());
+        assert!(observed < expires && expires <= deadline);
+        assert!(expires <= from_wire_time(member.expires_at.as_ref().unwrap()));
+        assert_eq!(value.tenant.as_deref(), active.then_some("tenant-a"));
+        assert_eq!(value.max_concurrent_queries, active.then_some(32));
+    }
+    let mut stale = base.clone();
+    stale.expected_authorization_revision = Some(2);
+    require_denied(read(&mut client, stale).await);
+    let mut duplicate = base.clone();
+    duplicate.principal = DUAL.into();
+    match read(&mut client, duplicate).await {
+        Acl::Unavailable(u) => assert_eq!(u.reason(), Reason::Unavailable),
+        other => panic!("ambiguous membership cannot be absent or selected: {other:?}"),
+    }
+    let mut explicit = base.clone();
+    explicit.tenant = "tenant-a".into();
+    let mut not_resolved = explicit.clone();
+    not_resolved.resolve_tenant_from_principal = false;
+    for mixed in [
+        explicit,
+        not_resolved,
+        profile(base.clone(), None, "media"),
+        select(base, "alice"),
+    ] {
+        assert_eq!(
+            client
+                .read_source_catalog_acl(mixed)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+    }
     let request = |principal: &str, tenant: Option<&str>, name: &str| {
         let mut req = profile(current(route, deadline), tenant, name);
         req.principal = principal.into();

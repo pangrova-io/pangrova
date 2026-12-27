@@ -19,6 +19,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.client.query.SqlSessionProperties;
+import org.pangrova.common.client.query.SqlSessionRevisionResponse;
+import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.client.query.SubmitQueryRequest;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -85,6 +87,8 @@ import org.pangrova.protocol.meta.v1.ReadQueryJournalAcceptanceRequest;
 import org.pangrova.protocol.meta.v1.ReadQueryJournalAcceptanceResponse;
 import org.pangrova.protocol.meta.v1.ReadQueryJournalTransferRequest;
 import org.pangrova.protocol.meta.v1.ReadQueryJournalTransferResponse;
+import org.pangrova.protocol.meta.v1.ReadSourceCatalogAclRequest;
+import org.pangrova.protocol.meta.v1.ReadSourceCatalogAclResponse;
 import org.pangrova.protocol.meta.v1.ReadSourceQueryAdmissionRequest;
 import org.pangrova.protocol.meta.v1.ReadSourceQueryAdmissionResponse;
 import org.pangrova.protocol.meta.v1.ReadSourceSqlSessionRequest;
@@ -110,6 +114,7 @@ import org.pangrova.protocol.meta.v1.SourceSqlSessionOpenReceipt;
 import org.pangrova.protocol.meta.v1.SourceSqlSessionOutcome;
 import org.pangrova.protocol.meta.v1.SourceSqlSessionRejected;
 import org.pangrova.protocol.meta.v1.SourceSqlSessionRejection;
+import org.pangrova.protocol.meta.v1.SourceTenantMembershipObservation;
 import org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.enums.SqlSessionFailureReason;
@@ -125,12 +130,15 @@ import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.lifecycle.QueryTerminalCleanup;
 import org.pangrova.security.api.authentication.AuthenticationRequest;
+import org.pangrova.security.api.authentication.AuthenticationResult;
 import org.pangrova.security.api.authentication.Authenticator;
 import org.pangrova.security.api.authentication.ForegroundAuthenticationProof;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.auth.oauth2.OAuth2Authenticator;
 import org.pangrova.security.authentication.AuthenticationManager;
 import org.pangrova.server.coordinator.http.request.QueryRequestFingerprint;
+import org.pangrova.server.coordinator.http.endpoint.SqlSessionHttp;
+import org.pangrova.server.coordinator.http.endpoint.SqlSessionResource;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
 import javax.net.ssl.SSLSession;
@@ -189,6 +197,103 @@ final class MetaSqlSessionEndToEndTlsTest {
     private static final Context.Key<String> CLIENT_LEAF = Context.key("test-client-leaf");
 
     @TempDir Path temporary;
+
+    @Test
+    void authenticatedHttpSessionUsesMembershipWithoutCatalogRolesOrJdbc() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture();
+                var http = fixture.http(issuer)) {
+            var response = http.post("""
+                    {"properties":{"catalog":"lake","schema":"sales"},"lifetime_ms":300000}
+                    """, "session-membership");
+            assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+            fixture.state.assertSessionDeadlines(true);
+            var json = JsonMapperFactory.reader().forType(SqlSessionRevisionResponse.class);
+            SqlSessionRevisionResponse opened = json.readValue(response.body());
+            String path = "/v1/sql-sessions/" + opened.sessionId();
+            var head = http.get(path);
+            assertThat(head.statusCode()).isEqualTo(200);
+            fixture.state.assertSessionDeadlines(false);
+            assertThat(json.<SqlSessionRevisionResponse>readValue(head.body())).isEqualTo(opened);
+            var current = fixture.store.activeHead(owner(), opened.sessionId());
+            String queryId = UUID.randomUUID().toString();
+            String sql = "SET 'schema' = 'analytics'";
+            var session = fixture.session(queryId, current, current.properties(), sql);
+            fixture.provider.accept(queryId, sql, session, fixture.acceptanceRequest(session, "membership-set"),
+                    600_000L, fixture.registerAnchor(queryId));
+            var updated = fixture.store.set(session, new SqlSessionState.Mutation(
+                    queryId, current.selection(), "schema", "analytics"));
+            assertThat(http.delete(path).statusCode()).isEqualTo(204);
+            fixture.state.assertSessionDeadlines(true);
+            var receipt = http.get(path + "/receipts/" + queryId);
+            assertThat(receipt.statusCode()).as(receipt.body()).isEqualTo(200);
+            fixture.state.assertSessionDeadlines(false);
+            SqlSessionRevisionResponse revision = json.readValue(receipt.body());
+            assertThat(revision.revision()).isEqualTo(updated.selection().revision());
+            assertThat(revision.properties()).containsEntry("schema", "analytics");
+            assertThat(receipt.headers().firstValue("Cache-Control")).contains("no-store");
+            assertThat(fixture.state.membershipReads).hasValue(4);
+            assertThat(fixture.state.closeWrites).hasValue(1);
+        }
+    }
+
+    @Test
+    void sessionMembershipSeparatesDenialFromUnavailableAndFencesPublication() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture();
+                var http = fixture.http(issuer)) {
+            assertThatThrownBy(() -> QueryBootstrap.sessionMembership(true, null, () -> {
+                throw new AssertionError("Meta mode selected the JDBC tenant resolver");
+            })).isInstanceOf(IllegalStateException.class);
+            var state = fixture.state;
+            var opened = fixture.openSession();
+            String path = "/v1/sql-sessions/" + opened.selection().sessionId();
+            state.tenantActive = false;
+            assertThat(http.get(path).statusCode()).isEqualTo(403);
+            state.tenantActive = true;
+            state.tenantClaim = "wrong-tenant";
+            assertThat(http.delete(path).statusCode()).isEqualTo(403);
+            state.tenantClaim = TENANT;
+            state.coordinatorEnrolled = false;
+            assertThat(http.get(path).statusCode()).isEqualTo(503);
+            state.coordinatorEnrolled = true;
+            state.expiredMembership = true;
+            assertThat(http.get(path).statusCode()).isEqualTo(503);
+            state.expiredMembership = false;
+            assertThat(state.sessionReads).hasValue(0);
+            assertThat(state.closeWrites).hasValue(0);
+
+            state.tenantClaim = null;
+            state.membershipTenant = "moved-tenant";
+            assertThat(http.get(path).statusCode()).isEqualTo(404);
+            state.membershipTenant = TENANT;
+            state.tenantClaim = TENANT;
+            state.beforeActiveHeadReply = () ->
+                    state.membership = CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING;
+            var fenced = http.get(path);
+            assertThat(fenced.statusCode()).isEqualTo(503);
+            assertThat(fenced.body()).doesNotContain(opened.selection().sessionId().toString());
+            assertThat(state.membershipReads).hasValue(6);
+            assertThat(state.sessionReads).hasValue(2);
+            assertThat(http.delete(path).statusCode()).isEqualTo(503);
+            assertThat(state.membershipReads).hasValue(6);
+            assertThat(state.closeWrites).hasValue(0);
+        }
+    }
+
+    @Test
+    void drainingDuringIssuerSelectionCannotCloseAnActiveSession() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture();
+                var http = fixture.http(issuer)) {
+            var opened = fixture.openSession();
+            var state = fixture.state;
+            state.beforeIssuerReply = () -> state.membership = CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING;
+            var close = http.delete("/v1/sql-sessions/" + opened.selection().sessionId());
+            assertThat(close.statusCode()).isEqualTo(503);
+            assertThat(state.membershipReads).hasValue(1);
+            assertThat(state.issuerDeadline).isEqualTo(state.membershipExpiry);
+            assertThat(state.closeWrites).hasValue(0);
+            assertThat(state.sessions.get(opened.selection().sessionId()).closed()).isFalse();
+        }
+    }
 
     @Test
     void closingTheSameSessionTwiceRequiresAnOwnerBoundClosedHead() throws Exception {
@@ -1302,6 +1407,28 @@ final class MetaSqlSessionEndToEndTlsTest {
             authentication = new AuthenticationManager(authenticators);
         }
 
+        SqlSessionHttp http(SignedOidcIssuer issuer) throws Exception {
+            var membership = QueryBootstrap.sessionMembership(true, new MetaSqlSessionMembership(
+                    store, coordinatorClient.sourceCatalogAuthority(sourceRoute), this::requireReady), () -> {
+                throw new AssertionError("SQL session touched the JDBC tenant resolver in Meta mode");
+            });
+            // An authenticator may assert tenant_id only after the actual signed token has been verified.
+            var authenticator = new OAuth2Authenticator() {
+                @Override public AuthenticationResult authenticate(AuthenticationRequest request) {
+                    var original = super.authenticate(request);
+                    String claim = state.tenantClaim;
+                    if (!original.success() || claim == null) return original;
+                    var user = original.userIdentity();
+                    return AuthenticationResult.success(new UserIdentity(user.principal(), user.groups(),
+                            Map.of("tenant_id", claim), user.authenticatedAt()));
+                }
+            };
+            authenticator.init(Map.of("issuerUri", issuer.uri(), "audience", "pangrova"));
+            var manager = new AuthenticationManager(List.of(authenticator));
+            return new SqlSessionHttp(manager, new SqlSessionResource(membership, manager),
+                    issuer.token("pangrova", true, PRINCIPAL));
+        }
+
         private void requireReady() {
             if (!state.ready()) throw new IllegalStateException("Coordinator is not ready");
             objects.requireLive();
@@ -1411,6 +1538,17 @@ final class MetaSqlSessionEndToEndTlsTest {
         final java.util.concurrent.atomic.AtomicInteger closedReads = new java.util.concurrent.atomic.AtomicInteger();
         final Map<ByteString, SourceAuthorityMutationRequest> closeRequests = new ConcurrentHashMap<>();
         volatile boolean tenantActive = true;
+        final AtomicLong membershipReads = new AtomicLong();
+        final AtomicLong sessionReads = new AtomicLong();
+        volatile String membershipTenant = TENANT;
+        volatile String tenantClaim;
+        volatile boolean expiredMembership;
+        volatile AnchorInstant membershipExpiry;
+        volatile AnchorInstant issuerDeadline;
+        volatile AnchorInstant sessionReadDeadline;
+        volatile AnchorInstant sessionWriteDeadline;
+        volatile Runnable beforeIssuerReply = () -> { };
+        volatile Runnable beforeActiveHeadReply = () -> { };
         volatile boolean denyFreeze;
         volatile String policyScopeOverride;
         volatile boolean changedVersion;
@@ -1467,6 +1605,12 @@ final class MetaSqlSessionEndToEndTlsTest {
                     .setAuthorityEpoch(route.authorityEpoch()).build();
         }
         ReadRoute rootRoute(ReadRoute route) { return route.toBuilder().setScopeId(bytes(ROOT_SCOPE)).build(); }
+        void assertSessionDeadlines(boolean mutation) {
+            assertThat(membershipExpiry).isNotNull();
+            assertThat(issuerDeadline).isEqualTo(membershipExpiry);
+            assertThat(mutation ? sessionWriteDeadline : sessionReadDeadline).isEqualTo(membershipExpiry);
+        }
+
         CurrentSourceActorObservation issuerActor(ReadRoute route) {
             Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
             return CurrentSourceActorObservation.newBuilder().setRoute(route).setRootRoute(rootRoute(route))
@@ -1677,6 +1821,33 @@ final class MetaSqlSessionEndToEndTlsTest {
 
         private boolean issuerCall() { return state.issuerLeaf.equals(CLIENT_LEAF.get()) && state.issuerEnrolled; }
 
+        @Override public void readSourceCatalogAcl(ReadSourceCatalogAclRequest request,
+                StreamObserver<ReadSourceCatalogAclResponse> out) {
+            state.membershipReads.incrementAndGet();
+            var expected = ReadSourceCatalogAclRequest.newBuilder().setRoute(state.wire(state.sourceRoute))
+                    .setPrincipal(PRINCIPAL).setAbsoluteDeadline(request.getAbsoluteDeadline())
+                    .setResolveTenantFromPrincipal(true).setMembershipOnly(true).build();
+            if (!state.coordinatorLeaf.equals(CLIENT_LEAF.get()) || !state.coordinatorEnrolled
+                    || !state.ready() || !request.equals(expected)) {
+                out.onNext(ReadSourceCatalogAclResponse.newBuilder().setUnavailable(
+                        SourceAuthorityUnavailable.newBuilder()
+                                .setReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED)).build());
+            } else {
+                Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+                state.membershipExpiry = at(state.expiredMembership ? now.minusMillis(1) : now.plusSeconds(2));
+                var observed = SourceTenantMembershipObservation.newBuilder()
+                        .setRoute(request.getRoute()).setApplied(log(100))
+                        .setObservedAt(at(now.minusMillis(50)))
+                        .setObservationExpiresAt(state.membershipExpiry)
+                        .setAuthorizationRevision(50).setPrincipal(PRINCIPAL);
+                if (state.tenantActive) {
+                    observed.setTenant(state.membershipTenant).setMaxConcurrentQueries(0);
+                }
+                out.onNext(ReadSourceCatalogAclResponse.newBuilder().setMembership(observed).build());
+            }
+            out.onCompleted();
+        }
+
         @Override public void readCurrentSourceActor(ReadCurrentSourceActorRequest request,
                 StreamObserver<ReadCurrentSourceActorResponse> out) {
             if (!issuerCall() || request.getExpectedRole()
@@ -1685,8 +1856,16 @@ final class MetaSqlSessionEndToEndTlsTest {
                 out.onCompleted();
                 return;
             }
-            out.onNext(ReadCurrentSourceActorResponse.newBuilder()
-                    .setObservation(state.issuerActor(request.getRoute())).build());
+            state.issuerDeadline = request.getAbsoluteDeadline();
+            state.beforeIssuerReply.run();
+            var actor = state.issuerActor(request.getRoute()).toBuilder();
+            var deadline = request.getAbsoluteDeadline();
+            var expires = actor.getExpiresAt();
+            if (Instant.ofEpochSecond(expires.getEpochSecond(), expires.getNano())
+                    .isAfter(Instant.ofEpochSecond(deadline.getEpochSecond(), deadline.getNano()))) {
+                actor.setExpiresAt(deadline);
+            }
+            out.onNext(ReadCurrentSourceActorResponse.newBuilder().setObservation(actor).build());
             out.onCompleted();
         }
 
@@ -1711,6 +1890,7 @@ final class MetaSqlSessionEndToEndTlsTest {
         }
 
         private SourceAuthorityMutationResponse sessionMutation(SourceAuthorityMutationRequest request) {
+            state.sessionWriteDeadline = request.getAbsoluteDeadline();
             byte[] body = request.getSession().getCanonicalOriginalBody().toByteArray();
             if (body.length == 0) return unavailableReason(SourceAuthorityUnavailable.Reason.UNAVAILABLE);
             ByteReader reader = new ByteReader(body);
@@ -1967,6 +2147,8 @@ final class MetaSqlSessionEndToEndTlsTest {
 
         @Override public void readSourceSqlSession(ReadSourceSqlSessionRequest request,
                 StreamObserver<ReadSourceSqlSessionResponse> out) {
+            state.sessionReads.incrementAndGet();
+            state.sessionReadDeadline = request.getAbsoluteDeadline();
             if (!issuerCall() || !state.tenantActive) {
                 out.onNext(ReadSourceSqlSessionResponse.newBuilder().setUnavailable(
                         SourceAuthorityUnavailable.newBuilder()
@@ -2001,6 +2183,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                         sessionUnavailable(out);
                         return;
                     }
+                    state.beforeActiveHeadReply.run();
                     out.onNext(ReadSourceSqlSessionResponse.newBuilder().setObservation(
                             observation(request, applied, rowRevision, observed, cutExpires, record)
                                     .setActiveHead(SourceSqlSessionActiveHead.getDefaultInstance())).build());

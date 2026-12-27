@@ -3182,6 +3182,7 @@ file {
     field { name: "expected_authorization_revision" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "expectedAuthorizationRevision" proto3_optional: true }
     field { name: "file_check" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceFileAclCheck" json_name: "fileCheck" }
     field { name: "resolve_tenant_from_principal" number: 11 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "resolveTenantFromPrincipal" }
+    field { name: "membership_only" number: 12 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "membershipOnly" }
     oneof_decl { name: "_expected_authorization_revision" }
   }
   message_type {
@@ -3242,9 +3243,23 @@ file {
     field { name: "authorized" number: 16 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "authorized" }
   }
   message_type {
+    name: "SourceTenantMembershipObservation"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "observation_expires_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observationExpiresAt" }
+    field { name: "authorization_revision" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "authorizationRevision" }
+    field { name: "principal" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "principal" }
+    field { name: "tenant" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "tenant" proto3_optional: true }
+    field { name: "max_concurrent_queries" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "maxConcurrentQueries" proto3_optional: true }
+    oneof_decl { name: "_tenant" }
+    oneof_decl { name: "_max_concurrent_queries" }
+  }
+  message_type {
     name: "ReadSourceCatalogAclResponse"
     field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceCatalogAclObservation" oneof_index: 0 json_name: "observation" }
     field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityUnavailable" oneof_index: 0 json_name: "unavailable" }
+    field { name: "membership" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceTenantMembershipObservation" oneof_index: 0 json_name: "membership" }
     oneof_decl { name: "result" }
   }
   message_type {

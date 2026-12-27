@@ -1,6 +1,8 @@
 //! Real meta-storage + production signed source bootstrap fixture for the
 //! current catalog/ACL metadata read. The fixture state is actual canonical
 //! bootstrap state, not a synthetic derived ACL cache.
+mod active_tenant;
+
 use crate::replica::execution::tests::{qualify_execution_domain, QualifiedExecutionFixture};
 use crate::replica::root::recovery::tests::{self as root};
 use crate::replica::{ApplyLimits, RaftReplica, SnapshotRuntimeLimits};

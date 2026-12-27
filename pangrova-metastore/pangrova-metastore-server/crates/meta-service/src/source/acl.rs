@@ -83,6 +83,11 @@ pub(super) async fn read(
     }
     let has_metadata_target =
         w.privilege != 0 || !w.catalog.is_empty() || !w.schema.is_empty() || !w.table.is_empty();
+    if w.membership_only && (!resolve_tenant || w.file_check.is_some() || has_metadata_target) {
+        return Err(invalid(
+            "membership projection requires an unqualified principal",
+        ));
+    }
     if resolve_tenant && has_metadata_target {
         return Err(invalid("resolved tenant ACL read carries metadata target"));
     }
@@ -144,6 +149,31 @@ pub(super) async fn read(
     let expected = w.expected_authorization_revision;
     let result = async {
         let d = ReadDeadline::for_request(service.clock.as_ref(), absolute)?;
+        if w.membership_only {
+            let v = service
+                .root
+                .read_tenant_membership(
+                    target,
+                    w.principal.clone(),
+                    expected,
+                    certificate,
+                    d,
+                    service.clock.clone(),
+                )
+                .await?;
+            let (tenant, max_concurrent_queries) = v.value.active.unzip();
+            let observation = wire::SourceTenantMembershipObservation {
+                route: Some(wire_route(v.route)),
+                applied: Some(crate::codec::wire_log(v.applied)),
+                observed_at: Some(wire_time(v.observed)),
+                observation_expires_at: Some(wire_time(v.expires_at)),
+                authorization_revision: v.value.authorization_revision,
+                principal: w.principal,
+                tenant,
+                max_concurrent_queries,
+            };
+            return publish(service, R::Membership(observation), v.publication);
+        }
         let v = if file_check.is_some() || resolve_tenant {
             let tenant = if resolve_tenant {
                 None
@@ -242,18 +272,26 @@ pub(super) async fn read(
             checked: value.checked,
             authorized: value.authorized,
         };
-        let response = wire::ReadSourceCatalogAclResponse {
-            result: Some(R::Observation(observation)),
-        };
-        if prost::Message::encoded_len(&response) > MAX_CATALOG_ACL_RESPONSE_BYTES {
-            return Err(ReadFailure::Unavailable);
-        }
-        v.publication.check(service.clock.as_ref())?;
-        Ok::<_, ReadFailure>(response)
+        publish(service, R::Observation(observation), v.publication)
     }
     .await
     .unwrap_or_else(|e| wire::ReadSourceCatalogAclResponse {
         result: Some(R::Unavailable(failure(e))),
     });
     Ok(Response::new(result))
+}
+
+fn publish(
+    service: &SourceAuthorityService,
+    result: wire::read_source_catalog_acl_response::Result,
+    publication: meta_raft::replica::ReadPublication,
+) -> Result<wire::ReadSourceCatalogAclResponse, ReadFailure> {
+    let response = wire::ReadSourceCatalogAclResponse {
+        result: Some(result),
+    };
+    if prost::Message::encoded_len(&response) > MAX_CATALOG_ACL_RESPONSE_BYTES {
+        return Err(ReadFailure::Unavailable);
+    }
+    publication.check(service.clock.as_ref())?;
+    Ok(response)
 }

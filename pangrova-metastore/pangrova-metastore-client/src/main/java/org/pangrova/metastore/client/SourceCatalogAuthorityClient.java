@@ -32,8 +32,10 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.protocol.meta.v1.SourceCatalogAclObservation;
 import org.pangrova.protocol.meta.v1.SourceFileAclCheck;
 import org.pangrova.protocol.meta.v1.SourceFileAclObject;
+import org.pangrova.protocol.meta.v1.SourceTenantMembershipObservation;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.time.DateTimeException;
 import java.time.Instant;
 import java.util.HexFormat;
@@ -66,6 +68,11 @@ public final class SourceCatalogAuthorityClient {
             READ_CATALOG_ACL = MetaWireCodec.boundedResponse(
                     SourceAuthorityServiceGrpc.getReadSourceCatalogAclMethod(),
                     ReadSourceCatalogAclResponse.parser(), MAX_CATALOG_ACL_FRAME);
+    // This projection carries only one principal, tenant, signed limit and selected cut.
+    private static final MethodDescriptor<ReadSourceCatalogAclRequest, ReadSourceCatalogAclResponse>
+            READ_TENANT_MEMBERSHIP = MetaWireCodec.boundedResponse(
+                    SourceAuthorityServiceGrpc.getReadSourceCatalogAclMethod(),
+                    ReadSourceCatalogAclResponse.parser(), MAX_READ_FRAME);
     private final Channel channel;
     private final ReadRoute route;
 
@@ -97,6 +104,52 @@ public final class SourceCatalogAuthorityClient {
     public sealed interface ResolutionResult permits Committed, Missing, Unavailable {}
 
     public sealed interface CatalogAclResult permits VerifiedCatalogAcl, Unavailable {}
+
+    public sealed interface TenantMembershipResult permits VerifiedTenantMembership, Unavailable {}
+
+    /** Both membership and its absence are observations under the original bounded workflow. */
+    public abstract static sealed class VerifiedTenantMembership implements TenantMembershipResult
+            permits ActiveTenantMembership, NoActiveTenantMembership {
+        private final String principal;
+        private final long authorizationRevision;
+        private final MetaCallDeadline workflow;
+
+        private VerifiedTenantMembership(SourceTenantMembershipObservation observation, MetaCallDeadline workflow) {
+            this.principal = observation.getPrincipal();
+            this.authorizationRevision = observation.getAuthorizationRevision();
+            this.workflow = workflow;
+        }
+
+        public final String principal() { return principal; }
+        public final long authorizationRevision() { return authorizationRevision; }
+        public final void requireLive() { workflow.requireLive(); }
+    }
+
+    /** One active membership. A zero limit bars new query slots without revoking membership. */
+    public static final class ActiveTenantMembership extends VerifiedTenantMembership {
+        private final String tenant;
+        private final int maxConcurrentQueries;
+        private final Instant expiresAt;
+
+        private ActiveTenantMembership(SourceTenantMembershipObservation observation, MetaCallDeadline workflow,
+                Instant expiresAt) {
+            super(observation, workflow);
+            this.expiresAt = expiresAt;
+            this.tenant = observation.getTenant();
+            this.maxConcurrentQueries = observation.getMaxConcurrentQueries();
+        }
+
+        public String tenant() { return tenant; }
+        public int maxConcurrentQueries() { return maxConcurrentQueries; }
+        public Instant expiresAt() { return expiresAt; }
+    }
+
+    /** A complete authoritative read found no active tenant for this principal. */
+    public static final class NoActiveTenantMembership extends VerifiedTenantMembership {
+        private NoActiveTenantMembership(SourceTenantMembershipObservation observation, MetaCallDeadline workflow) {
+            super(observation, workflow);
+        }
+    }
 
     /** Verified exact effective catalog/ACL observation for metadata queries. */
     public static final class VerifiedCatalogAcl implements CatalogAclResult {
@@ -161,7 +214,7 @@ public final class SourceCatalogAuthorityClient {
     }
 
     public record Unavailable(SourceAuthorityUnavailable.Reason reason)
-            implements MutationResult, ResolutionResult, TransferRead, CatalogAclResult {}
+            implements MutationResult, ResolutionResult, TransferRead, CatalogAclResult, TenantMembershipResult {}
 
     /** Perform the exact original action without automatically retrying an uncertain result. */
     public MutationResult mutate(DraftIntent original, String subject, CatalogAction action,
@@ -259,6 +312,67 @@ public final class SourceCatalogAuthorityClient {
                 expectedPolicySha256, expectedAcceptanceSha256, workflow);
     }
 
+    /** Resolve just the current membership, independently of catalog roles and target privileges. */
+    public TenantMembershipResult readTenantMembership(String principal, OptionalLong expectedRevision,
+            Instant absoluteDeadline, MetaCallDeadline workflow) {
+        var request = aclRequest(principal, expectedRevision, absoluteDeadline, workflow)
+                .setResolveTenantFromPrincipal(true).setMembershipOnly(true).build();
+        var response = MetaClient.unary(channel, READ_TENANT_MEMBERSHIP, request, MAX_CATALOG_ACL_REQUEST, workflow);
+        if (response.hasUnavailable()) return unavailable(response.getUnavailable());
+        if (!response.hasMembership()) throw invalid("Missing tenant membership observation");
+        var value = response.getMembership();
+        requireMembershipIdentity(value, request);
+        if (!value.hasRoute() || !value.hasApplied() || !value.hasObservedAt()
+                || !value.hasObservationExpiresAt()) {
+            throw invalid("Incomplete tenant membership observation");
+        }
+        Instant observed = ReadObservationChecks.requireReadCut(route, value.getRoute(),
+                value.getApplied(), value.getObservedAt(), absoluteDeadline);
+        Instant expires = ReadObservationChecks.requireExpiry(observed, value.getObservationExpiresAt(),
+                absoluteDeadline, "Invalid tenant membership observation lifetime");
+        workflow.limit(expires);
+        return value.hasTenant() ? new ActiveTenantMembership(value, workflow, expires)
+                : new NoActiveTenantMembership(value, workflow);
+    }
+
+    private static void requireMembershipIdentity(SourceTenantMembershipObservation value,
+            ReadSourceCatalogAclRequest request) {
+        if (!value.getPrincipal().equals(request.getPrincipal()) || value.getAuthorizationRevision() <= 0
+                || request.hasExpectedAuthorizationRevision()
+                && value.getAuthorizationRevision() != request.getExpectedAuthorizationRevision()
+                || value.hasTenant() != value.hasMaxConcurrentQueries() || value.getMaxConcurrentQueries() < 0) {
+            throw invalid("Inconsistent tenant membership observation");
+        }
+        if (value.hasTenant()) {
+            try {
+                SourceCatalogAclView.requireText(value.getTenant(), "tenant", 1024);
+            } catch (IllegalArgumentException malformed) {
+                throw Status.DATA_LOSS.withDescription("Malformed active tenant").withCause(malformed)
+                        .asRuntimeException();
+            }
+        }
+    }
+
+    private ReadSourceCatalogAclRequest.Builder aclRequest(String principal, OptionalLong expectedRevision,
+            Instant absoluteDeadline, MetaCallDeadline workflow) {
+        SourceCatalogAclView.requireText(principal, "principal", 1024);
+        if (!StandardCharsets.UTF_8.newEncoder().canEncode(principal)) {
+            throw new IllegalArgumentException("Invalid principal encoding");
+        }
+        Objects.requireNonNull(expectedRevision, "expectedAuthorizationRevision");
+        Objects.requireNonNull(absoluteDeadline, "absoluteDeadline");
+        Objects.requireNonNull(workflow, "workflow");
+        var builder = ReadSourceCatalogAclRequest.newBuilder().setRoute(route).setPrincipal(principal)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(absoluteDeadline));
+        if (expectedRevision.isPresent()) {
+            long revision = expectedRevision.getAsLong();
+            if (revision <= 0) throw new IllegalArgumentException("Invalid expected authorization revision");
+            builder.setExpectedAuthorizationRevision(revision);
+        }
+        workflow.limit(absoluteDeadline);
+        return builder;
+    }
+
     /**
      * Read the exact current effective catalog/ACL view for one SQL session
      * tenant/principal. Only a request without a check returns the complete
@@ -270,24 +384,16 @@ public final class SourceCatalogAuthorityClient {
             Optional<SourceCatalogAclView.Check> check, OptionalLong expectedAuthorizationRevision,
             Instant absoluteDeadline, MetaCallDeadline workflow) {
         SourceCatalogAclView.requireText(tenant, "tenant", 1024);
-        SourceCatalogAclView.requireText(principal, "principal", 1024);
         Objects.requireNonNull(check, "check");
-        Objects.requireNonNull(expectedAuthorizationRevision, "expectedAuthorizationRevision");
-        Objects.requireNonNull(absoluteDeadline, "absoluteDeadline");
-        Objects.requireNonNull(workflow, "workflow");
-        if (expectedAuthorizationRevision.isPresent() && expectedAuthorizationRevision.getAsLong() <= 0) {
-            throw new IllegalArgumentException("Invalid expected authorization revision");
-        }
-        workflow.limit(absoluteDeadline);
-        var builder = ReadSourceCatalogAclRequest.newBuilder().setRoute(route).setTenant(tenant)
-                .setPrincipal(principal).setAbsoluteDeadline(MetaWireCodec.encodeInstant(absoluteDeadline));
+        var builder = aclRequest(principal, expectedAuthorizationRevision, absoluteDeadline, workflow)
+                .setTenant(tenant);
         if (check.isPresent()) {
             var selected = check.orElseThrow();
             builder.setPrivilege(protoPrivilege(selected.privilege())).setCatalog(selected.catalog());
             if (selected.schema() != null) builder.setSchema(selected.schema());
             if (selected.table() != null) builder.setTable(selected.table());
         }
-        return readAcl(builder, expectedAuthorizationRevision, absoluteDeadline, workflow,
+        return readAcl(builder.build(), absoluteDeadline, workflow,
                 value -> SourceCatalogAclView.decode(value, tenant, principal, check.orElse(null)));
     }
 
@@ -304,19 +410,10 @@ public final class SourceCatalogAuthorityClient {
             OptionalLong expectedAuthorizationRevision, Instant absoluteDeadline, MetaCallDeadline workflow) {
         Objects.requireNonNull(tenant, "tenant");
         Objects.requireNonNull(check, "check");
-        Objects.requireNonNull(expectedAuthorizationRevision, "expectedAuthorizationRevision");
-        Objects.requireNonNull(absoluteDeadline, "absoluteDeadline");
-        Objects.requireNonNull(workflow, "workflow");
         if (tenant.isPresent()) {
             SourceCatalogAclView.requireText(tenant.orElseThrow(), "tenant", 1024);
         }
-        SourceCatalogAclView.requireText(principal, "principal", 1024);
-        if (expectedAuthorizationRevision.isPresent() && expectedAuthorizationRevision.getAsLong() <= 0) {
-            throw new IllegalArgumentException("Invalid expected authorization revision");
-        }
-        workflow.limit(absoluteDeadline);
-        var builder = ReadSourceCatalogAclRequest.newBuilder().setRoute(route).setPrincipal(principal)
-                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(absoluteDeadline));
+        var builder = aclRequest(principal, expectedAuthorizationRevision, absoluteDeadline, workflow);
         if (tenant.isPresent()) {
             builder.setTenant(tenant.orElseThrow());
         } else {
@@ -331,17 +428,12 @@ public final class SourceCatalogAuthorityClient {
             if (selected.name() != null) file.setName(selected.name());
             builder.setFileCheck(file);
         }
-        return readAcl(builder, expectedAuthorizationRevision, absoluteDeadline, workflow,
+        return readAcl(builder.build(), absoluteDeadline, workflow,
                 value -> SourceCatalogAclView.decodeFile(value, tenant.orElse(null), principal, check.orElse(null)));
     }
 
-    private CatalogAclResult readAcl(ReadSourceCatalogAclRequest.Builder builder, OptionalLong expectedRevision,
-            Instant absoluteDeadline, MetaCallDeadline workflow,
-            Function<SourceCatalogAclObservation, SourceCatalogAclView.Observation> decode) {
-        if (expectedRevision.isPresent()) {
-            builder.setExpectedAuthorizationRevision(expectedRevision.getAsLong());
-        }
-        var request = builder.build();
+    private CatalogAclResult readAcl(ReadSourceCatalogAclRequest request, Instant absoluteDeadline,
+            MetaCallDeadline workflow, Function<SourceCatalogAclObservation, SourceCatalogAclView.Observation> decode) {
         var response = MetaClient.unary(channel, READ_CATALOG_ACL, request, MAX_CATALOG_ACL_REQUEST, workflow);
         if (response.hasUnavailable()) return unavailable(response.getUnavailable());
         if (!response.hasObservation()) throw invalid("Missing effective catalog ACL observation");
@@ -350,7 +442,8 @@ public final class SourceCatalogAuthorityClient {
                 || !value.hasObservationExpiresAt()) {
             throw invalid("Incomplete effective catalog ACL observation");
         }
-        if (expectedRevision.isPresent() && value.getAuthorizationRevision() != expectedRevision.getAsLong()) {
+        if (request.hasExpectedAuthorizationRevision()
+                && value.getAuthorizationRevision() != request.getExpectedAuthorizationRevision()) {
             throw invalid("Changed effective catalog ACL authorization revision");
         }
         Instant observed = ReadObservationChecks.requireReadCut(route, value.getRoute(),

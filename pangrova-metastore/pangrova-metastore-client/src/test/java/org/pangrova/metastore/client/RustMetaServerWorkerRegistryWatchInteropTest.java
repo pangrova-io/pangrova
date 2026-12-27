@@ -544,6 +544,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
 
             var coordSessionA = readyCoordinator(coordAClient, coordRoute, "coordinator-a", "inc-one");
             var coordSessionB = readyCoordinator(coordBClient, coordRoute, "coordinator-b", "inc-two");
+            var tenantMembership = LiveTenantMembership.verify(coordAClient.sourceCatalogAuthority(sourceRoute));
             var coordinatorTls = new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
                     coordAId.certificateChain(), coordAId.privateKey(), userLeafHex);
             var issuerClient = client(clients, authority, issuerId, userPort, userLeafHex);
@@ -748,6 +749,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 assertTrue(foreign.nextPage().hasResyncRequired(), "a different Ready member cannot reuse B's seal");
             }
             LiveManagedIcebergCatalog.verifyDrain(coordBClient, coordSessionB, sourceRoute);
+            tenantMembership.requireDenied(coordBClient.sourceCatalogAuthority(sourceRoute));
             LiveManagedIcebergCatalog.requirePersisted(coordAClient, sourceRoute, publications);
             // The exact same A cursor must resume before restart and fail after it.
             WorkerWatchCursor preRestartCursor = toWireCursor(discoveryA.resync(deadline(15)).cursor());
@@ -775,6 +777,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             assertEquals(workerRoles.getOrdinaryScoped(), retained.getOrdinaryScoped());
             assertTrue(Long.compareUnsigned(retained.getApplied().getIndex(), workerRoles.getApplied().getIndex()) > 0);
             MetaClient coordAfter = client(clients, authority, coordAId, userPort, userLeafHex);
+            tenantMembership.requirePersisted(coordAfter.sourceCatalogAuthority(sourceRoute));
             var issuerAfter = client(clients, authority, issuerId, userPort, userLeafHex);
             var journalAfter = client(clients, authority, journalId, userPort, userLeafHex);
             journal.requirePersisted(coordAfter.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8),
@@ -824,6 +827,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             assertTrue(expiredMutation.getReceipt().hasRejected());
             assertEquals(WorkerMutationRejected.Reason.FENCED,
                     expiredMutation.getReceipt().getRejected().getReason());
+            // Drain A only after its final authenticated Worker observation.
+            tenantMembership.verifyDrain(coordAfter, coordRoute, sourceRoute, coordSessionA.expectedPrivatePeerFence());
             restarted.stopGracefully();
         } finally {
             for (AutoCloseable resource : resources) {

@@ -357,8 +357,9 @@ query ID.
 
 ### Durable SQL sessions
 
-On a query-serving Coordinator using PostgreSQL metadata, authenticated
-tenancy, signed query peers and persistent admission ownership:
+The lifecycle endpoints require authenticated tenancy, signed query peers
+and persistent admission ownership. The Coordinator still requires
+PostgreSQL metadata at startup.
 
 | Method and path | Receipt |
 |---|---|
@@ -366,6 +367,17 @@ tenancy, signed query peers and persistent admission ownership:
 | `GET /v1/sql-sessions/{sessionId}` | Observe the active head. |
 | `GET /v1/sql-sessions/{sessionId}/receipts/{queryId}` | Retrieve an accepted SET assignment receipt by query UUID, including after active closure. |
 | `DELETE /v1/sql-sessions/{sessionId}` | Close the active head (204). Already admitted queries retain their frozen defaults. A repeated Meta close requires confirmation of the same owner’s closed session within its receipt window. |
+
+Each operation requires active tenant membership. A missing or inactive
+membership returns HTTP 403. If the authenticator supplies a `tenant_id`
+identity attribute, a mismatch also returns HTTP 403.
+
+In Meta mode the Coordinator resolves the authenticated principal against
+the current signed tenant roster on each operation. If the Coordinator
+cannot establish a single current membership or loses its Ready lease,
+the request fails with HTTP 503. If the response is lost after dispatch,
+keep the original open key or session ID for recovery. A failed response
+alone does not establish whether a mutation committed.
 
 Each revision receipt contains `session_id`, `revision`, `properties` and
 `expires_at`. Only `catalog`, `schema`, `timezone` and `locale` can be stored

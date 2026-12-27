@@ -134,7 +134,7 @@ final class QueryBootstrap {
     }
 
     private org.pangrova.protocol.catalog.LanceOssTensorReadQualification ossTensorRole;
-    private SqlSessionStore metaSqlSessionStore;
+    private MetaSqlSessionMembership metaSqlSessionMembership;
     private final QueryFileServices fileServices;
     private MetaQueryJournalLifecycle.Authority metaQueryJournal;
     private WorkerRegistry metaWorkerRegistry;
@@ -158,11 +158,11 @@ final class QueryBootstrap {
         return fileServices;
     }
 
-    void configureMetaSqlSessionStore(SqlSessionStore store) {
-        if (metaSqlSessionStore != null || sqlSessions != null) {
+    void configureMetaSqlSessionStore(MetaSqlSessionMembership membership) {
+        if (metaSqlSessionMembership != null || sqlSessions != null) {
             throw new IllegalStateException("Meta SQL session store must be bound before query startup");
         }
-        metaSqlSessionStore = java.util.Objects.requireNonNull(store, "metaSqlSessionStore");
+        metaSqlSessionMembership = java.util.Objects.requireNonNull(membership, "metaSqlSessionMembership");
     }
 
     /** Selects the Meta QueryJournal accepted-assignment authority before query startup. */
@@ -625,7 +625,7 @@ final class QueryBootstrap {
         var runtimeFactory = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
                 config, tracingProvider, metricsProvider, moduleBootstrap, metadataDataSource,
                 queryAuditServices.auditService(), queryAuditServices.operatorStatsRegistry(),
-                java.util.Optional.ofNullable(metaSqlSessionStore),
+                java.util.Optional.ofNullable(metaSqlSessionMembership).map(MetaSqlSessionMembership::store),
                 java.util.Optional.ofNullable(metaWorkerRegistry),
                 java.util.Optional.ofNullable(metaQueryJournal)));
         workerRegistry = runtimeFactory.createWorkerRegistry();
@@ -1352,8 +1352,19 @@ final class QueryBootstrap {
     }
 
     SqlSessionResource sqlSessionResource(org.pangrova.security.authentication.AuthenticationManager authentication) {
-        return sqlSessions == null ? null
-                : new SqlSessionResource(sqlSessions, moduleBootstrap.getTenantResolver(), authentication);
+        if (sqlSessions == null) return null;
+        var tenants = sessionMembership(metaWorkerRegistry != null || metaQueryJournal != null,
+                metaSqlSessionMembership, () -> SqlSessionResource.TenantMembership.from(
+                        sqlSessions, moduleBootstrap.getTenantResolver()::resolve));
+        return new SqlSessionResource(tenants, authentication);
+    }
+
+    static SqlSessionResource.TenantMembership sessionMembership(boolean metaRequired,
+            MetaSqlSessionMembership membership,
+            java.util.function.Supplier<SqlSessionResource.TenantMembership> tenants) {
+        if (membership != null) return membership;
+        if (metaRequired) throw new IllegalStateException("Meta SQL session membership is required");
+        return tenants.get();
     }
 
     AccessControl accessControl() { return accessControl; }

@@ -637,6 +637,9 @@ message ReadSourceCatalogAclRequest {
   // active tenant membership by principal inside the pinned selected view.
   // No metadata target fields may accompany this mode.
   bool resolve_tenant_from_principal = 11;
+  // Projection for a unique current membership. Requires principal resolution
+  // and excludes every catalog, privilege and FILE target.
+  bool membership_only = 12;
 }
 
 message SourceCatalogAclGrant {
@@ -690,10 +693,24 @@ message SourceCatalogAclObservation {
   bool authorized = 16;
 }
 
+// A successful observation contains both tenant and signed query limit, or
+// neither if the selected principal has no active tenant. Zero is a real limit.
+message SourceTenantMembershipObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  uint64 authorization_revision = 5;
+  string principal = 6;
+  optional string tenant = 7;
+  optional uint32 max_concurrent_queries = 8;
+}
+
 message ReadSourceCatalogAclResponse {
   oneof result {
     SourceCatalogAclObservation observation = 1;
     SourceAuthorityUnavailable unavailable = 2;
+    SourceTenantMembershipObservation membership = 3;
   }
 }
 

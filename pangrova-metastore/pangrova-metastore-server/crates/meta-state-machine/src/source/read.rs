@@ -655,6 +655,118 @@ fn resolve_principal_tenant(
     }
     Ok(Some(membership))
 }
+fn selected_acl_reader(
+    selected: &mut Selected<'_, '_>,
+    target: &MetaScopeRoute,
+    transport: &meta_protocol::source::transport::SourceTransportActor,
+    now: meta_protocol::command::InstantValue,
+) -> io::Result<bool> {
+    if !selected.require_transport_subject(
+        &RootActorRole::Coordinator,
+        transport.certificate_sha256,
+        None,
+        transport,
+        target,
+        selected.applied,
+    )? {
+        return Ok(false);
+    }
+    let Some((current, _)) = selected.active_route(SECURITY_SOURCE_PUBLICATION_SCOPE)? else {
+        return Ok(false);
+    };
+    if &current != target {
+        return Ok(false);
+    }
+    let key =
+        state::clock_key(selected.generation, SECURITY_SOURCE_PUBLICATION_SCOPE).map_err(err)?;
+    let Some(raw) = selected.get(key)? else {
+        return Ok(false);
+    };
+    let (revision, floor) = state::decode_clock(&raw).map_err(err)?;
+    prior(revision, selected.previous)?;
+    Ok(now >= floor)
+}
+
+/// A proven absence is bound to the same authorization revision and publication
+/// horizon as a positive read. Neither outcome grants a catalog privilege.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SourceActiveTenantRead {
+    Active {
+        tenant_id: String,
+        max_concurrent_queries: u32,
+        authorization_revision: u64,
+        valid_through: meta_protocol::command::InstantValue,
+    },
+    Absent {
+        authorization_revision: u64,
+        valid_through: meta_protocol::command::InstantValue,
+    },
+    Unavailable,
+}
+
+/// Resolve one principal on the current Ready Coordinator's pinned source cut.
+/// An active tenant with a zero limit is still a member's tenant.
+pub fn read_source_active_tenant(
+    view: &ReadView<'_>,
+    g: u64,
+    applied: meta_protocol::storage::PersistedLogId,
+    target: &MetaScopeRoute,
+    principal: &str,
+    transport: &meta_protocol::source::transport::SourceTransportActor,
+    now: meta_protocol::command::InstantValue,
+    membership: meta_protocol::storage::PersistedStoredMembership,
+    limits: crate::ApplyLimits,
+) -> io::Result<SourceActiveTenantRead> {
+    use SourceActiveTenantRead::{Absent, Active, Unavailable};
+    let mut selected = Selected::at_prior(view, g, applied, membership, limits);
+    if !selected_acl_reader(&mut selected, target, transport, now)? {
+        return Ok(Unavailable);
+    }
+    let Some(lease) = selected.coordinator_lease(
+        transport.certificate_sha256,
+        None,
+        target,
+        now,
+        CoordinatorPurpose::NewQuery,
+    )?
+    else {
+        return Ok(Unavailable);
+    };
+    let Some(floor) = selected_floor_deadline(&mut selected, target, now, applied)? else {
+        return Ok(Unavailable);
+    };
+    let Some(AclCell::AuthorizationRevision(authorization_revision)) =
+        selected.acl(AclIdentity::AuthorizationRevision)?
+    else {
+        return Ok(Unavailable);
+    };
+    let valid_through = lease.min(floor);
+    let absent = Absent {
+        authorization_revision,
+        valid_through,
+    };
+    let Some(member) = resolve_principal_tenant(&mut selected, principal)? else {
+        return Ok(if selected.exhausted {
+            Unavailable
+        } else {
+            absent
+        });
+    };
+    let Some(AclCell::Tenant(tenant)) = selected.acl(AclIdentity::Tenant(member.tenant))? else {
+        // A dangling membership or an unreadable tenant is not a negative answer.
+        return Ok(Unavailable);
+    };
+    if !tenant.active {
+        return Ok(absent);
+    }
+    Ok(Active {
+        tenant_id: tenant.tenant,
+        max_concurrent_queries: tenant.max_concurrent_queries,
+        authorization_revision,
+        valid_through,
+    })
+}
+
 /// Shared exact selected ACL read for SQL metadata and FILE/Stage checks.
 /// Tenant resolution, membership validation, complete direct-role grants,
 /// authorization revision and catalog selection come from one pinned snapshot.
@@ -678,30 +790,7 @@ fn read_effective_acl(
         return Err(err("ambiguous selected ACL check"));
     }
     let mut selected = Selected::at_prior(view, g, applied, membership, limits);
-    if !selected.require_transport_subject(
-        &RootActorRole::Coordinator,
-        transport.certificate_sha256,
-        None,
-        transport,
-        target,
-        applied,
-    )? {
-        return Ok(None);
-    }
-    let Some((current, _)) = selected.active_route(SECURITY_SOURCE_PUBLICATION_SCOPE)? else {
-        return Ok(None);
-    };
-    if &current != target {
-        return Ok(None);
-    }
-    let Some(raw) =
-        selected.get(state::clock_key(g, SECURITY_SOURCE_PUBLICATION_SCOPE).map_err(err)?)?
-    else {
-        return Ok(None);
-    };
-    let (rev, floor) = state::decode_clock(&raw).map_err(err)?;
-    prior(rev, selected.previous)?;
-    if now < floor {
+    if !selected_acl_reader(&mut selected, target, transport, now)? {
         return Ok(None);
     }
     let resolved = match tenant {

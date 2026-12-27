@@ -150,7 +150,7 @@ pub use source::authority::worker::WorkerExecutionAuthorityObservation;
 pub use source::authority::{
     CatalogAclReadObservation, CurrentSourceActorObservation, OriginalSqlSessionRead,
     SelectedSqlSessionObservation, SourceAuthorityOriginal, SourceAuthorityStatus,
-    SourceSelectedObservation,
+    SourceSelectedObservation, TenantMembershipObservation, TenantMembershipRead,
 };
 pub use source::bootstrap::{CatalogConfigQualificationOriginal, SourceBootstrapStatus};
 pub use source::file::SelectedFileRegistryObservation;

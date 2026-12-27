@@ -7,7 +7,7 @@ use crate::replica::{
         ManagedIcebergCatalogReadObservation, OriginalSqlSessionRead,
         SelectedSqlSessionObservation, SourceAuthorityOriginal, SourceAuthorityPrepared,
         SourceAuthorityResolved, SourceAuthorityStatus, SourceCaller, SourceMutation,
-        SourceSelectedObservation, SourceSqlSessionReadOutcome,
+        SourceSelectedObservation, SourceSqlSessionReadOutcome, TenantMembershipRead,
     },
     ReadFailure, ReceiptAdmissionRequest, TrustedReadClock,
 };
@@ -442,6 +442,27 @@ impl RunningGroup {
         )
         .await
     }
+    pub async fn read_tenant_membership(
+        &self,
+        route: MetaScopeRoute,
+        principal: String,
+        expected_revision: Option<u64>,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<TenantMembershipRead, ReadFailure> {
+        authority::read_tenant_membership(
+            &self.raft,
+            route,
+            principal,
+            expected_revision,
+            certificate,
+            deadline,
+            clock,
+        )
+        .await
+    }
+
     pub async fn read_file_acl(
         &self,
         route: meta_protocol::command::MetaScopeRoute,

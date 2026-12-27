@@ -1208,6 +1208,14 @@ pub struct CoordinatorMetadataRead<T> {
     pub publication: crate::replica::ReadPublication,
     pub value: T,
 }
+/// An absent membership is a successful observation, distinct from unavailable.
+#[derive(Clone, Debug)]
+pub struct TenantMembershipObservation {
+    pub authorization_revision: u64,
+    pub active: Option<(String, u32)>,
+}
+
+pub type TenantMembershipRead = CoordinatorMetadataRead<TenantMembershipObservation>;
 pub type CatalogAclReadObservation =
     CoordinatorMetadataRead<meta_state_machine::source::EffectiveCatalogAcl>;
 pub type ManagedIcebergCatalogReadObservation =
@@ -1406,6 +1414,77 @@ pub(crate) async fn read_managed_iceberg_catalog(
     )
     .await
 }
+/// Resolve one current principal without selecting catalog grants or FILE targets.
+pub(crate) async fn read_tenant_membership(
+    root: &ActualRaft,
+    route: MetaScopeRoute,
+    principal: String,
+    expected_revision: Option<u64>,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<TenantMembershipRead, ReadFailure> {
+    use meta_state_machine::source::SourceActiveTenantRead;
+    let selected = with_coordinator_metadata(
+        root,
+        route,
+        certificate,
+        deadline,
+        clock.clone(),
+        move |inner, view, selected, applied, observed, target, transport| {
+            let membership = crate::codec::stored_from_library(&selected.applied.1);
+            meta_state_machine::source::read_source_active_tenant(
+                view,
+                selected.generation,
+                applied,
+                target,
+                &principal,
+                transport,
+                observed,
+                membership,
+                inner.apply_limits,
+            )
+            .map(Some)
+        },
+    )
+    .await?;
+    let (authorization_revision, valid_through, active) = match selected.value {
+        SourceActiveTenantRead::Active {
+            tenant_id,
+            max_concurrent_queries,
+            authorization_revision,
+            valid_through,
+        } => (
+            authorization_revision,
+            valid_through,
+            Some((tenant_id, max_concurrent_queries)),
+        ),
+        SourceActiveTenantRead::Absent {
+            authorization_revision,
+            valid_through,
+        } => (authorization_revision, valid_through, None),
+        SourceActiveTenantRead::Unavailable => return Err(ReadFailure::Unavailable),
+    };
+    if expected_revision.is_some_and(|expected| expected != authorization_revision) {
+        return Err(ReadFailure::PermissionDenied);
+    }
+    let limit = selected
+        .publication
+        .continuation_until(clock.as_ref(), valid_through)?;
+    let publication = metadata_publication(limit, limit.start_wall, clock.as_ref())?;
+    Ok(CoordinatorMetadataRead {
+        route: selected.route,
+        applied: selected.applied,
+        observed: selected.observed,
+        expires_at: limit.absolute,
+        publication,
+        value: TenantMembershipObservation {
+            authorization_revision,
+            active,
+        },
+    })
+}
+
 /// Exact current FILE/Stage/storage-profile ACL observation for one authenticated
 /// Coordinator actor and selected source snapshot. When tenant is absent, the
 /// server resolves exactly one current membership for principal in that same

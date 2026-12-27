@@ -29,7 +29,6 @@ import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.api.authentication.ForegroundAuthenticationProof;
 import org.pangrova.security.authentication.AuthenticationManager;
 import org.pangrova.security.api.tenant.ResolvedTenantContext;
-import org.pangrova.security.tenant.TenantResolver;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -37,8 +36,12 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BiFunction;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Explicit authenticated SQL session lifecycle.
@@ -55,12 +58,46 @@ public final class SqlSessionResource {
             .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
             .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
-    private final SqlSessionStore store;
-    private final TenantResolver tenants;
+    /** Select once per authenticated HTTP operation. Never reinterpret membership as a query quota. */
+    @FunctionalInterface
+    public interface TenantMembership {
+        ActiveTenant resolve(UserIdentity authenticated);
+
+        /** Bind the configured session store to the deployment's local tenant resolver. */
+        static TenantMembership from(SqlSessionStore store,
+                Function<UserIdentity, Optional<ResolvedTenantContext>> resolve) {
+            Objects.requireNonNull(store, "SQL session store");
+            Objects.requireNonNull(resolve, "tenant resolver");
+            return user -> {
+                var tenant = resolve.apply(user)
+                        .orElseThrow(() -> new AuthorizationDeniedException("Active tenant membership is required"));
+                return new ActiveTenant(new SqlSessionState.Owner(tenant.tenantId(), user.principal()),
+                        store, () -> {
+                            if (!tenant.isActive()) {
+                                throw new AuthorizationDeniedException("Active tenant membership is required");
+                            }
+                        });
+            };
+        }
+    }
+
+    /** The same selected tenant must remain publishable throughout the operation. */
+    public record ActiveTenant(SqlSessionState.Owner owner, SqlSessionStore store, Runnable validate) {
+        public ActiveTenant {
+            Objects.requireNonNull(owner, "session owner");
+            Objects.requireNonNull(store, "SQL session store");
+            Objects.requireNonNull(validate, "membership check");
+        }
+
+        void requireCurrent() {
+            validate.run();
+        }
+    }
+
+    private final TenantMembership tenants;
     private final AuthenticationManager authentication;
 
-    public SqlSessionResource(SqlSessionStore store, TenantResolver tenants, AuthenticationManager authentication) {
-        this.store = Objects.requireNonNull(store, "SQL session store");
+    public SqlSessionResource(TenantMembership tenants, AuthenticationManager authentication) {
         this.tenants = Objects.requireNonNull(tenants, "tenant resolver");
         this.authentication = Objects.requireNonNull(authentication, "original authentication issuer");
     }
@@ -69,20 +106,16 @@ public final class SqlSessionResource {
     @POST
     public Response open(InputStream body, @HeaderParam("Idempotency-Key") List<String> keys,
             @Context ContainerRequestContext context) {
-        var owner = owner(context);
-        var request = parseOpen(body, keys);
-        requireForeground(context, SqlSessionForegroundRequests.open(owner, request));
-        return noStore(Response.ok(receipt(store.openOrReplay(owner, request))));
+        return authorize(context, () -> parseOpen(body, keys), SqlSessionForegroundRequests::open,
+                (access, request) -> Response.ok(receipt(access.store().openOrReplay(access.owner(), request))));
     }
 
     /** An active head is only a discovery receipt; submission must still admit its exact revision. */
     @GET
     @Path("/{sessionId}")
     public Response activeHead(@PathParam("sessionId") String sessionId, @Context ContainerRequestContext context) {
-        var owner = owner(context);
-        UUID session = canonicalUuid(sessionId);
-        requireForeground(context, SqlSessionForegroundRequests.activeHead(owner, session));
-        return noStore(Response.ok(receipt(store.activeHead(owner, session))));
+        return authorize(context, () -> canonicalUuid(sessionId), SqlSessionForegroundRequests::activeHead,
+                (access, session) -> Response.ok(receipt(access.store().activeHead(access.owner(), session))));
     }
 
     /** Replays a specific accepted SET operation, even after a later revision or closure. */
@@ -90,35 +123,31 @@ public final class SqlSessionResource {
     @Path("/{sessionId}/receipts/{queryId}")
     public Response assignmentReceipt(@PathParam("sessionId") String sessionId, @PathParam("queryId") String queryId,
             @Context ContainerRequestContext context) {
-        var owner = owner(context);
-        var key = new SqlSessionState.ReceiptKey(canonicalUuid(sessionId), canonicalUuid(queryId).toString());
-        requireForeground(context, SqlSessionForegroundRequests.assignmentReceipt(owner, key));
-        var accepted = store.mutationReceipt(owner, key)
-                .orElseThrow(() -> new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE));
-        return noStore(Response.ok(receipt(accepted)));
+        return authorize(context,
+                () -> new SqlSessionState.ReceiptKey(canonicalUuid(sessionId), canonicalUuid(queryId).toString()),
+                SqlSessionForegroundRequests::assignmentReceipt, (access, key) -> {
+                    var accepted = access.store().mutationReceipt(access.owner(), key)
+                            .orElseThrow(() -> new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE));
+                    return Response.ok(receipt(accepted));
+                });
     }
 
     /** Monotonic closure is idempotent and never cancels already admitted queries. */
     @DELETE
     @Path("/{sessionId}")
     public Response close(@PathParam("sessionId") String sessionId, @Context ContainerRequestContext context) {
-        var owner = owner(context);
-        UUID session = canonicalUuid(sessionId);
-        requireForeground(context, SqlSessionForegroundRequests.close(owner, session));
-        store.close(owner, session);
-        return noStore(Response.noContent());
+        return authorize(context, () -> canonicalUuid(sessionId), SqlSessionForegroundRequests::close,
+                (access, session) -> {
+                    access.store().close(access.owner(), session);
+                    return Response.noContent();
+                });
     }
 
-    private void requireForeground(ContainerRequestContext context,
+    private void requireForeground(UserIdentity user, ForegroundAuthenticationProof proof,
             ForegroundAuthenticationProof.ForegroundSqlSessionRequest exact) {
-        Object issued = context.getProperty(AuthenticationFilter.FOREGROUND_PROOF_PROPERTY);
-        if (!(issued instanceof ForegroundAuthenticationProof proof)) {
-            throw new AuthenticationRequiredException("SQL session requires the original foreground authentication");
-        }
         try {
-            proof.bindSessionRequest(exact);
             var actual = authentication.requireIssuedForegroundSessionProof(proof, exact);
-            if (!actual.equals(context.getProperty(AuthenticationFilter.USER_IDENTITY_PROPERTY))) {
+            if (!actual.equals(user)) {
                 throw new SecurityException("Different original authenticated identity");
             }
         } catch (SecurityException invalid) {
@@ -126,14 +155,43 @@ public final class SqlSessionResource {
         }
     }
 
-    private SqlSessionState.Owner owner(ContainerRequestContext context) {
+    private <T> Response authorize(ContainerRequestContext context, Supplier<T> parse,
+            BiFunction<SqlSessionState.Owner, T, ForegroundAuthenticationProof.ForegroundSqlSessionRequest> bind,
+            BiFunction<ActiveTenant, T, Response.ResponseBuilder> operation) {
         Object property = context == null ? null : context.getProperty(AuthenticationFilter.USER_IDENTITY_PROPERTY);
-        if (!(property instanceof UserIdentity user) || user.principal() == null || user.principal().isBlank()) {
-            throw new AuthenticationRequiredException("SQL session requires an authenticated principal");
+        if (!(property instanceof UserIdentity user) || user.principal() == null || user.principal().isBlank()
+                || !(context.getProperty(AuthenticationFilter.FOREGROUND_PROOF_PROPERTY)
+                        instanceof ForegroundAuthenticationProof proof) || !user.equals(proof.identity())) {
+            throw new AuthenticationRequiredException("SQL session requires the original foreground authentication");
         }
-        var tenant = tenants.resolve(user).filter(ResolvedTenantContext::isActive)
-                .orElseThrow(() -> new AuthorizationDeniedException("Active tenant membership is required"));
-        return new SqlSessionState.Owner(tenant.tenantId(), user.principal());
+        var tenant = tenants.resolve(user);
+        tenant.requireCurrent();
+        var owner = tenant.owner();
+        String claim = user.attributes().get("tenant_id");
+        if (!owner.principal().equals(user.principal()) || claim != null && !claim.equals(owner.tenantId())) {
+            throw new AuthorizationDeniedException("Active tenant membership is required");
+        }
+        T request = parse.get();
+        var exact = bind.apply(owner, request);
+        try {
+            proof.bindSessionRequest(exact);
+        } catch (SecurityException invalid) {
+            throw new AuthenticationRequiredException("Original foreground SQL session authentication is unavailable");
+        }
+        // Parsing can block on a client. Never restart an expired proof or bind a second request.
+        requireForeground(user, proof, exact);
+        tenant.requireCurrent();
+        Response.ResponseBuilder response;
+        try {
+            response = operation.apply(tenant, request);
+        } catch (SqlSessionException failure) {
+            // A lost membership observation is not proof that the session is missing.
+            tenant.requireCurrent();
+            throw failure;
+        }
+        requireForeground(user, proof, exact);
+        tenant.requireCurrent();
+        return noStore(response);
     }
 
     private static SqlSessionState.Open parseOpen(InputStream input, List<String> keys) {
@@ -149,7 +207,7 @@ public final class SqlSessionResource {
             throw invalidOpen();
         }
         var defaults = new HashMap<String, String>();
-        properties.fields().forEachRemaining(entry -> {
+        properties.properties().forEach(entry -> {
             if (!entry.getValue().isTextual()) throw invalidOpen();
             defaults.put(entry.getKey(), entry.getValue().textValue());
         });

@@ -47,6 +47,13 @@ query-serving Coordinators, with independent persistent process directories.
 In Meta mode the Rust service owns session state, tenant reservations and
 the acceptance and terminal events of authenticated HTTP queries, with
 or without an explicit SQL session.
+Provision a single membership for each SQL session user in the signed
+Meta tenant roster. Every `/v1/sql-sessions` request checks this roster.
+If the authenticator supplies a `tenant_id` identity attribute, it must
+match the selected tenant. The built-in OAuth2 and LDAP authenticators
+do not populate this attribute. The lookup uses the Ready Coordinator's
+mTLS connection. The dedicated AuthenticationIssuer channel
+performs the session operation under the remaining request budget.
 The Coordinator still needs PostgreSQL for other work. Missing
 required Meta credentials or durable admission prerequisites prevent startup.
 Outside Meta mode the lifecycle endpoint is absent without its prerequisites.

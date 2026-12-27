@@ -27,7 +27,11 @@ See [versioning](versioning.md).
 
 Open a client session with explicit defaults, lifetime and a caller-retained
 key. In Meta mode the Rust MetaServer records the session identity, revisions
-and assignment receipts. It also records an accepted query and its
+and assignment receipts. For each lifecycle request it resolves the
+authenticated principal's active tenant from the signed roster. A session
+does not require catalog grants. A signed query concurrency limit of zero
+allows session management while preventing new execution grants.
+The service also records an accepted query and its
 terminal event under the selected tenant's execution grant. A terminal
 status can precede physical cleanup. The grant continues to count against
 concurrency until cleanup and retirement succeed. Deployments using the PostgreSQL session store record

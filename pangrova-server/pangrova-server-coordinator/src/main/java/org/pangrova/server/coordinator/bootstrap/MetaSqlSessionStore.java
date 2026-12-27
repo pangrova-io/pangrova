@@ -23,7 +23,6 @@ import org.pangrova.query.api.session.SqlSessionStore;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -51,6 +50,16 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
     private final Function<String, Optional<SourceCatalogIntentCodec.DdlOwner>> ddlOwners;
     private final SetAdmission setAdmission;
     private final Duration callTimeout;
+    private final Function<SqlSessionState.Owner, SessionCall> calls;
+
+    /** The issuer lookup and all following operations share a single request budget. */
+    private record SessionCall(Instant deadline, MetaCallDeadline workflow, Runnable validate) {
+        SourceAuthorityActorClient.VerifiedCurrentActor issuer(SourceIssuerAuthorityClient client) {
+            var actor = client.currentIssuerActor(deadline, workflow);
+            validate.run();
+            return actor;
+        }
+    }
 
     MetaSqlSessionStore(SourceIssuerAuthorityClient issuerClient,
             Function<String, Optional<SourceCatalogIntentCodec.DdlOwner>> ddlOwners) {
@@ -79,6 +88,31 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
         if (callTimeout.isZero() || callTimeout.isNegative() || callTimeout.compareTo(MAX_CALL_TIMEOUT) > 0) {
             throw new IllegalArgumentException("Invalid Meta SQL session call timeout");
         }
+        calls = owner -> {
+            var deadline = MetaCallDeadline.absoluteAfter(callTimeout);
+            var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
+            return new SessionCall(deadline, workflow, workflow::requireLive);
+        };
+    }
+
+    /** The HTTP operation inherits the selected membership deadline, including time spent parsing. */
+    private MetaSqlSessionStore(MetaSqlSessionStore authority, SqlSessionState.Owner owner, SessionCall call) {
+        callTimeout = authority.callTimeout;
+        issuerClient = authority.issuerClient;
+        ddlOwners = authority.ddlOwners;
+        setAdmission = authority.setAdmission;
+        calls = actual -> {
+            if (!owner.equals(actual)) throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+            call.validate().run();
+            return call;
+        };
+    }
+
+    Duration callTimeout() { return callTimeout; }
+
+    MetaSqlSessionStore forRequest(SqlSessionState.Owner owner, Instant expiresAt,
+            MetaCallDeadline workflow, Runnable requireCurrent) {
+        return new MetaSqlSessionStore(this, owner, new SessionCall(expiresAt, workflow, requireCurrent));
     }
 
     @Override
@@ -96,10 +130,11 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
         Objects.requireNonNull(request, "request");
         var metaOwner = toMetaOwner(owner);
         var metaProps = toMetaProperties(request.properties());
-        Instant deadline = deadline();
-        var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
+        var call = calls.apply(owner);
+        var deadline = call.deadline();
+        var workflow = call.workflow();
         try {
-            var actor = issuerClient.currentIssuerActor(deadline, workflow);
+            var actor = call.issuer(issuerClient);
             var issuer = issuerClient.requireIssuerActor(metaOwner, actor, workflow);
             var action = new OpenSession(UUID.randomUUID(), request.keyDigest(), metaProps, request.lifetimeMillis());
             var result = issuerClient.mutateSession(issuer, action, deadline, workflow);
@@ -129,10 +164,11 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
         Objects.requireNonNull(owner, "owner");
         Objects.requireNonNull(sessionId, "sessionId");
         var metaOwner = toMetaOwner(owner);
-        Instant deadline = deadline();
-        var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
+        var call = calls.apply(owner);
+        var deadline = call.deadline();
+        var workflow = call.workflow();
         try {
-            var actor = issuerClient.currentIssuerActor(deadline, workflow);
+            var actor = call.issuer(issuerClient);
             var result = issuerClient.readActiveHead(metaOwner, sessionId, actor, deadline, workflow);
             if (result instanceof SourceIssuerAuthorityClient.VerifiedSessionRead verified) {
                 verified.requireActiveHead(workflow);
@@ -163,10 +199,11 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
         Objects.requireNonNull(owner, "owner");
         Objects.requireNonNull(key, "key");
         var metaOwner = toMetaOwner(owner);
-        Instant deadline = deadline();
-        var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
+        var call = calls.apply(owner);
+        var deadline = call.deadline();
+        var workflow = call.workflow();
         try {
-            var actor = issuerClient.currentIssuerActor(deadline, workflow);
+            var actor = call.issuer(issuerClient);
             var result = issuerClient.readAssignmentReceipt(metaOwner, key.sessionId(),
                     key.operationId(), actor, deadline, workflow);
             if (result instanceof SourceIssuerAuthorityClient.VerifiedSessionRead verified) {
@@ -227,10 +264,11 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
             throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         }
         var metaOwner = toMetaOwner(owner);
-        Instant deadline = deadline();
-        var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
+        var call = calls.apply(owner);
+        var deadline = call.deadline();
+        var workflow = call.workflow();
         try {
-            var actor = issuerClient.currentIssuerActor(deadline, workflow);
+            var actor = call.issuer(issuerClient);
             var issuer = issuerClient.requireIssuerActor(metaOwner, actor, workflow);
             if (mutation.expected().revision() == SqlSessionState.MAX_REVISION) {
                 throw new SqlSessionException(revisionLimitFailure(metaOwner, mutation, actor, deadline, workflow));
@@ -282,10 +320,11 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
 
     private SqlSessionState replaySet(SourceIssuerIntentCodec.Owner metaOwner, SqlSessionState.Owner owner,
             SqlSessionState.Mutation mutation) {
-        Instant deadline = deadline();
-        var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
+        var call = calls.apply(owner);
+        var deadline = call.deadline();
+        var workflow = call.workflow();
         try {
-            var actor = issuerClient.currentIssuerActor(deadline, workflow);
+            var actor = call.issuer(issuerClient);
             SqlSessionState replay = readSetReceipt(metaOwner, owner, mutation, actor, deadline, workflow);
             if (replay != null) {
                 return replay;
@@ -321,10 +360,11 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
         Objects.requireNonNull(owner, "owner");
         Objects.requireNonNull(sessionId, "sessionId");
         var metaOwner = toMetaOwner(owner);
-        Instant deadline = deadline();
-        var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
+        var call = calls.apply(owner);
+        var deadline = call.deadline();
+        var workflow = call.workflow();
         try {
-            var actor = issuerClient.currentIssuerActor(deadline, workflow);
+            var actor = call.issuer(issuerClient);
             var issuer = issuerClient.requireIssuerActor(metaOwner, actor, workflow);
             var result = issuerClient.mutateSession(issuer, new CloseSession(sessionId), deadline, workflow);
             if (result instanceof SourceIssuerAuthorityClient.Rejected rejected) {
@@ -342,10 +382,6 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
         } catch (StatusRuntimeException rpc) {
             throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         }
-    }
-
-    private Instant deadline() {
-        return Instant.now().plus(callTimeout).truncatedTo(ChronoUnit.MICROS);
     }
 
     private static SourceIssuerIntentCodec.Owner toMetaOwner(SqlSessionState.Owner owner) {

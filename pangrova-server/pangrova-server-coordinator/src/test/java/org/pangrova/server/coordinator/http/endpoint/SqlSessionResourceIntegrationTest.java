@@ -1,17 +1,9 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import jakarta.ws.rs.ext.ContextResolver;
-import org.eclipse.jetty.server.Server;
-import org.eclipse.jetty.servlet.ServletContextHandler;
-import org.eclipse.jetty.servlet.ServletHolder;
-import org.glassfish.jersey.jackson.JacksonFeature;
-import org.glassfish.jersey.server.ResourceConfig;
-import org.glassfish.jersey.servlet.ServletContainer;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.common.client.query.SqlSessionRevisionResponse;
-import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.persistence.query.postgresql.session.JdbcSqlSessionStore;
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
@@ -28,15 +20,9 @@ import org.pangrova.security.authentication.AuthenticationManager;
 import org.pangrova.security.tenant.TenantResolver;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
-import org.pangrova.transport.http.EmbeddedHttpServerFactory;
 
 import javax.sql.DataSource;
-import java.net.InetSocketAddress;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.time.Duration;
 import java.time.Instant;
 import java.util.HashSet;
 import java.util.List;
@@ -84,6 +70,14 @@ class SqlSessionResourceIntegrationTest extends ContainerTestBase {
             assertThat(success(first.post("""
                     {"lifetime_ms":300000,"properties":{"schema":"sales","catalog":"warehouse"}}
                     """, KEY))).isEqualTo(opened);
+            var conflict = new FixtureAuthenticator(principal, false, Map.of("tenant_id", tenantId + "-other"));
+            try (var wrong = new HttpFixture(new AuthenticationManager(List.of(conflict)), source,
+                    null, null, null, null)) {
+                var path = ROOT + "/" + opened.sessionId();
+                assertError(wrong.post(OPEN, KEY), 403, "SECURITY-0002");
+                assertError(wrong.get(path), 403, "SECURITY-0002");
+                assertError(wrong.delete(path), 403, "SECURITY-0002");
+            }
             assertThat(success(first.get(ROOT + "/" + opened.sessionId()))).isEqualTo(opened);
             assertError(first.post("""
                     {"properties":{"catalog":"warehouse","schema":"changed"},"lifetime_ms":300000}
@@ -237,11 +231,7 @@ class SqlSessionResourceIntegrationTest extends ContainerTestBase {
         assertThat(error.stackTrace()).isNull();
     }
 
-    static final class HttpFixture implements AutoCloseable {
-        private final AuthenticationManager authentication;
-        private final Server server;
-        private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
-
+    static final class HttpFixture extends SqlSessionHttp {
         HttpFixture(DataSource source, String principal) throws Exception {
             this(source, principal, null);
         }
@@ -258,83 +248,27 @@ class SqlSessionResourceIntegrationTest extends ContainerTestBase {
 
         HttpFixture(DataSource source, String principal, org.pangrova.query.runtime.QueryManager queries,
                 String coordinatorId, String incarnation, QueryPeerRouting peers, boolean bypass) throws Exception {
-            authentication = new AuthenticationManager(List.of(new FixtureAuthenticator(principal, bypass)));
-            var config = new ResourceConfig();
-            config.register(new AuthenticationFilter(authentication));
-            config.register(new SqlSessionResource(new JdbcSqlSessionStore(source),
-                    new TenantResolver(new JdbcTenantStore(source)), authentication));
-            if (queries != null) {
-                config.register(new QueryResource(queries, null, null,
-                        new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory(),
-                        new org.pangrova.server.coordinator.http.request.QueryStatusWaits(Runnable::run, null),
-                        () -> coordinatorId == null ? null
-                                : new QueryOwnerEndpoint(coordinatorId, incarnation, "127.0.0.1", port()), peers));
-            }
-            config.register(CoordinatorExceptionMapper.class);
-            config.register(JacksonFeature.class);
-            config.register(new ContextResolver<ObjectMapper>() {
-                @Override public ObjectMapper getContext(Class<?> type) {
-                    return JSON;
-                }
-            });
-            var handler = new ServletContextHandler(ServletContextHandler.NO_SESSIONS);
-            handler.setContextPath("/");
-            handler.addServlet(new ServletHolder(new ServletContainer(config)), "/*");
-            server = EmbeddedHttpServerFactory.create(new InetSocketAddress("127.0.0.1", 0), handler, 16);
-            try {
-                server.start();
-            } catch (Exception | Error failure) {
-                try {
-                    close();
-                } catch (Exception cleanup) {
-                    failure.addSuppressed(cleanup);
-                }
-                throw failure;
-            }
+            this(new AuthenticationManager(List.of(
+                    new FixtureAuthenticator(principal, bypass, Map.of()))),
+                    source, queries, coordinatorId, incarnation, peers);
         }
 
-        int port() { return EmbeddedHttpServerFactory.getPort(server); }
-
-        HttpResponse<String> post(String body, String key) throws Exception {
-            var request = request(ROOT).header("Content-Type", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString(body));
-            if (key != null) request.header("Idempotency-Key", key);
-            return client.send(request.build(), HttpResponse.BodyHandlers.ofString());
-        }
-
-        HttpResponse<String> get(String path) throws Exception {
-            return client.send(request(path).GET().build(), HttpResponse.BodyHandlers.ofString());
-        }
-
-        HttpResponse<String> recover(String queryId, String ticket) throws Exception {
-            return client.send(request("/v1/query/" + queryId + "/receipt-recovery")
-                    .header(QueryOwnerEndpoint.ROUTE_HEADER, ticket).GET().build(), HttpResponse.BodyHandlers.ofString());
-        }
-
-        HttpResponse<String> delete(String path) throws Exception {
-            return client.send(request(path).DELETE().build(), HttpResponse.BodyHandlers.ofString());
-        }
-
-        private HttpRequest.Builder request(String path) {
-            return HttpRequest.newBuilder(URI.create("http://127.0.0.1:"
-                    + EmbeddedHttpServerFactory.getPort(server) + path))
-                    .timeout(Duration.ofSeconds(5)).header("Authorization", "Bearer " + TOKEN);
-        }
-
-        @Override public void close() throws Exception {
-            try {
-                server.stop();
-            } finally {
-                authentication.close();
-            }
+        private HttpFixture(AuthenticationManager authentication, DataSource source,
+                org.pangrova.query.runtime.QueryManager queries, String coordinatorId,
+                String incarnation, QueryPeerRouting peers) throws Exception {
+            super(authentication, new SqlSessionResource(SqlSessionResource.TenantMembership.from(
+                    new JdbcSqlSessionStore(source), new TenantResolver(new JdbcTenantStore(source))::resolve),
+                    authentication), TOKEN, queries, coordinatorId, incarnation, peers);
         }
     }
 
     private static final class FixtureAuthenticator implements Authenticator {
         private final String principal;
         private final boolean bypass;
+        private final Map<String, String> attributes;
 
-        private FixtureAuthenticator(String principal, boolean bypass) {
+        private FixtureAuthenticator(String principal, boolean bypass, Map<String, String> attributes) {
+            this.attributes = attributes;
             this.principal = principal;
             this.bypass = bypass;
         }
@@ -344,7 +278,7 @@ class SqlSessionResourceIntegrationTest extends ContainerTestBase {
         @Override public void init(Map<String, String> config) { }
         @Override public AuthenticationResult authenticate(AuthenticationRequest request) {
             return TOKEN.equals(request.token())
-                    ? AuthenticationResult.success(new UserIdentity(principal, Set.of(), Map.of(), Instant.EPOCH))
+                    ? AuthenticationResult.success(new UserIdentity(principal, Set.of(), attributes, Instant.EPOCH))
                     : AuthenticationResult.failure("Fixture authentication failed");
         }
         @Override public boolean supports(AuthenticationRequest request) { return request.token() != null; }
