@@ -32,7 +32,6 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.protocol.meta.v1.SourceCatalogAclObservation;
 import org.pangrova.protocol.meta.v1.SourceFileAclCheck;
 import org.pangrova.protocol.meta.v1.SourceFileAclObject;
-import org.pangrova.protocol.meta.v1.SourceIntentKind;
 
 import java.io.IOException;
 import java.time.DateTimeException;
@@ -116,7 +115,13 @@ public final class SourceCatalogAuthorityClient {
     }
 
     /** Durable original outcome, including replay. This result never grants a fresh provider START. */
-    public record Committed(SourceAuthorityMutationReceipt receipt) implements MutationResult, ResolutionResult {}
+    public record Committed(SourceAuthorityMutationReceipt receipt) implements MutationResult, ResolutionResult {
+        public Committed {
+            receipt = MetaWireCodec.snapshot(receipt, SourceAuthorityMutationReceipt.parser());
+        }
+
+        @Override public SourceAuthorityMutationReceipt receipt() { return receipt.toBuilder().build(); }
+    }
 
     /** Only a genuinely new committed START may return this one-shot outcome. */
     public static final class Entered implements MutationResult {
@@ -125,11 +130,11 @@ public final class SourceCatalogAuthorityClient {
         private final AtomicBoolean claimed = new AtomicBoolean();
 
         private Entered(SourceAuthorityMutationReceipt receipt, MetaCallDeadline workflow) {
-            this.receipt = receipt;
+            this.receipt = MetaWireCodec.snapshot(receipt, SourceAuthorityMutationReceipt.parser());
             this.workflow = workflow;
         }
 
-        public SourceAuthorityMutationReceipt receipt() { return receipt; }
+        public SourceAuthorityMutationReceipt receipt() { return receipt.toBuilder().build(); }
 
         /** Claim this exact genuinely new START once, immediately before original physical I/O. */
         public String claimStart(DraftIntent original, String subject, SourceCatalogIntentCodec.Start action,
@@ -147,7 +152,13 @@ public final class SourceCatalogAuthorityClient {
     }
 
     /** Explicit hot/cold absence observation, not permission to retry an uncertain provider action. */
-    public record Missing(SourceAuthorityMissing observation) implements ResolutionResult {}
+    public record Missing(SourceAuthorityMissing observation) implements ResolutionResult {
+        public Missing {
+            observation = MetaWireCodec.snapshot(observation, SourceAuthorityMissing.parser());
+        }
+
+        @Override public SourceAuthorityMissing observation() { return observation.toBuilder().build(); }
+    }
 
     public record Unavailable(SourceAuthorityUnavailable.Reason reason)
             implements MutationResult, ResolutionResult, TransferRead, CatalogAclResult {}
@@ -202,14 +213,14 @@ public final class SourceCatalogAuthorityClient {
         private VerifiedTransfer(CatalogConfigTransferObservation observation, ObjectTarget target,
                 Optional<ObjectRef> acknowledged, Optional<SourceCatalogIntentCodec.ProviderActor> originalStarter,
                 MetaCallDeadline workflow) {
-            this.observation = observation;
+            this.observation = MetaWireCodec.snapshot(observation, CatalogConfigTransferObservation.parser());
             this.target = target;
             this.acknowledged = acknowledged;
             this.originalStarter = originalStarter;
             this.workflow = workflow;
         }
 
-        public CatalogConfigTransferObservation observation() { return observation; }
+        public CatalogConfigTransferObservation observation() { return observation.toBuilder().build(); }
         public ObjectTarget target() { return target; }
         public Optional<ObjectRef> acknowledged() { return acknowledged; }
         public Optional<SourceCatalogIntentCodec.ProviderActor> originalStarter() { return originalStarter; }
@@ -437,8 +448,7 @@ public final class SourceCatalogAuthorityClient {
             Instant deadline) {
         var encoded = SourceCatalogIntentCodec.encodeIntent(original, subject, action, deadline);
         return SourceAuthorityChecks.original(route, encoded.operationId(), encoded.intentSha256(), deadline)
-                .setCatalog(IntentEnvelopeCodec.source(SourceIntentKind.SOURCE_INTENT_KIND_CATALOG_VALUE,
-                        encoded.canonicalOriginalBody())).build();
+                .setCatalog(encoded.envelope()).build();
     }
 
     private static SourceAuthorityMutationReceipt requireReceipt(SourceAuthorityMutationRequest request,

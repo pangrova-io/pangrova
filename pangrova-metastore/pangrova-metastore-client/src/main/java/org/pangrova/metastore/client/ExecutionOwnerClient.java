@@ -57,9 +57,9 @@ public final class ExecutionOwnerClient {
     ExecutionOwnerClient(Channel selected, MetaRoute route, CoordinatorProcessFence owner, int maxAnchors) {
         this.selected = Objects.requireNonNull(selected);
         this.route = Objects.requireNonNull(route);
-        this.owner = Objects.requireNonNull(owner);
+        this.owner = MetaWireCodec.snapshot(owner, CoordinatorProcessFence.parser());
         this.maxAnchors = maxAnchors;
-        CoordinatorMembershipIntentCodec.requireFence(owner);
+        CoordinatorMembershipIntentCodec.requireFence(this.owner);
         require(maxAnchors > 0 && MetaWireCodec.encodeRoute(route).getScopeId().equals(SCOPE),
                 "Missing exact selected execution owner scope/bound");
     }
@@ -120,6 +120,7 @@ public final class ExecutionOwnerClient {
 
     /** Freeze one original typed operation and allow at most one submission. */
     public ExecutionOwnerOperation begin(ExecutionOwnerMutationRequest action, Instant originalDeadline) {
+        action = MetaWireCodec.snapshot(action, ExecutionOwnerMutationRequest.parser());
         require(!action.hasRoute() && !action.hasOwner() && !action.hasAbsoluteDeadline()
                 && action.getIntentSha256().isEmpty(), "Expected a new unbound execution action, not an old intent");
         var draft = action.toBuilder().setRoute(MetaWireCodec.encodeRoute(route)).setOwner(owner)
@@ -140,7 +141,7 @@ public final class ExecutionOwnerClient {
         pending.put(execution, operation);
     }
 
-    synchronized void settled(ExecutionOwnerOperation operation, String execution) {
+    synchronized void releaseClaim(ExecutionOwnerOperation operation, String execution) {
         if (!pending.remove(execution, operation)) {
             throw new IllegalStateException("Different original pending operation");
         }

@@ -49,7 +49,7 @@ import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.requireOpa
 /** Correlates every selected Registry response with its exact original request/cursor. */
 final class RegistryReplyCodec {
     static final int MAX_PAGE_MEMBERS = 128;
-    static final int MAX_PAGE_BYTES = 8 * 1024 * 1024;
+    static final int MAX_PAGE_BYTES = MetaWireCodec.MAX_CHANNEL_MESSAGE_BYTES;
     static final int MAX_TOKEN_BYTES = 4096;
     private static final ByteString WORKER_SCOPE = ByteString.copyFromUtf8("system/worker-registry/v1");
 

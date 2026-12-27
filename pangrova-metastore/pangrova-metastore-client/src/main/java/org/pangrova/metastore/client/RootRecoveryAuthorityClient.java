@@ -93,13 +93,37 @@ public final class RootRecoveryAuthorityClient {
 
     public enum NoPending implements SnapshotAttempt { EXPECTED }
 
-    public record ScopeAttempt(ByteString scopeId, RaftLogId created) implements SnapshotAttempt {}
+    public record ScopeAttempt(ByteString scopeId, RaftLogId created) implements SnapshotAttempt {
+        public ScopeAttempt {
+            scopeId = MetaWireCodec.snapshot(scopeId);
+            created = MetaWireCodec.snapshot(created, RaftLogId.parser());
+        }
 
-    public record FloorAttempt(RaftLogId created, ByteString pendingSha256) implements SnapshotAttempt {}
+        @Override public ByteString scopeId() { return MetaWireCodec.snapshot(scopeId); }
+        @Override public RaftLogId created() { return created.toBuilder().build(); }
+    }
+
+    public record FloorAttempt(RaftLogId created, ByteString pendingSha256) implements SnapshotAttempt {
+        public FloorAttempt {
+            created = MetaWireCodec.snapshot(created, RaftLogId.parser());
+            pendingSha256 = MetaWireCodec.snapshot(pendingSha256);
+        }
+
+        @Override public RaftLogId created() { return created.toBuilder().build(); }
+        @Override public ByteString pendingSha256() {
+            return MetaWireCodec.snapshot(pendingSha256);
+        }
+    }
 
     public sealed interface SlotResult permits SnapshotSlot, Unavailable {}
 
-    public record SnapshotSlot(RootSnapshotSlotObservation observation) implements SlotResult {}
+    public record SnapshotSlot(RootSnapshotSlotObservation observation) implements SlotResult {
+        public SnapshotSlot {
+            observation = MetaWireCodec.snapshot(observation, RootSnapshotSlotObservation.parser());
+        }
+
+        @Override public RootSnapshotSlotObservation observation() { return observation.toBuilder().build(); }
+    }
 
     public sealed interface MutationResult permits ActorReceipt, ScopeReceipt, AnchorReceipt, SnapshotReceipt,
             Unavailable {}
@@ -107,7 +131,13 @@ public final class RootRecoveryAuthorityClient {
     /** A status read never issues work. Only an explicit absence observation identifies its applied cut. */
     public sealed interface Resolution permits ActorReceipt, ScopeReceipt, AnchorReceipt, Missing, Unavailable {}
 
-    public record Missing(RootRecoveryOperationMissing observation) implements Resolution {}
+    public record Missing(RootRecoveryOperationMissing observation) implements Resolution {
+        public Missing {
+            observation = MetaWireCodec.snapshot(observation, RootRecoveryOperationMissing.parser());
+        }
+
+        @Override public RootRecoveryOperationMissing observation() { return observation.toBuilder().build(); }
+    }
 
     public sealed interface ScopeReadResult permits PendingScope, ActiveScope, ScopeUnavailable {}
 
@@ -149,14 +179,30 @@ public final class RootRecoveryAuthorityClient {
 
     public record PendingScope(MetaRoute route, RaftLogId created, RaftLogId membership,
             byte[] groupDescriptorSha256) implements ScopeReadResult {
-        public PendingScope { groupDescriptorSha256 = groupDescriptorSha256.clone(); }
-        public byte[] groupDescriptorSha256() { return groupDescriptorSha256.clone(); }
+        public PendingScope {
+            created = MetaWireCodec.snapshot(created, RaftLogId.parser());
+            membership = MetaWireCodec.snapshot(membership, RaftLogId.parser());
+            groupDescriptorSha256 = groupDescriptorSha256.clone();
+        }
+
+        @Override public RaftLogId created() { return created.toBuilder().build(); }
+        @Override public RaftLogId membership() { return membership.toBuilder().build(); }
+        @Override public byte[] groupDescriptorSha256() { return groupDescriptorSha256.clone(); }
     }
 
     public record ActiveScope(MetaRoute route, RaftLogId created, RaftLogId activated,
             RaftLogId recoverableFloor, byte[] proofSha256, Instant retainedThrough) implements ScopeReadResult {
-        public ActiveScope { proofSha256 = proofSha256.clone(); }
-        public byte[] proofSha256() { return proofSha256.clone(); }
+        public ActiveScope {
+            created = MetaWireCodec.snapshot(created, RaftLogId.parser());
+            activated = MetaWireCodec.snapshot(activated, RaftLogId.parser());
+            recoverableFloor = MetaWireCodec.snapshot(recoverableFloor, RaftLogId.parser());
+            proofSha256 = proofSha256.clone();
+        }
+
+        @Override public RaftLogId created() { return created.toBuilder().build(); }
+        @Override public RaftLogId activated() { return activated.toBuilder().build(); }
+        @Override public RaftLogId recoverableFloor() { return recoverableFloor.toBuilder().build(); }
+        @Override public byte[] proofSha256() { return proofSha256.clone(); }
     }
 
     public record ScopeUnavailable(RootRecoveryUnavailableReason reason) implements ScopeReadResult {}

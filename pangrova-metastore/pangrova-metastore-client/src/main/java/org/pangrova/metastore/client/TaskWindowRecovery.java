@@ -74,6 +74,8 @@ public final class TaskWindowRecovery {
     public Selection prepare(ExternalWriteReservation expected, ByteString operationId, ByteString nextAttemptId,
             long credits, Instant deadline) {
         var workflow = MetaCallDeadline.start(deadline, CAP);
+        operationId = MetaWireCodec.snapshot(operationId);
+        nextAttemptId = MetaWireCodec.snapshot(nextAttemptId);
         var fence = TaskWindowOwnerFence.newBuilder().setExecutionId(expected.executionId())
                 .setOwnerId(owner.getIdentity().getCoordinatorId())
                 .setOwnerIncarnation(owner.getIdentity().getIncarnation())
@@ -118,7 +120,7 @@ public final class TaskWindowRecovery {
             this.observedRevision = observedRevision;
         }
 
-        public TaskWindowMutationRequest original() { return original; }
+        public TaskWindowMutationRequest original() { return original.toBuilder().build(); }
 
         /** An exact committed receipt proves supersession only. Dispatch needs its own live authorization. */
         public TaskWindowMutationResponse submit() {

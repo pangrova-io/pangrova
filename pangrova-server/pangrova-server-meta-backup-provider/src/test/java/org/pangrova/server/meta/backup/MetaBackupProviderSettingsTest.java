@@ -43,6 +43,8 @@ class MetaBackupProviderSettingsTest {
         assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
                 changed(settings, "meta.backup-provider.max-spool-bytes", "1023")));
         assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
+                changed(settings, "meta.backup-provider.staging-directory", directory.getRoot().toString())));
+        assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
                 changed(settings, "meta.backup-provider.staging-directory", directory.toString())));
         assertThrows(IllegalArgumentException.class, () -> MetaBackupProviderSettings.from(
                 changed(settings, "meta.backup-provider.storage.provider", "LOCAL")));

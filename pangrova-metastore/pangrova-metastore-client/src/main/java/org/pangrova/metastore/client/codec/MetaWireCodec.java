@@ -1,6 +1,7 @@
 package org.pangrova.metastore.client.codec;
 
 import com.google.protobuf.ByteString;
+import com.google.protobuf.CodedOutputStream;
 import com.google.protobuf.Descriptors.FieldDescriptor;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Message;
@@ -21,9 +22,43 @@ import java.util.List;
 /** Conversion and bounded standard-protobuf parsing for generated Meta messages. */
 @org.pangrova.common.api.annotation.Internal
 public final class MetaWireCodec {
+    public static final int MAX_CHANNEL_MESSAGE_BYTES = 8 * 1024 * 1024;
     private static final int NANOS_PER_SECOND = 1_000_000_000;
 
     private MetaWireCodec() {}
+
+    /** Detach a retained original from caller-owned buffers, including unsafe protobuf views. */
+    public static ByteString snapshot(ByteString value) {
+        if (value.size() > MAX_CHANNEL_MESSAGE_BYTES) {
+            throw new IllegalArgumentException("Meta bytes exceed the channel limit");
+        }
+        return ByteString.copyFrom(value.asReadOnlyByteBuffer());
+    }
+
+    /** A builder copy shares nested ByteStrings. Freeze the entire message once on entry. */
+    public static <T extends Message> T snapshot(T value, Parser<T> parser) {
+        int size = value.getSerializedSize();
+        if (size < 0 || size > MAX_CHANNEL_MESSAGE_BYTES) {
+            throw new IllegalArgumentException("Meta message exceeds the channel limit");
+        }
+        // Repeated values can overflow protobuf's int size even when individual values are small.
+        byte[] bytes = new byte[size];
+        var output = CodedOutputStream.newInstance(bytes);
+        try {
+            value.writeTo(output);
+        } catch (IOException failure) {
+            throw new IllegalArgumentException("Meta message exceeds its encoded size", failure);
+        }
+        if (output.spaceLeft() != 0) {
+            throw new IllegalArgumentException("Incomplete Meta snapshot");
+        }
+        T copy = parseBounded(bytes, parser, MAX_CHANNEL_MESSAGE_BYTES);
+        // Reject lossy UTF-16 replacement or an unknown field that would overwrite a known field.
+        if (!copy.equals(value)) {
+            throw new IllegalArgumentException("Meta message changed while taking its snapshot");
+        }
+        return copy;
+    }
 
     /** Copies the selected cluster, group, scope and authority versions into a read route. */
     public static ReadRoute encodeRoute(MetaRoute route) {

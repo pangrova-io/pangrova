@@ -12,6 +12,9 @@ import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.IntentEnvelope;
+import org.pangrova.protocol.meta.v1.QueryJournalAction;
 
 import static org.pangrova.metastore.client.SourceCatalogIntentCodec.ascii;
 import static org.pangrova.metastore.client.SourceCatalogIntentCodec.digestBytes;
@@ -246,7 +249,21 @@ public final class QueryJournalIntentCodec {
 
     /** Original stable mutation identity; live server actor proof is accepted separately. */
     public record EncodedJournalIntent(int action, ByteString operationId, ByteString canonicalOriginalBody,
-            ByteString intentSha256, Instant originalDeadline, Selector selector) {}
+            ByteString intentSha256, Instant originalDeadline, Selector selector) {
+        public EncodedJournalIntent {
+            operationId = MetaWireCodec.snapshot(operationId);
+            canonicalOriginalBody = MetaWireCodec.snapshot(canonicalOriginalBody);
+            intentSha256 = MetaWireCodec.snapshot(intentSha256);
+        }
+
+        IntentEnvelope envelope() {
+            return IntentEnvelopeCodec.journal(QueryJournalAction.forNumber(action), canonicalOriginalBody);
+        }
+
+        @Override public ByteString operationId() { return MetaWireCodec.snapshot(operationId); }
+        @Override public ByteString canonicalOriginalBody() { return MetaWireCodec.snapshot(canonicalOriginalBody); }
+        @Override public ByteString intentSha256() { return MetaWireCodec.snapshot(intentSha256); }
+    }
 
     /** Original initial event reservation, before any provider I/O. */
     public static EncodedJournalIntent reserve(Draft draft, Instant deadline) {

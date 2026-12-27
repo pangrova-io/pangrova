@@ -8,6 +8,7 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.RaftLogId;
 
 import java.io.ByteArrayInputStream;
@@ -22,6 +23,8 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFileAttributes;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.Arrays;
@@ -29,6 +32,7 @@ import java.util.HashSet;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /** Local original positive SDK ACK custody under the actual process-exclusive physical owner, never a Meta ledger. */
 @Internal
@@ -36,6 +40,7 @@ public final class SourceStagePositiveAckCustody {
     private static final int MAGIC = 0x50534131;
     private static final int MAX_RECORD_BYTES = 8192;
     private static final int MAX_RECORDS = 256;
+    private static final Pattern RECORD_NAME = Pattern.compile("([0-9a-f]{64})\\.(ack|pending)");
     private static final int MAX_ENDPOINT_BYTES = 300;
     private static final int MAX_TEXT_BYTES = 2048;
     private static final int UUID_TEXT_BYTES = 36;
@@ -43,6 +48,7 @@ public final class SourceStagePositiveAckCustody {
     private static final int CLOCK_BYTES = Long.BYTES + Integer.BYTES;
     private final ProcessIncarnationStore process;
     private final Path directory;
+    private final PosixFileAttributes claimedDirectory;
     private final Set<String> locallyReserved = new HashSet<>();
 
     /** Opens the sole bounded original positive ACK custody under the same owned process. */
@@ -50,7 +56,8 @@ public final class SourceStagePositiveAckCustody {
 
         this.process = Objects.requireNonNull(process);
         directory = process.claimOriginalStagePositiveAckDirectory();
-        countFiles();
+        claimedDirectory = Files.readAttributes(directory, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        countRecords();
         // An existing complete record must be internally canonical in this same physical owner.
         try (var files = Files.newDirectoryStream(directory, "*.ack")) {
             for (Path file : files) {
@@ -77,20 +84,26 @@ public final class SourceStagePositiveAckCustody {
                     || !Sha256Digests.isSha256Hex(requestSha256) || !Sha256Digests.isSha256Hex(actorCert)) {
                 throw new IllegalArgumentException("Invalid original Stage ACK custody identity");
             }
-            requireCut(reserved);
+            reserved = custodyCut(reserved);
             target.requireLimit(maxPurpose(purpose));
         }
+
+        @Override public RaftLogId reserved() { return reserved.toBuilder().build(); }
     }
 
     record Start(RaftLogId committed, ByteString operation, String digest, String slotSha256) {
 
         Start {
-            requireCut(committed);
+            committed = custodyCut(committed);
             if (operation.isEmpty() || operation.size() > 128 || !Sha256Digests.isSha256Hex(digest)
                     || !Sha256Digests.isSha256Hex(slotSha256)) {
                 throw new IllegalArgumentException("Invalid original Stage START custody");
             }
+            operation = MetaWireCodec.snapshot(operation);
         }
+
+        @Override public RaftLogId committed() { return committed.toBuilder().build(); }
+        @Override public ByteString operation() { return MetaWireCodec.snapshot(operation); }
     }
 
     public record Attempt(ByteString operation, Instant deadline, RaftLogId selectedCut, int ordinal,
@@ -99,11 +112,19 @@ public final class SourceStagePositiveAckCustody {
             Objects.requireNonNull(operation);
             Objects.requireNonNull(deadline);
             Objects.requireNonNull(previousOperation);
-            requireCut(selectedCut);
+            selectedCut = custodyCut(selectedCut);
             if (operation.size() != 32 || ordinal < 1 || ordinal > 16 || previousOperation.isPresent() != (ordinal > 1)
                     || previousOperation.filter(id -> id.size() != 32).isPresent()) {
                 throw new IllegalArgumentException("Invalid original local custody attempt");
             }
+            operation = MetaWireCodec.snapshot(operation);
+            previousOperation = previousOperation.map(MetaWireCodec::snapshot);
+        }
+
+        @Override public ByteString operation() { return MetaWireCodec.snapshot(operation); }
+        @Override public RaftLogId selectedCut() { return selectedCut.toBuilder().build(); }
+        @Override public Optional<ByteString> previousOperation() {
+            return previousOperation.map(MetaWireCodec::snapshot);
         }
     }
 
@@ -124,7 +145,7 @@ public final class SourceStagePositiveAckCustody {
         int maximum = Math.addExact(keyBytes.size(), 4 + 2 * (2 + UUID_TEXT_BYTES) + FULL_CUT_BYTES + (2 + 128)
                 + 2 * (2 + 64) + (2 + 1024) + (2 + 32) + CLOCK_BYTES + FULL_CUT_BYTES + 4 + (2 + 32) + 32);
         if (maximum > MAX_RECORD_BYTES) throw new IOException("Original local ACK worst record capacity unavailable");
-        if (countFiles() + locallyReserved.size() >= MAX_RECORDS || locallyReserved.contains(name)
+        if (countRecords() + locallyReserved.size() >= MAX_RECORDS || locallyReserved.contains(name)
                 || Files.exists(file(name), LinkOption.NOFOLLOW_LINKS) || Files.exists(pending(name),
                         LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("Original local positive ACK custody capacity or identity unavailable");
@@ -169,19 +190,24 @@ public final class SourceStagePositiveAckCustody {
         var attempt = attempt(key, start, selectedCut, ackDeadline, 1, Optional.empty());
         var v = new Positive(process.identity(), key, start, knownSdkRef, attempt);
         write(v, reservation.name, false);
+        release(reservation);
         return new Captured(knownSdkRef, attempt);
     }
 
     private void write(Positive positive, String name, boolean replace) throws IOException {
 
+        requireDirectory();
+        if (!replace && !Files.notExists(file(name), LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Original local ACK already exists");
+        }
         var raw = encode(positive);
         if (raw.length > MAX_RECORD_BYTES) throw new IOException("Original local ACK record exceeds bound");
         byte[] digest = Sha256Digests.sha256().digest(raw);
         var complete = ByteBuffer.allocate(raw.length + digest.length).put(raw).put(digest).flip();
         if (complete.remaining() > MAX_RECORD_BYTES) throw new IOException("Original local ACK record exceeds bound");
         Path tmp = pending(name);
-        Files.createFile(tmp, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
-                java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")));
+        Files.createFile(tmp, PosixFilePermissions.asFileAttribute(
+                PosixFilePermissions.fromString("rw-------")));
         try (var channel = FileChannel.open(tmp, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
             while (complete.hasRemaining()) channel.write(complete);
             channel.force(true);
@@ -222,6 +248,7 @@ public final class SourceStagePositiveAckCustody {
         }
         var attempt = attempt(key, start, selectedCut, newDeadline, previous.attempt().ordinal() + 1,
                 Optional.of(previous.attempt().operation()));
+        discardUncommittedReplacement(v);
         write(new Positive(v.origin(), key, start, v.ref(), attempt), name(key), true);
         return new Captured(v.ref(), attempt);
     }
@@ -263,17 +290,38 @@ public final class SourceStagePositiveAckCustody {
         if (existing.isEmpty()) return;
         var actual = existing.orElseThrow();
         if (!actual.start().committed().equals(originalStart) || !actual.start().operation().equals(startOperation)
-                || !actual.start().digest().equals(startDigest) || !actual.ref().equals(committedRef)) {
+                || !Sha256Digests.equalSha256(actual.start().digest(), startDigest)
+                || !actual.ref().equals(committedRef)) {
             throw new IOException("Original terminal selected response differs from local SDK ACK");
         }
+        discardUncommittedReplacement(actual);
         Files.delete(file(name(key)));
         syncDirectory();
     }
 
-    private Optional<Positive> read(Key key) throws IOException {
+    // Only an explicit advance or committed release can retire an interrupted, unsubmitted successor.
+    // Never adopt a pending file. A lone pending, a torn write or a different attempt stays quarantined.
+    private void discardUncommittedReplacement(Positive original) throws IOException {
+        Path path = pending(name(original.key()));
+        if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) return;
+        var candidate = readFile(path);
+        var prior = original.attempt();
+        var next = candidate.attempt();
+        if (!candidate.origin().equals(original.origin()) || !candidate.key().equals(original.key())
+                || !candidate.start().equals(original.start()) || !candidate.ref().equals(original.ref())
+                || next.ordinal() != prior.ordinal() + 1
+                || !next.previousOperation().equals(Optional.of(prior.operation()))
+                || !next.deadline().isAfter(prior.deadline()) || !atOrAfter(next.selectedCut(), prior.selectedCut())) {
+            throw new IOException("Unrelated pending local ACK replacement");
+        }
+        Files.delete(path);
+        syncDirectory();
+    }
 
+    private Optional<Positive> read(Key key) throws IOException {
+        requireDirectory();
         Path path = file(name(key));
-        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return Optional.empty();
+        if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) return Optional.empty();
         Positive v = readFile(path);
         if (!v.key().equals(key)) throw new IOException("Foreign original local ACK key");
         return Optional.of(v);
@@ -282,12 +330,7 @@ public final class SourceStagePositiveAckCustody {
     private Positive readFile(Path path) throws IOException {
 
         var current = process.identity();
-        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
-                || ((Number) Files.getAttribute(path, "unix:nlink", LinkOption.NOFOLLOW_LINKS)).longValue() != 1
-                || !Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS).equals(
-                        java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))) {
-            throw new IOException("Invalid original positive ACK record");
-        }
+        requireRecord(path);
         byte[] bytes;
         try (var input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
             bytes = input.readNBytes(MAX_RECORD_BYTES + 1);
@@ -309,27 +352,43 @@ public final class SourceStagePositiveAckCustody {
         return v;
     }
 
-    private int countFiles() throws IOException {
-
+    private void requireDirectory() throws IOException {
         process.identity();
-        if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS) || !directory.toRealPath().equals(directory)
-                || !Files.getPosixFilePermissions(directory, LinkOption.NOFOLLOW_LINKS).equals(
-                        java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))) {
+        var current = Files.readAttributes(directory, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!current.isDirectory() || !directory.toRealPath().equals(directory)
+                || current.fileKey() == null || !current.fileKey().equals(claimedDirectory.fileKey())
+                || !current.owner().equals(claimedDirectory.owner())
+                || !current.permissions().equals(PosixFilePermissions.fromString("rwx------"))) {
             throw new IOException("Original local custody directory changed");
         }
-        int count = 0;
+    }
+
+    private void requireRecord(Path path) throws IOException {
+        var record = Files.readAttributes(path, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!record.isRegularFile() || !record.owner().equals(claimedDirectory.owner())
+                || !record.permissions().equals(PosixFilePermissions.fromString("rw-------"))
+                || ((Number) Files.getAttribute(path, "unix:nlink", LinkOption.NOFOLLOW_LINKS)).longValue() != 1
+                || record.size() > MAX_RECORD_BYTES) {
+            throw new IOException("Unrecognized original local ACK custody object");
+        }
+    }
+
+    private int countRecords() throws IOException {
+        requireDirectory();
+        // One logical slot per key, including a pending-only capture. Replacement can leave both
+        // filenames for one slot after a crash between the file fsync and atomic rename.
+        var keys = new HashSet<String>();
         try (var files = Files.newDirectoryStream(directory)) {
             for (Path path : files) {
-                if (!path.getFileName().toString().matches("[0-9a-f]{64}\\.(ack|pending)")
-                        || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
-                        || ((Number) Files.getAttribute(path, "unix:nlink", LinkOption.NOFOLLOW_LINKS)).longValue() != 1
-                        || Files.size(path) > MAX_RECORD_BYTES) {
-                    throw new IOException("Unrecognized original local ACK custody object");
-                }
-                if (++count > MAX_RECORDS) throw new IOException("Original local ACK custody bound");
+                Path fileName = path.getFileName();
+                var match = RECORD_NAME.matcher(fileName == null ? "" : fileName.toString());
+                if (!match.matches()) throw new IOException("Unrecognized original local ACK custody object");
+                requireRecord(path);
+                keys.add(match.group(1));
+                if (keys.size() > MAX_RECORDS) throw new IOException("Original local ACK custody bound");
             }
         }
-        return count;
+        return keys.size();
     }
 
     private Path file(String name) {
@@ -435,6 +494,13 @@ public final class SourceStagePositiveAckCustody {
         String key = text(in);
         return new Key(execution, fingerprint, invocation, request, purpose, reserved, actor, revision, endpoint,
                 new ObjectTarget(new ExactObjectRevision.Target(provider, scope, key, in.readLong()), text(in)));
+    }
+
+    private static RaftLogId custodyCut(RaftLogId cut) {
+        requireCut(cut);
+        // The durable identity encodes exactly three scalars. Never discard additional identity fields.
+        MetaWireCodec.requireKnown(cut);
+        return cut.toBuilder().build();
     }
 
     private static void requireCut(RaftLogId v) {

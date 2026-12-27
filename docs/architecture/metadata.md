@@ -437,6 +437,31 @@ rollback before dispatch stops the proposal. If a submitted change loses
 authorization before its reply can be sent, its outcome remains unknown.
 Resolve the original operation under current authority before retrying.
 
+The Java client takes a snapshot of retained operation IDs, encoded intents
+and their protobuf receipts. A caller may reuse its backing buffer once
+the call returns. Reusing that buffer cannot change a pending operation,
+the digest used for reconciliation or a previously verified catalog cut.
+The channel size limit applies before the client copies a message.
+For a paged catalog baseline, the client checks the complete stored keys
+and cells against the byte limit. It independently checks the cumulative
+encoded records, including unknown protobuf fields, against the same
+limit. If either total exceeds the limit, the entire baseline fails.
+
+The local Stage acknowledgement store retains independent copies of the
+start, current and previous operation IDs. Its durable Raft position
+contains the term, node ID and index. The store rejects extra position
+fields that would be lost on disk. Deletion requires a match on the
+original start, digest and committed object. The store allows 256 distinct
+keys. A pending file occupies a slot even without a confirmed record.
+An interrupted update can leave both files for one key. Reopening the
+store never promotes a pending file. Only an explicit advance or release
+can remove a pending update after verifying it is the direct successor.
+A torn or unrelated update blocks changes to that key.
+
+This local record cannot
+authorize a write or replace the Stage import journal. Production Stage
+imports still use their existing journal.
+
 The Java client checks cancellation, interruption and the remaining
 deadline before dispatch. A local rejection cannot start a status RPC.
 After dispatch, a lost reply to a FILE or Managed Iceberg mutation can
@@ -907,6 +932,14 @@ The Rust `meta_service::backup` module separates reverse authorization,
 provider transport, archive reads, witness spooling and lifecycle supervision.
 They share one codec for immutable object versions, provider admissions and
 coverage claims. Only the provider performs physical object operations.
+The provider authenticates the client certificate before dispatch.
+An authenticated request that exhausts provider capacity receives
+`RESOURCE_EXHAUSTED`. During a PUT, the provider checks for cancellation
+after the root preview and before retention checks, admission and upload.
+Cancellation keeps the staged file and the capacity reservation until the
+active operation returns. If an upload has already started, cancellation
+does not establish whether the object was written.
+
 A cold receipt request must match its typed purpose and receipt kind.
 The original deadline is required except for Worker resolution and historical
 SQL session reads, which omit it. The authority rejects inconsistent headers

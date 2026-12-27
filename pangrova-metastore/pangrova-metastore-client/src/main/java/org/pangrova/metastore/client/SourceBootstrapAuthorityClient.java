@@ -60,7 +60,13 @@ public final class SourceBootstrapAuthorityClient {
     public sealed interface Result extends Resolution permits Receipt, Unavailable {}
 
     /** Observed absence at this applied cut, never permission to submit a replacement. */
-    public record Missing(RootRecoveryOperationMissing observation) implements Resolution {}
+    public record Missing(RootRecoveryOperationMissing observation) implements Resolution {
+        public Missing {
+            observation = MetaWireCodec.snapshot(observation, RootRecoveryOperationMissing.parser());
+        }
+
+        @Override public RootRecoveryOperationMissing observation() { return observation.toBuilder().build(); }
+    }
 
     public sealed interface Outcome permits Page, Complete, CatalogConfig {}
 

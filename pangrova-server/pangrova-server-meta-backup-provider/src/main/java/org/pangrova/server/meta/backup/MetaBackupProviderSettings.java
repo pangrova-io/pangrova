@@ -48,7 +48,8 @@ record MetaBackupProviderSettings(MetaDeploymentSettings meta, String logicalId,
         var processState = protectedDirectory(required(config, "meta.backup-provider.process-state"));
         var readiness = protectedDirectory(required(config, "meta.backup-provider.enrollment-ready-directory"));
         var staging = protectedDirectory(required(config, "meta.backup-provider.staging-directory"));
-        if (!staging.getParent().equals(processState) || readiness.equals(staging) || processState.equals(readiness)) {
+        if (!processState.equals(staging.getParent()) || readiness.equals(staging)
+                || processState.equals(readiness)) {
             throw new IllegalArgumentException("Backup spool must be a private child of the same process-locked root");
         }
         if (Files.getPosixFilePermissions(staging, LinkOption.NOFOLLOW_LINKS).stream()

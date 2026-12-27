@@ -3,6 +3,7 @@ package org.pangrova.metastore.client;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogRecord;
 
 import java.io.ByteArrayInputStream;
@@ -64,7 +65,10 @@ public final class CatalogCellVerifier {
             } else if (!namespaceId.isEmpty()) {
                 throw invalid();
             }
+            namespaceId = MetaWireCodec.snapshot(namespaceId);
         }
+
+        @Override public ByteString namespaceId() { return MetaWireCodec.snapshot(namespaceId); }
     }
 
     /** Only produced after strict exact wire verification; no public constructor. */
@@ -122,8 +126,12 @@ public final class CatalogCellVerifier {
         public ObjectRef config() { return config; }
         public String configurationFingerprintSha256() { return configurationFingerprintSha256; }
         public String verifiedDescriptorReceiptSha256() { return verifiedDescriptorReceiptSha256; }
-        public ByteString commitment() { return commitment; }
-        public ByteString relativeCurrentKey() { return relativeCurrentKey; }
+        public ByteString commitment() {
+            return MetaWireCodec.snapshot(commitment);
+        }
+        public ByteString relativeCurrentKey() {
+            return MetaWireCodec.snapshot(relativeCurrentKey);
+        }
     }
 
     /** Check the complete current typed envelope and all exact wire identity fields. */

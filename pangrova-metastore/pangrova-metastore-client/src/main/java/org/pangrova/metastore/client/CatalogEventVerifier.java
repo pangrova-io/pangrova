@@ -2,6 +2,7 @@ package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogInvalidationRecord;
 import org.pangrova.protocol.meta.v1.WorkerWatchPosition;
 
@@ -31,18 +32,20 @@ public final class CatalogEventVerifier {
 
         private VerifiedCatalogEvent(WorkerWatchPosition position, String name, String incarnation,
                 long descriptorRevision, ByteString descriptorSha256) {
-            this.position = position;
+            this.position = MetaWireCodec.snapshot(position, WorkerWatchPosition.parser());
             this.name = name;
             this.incarnation = incarnation;
             this.descriptorRevision = descriptorRevision;
             this.descriptorSha256 = descriptorSha256;
         }
 
-        public WorkerWatchPosition position() { return position; }
+        public WorkerWatchPosition position() { return position.toBuilder().build(); }
         public String name() { return name; }
         public String incarnation() { return incarnation; }
         public long descriptorRevision() { return descriptorRevision; }
-        public ByteString descriptorSha256() { return descriptorSha256; }
+        public ByteString descriptorSha256() {
+            return MetaWireCodec.snapshot(descriptorSha256);
+        }
     }
 
     /** Require the exact original canonical event and complete producing LogId. */

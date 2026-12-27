@@ -2,7 +2,6 @@ package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.metastore.client.SourcePublicationIntentCodec.EncodedIntent;
 import org.pangrova.protocol.meta.v1.IntentEnvelope;
 import org.pangrova.protocol.meta.v1.QueryJournalAction;
 import org.pangrova.protocol.meta.v1.SourceIntentKind;
@@ -10,10 +9,6 @@ import org.pangrova.protocol.meta.v1.SourceIntentKind;
 /** Encodes the canonical body and its digest. The request carries the separate operation digest. */
 final class IntentEnvelopeCodec {
     private IntentEnvelopeCodec() {}
-
-    static IntentEnvelope source(EncodedIntent intent) {
-        return source(intent.discriminator(), intent.canonicalOriginalBody());
-    }
 
     static IntentEnvelope source(int kind, ByteString body) {
         var action = SourceIntentKind.forNumber(kind);

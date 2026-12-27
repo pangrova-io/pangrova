@@ -11,6 +11,8 @@ import org.pangrova.metastore.client.CatalogCellVerifier.CatalogState;
 import org.pangrova.metastore.client.CatalogCellVerifier.CatalogStorageContract;
 import org.pangrova.metastore.client.CatalogCellVerifier.CatalogType;
 import org.pangrova.metastore.client.CatalogCellVerifier.CatalogUse;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.IntentEnvelope;
 import org.pangrova.protocol.meta.v1.SourceIntentKind;
 
 import java.io.ByteArrayOutputStream;
@@ -124,7 +126,23 @@ public final class SourceCatalogIntentCodec {
     }
 
     public record EncodedCatalogIntent(ByteString operationId, ByteString canonicalOriginalBody,
-            ByteString intentSha256, Instant originalDeadline) {}
+            ByteString intentSha256, Instant originalDeadline) {
+        public EncodedCatalogIntent {
+            operationId = MetaWireCodec.snapshot(operationId);
+            canonicalOriginalBody = MetaWireCodec.snapshot(canonicalOriginalBody);
+            intentSha256 = MetaWireCodec.snapshot(intentSha256);
+        }
+
+        IntentEnvelope envelope() {
+            return IntentEnvelopeCodec.source(SourceIntentKind.SOURCE_INTENT_KIND_CATALOG_VALUE, canonicalOriginalBody);
+        }
+
+        @Override public ByteString operationId() { return MetaWireCodec.snapshot(operationId); }
+        @Override public ByteString canonicalOriginalBody() {
+            return MetaWireCodec.snapshot(canonicalOriginalBody);
+        }
+        @Override public ByteString intentSha256() { return MetaWireCodec.snapshot(intentSha256); }
+    }
 
     /** Exact original foreground statement commitment before subject issuance. */
     public static String statementSha256(DraftIntent intent) {

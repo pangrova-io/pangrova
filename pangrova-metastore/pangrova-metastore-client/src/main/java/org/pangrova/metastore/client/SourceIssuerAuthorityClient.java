@@ -114,12 +114,23 @@ public final class SourceIssuerAuthorityClient {
 
     public record SessionCommitted(UUID session, long revision, Instant expiresAt, List<Property> properties,
             boolean closed, SourceAuthorityMutationReceipt receipt) implements SessionResult {
-        public SessionCommitted { properties = List.copyOf(properties); }
+        public SessionCommitted {
+            properties = List.copyOf(properties);
+            receipt = MetaWireCodec.snapshot(receipt, SourceAuthorityMutationReceipt.parser());
+        }
+
+        @Override public SourceAuthorityMutationReceipt receipt() { return receipt.toBuilder().build(); }
     }
 
     /** Exact historical committed receipt, intentionally not usable for a new subject. */
     public record HistoricalAdmission(FrozenAdmission admission, SourceAuthorityMutationReceipt receipt)
-            implements AdmissionResult {}
+            implements AdmissionResult {
+        public HistoricalAdmission {
+            receipt = MetaWireCodec.snapshot(receipt, SourceAuthorityMutationReceipt.parser());
+        }
+
+        @Override public SourceAuthorityMutationReceipt receipt() { return receipt.toBuilder().build(); }
+    }
 
     /** Exact original response from genuine selected Meta; not a local fabricated timestamp. */
     public static final class VerifiedAdmission implements AdmissionResult {
@@ -140,7 +151,13 @@ public final class SourceIssuerAuthorityClient {
     }
 
     public record SubjectCommitted(String attestationSha256, SourceAuthorityMutationReceipt receipt)
-            implements SubjectResult {}
+            implements SubjectResult {
+        public SubjectCommitted {
+            receipt = MetaWireCodec.snapshot(receipt, SourceAuthorityMutationReceipt.parser());
+        }
+
+        @Override public SourceAuthorityMutationReceipt receipt() { return receipt.toBuilder().build(); }
+    }
 
     /** Execute one exact accepted original SQL session mutation. */
     public SessionResult mutateSession(Issuer issuer, SessionAction action, Instant deadline,
@@ -555,7 +572,7 @@ public final class SourceIssuerAuthorityClient {
     private SourceAuthorityMutationRequest request(EncodedIssuerIntent original) {
         var request = SourceAuthorityChecks.original(route, original.operationId(), original.intentSha256(),
                 original.originalDeadline());
-        var envelope = IntentEnvelopeCodec.source(original.discriminator(), original.canonicalOriginalBody());
+        var envelope = original.envelope();
         switch (original.discriminator()) {
             case SourceIntentKind.SOURCE_INTENT_KIND_SUBJECT_VALUE -> request.setSubject(envelope);
             case SourceIntentKind.SOURCE_INTENT_KIND_SESSION_VALUE -> request.setSession(envelope);

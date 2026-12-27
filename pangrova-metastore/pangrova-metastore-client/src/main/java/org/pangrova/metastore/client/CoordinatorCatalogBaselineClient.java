@@ -10,7 +10,6 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogBaselineComplete;
-import org.pangrova.protocol.meta.v1.CoordinatorCatalogRecord;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipReceipt;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipServiceGrpc;
 import org.pangrova.protocol.meta.v1.ReadCoordinatorCatalogBaselineRequest;
@@ -18,13 +17,8 @@ import org.pangrova.protocol.meta.v1.ReadCoordinatorCatalogBaselineResponse;
 import org.pangrova.protocol.meta.v1.StartWorkerList;
 import org.pangrova.protocol.meta.v1.WorkerReadCut;
 
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 
@@ -34,12 +28,7 @@ import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.require;
 @Internal
 public final class CoordinatorCatalogBaselineClient {
     private static final ByteString CATALOG_SCOPE = ByteString.copyFromUtf8("system/security-source-publication/v1");
-    private static final byte[] ROSTER_DOMAIN =
-            "PANGROVA-META-CURRENT-CATALOG-ROSTER-V1\0".getBytes(StandardCharsets.US_ASCII);
     static final Duration WORKFLOW_CAP = Duration.ofSeconds(60);
-    private static final int MAX_RELATIVE_KEY_BYTES = 4096;
-    private static final int MAX_CELL_BYTES = 64 * 1024 + 24 + 32;
-    private static final int GENERATION_PREFIX_BYTES = 9;
     private static final MethodDescriptor<ReadCoordinatorCatalogBaselineRequest, ReadCoordinatorCatalogBaselineResponse>
             READ = MetaWireCodec.boundedResponse(
                     CoordinatorMembershipServiceGrpc.getReadCoordinatorCatalogBaselineMethod(),
@@ -52,7 +41,7 @@ public final class CoordinatorCatalogBaselineClient {
         this.registry = Objects.requireNonNull(registry);
     }
 
-    /** Physical client caps may not weaken the actual committed source policy. */
+    /** The complete roster cap bounds both storage bytes and retained protobuf record bytes. */
     public record Limits(int maxPageRecords, int maxPageBytes, int maximumRecords, long maximumBytes) {
         public Limits {
             RegistryReplyCodec.requirePageLimits(maxPageRecords, maxPageBytes);
@@ -74,7 +63,8 @@ public final class CoordinatorCatalogBaselineClient {
                 .setExpected(member.getFence()).setAbsoluteDeadline(MetaWireCodec.encodeInstant(absoluteDeadline))
                 .setMaxPageRecords(limits.maxPageRecords()).setMaxResponseBytes(limits.maxPageBytes()).build();
         var request = base.toBuilder().setFresh(StartWorkerList.getDefaultInstance()).build();
-        var roster = new RosterAccumulator(limits);
+        var roster = new VerifiedCoordinatorCatalogBaseline.Roster(
+                limits.maximumRecords(), limits.maximumBytes());
         WorkerReadCut cut = null;
         ByteString previousToken = null;
         while (true) {
@@ -121,9 +111,9 @@ public final class CoordinatorCatalogBaselineClient {
                     case COMPLETE -> {
                         var complete = page.getComplete();
                         requireComplete(complete, cut, member, roster);
-                        deadline.requireLive();
-                        deadline.requireLive();
-                        return new VerifiedCoordinatorCatalogBaseline(cut, roster.records, complete, deadline);
+                        var verified = new VerifiedCoordinatorCatalogBaseline(cut, roster, complete, deadline);
+                        verified.requireLive();
+                        return verified;
                     }
                     default -> throw new IllegalArgumentException("Missing exact catalog baseline completion");
                 }
@@ -157,7 +147,7 @@ public final class CoordinatorCatalogBaselineClient {
     }
 
     private static void requireComplete(CoordinatorCatalogBaselineComplete complete, WorkerReadCut cut,
-            CoordinatorMembershipReceipt member, RosterAccumulator roster) {
+            CoordinatorMembershipReceipt member, VerifiedCoordinatorCatalogBaseline.Roster roster) {
         require(complete.hasBaseline(), "Missing complete catalog baseline");
         RegistryReplyCodec.requireToken(complete.getCompletedSeal());
         var baseline = complete.getBaseline();
@@ -167,58 +157,8 @@ public final class CoordinatorCatalogBaselineClient {
                 && baseline.getActivationVersion() == cut.getActivationVersion()
                 && baseline.getRegistrationRevision() == member.getRegistrationRevision()
                 && CoordinatorMembershipIntentCodec.digestEquals(baseline.getRegistrationSha256(),
-                member.getRegistrationSha256()) && baseline.getCatalogCount() == roster.records.size()
+                member.getRegistrationSha256()) && baseline.getCatalogCount() == roster.size()
                 && CoordinatorMembershipIntentCodec.digestEquals(baseline.getCatalogRosterSha256(), roster.finish()),
                 "Complete catalog roster, registration or fixed cut differs");
-    }
-
-    /** One streaming computation of the original exact server roster digest. */
-    private static final class RosterAccumulator {
-        private final Limits limits;
-        private final ArrayList<CoordinatorCatalogRecord> records = new ArrayList<>();
-        private final HashSet<String> names = new HashSet<>();
-        private final MessageDigest digest = org.pangrova.common.crypto.Sha256Digests.sha256();
-        private ByteString previous;
-        private long bytes;
-
-        RosterAccumulator(Limits limits) {
-            this.limits = limits;
-            digest.update(ROSTER_DOMAIN);
-        }
-
-        void add(CoordinatorCatalogRecord record, WorkerReadCut cut) {
-            var cell = record.getCanonicalCatalogCell();
-            require(!record.getCatalogName().isBlank() && !record.getCatalogIncarnation().isBlank()
-                    && record.hasDescriptorRevision() && record.getDescriptorRevision() > 0
-                    && !cell.isEmpty() && cell.size() <= MAX_CELL_BYTES,
-                    "Missing original exact current catalog cell");
-            CoordinatorMembershipIntentCodec.nonzeroDigest(record.getDescriptorSha256());
-            var verified = CatalogCellVerifier.verify(record);
-            require(Long.compareUnsigned(verified.recordRevision(), cut.getApplied().getIndex()) <= 0,
-                    "Catalog cell revision exceeds selected applied log");
-            ByteString relative = verified.relativeCurrentKey();
-            require(!relative.isEmpty() && relative.size() <= MAX_RELATIVE_KEY_BYTES
-                    && names.add(record.getCatalogName())
-                    && (previous == null || ByteString.unsignedLexicographicalComparator()
-                            .compare(previous, relative) < 0),
-                    "Duplicate or unordered exact current catalog cell");
-            bytes = Math.addExact(bytes, (long) GENERATION_PREFIX_BYTES + relative.size() + cell.size());
-            require(records.size() < limits.maximumRecords() && bytes <= limits.maximumBytes(),
-                    "Complete catalog roster exceeds local bounds");
-            frame(relative);
-            frame(cell);
-            previous = relative;
-            records.add(record);
-        }
-
-        private void frame(ByteString value) {
-            digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(value.size()).array());
-            for (var buffer : value.asReadOnlyByteBufferList()) digest.update(buffer);
-        }
-
-        ByteString finish() {
-            digest.update(ByteBuffer.allocate(Long.BYTES).putLong(records.size()).array());
-            return ByteString.copyFrom(digest.digest());
-        }
     }
 }

@@ -7,6 +7,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.EncodedIntent;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.SourceIntentKind;
 
@@ -60,12 +61,17 @@ public final class ManagedFormatIntentCodec {
                     || nativeCatalogNamespaceId.isEmpty() || nativeCatalogNamespaceId.size() > MAX_NAMESPACE_BYTES) {
                 throw invalid();
             }
+            nativeCatalogNamespaceId = MetaWireCodec.snapshot(nativeCatalogNamespaceId);
             digestBytes(storageNamespaceSha256);
             for (String part : List.of(tenant, catalog, schema, table)) {
                 if (part.equals("*")) {
                     throw invalid();
                 }
             }
+        }
+
+        @Override public ByteString nativeCatalogNamespaceId() {
+            return MetaWireCodec.snapshot(nativeCatalogNamespaceId);
         }
     }
 
@@ -132,6 +138,11 @@ public final class ManagedFormatIntentCodec {
             if (originalCompactProof.size() != NAME_PROOF_BYTES) {
                 throw invalid();
             }
+            originalCompactProof = MetaWireCodec.snapshot(originalCompactProof);
+        }
+
+        @Override public ByteString originalCompactProof() {
+            return MetaWireCodec.snapshot(originalCompactProof);
         }
     }
 
@@ -157,15 +168,24 @@ public final class ManagedFormatIntentCodec {
         String claimSha256();
     }
 
-    public record ProviderAdmit(RaftLogId originalCut, Actor provider, String claimSha256) implements Effect {}
+    public record ProviderAdmit(RaftLogId originalCut, Actor provider, String claimSha256) implements Effect {
+        public ProviderAdmit {
+            originalCut = MetaWireCodec.snapshot(originalCut, RaftLogId.parser());
+        }
+
+        @Override public RaftLogId originalCut() { return originalCut.toBuilder().build(); }
+    }
 
     /** A typed original native slot may be empty; generic immutable root/manifest guards are unchanged. */
     public record Acknowledge(RaftLogId originalCut, Actor provider, String claimSha256,
             ExactObjectRevision original, String contentSha256) implements Effect {
         public Acknowledge {
+            originalCut = MetaWireCodec.snapshot(originalCut, RaftLogId.parser());
             Objects.requireNonNull(original);
             digestBytes(contentSha256);
         }
+
+        @Override public RaftLogId originalCut() { return originalCut.toBuilder().build(); }
     }
 
     public record SlotEffect(Address address, String expectedJournalSha256, String expectedSlotSha256,
@@ -186,12 +206,21 @@ public final class ManagedFormatIntentCodec {
             Objects.requireNonNull(canonicalOriginalWire);
             Objects.requireNonNull(original);
             if (canonicalOriginalWire.size() > MAX_NATIVE_ORIGIN
-                    || original.revision().sizeBytes() != canonicalOriginalWire.size()
-                    || !original.contentSha256().equals(HexFormat.of().formatHex(
-                            Sha256Digests.sha256().digest(canonicalOriginalWire.toByteArray())))) {
+                    || original.revision().sizeBytes() != canonicalOriginalWire.size()) {
+                throw invalid();
+            }
+            canonicalOriginalWire = MetaWireCodec.snapshot(canonicalOriginalWire);
+            var digest = Sha256Digests.sha256();
+            digest.update(canonicalOriginalWire.asReadOnlyByteBuffer());
+            if (!original.contentSha256().equals(HexFormat.of().formatHex(digest.digest()))) {
                 throw invalid();
             }
         }
+
+        @Override public ByteString canonicalOriginalWire() {
+            return MetaWireCodec.snapshot(canonicalOriginalWire);
+        }
+
         private byte[] signedBody(byte[] prefix, int maximum) {
             original.requireLimit(maximum);
             byte[] raw = canonicalOriginalWire.toByteArray();
@@ -278,7 +307,7 @@ public final class ManagedFormatIntentCodec {
         uuid(out, identity.tableUuid());
         text(out, identity.tableRoot(), MAX_TEXT);
         out.write(digestBytes(identity.storageNamespaceSha256()));
-        frame(out, identity.nativeCatalogNamespaceId().toByteArray());
+        frame(out, identity.nativeCatalogNamespaceId.toByteArray());
         var namespace = write.proofNamespace();
         text(out, namespace.rootUri(), MAX_TEXT);
         out.write(digestBytes(namespace.providerScopeSha256()));
@@ -309,7 +338,7 @@ public final class ManagedFormatIntentCodec {
         uuid(out, address.reservation());
         if (address instanceof OriginalName name) {
             out.write(digestBytes(name.nameClaimSha256()));
-            name.originalCompactProof().writeTo(out);
+            name.originalCompactProof.writeTo(out);
         } else if (address instanceof GlobalNamePage page) {
             out.write(digestBytes(page.expectedGlobalCustodySha256()));
         }

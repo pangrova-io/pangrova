@@ -12,6 +12,7 @@ import org.pangrova.protocol.v2.LanceBlobCandidateSelection;
 import org.pangrova.protocol.v2.LanceBlobStageControlResult;
 import org.pangrova.protocol.v2.LanceBlobStageInventory;
 import org.pangrova.protocol.v2.LanceBlobStageMemberResult;
+import org.pangrova.protocol.meta.v1.IntentEnvelope;
 import org.pangrova.protocol.meta.v1.SourceIntentKind;
 
 import java.io.DataOutputStream;
@@ -165,6 +166,12 @@ public final class SourcePublicationIntentCodec {
     }
 
     public record Initial(LanceBlobStageInventory original) implements StageAction {
+        public Initial {
+            original = MetaWireCodec.snapshot(original, LanceBlobStageInventory.parser());
+        }
+
+        @Override public LanceBlobStageInventory original() { return original.toBuilder().build(); }
+
         @Override public int tag() { return 2; }
     }
 
@@ -176,30 +183,66 @@ public final class SourcePublicationIntentCodec {
 
     public record Ack(int memberOrdinal, String originalStartSha256,
             LanceBlobStageMemberResult original) implements StageAction {
+        public Ack {
+            original = MetaWireCodec.snapshot(original, LanceBlobStageMemberResult.parser());
+        }
+
+        @Override public LanceBlobStageMemberResult original() { return original.toBuilder().build(); }
+
         @Override public int tag() { return 4; }
         @Override public OptionalInt ordinal() { return OptionalInt.of(memberOrdinal); }
     }
 
     public record Verify(int memberOrdinal, String originalStartSha256,
             LanceBlobStageMemberResult original) implements StageAction {
+        public Verify {
+            original = MetaWireCodec.snapshot(original, LanceBlobStageMemberResult.parser());
+        }
+
+        @Override public LanceBlobStageMemberResult original() { return original.toBuilder().build(); }
+
         @Override public int tag() { return 5; }
         @Override public OptionalInt ordinal() { return OptionalInt.of(memberOrdinal); }
     }
 
     public record Finalize(LanceBlobStageInventory original) implements StageAction {
+        public Finalize {
+            original = MetaWireCodec.snapshot(original, LanceBlobStageInventory.parser());
+        }
+
+        @Override public LanceBlobStageInventory original() { return original.toBuilder().build(); }
+
         @Override public int tag() { return 6; }
     }
 
     public record Retire(LanceBlobStageControlResult original) implements StageAction {
+        public Retire {
+            original = MetaWireCodec.snapshot(original, LanceBlobStageControlResult.parser());
+        }
+
+        @Override public LanceBlobStageControlResult original() { return original.toBuilder().build(); }
+
         @Override public int tag() { return 7; }
     }
 
     public record IssueObserver(ObserverIssue proof, LanceBlobCandidateSelection original) implements StageAction {
+        public IssueObserver {
+            original = MetaWireCodec.snapshot(original, LanceBlobCandidateSelection.parser());
+        }
+
+        @Override public LanceBlobCandidateSelection original() { return original.toBuilder().build(); }
+
         @Override public int tag() { return 8; }
         @Override public boolean mayEnterIo() { return true; }
     }
 
     public record ObserveCandidate(LanceBlobCandidateObserveResult original) implements StageAction {
+        public ObserveCandidate {
+            original = MetaWireCodec.snapshot(original, LanceBlobCandidateObserveResult.parser());
+        }
+
+        @Override public LanceBlobCandidateObserveResult original() { return original.toBuilder().build(); }
+
         @Override public int tag() { return 9; }
     }
 
@@ -221,7 +264,21 @@ public final class SourcePublicationIntentCodec {
     }
 
     public record EncodedIntent(int discriminator, ByteString operationId, ByteString canonicalOriginalBody,
-            ByteString intentSha256, Instant originalDeadline) {}
+            ByteString intentSha256, Instant originalDeadline) {
+        public EncodedIntent {
+            operationId = MetaWireCodec.snapshot(operationId);
+            canonicalOriginalBody = MetaWireCodec.snapshot(canonicalOriginalBody);
+            intentSha256 = MetaWireCodec.snapshot(intentSha256);
+        }
+
+        IntentEnvelope envelope() {
+            return IntentEnvelopeCodec.source(discriminator, canonicalOriginalBody);
+        }
+
+        @Override public ByteString operationId() { return MetaWireCodec.snapshot(operationId); }
+        @Override public ByteString canonicalOriginalBody() { return MetaWireCodec.snapshot(canonicalOriginalBody); }
+        @Override public ByteString intentSha256() { return MetaWireCodec.snapshot(intentSha256); }
+    }
 
     /** Command28 derives its operation ID from the same original elected write, never a new random request. */
     public static EncodedIntent prepare(Write write, Preparation action, Instant deadline) {

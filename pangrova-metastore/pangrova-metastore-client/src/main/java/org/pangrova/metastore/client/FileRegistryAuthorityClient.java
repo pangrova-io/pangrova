@@ -162,7 +162,7 @@ public final class FileRegistryAuthorityClient {
         var encoded = SourceFileRegistryIntentCodec.fileSpace(actor, action, operationId, deadline);
         var request = SourceAuthorityChecks.original(route, encoded.operationId(), encoded.intentSha256(),
                 encoded.originalDeadline())
-                .setFileSpace(IntentEnvelopeCodec.source(encoded))
+                .setFileSpace(encoded.envelope())
                 .build();
         return mutate(request, workflow, receipt -> {
             if (!receipt.hasFileSpace()) throw invalid("Wrong original file space outcome");
@@ -199,7 +199,7 @@ public final class FileRegistryAuthorityClient {
         var encoded = SourceFileRegistryIntentCodec.storageProfile(actor, action, operationId, deadline);
         var request = SourceAuthorityChecks.original(route, encoded.operationId(), encoded.intentSha256(),
                 encoded.originalDeadline())
-                .setStorageProfile(IntentEnvelopeCodec.source(encoded))
+                .setStorageProfile(encoded.envelope())
                 .build();
         return mutate(request, workflow, receipt -> {
             if (!receipt.hasStorageProfile()) throw invalid("Wrong original storage profile outcome");

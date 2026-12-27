@@ -3,6 +3,7 @@ package org.pangrova.metastore.client;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.meta.v1.IntentEnvelope;
 import org.pangrova.protocol.meta.v1.SourceIntentKind;
 
 import java.io.DataOutputStream;
@@ -14,6 +15,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 
 import static org.pangrova.metastore.client.SourceCatalogIntentCodec.ascii;
 import static org.pangrova.metastore.client.SourceCatalogIntentCodec.digestBytes;
@@ -160,7 +162,21 @@ public final class SourceIssuerIntentCodec {
     }
 
     public record EncodedIssuerIntent(int discriminator, ByteString operationId, ByteString canonicalOriginalBody,
-            ByteString intentSha256, Instant originalDeadline) {}
+            ByteString intentSha256, Instant originalDeadline) {
+        public EncodedIssuerIntent {
+            operationId = MetaWireCodec.snapshot(operationId);
+            canonicalOriginalBody = MetaWireCodec.snapshot(canonicalOriginalBody);
+            intentSha256 = MetaWireCodec.snapshot(intentSha256);
+        }
+
+        IntentEnvelope envelope() {
+            return IntentEnvelopeCodec.source(discriminator, canonicalOriginalBody);
+        }
+
+        @Override public ByteString operationId() { return MetaWireCodec.snapshot(operationId); }
+        @Override public ByteString canonicalOriginalBody() { return MetaWireCodec.snapshot(canonicalOriginalBody); }
+        @Override public ByteString intentSha256() { return MetaWireCodec.snapshot(intentSha256); }
+    }
 
     static void requireOpenRequest(String key, long lifetime, List<Property> properties) {
         digestBytes(key);

@@ -119,7 +119,13 @@ public final class QueryJournalAuthorityClient {
     public sealed interface AcceptedFrameRead permits VerifiedAcceptedFrame, Unavailable {}
 
     /** A durable original receipt never authorizes a new physical operation. */
-    public record Committed(QueryJournalMutationReceipt receipt) implements MutationResult, ResolutionResult {}
+    public record Committed(QueryJournalMutationReceipt receipt) implements MutationResult, ResolutionResult {
+        public Committed {
+            receipt = MetaWireCodec.snapshot(receipt, QueryJournalMutationReceipt.parser());
+        }
+
+        @Override public QueryJournalMutationReceipt receipt() { return receipt.toBuilder().build(); }
+    }
 
     /** A private one-use token exists only for the first committed START. */
     public static final class Entered implements MutationResult {
@@ -139,7 +145,7 @@ public final class QueryJournalAuthorityClient {
             this.workflow = workflow;
         }
 
-        public QueryJournalMutationReceipt receipt() { return receipt; }
+        public QueryJournalMutationReceipt receipt() { return receipt.toBuilder().build(); }
 
         /** Consume the exact selected original START once. */
         public String claimStart(Selector selector, SourceAuthorityActorClient.VerifiedCurrentActor currentActor,
@@ -275,7 +281,7 @@ public final class QueryJournalAuthorityClient {
             this.expiry = expiry;
         }
 
-        public QueryJournalTransferObservation observation() { return observation; }
+        public QueryJournalTransferObservation observation() { return observation.toBuilder().build(); }
         public ObjectTarget exactTarget() { return target; }
         public Optional<ObjectRef> acknowledged() { return Optional.ofNullable(original); }
 
@@ -557,7 +563,7 @@ public final class QueryJournalAuthorityClient {
         }
 
         public QueryJournalAcceptedRecordCodec.AcceptedRecord record() { return original.record(); }
-        public QueryJournalAcceptedFrameObservation observation() { return observation; }
+        public QueryJournalAcceptedFrameObservation observation() { return observation.toBuilder().build(); }
 
         /** Exact shorter of both selected proof budgets and the original workflow for provider I/O. */
         public long remainingNanos(MetaCallDeadline sameWorkflow) {
@@ -672,7 +678,7 @@ public final class QueryJournalAuthorityClient {
 
     private QueryJournalMutationRequest request(EncodedJournalIntent original) {
         var action = QueryJournalAction.forNumber(original.action());
-        var envelope = IntentEnvelopeCodec.journal(action, original.canonicalOriginalBody());
+        var envelope = original.envelope();
         var request = QueryJournalMutationRequest.newBuilder().setRoute(route).setOperationId(original.operationId())
                 .setIntentSha256(original.intentSha256())
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(original.originalDeadline()));

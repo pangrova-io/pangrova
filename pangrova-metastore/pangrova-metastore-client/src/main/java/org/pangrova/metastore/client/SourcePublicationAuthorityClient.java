@@ -154,7 +154,7 @@ public final class SourcePublicationAuthorityClient {
     public OriginalCall originalPreparation(
             Write original, Preparation action, Instant absoluteDeadline) {
         var encoded = SourcePublicationIntentCodec.prepare(original, action, absoluteDeadline);
-        var request = request(encoded).setPrepare(IntentEnvelopeCodec.source(encoded)).build();
+        var request = request(encoded).setPrepare(encoded.envelope()).build();
         return new OriginalCall(
                 this, encoded, request, original, action, null, null, null, null, null);
     }
@@ -169,7 +169,7 @@ public final class SourcePublicationAuthorityClient {
         SourceCatalogIntentCodec.digestBytes(exactManifestSha256);
         var encoded =
                 SourcePublicationIntentCodec.accept(original, action, operation, absoluteDeadline);
-        var request = request(encoded).setAccept(IntentEnvelopeCodec.source(encoded)).build();
+        var request = request(encoded).setAccept(encoded.envelope()).build();
         return new OriginalCall(
                 this,
                 encoded,
@@ -197,7 +197,7 @@ public final class SourcePublicationAuthorityClient {
                         action,
                         operation,
                         absoluteDeadline);
-        var request = request(encoded).setStage(IntentEnvelopeCodec.source(encoded)).build();
+        var request = request(encoded).setStage(encoded.envelope()).build();
         return new OriginalCall(
                 this, encoded, request, original, null, null, null, action, null, null);
     }
@@ -230,7 +230,7 @@ public final class SourcePublicationAuthorityClient {
     }
 
     private OriginalCall taskCall(EncodedIntent encoded, TaskReceipt task) {
-        var request = request(encoded).setTask(IntentEnvelopeCodec.source(encoded)).build();
+        var request = request(encoded).setTask(encoded.envelope()).build();
         return new OriginalCall(this, encoded, request, null, null, null, null, null, task, null);
     }
 
@@ -244,7 +244,7 @@ public final class SourcePublicationAuthorityClient {
             ByteString operation,
             Instant absoluteDeadline) {
         var encoded = ManagedFormatIntentCodec.original(write, action, operation, absoluteDeadline);
-        var request = request(encoded).setManagedFormat(IntentEnvelopeCodec.source(encoded)).build();
+        var request = request(encoded).setManagedFormat(encoded.envelope()).build();
         return new OriginalCall(
                 this,
                 encoded,
@@ -268,7 +268,7 @@ public final class SourcePublicationAuthorityClient {
             Instant absoluteDeadline) {
         Objects.requireNonNull(intent, "managed Iceberg intent");
         var encoded = ManagedIcebergCatalogIntentCodec.original(intent, operation, absoluteDeadline);
-        var request = request(encoded).setManagedIceberg(IntentEnvelopeCodec.source(encoded)).build();
+        var request = request(encoded).setManagedIceberg(encoded.envelope()).build();
         return new OriginalCall(
                 this, encoded, request, null, null, null, null, null, null, null, intent);
     }
@@ -282,7 +282,7 @@ public final class SourcePublicationAuthorityClient {
             ByteString operation,
             Instant absoluteDeadline) {
         var encoded = ManagedFormatIntentCodec.originalPolicy(policy, operation, absoluteDeadline);
-        var request = request(encoded).setQualify(IntentEnvelopeCodec.source(encoded)).build();
+        var request = request(encoded).setQualify(encoded.envelope()).build();
         return new OriginalCall(
                 this,
                 encoded,
@@ -381,8 +381,10 @@ public final class SourcePublicationAuthorityClient {
 
     public record TaskRegistered(SourceAuthorityMutationReceipt receipt) implements TaskRegistration {
         public TaskRegistered {
-            Objects.requireNonNull(receipt, "receipt");
+            receipt = MetaWireCodec.snapshot(receipt, SourceAuthorityMutationReceipt.parser());
         }
+
+        @Override public SourceAuthorityMutationReceipt receipt() { return receipt.toBuilder().build(); }
     }
 
     /**
@@ -484,10 +486,22 @@ public final class SourcePublicationAuthorityClient {
 
     public sealed interface Resolution permits Known, Missing, Unavailable {}
 
-    public record Known(SourceAuthorityMutationReceipt receipt) implements Mutation, Resolution {}
+    public record Known(SourceAuthorityMutationReceipt receipt) implements Mutation, Resolution {
+        public Known {
+            receipt = MetaWireCodec.snapshot(receipt, SourceAuthorityMutationReceipt.parser());
+        }
+
+        @Override public SourceAuthorityMutationReceipt receipt() { return receipt.toBuilder().build(); }
+    }
 
     /** An absence observation is not an admission to replay uncertain I/O. */
-    public record Missing(SourceAuthorityMissing observation) implements Resolution {}
+    public record Missing(SourceAuthorityMissing observation) implements Resolution {
+        public Missing {
+            observation = MetaWireCodec.snapshot(observation, SourceAuthorityMissing.parser());
+        }
+
+        @Override public SourceAuthorityMissing observation() { return observation.toBuilder().build(); }
+    }
 
     public record Unavailable(SourceAuthorityUnavailable.Reason reason)
             implements Mutation, Resolution, TaskRegistration {}
@@ -522,7 +536,7 @@ public final class SourcePublicationAuthorityClient {
                 throw invalid("Source stage entry already claimed");
             }
             workflow.requireLive();
-            return receipt;
+            return receipt.toBuilder().build();
         }
     }
 

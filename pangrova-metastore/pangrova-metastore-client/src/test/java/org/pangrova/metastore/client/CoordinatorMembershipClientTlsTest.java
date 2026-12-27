@@ -1,6 +1,7 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
+import com.google.protobuf.UnknownFieldSet;
 import io.grpc.Context;
 import io.grpc.Contexts;
 import io.grpc.Grpc;
@@ -32,6 +33,7 @@ import org.pangrova.protocol.meta.v1.CoordinatorCatalogInvalidationPage;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogBaselinePage;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogBaselineComplete;
 import org.pangrova.protocol.meta.v1.CoordinatorCatalogBaseline;
+import org.pangrova.protocol.meta.v1.CoordinatorCatalogRecord;
 import org.pangrova.protocol.meta.v1.CoordinatorMemberLifecycle;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipMissing;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipMutationRequest;
@@ -855,6 +857,27 @@ final class CoordinatorMembershipClientTlsTest {
         }
     }
 
+    @Test
+    void catalogPagesRetainExtensionsOnlyWithinTheCompleteByteLimit() throws Exception {
+        try (var fixture = new Fixture()) {
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            session.register(Optional.empty(), deadline());
+            var extension = UnknownFieldSet.Field.newBuilder()
+                    .addLengthDelimited(ByteString.copyFrom(new byte[4096])).build();
+            var fields = UnknownFieldSet.newBuilder().addField(500, extension).build();
+            var first = CatalogCellVerifierTest.managedGolden().toBuilder().setUnknownFields(fields).build();
+            var last = CatalogCellVerifierTest.golden().toBuilder().setUnknownFields(fields).build();
+            fixture.service.catalogs = java.util.List.of(first, last);
+            int bytes = first.getSerializedSize() + last.getSerializedSize();
+            var tooSmall = new CoordinatorCatalogBaselineClient.Limits(1, 8192, 2, bytes - 1);
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> session.readCatalogBaseline(tooSmall, deadline())).getStatus().getCode());
+            assertFalse(session.readyLeaseLive());
+            var exact = new CoordinatorCatalogBaselineClient.Limits(1, 8192, 2, bytes);
+            assertEquals(fixture.service.catalogs, session.readCatalogBaseline(exact, deadline()).records());
+        }
+    }
+
     private static Instant deadline() { return Instant.now().plusSeconds(9); }
     private static AnchorInstant at(Instant value) {
         return AnchorInstant.newBuilder().setEpochSecond(value.getEpochSecond()).setNano(value.getNano()).build();
@@ -1066,6 +1089,9 @@ final class CoordinatorMembershipClientTlsTest {
             out.onCompleted();
         }
 
+        private volatile java.util.List<CoordinatorCatalogRecord> catalogs = java.util.List.of();
+        private WorkerReadCut firstPageCut;
+
         @Override public void readCoordinatorCatalogBaseline(ReadCoordinatorCatalogBaselineRequest request,
                 StreamObserver<ReadCoordinatorCatalogBaselineResponse> out) {
             requireLeaf();
@@ -1077,10 +1103,24 @@ final class CoordinatorMembershipClientTlsTest {
                     .setRegistrationRevision(current.getRegistrationRevision())
                     .setRegistrationSha256(current.getRegistrationSha256()).setCatalogCount(0)
                     .setCatalogRosterSha256(emptyDigest("PANGROVA-META-CURRENT-CATALOG-ROSTER-V1\0", 8));
-            out.onNext(ReadCoordinatorCatalogBaselineResponse.newBuilder().setPage(
-                    CoordinatorCatalogBaselinePage.newBuilder().setCut(cut).setComplete(
-                            CoordinatorCatalogBaselineComplete.newBuilder().setBaseline(baseline)
-                                    .setCompletedSeal(ByteString.copyFrom(new byte[65])))).build());
+            var page = CoordinatorCatalogBaselinePage.newBuilder().setCut(cut);
+            if (!catalogs.isEmpty() && request.hasFresh()) {
+                firstPageCut = cut;
+                page.addCatalogs(catalogs.get(0)).setNextPageToken(ByteString.copyFromUtf8("second"));
+                out.onNext(ReadCoordinatorCatalogBaselineResponse.newBuilder().setPage(page).build());
+                out.onCompleted();
+                return;
+            }
+            if (!catalogs.isEmpty()) {
+                assertEquals(ByteString.copyFromUtf8("second"), request.getPageToken());
+                page.setCut(firstPageCut).addCatalogs(catalogs.get(1));
+                // Independent length-framed digest of the two original Rust descriptor cells.
+                baseline.setCatalogCount(2).setCatalogRosterSha256(ByteString.copyFrom(java.util.HexFormat.of()
+                        .parseHex("fb13aa528ed2b1de0a083bbc2cbeefb80c05f756331a45918b152dc00ab49d45")));
+            }
+            page.setComplete(CoordinatorCatalogBaselineComplete.newBuilder().setBaseline(baseline)
+                    .setCompletedSeal(ByteString.copyFrom(new byte[65])));
+            out.onNext(ReadCoordinatorCatalogBaselineResponse.newBuilder().setPage(page).build());
             out.onCompleted();
         }
 

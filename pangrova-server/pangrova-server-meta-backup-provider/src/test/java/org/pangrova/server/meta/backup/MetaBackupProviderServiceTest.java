@@ -74,10 +74,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -224,7 +227,8 @@ class MetaBackupProviderServiceTest {
                                 provider.privateKey().toFile()).trustManager(ca.root().toFile())
                                 .clientAuth(ClientAuth.REQUIRE).build())
                         .maxInboundMessageSize(MetaBackupProviderService.MAX_INBOUND_BYTES)
-                        .addService(ServerInterceptors.intercept(service.bind(), new MetaBackupPeer())).build().start();
+                        .addService(ServerInterceptors.intercept(service.bind(), new MetaBackupPeer(),
+                                rootFixture.cancellations, rootFixture.output)).build().start();
                 var channel = NettyChannelBuilder.forAddress("localhost", listener.getPort()).disableRetry()
                         .sslContext(GrpcSslContexts.forClient().trustManager(ca.root().toFile())
                                 .keyManager(caller.certificateChain().toFile(), caller.privateKey().toFile()).build())
@@ -236,6 +240,8 @@ class MetaBackupProviderServiceTest {
                 try {
                     var blocking = MetaBackupProviderServiceGrpc.newBlockingStub(channel);
                     var recovery = MetaBackupProviderServiceGrpc.newBlockingStub(recoveryChannel);
+                    verifyCancelledPutPreview(channel, rootFixture, storage, start(location, callerLeaf, 9001),
+                            dir.resolve("stage"));
                     var start = start(location, callerLeaf, 1);
                     rootFixture.wrongProcess = true;
                     assertThrows(RuntimeException.class, () -> blocking.preflightBackupTarget(
@@ -538,6 +544,125 @@ class MetaBackupProviderServiceTest {
         assertEquals(beforeRoot, root.capturedCalls);
     }
 
+    // Observe the actual server-side callback, not just the local client cancel.
+    private static final class CancellationProbe implements io.grpc.ServerInterceptor {
+        private final AtomicReference<CountDownLatch> next = new AtomicReference<>();
+
+        CountDownLatch observeNextCall() {
+            var cancelled = new CountDownLatch(1);
+            assertTrue(next.compareAndSet(null, cancelled));
+            return cancelled;
+        }
+
+        @Override
+        public <I, O> io.grpc.ServerCall.Listener<I> interceptCall(io.grpc.ServerCall<I, O> call,
+                io.grpc.Metadata metadata, io.grpc.ServerCallHandler<I, O> handler) {
+            var cancelled = next.getAndSet(null);
+            var listener = handler.startCall(call, metadata);
+            if (cancelled == null) return listener;
+            return new io.grpc.ForwardingServerCallListener.SimpleForwardingServerCallListener<>(listener) {
+                @Override public void onCancel() {
+                    super.onCancel();
+                    cancelled.countDown();
+                }
+            };
+        }
+    }
+
+    /** A one-call observation at the real server transport, after the SDK and root authority checks. */
+    private static final class CapturedOutputProbe implements io.grpc.ServerInterceptor {
+        private final AtomicReference<CompletableFuture<Boolean>> overlap = new AtomicReference<>();
+        private final AtomicReference<CompletableFuture<Void>> rejection = new AtomicReference<>();
+
+        CompletableFuture<Boolean> holdNextFrame() {
+            var observed = new CompletableFuture<Boolean>();
+            assertTrue(overlap.compareAndSet(null, observed));
+            return observed;
+        }
+
+        CompletableFuture<Void> rejectNextClose() {
+            var propagated = new CompletableFuture<Void>();
+            assertTrue(rejection.compareAndSet(null, propagated));
+            return propagated;
+        }
+
+        @Override
+        public <I, O> io.grpc.ServerCall.Listener<I> interceptCall(io.grpc.ServerCall<I, O> call,
+                io.grpc.Metadata metadata, io.grpc.ServerCallHandler<I, O> handler) {
+            var observed = overlap.getAndSet(null);
+            var propagated = rejection.getAndSet(null);
+            if (observed == null && propagated == null) return handler.startCall(call, metadata);
+            var closed = new CountDownLatch(1);
+            var refused = new IllegalStateException("fixture transport rejected close");
+            var output = new io.grpc.ForwardingServerCall.SimpleForwardingServerCall<I, O>(call) {
+                @Override public void sendMessage(O frame) {
+                    super.sendMessage(frame);
+                    if (observed == null) return;
+                    try {
+                        // Hold the actual send across the shorter authenticated deadline.
+                        observed.complete(closed.await(4, TimeUnit.SECONDS));
+                    } catch (InterruptedException failure) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(failure);
+                    }
+                }
+
+                @Override public void close(Status status, io.grpc.Metadata trailers) {
+                    closed.countDown();
+                    super.close(status, trailers);
+                    if (propagated != null) throw refused;
+                }
+            };
+            var listener = handler.startCall(output, metadata);
+            return new io.grpc.ForwardingServerCallListener.SimpleForwardingServerCallListener<>(listener) {
+                @Override public void onHalfClose() {
+                    try {
+                        super.onHalfClose();
+                    } catch (IllegalStateException failure) {
+                        if (propagated == null || failure != refused) throw failure;
+                        propagated.complete(null);
+                    }
+                }
+            };
+        }
+    }
+
+    private static void verifyCancelledPutPreview(io.grpc.Channel channel, RootFixture root, StorageFixture storage,
+            MetaBackupStartedClaim started, Path spool) throws Exception {
+        int before = storage.requestCount();
+        var cancelled = root.cancellations.observeNextCall();
+        var call = io.grpc.stub.ClientCalls.blockingClientStreamingCall(channel,
+                MetaBackupProviderServiceGrpc.getPutReservedBackupMethod(),
+                io.grpc.CallOptions.DEFAULT.withDeadlineAfter(15, TimeUnit.SECONDS));
+        var release = new CountDownLatch(1);
+        try {
+            assertTrue(call.write(MetaBackupPutFrame.newBuilder()
+                    .setHeader(MetaBackupPutHeader.newBuilder().setStarted(started)).build()));
+            // Staging proves the initial START preview finished. Only block the worker's fresh preview.
+            awaitSpools(spool, 1);
+            var blocked = new CountDownLatch(1);
+            root.putRelease = release;
+            root.putBlocked = blocked;
+            assertTrue(call.write(MetaBackupPutFrame.newBuilder()
+                    .setChunk(MetaBackupDataChunk.newBuilder().setOffset(0).setData(ByteString.copyFrom(DATA))).build()));
+            call.halfClose();
+            assertTrue(blocked.await(5, TimeUnit.SECONDS));
+            call.cancel("cancel during final root preview", null);
+            assertTrue(cancelled.await(5, TimeUnit.SECONDS));
+            awaitSpools(spool, 1);
+            assertEquals(before, storage.requestCount());
+        } finally {
+            release.countDown();
+            call.cancel("fixture done", null);
+            root.putBlocked = null;
+            root.putRelease = null;
+        }
+        awaitSpools(spool, 0);
+        assertEquals(before, storage.requestCount(), "cancelled PUT entered provider retention preflight");
+        assertTrue(root.admitted.isEmpty());
+        assertEquals(0, storage.objectCount());
+    }
+
     private static void verifySpoolAdmission(MetaBackupProviderServiceGrpc.MetaBackupProviderServiceBlockingStub recovery,
             RootFixture root, StorageFixture storage, MetaBackupReadClaim read, Path spool) throws Exception {
         byte[] witness = new byte[128 * 1024];
@@ -551,6 +676,20 @@ class MetaBackupProviderServiceTest {
         root.expectedWitnessSha = digest(witness);
         int providerBefore = storage.requestCount();
         int rootBefore = root.capturedCalls;
+        // The malformed half-close owns a real spool. Its transport error must escape the session,
+        // with both permits available to the two subsequent partial calls.
+        var propagated = root.output.rejectNextClose();
+        var malformed = openPartial(recovery, claim, witness);
+        try {
+            awaitSpools(spool, 1);
+            malformed.halfClose();
+            assertEquals(Status.Code.INVALID_ARGUMENT,
+                    assertThrows(io.grpc.StatusException.class, malformed::read).getStatus().getCode());
+            propagated.get(5, TimeUnit.SECONDS);
+            awaitSpools(spool, 0);
+        } finally {
+            malformed.cancel("fixture done", null);
+        }
         var first = openPartial(recovery, claim, witness);
         var second = openPartial(recovery, claim, witness);
         try {
@@ -569,6 +708,7 @@ class MetaBackupProviderServiceTest {
         var release = new java.util.concurrent.CountDownLatch(1);
         root.capturedBlocked = blocked;
         root.capturedRelease = release;
+        var cancelled = root.cancellations.observeNextCall();
         var joined = openPartial(recovery, claim, witness);
         try {
             assertTrue(joined.write(org.pangrova.protocol.meta.v1.MetaBackupCapturedReadFrame.newBuilder()
@@ -577,7 +717,17 @@ class MetaBackupProviderServiceTest {
             joined.halfClose();
             assertTrue(blocked.await(5, TimeUnit.SECONDS));
             joined.cancel("fixture cancellation while reverse read in flight", null);
-            awaitSpools(spool, 1); // permit and file remain until actual reverse RPC returns
+            assertTrue(cancelled.await(5, TimeUnit.SECONDS));
+            awaitSpools(spool, 1);
+            var other = openPartial(recovery, claim, witness);
+            try {
+                awaitSpools(spool, 2);
+                assertEquals(Status.Code.RESOURCE_EXHAUSTED, assertThrows(io.grpc.StatusRuntimeException.class,
+                        () -> captured(recovery, claim, witness)).getStatus().getCode());
+            } finally {
+                other.cancel("fixture done", null);
+            }
+            awaitSpools(spool, 1);
             assertEquals(providerBefore, storage.requestCount());
         } finally {
             release.countDown();
@@ -587,6 +737,20 @@ class MetaBackupProviderServiceTest {
         root.capturedBlocked = null;
         root.capturedRelease = null;
         assertEquals(providerBefore, storage.requestCount());
+
+        var fixed = claim.toBuilder().setOffset(0).setLength(0)
+                .setCapturedWitness(claim.getCapturedWitness().toBuilder()
+                        .setUsage(org.pangrova.protocol.meta.v1.MetaBackupCapturedReadUse
+                                .META_BACKUP_CAPTURED_READ_USE_FIXED_RETENTION))
+                .setAbsoluteDeadline(at(Instant.now().plusSeconds(3))).build();
+        root.expectedCaptured = fixed;
+        int calls = root.capturedCalls;
+        var overlap = root.output.holdNextFrame();
+        assertEquals(Status.Code.DEADLINE_EXCEEDED, assertThrows(io.grpc.StatusRuntimeException.class,
+                () -> captured(recovery, fixed, witness)).getStatus().getCode());
+        assertFalse(overlap.get(5, TimeUnit.SECONDS), "Deadline closed the call concurrently with frame delivery");
+        assertEquals(calls + 2, root.capturedCalls);
+        awaitSpools(spool, 0);
     }
 
     private static io.grpc.stub.BlockingClientCall<org.pangrova.protocol.meta.v1.MetaBackupCapturedReadFrame,
@@ -1256,8 +1420,12 @@ class MetaBackupProviderServiceTest {
         volatile long expectedIntentBytes;
         volatile boolean omitIntentEcho;
         volatile ByteString expectedIntentSha = ByteString.EMPTY;
-        volatile java.util.concurrent.CountDownLatch capturedBlocked;
-        volatile java.util.concurrent.CountDownLatch capturedRelease;
+        final CancellationProbe cancellations = new CancellationProbe();
+        final CapturedOutputProbe output = new CapturedOutputProbe();
+        volatile CountDownLatch putBlocked;
+        volatile CountDownLatch putRelease;
+        volatile CountDownLatch capturedBlocked;
+        volatile CountDownLatch capturedRelease;
         final java.util.Map<Long, MetaBackupStartedClaim> exactStarts = new java.util.HashMap<>();
         volatile boolean loseAdmission;
         volatile boolean wrongProcess;
@@ -1287,6 +1455,17 @@ class MetaBackupProviderServiceTest {
             }
             return service.addMethod(COVERAGE_READ, ServerCalls.asyncUnaryCall(this::readCurrentCoverageExtension))
                     .build();
+        }
+
+        private static void holdReverseCall(CountDownLatch entered, CountDownLatch release) {
+            if (entered == null || release == null) return;
+            entered.countDown();
+            try {
+                assertTrue(release.await(10, TimeUnit.SECONDS), "Reverse fixture not released");
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(failure);
+            }
         }
 
         private MetaBackupProviderPreview preview(MetaBackupStartedClaim claim) {
@@ -1329,6 +1508,7 @@ class MetaBackupProviderServiceTest {
                         out.onError(Status.PERMISSION_DENIED.asRuntimeException());
                         return;
                     }
+                    holdReverseCall(putBlocked, putRelease);
                     response.setExpiresAt(request.getPreviewPut().getClaim().getAbsoluteDeadline())
                             .setObservedApplied(log(3)).setPreview(preview(request.getPreviewPut()));
                 }
@@ -1389,17 +1569,7 @@ class MetaBackupProviderServiceTest {
 
                 @Override public void onCompleted() {
                     capturedCalls++;
-                    var block = capturedBlocked;
-                    var release = capturedRelease;
-                    if (block != null && release != null) {
-                        block.countDown();
-                        try {
-                            if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("Reverse fixture not released");
-                        } catch (InterruptedException failure) {
-                            Thread.currentThread().interrupt();
-                            throw new AssertionError(failure);
-                        }
-                    }
+                    holdReverseCall(capturedBlocked, capturedRelease);
                     var request = header.getRequest();
                     if (!actualLeaf.equals(provider) || !request.getOriginalPeerCertificateSha256().equals(successor)
                             || !request.hasRead() || !request.getRead().equals(expectedCaptured)

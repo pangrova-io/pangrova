@@ -20,7 +20,7 @@ public final class ExecutionOwnerOperation {
         this.original = original;
     }
 
-    public ExecutionOwnerMutationRequest original() { return original; }
+    public ExecutionOwnerMutationRequest original() { return original.toBuilder().build(); }
 
     /** One original submission only; transport loss never resends. */
     public synchronized ExecutionOwnerMutationResponse submit() {
@@ -29,7 +29,7 @@ public final class ExecutionOwnerOperation {
         entered = true;
         var result = client.mutate(original);
         settled = result.hasReceipt() || result.hasRejected();
-        if (settled) client.settled(this, original.getExecutionId());
+        if (settled) client.releaseClaim(this, original.getExecutionId());
         return result;
     }
 
@@ -39,7 +39,7 @@ public final class ExecutionOwnerOperation {
         var status = client.resolve(original, deadline);
         if (status.hasReceipt()) {
             settled = true;
-            client.settled(this, original.getExecutionId());
+            client.releaseClaim(this, original.getExecutionId());
         }
         return status;
     }

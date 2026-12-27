@@ -29,7 +29,7 @@ public sealed interface WorkerPrivatePeerVerification
                 deadline.requireLive();
                 RegistryReplyCodec.requireLivePrivatePeer(observation);
                 deadline.requireLive();
-                return observation;
+                return observation.toBuilder().build();
             } catch (IllegalArgumentException | io.grpc.StatusRuntimeException stale) {
                 throw Status.UNAVAILABLE.withDescription("Private Worker identity observation expired")
                         .withCause(stale).asRuntimeException();
@@ -44,6 +44,6 @@ public sealed interface WorkerPrivatePeerVerification
             this.reason = Objects.requireNonNull(reason);
         }
 
-        public WorkerUnavailable reason() { return reason; }
+        public WorkerUnavailable reason() { return reason.toBuilder().build(); }
     }
 }

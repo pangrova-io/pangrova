@@ -60,6 +60,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 /** The dedicated exact provider transfer RPCs; only the original root owns durable admission/receipts. */
 final class MetaBackupProviderService {
@@ -199,19 +200,20 @@ final class MetaBackupProviderService {
     }
 
     private final class PutSession implements StreamObserver<MetaBackupPutFrame> {
+        private record Upload(MetaBackupStartedClaim started, MetaBackupObjectProvider selected, Path file) {}
+
         private final ByteString leaf;
         private final ServerCallStreamObserver<MetaBackupPutAck> out;
-        private final AtomicBoolean cancelled = new AtomicBoolean();
-        private final AtomicBoolean released = new AtomicBoolean();
         private final MessageDigest content = Sha256Digests.sha256();
         private final MetaCallDeadline deadline = MetaCallDeadline.start(Instant.now().plus(cap), cap);
-        private volatile ScheduledFuture<?> timeout;
-        private MetaBackupStartedClaim started;
-        private MetaBackupObjectProvider selectedProvider;
+        private ScheduledFuture<?> timeout;
+        private Upload upload;
         private OutputStream staged;
-        private Path file;
         private long bytes;
-        private boolean submitted;
+        // A root preview or submitted worker keeps the permit until its actual return.
+        private boolean inFlight;
+        private boolean stopped;
+        private boolean released;
 
         PutSession(ByteString leaf, ServerCallStreamObserver<MetaBackupPutAck> out) {
             this.leaf = leaf;
@@ -223,79 +225,107 @@ final class MetaBackupProviderService {
             out.setOnCancelHandler(this::cancel);
         }
 
-        @Override public synchronized void onNext(MetaBackupPutFrame frame) {
-            if (cancelled.get() || submitted) return;
+        @Override public void onNext(MetaBackupPutFrame frame) {
             try {
-                deadline.requireLive();
-                if (started == null) {
+                synchronized (this) {
+                    if (stopped || inFlight) return;
+                    requireLive();
+                    if (upload != null) {
+                        append(frame);
+                        return;
+                    }
                     if (!frame.hasHeader() || !frame.getHeader().hasStarted()) {
                         throw new IllegalArgumentException("Backup PUT must start with the exact original header");
                     }
-                    started = frame.getHeader().getStarted();
-                    requireClaim(started.getClaim(), leaf);
-                    selectedProvider = selectWrite(started.getClaim());
-                    deadline.limit(instant(started.getClaim().getAbsoluteDeadline()));
-                    // A bounded spool is also restricted to a current root-authenticated START.
-                    // Preview is read-only; fresh root admission is still required after whole bytes.
-                    preview();
-                    var scheduled = timeout;
-                    if (scheduled != null) scheduled.cancel(false);
+                    inFlight = true;
+                }
+                openSpool(frame.getHeader().getStarted());
+            } catch (IOException | RuntimeException failure) {
+                fail(failure);
+            }
+        }
+
+        private void openSpool(MetaBackupStartedClaim started) throws IOException {
+            try {
+                requireClaim(started.getClaim(), leaf);
+                var selected = selectWrite(started.getClaim());
+                deadline.limit(instant(started.getClaim().getAbsoluteDeadline()));
+                // Preview is read-only. Neither it nor the SDK runs under the session lock.
+                requireLive();
+                preview(started);
+                synchronized (this) {
+                    requireLive();
+                    timeout.cancel(false);
                     timeout = cancellation.schedule(this::expire, deadline.remainingNanos(), TimeUnit.NANOSECONDS);
-                    file = Files.createTempFile(staging, "meta-backup-", ".spool");
-                    staged = Files.newOutputStream(file);
-                } else {
-                    if (!frame.hasChunk()) throw new IllegalArgumentException("Duplicate backup PUT header");
-                    var chunk = frame.getChunk();
-                    long size = started.getClaim().getTarget().getSizeBytes();
-                    int length = chunk.getData().size();
-                    if (!chunk.hasOffset() || chunk.getOffset() != bytes || length <= 0 || length > DATA_BYTES
-                            || length > size - bytes) {
-                        throw new IllegalArgumentException("Noncontiguous bounded backup PUT chunk");
+                    upload = new Upload(started, selected, Files.createTempFile(staging, "meta-backup-", ".spool"));
+                    staged = Files.newOutputStream(upload.file());
+                }
+            } finally {
+                synchronized (this) {
+                    inFlight = false;
+                    if (stopped) release();
+                }
+            }
+        }
+
+        private synchronized void append(MetaBackupPutFrame frame) throws IOException {
+            if (!frame.hasChunk()) throw new IllegalArgumentException("Duplicate backup PUT header");
+            var chunk = frame.getChunk();
+            long size = upload.started().getClaim().getTarget().getSizeBytes();
+            int length = chunk.getData().size();
+            if (!chunk.hasOffset() || chunk.getOffset() != bytes || length <= 0 || length > DATA_BYTES
+                    || length > size - bytes) {
+                throw new IllegalArgumentException("Noncontiguous bounded backup PUT chunk");
+            }
+            for (var buffer : chunk.getData().asReadOnlyByteBufferList()) content.update(buffer);
+            chunk.getData().writeTo(staged);
+            bytes += length;
+        }
+
+        @Override public void onCompleted() {
+            try {
+                final Upload ready;
+                synchronized (this) {
+                    if (stopped || inFlight) return;
+                    if (upload == null || bytes != upload.started().getClaim().getTarget().getSizeBytes()
+                            || !MessageDigest.isEqual(content.digest(), upload.started().getClaim().getTarget()
+                                    .getContentSha256().toByteArray())) {
+                        throw new IllegalArgumentException("Staged backup length or whole digest mismatch");
                     }
-                    for (var buffer : chunk.getData().asReadOnlyByteBufferList()) content.update(buffer);
-                    chunk.getData().writeTo(staged);
-                    bytes += length;
+                    staged.close();
+                    staged = null;
+                    requireLive();
+                    ready = upload;
+                    inFlight = true;
                 }
+                executor.execute(() -> submit(ready));
             } catch (IOException | RuntimeException failure) {
-                fail(failure);
+                synchronized (this) {
+                    inFlight = false;
+                    fail(failure);
+                }
             }
         }
 
-        @Override public synchronized void onCompleted() {
-            if (cancelled.get() || submitted) return;
+        private void submit(Upload ready) {
             try {
-                if (started == null || bytes != started.getClaim().getTarget().getSizeBytes()
-                        || !MessageDigest.isEqual(content.digest(), started.getClaim().getTarget()
-                                .getContentSha256().toByteArray())) {
-                    throw new IllegalArgumentException("Staged backup length or whole digest mismatch");
-                }
-                staged.close();
-                staged = null;
-                deadline.requireLive();
-                submitted = true;
-                executor.execute(this::submit);
-            } catch (IOException | RuntimeException failure) {
-                submitted = false;
-                fail(failure);
-            }
-        }
-
-        private void submit() {
-            try {
-                if (cancelled.get()) throw Status.CANCELLED.asRuntimeException();
-                var observation = preview();
+                requireLive();
+                var started = ready.started();
+                var observation = preview(started);
+                requireLive();
                 var current = observation.getPreview();
-                var retention = selectedProvider.preflightRetention(target(started.getClaim().getTarget()),
+                var retention = ready.selected().preflightRetention(target(started.getClaim().getTarget()),
                         instant(started.getClaim().getRequiredThrough()),
                         instant(started.getClaim().getAbsoluteDeadline()), deadline);
                 var request = MetaBackupAdmitPutRequest.newBuilder().setStarted(started)
                         .setOriginalPeerCertificateSha256(leaf).setClaimId(current.getClaimId())
                         .setProviderEnrollmentRevision(current.getProviderEnrollmentRevision()).build();
-                if (cancelled.get()) throw Status.CANCELLED.asRuntimeException();
+                requireLive();
                 var admitted = authority.admit(request, observation, providerLeaf, deadline);
-                if (cancelled.get()) throw Status.CANCELLED.asRuntimeException();
-                try (var input = Files.newInputStream(file)) {
-                    var original = selectedProvider.putAdmitted(target(started.getClaim().getTarget()), input,
+                requireLive();
+                try (var input = Files.newInputStream(ready.file())) {
+                    requireLive();
+                    var original = ready.selected().putAdmitted(target(started.getClaim().getTarget()), input,
                             retention, deadline);
                     var version = MetaBackupObjectRevision.newBuilder().setTarget(started.getClaim().getTarget())
                             .setVersionId(original.versionId());
@@ -310,7 +340,7 @@ final class MetaBackupProviderService {
             }
         }
 
-        private org.pangrova.protocol.meta.v1.MetaBackupAuthorityObservation preview() {
+        private org.pangrova.protocol.meta.v1.MetaBackupAuthorityObservation preview(MetaBackupStartedClaim started) {
             var observation = authority.read(MetaBackupAuthorityRequest.newBuilder()
                     .setOriginalPeerCertificateSha256(leaf).setPreviewPut(started).build(), deadline);
             if (!MessageDigest.isEqual(observation.getPreview().getProviderCertificateSha256().toByteArray(),
@@ -320,44 +350,48 @@ final class MetaBackupProviderService {
             return observation;
         }
 
-        private synchronized void publish(MetaBackupPutAck ack) {
+        private synchronized void requireLive() {
+            if (stopped || out.isCancelled()) throw Status.CANCELLED.asRuntimeException();
             deadline.requireLive();
-            if (cancelled.compareAndSet(false, true)) {
-                out.onNext(ack);
-                out.onCompleted();
-            }
         }
 
-        private synchronized void expire() {
-            fail(Status.DEADLINE_EXCEEDED.asRuntimeException());
+        private synchronized void publish(MetaBackupPutAck ack) {
+            requireLive();
+            stopped = true;
+            out.onNext(ack);
+            out.onCompleted();
         }
+
+        private void expire() { fail(Status.DEADLINE_EXCEEDED.asRuntimeException()); }
 
         @Override public void onError(Throwable failure) { cancel(); }
 
         private synchronized void cancel() {
-            cancelled.set(true);
-            if (!submitted) release();
+            stopped = true;
+            if (!inFlight) release();
         }
 
         private synchronized void fail(Throwable failure) {
             try {
-                if (cancelled.compareAndSet(false, true) && !out.isCancelled()) out.onError(error(failure));
+                boolean publish = !stopped && !out.isCancelled();
+                stopped = true;
+                if (publish) out.onError(error(failure));
             } finally {
-                if (!submitted) release();
+                if (!inFlight) release();
             }
         }
 
-        private void release() {
-            if (!released.compareAndSet(false, true)) return;
-            var scheduled = timeout;
-            if (scheduled != null) scheduled.cancel(false);
+        private synchronized void release() {
+            if (released) return;
+            released = true;
+            if (timeout != null) timeout.cancel(false);
             try {
                 if (staged != null) staged.close();
             } catch (IOException failure) {
                 spoolFailed.set(true);
             } finally {
                 try {
-                    if (file != null) Files.deleteIfExists(file);
+                    if (upload != null) Files.deleteIfExists(upload.file());
                 } catch (IOException failure) {
                     // Stop allocating new spool files instead of silently leaking the bounded capacity.
                     spoolFailed.set(true);
@@ -554,7 +588,7 @@ final class MetaBackupProviderService {
             output.onError(error(failure));
             return;
         }
-        run(out, () -> transfer(request, original, null, false, out, gate, deadline,
+        run(out, () -> transfer(request, original, null, false, out::onNext, gate, deadline,
                 () -> authority.read(proof, deadline)));
     }
 
@@ -591,14 +625,14 @@ final class MetaBackupProviderService {
 
     private void transfer(MetaBackupReadClaim request, ExactObjectRevision original,
             BackupProviderRoutes.ReadAccess selected, boolean fixed,
-            ServerCallStreamObserver<MetaBackupReadFrame> out, ReadGate gate, MetaCallDeadline deadline,
+            Consumer<MetaBackupReadFrame> publish, ReadGate gate, MetaCallDeadline deadline,
             Operation requireAuthority) throws IOException {
         gate.requireLive(deadline);
         requireAuthority.run();
         gate.requireLive(deadline);
         MetaBackupObjectProvider.ChunkConsumer chunks = (offset, data, length) -> {
             gate.ready(deadline);
-            out.onNext(MetaBackupReadFrame.newBuilder().setChunk(MetaBackupDataChunk.newBuilder()
+            publish.accept(MetaBackupReadFrame.newBuilder().setChunk(MetaBackupDataChunk.newBuilder()
                     .setOffset(offset).setData(ByteString.copyFrom(data, 0, length))).build());
         };
         var requiredThrough = instant(request.getRequiredThrough());
@@ -611,7 +645,7 @@ final class MetaBackupProviderService {
         gate.requireLive(deadline);
         requireAuthority.run();
         gate.ready(deadline);
-        out.onNext(MetaBackupReadFrame.newBuilder().setEnd(MetaBackupReadEnd.newBuilder()
+        publish.accept(MetaBackupReadFrame.newBuilder().setEnd(MetaBackupReadEnd.newBuilder()
                 .setNextOffset(Math.addExact(request.getOffset(), request.getLength()))
                 .setBytesRead(request.getLength()).setRangeSha256(ByteString.copyFrom(
                         HexFormat.of().parseHex(verified.sha256())))
@@ -656,13 +690,15 @@ final class MetaBackupProviderService {
     }
 
     private final class CapturedReadSession implements StreamObserver<MetaBackupCapturedReadFrame> {
+        private record CapturedTransfer(MetaBackupCapturedReadHeader header, ExactObjectRevision original,
+                BackupProviderRoutes.ReadAccess selected, Path file, Path intentFile) {}
+
         private final ByteString leaf;
         private final ServerCallStreamObserver<MetaBackupReadFrame> out;
         private final ReadGate gate;
         private final MetaCallDeadline deadline = MetaCallDeadline.start(Instant.now().plus(cap), cap);
         private final MessageDigest witness = Sha256Digests.sha256();
         private final MessageDigest intent = Sha256Digests.sha256();
-        private final AtomicBoolean released = new AtomicBoolean();
         private MetaBackupCapturedReadHeader header;
         private ExactObjectRevision original;
         private BackupProviderRoutes.ReadAccess selected;
@@ -674,7 +710,8 @@ final class MetaBackupProviderService {
         private long received;
         private long receivedIntent;
         private boolean stopped;
-        private boolean submitted;
+        private boolean inFlight;
+        private boolean released;
 
         CapturedReadSession(ByteString leaf, ServerCallStreamObserver<MetaBackupReadFrame> out) {
             this.leaf = leaf;
@@ -690,29 +727,49 @@ final class MetaBackupProviderService {
             out.request(1);
         }
 
-        @Override public synchronized void onNext(MetaBackupCapturedReadFrame frame) {
-            if (stopped || submitted) return;
+        @Override public void onNext(MetaBackupCapturedReadFrame frame) {
             try {
-                deadline.requireLive();
-                if (header == null) {
+                synchronized (this) {
+                    if (stopped || inFlight) return;
+                    requireLive();
+                    if (header != null) {
+                        append(frame);
+                        out.request(1);
+                        return;
+                    }
                     if (!frame.hasHeader()) throw new IllegalArgumentException("Missing captured stream header");
-                    acceptHeader(frame.getHeader());
-                } else if (frame.hasOriginalIntentChunk()) {
-                    if (!header.hasOriginalIntentBytes() || received != 0) {
-                        throw new IllegalArgumentException("Original intent chunks must precede captured witness");
-                    }
-                    var chunk = frame.getOriginalIntentChunk();
-                    receivedIntent = appendSection(chunk, receivedIntent, header.getOriginalIntentBytes(),
-                            intent, stagedIntent);
-                } else {
-                    if (!frame.hasChunk() || receivedIntent != header.getOriginalIntentBytes()) {
-                        throw new IllegalArgumentException("Missing complete ordered original intent before witness");
-                    }
-                    received = appendSection(frame.getChunk(), received, header.getWitnessBytes(), witness, staged);
+                    inFlight = true;
                 }
-                out.request(1);
+                try {
+                    acceptHeader(frame.getHeader());
+                } finally {
+                    synchronized (this) {
+                        inFlight = false;
+                        if (stopped) release();
+                    }
+                }
+                synchronized (this) {
+                    requireLive();
+                    out.request(1);
+                }
             } catch (IOException | RuntimeException failure) {
                 fail(failure);
+            }
+        }
+
+        private synchronized void append(MetaBackupCapturedReadFrame frame) throws IOException {
+            if (frame.hasOriginalIntentChunk()) {
+                if (!header.hasOriginalIntentBytes() || received != 0) {
+                    throw new IllegalArgumentException("Original intent chunks must precede captured witness");
+                }
+                var chunk = frame.getOriginalIntentChunk();
+                receivedIntent = appendSection(chunk, receivedIntent, header.getOriginalIntentBytes(),
+                        intent, stagedIntent);
+            } else {
+                if (!frame.hasChunk() || receivedIntent != header.getOriginalIntentBytes()) {
+                    throw new IllegalArgumentException("Missing complete ordered original intent before witness");
+                }
+                received = appendSection(frame.getChunk(), received, header.getWitnessBytes(), witness, staged);
             }
         }
 
@@ -750,17 +807,25 @@ final class MetaBackupProviderService {
             } else if (supplied.hasOriginalIntentBytes() || !supplied.getOriginalIntentSha256().isEmpty()) {
                 throw new IllegalArgumentException("Original intent section not permitted for this proof");
             }
-            original = validateRead(claim, true);
+            var revision = validateRead(claim, true);
             if (claim.hasCoverageCurrentWitness()) {
                 requireOwner(claim.getCoverageCurrentWitness().getCurrentOwner(), leaf);
             } else if (claim.hasReceiptIndexPathWitness()) {
                 requireOwner(claim.getReceiptIndexPathWitness().getCurrentOwner(), leaf);
             }
-            selected = captured.select(original);
+            var access = captured.select(revision);
             deadline.limit(instant(claim.getAbsoluteDeadline()));
+            openSpool(supplied, revision, access);
+        }
+
+        private synchronized void openSpool(MetaBackupCapturedReadHeader supplied, ExactObjectRevision revision,
+                BackupProviderRoutes.ReadAccess access) throws IOException {
+            requireLive();
+            original = revision;
+            selected = access;
             timeout.cancel(false);
             timeout = cancellation.schedule(this::expire, deadline.remainingNanos(), TimeUnit.NANOSECONDS);
-            if (admission) {
+            if (supplied.hasOriginalIntentBytes()) {
                 intentFile = Files.createTempFile(staging, "meta-backup-original-intent-", ".spool");
                 stagedIntent = Files.newOutputStream(intentFile);
             }
@@ -771,55 +836,65 @@ final class MetaBackupProviderService {
             header = supplied;
         }
 
-        @Override public synchronized void onCompleted() {
-            if (stopped || submitted) return;
+        @Override public void onCompleted() {
             try {
-                if (header == null || received != header.getWitnessBytes()
-                        || receivedIntent != header.getOriginalIntentBytes()
-                        || header.hasOriginalIntentBytes() && !MessageDigest.isEqual(
-                                intent.digest(), header.getOriginalIntentSha256().toByteArray())
-                        || !MessageDigest.isEqual(witness.digest(), header.getWitnessSha256().toByteArray())) {
-                    throw new IllegalArgumentException("Captured witness length or whole digest mismatch");
+                final CapturedTransfer ready;
+                synchronized (this) {
+                    if (stopped || inFlight) return;
+                    ready = seal();
+                    inFlight = true;
                 }
-                if (staged != null) {
-                    staged.close();
-                    staged = null;
-                }
-                if (stagedIntent != null) {
-                    stagedIntent.close();
-                    stagedIntent = null;
-                }
-                deadline.requireLive();
-                submitted = true;
-                executor.execute(this::submit);
+                executor.execute(() -> submit(ready));
             } catch (IOException | RuntimeException failure) {
-                submitted = false;
+                synchronized (this) {
+                    inFlight = false;
+                }
                 fail(failure);
             }
         }
 
-        private void requireAuthority() throws IOException {
+        private synchronized CapturedTransfer seal() throws IOException {
+            if (header == null || received != header.getWitnessBytes()
+                    || receivedIntent != header.getOriginalIntentBytes()
+                    || header.hasOriginalIntentBytes() && !MessageDigest.isEqual(
+                            intent.digest(), header.getOriginalIntentSha256().toByteArray())
+                    || !MessageDigest.isEqual(witness.digest(), header.getWitnessSha256().toByteArray())) {
+                throw new IllegalArgumentException("Captured witness length or whole digest mismatch");
+            }
+            if (staged != null) {
+                staged.close();
+                staged = null;
+            }
+            if (stagedIntent != null) {
+                stagedIntent.close();
+                stagedIntent = null;
+            }
+            requireLive();
+            return new CapturedTransfer(header, original, selected, file, intentFile);
+        }
+
+        private void requireAuthority(CapturedTransfer ready) throws IOException {
             gate.requireLive(deadline);
+            var proof = ready.header();
             var request = MetaBackupAuthorityRequest.newBuilder().setOriginalPeerCertificateSha256(leaf)
-                    .setRead(header.getClaim()).build();
-            try (var input = file == null ? InputStream.nullInputStream() : Files.newInputStream(file);
-                 var originalIntent = intentFile == null ? InputStream.nullInputStream()
-                         : Files.newInputStream(intentFile)) {
-                authority.readCaptured(request, header.getWitnessBytes(), header.getWitnessSha256(), input,
-                        header.getOriginalIntentBytes(), header.getOriginalIntentSha256(), originalIntent, deadline);
+                    .setRead(proof.getClaim()).build();
+            try (var input = ready.file() == null ? InputStream.nullInputStream() : Files.newInputStream(ready.file());
+                 var originalIntent = ready.intentFile() == null ? InputStream.nullInputStream()
+                         : Files.newInputStream(ready.intentFile())) {
+                authority.readCaptured(request, proof.getWitnessBytes(), proof.getWitnessSha256(), input,
+                        proof.getOriginalIntentBytes(), proof.getOriginalIntentSha256(), originalIntent, deadline);
             }
         }
 
-        private void submit() {
+        private void submit(CapturedTransfer ready) {
             try {
-                var claim = header.getClaim();
-                transfer(claim, original, selected, fixedRetentionOnly(claim, true), out, gate, deadline,
-                        this::requireAuthority);
+                var claim = ready.header().getClaim();
+                transfer(claim, ready.original(), ready.selected(), fixedRetentionOnly(claim, true),
+                        this::publish, gate, deadline, () -> requireAuthority(ready));
                 synchronized (this) {
-                    if (!stopped && !out.isCancelled()) {
-                        stopped = true;
-                        out.onCompleted();
-                    }
+                    requireLive();
+                    stopped = true;
+                    out.onCompleted();
                 }
             } catch (IOException | RuntimeException failure) {
                 fail(failure);
@@ -828,12 +903,22 @@ final class MetaBackupProviderService {
             }
         }
 
+        private synchronized void requireLive() {
+            if (stopped || out.isCancelled()) throw Status.CANCELLED.asRuntimeException();
+            deadline.requireLive();
+        }
+
+        private synchronized void publish(MetaBackupReadFrame frame) {
+            requireLive();
+            out.onNext(frame);
+        }
+
         @Override public void onError(Throwable ignored) { cancel(); }
 
         private void cancel() {
             synchronized (this) {
                 stopped = true;
-                if (!submitted) release();
+                if (!inFlight) release();
             }
             gate.cancel();
         }
@@ -845,16 +930,20 @@ final class MetaBackupProviderService {
                 synchronized (this) {
                     boolean publish = !stopped && !out.isCancelled();
                     stopped = true;
-                    if (publish) out.onError(error(failure));
-                    if (!submitted) release();
+                    try {
+                        if (publish) out.onError(error(failure));
+                    } finally {
+                        if (!inFlight) release();
+                    }
                 }
             } finally {
                 gate.cancel();
             }
         }
 
-        private void release() {
-            if (!released.compareAndSet(false, true)) return;
+        private synchronized void release() {
+            if (released) return;
+            released = true;
             if (timeout != null) timeout.cancel(false);
             try {
                 closeCapturedSpool(staged, file);
@@ -947,7 +1036,13 @@ final class MetaBackupProviderService {
 
         ReadGate(ServerCallStreamObserver<?> out) { this.out = out; }
 
-        synchronized void signal() { notifyAll(); }
+        private boolean blocked() {
+            return !cancelled && !out.isCancelled() && !out.isReady();
+        }
+
+        synchronized void signal() {
+            if (!blocked()) notifyAll();
+        }
 
         void opened(InputStream original) {
             boolean close;
@@ -974,7 +1069,7 @@ final class MetaBackupProviderService {
         }
 
         synchronized void ready(MetaCallDeadline deadline) throws IOException {
-            while (!cancelled && !out.isCancelled() && !out.isReady()) {
+            while (blocked()) {
                 try {
                     TimeUnit.NANOSECONDS.timedWait(this, deadline.remainingNanos());
                 } catch (InterruptedException failure) {

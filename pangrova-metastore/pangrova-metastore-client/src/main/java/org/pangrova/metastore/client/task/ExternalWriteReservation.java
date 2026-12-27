@@ -11,6 +11,7 @@ import org.pangrova.protocol.meta.v1.TaskWindowSlotObservation;
 import org.pangrova.protocol.meta.v1.TaskWindowState;
 
 import java.nio.charset.StandardCharsets;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 
 /** Exact reservation recovered from the original external-write plan and attempt. */
 @Internal
@@ -18,6 +19,9 @@ public record ExternalWriteReservation(String executionId, ByteString windowId, 
         long fencingToken, ByteString planRosterSha256, int slotIndex, String taskId,
         int attemptNumber, ByteString attemptId) {
     public ExternalWriteReservation {
+        windowId = MetaWireCodec.snapshot(windowId);
+        planRosterSha256 = MetaWireCodec.snapshot(planRosterSha256);
+        attemptId = MetaWireCodec.snapshot(attemptId);
         if (fencingToken <= 0 || windowAttemptNumber == 0 || slotIndex < 0 || slotIndex >= 64
                 || taskId.length() > 512 || taskId.isBlank() || taskId.indexOf(0) >= 0
                 || taskId.codePointCount(0, taskId.length()) > 256
@@ -27,6 +31,10 @@ public record ExternalWriteReservation(String executionId, ByteString windowId, 
             throw new IllegalArgumentException("Invalid task window reservation");
         }
     }
+
+    @Override public ByteString windowId() { return MetaWireCodec.snapshot(windowId); }
+    @Override public ByteString planRosterSha256() { return MetaWireCodec.snapshot(planRosterSha256); }
+    @Override public ByteString attemptId() { return MetaWireCodec.snapshot(attemptId); }
 
     /** A dispatch racing this observation still blocks Replace at apply for external writes. */
     boolean matches(TaskWindowObservation current) {

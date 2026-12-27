@@ -44,6 +44,6 @@ public sealed interface WorkerTelemetryVerification
             this.reason = Objects.requireNonNull(reason);
         }
 
-        public WorkerUnavailable reason() { return reason; }
+        public WorkerUnavailable reason() { return reason.toBuilder().build(); }
     }
 }
