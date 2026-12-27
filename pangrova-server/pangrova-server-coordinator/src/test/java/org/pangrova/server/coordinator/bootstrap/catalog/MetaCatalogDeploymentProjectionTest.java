@@ -13,15 +13,31 @@ import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.pangrova.server.coordinator.bootstrap.catalog.CatalogInstallationFixtures.entries;
 
 final class MetaCatalogDeploymentProjectionTest {
+    @Test
+    void noPublishedBaselineCannotStandForAnEmptyCatalogOrAcceptDeltas() {
+        var projection = new MetaCatalogDeploymentProjection();
+        var prepared = projection.prepare(List.of(), 1);
+        assertThatThrownBy(() -> projection.requireCurrent("tenant-a", List.of()))
+                .isInstanceOf(org.pangrova.metadata.api.exception.CatalogBackendException.class);
+        assertThatThrownBy(() -> projection.prepareChanges(List.of(), 1))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(prepared.publish()).isTrue();
+        projection.requireCurrent("tenant-a", List.of());
+        assertThat(projection.prepareChanges(List.of(), 1).publish()).isTrue();
+        assertThatThrownBy(() -> projection.requireCurrent("", List.of()))
+                .isInstanceOf(org.pangrova.metadata.api.exception.CatalogBackendException.class);
+    }
+
     @Test
     void installsCompleteVerifiedRosterAndKeepsReadOnlyHistory() {
         var projection = new MetaCatalogDeploymentProjection();
         var first = descriptor("alpha", "inc-a", 1, "alpha-v1");
         var beta = descriptor("beta", "inc-b", 2, "beta-v2");
 
-        var initial = projection.prepare(List.of(first, beta), 4);
+        var initial = projection.prepare(entries(List.of(first, beta)), 4);
         assertThat(projection.listAllCatalogDescriptors()).isEmpty();
         assertThat(projection.findCatalogDescriptorRevision("alpha", "inc-a", 1)).isEmpty();
         assertThat(initial.publish()).isTrue();
@@ -33,7 +49,7 @@ final class MetaCatalogDeploymentProjectionTest {
         var alphaNext = new CatalogDescriptor("alpha", CatalogType.INTERNAL, "internal",
                 CatalogState.ACTIVE, Map.of("revision", "alpha-v2"), "", Set.of(),
                 "inc-a", 2, CatalogDeploymentUse.SERVING);
-        var replacement = projection.prepare(List.of(alphaNext), 4);
+        var replacement = projection.prepare(entries(List.of(alphaNext)), 4);
         assertThat(projection.listAllCatalogDescriptors()).containsExactly(first, beta);
         assertThat(projection.findCatalogDescriptorRevision("alpha", "inc-a", 2)).isEmpty();
         assertThat(replacement.publish()).isTrue();
@@ -42,7 +58,7 @@ final class MetaCatalogDeploymentProjectionTest {
         assertThat(projection.findCatalogDescriptorRevision("alpha", "inc-a", 1)).contains(first);
         assertThat(projection.findCatalogDescriptorRevision("alpha", "inc-a", 2)).contains(alphaNext);
         assertThat(projection.findCatalogDescriptorRevision("beta", "inc-b", 2)).contains(beta);
-        assertThat(projection.prepare(List.of(alphaNext), 4).publish()).isTrue();
+        assertThat(projection.prepare(entries(List.of(alphaNext)), 4).publish()).isTrue();
         assertThat(projection.listAllCatalogDescriptors()).containsExactly(alphaNext);
     }
 
@@ -52,17 +68,17 @@ final class MetaCatalogDeploymentProjectionTest {
         var alpha = descriptor("alpha", "inc-a", 1, "alpha-v1");
         var beta = descriptor("beta", "inc-b", 2, "beta-v2");
         var next = descriptor("alpha", "inc-a", 2, "alpha-v2");
-        assertThat(projection.prepare(List.of(alpha, beta), 2).publish()).isTrue();
-        var interval = projection.prepareChanges(List.of(next), 2);
+        assertThat(projection.prepare(entries(List.of(alpha, beta)), 2).publish()).isTrue();
+        var interval = projection.prepareChanges(entries(List.of(next)), 2);
         assertThat(projection.getCatalogDescriptor("alpha")).contains(alpha);
         assertThat(projection.findCatalogDescriptorRevision("alpha", "inc-a", 2)).isEmpty();
         assertThat(interval.publish()).isTrue();
         assertThat(projection.listAllCatalogDescriptors()).containsExactly(next, beta);
-        assertThat(projection.prepareChanges(List.of(), 2).publish()).isTrue();
+        assertThat(projection.prepareChanges(entries(List.of()), 2).publish()).isTrue();
         assertThat(projection.findCatalogDescriptorRevision("alpha", "inc-a", 1)).contains(alpha);
-        assertThatThrownBy(() -> projection.prepareChanges(List.of(descriptor("other", "x", 1, "v1")), 2))
+        assertThatThrownBy(() -> projection.prepareChanges(entries(List.of(descriptor("other", "x", 1, "v1"))), 2))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("complete roster bound");
-        assertThatThrownBy(() -> projection.prepareChanges(List.of(descriptor("alpha", "inc-a", 2, "bad")), 2))
+        assertThatThrownBy(() -> projection.prepareChanges(entries(List.of(descriptor("alpha", "inc-a", 2, "bad"))), 2))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("immutable descriptor");
         assertThat(projection.listAllCatalogDescriptors()).containsExactly(next, beta);
     }
@@ -73,20 +89,20 @@ final class MetaCatalogDeploymentProjectionTest {
         var original = descriptor("alpha", "inc-a", 1, "a1");
         var abandoned = descriptor("alpha", "inc-a", 2, "a2");
         var replacement = descriptor("alpha", "inc-b", 1, "b1");
-        assertThat(projection.prepare(List.of(original), 1).publish()).isTrue();
-        var stale = projection.prepareChanges(List.of(abandoned), 1);
-        assertThat(projection.prepare(List.of(replacement), 1).publish()).isTrue();
+        assertThat(projection.prepare(entries(List.of(original)), 1).publish()).isTrue();
+        var stale = projection.prepareChanges(entries(List.of(abandoned)), 1);
+        assertThat(projection.prepare(entries(List.of(replacement)), 1).publish()).isTrue();
         assertThat(stale.publish()).isFalse();
         assertThat(projection.getCatalogDescriptor("alpha")).contains(replacement);
         assertThat(projection.findCatalogDescriptorRevision("alpha", "inc-a", 2)).isEmpty();
         assertThat(projection.findCatalogDescriptorRevision("alpha", "inc-a", 1)).contains(original);
         assertThat(projection.findCatalogDescriptorRevision("alpha", "inc-b", 1)).contains(replacement);
-        assertThat(projection.prepare(List.of(), 1).publish()).isTrue();
+        assertThat(projection.prepare(entries(List.of()), 1).publish()).isTrue();
         assertThat(projection.listAllCatalogDescriptors()).isEmpty();
         assertThat(projection.findCatalogDescriptorRevision("alpha", "inc-a", 2)).isEmpty();
         assertThat(projection.findCatalogDescriptorRevision("alpha", "inc-a", 1)).contains(original);
         assertThat(projection.findCatalogDescriptorRevision("alpha", "inc-b", 1)).contains(replacement);
-        assertThatThrownBy(() -> projection.prepare(List.of(descriptor("alpha", "inc-a", 1, "changed")), 1))
+        assertThatThrownBy(() -> projection.prepare(entries(List.of(descriptor("alpha", "inc-a", 1, "changed"))), 1))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("immutable descriptor");
     }
 
@@ -94,20 +110,37 @@ final class MetaCatalogDeploymentProjectionTest {
     void rejectsChangedImmutableRevisionDuplicateNamesAndUnboundedRoster() {
         var projection = new MetaCatalogDeploymentProjection();
         var first = descriptor("alpha", "inc-a", 1, "alpha-v1");
-        assertThat(projection.prepare(List.of(first), 2).publish()).isTrue();
+        assertThat(projection.prepare(entries(List.of(first)), 2).publish()).isTrue();
 
         var changed = descriptor("alpha", "inc-a", 1, "changed");
-        assertThatThrownBy(() -> projection.prepare(List.of(changed), 2))
+        assertThatThrownBy(() -> projection.prepare(entries(List.of(changed)), 2))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("immutable descriptor");
-        assertThatThrownBy(() -> projection.prepare(List.of(first, first), 2))
+        assertThatThrownBy(() -> projection.prepare(entries(List.of(first, first)), 2))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Duplicate");
-        assertThatThrownBy(() -> projection.prepare(List.of(first), 0))
+        assertThatThrownBy(() -> projection.prepare(entries(List.of(first)), 0))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> projection.prepare(List.of(first, descriptor("beta", "inc-b", 1, "b")), 1))
+        assertThatThrownBy(() -> projection.prepare(entries(List.of(first, descriptor("beta", "inc-b", 1, "b"))), 1))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThat(projection.getCatalogDescriptor("alpha")).contains(first);
+    }
+
+    @Test
+    void immutableRevisionAlsoBindsTheExactConfigurationCommitmentAfterRemoval() {
+        var projection = new MetaCatalogDeploymentProjection();
+        var descriptor = descriptor("alpha", "inc-a", 1, "a1");
+        var first = new MetaCatalogDeploymentProjection.Entry(descriptor, "ab".repeat(32));
+        var other = new MetaCatalogDeploymentProjection.Entry(descriptor, "ba".repeat(32));
+        assertThat(projection.prepare(List.of(first), 1).publish()).isTrue();
+        assertThatThrownBy(() -> projection.prepareChanges(List.of(other), 1))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("immutable descriptor");
+        assertThat(projection.prepare(List.of(), 1).publish()).isTrue();
+        assertThatThrownBy(() -> projection.prepare(List.of(other), 1))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("immutable descriptor");
+        assertThat(projection.prepare(List.of(first), 1).publish()).isTrue();
+        assertThatThrownBy(() -> new MetaCatalogDeploymentProjection.Entry(descriptor, "bad"))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

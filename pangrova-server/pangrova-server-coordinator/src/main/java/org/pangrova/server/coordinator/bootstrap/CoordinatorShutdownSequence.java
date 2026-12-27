@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.lifecycle.ResourceCloser;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 
 import org.pangrova.server.coordinator.lifecycle.PangrovaCoordinator;
 import org.pangrova.server.coordinator.bootstrap.lifecycle.CoordinatorLifecycleAdmission;
@@ -46,7 +47,8 @@ final class CoordinatorShutdownSequence {
             org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority executionAuthority,
             DataSource metadataDataSource, SecurityBootstrap security, ObservabilityBootstrap observability,
             org.pangrova.persistence.coordination.api.provider.CoordinationProvider coordinationProvider,
-            CoordinatorMetaRuntime metaRuntime) {}
+            CoordinatorMetaRuntime metaRuntime, ObjectStoreAccessorProvider catalogConfig,
+            ObjectStoreAccessorProvider sourceFrames, ObjectStoreAccessorProvider queryJournal) {}
 
     static void closeOwnedResources(CoordinatorLifecycleAdmission lifecycle,
             ShutdownOwners owners) {
@@ -115,8 +117,7 @@ final class CoordinatorShutdownSequence {
         lifecycle.step("execution-authority", present(owners.executionAuthority(),
                 org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority::close));
         ResourceCloser.closeAll(primary,
-                () -> lifecycle.step("meta-membership",
-                        present(owners.metaRuntime(), CoordinatorMetaRuntime::shutdown)),
+                () -> closeMetaOwners(lifecycle, owners),
                 () -> lifecycle.step("coordinationProvider", present(owners.coordinationProvider(),
                         org.pangrova.persistence.coordination.api.provider.CoordinationProvider::close)),
                 () -> lifecycle.step("datasource",
@@ -124,6 +125,27 @@ final class CoordinatorShutdownSequence {
                 () -> lifecycle.step("security", present(owners.security(), SecurityBootstrap::shutdown)),
                 () -> lifecycle.step("observability",
                         present(owners.observability(), ObservabilityBootstrap::shutdown)));
+    }
+
+    private static void closeMetaOwners(CoordinatorLifecycleAdmission lifecycle, ShutdownOwners owners) {
+        // Catalog installation can still borrow its provider until the final membership refresh joins.
+        lifecycle.step("meta-membership", present(owners.metaRuntime(), CoordinatorMetaRuntime::shutdown));
+        var catalog = owners.catalogConfig();
+        var frames = owners.sourceFrames();
+        var journal = owners.queryJournal();
+        // The same provider may serve several routes. A failed owner must be checked again on shutdown.
+        ResourceCloser.closeAll(null,
+                () -> lifecycle.step("meta-catalog-config", present(catalog, ObjectStoreAccessorProvider::close)),
+                () -> {
+                    if (frames != catalog) {
+                        lifecycle.step("meta-source-frames", present(frames, ObjectStoreAccessorProvider::close));
+                    }
+                },
+                () -> {
+                    if (journal != catalog && journal != frames) {
+                        lifecycle.step("meta-query-journal", present(journal, ObjectStoreAccessorProvider::close));
+                    }
+                });
     }
 
     private static final Logger LOG = LoggerFactory.getLogger(CoordinatorShutdownSequence.class);

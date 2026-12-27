@@ -53,6 +53,7 @@ final class HighAvailabilityBootstrap {
 
     private final CoordinatorBootstrapConfig config;
     private final HighAvailabilityCoordinationService haService;
+    private final boolean queryOnly;
     private final CoordinatorRegistry coordinatorRegistry;
     private final CatalogRegistry catalogRegistry;
     private final boolean durableExecutionAnchors;
@@ -70,7 +71,8 @@ final class HighAvailabilityBootstrap {
     private volatile java.util.concurrent.ScheduledFuture<?> taskTimeoutFuture;
 
     HighAvailabilityBootstrap(CoordinatorBootstrapConfig config,
-            DistributedLease lease, CoordinatorRegistry coordinatorRegistry, DataSource dataSource,
+            java.util.Optional<DistributedLease> controlLease, CoordinatorRegistry coordinatorRegistry,
+            DataSource dataSource,
             CoordinatorExecutionAuthority executionAuthority, CurrentModelAuthority modelAuthority,
             CatalogRegistry catalogRegistry, MetricsProvider metrics) {
         this.config = config;
@@ -86,11 +88,18 @@ final class HighAvailabilityBootstrap {
                 ? new PostgresGenerationStores(modelAuthority, CoordinatorTableWriteAuthority.create())
                         .builds(dataSource)
                 : null;
-        haService = new HighAvailabilityCoordinationService(lease,
-                HighAvailabilityCoordinationService.CoordinationConfig.defaults(),
-                anchors, durableExecutionAnchors ? metrics : null);
-        if (durableExecutionAnchors) {
-            haService.bindExecutionAuthority(executionAuthority);
+        queryOnly = controlLease.isEmpty();
+        if (queryOnly) {
+            if (!durableExecutionAnchors || coordinatorRegistry != null || dataSource != null
+                    || !config.role().isQuery() || config.role().isMaintenance()) {
+                throw new IllegalStateException("External membership requires a dedicated durable query process");
+            }
+            haService = HighAvailabilityCoordinationService.queryOnly(executionAuthority, metrics);
+        } else {
+            haService = new HighAvailabilityCoordinationService(controlLease.orElseThrow(),
+                    HighAvailabilityCoordinationService.CoordinationConfig.defaults(),
+                    anchors, durableExecutionAnchors ? metrics : null);
+            if (durableExecutionAnchors) haService.bindExecutionAuthority(executionAuthority);
         }
     }
 
@@ -140,6 +149,10 @@ final class HighAvailabilityBootstrap {
         coordinator = new PangrovaCoordinator(
                 config.coordinatorId(), queryManager, workerManager, haService);
         coordinator.start();
+        if (queryOnly) {
+            haService.start(config.coordinatorId());
+            return;
+        }
         // BUG-D30 fix: Register failover callback BEFORE start() because start()
         // may immediately win the election and trigger notifyFailover(). If the
         // callback is registered after start(), the new leader has an empty worker
@@ -159,7 +172,9 @@ final class HighAvailabilityBootstrap {
 
     /** Start only after the authenticated HTTP and file custody endpoints accept callbacks. */
     void startJournalRecovery() {
-        if (!durableExecutionAnchors) return;
+        // The recovered task-drain journal belongs to the relational recovery path.
+        // Do not claim or yield an execution against an unrelated local projection.
+        if (queryOnly || !durableExecutionAnchors) return;
         // The initial poll also covers an election that completed before the transport started.
         recoveryFuture = schedulerExecutor.scheduleWithFixedDelay(
                 () -> org.pangrova.common.concurrency.ExecutorDrain.runOwned(

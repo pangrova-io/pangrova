@@ -10,8 +10,10 @@ import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.pangrova.metadata.resolution.ConnectorTableLookup;
 import org.pangrova.materialization.api.domain.InternalNamespace;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogAccess;
+import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogProjection;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
 import org.pangrova.metadata.api.exception.CatalogAccessDeniedException;
 import org.pangrova.metadata.api.exception.CatalogBackendException;
@@ -41,6 +43,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.TreeMap;
 
@@ -59,26 +62,28 @@ public final class ShowDescribeExecutor {
     private final CatalogRegistry catalogRegistry;
     private final AccessControl accessControl;
     private final CatalogMetadataAuthority catalogAuthority;
+    private final CatalogProjection projection;
 
     /** Convenience constructor when access control is not configured. */
     public ShowDescribeExecutor(CatalogRegistry catalogRegistry) {
-        this(catalogRegistry, null, null);
+        this(catalogRegistry, null);
     }
 
+    /** Uses the configured connector registry and its local access control for metadata reads. */
     public ShowDescribeExecutor(CatalogRegistry catalogRegistry, AccessControl accessControl) {
-        this(catalogRegistry, accessControl, null);
+        this.catalogRegistry = Objects.requireNonNull(catalogRegistry, "catalogRegistry");
+        this.accessControl = accessControl;
+        this.catalogAuthority = null;
+        this.projection = null;
     }
 
-    /**
-     * Creates the executor with the selected authoritative catalog metadata
-     * authority. When present, Meta mode uses only that authority for catalog,
-     * schema and table visibility and never consults the legacy local policy.
-     */
-    public ShowDescribeExecutor(CatalogRegistry catalogRegistry, AccessControl accessControl,
-            CatalogMetadataAuthority catalogAuthority) {
-        this.catalogRegistry = catalogRegistry;
-        this.accessControl = accessControl;
-        this.catalogAuthority = catalogAuthority;
+    /** Bind the proven Meta ACL and physical deployment together for connector metadata reads. */
+    public ShowDescribeExecutor(CatalogRegistry catalogRegistry, CatalogMetadataAuthority catalogAuthority,
+            CatalogProjection projection) {
+        this.catalogRegistry = Objects.requireNonNull(catalogRegistry, "catalogRegistry");
+        this.accessControl = null;
+        this.catalogAuthority = Objects.requireNonNull(catalogAuthority, "catalogAuthority");
+        this.projection = Objects.requireNonNull(projection, "catalog projection");
     }
 
     /**
@@ -110,10 +115,8 @@ public final class ShowDescribeExecutor {
                     .filter(s -> canAccessSchema(user, catalog, s))
                     .toList();
         }
-        return schemas.stream()
-                .map(s -> TypedRow.builder()
-                        .putString("schema_name", s).build())
-                .toList();
+        var rows = schemas.stream().map(s -> TypedRow.builder().putString("schema_name", s).build()).toList();
+        return checkedRows(authority, catalog, context.tenantId(), rows);
     }
 
     private boolean canAccessSchema(UserIdentity user, String catalog, String schema) {
@@ -160,10 +163,8 @@ public final class ShowDescribeExecutor {
                     .filter(t -> canSelectTable(user, catalog, schema, t.table()))
                     .toList();
         }
-        return tables.stream()
-                .map(t -> TypedRow.builder()
-                        .putString("table_name", t.table()).build())
-                .toList();
+        var rows = tables.stream().map(t -> TypedRow.builder().putString("table_name", t.table()).build()).toList();
+        return checkedRows(authority, catalog, context.tenantId(), rows);
     }
 
     private boolean canSelectTable(UserIdentity user, String catalog,
@@ -205,7 +206,10 @@ public final class ShowDescribeExecutor {
                     "Table not found: " + ref.catalog() + "." + ref.schema() + "." + target.relation().displayName());
         }
         var relation = new SchemaTableName(ref.schema(), target.relation().displayName());
-        if (stmt.extended()) return executeExtendedDescribe(discovered, session, control, owned, ref, relation);
+        if (stmt.extended()) {
+            var rows = executeExtendedDescribe(discovered, session, control, owned, ref, relation);
+            return checkedRows(authority, ref.catalog(), context.tenantId(), rows);
+        }
         ConnectorTableMetadata tableMeta;
         if (owned.isPresent()) {
             var record = owned.orElseThrow();
@@ -217,12 +221,22 @@ public final class ShowDescribeExecutor {
             requireStillUncontrolled(control, ref);
         }
         requireDescribeRelation(tableMeta, relation);
-        return tableMeta.typedColumns().stream()
+        var rows = tableMeta.typedColumns().stream()
                 .map(col -> TypedRow.builder()
                         .putString("column_name", col.name())
                         .putString("data_type", declaredType(col))
                         .build())
                 .toList();
+        return checkedRows(authority, ref.catalog(), context.tenantId(), rows);
+    }
+
+    /** Connector I/O may outlive a catalog revision, its ACL observation, or local readiness. */
+    private List<TypedRow> checkedRows(CatalogAccess authority, String catalog, String tenant, List<TypedRow> rows) {
+        if (authority != null) {
+            requireAuthorityCatalog(authority, catalog, tenant);
+            authority.requireLive();
+        }
+        return rows;
     }
 
     private static List<TypedRow> executeExtendedDescribe(ConnectorReadDiscovery discovered,
@@ -324,20 +338,28 @@ public final class ShowDescribeExecutor {
                 return control.listLive().stream().map(this::controlRow).toList();
             }
             String tenantId = context.tenantId();
-            return control.listLive().stream()
+            var visible = new TreeMap<String, CatalogSnapshot>();
+            var results = control.listLive().stream()
                     .filter(record -> {
                         if (!authority.canSelectTable(record.catalog(), record.schema(), record.table())) {
                             return false;
                         }
-                        var snapshot = authority.catalog(record.catalog()).orElseThrow(() ->
-                                new CatalogBackendException(
-                                        "Meta catalog roster changed during metadata read: "
-                                                + record.catalog()));
-                        requireProjectionMatches(snapshot, tenantId);
+                        visible.computeIfAbsent(record.catalog(), name -> {
+                            var snapshot = authority.catalog(name).filter(value -> name.equals(value.name()))
+                                    .orElseThrow(() -> new CatalogBackendException(
+                                            "Meta catalog roster changed during metadata read: " + name));
+                            requireVisibleRevision(snapshot, tenantId);
+                            return snapshot;
+                        });
                         return true;
                     })
                     .map(this::controlRow)
                     .toList();
+            var snapshots = List.copyOf(visible.values());
+            snapshots.forEach(snapshot -> requireVisibleRevision(snapshot, tenantId));
+            projection.requireCurrent(tenantId, snapshots);
+            authority.requireLive();
+            return results;
         }
         String catalog = scope.size() == 1 ? SessionTableNames.defaultCatalog(context) : scope.get(0);
         String schema = scope.size() == 1 ? scope.get(0) : scope.get(1);
@@ -375,7 +397,7 @@ public final class ShowDescribeExecutor {
         }
         // Controlled tables the catalog can no longer resolve stay visible so a
         // STALE/QUARANTINED record is never hidden by the live listing.
-        return List.copyOf(rows.values());
+        return checkedRows(authority, catalog, context.tenantId(), List.copyOf(rows.values()));
     }
 
     private boolean canViewTable(CatalogAccess authority, UserIdentity user, String catalog,
@@ -456,63 +478,86 @@ public final class ShowDescribeExecutor {
     /** Returns public deployment fields from the authorized tenant-visible revision. */
     public TypedRow describeCatalog(String name, QuerySession session) {
         CatalogAccess authority = currentAuthority(session);
+        CatalogDescriptor descriptor;
         if (authority != null) {
-            var snapshot = authority.catalog(name).orElseThrow(() ->
+            var snapshot = authority.catalog(name).filter(value -> name.equals(value.name())).orElseThrow(() ->
                     new CatalogAccessDeniedException("Catalog '" + name + "' not found"));
             if (!authority.canAccessCatalog(name)) {
                 throw new AccessDeniedException("Catalog metadata access denied for '" + name + "'");
             }
-            requireProjectionMatches(snapshot, session.tenantId());
+            descriptor = requireProjectionMatches(snapshot, session.tenantId());
+        } else {
+            descriptor = catalogRegistry.requireVisibleDescriptor(name, session.tenantId());
         }
-        var descriptor = catalogRegistry.requireVisibleDescriptor(name, session.tenantId());
         // Connector-defined properties, comments and tenant bindings can contain secrets.
         // Only fixed deployment metadata crosses the public SQL boundary.
-        return TypedRow.builder().putString("catalog_name", descriptor.name())
+        var row = TypedRow.builder().putString("catalog_name", descriptor.name())
                 .putString("catalog_type", descriptor.type().name())
                 .putString("provider", descriptor.provider())
                 .putString("catalog_state", descriptor.state().name())
                 .putLong("revision", descriptor.revision()).build();
+        if (authority != null) authority.requireLive();
+        return row;
     }
 
     /** Lists locally registered catalogs, or the exact Meta-visible authorized roster. */
     public List<TypedRow> executeShowCatalogs(QuerySession context) {
-        CatalogAccess authority = currentAuthority(context);
-        List<String> names;
-        if (authority != null) {
-            names = authority.visibleCatalogNames();
-            for (String name : names) {
-                var snapshot = authority.catalog(name).orElseThrow(() ->
-                        new CatalogBackendException("Meta catalog roster changed during metadata read: " + name));
-                requireProjectionMatches(snapshot, context.tenantId());
-            }
-        } else {
-            names = catalogRegistry.listCatalogNames();
-        }
-        return names.stream()
-                .map(name -> TypedRow.builder()
-                        .putString("catalog_name", name).build())
-                .toList();
+        if (catalogAuthority == null) return catalogRows(catalogRegistry.listCatalogNames());
+        return executeShowCatalogs(context, catalogAuthority, projection);
+    }
+
+    /** Use one current ACL observation and the selected projection without opening connector handles. */
+    public static List<TypedRow> executeShowCatalogs(QuerySession context, CatalogMetadataAuthority authority,
+            CatalogProjection projection) {
+        var access = requireAccess(context, authority);
+        var names = access.visibleCatalogNames();
+        var visible = names.stream().map(name -> access.catalog(name)
+                .filter(snapshot -> name.equals(snapshot.name()))
+                .orElseThrow(() -> new CatalogBackendException(
+                        "Meta catalog roster changed during metadata read: " + name))).toList();
+        projection.requireCurrent(context.tenantId(), visible);
+        var rows = catalogRows(names);
+        access.requireLive();
+        return rows;
+    }
+
+    private static List<TypedRow> catalogRows(List<String> names) {
+        return names.stream().map(name -> TypedRow.builder().putString("catalog_name", name).build()).toList();
     }
 
     private CatalogAccess currentAuthority(QuerySession context) {
-        if (catalogAuthority == null) return null;
+        return catalogAuthority == null ? null : requireAccess(context, catalogAuthority);
+    }
+
+    private static CatalogAccess requireAccess(QuerySession context, CatalogMetadataAuthority authority) {
         if (context == null || context.tenantId() == null || context.tenantId().isBlank()
                 || context.userIdentity() == null || context.userIdentity().principal() == null
                 || context.userIdentity().principal().isBlank()) {
             throw new AccessDeniedException(
                     "Authenticated tenant and principal are required for catalog metadata");
         }
-        return catalogAuthority.read(context.tenantId(), context.userIdentity().principal());
+        String claim = context.userIdentity().attributes().get("tenant_id");
+        if (claim != null && !claim.equals(context.tenantId())) {
+            throw new AccessDeniedException("Catalog metadata requires the authenticated tenant");
+        }
+        return Objects.requireNonNull(authority.read(context.tenantId(), context.userIdentity().principal()),
+                "Missing catalog ACL observation");
     }
 
     private void requireAuthorityCatalog(CatalogAccess authority, String catalog, String tenantId) {
-        var snapshot = authority.catalog(catalog).orElseThrow(() ->
+        var snapshot = authority.catalog(catalog).filter(value -> catalog.equals(value.name())).orElseThrow(() ->
                 new CatalogAccessDeniedException("Catalog '" + catalog + "' not found"));
         requireProjectionMatches(snapshot, tenantId);
     }
 
-    private void requireProjectionMatches(CatalogSnapshot snapshot, String tenantId) {
-        org.pangrova.metadata.api.catalog.CatalogDescriptor descriptor;
+    private CatalogDescriptor requireProjectionMatches(CatalogSnapshot snapshot, String tenantId) {
+        var descriptor = requireVisibleRevision(snapshot, tenantId);
+        projection.requireCurrent(tenantId, List.of(snapshot));
+        return descriptor;
+    }
+
+    private CatalogDescriptor requireVisibleRevision(CatalogSnapshot snapshot, String tenantId) {
+        CatalogDescriptor descriptor;
         try {
             descriptor = catalogRegistry.requireVisibleDescriptor(snapshot.name(), tenantId);
         } catch (RuntimeException failure) {
@@ -524,5 +569,6 @@ public final class ShowDescribeExecutor {
                     "Meta catalog baseline projection differs from current Meta catalog '"
                             + snapshot.name() + "'");
         }
+        return descriptor;
     }
 }

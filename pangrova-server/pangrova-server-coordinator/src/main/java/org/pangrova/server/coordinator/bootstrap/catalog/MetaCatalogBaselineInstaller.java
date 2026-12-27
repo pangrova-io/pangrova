@@ -18,8 +18,10 @@ import org.pangrova.protocol.meta.v1.CoordinatorCatalogRecord;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ScheduledExecutorService;
 
 /**
@@ -31,8 +33,15 @@ import java.util.concurrent.ScheduledExecutorService;
 @Internal
 public final class MetaCatalogBaselineInstaller implements CoordinatorCatalogSynchronizer.Installer {
     private final MetaCatalogDeploymentProjection projection;
-    private final CatalogRegistry registry;
-    private final TieredMetadataCache cache;
+    private final Optional<ConnectorHandles> handles;
+
+    private record ConnectorHandles(CatalogRegistry registry, TieredMetadataCache cache) {
+        ConnectorHandles {
+            Objects.requireNonNull(registry, "registry");
+            Objects.requireNonNull(cache, "cache");
+        }
+    }
+
     private final ObjectLocation configuredLocation;
     private final ObjectStoreAccessorProvider accessorOwner;
     private final ObjectStoreAccessor accessor;
@@ -41,9 +50,23 @@ public final class MetaCatalogBaselineInstaller implements CoordinatorCatalogSyn
     public MetaCatalogBaselineInstaller(MetaCatalogDeploymentProjection projection, CatalogRegistry registry,
             TieredMetadataCache cache, ObjectLocation configuredLocation,
             ObjectStoreAccessorProvider accessorOwner) {
+        this(projection, Optional.of(new ConnectorHandles(registry, cache)), configuredLocation, accessorOwner);
+    }
+
+    /** Installs the exact verified roster on nodes without local connector handles. */
+    public static MetaCatalogBaselineInstaller forProjection(MetaCatalogDeploymentProjection projection,
+            ObjectLocation configuredLocation, ObjectStoreAccessorProvider accessorOwner) {
+        return new MetaCatalogBaselineInstaller(projection, Optional.empty(), configuredLocation, accessorOwner);
+    }
+
+    private MetaCatalogBaselineInstaller(MetaCatalogDeploymentProjection projection,
+            Optional<ConnectorHandles> handles, ObjectLocation configuredLocation,
+            ObjectStoreAccessorProvider accessorOwner) {
         this.projection = Objects.requireNonNull(projection, "projection");
-        this.registry = Objects.requireNonNull(registry, "registry");
-        this.cache = Objects.requireNonNull(cache, "cache");
+        this.handles = handles;
+        if ((configuredLocation == null) != (accessorOwner == null)) {
+            throw new IllegalArgumentException("Catalog config location and accessor must be selected together");
+        }
         this.configuredLocation = configuredLocation;
         this.accessorOwner = accessorOwner;
         this.accessor = accessorOwner == null ? null : accessorOwner.accessor(configuredLocation.profile());
@@ -56,7 +79,9 @@ public final class MetaCatalogBaselineInstaller implements CoordinatorCatalogSyn
         baseline.requireLive();
         var publication = projection.prepare(descriptors, maximumCatalogs);
         baseline.requireLive();
-        registry.reconcileVerifiedRoster(descriptors, maximumCatalogs, cache);
+        handles.ifPresent(target -> target.registry().reconcileVerifiedRoster(
+                descriptors.stream().map(MetaCatalogDeploymentProjection.Entry::descriptor).toList(),
+                maximumCatalogs, target.cache()));
         baseline.requireLive();
         return publication;
     }
@@ -68,12 +93,15 @@ public final class MetaCatalogBaselineInstaller implements CoordinatorCatalogSyn
         interval.requireLive();
         var publication = projection.prepareChanges(changes, maximumCatalogs);
         interval.requireLive();
-        registry.reconcileVerifiedChanges(changes, maximumCatalogs, cache);
+        handles.ifPresent(target -> target.registry().reconcileVerifiedChanges(
+                changes.stream().map(MetaCatalogDeploymentProjection.Entry::descriptor).toList(),
+                maximumCatalogs, target.cache()));
         interval.requireLive();
         return publication;
     }
 
-    private List<CatalogDescriptor> load(List<CoordinatorCatalogRecord> records, MetaCallDeadline workflow,
+    private List<MetaCatalogDeploymentProjection.Entry> load(
+            List<CoordinatorCatalogRecord> records, MetaCallDeadline workflow,
             CatalogConfigProviderPolicy policy) {
         workflow.requireLive();
         Objects.requireNonNull(policy, "policy");
@@ -84,14 +112,16 @@ public final class MetaCatalogBaselineInstaller implements CoordinatorCatalogSyn
                 throw new IllegalStateException("Configured catalog config route differs from current Meta policy");
             }
         }
-        List<CatalogDescriptor> descriptors = new ArrayList<>(records.size());
+        var descriptors = new ArrayList<MetaCatalogDeploymentProjection.Entry>(records.size());
         ScheduledExecutorService cancellation =
                 ManagedExecutorFactory.newSingleThreadScheduledExecutor("coordinator-meta-catalog");
         try {
             for (var record : records) {
                 workflow.requireLive();
                 var verified = CatalogCellVerifier.verify(record);
-                descriptors.add(materialize(verified, workflow, cancellation));
+                var descriptor = materialize(verified, workflow, cancellation);
+                descriptors.add(new MetaCatalogDeploymentProjection.Entry(descriptor,
+                        HexFormat.of().formatHex(verified.commitment().toByteArray())));
             }
         } finally {
             cancellation.shutdownNow();

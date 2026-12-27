@@ -116,6 +116,12 @@ class ShowTableControlsTest {
                 assertThat(principal).isEqualTo("statement-user");
                 return new CatalogAccess() {
                     @Override
+                    public void requireLive() {
+                        assertThat(tenantId).isEqualTo("tenant-a");
+                        assertThat(principal).isEqualTo("statement-user");
+                    }
+
+                    @Override
                     public List<String> visibleCatalogNames() {
                         return List.of("test_cat");
                     }
@@ -157,7 +163,9 @@ class ShowTableControlsTest {
                 };
             }
         };
-        var metaExecutor = new ShowDescribeExecutor(registry, null, authority);
+        var metaExecutor = new ShowDescribeExecutor(registry, authority, (tenant, visible) -> {
+            throw new AssertionError("Stale local registry must fail before projection verification");
+        });
 
         assertThatThrownBy(() -> metaExecutor.executeShowTableControls(
                 statement("SHOW TABLE CONTROLS"), context()))

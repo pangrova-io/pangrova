@@ -39,8 +39,17 @@ public interface CatalogMetadataAuthority {
         }
     }
 
-    /** One immutable authoritative ACL view; every decision uses this exact snapshot. */
+    /** Check all rows of one authorized result against one acknowledged deployment roster. */
+    @FunctionalInterface
+    interface CatalogProjection {
+        void requireCurrent(String tenantId, List<CatalogSnapshot> authorized);
+    }
+
+    /** One immutable authoritative ACL view. Every decision uses this exact snapshot. */
     interface CatalogAccess {
+        /** Recheck the original observation lifetime and readiness after materializing a listing. */
+        void requireLive();
+
         /** Tenant-visible serving catalogs authorized for catalog SELECT access. */
         List<String> visibleCatalogNames();
 

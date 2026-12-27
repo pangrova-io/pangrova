@@ -3,6 +3,8 @@ package org.pangrova.server.coordinator.bootstrap;
 import com.google.protobuf.ByteString;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import org.pangrova.common.client.query.QueryOwnerEndpoint;
+import org.pangrova.common.concurrency.ManagedExecutorFactory;
+import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.enums.StagePublicationMode;
@@ -24,7 +26,13 @@ import org.pangrova.coordinator.file.importing.enums.StageSubjectGuard;
 import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
 import org.pangrova.coordinator.query.task.write.WriteAllocationIntent;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
+import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
+import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher;
+import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcherContext;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.parser.syntax.TimeTravelSqlClauses;
+import org.pangrova.query.dispatch.StatementExecutionContext;
+import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.filesystem.api.object.ExactObjectReadStream;
@@ -72,6 +80,13 @@ import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.api.enums.AuthorizedReadMode;
 import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.config.PangrovaConfiguration;
+import org.pangrova.coordinator.testinfra.SignedOidcIssuer;
+import org.pangrova.security.api.authentication.AuthenticationRequest;
+import org.pangrova.security.api.authentication.ForegroundAuthenticationProof.ForegroundSqlSessionRequest;
+import org.pangrova.security.api.authentication.ForegroundAuthenticationProof.SessionOperation;
+import org.pangrova.security.api.exception.AccessDeniedException;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.authentication.AuthenticationManager;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 import org.pangrova.server.coordinator.bootstrap.catalog.CatalogConfigProviderPolicy;
@@ -201,6 +216,10 @@ import javax.net.ssl.SSLSession;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -213,6 +232,7 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -709,9 +729,21 @@ final class CoordinatorMetaRuntimeTlsTest {
                     OriginalTaskHarness.location(), OriginalTaskHarness.foreignProvider()))
                     .isInstanceOf(IllegalArgumentException.class);
             bootstrap.configureMetaSourceFrameProvider(OriginalTaskHarness.location(), provider);
+            bootstrap.configureMetaQueryJournalProvider(OriginalTaskHarness.location(), provider);
             assertThatThrownBy(() -> bootstrap.configureMetaSourceFrameProvider(
                     OriginalTaskHarness.location(), provider))
                     .isInstanceOf(IllegalStateException.class);
+            assertThat(provider.closes).hasValue(0);
+            provider.closeFailure = new IllegalStateException("shared owner still closing");
+            try {
+                assertThatThrownBy(bootstrap::shutdown).isSameAs(provider.closeFailure);
+                assertThatThrownBy(bootstrap::start).hasMessageContaining("one-shot");
+            } finally {
+                provider.closeFailure = null;
+                bootstrap.shutdown();
+            }
+            bootstrap.shutdown();
+            assertThat(provider.closes).hasValue(2);
         }
     }
 
@@ -876,6 +908,8 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     private static final class FrameObjectProvider implements ObjectStoreAccessorProvider {
+        final AtomicInteger closes = new AtomicInteger();
+        volatile IllegalStateException closeFailure;
         final StorageType storage;
         final ObjectLocation externalLocation;
         final AtomicInteger puts = new AtomicInteger();
@@ -950,7 +984,10 @@ final class CoordinatorMetaRuntimeTlsTest {
         @Override public ObjectStoreAccessor accessor(org.pangrova.filesystem.api.profile.StorageProfile profile) {
             return accessor;
         }
-        @Override public void close() { }
+        @Override public void close() {
+            closes.incrementAndGet();
+            if (closeFailure != null) throw closeFailure;
+        }
     }
 
     private static final class SourceAuthorityTaskService
@@ -1007,6 +1044,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                 .setProvider("lance").setCatalogType("CONNECTOR").setCatalogState("ACTIVE")
                 .setDeploymentUse("SERVING").addAllowedTenants("tenant-a").build();
         volatile String catalogAclTenant = "tenant-a";
+        volatile List<String> allowedCatalogs = List.of("lake");
         volatile String catalogAclPrincipal = "alice";
         volatile boolean catalogAclUnavailable;
         volatile SourceAuthorityUnavailable.Reason catalogAclUnavailableReason =
@@ -1052,7 +1090,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                     .setObservedAt(at(now)).setObservationExpiresAt(at(aclExpiresAt))
                     .setAuthorizationRevision(catalogAclRevision)
                     .setTenant(requestTenant).setPrincipal(request.getPrincipal())
-                    .setTenantActive(true).addAllowedCatalogs("lake")
+                    .setTenantActive(true).addAllAllowedCatalogs(allowedCatalogs)
                     .addAllowedSchemas("mixed").addAllowedSchemas("raw")
                     .setMembershipRole("member").addDirectRoles("reader")
                     .addRoleGrants(SourceCatalogAclRole.newBuilder().setRole("reader")
@@ -1314,22 +1352,155 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     @Test
+    void metaSecurityRequiresTenantIsolationAndRealAuthenticationBeforeStartup() {
+        var disabled = CoordinatorBootstrapConfig.withDefaults("no-tenancy", 0);
+        assertThatThrownBy(() -> SecurityBootstrap.meta(disabled, () -> null))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("tenant isolation");
+        for (var authentication : List.of(CoordinatorBootstrapConfig.SecurityConfig.noop(),
+                CoordinatorBootstrapConfig.SecurityConfig.internalRequestsOnly("internal"))) {
+            var config = new CoordinatorBootstrapConfig(disabled.core(),
+                    new CoordinatorBootstrapConfig.FeatureFlags(false, true, false, false,
+                            false, false, true, false),
+                    disabled.query(), disabled.transport(), disabled.workerHealth(), null, authentication, null);
+            assertThatThrownBy(() -> SecurityBootstrap.meta(config, () -> null))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("non-NOOP");
+        }
+    }
+
+    @Test
+    void signedMetaSecurityUsesOneLiveCatalogCutAndRefusesUnprovenPolicies() throws Exception {
+        try (var issuer = new SignedOidcIssuer();
+                var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            var config = PangrovaCoordinatorMain.buildBootstrapConfig(PangrovaConfiguration.fromYaml(Map.of(
+                    "metadata.enabled", "false", "tenant.enabled", "true", "security.enabled", "true",
+                    "security.auth.type", "OAUTH2", "security.auth.properties.issuer-uri", issuer.uri(),
+                    "security.auth.properties.audience", "pangrova")));
+            var selected = new AtomicReference<CoordinatorMetaRuntime>();
+            var security = SecurityBootstrap.meta(config, selected::get);
+            try {
+                security.start();
+                var manager = security.authenticationManager();
+                try (var bad = new AuthenticationRequest(null, null, issuer.token("other", true),
+                        null, Map.of(), "127.0.0.1")) {
+                    assertThat(manager.authenticateForeground(bad).proof()).isEmpty();
+                }
+                var authenticated = authenticateMetaSession(manager, issuer);
+                var user = authenticated.identity();
+                assertThat(user.principal()).isEqualTo("alice");
+                var operation = new ForegroundSqlSessionRequest("tenant-a", "alice", SessionOperation.OPEN,
+                        Sha256Digests.sha256Hex("open".getBytes(StandardCharsets.UTF_8)));
+                authenticated.bindSessionRequest(operation);
+                assertThat(manager.requireIssuedForegroundSessionProof(authenticated, operation)).isEqualTo(user);
+                var other = new ForegroundSqlSessionRequest("tenant-b", "alice", SessionOperation.OPEN,
+                        operation.parsedRequestSha256());
+                assertThatThrownBy(() -> manager.requireIssuedForegroundSessionProof(authenticated, other))
+                        .isInstanceOf(SecurityException.class);
+                var checks = security.accessControl();
+                assertThatThrownBy(() -> checks.checkCanAccessCatalog(user, "lake"))
+                        .isInstanceOf(org.pangrova.metadata.api.exception.CatalogBackendException.class);
+                selected.set(fixture.runtime);
+                fixture.runtime.start(18080);
+                verifyMetaCatalogPrivileges(fixture, security, user);
+                security.shutdown();
+                assertThatThrownBy(() -> manager.requireIssuedForegroundSessionProof(authenticated, operation))
+                        .isInstanceOf(SecurityException.class);
+                assertThatThrownBy(security::metaCatalogAuthority).isInstanceOf(IllegalStateException.class);
+            } finally {
+                security.shutdown();
+            }
+        }
+    }
+
+    private static org.pangrova.security.api.authentication.ForegroundAuthenticationProof authenticateMetaSession(
+            AuthenticationManager manager, SignedOidcIssuer issuer) throws Exception {
+        try (var request = new AuthenticationRequest(null, null, issuer.token("pangrova", true),
+                null, Map.of(), "127.0.0.1")) {
+            return manager.authenticateForeground(request).proof().orElseThrow();
+        }
+    }
+
+    private static void verifyMetaCatalogPrivileges(Fixture fixture, SecurityBootstrap security, UserIdentity user) {
+        var checks = security.accessControl();
+        var source = fixture.sourceAuthority;
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        source.catalogAclGrants = List.of(
+                catalogGrant(1, "SELECT", "CATALOG", "lake", null, null, now),
+                catalogGrant(2, "SHOW_COLUMNS", "TABLE", "lake", "raw", "events", now));
+        // An empty descriptor digest cannot be authorized, even with the exact catalog grant.
+        assertThatThrownBy(() -> checks.checkCanAccessCatalog(user, "lake"))
+                .isInstanceOf(org.pangrova.metadata.api.exception.CatalogBackendException.class)
+                .hasCauseInstanceOf(io.grpc.StatusRuntimeException.class);
+        source.catalogAclCatalog = source.catalogAclCatalog.toBuilder()
+                .setDescriptorSha256(ByteString.copyFrom(HexFormat.of().parseHex("aa".repeat(32)))).build();
+        int before = source.aclReads.get();
+        checks.checkCanAccessCatalog(user, "lake");
+        assertThat(source.aclReads.get()).isEqualTo(before + 1);
+        assertThat(source.lastCatalogAcl.getResolveTenantFromPrincipal()).isTrue();
+        assertThat(source.lastCatalogAcl.hasFileCheck()).isFalse();
+        assertThat(source.lastCatalogAcl.getTenant()).isEmpty();
+        var access = security.metaCatalogAuthority().read("tenant-a", "alice");
+        assertThat(access.visibleCatalogNames()).containsExactly("lake");
+        assertThat(source.lastCatalogAcl.getResolveTenantFromPrincipal()).isFalse();
+        assertThat(source.lastCatalogAcl.getTenant()).isEqualTo("tenant-a");
+        assertThatThrownBy(() -> checks.checkCanShowColumns(user, "lake", "raw", "*"))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        checks.checkCanShowColumns(user, "lake", "raw", "events");
+        assertThatThrownBy(() -> checks.checkCanShowColumns(user, "lake", "raw", "other"))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        assertThatThrownBy(() -> checks.checkCanShowTables(user, "lake", "raw"))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        assertThatThrownBy(() -> checks.checkCanAccessCatalog(null, "lake"))
+                .isInstanceOf(AccessDeniedException.class);
+        var foreign = new UserIdentity("alice", user.groups(), Map.of("tenant_id", "tenant-b"), Instant.now());
+        assertThatThrownBy(() -> checks.checkCanAccessCatalog(foreign, "lake"))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> checks.checkCanSelectFromTable(user, "lake", "raw", "events"))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        assertThatThrownBy(() -> checks.checkCanReadTableMetadata(user, "lake", "raw", "events"))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        assertThatThrownBy(() -> checks.getRowFilter(user, "lake", "raw", "events"))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        assertThatThrownBy(() -> checks.getColumnMasks(user, "lake", "raw", "events"))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        assertThatThrownBy(() -> checks.checkCanInsertIntoTable(user, "lake", "raw", "events"))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        assertThatThrownBy(() -> checks.checkCanCreateCatalog(user, "lake"))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        source.catalogAclGrants = List.of();
+        source.catalogAclRevision++;
+        assertThatThrownBy(() -> checks.checkCanAccessCatalog(user, "lake"))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        source.catalogAclUnavailable = true;
+        assertThatThrownBy(() -> checks.checkCanAccessCatalog(user, "lake"))
+                .isInstanceOf(AccessDeniedException.class);
+        source.catalogAclUnavailableReason = SourceAuthorityUnavailable.Reason.UNAVAILABLE;
+        assertThatThrownBy(() -> checks.checkCanAccessCatalog(user, "lake"))
+                .isInstanceOf(org.pangrova.metadata.api.exception.CatalogBackendException.class);
+        fixture.runtime.beginDrain();
+        assertThatThrownBy(access::visibleCatalogNames)
+                .isInstanceOf(org.pangrova.metadata.api.exception.CatalogBackendException.class);
+    }
+
+    @Test
     void metaCatalogAclAuthorityDrivesShowMetadataAndFailsClosedWithoutLocalFallback() throws Exception {
         // A renewal suspends local readiness. Exercise the ACL decisions on the production lease cadence.
         try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
             try (var cache = new org.pangrova.metadata.cache.TieredMetadataCache()) {
-                var registry = inventoryRegistry();
+                var projection = new MetaCatalogDeploymentProjection();
+                var registry = inventoryRegistry(projection);
                 registry.initialize();
                 try {
                     fixture.runtime.start(18080);
                     var authority = new CoordinatorMetaCatalogAuthority(fixture.runtime);
                     var executor = new org.pangrova.coordinator.query.statement.ShowDescribeExecutor(
-                            registry, null, authority);
+                            registry, authority, projection);
+                    var installed = projection.getCatalogDescriptor("lake").orElseThrow();
+                    var originalDigest = CatalogInstallationFixtures.inventoryDigest(installed);
                     Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
                     fixture.sourceAuthority.catalogAclCatalog = SourceCatalogAclCatalog.newBuilder()
                             .setCatalogName("lake").setCatalogIncarnation("catalog-inc")
                             .setDescriptorRevision(7)
-                            .setDescriptorSha256(ByteString.copyFrom(HexFormat.of().parseHex("aa".repeat(32))))
+                            .setDescriptorSha256(ByteString.copyFrom(HexFormat.of().parseHex(originalDigest)))
                             .setProvider("lance").setCatalogType("CONNECTOR")
                             .setCatalogState("ACTIVE").setDeploymentUse("SERVING")
                             .addAllowedTenants("tenant-a").build();
@@ -1341,6 +1512,19 @@ final class CoordinatorMetaRuntimeTlsTest {
                             .containsExactly("lake");
                     assertThat(executor.describeCatalog("lake", session)
                             .getString("catalog_name")).isEqualTo("lake");
+
+                    var originalCatalog = fixture.sourceAuthority.catalogAclCatalog;
+                    fixture.sourceAuthority.catalogAclCatalog = originalCatalog.toBuilder()
+                            .setDescriptorSha256(ByteString.copyFrom(HexFormat.of().parseHex("bb".repeat(32))))
+                            .build();
+                    assertThatThrownBy(() -> executor.describeCatalog("lake", session))
+                            .isInstanceOf(CatalogBackendException.class);
+                    assertThatThrownBy(() -> executor.executeShowCatalogs(session))
+                            .isInstanceOf(CatalogBackendException.class);
+                    assertThatThrownBy(() -> executor.executeShowSchemas(
+                            new org.pangrova.parser.api.ast.ShowSchemasStatement("lake"), session))
+                            .isInstanceOf(CatalogBackendException.class);
+                    fixture.sourceAuthority.catalogAclCatalog = originalCatalog;
 
                     fixture.sourceAuthority.catalogAclGrants = List.of(
                             catalogGrant(10, "SELECT", "SCHEMA", "lake", "raw", null, now),
@@ -1486,15 +1670,18 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     private static QuerySession metadataSession(String tenant) {
-        return new QuerySession("query-metadata", Map.of(), new UserIdentity("alice", java.util.Set.of(),
-                Map.of(), Instant.EPOCH), tenant, Optional.empty(),
+        return metadataSession(tenant, new UserIdentity("alice", java.util.Set.of(), Map.of(), Instant.EPOCH));
+    }
+
+    private static QuerySession metadataSession(String tenant, UserIdentity user) {
+        return new QuerySession("query-metadata", Map.of(), user, tenant, Optional.empty(),
                 new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
                 new QuerySession.SourceSelection(Map.of(), Map.of(), Map.of()), Map.of(), false,
                 java.util.OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
     }
 
-    private static org.pangrova.metadata.catalog.registry.CatalogRegistry inventoryRegistry() {
-        var projection = new MetaCatalogDeploymentProjection();
+    private static org.pangrova.metadata.catalog.registry.CatalogRegistry inventoryRegistry(
+            MetaCatalogDeploymentProjection projection) {
         var descriptor = new org.pangrova.metadata.api.catalog.CatalogDescriptor(
                 "lake", org.pangrova.metadata.api.enums.CatalogType.CONNECTOR, "lance",
                 org.pangrova.metadata.api.enums.CatalogState.ACTIVE,
@@ -1684,6 +1871,110 @@ final class CoordinatorMetaRuntimeTlsTest {
             assertThat(fixture.coordinator.current.getLifecycle())
                     .isEqualTo(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING);
         }
+    }
+
+    @Test
+    void showCatalogsUsesAuthenticatedMetaProjectionWithoutJdbcOrConnectorHandles() throws Exception {
+        var projection = new MetaCatalogDeploymentProjection();
+        var descriptor = CatalogInstallationFixtures.descriptor();
+        var payload = CatalogInstallationFixtures.encode(descriptor);
+        var location = ObjectLocation.forRoot("catalog-config", StorageType.S3, "s3://bucket/private/config",
+                "https://fixture.invalid", "region", Map.of(), Map.of());
+        var reads = new AtomicInteger();
+        try (var issuer = new SignedOidcIssuer();
+                var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.coordinator.policyScope = location.revisionScopeSha256();
+            fixture.runtime.configureCatalogBaselineInstaller(MetaCatalogBaselineInstaller.forProjection(
+                    projection, location, CatalogInstallationFixtures.provider(
+                            CatalogInstallationFixtures.exactAccessor(payload, reads))));
+            fixture.runtime.start(18080);
+            var record = CatalogInstallationFixtures.record(payload, location);
+            fixture.coordinator.change = record;
+            await().atMost(Duration.ofSeconds(5)).until(() -> fixture.coordinator.intervalCommits.get() == 1
+                    && fixture.runtime.readyLeaseLive());
+            assertThat(projection.getCatalogDescriptor(descriptor.name())).contains(descriptor);
+
+            var source = fixture.sourceAuthority;
+            source.allowedCatalogs = List.of(descriptor.name());
+            source.catalogAclCatalog = SourceCatalogAclCatalog.newBuilder()
+                    .setCatalogName(descriptor.name()).setCatalogIncarnation(descriptor.incarnationId())
+                    .setDescriptorRevision(descriptor.revision()).setDescriptorSha256(record.getDescriptorSha256())
+                    .setProvider(descriptor.provider()).setCatalogType(descriptor.type().name())
+                    .setCatalogState(descriptor.state().name()).setDeploymentUse(descriptor.deploymentUse().name())
+                    .addAllAllowedTenants(descriptor.allowedTenants().stream().sorted().toList()).build();
+            var config = PangrovaCoordinatorMain.buildBootstrapConfig(PangrovaConfiguration.fromYaml(Map.of(
+                    "metadata.enabled", "false", "tenant.enabled", "true", "security.enabled", "true",
+                    "security.auth.type", "OAUTH2", "security.auth.properties.issuer-uri", issuer.uri(),
+                    "security.auth.properties.audience", "pangrova")));
+            var security = SecurityBootstrap.meta(config, () -> fixture.runtime);
+            try {
+                security.start();
+                var user = authenticateMetaSession(security.authenticationManager(), issuer).identity();
+                verifyProjectedCatalogListing(fixture, security, user, projection);
+                assertThat(reads).hasValue(2);
+            } finally {
+                security.shutdown();
+            }
+        }
+    }
+
+    private static void verifyProjectedCatalogListing(Fixture fixture, SecurityBootstrap security, UserIdentity user,
+            MetaCatalogDeploymentProjection projection) {
+        var source = fixture.sourceAuthority;
+        var session = metadataSession("tenant-a", user);
+        var sessions = new MetaSqlSessionStore(fixture.runtime.sourceIssuerAuthority(), ignored -> Optional.empty());
+        var authority = security.metaCatalogAuthority();
+        assertThatThrownBy(() -> QueryExecutionBootstrap.metaSessionTasks(authority, projection, null))
+                .isInstanceOf(IllegalStateException.class);
+        var factory = new MetadataExecutionFactory(
+                QueryExecutionBootstrap.metaSessionTasks(authority, projection, sessions));
+        var dispatcher = new StatementDispatcher(
+                new StatementDispatcherContext(null, List.of(factory), List.of(), security.accessControl()),
+                QueryStateMachine::reserveJournalStatement);
+        var show = TimeTravelSqlClauses.extract("SHOW CATALOGS").statement();
+        assertThat(dispatcher.isRoutable(show)).isTrue();
+        assertThat(dispatcher.isRoutable(TimeTravelSqlClauses.extract("SET 'schema' = 'analytics'").statement()))
+                .isTrue();
+        assertThat(dispatcher.isRoutable(TimeTravelSqlClauses.extract("SHOW TABLES").statement())).isFalse();
+        var context = new StatementExecutionContext(new QueryStateMachine(), session.queryId(), session);
+        int before = source.aclReads.get();
+        assertThatThrownBy(() -> dispatcher.tryDispatch(context.stateMachine(), show, session.queryId(), session))
+                .hasMessageContaining("Coordinator statement grant");
+        assertThat(source.aclReads).hasValue(before);
+
+        // Exercise the registered metadata task separately from the durable dispatcher reservation above.
+        var original = source.catalogAclCatalog;
+        var grants = List.of(catalogGrant(1, "SELECT", "CATALOG", original.getCatalogName(), null, null,
+                Instant.now().truncatedTo(ChronoUnit.MICROS)));
+        source.catalogAclGrants = grants;
+        var result = factory.execute(show, context);
+        assertThat(result.columnNames()).containsExactly("catalog_name");
+        assertThat(result.rows()).extracting(row -> row.getString("catalog_name"))
+                .containsExactly(original.getCatalogName());
+        assertThat(source.aclReads).hasValue(before + 1);
+        source.catalogAclGrants = List.of();
+        source.catalogAclRevision++;
+        var denied = factory.execute(show, context);
+        assertThat(denied.columnNames()).containsExactly("catalog_name");
+        assertThat(denied.rows()).isEmpty();
+        source.catalogAclGrants = grants;
+        source.catalogAclRevision++;
+        source.catalogAclCatalog = original.toBuilder().setDescriptorSha256(
+                ByteString.copyFrom(HexFormat.of().parseHex("ab".repeat(32)))).build();
+        assertThatThrownBy(() -> factory.execute(show, context)).isInstanceOf(CatalogBackendException.class)
+                .hasMessageContaining("installed baseline");
+        source.catalogAclCatalog = original.toBuilder().setDescriptorRevision(original.getDescriptorRevision() + 1)
+                .build();
+        assertThatThrownBy(() -> factory.execute(show, context)).isInstanceOf(CatalogBackendException.class);
+        source.catalogAclCatalog = original;
+        source.catalogAclUnavailable = true;
+        source.catalogAclUnavailableReason = SourceAuthorityUnavailable.Reason.UNAVAILABLE;
+        assertThatThrownBy(() -> factory.execute(show, context)).isInstanceOf(CatalogBackendException.class);
+        assertThat(source.aclReads).hasValue(before + 5);
+        source.catalogAclUnavailable = false;
+        fixture.runtime.beginDrain();
+        assertThatThrownBy(() -> factory.execute(show, context)).isInstanceOf(CatalogBackendException.class);
+        assertThat(source.aclReads).hasValue(before + 5);
     }
 
     @Test
@@ -2339,7 +2630,7 @@ final class CoordinatorMetaRuntimeTlsTest {
 
     @Test
     void stageSubmitDiscoveryPublicationAndRedemptionEachPinOneMetaAcl() throws Exception {
-        var registry = inventoryRegistry();
+        var registry = inventoryRegistry(new MetaCatalogDeploymentProjection());
         registry.initialize();
         try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
             fixture.runtime.start(18080);
@@ -2563,6 +2854,268 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     @Test
+    void dedicatedMetaQueryHostRegistersSecuresHttpAndRetiresWithoutJdbc() throws Exception {
+        verifyDedicatedMetaHost(false);
+    }
+
+    @Test
+    void dedicatedMetaQueryCloseFailureRetainsIncarnationUntilAllOwnersExit() throws Exception {
+        verifyDedicatedMetaHost(true);
+    }
+
+    private void verifyDedicatedMetaHost(boolean failJournalClose) throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new MetaAuthorityFixture()) {
+            var ledger = temporary.resolve("admission");
+            var config = dedicatedQueryConfig(issuer, Map.of());
+            var bootstrap = new CoordinatorBootstrap(config, ledger);
+            bootstrap.configureMetaDeployment(fixture.selected);
+            bootstrap.configureMetaSqlSession(fixture.sqlSessionSettings);
+            var journal = new FrameObjectProvider();
+            var frames = OriginalTaskHarness.frameProvider();
+            bootstrap.configureMetaQueryJournalProvider(ObjectLocation.forRoot("query-journal", StorageType.S3,
+                    "s3://bucket/private/query-journal", "https://fixture.invalid", "region", Map.of(), Map.of()),
+                    journal);
+            bootstrap.configureMetaSourceFrameProvider(OriginalTaskHarness.location(), frames);
+            ProcessIncarnationStore.Identity process;
+            var starter = ManagedExecutorFactory.newSingleThreadExecutor("meta-coordinator-start");
+            try {
+                var started = starter.submit(bootstrap::start);
+                process = await().atMost(Duration.ofSeconds(10)).ignoreException(IOException.class).until(() -> {
+                    if (started.isDone()) {
+                        started.get();
+                        throw new AssertionError("Host started without operator enrollment");
+                    }
+                    return ProcessIncarnationStore.readPublishedIdentity(ledger);
+                }, java.util.Objects::nonNull);
+                assertThat(bootstrap.isStarted()).isFalse();
+                assertThat(fixture.coordinator.current).isNull();
+                fixture.coordinator.enrolledIncarnation = process.incarnationId();
+                Files.createFile(fixture.selected.enrollmentReadyDirectory().resolve(process.ownershipDomainId()
+                                + "." + process.incarnationId() + "." + fixture.selected.leafSha256() + ".ready"),
+                        java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                                java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")));
+                started.get(30, TimeUnit.SECONDS);
+                assertThat(bootstrap.isStarted()).isTrue();
+                assertThat(bootstrap.metadataDataSource()).isNull();
+                assertThat(bootstrap.coordinatorRegistry()).isNull();
+                assertThat(bootstrap.getQueryManager()).isNotNull();
+                assertThatThrownBy(() -> ProcessIncarnationStore.open(ledger))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("already owned");
+                assertReadyHost(bootstrap, fixture, config, process);
+                if (failJournalClose) {
+                    journal.closeFailure = new IllegalStateException("journal owner still closing");
+                    for (int attempt = 1; attempt <= 2; attempt++) {
+                        assertThatThrownBy(bootstrap::shutdown).isSameAs(journal.closeFailure);
+                        assertThat(journal.closes).hasValue(attempt);
+                        assertThat(frames.closes).hasValue(1);
+                        assertThatThrownBy(() -> ProcessIncarnationStore.open(ledger))
+                                .isInstanceOf(IllegalStateException.class).hasMessageContaining("already owned");
+                    }
+                }
+            } finally {
+                journal.closeFailure = null;
+                starter.shutdownNow();
+                try {
+                    bootstrap.shutdown();
+                } finally {
+                    assertThat(starter.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+                }
+            }
+            assertThat(frames.closes).hasValue(1);
+            assertThat(journal.closes).hasValue(failJournalClose ? 3 : 1);
+            assertThat(bootstrap.isStarted()).isFalse();
+            assertThat(fixture.coordinator.events).containsExactly("register", "markReady", "beginDrain", "retire");
+            assertThat(fixture.coordinator.current.getLifecycle())
+                    .isEqualTo(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED);
+            assertThat(fixture.coordinator.current.getFence().getIdentity().getIncarnation())
+                    .isEqualTo(process.incarnationId());
+            var successor = ProcessIncarnationStore.open(ledger);
+            try {
+                assertThat(successor.isRetired(process)).isTrue();
+            } finally {
+                successor.closeAfterDrain(() -> {});
+            }
+        }
+    }
+
+    private static CoordinatorBootstrapConfig dedicatedQueryConfig(SignedOidcIssuer issuer,
+            Map<String, String> overrides) {
+        var settings = new java.util.HashMap<>(Map.of(
+                "coordinator.id", COORDINATOR_ID,
+                "coordinator.port", "0",
+                "coordinator.host", "127.0.0.1",
+                "coordinator.role", "QUERY",
+                "governance.enabled", "false",
+                "streaming.enabled", "false",
+                "metadata.enabled", "false",
+                "tenant.enabled", "true"));
+        settings.putAll(Map.of(
+                "security.enabled", "true",
+                "security.auth.type", "OAUTH2",
+                "security.auth.properties.issuer-uri", issuer.uri(),
+                "security.auth.properties.audience", "pangrova",
+                "coordinator.internal-auth-secret", "host-test-worker-service-credential",
+                "coordinator.query-peer-key", "host-test-peer-credential-separate-from-workers"));
+        settings.putAll(overrides);
+        return PangrovaCoordinatorMain.buildBootstrapConfig(PangrovaConfiguration.fromYaml(settings));
+    }
+
+    @Test
+    void configuredObjectRoutesOpenOnceBeforeEnrollmentAndRollbackBorrowersOnFailure() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new MetaAuthorityFixture()) {
+            var ledger = temporary.resolve("route-open-failure");
+            var bootstrap = new CoordinatorBootstrap(dedicatedQueryConfig(issuer, Map.of()), ledger);
+            bootstrap.configureMetaDeployment(fixture.selected);
+            bootstrap.configureMetaSqlSession(fixture.sqlSessionSettings);
+            var journal = ObjectLocation.forRoot("journal", StorageType.S3, "s3://bucket/private/query-journal",
+                    "https://fixture.invalid", "region",
+                    Map.of("access-key-id", "fixture-key", "secret-access-key", "fixture-secret"), Map.of());
+            var noCredentials = ObjectLocation.forRoot("catalog", StorageType.S3, "s3://bucket/private/catalog",
+                    "https://fixture.invalid", "region", Map.of(), Map.of());
+            bootstrap.configureMetaObjectLocations(journal, Optional.of(noCredentials), Optional.empty());
+            var frames = OriginalTaskHarness.frameProvider();
+            bootstrap.configureMetaSourceFrameProvider(OriginalTaskHarness.location(), frames);
+            try {
+                assertThatThrownBy(bootstrap::start).hasMessageContaining("Incomplete explicit S3 credentials");
+                assertThat(Files.exists(ledger)).isFalse();
+                assertThat(fixture.coordinator.events).isEmpty();
+                assertThat(frames.closes).hasValue(1);
+                assertThatThrownBy(bootstrap::start).hasMessageContaining("one-shot");
+            } finally {
+                bootstrap.shutdown();
+            }
+            assertThat(frames.closes).hasValue(1);
+        }
+    }
+
+    @Test
+    void dedicatedMetaPreflightFailurePreservesCauseAndClosesIndependentRoutes() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new MetaAuthorityFixture()) {
+            var ledger = temporary.resolve("owner-failure");
+            var config = dedicatedQueryConfig(issuer, Map.of("governance.enabled", "true"));
+            var bootstrap = new CoordinatorBootstrap(config, ledger);
+            bootstrap.configureMetaDeployment(fixture.selected);
+            bootstrap.configureMetaSqlSession(fixture.sqlSessionSettings);
+            var catalog = new FrameObjectProvider();
+            var journal = new FrameObjectProvider();
+            var frames = OriginalTaskHarness.frameProvider();
+            bootstrap.configureMetaCatalogConfigProvider(OriginalTaskHarness.location(), catalog);
+            bootstrap.configureMetaQueryJournalProvider(OriginalTaskHarness.location(), journal);
+            bootstrap.configureMetaSourceFrameProvider(OriginalTaskHarness.location(), frames);
+            catalog.closeFailure = new IllegalStateException("catalog owner still closing");
+            try {
+                assertThatThrownBy(bootstrap::start).isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("Meta query serving without JDBC")
+                        .hasSuppressedException(catalog.closeFailure);
+                assertThat(Files.exists(ledger)).isFalse();
+                assertThat(journal.closes).hasValue(1);
+                assertThat(frames.closes).hasValue(1);
+                assertThat(catalog.closes).hasValue(1);
+                assertThatThrownBy(bootstrap::shutdown).isSameAs(catalog.closeFailure);
+            } finally {
+                catalog.closeFailure = null;
+                bootstrap.shutdown();
+            }
+            assertThat(catalog.closes).hasValue(3);
+            assertThat(journal.closes).hasValue(1);
+            assertThat(frames.closes).hasValue(1);
+        }
+    }
+
+    @Test
+    @org.junit.jupiter.api.parallel.ResourceLock(org.junit.jupiter.api.parallel.Resources.SYSTEM_PROPERTIES)
+    void dedicatedMetaQueryRejectsControlLeaseBeforeOpeningTheProcessLedger() throws Exception {
+        String property = "pangrova.coordination.lease.backend";
+        String previous = System.getProperty(property);
+        try (var issuer = new SignedOidcIssuer(); var fixture = new MetaAuthorityFixture()) {
+            System.setProperty(property, "jdbc");
+            var ledger = temporary.resolve("lease-conflict");
+            var bootstrap = new CoordinatorBootstrap(dedicatedQueryConfig(issuer, Map.of()), ledger);
+            bootstrap.configureMetaDeployment(fixture.selected);
+            bootstrap.configureMetaSqlSession(fixture.sqlSessionSettings);
+            var journal = new FrameObjectProvider();
+            bootstrap.configureMetaQueryJournalProvider(OriginalTaskHarness.location(), journal);
+            var starter = ManagedExecutorFactory.newSingleThreadExecutor("meta-lease-conflict");
+            try {
+                var started = starter.submit(bootstrap::start);
+                await().atMost(Duration.ofSeconds(10)).until(() -> started.isDone() || Files.exists(ledger));
+                assertThat(Files.exists(ledger)).isFalse();
+                assertThatThrownBy(() -> started.get(5, TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("cannot select a control lease backend");
+                assertThat(fixture.coordinator.events).isEmpty();
+                assertThat(journal.closes).hasValue(1);
+            } finally {
+                starter.shutdownNow();
+                try {
+                    bootstrap.shutdown();
+                } finally {
+                    assertThat(starter.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+                }
+            }
+            assertThat(journal.closes).hasValue(1);
+        } finally {
+            if (previous == null) System.clearProperty(property);
+            else System.setProperty(property, previous);
+        }
+    }
+
+    @Test
+    void dedicatedMetaQueryRejectsConflictingOwnersBeforeEnrollment() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new MetaAuthorityFixture()) {
+            var ledger = temporary.resolve("conflict");
+            for (var conflict : List.of(Map.of("coordinator.role", "COMBINED"),
+                    Map.of("governance.enabled", "true"), Map.of("streaming.enabled", "true"),
+                    Map.of("coordinator.ha.ddl-leader-routing", "true"),
+                    Map.of("metadata.jdbc-url", "jdbc:postgresql://invalid/conflict"),
+                    Map.of("tenant.enabled", "false"))) {
+                var bootstrap = new CoordinatorBootstrap(dedicatedQueryConfig(issuer, conflict), ledger);
+                bootstrap.configureMetaDeployment(fixture.selected);
+                bootstrap.configureMetaSqlSession(fixture.sqlSessionSettings);
+                var journal = new FrameObjectProvider();
+                bootstrap.configureMetaQueryJournalProvider(ObjectLocation.forRoot("query-journal", StorageType.S3,
+                        "s3://bucket/private/query-journal", "https://fixture.invalid", "region", Map.of(), Map.of()),
+                        journal);
+                try {
+                    assertThatThrownBy(bootstrap::start).as("conflict %s", conflict.keySet())
+                            .isInstanceOf(IllegalStateException.class).hasMessageContaining("Meta quer");
+                    assertThat(bootstrap.isStarted()).isFalse();
+                    assertThat(fixture.coordinator.events).isEmpty();
+                    assertThat(Files.exists(ledger)).isFalse();
+                    assertThat(journal.closes).hasValue(1);
+                } finally {
+                    bootstrap.shutdown();
+                }
+                assertThat(journal.closes).hasValue(1);
+            }
+        }
+    }
+
+    private static void assertReadyHost(CoordinatorBootstrap bootstrap, MetaAuthorityFixture fixture,
+            CoordinatorBootstrapConfig config, ProcessIncarnationStore.Identity process) throws Exception {
+        int port = bootstrap.getHttpPort();
+        assertThat(port).isPositive();
+        String host = config.coordinatorTransportAdvertisedHost();
+        var registration = CoordinatorRegistration.newBuilder()
+                .setIdentity(CoordinatorProcessIdentity.newBuilder().setCoordinatorId(COORDINATOR_ID)
+                        .setIncarnation(process.incarnationId()))
+                .setHost(host).setHttpPort(port).build();
+        var ready = fixture.coordinator.current;
+        assertThat(ready.getLifecycle()).isEqualTo(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY);
+        assertThat(ready.getFence().getIdentity()).isEqualTo(registration.getIdentity());
+        assertThat(ready.getRegistrationSha256()).isEqualTo(registrationSha256(registration));
+        assertThat(bootstrap.queryOwnerEndpoint(port)).isEqualTo(
+                new QueryOwnerEndpoint(COORDINATOR_ID, process.incarnationId(), host, port));
+        assertThat(bootstrap.getWorkerManager().getActiveWorkers()).extracting(WorkerInfo::workerId)
+                .containsExactly("worker-a");
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/v1/query/submit"))
+                .timeout(Duration.ofSeconds(5)).header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString("{\"query\":\"SELECT 1\"}")).build();
+        var response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.discarding());
+        assertThat(response.statusCode()).isEqualTo(401);
+    }
+
+    @Test
     void enrollmentUsesPublishedProcessAndRequiresAnExactProtectedSignal() throws Exception {
         try (var fixture = new Fixture()) {
             var ledger = temporary.resolve("admission");
@@ -2612,7 +3165,8 @@ final class CoordinatorMetaRuntimeTlsTest {
         }
     }
 
-    private final class Fixture implements AutoCloseable {
+    /** Only the remote authority and TLS credentials. The host opens its own production channels. */
+    private class MetaAuthorityFixture implements AutoCloseable {
         final TestTlsAuthority authority;
         final TestTlsAuthority.Identity serverIdentity;
         final TestTlsAuthority.Identity clientIdentity;
@@ -2628,13 +3182,8 @@ final class CoordinatorMetaRuntimeTlsTest {
         final int port;
         final MetaDeploymentSettings settings;
         final MetaDeploymentSettings.CoordinatorIdentity selected;
-        final CoordinatorMetaRuntime runtime;
 
-        Fixture() throws Exception {
-            this(TUNING);
-        }
-
-        Fixture(CoordinatorMetaRuntime.Tuning tuning) throws Exception {
+        MetaAuthorityFixture() throws Exception {
             authority = new TestTlsAuthority(temporary);
             serverIdentity = authority.issue("meta", "localhost", false);
             clientIdentity = authority.issue("coordinator", "localhost", false);
@@ -2665,15 +3214,34 @@ final class CoordinatorMetaRuntimeTlsTest {
                     authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(),
                     fingerprint(serverIdentity.certificateChain()));
             selected = settings.coordinatorIdentity(temporary.toRealPath());
+        }
+
+        @Override
+        public void close() throws Exception {
+            server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            authority.close();
+        }
+    }
+
+    private final class Fixture extends MetaAuthorityFixture {
+        final CoordinatorMetaRuntime runtime;
+
+        Fixture() throws Exception {
+            this(TUNING);
+        }
+
+        Fixture(CoordinatorMetaRuntime.Tuning tuning) throws Exception {
             runtime = new CoordinatorMetaRuntime(selected, COORDINATOR_ID, INCARNATION,
                     "coordinator.example", NATIVE, tuning, sqlSessionSettings);
         }
 
         @Override
         public void close() throws Exception {
-            runtime.close();
-            server.shutdownNow().awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS);
-            authority.close();
+            try {
+                runtime.close();
+            } finally {
+                super.close();
+            }
         }
     }
 
@@ -2742,6 +3310,7 @@ final class CoordinatorMetaRuntimeTlsTest {
         volatile boolean unavailableRetirement;
         private CoordinatorMembershipMutationRequest lostRequest;
         final AtomicReference<Runnable> beforeRenewalReply = new AtomicReference<>();
+        volatile String enrolledIncarnation = INCARNATION;
         volatile CoordinatorProcessFence predecessor;
         volatile CoordinatorProcessFence registrationPredecessor;
         volatile boolean foreignEnrollment;
@@ -2758,7 +3327,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                 StreamObserver<ReadCoordinatorEnrollmentResponse> out) {
             var enrollment = CurrentCoordinatorEnrollment.newBuilder().setRoute(request.getRoute())
                     .setIdentity(CoordinatorProcessIdentity.newBuilder()
-                            .setCoordinatorId(COORDINATOR_ID).setIncarnation(INCARNATION))
+                            .setCoordinatorId(COORDINATOR_ID).setIncarnation(enrolledIncarnation))
                     .setCertificateSha256(leaf).setEnrollmentRevision(1)
                     .setRootApplied(log(current == null ? 2 : current.getAppliedRevision()))
                     .setObservedAt(at(Instant.now().minusMillis(10)));

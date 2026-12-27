@@ -568,6 +568,41 @@ final class SourceSelectedReadsTlsTest {
     }
 
     @Test
+    void principalCatalogAclSelectsOneCutWithoutClaimOrFilePrivileges() throws Exception {
+        try (var f = new Fixture()) {
+            Instant deadline = Instant.now().plusSeconds(30);
+            var client = f.client.sourceCatalogAuthority(ROUTE);
+            var verified = assertInstanceOf(SourceCatalogAuthorityClient.VerifiedCatalogAcl.class,
+                    client.readPrincipalCatalogAcl("alice", deadline, workflow(deadline)));
+            verified.requireLive();
+            assertEquals("alice", verified.observation().principal());
+            assertEquals("tenant-a", verified.observation().tenant());
+            assertTrue(verified.observation().canSelectTable("lake", "raw", "events"));
+            assertFalse(verified.observation().canAccessCatalog("lake"));
+            var request = f.service.lastCatalogAcl;
+            assertTrue(request.getResolveTenantFromPrincipal());
+            assertTrue(request.getTenant().isEmpty());
+            assertTrue(request.getCatalog().isEmpty());
+            assertFalse(request.getMembershipOnly());
+            assertFalse(request.hasFileCheck());
+            assertFalse(verified.observation().checked());
+            for (int mode : List.of(44, 46, 49, 55, 56, 57)) {
+                f.service.mode = mode;
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> client.readPrincipalCatalogAcl("alice", deadline, workflow(deadline)))
+                        .getStatus().getCode(), "mode " + mode);
+            }
+            f.service.mode = 40;
+            var denied = assertInstanceOf(SourceCatalogAuthorityClient.Unavailable.class,
+                    client.readPrincipalCatalogAcl("alice", deadline, workflow(deadline)));
+            assertEquals(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED, denied.reason());
+            f.service.mode = 41;
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
+                    () -> client.readPrincipalCatalogAcl("alice", deadline, workflow(deadline))).getStatus().getCode());
+        }
+    }
+
+    @Test
     void exactFileAclReadResolvesPrincipalTenantAndValidatesFileGrants() throws Exception {
         try (var f = new Fixture()) {
             Instant deadline = Instant.now().plusSeconds(30);
@@ -679,6 +714,9 @@ final class SourceSelectedReadsTlsTest {
             if (mode == 45) observation.setObservationExpiresAt(at(now.plusSeconds(6)));
             if (mode == 46) observation.setAuthorizationRevision(0);
             if (mode == 49) observation.setTenantActive(false);
+            if (mode == 55) observation.clearTenant();
+            if (mode == 56) observation.setPrincipal("foreign");
+            if (mode == 57) observation.setChecked(true);
             if (mode == 50) observation.setChecked(false);
             if (mode == 51) {
                 observation.setAuthorized(true).clearRoleGrants().addRoleGrants(

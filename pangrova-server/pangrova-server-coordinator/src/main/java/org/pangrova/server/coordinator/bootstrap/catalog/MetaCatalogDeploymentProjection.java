@@ -1,7 +1,12 @@
 package org.pangrova.server.coordinator.bootstrap.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
+import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogProjection;
+import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
+import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
+import org.pangrova.metadata.api.exception.CatalogBackendException;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metastore.client.CoordinatorMembershipSession.CatalogPublication;
 import org.pangrova.persistence.catalog.api.catalog.CatalogDeploymentRepository;
@@ -21,33 +26,50 @@ import java.util.concurrent.atomic.AtomicReference;
  * an independent catalog mutation.
  */
 @Internal
-public final class MetaCatalogDeploymentProjection implements CatalogDeploymentRepository {
-    private final AtomicReference<Map<String, CatalogDescriptor>> current = new AtomicReference<>(Map.of());
-    private final Map<CatalogDeploymentIdentity, CatalogDescriptor> history = new ConcurrentHashMap<>();
+public final class MetaCatalogDeploymentProjection implements CatalogDeploymentRepository, CatalogProjection {
+    /** The exact Meta commitment also covers the configuration object and provider receipt. */
+    record Entry(CatalogDescriptor descriptor, String commitment) {
+        Entry {
+            Objects.requireNonNull(descriptor, "descriptor");
+            if (!Sha256Digests.isSha256Hex(commitment)) {
+                throw new IllegalArgumentException("Invalid Meta catalog descriptor commitment");
+            }
+        }
+    }
+
+    /** A verified empty baseline is distinct from a node that has not yet published a baseline. */
+    private record Roster(boolean installed, Map<String, Entry> entries) {}
+
+    private final AtomicReference<Roster> current = new AtomicReference<>(new Roster(false, Map.of()));
+    private final Map<CatalogDeploymentIdentity, Entry> history = new ConcurrentHashMap<>();
 
     /** A complete roster replaces every current cell when the original MarkReady is confirmed. */
-    CatalogPublication prepare(List<CatalogDescriptor> verifiedDescriptors, int maximumCatalogs) {
+    CatalogPublication prepare(List<Entry> verifiedDescriptors, int maximumCatalogs) {
         return prepare(verifiedDescriptors, maximumCatalogs, true);
     }
 
     /** A contiguous interval only replaces its affected cells. */
-    CatalogPublication prepareChanges(List<CatalogDescriptor> affected, int maximumCatalogs) {
+    CatalogPublication prepareChanges(List<Entry> affected, int maximumCatalogs) {
         return prepare(affected, maximumCatalogs, false);
     }
 
-    private CatalogPublication prepare(List<CatalogDescriptor> verifiedDescriptors, int maximumCatalogs,
+    private CatalogPublication prepare(List<Entry> verifiedDescriptors, int maximumCatalogs,
             boolean complete) {
-        var prior = current.get();
+        var expected = current.get();
+        if (!complete && !expected.installed()) {
+            throw new IllegalStateException("A catalog interval requires an acknowledged baseline");
+        }
+        var prior = expected.entries();
         Objects.requireNonNull(verifiedDescriptors, "verifiedDescriptors");
         var descriptors = List.copyOf(verifiedDescriptors);
         if (maximumCatalogs <= 0 || descriptors.size() > maximumCatalogs) {
             throw new IllegalArgumentException("Verified catalog baseline exceeds its committed bound");
         }
-        var selected = new TreeMap<String, CatalogDescriptor>();
-        for (var descriptor : descriptors) {
-            Objects.requireNonNull(descriptor, "catalog descriptor");
-            if (selected.putIfAbsent(descriptor.name(), descriptor) != null) {
-                throw new IllegalArgumentException("Duplicate verified catalog baseline name: " + descriptor.name());
+        var selected = new TreeMap<String, Entry>();
+        for (var entry : descriptors) {
+            String name = entry.descriptor().name();
+            if (selected.putIfAbsent(name, entry) != null) {
+                throw new IllegalArgumentException("Duplicate verified catalog baseline name: " + name);
             }
         }
         if (!complete) {
@@ -56,10 +78,10 @@ public final class MetaCatalogDeploymentProjection implements CatalogDeploymentR
                 throw new IllegalArgumentException("Verified catalog interval exceeds the complete roster bound");
             }
         }
-        for (var descriptor : descriptors) {
-            var identity = descriptor.identity();
+        for (var entry : descriptors) {
+            var identity = entry.descriptor().identity();
             var previous = revision(prior, identity);
-            if (previous != null && !previous.equals(descriptor)) {
+            if (previous != null && !previous.equals(entry)) {
                 throw new IllegalStateException("Verified catalog revision changed its immutable descriptor: "
                         + identity);
             }
@@ -67,15 +89,40 @@ public final class MetaCatalogDeploymentProjection implements CatalogDeploymentR
         // Archive only previously acknowledged cells, before their replacement can become
         // visible. An abandoned candidate adds no new identity. Work is bounded by the
         // installed roster and never copies the history accumulated across earlier cuts.
-        prior.forEach((name, descriptor) -> {
-            if (!descriptor.equals(selected.get(name))) history.putIfAbsent(descriptor.identity(), descriptor);
+        prior.forEach((name, entry) -> {
+            if (!entry.equals(selected.get(name))) history.putIfAbsent(entry.descriptor().identity(), entry);
         });
-        return CatalogPublication.replace(current, prior, Collections.unmodifiableMap(selected));
+        return CatalogPublication.replace(current, expected, new Roster(true, Collections.unmodifiableMap(selected)));
     }
 
-    private CatalogDescriptor revision(Map<String, CatalogDescriptor> roster, CatalogDeploymentIdentity identity) {
+    private Entry revision(Map<String, Entry> roster, CatalogDeploymentIdentity identity) {
         var active = roster.get(identity.catalogName());
-        return active != null && identity.equals(active.identity()) ? active : history.get(identity);
+        return active != null && identity.equals(active.descriptor().identity()) ? active : history.get(identity);
+    }
+
+    /** Validate the entire authorized listing against a single acknowledged roster, never the archive. */
+    @Override
+    public void requireCurrent(String tenant, List<CatalogSnapshot> visible) {
+        if (tenant == null || tenant.isBlank()) {
+            throw new CatalogBackendException("Authenticated tenant is required for the Meta catalog projection");
+        }
+        var installed = current.get();
+        if (!installed.installed()) {
+            throw new CatalogBackendException("Meta catalog baseline is not installed");
+        }
+        for (var snapshot : visible) {
+            var entry = installed.entries().get(snapshot.name());
+            if (entry == null || !snapshot.matches(entry.descriptor())
+                    || !Sha256Digests.equalSha256(snapshot.descriptorSha256(), entry.commitment())
+                    || entry.descriptor().deploymentUse() != CatalogDeploymentUse.SERVING
+                    || !entry.descriptor().allowedTenants().isEmpty()
+                            && !entry.descriptor().allowedTenants().contains(tenant)) {
+                throw new CatalogBackendException("Meta catalog listing differs from the installed baseline");
+            }
+        }
+        if (current.get() != installed) {
+            throw new CatalogBackendException("Meta catalog baseline changed during metadata read");
+        }
     }
 
     @Override
@@ -86,7 +133,7 @@ public final class MetaCatalogDeploymentProjection implements CatalogDeploymentR
     @Override
     public Optional<CatalogDescriptor> getCatalogDescriptor(String name) {
         Objects.requireNonNull(name, "name");
-        return Optional.ofNullable(current.get().get(name));
+        return Optional.ofNullable(current.get().entries().get(name)).map(Entry::descriptor);
     }
 
     @Override
@@ -96,7 +143,7 @@ public final class MetaCatalogDeploymentProjection implements CatalogDeploymentR
         Objects.requireNonNull(incarnationId, "incarnationId");
         if (name.isBlank() || incarnationId.isBlank() || revision < 1) return Optional.empty();
         var identity = new CatalogDeploymentIdentity(name, incarnationId, revision);
-        return Optional.ofNullable(revision(current.get(), identity));
+        return Optional.ofNullable(revision(current.get().entries(), identity)).map(Entry::descriptor);
     }
 
     @Override
@@ -106,7 +153,7 @@ public final class MetaCatalogDeploymentProjection implements CatalogDeploymentR
 
     @Override
     public List<CatalogDescriptor> listAllCatalogDescriptors() {
-        return List.copyOf(current.get().values());
+        return current.get().entries().values().stream().map(Entry::descriptor).toList();
     }
 
     private static UnsupportedOperationException readOnly() {

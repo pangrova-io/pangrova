@@ -14,6 +14,8 @@ import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.config.ConfigValidator;
 import org.pangrova.config.constants.CoordinatorOptions;
 import org.pangrova.scheduler.api.resource.SpillBudget;
+import org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings;
+import org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.Purpose;
 import org.pangrova.server.bootstrap.ServerConfigurationLoader;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.VerifiedRealtimeDeployment;
@@ -302,44 +304,19 @@ public final class PangrovaCoordinatorMain {
         if (selected.isEmpty()) return;
         bootstrap.configureMetaDeployment(selected.orElseThrow());
         bootstrap.configureMetaSqlSession(org.pangrova.config.MetaSqlSessionSettings.from(configuration));
-        var journalLocation = org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.read(configuration,
-                org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.Purpose.QUERY_JOURNAL_PROVIDER);
-        var journalAccessor = org.pangrova.filesystem.api.object.ObjectStoreProviders.openExplicit(
-                journalLocation.profile());
-        try {
-            bootstrap.configureMetaQueryJournalProvider(journalLocation, journalAccessor);
-        } catch (RuntimeException failure) {
-            journalAccessor.close();
-            throw failure;
-        }
-        boolean catalogConfigRoute = configuration.toMap().keySet().stream()
+        var keys = configuration.toMap().keySet();
+        boolean catalogConfigRoute = keys.stream()
                 .anyMatch(key -> key.startsWith("meta.catalog-config-provider.storage."));
-        if (catalogConfigRoute) {
-            var location = org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.read(configuration,
-                    org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.Purpose.CATALOG_CONFIG_PROVIDER);
-            org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider accessor =
-                    org.pangrova.filesystem.api.object.ObjectStoreProviders.openExplicit(location.profile());
-            try {
-                bootstrap.configureMetaCatalogConfigProvider(location, accessor);
-            } catch (RuntimeException failure) {
-                accessor.close();
-                throw failure;
-            }
-        }
-        boolean sourceFrameRoute = configuration.toMap().keySet().stream()
+        boolean sourceFrameRoute = keys.stream()
                 .anyMatch(key -> key.startsWith("meta.source-frame-provider.storage."));
-        if (sourceFrameRoute) {
-            var location = org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.read(configuration,
-                    org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.Purpose.SOURCE_FRAME_PROVIDER);
-            org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider accessor =
-                    org.pangrova.filesystem.api.object.ObjectStoreProviders.openExplicit(location.profile());
-            try {
-                bootstrap.configureMetaSourceFrameProvider(location, accessor);
-            } catch (RuntimeException failure) {
-                accessor.close();
-                throw failure;
-            }
-        }
+        bootstrap.configureMetaObjectLocations(
+                MetaPrivateObjectRouteSettings.read(configuration, Purpose.QUERY_JOURNAL_PROVIDER),
+                catalogConfigRoute ? java.util.Optional.of(
+                        MetaPrivateObjectRouteSettings.read(configuration, Purpose.CATALOG_CONFIG_PROVIDER))
+                        : java.util.Optional.empty(),
+                sourceFrameRoute ? java.util.Optional.of(
+                        MetaPrivateObjectRouteSettings.read(configuration, Purpose.SOURCE_FRAME_PROVIDER))
+                        : java.util.Optional.empty());
         LOG.info("event=coordinator_membership_selected type=MetaServer catalogConfigRoute={} sourceFrameRoute={}",
                 catalogConfigRoute, sourceFrameRoute);
     }
@@ -636,7 +613,8 @@ public final class PangrovaCoordinatorMain {
                 config.getBoolean(CoordinatorOptions.OPERATIONS_ENABLED),
                 config.getBoolean(CoordinatorOptions.SPECULATION_ENABLED),
                 false, config.getBoolean(CoordinatorOptions.INDEXING_ENABLED),
-                config.getBoolean(CoordinatorOptions.EMBEDDING_ENABLED), false,
+                config.getBoolean(CoordinatorOptions.EMBEDDING_ENABLED),
+                config.getBoolean(CoordinatorOptions.DDL_LEADER_ROUTING_ENABLED),
                 shuffleMode, shuffleEndpoints, provider, settings);
     }
 

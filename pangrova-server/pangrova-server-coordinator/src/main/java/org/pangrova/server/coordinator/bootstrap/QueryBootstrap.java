@@ -52,6 +52,7 @@ import org.pangrova.coordinator.query.execution.dispatch.dag.DAGDispatchEngine;
 import org.pangrova.query.api.stage.StageCompletionCallback;
 import org.pangrova.coordinator.query.task.TaskStatusReceiver;
 import org.pangrova.coordinator.query.task.TaskStatusReceiverContext;
+import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
 import org.pangrova.coordinator.result.CoordinatorResultService;
 import org.pangrova.coordinator.scheduler.RemoteTaskDispatcher;
 import org.pangrova.scheduler.placement.TaskScheduler;
@@ -139,14 +140,25 @@ final class QueryBootstrap {
     private MetaQueryJournalLifecycle.Authority metaQueryJournal;
     private WorkerRegistry metaWorkerRegistry;
     private java.util.function.LongSupplier metaControlEpoch;
-    private org.pangrova.coordinator.scheduler.MetaTaskSelectionEmitter metaTaskSelectionEmitter;
+
+    @FunctionalInterface
+    interface MetaTaskEmitterFactory {
+        org.pangrova.coordinator.scheduler.MetaTaskSelectionEmitter create(
+                CoordinatorTaskTracker tasks, NativeWriteCommitTracker writes);
+    }
+
+    private MetaTaskEmitterFactory metaTaskEmitterFactory;
     private org.pangrova.metadata.api.catalog.CatalogMetadataAuthority metaCatalogAuthority;
 
+    private org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection metaCatalogProjection;
+
     void configureMetaCatalogAuthority(
-            org.pangrova.metadata.api.catalog.CatalogMetadataAuthority authority) {
+            org.pangrova.metadata.api.catalog.CatalogMetadataAuthority authority,
+            org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection projection) {
         if (metaCatalogAuthority != null || queryManager != null) {
             throw new IllegalStateException("Meta catalog metadata authority must be bound before query startup");
         }
+        metaCatalogProjection = java.util.Objects.requireNonNull(projection, "projection");
         metaCatalogAuthority = java.util.Objects.requireNonNull(authority, "authority");
     }
 
@@ -175,12 +187,12 @@ final class QueryBootstrap {
 
     /** Selects the Meta execution-route control epoch and exact task-selection emission before dispatch. */
     void configureMetaTaskAuthority(java.util.function.LongSupplier controlEpoch,
-            org.pangrova.coordinator.scheduler.MetaTaskSelectionEmitter selectionEmitter) {
+            MetaTaskEmitterFactory emitterFactory) {
         if (metaControlEpoch != null || queryManager != null) {
             throw new IllegalStateException("Meta task authority must be bound before query startup");
         }
         metaControlEpoch = java.util.Objects.requireNonNull(controlEpoch, "controlEpoch");
-        metaTaskSelectionEmitter = java.util.Objects.requireNonNull(selectionEmitter, "selectionEmitter");
+        metaTaskEmitterFactory = java.util.Objects.requireNonNull(emitterFactory, "emitterFactory");
     }
 
     /** Selects the authoritative Meta WorkerRegistry before QueryBootstrap startup. */
@@ -555,7 +567,7 @@ final class QueryBootstrap {
     QueryExecutionBootstrap queryExecutionBootstrap() {
         return queryExecutionBootstrap;
     }
-    private org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker writeCommitTracker;
+    private NativeWriteCommitTracker writeCommitTracker;
     private org.pangrova.persistence.query.api.commit.WriteCommitJournal writeCommitJournal;
     private org.pangrova.coordinator.query.task.write.WriteCommitRecoveryService
             writeCommitRecoveryService;
@@ -651,8 +663,8 @@ final class QueryBootstrap {
         initSpeculation();
         CatalogRegistry catalog = metadataBootstrap != null
                 ? metadataBootstrap.catalogRegistry() : null;
-        this.writeCommitTracker = catalog != null
-                ? new org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker() : null;
+        this.writeCommitTracker = catalog != null || metaTaskEmitterFactory != null
+                ? new NativeWriteCommitTracker() : null;
         org.pangrova.materialization.usecase.ReaderPinLeases readerPinLeases =
                 createReaderPinLeases();
         var skipRatios = new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator();
@@ -754,7 +766,8 @@ final class QueryBootstrap {
         stateJournal = runtimeFactory.createStateJournal(processIdentity);
         sqlSessions = runtimeFactory.createSqlSessionStore(stateJournal,
                 processIdentity != null && coordinationService != null && accessControl != null
-                        && metadataBootstrap != null);
+                        && (metadataBootstrap != null || metaCatalogProjection != null && metaCatalogAuthority != null
+                                && metaQueryJournal != null && metaSqlSessionMembership != null));
     }
 
     QueryMaterializationFactory materializationFactory() {
@@ -806,10 +819,11 @@ final class QueryBootstrap {
                 fileServices);
         queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (metaCatalogAuthority != null) {
-            queryExecutionBootstrap.configureMetaCatalogAuthority(metaCatalogAuthority);
+            queryExecutionBootstrap.configureMetaCatalogAuthority(metaCatalogAuthority, metaCatalogProjection);
         }
         if (metaControlEpoch != null) {
-            queryExecutionBootstrap.configureMetaTaskAuthority(metaControlEpoch, metaTaskSelectionEmitter);
+            queryExecutionBootstrap.configureMetaTaskAuthority(metaControlEpoch,
+                    metaTaskEmitterFactory.create(taskTracker, writeCommitTracker));
         }
         queryExecutionBootstrap.setOriginalSdkWrites(originalSdkWrites);
         if (stageImports != null) {
@@ -1751,7 +1765,7 @@ final class QueryBootstrap {
             return false;
         }
     }
-    org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker writeCommitTracker() {
+    NativeWriteCommitTracker writeCommitTracker() {
         return writeCommitTracker;
     }
 }

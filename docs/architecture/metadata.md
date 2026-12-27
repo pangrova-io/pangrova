@@ -1298,6 +1298,17 @@ on their existing configured authority; the catalog/ACL protocol currently
 models the four SQL metadata visibility privileges above rather than policy
 masks or DDL grants.
 
+The [dedicated query service](../configuration/coordinator.md#dedicated-query-service-without-jdbc)
+uses the registered Meta process for execution ownership without taking a
+control lease or installing a second membership registry. The query runtime
+creates the task and write trackers before binding the task-selection
+publisher. The catalog installer verifies the configuration object and
+publishes descriptors without opening a table connector. Metadata reads
+must match the installed configuration commitment as well as the public
+descriptor. This mode cannot authorize table data or writes. Durable
+reservations survive process loss until the required drain evidence exists.
+The JDBC journal reclaimer cannot recover this deployment.
+
 ### Meta-managed Iceberg catalog bindings
 
 In explicit Meta mode a serving Iceberg catalog is Meta-managed only when its

@@ -39,11 +39,12 @@ replacement publishes exit proof and normal recovery verifies physical drain.
 ### Durable SQL sessions
 
 Query-serving Coordinators install the [SQL session API](../sql-reference/session.md)
-only with PostgreSQL metadata, `security.enabled=true` and a non-NOOP client
+with either Meta or PostgreSQL session storage. Both require
+`security.enabled=true` and a non-NOOP client
 authenticator, `tenant.enabled=true`, a configured `coordinator.query-peer-key`
 and an active exclusive `coordinator.admission.state-directory` process owner.
-Use the same authoritative metadata database and signed peer key across
-query-serving Coordinators, with independent persistent process directories.
+Use the same authority and signed peer key across query-serving
+Coordinators, with independent persistent process directories.
 In Meta mode the Rust service owns session state, tenant reservations and
 the acceptance and terminal events of authenticated HTTP queries, with
 or without an explicit SQL session.
@@ -57,8 +58,8 @@ match the selected tenant. The built-in OAuth2 and LDAP authenticators
 do not populate this attribute. The lookup uses the Ready Coordinator's
 mTLS connection. The dedicated AuthenticationIssuer channel
 performs the session operation under the remaining request budget.
-The Coordinator still needs PostgreSQL for other work. Missing
-required Meta credentials or durable admission prerequisites prevent startup.
+Missing Meta credentials or durable admission prerequisites prevent startup
+in Meta mode.
 Outside Meta mode the lifecycle endpoint is absent without its prerequisites.
 
 
@@ -75,6 +76,39 @@ backends until their separate Meta cutover. Missing, partial or malformed
 `meta.client.*` values fail startup; setting any other `meta.client.*` key
 without `meta.client.host` also fails startup. With `meta.client.host` absent,
 legacy behavior is unchanged.
+
+### Dedicated query service without JDBC
+
+For authenticated sessions and catalog discovery, select Meta mode above
+and set the following keys on a dedicated Coordinator. These are role
+settings only. Configure the mTLS identities, object routes, enrollment,
+authenticator, tenant roster and peer key separately.
+
+```yaml
+coordinator.role: QUERY
+metadata.enabled: false
+security.enabled: true
+tenant.enabled: true
+governance.enabled: false
+streaming.enabled: false
+indexing.enabled: false
+embedding.enabled: false
+coordinator.ha.ddl-leader-routing: false
+```
+
+Omit `metadata.jdbc-url`, the catalog seed directory and the
+`pangrova.coordination.lease.backend` system property. The dedicated
+process serves queries under its registered Meta identity and cannot
+elect itself as control leader. It resolves tenant membership and catalog
+privileges through Meta. `SHOW CATALOGS` requires a published baseline even
+for an empty result. The deployment does not install table connectors,
+a maintenance scheduler or the PostgreSQL journal reclaimer. Data access,
+writes and operations requiring a row filter or column mask are unavailable.
+Use the existing JDBC-backed deployment for workloads that require these
+services. Setting `metadata.enabled=true` still requires the configured
+metadata store. An unavailable store never selects this mode.
+
+### Meta enrollment and readiness
 
 On startup the Coordinator validates the configured initial root route, resolves
 its own `system/coordinator-registry/v1` scope and uses the dedicated
@@ -96,6 +130,13 @@ retirement. Once renewal has stopped, a lost final drain or retirement
 acknowledgement can trigger one lookup of the exact operation within its
 remaining budget. This never replays the mutation. An unresolved outcome
 fails shutdown.
+
+The launcher validates all object routes before opening providers at
+startup. If startup fails, it closes the providers it has acquired.
+After query and membership processing stop, shutdown closes each distinct
+provider once. If a provider fails to close, shutdown reports failure and
+retains the process lock. Resolve the cause and call shutdown again on
+the same host. A replacement must wait until the lock is released.
 
 Before each launch, retire the old Coordinator or wait for its lease to
 expire. A Draining member can still renew its lease. Keep the existing
@@ -1006,7 +1047,7 @@ except `security.enabled`, `tenant.enabled`, `embedding.enabled` and `indexing.e
 | `indexing.artifact.publish-poll-interval` / `publish-batch-size` | duration / int | `1s` / `64` | Native publication polling and batch bound |
 | `operations.enabled` | bool | `true` | Construct the Coordinator recovery playbook for explicitly dispatched incidents |
 | `observability.enabled` | bool | `true` | Enable the observability module |
-| `security.enabled` | bool | `false` | Enable the security module. Requires an authoritative PostgreSQL metadata datasource and configured `security.auth.type`; missing/unavailable stores fail startup. |
+| `security.enabled` | bool | `false` | Enable the security module. Requires a configured `security.auth.type` and either [dedicated Meta authorization](#dedicated-query-service-without-jdbc) or an authoritative PostgreSQL metadata datasource; missing/unavailable stores fail startup. |
 | `security.auth.type` | string | — | Authenticator type when security is enabled: `OAUTH2`, `LDAP`, or `NOOP` (development only) |
 | `security.auth.properties.*` | backend settings | — | OAuth2 requires `issuer-uri` and optionally `audience`; signatures are always verified. LDAP requires `ldap-url`, with kebab-case backend bind/search properties. Unknown keys, signature-bypass settings and properties for a different authenticator are rejected. |
 

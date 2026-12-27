@@ -10,6 +10,7 @@ import org.pangrova.metastore.client.SourceCatalogAuthorityClient;
 import org.pangrova.metastore.client.SourceCatalogAclView;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason;
 import org.pangrova.security.api.exception.AccessDeniedException;
+import org.pangrova.security.api.identity.UserIdentity;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -20,6 +21,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Effective catalog/ACL metadata authority for explicit Meta mode. Every read
@@ -32,10 +34,23 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
     private static final Duration CALL_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration MAX_CALL_TIMEOUT = Duration.ofSeconds(10);
 
-    private final CoordinatorMetaRuntime runtime;
+    private final Supplier<CoordinatorMetaRuntime> selected;
 
     CoordinatorMetaCatalogAuthority(CoordinatorMetaRuntime runtime) {
-        this.runtime = Objects.requireNonNull(runtime, "runtime");
+        Objects.requireNonNull(runtime, "runtime");
+        this.selected = () -> runtime;
+    }
+
+    CoordinatorMetaCatalogAuthority(Supplier<CoordinatorMetaRuntime> selected) {
+        this.selected = Objects.requireNonNull(selected, "selected");
+    }
+
+    /** The security SPI has no session tenant. Meta resolves membership on the same ACL cut. */
+    CatalogAccess read(UserIdentity user) {
+        if (user == null || user.principal() == null || user.principal().isBlank()) {
+            throw new AccessDeniedException("Authenticated principal is required for catalog metadata");
+        }
+        return load(Optional.empty(), user.principal(), user.attributes().get("tenant_id"));
     }
 
     @Override
@@ -43,6 +58,14 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
         if (tenantId == null || tenantId.isBlank() || principal == null || principal.isBlank()) {
             throw new AccessDeniedException(
                     "Authenticated tenant and principal are required for catalog metadata");
+        }
+        return load(Optional.of(tenantId), principal, tenantId);
+    }
+
+    private CatalogAccess load(Optional<String> tenant, String principal, String claim) {
+        final CoordinatorMetaRuntime runtime = selected.get();
+        if (runtime == null) {
+            throw new CatalogBackendException("Meta catalog ACL authority is not initialized");
         }
         try {
             runtime.requireLive();
@@ -59,10 +82,16 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
         Instant deadline = Instant.now().plus(CALL_TIMEOUT).truncatedTo(ChronoUnit.MICROS);
         MetaCallDeadline workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
         try {
-            var result = client.readCatalogAcl(tenantId, principal, Optional.empty(),
-                    OptionalLong.empty(), deadline, workflow);
+            var result = tenant.isPresent()
+                    ? client.readCatalogAcl(tenant.orElseThrow(), principal, Optional.empty(),
+                            OptionalLong.empty(), deadline, workflow)
+                    : client.readPrincipalCatalogAcl(principal, deadline, workflow);
             if (result instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl verified) {
-                return new Access(verified);
+                var access = new Access(runtime, verified);
+                if (claim != null && !claim.equals(verified.observation().tenant())) {
+                    throw new AccessDeniedException("Authenticated tenant differs from the active membership");
+                }
+                return access;
             }
             var unavailable = (SourceCatalogAuthorityClient.Unavailable) result;
             if (unavailable.reason() == Reason.PERMISSION_DENIED) {
@@ -88,16 +117,19 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
                 Set.copyOf(catalog.allowedTenants()));
     }
 
-    private final class Access implements CatalogAccess {
+    private static final class Access implements CatalogAccess {
+        private final CoordinatorMetaRuntime runtime;
         private final SourceCatalogAuthorityClient.VerifiedCatalogAcl verified;
 
-        Access(SourceCatalogAuthorityClient.VerifiedCatalogAcl verified) {
+        Access(CoordinatorMetaRuntime runtime, SourceCatalogAuthorityClient.VerifiedCatalogAcl verified) {
+            this.runtime = runtime;
             this.verified = verified;
             // Draining can start while the server is answering this read.
             requireLive();
         }
 
-        private void requireLive() {
+        @Override
+        public void requireLive() {
             try {
                 runtime.requireLive();
                 verified.requireLive();

@@ -40,6 +40,34 @@ class HighAvailabilityCoordinationServiceTest {
     }
 
     @Test
+    void queryOnlyPeersShareExecutionFencesWithoutInventingAControlTerm() {
+        var shared = new InMemoryExecutionAnchorStore();
+        try (var a = new CoordinatorExecutionAuthority(shared, "a", "a1", Duration.ofSeconds(30));
+                var b = new CoordinatorExecutionAuthority(shared, "b", "b1", Duration.ofSeconds(30));
+                var first = HighAvailabilityCoordinationService.queryOnly(a, null);
+                var second = HighAvailabilityCoordinationService.queryOnly(b, null)) {
+            assertThatThrownBy(() -> first.start("b")).isInstanceOf(IllegalArgumentException.class);
+            first.start("a");
+            second.start("b");
+            assertThat(first.getRole()).isEqualTo(CoordinatorRole.STANDBY);
+            assertThat(first.tryBecomeLeader("a")).isFalse();
+            assertThat(first.renewLease("a")).isFalse();
+            assertThat(first.hasActiveLeader()).isFalse();
+            assertThat(first.getLeaderId()).isNull();
+            assertThat(first.isLeader("a")).isFalse();
+            assertThat(first.isCurrentControlTerm()).isFalse();
+            assertThat(first.getActiveLeaderEpoch()).isZero();
+            assertThat(first.acquireQueryOwnership("x", "b")).isFalse();
+            assertThat(first.acquireQueryOwnership("x", "a")).isTrue();
+            assertThat(second.acquireQueryOwnership("x", "b")).isFalse();
+            assertThat(second.acquireQueryOwnership("y", "b")).isTrue();
+            assertThat(second.releaseQueryOwnership("x", "b")).isFalse();
+            assertThat(first.releaseQueryOwnership("x", "a")).isTrue();
+            assertThat(second.releaseQueryOwnership("y", "b")).isTrue();
+        }
+    }
+
+    @Test
     void firstCandidate_becomesLeader() {
         assertThat(haService.tryBecomeLeader("node-1")).isTrue();
         assertThat(haService.hasActiveLeader()).isTrue();

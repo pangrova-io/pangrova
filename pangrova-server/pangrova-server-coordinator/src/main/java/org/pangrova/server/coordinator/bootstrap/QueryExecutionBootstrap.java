@@ -5,8 +5,8 @@ import org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenan
 
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 
-import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -19,7 +19,10 @@ import org.pangrova.coordinator.metadata.MetadataBootstrap;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
 import org.pangrova.coordinator.query.execution.dispatch.task.CtasTask;
 import org.pangrova.coordinator.query.execution.QueryDispatcherContext;
+import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;
+import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher;
+import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcherContext;
 import org.pangrova.coordinator.query.execution.dispatch.dag.binding.CopySourceTaskBinder;
 import org.pangrova.coordinator.query.execution.dispatch.task.catalog.CatalogStatementTasks;
 import org.pangrova.coordinator.query.execution.dispatch.task.catalog.CreateSchemaTask;
@@ -31,7 +34,13 @@ import org.pangrova.coordinator.scheduler.RemoteTaskDispatcher;
 import org.pangrova.scheduler.placement.TaskScheduler;
 import org.pangrova.scheduler.speculation.SpeculativeStageHandler;
 import org.pangrova.coordinator.worker.WorkerManager;
+import org.pangrova.query.dispatch.StatementCompletionListener;
+import org.pangrova.query.dispatch.StatementExecutionFactory;
 import org.pangrova.query.lifecycle.QueryStateMachine;
+import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority;
+import org.pangrova.parser.api.ast.Statement;
+import org.pangrova.parser.api.ast.statement.ShowCatalogsStatement;
+import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.parser.api.ast.SetSessionStatement;
 import org.pangrova.coordinator.query.execution.dispatch.task.SetSessionTask;
@@ -111,18 +120,19 @@ final class QueryExecutionBootstrap {
     private ShuffleCoordinatorSession shuffleSession;
     private java.util.function.LongSupplier metaControlEpoch;
     private org.pangrova.coordinator.scheduler.MetaTaskSelectionEmitter metaTaskSelectionEmitter;
-    private org.pangrova.metadata.api.catalog.CatalogMetadataAuthority metaCatalogAuthority;
+    private CatalogMetadataAuthority metaCatalogAuthority;
+    private MetaCatalogDeploymentProjection metaCatalogProjection;
 
     /** Selects the sole Meta catalog/ACL metadata authority before any SHOW execution. */
-    void configureMetaCatalogAuthority(
-            org.pangrova.metadata.api.catalog.CatalogMetadataAuthority authority) {
+    void configureMetaCatalogAuthority(CatalogMetadataAuthority authority, MetaCatalogDeploymentProjection projection) {
         if (metaCatalogAuthority != null || metadataFactory != null) {
             throw new IllegalStateException("Meta catalog metadata authority is already configured");
         }
+        metaCatalogProjection = Objects.requireNonNull(projection, "projection");
         metaCatalogAuthority = Objects.requireNonNull(authority, "authority");
     }
     private WorkerManager workerManager;
-    private org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory metadataFactory;
+    private MetadataExecutionFactory metadataFactory;
     private SqlCompiler compiler;
     private CoordinatorResultService resultService;
     private org.pangrova.coordinator.materialization.MaterializationKernelFactory
@@ -293,12 +303,21 @@ final class QueryExecutionBootstrap {
         return qd;
     }
 
-    private org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher buildStatementDispatcher(
+    private StatementDispatcher buildStatementDispatcher(
             SqlCompiler compilerSnapshot, CoordinatorTaskTracker tt, QueryDispatcherContext deps,
             AtomicReference<QueryDispatcher> queryDispatcherRef,
             CoordinatorResultService resultSvc, Predicate<QueryStateMachine> reserveStatement) {
+        if (metaCatalogAuthority != null && (reserveStatement == null || accessControl == null)) {
+            throw new IllegalStateException("Meta statements require access control and QueryJournal");
+        }
+        if (metaCatalogAuthority == null && sqlSessions instanceof MetaSqlSessionStore) {
+            throw new IllegalStateException("Meta statements require the catalog ACL authority");
+        }
         if (metadataBootstrap == null) {
-            return null;
+            if (metaCatalogAuthority == null) return null;
+            metadataFactory = new MetadataExecutionFactory(metaSessionTasks(
+                    metaCatalogAuthority, metaCatalogProjection, sqlSessions));
+            return statementDispatcher(resultSvc, reserveStatement, List.of(metadataFactory), List.of());
         }
         CatalogRegistry catalog = metadataBootstrap.catalogRegistry();
         IndexingBootstrap indexing = moduleBootstrap != null ? moduleBootstrap.getIndexingBootstrap() : null;
@@ -329,7 +348,7 @@ final class QueryExecutionBootstrap {
         var showDescribeExecutor = metaCatalogAuthority == null
                 ? new org.pangrova.coordinator.query.statement.ShowDescribeExecutor(catalog)
                 : new org.pangrova.coordinator.query.statement.ShowDescribeExecutor(
-                        catalog, null, metaCatalogAuthority);
+                        catalog, metaCatalogAuthority, metaCatalogProjection);
         var maintenancePolicyService =
                 catalog.tableMaintenance();
         var controlledMaintenance = moduleBootstrap != null
@@ -391,14 +410,25 @@ final class QueryExecutionBootstrap {
                         catalog,
                         generatedValueMaterialization, stageImportWrites));
 
-        var factories = new ArrayList<
-                org.pangrova.query.dispatch.StatementExecutionFactory<?>>();
-        factories.add(metadataFactory);
-        factories.add(planFactory);
-
         var schemaListener = new org.pangrova.coordinator.query.execution.dispatch.listener.SchemaRefreshListener(
                 () -> compilerSnapshot, securityApplier::updateCompiler);
+        return statementDispatcher(resultSvc, reserveStatement, List.of(metadataFactory, planFactory),
+                List.of(schemaListener));
+    }
 
+    /** Statements whose full authorities do not require the connector or table metadata graph. */
+    static Map<Class<? extends Statement>, MetadataTask<?>> metaSessionTasks(CatalogMetadataAuthority authority,
+            MetaCatalogDeploymentProjection projection, org.pangrova.query.api.session.SqlSessionStore sessions) {
+        if (!(sessions instanceof MetaSqlSessionStore metaSessions)) {
+            throw new IllegalStateException("Meta statements require the selected Meta SQL session authority");
+        }
+        return Map.of(ShowCatalogsStatement.class, new ShowCatalogsTask(authority, projection),
+                SetSessionStatement.class, new SetSessionTask(metaSessions));
+    }
+
+    private StatementDispatcher statementDispatcher(CoordinatorResultService resultSvc,
+            Predicate<QueryStateMachine> reserveStatement, List<StatementExecutionFactory<?>> factories,
+            List<StatementCompletionListener> listeners) {
         // DDL leader routing guard: only instantiated when explicitly enabled via config.
         // Default is OFF — DDL executes on any coordinator, relying on connector-level
         // concurrency control and cross-node invalidation propagation for consistency.
@@ -409,10 +439,8 @@ final class QueryExecutionBootstrap {
             LOG.info("event=ddl_leader_routing_enabled coordinatorId={}", config.coordinatorId());
         }
 
-        var context = new org.pangrova.coordinator.query.execution.dispatch.StatementDispatcherContext(
-                resultSvc,
-                List.copyOf(factories), List.of(schemaListener), accessControl, ddlGuard);
-        return new org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher(context, reserveStatement);
+        var context = new StatementDispatcherContext(resultSvc, factories, listeners, accessControl, ddlGuard);
+        return new StatementDispatcher(context, reserveStatement);
     }
 
     private static org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction nativeDmlDispatch(
@@ -519,8 +547,13 @@ final class QueryExecutionBootstrap {
         tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.Unlink.class, alterTableTask);
         tasks.put(org.pangrova.parser.api.ast.statement.CreateSchemaStatement.class, createSchemaTask);
         CatalogStatementTasks.register(tasks, ddlExecutor, showDescribeExecutor);
-        tasks.put(SetSessionStatement.class,
-                sqlSessions == null ? new SetSessionTask() : new SetSessionTask(sqlSessions));
+        if (metaCatalogAuthority != null) {
+            tasks.putAll(metaSessionTasks(metaCatalogAuthority, metaCatalogProjection, sqlSessions));
+        } else {
+            tasks.put(SetSessionStatement.class,
+                    sqlSessions == null ? new SetSessionTask() : new SetSessionTask(sqlSessions));
+            tasks.put(ShowCatalogsStatement.class, new ShowCatalogsTask(showDescribeExecutor));
+        }
         // CTAS: create table from derived schema, then INSERT SELECT via native DML pipeline
         tasks.put(org.pangrova.parser.api.ast.statement.CreateTableAsSelectStatement.class, ctas);
         // SHOW / DESCRIBE
@@ -534,8 +567,6 @@ final class QueryExecutionBootstrap {
                         showDescribeExecutor));
         tasks.put(org.pangrova.parser.api.ast.statement.DescribeTableStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.DescribeTableTask(showDescribeExecutor));
-        tasks.put(org.pangrova.parser.api.ast.statement.ShowCatalogsStatement.class,
-                new ShowCatalogsTask(showDescribeExecutor));
         if (generatedValueMaterialization != null && accessControl != null) {
             org.pangrova.coordinator.query.execution.dispatch.task.GeneratedValueBackfillTasks.register(
                     tasks, generatedValueMaterialization, accessControl);

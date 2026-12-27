@@ -16,6 +16,7 @@ import org.slf4j.LoggerFactory;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import javax.sql.DataSource;
 
@@ -28,8 +29,8 @@ final class SecurityBootstrap {
     private static final Logger LOG = LoggerFactory.getLogger(SecurityBootstrap.class);
 
     private final CoordinatorBootstrapConfig config;
-    private final DataSource dataSource;
-    private final Function<DataSource, TableReadPolicySource> policySources;
+    private final Supplier<AccessControl> authorization;
+    private final CoordinatorMetaCatalogAuthority metaCatalog;
 
     private AuthenticationManager authenticationManager;
     private AccessControl accessControl;
@@ -47,8 +48,31 @@ final class SecurityBootstrap {
     SecurityBootstrap(CoordinatorBootstrapConfig config, DataSource dataSource,
             Function<DataSource, TableReadPolicySource> policySources) {
         this.config = config;
-        this.dataSource = dataSource;
-        this.policySources = java.util.Objects.requireNonNull(policySources, "policySources");
+        java.util.Objects.requireNonNull(policySources, "policySources");
+        this.authorization = () -> buildAccessControl(dataSource, policySources);
+        this.metaCatalog = null;
+    }
+
+    private SecurityBootstrap(CoordinatorBootstrapConfig config, CoordinatorMetaCatalogAuthority authority) {
+        this.config = config;
+        this.metaCatalog = authority;
+        this.authorization = () -> new CoordinatorMetaAccessControl(authority);
+    }
+
+    /** Selected only for authenticated Meta serving without a JDBC policy store. */
+    static SecurityBootstrap meta(CoordinatorBootstrapConfig config, Supplier<CoordinatorMetaRuntime> runtime) {
+        if (!config.tenantEnabled()) {
+            throw new IllegalStateException("Meta authorization requires tenant isolation");
+        }
+        config.requireAuthenticatedTenancy();
+        return new SecurityBootstrap(config, new CoordinatorMetaCatalogAuthority(runtime));
+    }
+
+    CoordinatorMetaCatalogAuthority metaCatalogAuthority() {
+        if (metaCatalog == null || accessControl == null) {
+            throw new IllegalStateException("Meta catalog authorization is not active");
+        }
+        return metaCatalog;
     }
 
     void start() {
@@ -58,7 +82,7 @@ final class SecurityBootstrap {
         }
         try {
             authenticationManager = startAuthentication(config.securityConfig());
-            accessControl = buildAccessControl();
+            accessControl = authorization.get();
             LOG.info("Phase: security — initialized (authenticator={})",
                     config.securityConfig().requireAuthenticator().providerId());
         } catch (Exception e) {
@@ -111,7 +135,8 @@ final class SecurityBootstrap {
         }
     }
 
-    private AccessControl buildAccessControl() {
+    private static AccessControl buildAccessControl(DataSource dataSource,
+            Function<DataSource, TableReadPolicySource> policySources) {
         if (dataSource == null) {
             throw new IllegalStateException("Security requires the authoritative PostgreSQL datasource");
         }

@@ -107,8 +107,29 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
     /** Creates coordination with a counter for acknowledged durable query retirements. */
     public HighAvailabilityCoordinationService(DistributedLease lease, CoordinationConfig config,
             ExecutionAnchorStore anchors, MetricsProvider metrics) {
-        Objects.requireNonNull(lease, "lease must not be null");
-        this.leaseElection = new LeaseBackedLeaderElection(lease);
+        this(config, anchors, metrics, new LeaseBackedLeaderElection(
+                Objects.requireNonNull(lease, "lease must not be null")));
+    }
+
+    /**
+     * Opens query ownership under the external process authority without participating
+     * in singleton control. The bound process already owns renewal and membership.
+     * @param authority durable execution grants for this exact coordinator process
+     * @param metrics optional retirement counters
+     * @return query coordination that can never issue a singleton control term
+     */
+    public static HighAvailabilityCoordinationService queryOnly(CoordinatorExecutionAuthority authority,
+            MetricsProvider metrics) {
+        Objects.requireNonNull(authority, "authority");
+        var service = new HighAvailabilityCoordinationService(
+                CoordinationConfig.defaults(), authority.backend(), metrics, null);
+        service.bindExecutionAuthority(authority);
+        return service;
+    }
+
+    private HighAvailabilityCoordinationService(CoordinationConfig config, ExecutionAnchorStore anchors,
+            MetricsProvider metrics, LeaseBackedLeaderElection election) {
+        this.leaseElection = election;
         this.config = Objects.requireNonNull(config, "config must not be null");
         this.ownership = new QueryOwnershipRegistry(
                 this.config.maxQueryOwnershipEntries(),
@@ -134,6 +155,7 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
 
     /** Configures registry self-registration, heartbeats, role updates and shutdown. */
     public void setCoordinatorRegistry(CoordinatorRegistry registry, String host, int httpPort) {
+        if (leaseElection == null) throw new IllegalStateException("Query membership is externally managed");
         this.coordinatorRegistryRef = Objects.requireNonNull(registry, "registry must not be null");
         registryClient.configure(
                 registry,
@@ -149,6 +171,7 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
     /** Acquires the singleton control term independently of query ownership. */
     public boolean tryBecomeLeader(String coordinatorId) {
         Objects.requireNonNull(coordinatorId, "coordinatorId must not be null");
+        if (leaseElection == null) return false;
         Optional<LeaseEntry> acquired = leaseElection.tryAcquire(
                 coordinatorId, config.leaseTimeoutMs());
         if (acquired.isEmpty()) {
@@ -324,15 +347,16 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
      * This does NOT check if the local node is the leader — use {@link #isLeader(String)} for that.
      */
     public boolean hasActiveLeader() {
-        return leaseElection.currentLeader().isPresent();
+        return leaseElection != null && leaseElection.currentLeader().isPresent();
     }
 
     public boolean isLeader(String coordinatorId) {
-        return leaseElection.currentLeader().map(id -> id.equals(coordinatorId)).orElse(false);
+        return leaseElection != null
+                && leaseElection.currentLeader().map(id -> id.equals(coordinatorId)).orElse(false);
     }
 
     public String getLeaderId() {
-        return leaseElection.currentLeader().orElse(null);
+        return leaseElection == null ? null : leaseElection.currentLeader().orElse(null);
     }
 
     public CoordinatorRole getRole() {
@@ -348,7 +372,7 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
      * node is a standby. Metadata commits use this term, not the locally cached one.
      */
     public long getActiveLeaderEpoch() {
-        return leaseElection.currentLeaderEntry().map(LeaseEntry::epoch).orElse(0L);
+        return leaseElection == null ? 0L : leaseElection.currentLeaderEntry().map(LeaseEntry::epoch).orElse(0L);
     }
 
     /**
@@ -357,6 +381,7 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
      * data plane must not synchronously consult the coordination backend.
      */
     public boolean isCurrentControlTerm() {
+        if (leaseElection == null) return false;
         Optional<LeaseEntry> active = leaseElection.currentLeaderEntry();
         if (active.isEmpty()) {
             return false;
@@ -489,6 +514,11 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
             return;
         }
         localNodeId.set(coordinatorId);
+        if (leaseElection == null) {
+            role.set(CoordinatorRole.STANDBY);
+            LOG.info("event=query_ownership_started coordinatorId={} controlElection=false", coordinatorId);
+            return;
+        }
         localIncarnation.compareAndSet(null, UUID.randomUUID().toString());
         try {
             electionScheduler = new ElectionScheduler(config, running, createSchedulerCallback());

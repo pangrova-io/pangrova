@@ -1,0 +1,178 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.security.api.authorization.AccessControl;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
+import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.security.api.mask.TableColumnMasks;
+
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+
+/**
+ * Metadata privileges attested by a live Meta catalog ACL. A metadata SELECT
+ * grant never substitutes for table data, row filters, masks or a write policy.
+ * QueryFileServices separately binds the selected FILE authority.
+ */
+final class CoordinatorMetaAccessControl implements AccessControl {
+    private final CoordinatorMetaCatalogAuthority catalogs;
+
+    CoordinatorMetaAccessControl(CoordinatorMetaCatalogAuthority catalogs) {
+        this.catalogs = Objects.requireNonNull(catalogs, "catalogs");
+    }
+
+    @Override
+    public void checkCanAccessCatalog(UserIdentity user, String catalog) {
+        requireTarget(catalog);
+        require(catalogs.read(user).canAccessCatalog(catalog), "catalog SELECT");
+    }
+
+    @Override
+    public void checkCanAccessSchema(UserIdentity user, String catalog, String schema) {
+        requireTarget(catalog, schema);
+        require(catalogs.read(user).canAccessSchema(catalog, schema), "schema SELECT");
+    }
+
+    @Override
+    public void checkCanShowSchemas(UserIdentity user, String catalog) {
+        requireTarget(catalog);
+        require(catalogs.read(user).canShowSchemas(catalog), "SHOW_SCHEMAS");
+    }
+
+    @Override
+    public void checkCanShowTables(UserIdentity user, String catalog, String schema) {
+        requireTarget(catalog, schema);
+        require(catalogs.read(user).canShowTables(catalog, schema), "SHOW_TABLES");
+    }
+
+    @Override
+    public void checkCanShowColumns(UserIdentity user, String catalog, String schema, String table) {
+        requireTarget(catalog, schema, table);
+        require(catalogs.read(user).canShowColumns(catalog, schema, table), "SHOW_COLUMNS");
+    }
+
+    private static void requireTarget(String... names) {
+        for (String name : names) {
+            if (name == null || name.isBlank() || "*".equals(name) || name.indexOf('\0') >= 0) {
+                throw new AuthorizationDeniedException("An exact catalog metadata target is required");
+            }
+        }
+    }
+
+    private static void require(boolean granted, String privilege) {
+        if (!granted) {
+            throw new AuthorizationDeniedException("Meta catalog ACL does not grant " + privilege);
+        }
+    }
+
+    private static AuthorizationDeniedException unsupported(String capability) {
+        return new AuthorizationDeniedException("Meta authorization does not cover " + capability);
+    }
+
+    @Override
+    public ReadAuthorization beginReadAuthorization(UserIdentity user) {
+        throw unsupported("table read policies");
+    }
+
+    @Override
+    public void checkCanSelectFromTable(UserIdentity user, String catalog, String schema, String table) {
+        throw unsupported("table data");
+    }
+
+    @Override
+    public void checkCanReadTableMetadata(UserIdentity user, String catalog, String schema, String table) {
+        throw unsupported("unfiltered table metadata");
+    }
+
+    @Override
+    public void checkCanSelectFromColumns(UserIdentity user, String catalog, String schema,
+            String table, Set<String> columns) {
+        throw unsupported("column data");
+    }
+
+    @Override
+    public Optional<String> getRowFilter(UserIdentity user, String catalog, String schema, String table) {
+        throw unsupported("row filtering");
+    }
+
+    @Override
+    public TableColumnMasks getColumnMasks(UserIdentity user, String catalog, String schema, String table) {
+        throw unsupported("column masking");
+    }
+
+    @Override
+    public void checkCanCreateCatalog(UserIdentity user, String catalog) {
+        throw unsupported("CREATE CATALOG");
+    }
+
+    @Override
+    public void checkCanDropCatalog(UserIdentity user, String catalog) {
+        throw unsupported("DROP CATALOG");
+    }
+
+    @Override
+    public void checkCanAlterCatalog(UserIdentity user, String catalog) {
+        throw unsupported("ALTER CATALOG");
+    }
+
+    @Override
+    public void checkCanCreateSchema(UserIdentity user, String catalog, String schema) {
+        throw unsupported("CREATE SCHEMA");
+    }
+
+    @Override
+    public void checkCanDropSchema(UserIdentity user, String catalog, String schema) {
+        throw unsupported("DROP SCHEMA");
+    }
+
+    @Override
+    public void checkCanAlterSchema(UserIdentity user, String catalog, String schema) {
+        throw unsupported("ALTER SCHEMA");
+    }
+
+    @Override
+    public void checkCanCreateTable(UserIdentity user, String catalog, String schema, String table) {
+        throw unsupported("CREATE TABLE");
+    }
+
+    @Override
+    public void checkCanDropTable(UserIdentity user, String catalog, String schema, String table) {
+        throw unsupported("DROP TABLE");
+    }
+
+    @Override
+    public void checkCanAlterTable(UserIdentity user, String catalog, String schema, String table) {
+        throw unsupported("ALTER TABLE");
+    }
+
+    @Override
+    public void checkCanRenameTable(UserIdentity user, String catalog, String schema, String oldTable,
+            String newCatalog, String newSchema, String newTable) {
+        throw unsupported("RENAME TABLE");
+    }
+
+    @Override
+    public void checkCanInsertIntoTable(UserIdentity user, String catalog, String schema, String table) {
+        throw unsupported("INSERT");
+    }
+
+    @Override
+    public void checkCanUpdateTable(UserIdentity user, String catalog, String schema, String table) {
+        throw unsupported("UPDATE");
+    }
+
+    @Override
+    public void checkCanDeleteFromTable(UserIdentity user, String catalog, String schema, String table) {
+        throw unsupported("DELETE");
+    }
+
+    @Override
+    public void checkCanCreateView(UserIdentity user, String catalog, String schema, String view, boolean replace) {
+        throw unsupported("CREATE VIEW");
+    }
+
+    @Override
+    public void checkCanDropView(UserIdentity user, String catalog, String schema, String view) {
+        throw unsupported("DROP VIEW");
+    }
+}

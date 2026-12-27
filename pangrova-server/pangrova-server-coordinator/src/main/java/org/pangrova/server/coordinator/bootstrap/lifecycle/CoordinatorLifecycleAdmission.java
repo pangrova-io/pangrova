@@ -85,6 +85,14 @@ public final class CoordinatorLifecycleAdmission {
     /** Whether startup configuration can still be accepted by the host's startup lock. */
     public synchronized boolean canConfigureStartup() { return !startEntered && !stopping; }
 
+    /**
+     * Prevents an unstarted host from accepting more configuration or starting after it has
+     * surrendered pre-start resources. The host holds its configuration lock across this call.
+     */
+    public synchronized void sealConfiguration() {
+        if (!startEntered) stopping = true;
+    }
+
     /** Returns admission state only; false does not prove dependent resources have exited. */
     public synchronized boolean isRunning() { return running; }
 

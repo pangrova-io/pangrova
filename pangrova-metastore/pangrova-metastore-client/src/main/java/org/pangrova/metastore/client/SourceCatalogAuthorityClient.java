@@ -407,6 +407,18 @@ public final class SourceCatalogAuthorityClient {
     }
 
     /**
+     * Read the full catalog ACL for a principal without a session tenant. The service
+     * resolves one active membership and its grants in the same selected view.
+     */
+    public CatalogAclResult readPrincipalCatalogAcl(String principal, Instant absoluteDeadline,
+            MetaCallDeadline workflow) {
+        var request = aclRequest(principal, OptionalLong.empty(), absoluteDeadline, workflow)
+                .setResolveTenantFromPrincipal(true).build();
+        return readAcl(request, absoluteDeadline, workflow,
+                value -> SourceCatalogAclView.decode(value, null, principal, null));
+    }
+
+    /**
      * Read the exact current effective ACL view for one tenant/principal and
      * an optional FILE/Stage/storage-profile target. A checked response
      * projects only the target catalog, if applicable. When {@code tenant} is

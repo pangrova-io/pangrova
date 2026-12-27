@@ -14,6 +14,8 @@ import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
+import org.pangrova.metadata.api.exception.CatalogBackendException;
 import org.pangrova.metadata.cache.TieredMetadataCache;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.metadata.connector.ConnectorCatalogHandle;
@@ -25,6 +27,7 @@ import org.pangrova.protocol.meta.v1.WorkerReadCut;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -79,6 +82,67 @@ final class MetaCatalogBaselineInstallerTest {
                 registry.shutdown();
             }
         }
+    }
+
+    @Test
+    void projectionOnlyInstallationRequiresPublishedExactVisibleCurrentDescriptor() throws Exception {
+        var descriptor = descriptor();
+        byte[] config = CatalogDescriptorMaterializer.encode(descriptor);
+        var location = ObjectLocation.forRoot("catalog-config", StorageType.S3, "s3://bucket/private/config",
+                "https://fixture.invalid", "region", Map.of(), Map.of());
+        var policy = CatalogConfigProviderPolicy.fromConfiguredLocation(location);
+        var reads = new AtomicInteger();
+        var projection = new MetaCatalogDeploymentProjection();
+        var source = record(config, location);
+        var digest = HexFormat.of().formatHex(source.getDescriptorSha256().toByteArray());
+        var exact = new CatalogSnapshot(descriptor.name(), descriptor.incarnationId(), descriptor.revision(),
+                digest, descriptor.provider(), descriptor.type().name(), descriptor.state().name(),
+                descriptor.deploymentUse().name(), descriptor.allowedTenants());
+        var stale = new CatalogSnapshot(exact.name(), exact.incarnationId(), exact.revision(), "ff".repeat(32),
+                exact.provider(), exact.catalogType(), exact.catalogState(), exact.deploymentUse(),
+                exact.allowedTenants());
+        var installer = MetaCatalogBaselineInstaller.forProjection(projection, location,
+                provider(exactAccessor(config, reads)));
+        var publication = installer.install(baseline(source), policy, 8);
+        assertThat(reads).hasValue(2);
+        assertThatThrownBy(() -> projection.requireCurrent("tenant-a", List.of(exact)))
+                .isInstanceOf(CatalogBackendException.class);
+        assertThat(publication.publish()).isTrue();
+        projection.requireCurrent("tenant-a", List.of(exact));
+        assertThatThrownBy(() -> projection.requireCurrent("tenant-b", List.of(exact)))
+                .isInstanceOf(CatalogBackendException.class);
+        assertThatThrownBy(() -> projection.requireCurrent("tenant-a", List.of(stale)))
+                .isInstanceOf(CatalogBackendException.class);
+        assertThat(installer.install(emptyBaseline(), policy, 8).publish()).isTrue();
+        assertThat(projection.findCatalogDescriptorRevision(exact.name(), exact.incarnationId(), exact.revision()))
+                .contains(descriptor);
+        assertThatThrownBy(() -> projection.requireCurrent("tenant-a", List.of(exact)))
+                .isInstanceOf(CatalogBackendException.class);
+        assertThat(reads).hasValue(2);
+    }
+
+    @Test
+    void projectionOnlyRouteCannotSkipPolicyOrObjectVerification() throws Exception {
+        var config = CatalogDescriptorMaterializer.encode(descriptor());
+        var location = ObjectLocation.forRoot("catalog-config", StorageType.S3, "s3://bucket/private/config",
+                "https://fixture.invalid", "region", Map.of(), Map.of());
+        var policy = CatalogConfigProviderPolicy.fromConfiguredLocation(location);
+        var projection = new MetaCatalogDeploymentProjection();
+        var baseline = baseline(record(config, location));
+        var unconfigured = MetaCatalogBaselineInstaller.forProjection(projection, null, null);
+        assertThatThrownBy(() -> unconfigured.install(baseline, policy, 8))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("catalog config provider route");
+        var reads = new AtomicInteger();
+        var installer = MetaCatalogBaselineInstaller.forProjection(projection, location,
+                provider(exactAccessor(config, reads)));
+        var other = new CatalogConfigProviderPolicy(StorageType.OSS, policy.scopeSha256(), policy.keyPrefix());
+        assertThatThrownBy(() -> installer.install(baseline, other, 8))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("current Meta policy");
+        var wrongKey = baseline(record(config, location, "private/config/descriptor"));
+        assertThatThrownBy(() -> installer.install(wrongKey, policy, 8))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("Catalog config key");
+        assertThat(reads).hasValue(0);
+        assertThat(projection.listAllCatalogDescriptors()).isEmpty();
     }
 
     @Test
@@ -153,10 +217,10 @@ final class MetaCatalogBaselineInstallerTest {
             throws Exception {
         var constructor = VerifiedCoordinatorCatalogBaseline.class.getDeclaredConstructor(
                 WorkerReadCut.class, List.class, CoordinatorCatalogBaselineComplete.class,
-                MetaCallDeadline.class);
+                long.class, MetaCallDeadline.class);
         constructor.setAccessible(true);
         return constructor.newInstance(WorkerReadCut.getDefaultInstance(), records,
-                CoordinatorCatalogBaselineComplete.getDefaultInstance(),
+                CoordinatorCatalogBaselineComplete.getDefaultInstance(), 0L,
                 MetaCallDeadline.start(Instant.now().plusSeconds(30), Duration.ofSeconds(30)));
     }
 

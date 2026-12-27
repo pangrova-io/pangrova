@@ -271,6 +271,12 @@ class PangrovaCoordinatorMainTest {
             missingJournalRoute.remove("meta.query-journal-provider.storage.provider");
             assertThatThrownBy(() -> configured(missingJournalRoute))
                     .hasMessageContaining("meta.query-journal-provider.storage.provider");
+            for (String role : java.util.List.of("catalog-config-provider", "source-frame-provider")) {
+                var malformed = new HashMap<>(settings);
+                String prefix = "meta." + role + ".storage.";
+                malformed.put(prefix + "provider", "S3");
+                assertThatThrownBy(() -> configured(malformed)).hasMessageContaining(prefix + "access-key-id");
+            }
             var wrongScope = new HashMap<>(settings);
             wrongScope.put("meta.client.scope-id", scope("system/not-root/v1"));
             assertThatThrownBy(() -> configured(wrongScope))
@@ -294,6 +300,7 @@ class PangrovaCoordinatorMainTest {
             } finally {
                 bootstrap.shutdown();
             }
+            assertThatThrownBy(bootstrap::start).hasMessageContaining("one-shot");
         }
     }
 

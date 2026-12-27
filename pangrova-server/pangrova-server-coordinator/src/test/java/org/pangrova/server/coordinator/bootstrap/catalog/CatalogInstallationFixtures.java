@@ -52,7 +52,17 @@ public final class CatalogInstallationFixtures {
 
     public static CatalogPublication prepare(MetaCatalogDeploymentProjection target,
             List<CatalogDescriptor> descriptors, int maximum) {
-        return target.prepare(descriptors, maximum);
+        return target.prepare(entries(descriptors), maximum);
+    }
+
+    static List<MetaCatalogDeploymentProjection.Entry> entries(List<CatalogDescriptor> descriptors) {
+        return descriptors.stream().map(value -> new MetaCatalogDeploymentProjection.Entry(value,
+                inventoryDigest(value))).toList();
+    }
+
+    /** Deterministic ID for the synthetic connector inventory shared by the registry and ACL test peers. */
+    public static String inventoryDigest(CatalogDescriptor descriptor) {
+        return Sha256Digests.sha256Hex(descriptor.identity().toString());
     }
 
     public static byte[] encode(CatalogDescriptor descriptor) throws IOException {
