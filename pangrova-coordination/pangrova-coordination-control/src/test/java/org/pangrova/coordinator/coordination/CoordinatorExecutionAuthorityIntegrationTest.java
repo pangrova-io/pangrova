@@ -2,6 +2,7 @@ package org.pangrova.coordinator.coordination;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
+import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
 import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 
@@ -21,6 +22,39 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
 class CoordinatorExecutionAuthorityIntegrationTest {
+    @Test
+    void controlLeaseIsReentrantOnlyForTheExactProcessUntilItsRelease() throws Exception {
+        var source = SharedPostgresContainer.migratedDataSource("control_owner");
+        Duration ttl = Duration.ofMinutes(2);
+        var lease = new JdbcDistributedLease(source);
+        var standby = new JdbcDistributedLease(source);
+        try (var first = new CoordinatorExecutionAuthority(new JdbcExecutionAnchorStore(source), "node", "a", ttl);
+                var next = new CoordinatorExecutionAuthority(new JdbcExecutionAnchorStore(source), "node", "b", ttl);
+                var peer = new CoordinatorExecutionAuthority(new JdbcExecutionAnchorStore(source), "peer", "a", ttl);
+                var leader = HighAvailabilityCoordinationService.withExternalMembership(first, Optional.of(lease), null);
+                var restarted = HighAvailabilityCoordinationService.withExternalMembership(next, Optional.of(standby), null);
+                var other = HighAvailabilityCoordinationService.withExternalMembership(peer, Optional.of(standby), null)) {
+            assertThat(leader.tryBecomeLeader("node")).isTrue();
+            var original = lease.currentHolder("coordinator_leader").orElseThrow();
+            assertThat(restarted.tryBecomeLeader("node")).isFalse();
+            assertThat(other.tryBecomeLeader("peer")).isFalse();
+            assertThat(restarted.renewLease("node")).isFalse();
+            assertThat(restarted.stepDown("node")).isFalse();
+            assertThat(standby.currentHolder(original.leaseKey())).contains(original);
+            assertThat(leader.tryBecomeLeader("node")).isTrue();
+            assertThat(leader.getCurrentEpoch()).isEqualTo(original.epoch());
+            assertThat(leader.stepDown("node")).isTrue();
+            assertThat(restarted.tryBecomeLeader("node")).isTrue();
+            var replacement = standby.currentHolder(original.leaseKey()).orElseThrow();
+            assertThat(replacement.epoch()).isGreaterThan(original.epoch());
+            assertThat(replacement.holderId()).isNotEqualTo(original.holderId());
+            assertThat(lease.tryRenew(original.leaseKey(), original.holderId(), replacement.epoch(), ttl)).isFalse();
+            assertThat(lease.release(original.leaseKey(), original.holderId(), replacement.epoch())).isFalse();
+            assertThat(standby.currentHolder(original.leaseKey())).contains(replacement);
+        }
+        assertThat(lease.currentHolder("coordinator_leader")).isEmpty();
+    }
+
     @Test
     void authoritativeReadUsesSharedBackendRatherThanLocalQueryCache() throws Exception {
         var source = SharedPostgresContainer.migratedDataSource("shared_owner_read");

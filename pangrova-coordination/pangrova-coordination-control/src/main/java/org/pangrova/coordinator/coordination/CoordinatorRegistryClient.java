@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.coordination;
 
 import org.pangrova.persistence.coordination.api.membership.CoordinatorRegistry;
+import org.pangrova.execution.api.ownership.ExecutionProcess;
 import org.pangrova.coordination.api.enums.CoordinatorRole;
 import org.pangrova.coordination.api.membership.CoordinatorSnapshot;
 import org.slf4j.Logger;
@@ -30,9 +31,13 @@ record CoordinatorRegistryClient(CoordinatorRegistry registry, String host, int 
         var before = election.currentLeaderEntry();
         if (before.isEmpty()) return Optional.empty();
         var lease = before.orElseThrow();
+        var process = ExecutionProcess.fromLeaseHolder(lease.holderId());
+        var ownerId = process.map(ExecutionProcess::ownerId).orElse(lease.holderId());
         var registered = registry.getLeader()
                 .filter(member -> CoordinatorRole.LEADER.name().equals(member.role()))
-                .filter(member -> lease.holderId().equals(member.coordinatorId()) && lease.epoch() == member.epoch());
+                .filter(member -> ownerId.equals(member.coordinatorId()) && lease.epoch() == member.epoch())
+                .filter(member -> process.isEmpty()
+                        || process.orElseThrow().incarnation().equals(member.incarnation()));
         if (registered.isEmpty()) return Optional.empty();
         // The same logical ID can reacquire after a release while the registry read is in flight.
         return election.currentLeaderEntry()

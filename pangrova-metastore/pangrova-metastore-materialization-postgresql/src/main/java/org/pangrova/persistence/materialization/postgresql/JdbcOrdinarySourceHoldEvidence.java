@@ -18,8 +18,10 @@ import org.pangrova.connector.api.materialization.OrdinarySourceHoldObserver.Sel
 import org.pangrova.connector.api.materialization.PinnedSource;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
+import org.pangrova.execution.api.ownership.ExecutionProcess;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.exception.MaterializationException;
+import org.pangrova.persistence.jdbc.operation.JdbcOperations.SqlFunction;
 import org.pangrova.persistence.materialization.api.lifecycle.OrdinarySourceHoldEvidenceStore;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
@@ -42,8 +44,7 @@ public final class JdbcOrdinarySourceHoldEvidence implements OrdinarySourceHoldE
     @Override
     public void reserve(Target target) {
         byte[] selected = selectionBytes(target);
-        sql.inTransaction("reserve ordinary source observation", connection -> {
-            requireOriginal(connection, target);
+        withOriginal("reserve ordinary source observation", target, connection -> {
             try (var statement = connection.prepareStatement("""
                     INSERT INTO materialization.source_pins (attempt_id,connector_id,catalog_name,schema_name,
                         table_name,snapshot_token,schema_fingerprint,policy_fingerprint,observed_at,expires_at,
@@ -74,8 +75,7 @@ public final class JdbcOrdinarySourceHoldEvidence implements OrdinarySourceHoldE
         }
         byte[] selected = selectionBytes(target);
         byte[] acquired = acquisitionBytes(selected, observed);
-        return sql.inTransaction("record ordinary acquired source observation", connection -> {
-            requireOriginal(connection, target);
+        return withOriginal("record ordinary acquired source observation", target, connection -> {
             var previous = read(connection, target, selected);
             if (previous.isPresent()) {
                 return previous.orElseThrow();
@@ -95,10 +95,8 @@ public final class JdbcOrdinarySourceHoldEvidence implements OrdinarySourceHoldE
     @Override
     public Optional<Acquisition> findAcquired(Target target) {
         byte[] selected = selectionBytes(target);
-        return sql.inTransaction("reopen ordinary acquired source observation", connection -> {
-            requireOriginal(connection, target);
-            return read(connection, target, selected);
-        });
+        return withOriginal("reopen ordinary acquired source observation", target,
+                connection -> read(connection, target, selected));
     }
 
     @Override
@@ -231,7 +229,18 @@ public final class JdbcOrdinarySourceHoldEvidence implements OrdinarySourceHoldE
         return bounded(node.toString());
     }
 
-    private static void requireOriginal(Connection connection, Target target) throws SQLException {
+    private <T> T withOriginal(String action, Target target, SqlFunction<Connection, T> observation) {
+        var owner = target.owner();
+        String holder = new ExecutionProcess(owner.ownerId(), owner.incarnation()).leaseHolderId();
+        return sql.inTransaction(action, connection -> {
+            requireOriginal(connection, target, holder);
+            T result = observation.apply(connection);
+            confirmControl(connection, target, holder);
+            return result;
+        });
+    }
+
+    private static void requireOriginal(Connection connection, Target target, String holder) throws SQLException {
         var owner = target.owner();
         // Keep the original anchor before the original attempt, like its plan admission.
         try (var statement = connection.prepareStatement("""
@@ -272,11 +281,32 @@ public final class JdbcOrdinarySourceHoldEvidence implements OrdinarySourceHoldE
             statement.setLong(4, attempt.fence().controlEpoch());
             statement.setString(5, attempt.sourceVector().canonicalHash());
             setInstant(statement, 6, target.expiresAt());
-            statement.setString(7, owner.ownerId());
+            statement.setString(7, holder);
             try (var rows = statement.executeQuery()) {
                 if (!rows.next()) {
                     throw conflict();
                 }
+            }
+        }
+    }
+
+    private static void confirmControl(Connection connection, Target target, String holder) throws SQLException {
+        // requireOriginal already holds the exact anchor and attempt. Check all deadlines
+        // after pinning the control row, including time spent waiting for the observation.
+        try (var statement = connection.prepareStatement("""
+                WITH control AS MATERIALIZED (
+                    SELECT holder_id, epoch, expires_at FROM distributed_lease
+                    WHERE lease_key='coordinator_leader' FOR SHARE
+                )
+                SELECT 1 FROM control c, execution_anchor e, materialization.attempts a
+                WHERE a.attempt_id=? AND e.execution_id=a.execution_anchor
+                    AND c.holder_id=? AND c.epoch=a.control_epoch AND c.expires_at>clock_timestamp()
+                    AND e.expires_at>clock_timestamp() AND a.lease_expires_at>clock_timestamp()
+                """)) {
+            statement.setObject(1, target.attempt().id().value());
+            statement.setString(2, holder);
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next()) throw conflict();
             }
         }
     }

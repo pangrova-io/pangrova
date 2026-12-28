@@ -17,7 +17,31 @@ Check the intended Coordinator's liveness, process status, logs and resource his
 
 ## Step 2: Verify control leadership
 
-Check the current holder, expiration and epoch of the named JDBC `coordinator_leader` control lease using the metadata database clock. Historical LEADER/STANDBY messages are not current authority. Do not treat a missing or stale role log as proof that the holder expired.
+For the JDBC control provider, inspect the current lease against the
+metadata database clock using a read-only connection.
+
+```sql
+SELECT holder_id, epoch, expires_at, expires_at > clock_timestamp() AS live
+FROM distributed_lease
+WHERE lease_key = 'coordinator_leader';
+```
+
+Record the complete holder value, epoch and expiration together. For a
+process-bound Coordinator the format is `process:<length>:<id><incarnation>`.
+The length counts UTF-16 code units of the logical ID. Preserve embedded
+separators. For example, `process:3:c-1boot-a` identifies `c-1` and `boot-a`.
+A logical ID alone cannot establish ownership. In a registry-managed
+deployment, compare both fields and the epoch with the current LEADER
+registration, then read the lease again. A change or missing match leaves
+the destination unconfirmed. Meta membership does not populate a second
+SQL registration, and a dedicated Meta QUERY service has no such lease.
+
+After a restart, expect the new incarnation to wait for the prior term to
+expire or be explicitly released. Confirm a higher epoch before attributing
+singleton work to the new process. Preserve the lease row and its epoch.
+Historical role messages do not prove an active term. For an ambiguous
+materialization publication, reconcile the exact command receipt, original
+event and generation before deciding whether any further action is safe.
 
 ## Step 3: Validate query service
 

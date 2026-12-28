@@ -24,6 +24,7 @@ import org.pangrova.connector.api.materialization.PinnedSource;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.paimon.PaimonConnectorFactory;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
+import org.pangrova.execution.api.ownership.ExecutionProcess;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.ColumnDefinition;
 import org.pangrova.materialization.api.domain.CommandId;
@@ -218,10 +219,11 @@ class OrdinarySourceHoldEvidenceIntegrationTest extends ContainerTestBase {
             org.pangrova.connector.api.materialization.SourceSnapshotRef description, String catalogSha) {
         Sha256Digests.requireSha256(catalogSha, "catalogSha");
         var repo = new JdbcMaterializationRepository(db);
-        var leader = new JdbcDistributedLease(db).tryAcquire("coordinator_leader", "ordinary-owner",
+        var process = new ExecutionProcess("ordinary-owner", "ordinary-incarnation");
+        var leader = new JdbcDistributedLease(db).tryAcquire("coordinator_leader", process.leaseHolderId(),
                 Duration.ofMinutes(10)).orElseThrow();
         var owner = new JdbcExecutionAnchorStore(db).tryAcquire("ordinary-" + UUID.randomUUID(),
-                "ordinary-owner", "ordinary-incarnation", Duration.ofMinutes(10)).orElseThrow();
+                process.ownerId(), process.incarnation(), Duration.ofMinutes(10)).orElseThrow();
         var now = Instant.now();
         var object = new MaterializationId(new TenantId(TENANT), QualifiedName.parse("lake.ordinary_result"));
         var principal = new Principal("user:fixture");

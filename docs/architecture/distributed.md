@@ -33,10 +33,31 @@ mean the write committed and requires authoritative confirmation. HA startup fai
 local scheduling; demotion precedes remote release, and close attempts all cleanup stages while
 preserving failures. Singleton maintenance uses its separate lease lifecycle.
 
-When a Coordinator restarts under the same ID, the backend can return its previous
-leader epoch with very little time left. Before announcing leadership or starting
-singleton work, the Coordinator renews that exact epoch for a full lease interval.
-If the lease has expired or changed owners, the candidate stays in standby.
+A Coordinator with a durable execution authority holds the named
+`coordinator_leader` lease as one exact pair of logical Coordinator ID and
+process incarnation. The execution API owns this pair in `ExecutionProcess`.
+The holder encodes the length of the logical ID so that embedded separators
+cannot make two pairs equal. Election, renewal and release use that same
+holder. Renewal and release also require the exact backend-issued epoch.
+Reentry by the same process confirms a full interval before activating
+singleton work. After a restart the new incarnation must wait for release
+or expiration and acquire a higher epoch, even if it reuses the node name.
+
+A registry-managed leader checks its registered incarnation before election.
+It must still have the leader role and matching epoch to renew. A redirect
+requires the same process and epoch in the registration and the lease,
+with the lease read on both sides of the registration read. Dedicated Meta
+QUERY processes use Meta membership without this election.
+
+For PostgreSQL materialization publication, the transaction observes the live
+control holder and epoch together with the execution owner, incarnation and
+fencing token before waiting for publication rows. Immediately before commit
+it locks both authority rows, checks the same identities and rechecks the
+control, execution and command deadlines using the database clock. A change
+rolls back the head, command receipt and event together. Renewal of the same
+term remains valid. An ordinary source hold also requires the exact process
+that owns the execution to hold the control lease. It rechecks that lease
+and the execution and attempt deadlines before recording the observation.
 
 Query persistence has separate PostgreSQL and process-local Memory artifacts under
 `pangrova-metastore-query-*`. HA receives its anchor store explicitly and cannot replace
@@ -455,15 +476,18 @@ The Pangrova Coordinator cluster uses a **Full Multi-Active** model: all Coordin
 | Operation Type | Requires Leader | Note |
 |----------|------------|------|
 | Query reception and execution (SELECT/INSERT/UPDATE/DELETE) | No | Any Coordinator receives and is responsible end-to-end |
-| DDL operations (CREATE/ALTER/DROP TABLE) | Yes | Leader coordinates to avoid concurrent DDL conflicts |
-| Cluster config change (SET GLOBAL) | Yes | Leader broadcasts config to all nodes |
-| Query ownership migration | No | Auto-detected via ZooKeeper ephemeral node, no Leader involvement needed |
+| DDL operations (CREATE/ALTER/DROP TABLE) | Configurable | Leader routing is opt-in for statements classified for this policy |
+| Query ownership migration | No | The execution backend fences each transfer independently |
 
-**Relationship with Leader Election**: Leader Election (see 3.1 HA architecture) is used only for DDL coordination and cluster config broadcast. The Leader is not a traffic entry point and does not take on additional query load. When the Leader crashes, the remaining Coordinators automatically elect a new Leader; during this period DDL operations are temporarily unavailable, but read/write queries are unaffected.
+The control leader coordinates singleton activity such as reconciliation.
+A standby can still own queries. A live execution grant alone does not
+establish leadership, and a leadership change does not transfer execution
+ownership. Each operation still requires its own durable publication evidence.
 
-
-
-**Current DDL request routing:** The optional coordinator.ha.ddl-leader-routing policy is disabled by default. When enabled a nonleader rejects the request with the current leader endpoint; it does not transparently forward DDL. Recovery and replay depend on each operation's durable publication evidence, not a universal election deadline.
+The optional `coordinator.ha.ddl-leader-routing` policy is disabled by default.
+When enabled, a nonleader rejects a statement that requires leader routing.
+The rejection includes a remote endpoint only after an exact registration
+check. Clients must handle a rejection with no verified destination.
 
 #### 3.5.2 Query Ownership Migration Flow
 

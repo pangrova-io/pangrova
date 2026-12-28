@@ -1067,25 +1067,30 @@ read capacity for independent version checks as well as source scans.
 
 ## coordinator.ha
 
-Leader election uses the metadata DataSource and the `distributed_lease` table in
-`pangrova_meta`. All Coordinators must share that metadata database. There is no
-separate HA database and no `coordinator.ha.jdbc-url` config option.
+The JDBC control provider uses the metadata DataSource and the
+`distributed_lease` table in `pangrova_meta`. All Coordinators participating
+in that election must share the same metadata database. There is no separate
+HA database or `coordinator.ha.jdbc-url` configuration key. A dedicated Meta
+QUERY process does not join this control election.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `coordinator.ha.enabled` | bool | `false` | Declared in `CoordinatorOptions`; not read by the current production bootstrap |
 | `coordinator.ha.ddl-leader-routing` | bool | `false` | When enabled, a non-leader rejects DDL that requires leader routing. |
 
-A rejected statement can include the leader address only if the registry
-identifies the holder of the active lease and its epoch. The Coordinator
-checks the lease before and after reading the registration. A stale entry
-or a change of term leaves the rejection without an address.
+A rejected statement can include the leader address only if the registered
+logical ID, process incarnation, leader role and epoch agree with the active
+lease. The Coordinator checks the lease before and after reading the
+registration. A stale entry or a change of term leaves the rejection
+without an address.
 
-For registry-managed membership, a heartbeat, change of role, invalidation
-checkpoint or removal must identify the registered process incarnation.
-An earlier process that reuses the logical Coordinator ID cannot update
-the replacement registration. These checks protect registration. The
-control lease still fences writes separately.
+The durable execution authority uses both the Coordinator ID and the process
+incarnation as its lease holder. Treat `holder_id` as an opaque process
+identity. A restart with the same logical ID obtains a new incarnation and
+cannot renew or release the previous incarnation's term. A heartbeat,
+change of role, invalidation checkpoint or removal must likewise identify
+the registered process. Keep `process:` reserved for encoded holders when
+using standalone election without a bound execution authority.
 
 When Meta owns membership, the Coordinator does not register a second
 endpoint with the SQL coordination provider. A mixed deployment can retain
