@@ -76,11 +76,11 @@ final class JdbcOriginalWorkerIssuance {
 
     /** Current live original issuance is distinct from the historical finished receipt adoption inventory. */
     static UUID requireActive(Connection c, IcebergIssuedWrite original) throws SQLException {
-        return requireActive(c, original, original.seal().getDeadlineEpochMs());
+        return requireActive(c, original, original.deadlineEpochMs());
     }
 
     static UUID requireActive(Connection c, IcebergCdcIssuedWrite original) throws SQLException {
-        var event = requireActive(c, original, original.original().seal().getDeadlineEpochMs());
+        var event = requireActive(c, original, original.original().deadlineEpochMs());
         requireExclusiveOriginalWriter(c, original);
         return event;
     }

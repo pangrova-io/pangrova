@@ -39,31 +39,29 @@ class LanceCompactionFinalJoinTest {
     void sameJoinedProducerReplaysExactDigestAndChangingFinalBytesChangesIt() {
         var first = joined(MANIFEST, 42);
         var lease = lease(50, LanceFinalizationRole.PRODUCER);
-        var proof = first.verifyOriginal(ISSUED, lease, IDENTITY, PRODUCER.workerId(), PRODUCER.identity());
+        var proof = first.verifyOriginal(ISSUED, lease, IDENTITY, PRODUCER);
         assertThat(joined(MANIFEST, 42).verifyOriginal(ISSUED, lease, IDENTITY,
-                PRODUCER.workerId(), PRODUCER.identity())).isEqualTo(proof);
+                PRODUCER)).isEqualTo(proof);
         assertThat(joined(MANIFEST, 43).verifyOriginal(ISSUED, lease, IDENTITY,
-                PRODUCER.workerId(), PRODUCER.identity())).isNotEqualTo(proof);
+                PRODUCER)).isNotEqualTo(proof);
     }
 
     @Test
     void joinedProducerCannotSubstitutePathsOrExceedOriginalPhysicalGrant() {
         var lease = lease(50, LanceFinalizationRole.PRODUCER);
         assertThatThrownBy(() -> joined(ROOT + "/wrong.manifest", 42).verifyOriginal(ISSUED, lease, IDENTITY,
-                PRODUCER.workerId(), PRODUCER.identity())).hasMessageContaining("metadata reservation");
+                PRODUCER)).hasMessageContaining("metadata reservation");
         var smaller = lease(39, LanceFinalizationRole.PRODUCER);
         assertThatThrownBy(() -> joined(MANIFEST, 42).verifyOriginal(ISSUED, smaller, IDENTITY,
-                PRODUCER.workerId(), PRODUCER.identity())).hasMessageContaining("original invocation or grant");
+                PRODUCER)).hasMessageContaining("original invocation or grant");
     }
 
     @Test
     void verificationUsesAuthenticatedLiveWorkerNotTheResponseTarget() {
         var lease = lease(50, LanceFinalizationRole.OBSERVER);
         var producer = joined(MANIFEST, 42);
-        assertThatThrownBy(() -> producer.verifyOriginal(ISSUED, lease, IDENTITY, PRODUCER.workerId(),
-                PRODUCER.identity())).hasMessageContaining("Worker incarnation");
-        assertThatThrownBy(() -> producer.verifyOriginal(ISSUED, lease, IDENTITY, OBSERVER.workerId(),
-                OBSERVER.identity())).hasMessageContaining("original invocation or grant");
+        assertThatThrownBy(() -> producer.verifyOriginal(ISSUED, lease, IDENTITY, PRODUCER)).hasMessageContaining("Worker incarnation");
+        assertThatThrownBy(() -> producer.verifyOriginal(ISSUED, lease, IDENTITY, OBSERVER)).hasMessageContaining("original invocation or grant");
     }
 
     @Test
@@ -165,7 +163,7 @@ class LanceCompactionFinalJoinTest {
         var exact = new LanceCompactionFinalJoin(INVOCATION, REQUEST, OBSERVER, joined(MANIFEST, 42).reads(),
                 new LanceCompactionFinalJoin.Observation(observation));
         var proof = LanceCompactionObservationProof.freeze(exact, issuance, observer, IDENTITY,
-                OBSERVER.workerId(), OBSERVER.identity(), original);
+                OBSERVER, original);
         assertThat(proof.retainedBitmap()).hasSize(64).startsWith("05");
         var packed = new ByteArrayOutputStream();
         proof.encode().writeTo(packed);
@@ -181,7 +179,7 @@ class LanceCompactionFinalJoinTest {
         assertThatThrownBy(() -> proof.reopen(ISSUED, observer, IDENTITY, original, facts))
                 .hasMessageContaining("original issuance");
         assertThatThrownBy(() -> LanceCompactionObservationProof.freeze(exact, issuance, observer, IDENTITY,
-                PRODUCER.workerId(), PRODUCER.identity(), original)).hasMessageContaining("Worker incarnation");
+                PRODUCER, original)).hasMessageContaining("Worker incarnation");
     }
 
     private static CatalogObjectMembership.Required compactMember(String file, long size) {

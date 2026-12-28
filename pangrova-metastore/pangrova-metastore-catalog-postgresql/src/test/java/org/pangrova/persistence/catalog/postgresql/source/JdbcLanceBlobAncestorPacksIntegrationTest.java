@@ -107,8 +107,8 @@ class JdbcLanceBlobAncestorPacksIntegrationTest {
             var immediateRange = requirement(second, immediateReceipt, true, 25, 20);
             var probe = JdbcLanceBlobExtentClosureMigrationTest.probe(c);
             var oldResult = JdbcLanceBlobAncestorPacks.resolve(probe.connection(), latest, tip, oldRange);
-            assertThat(oldResult.reference().membershipId()).isEqualTo(first.membershipId());
-            assertThat(oldResult.receipt()).isEqualTo(oldReceipt);
+            assertThat(oldResult.ancestor().reference().membershipId()).isEqualTo(first.membershipId());
+            assertThat(oldResult.ancestor().receipt()).isEqualTo(oldReceipt);
             assertThat(oldResult.range()).isEqualTo(oldRange);
             oldNeed = validNeed.toBuilder().setReceiptSha256(ByteString.fromHex(oldRange.receiptSha256())).build();
             expected = org.pangrova.protocol.v2.LanceBlobExtentPackReference.newBuilder()
@@ -117,7 +117,7 @@ class JdbcLanceBlobAncestorPacksIntegrationTest {
 
             assertThat(probe.statements()).hasSize(3).noneMatch(sql -> sql.contains("closure_members"));
             var parent = JdbcLanceBlobAncestorPacks.resolve(c, latest, tip, immediateRange);
-            assertThat(parent.receipt()).isEqualTo(immediateReceipt);
+            assertThat(parent.ancestor().receipt()).isEqualTo(immediateReceipt);
             assertOrdinaryMismatches(c, latest, tip, first, oldReceipt, oldRange);
             fence.requireCurrent(c, owner.executionId(), owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken());
             c.rollback();

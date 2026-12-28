@@ -70,6 +70,11 @@ public record LanceCompactionFinalWorkerLease(ExecutionAnchor owner, long contro
         return role == LanceFinalizationRole.PRODUCER ? producer : observer;
     }
 
+    /** Catalog transactions already carry the complete authenticated target. */
+    public void requireLocal(Target registered) {
+        requireLocal(registered.workerId(), registered.identity());
+    }
+
     /** Both values come from live authenticated registration, never from request payload alone. */
     public void requireLocal(String registeredWorker, WorkerExecutionIdentity live) {
         if (!target().workerId().equals(registeredWorker) || !target().identity().equals(live)) {

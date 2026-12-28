@@ -1,5 +1,7 @@
 package org.pangrova.protocol.catalog;
 
+import java.util.Optional;
+import java.util.Comparator;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -173,6 +175,14 @@ public final class LanceOrdinaryTerminalWinners {
         }
 
         public LanceWriteOperation operation() { return lance.getOperation(); }
+
+        /** Retain the original task order and operation from this elected output. */
+        public LanceOrdinaryPublication publication(SourcePublicationReservation reservation,
+                List<LanceOrdinaryPublication.Winner> winners, long timestampMs, Optional<ExactReceipt> baseManifest) {
+            var ordered = winners.stream().sorted(Comparator.comparingInt((LanceOrdinaryPublication.Winner value) ->
+                    value.attempt().getStageId()).thenComparingInt(value -> value.attempt().getPartitionId())).toList();
+            return new LanceOrdinaryPublication(reservation, ordered, timestampMs, baseManifest, operation());
+        }
 
         /** Compare the original read receipt to the separately reopened accepted catalog member. */
         public void requireBaseReceipt(ExactReceipt original) {

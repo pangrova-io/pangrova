@@ -2771,6 +2771,20 @@ been removed. Deployment-only consumers do not implement or borrow projection me
 Server selects providers explicitly; each provider borrows the same externally owned
 DataSource and closes only the connections it acquires.
 
+Only `org.pangrova.protocol.catalog` defines how catalog storage interprets
+execution messages. Iceberg and Paimon identify a winning writer by the stage
+and partition in its original seal. Lance compaction checks the registered
+Worker and its process identity together before joining the assigned reply.
+
+For a Lance extent, `LanceBlobExtentAuthority` selects the original query
+pin, retained media pin, or append reservation. The catalog owner checks that
+authority and loads the selected creator receipts in one transaction. The
+protocol validates the original inventory, observer, parent root and exact
+pack receipt against those rows. A reference to an ancestor carries no new
+read permission. The Worker still verifies page reachability and the page
+digest. Aborted pack reclamation requires the independently recorded observer
+and the exact version under the existing reclamation claim.
+
 Deployment current/history publication and its invalidation are atomic. Each table
 mutation and its invalidation are atomic, including its operation receipt and current deployment check; schema observation batches use the same atomic port. A schema list is an observed upsert batch, not a complete snapshot or a
 request to delete omitted schemas. Failed/unknown persistence outcomes must not become

@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.LanceBlobExtentInput.OriginMember;
 import com.google.protobuf.ByteString;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
@@ -89,8 +90,14 @@ class JdbcLanceBlobExtentClosureMigrationTest {
         assertThat(packed.migrate().migrationsExecuted).isOne();
         assertThat(packed.info().current().getVersion().getVersion()).isEqualTo("430");
         assertLegacySeal(source, legacy, count, digest);
+        for (String target : List.of("431", "432", "433")) {
+            var upgrade = Flyway.configure().dataSource(source).locations("classpath:db/migration")
+                    .target(target).load();
+            assertThat(upgrade.migrate().migrationsExecuted).isOne();
+            assertThat(upgrade.info().current().getVersion().getVersion()).isEqualTo(target);
+            assertLegacySeal(source, legacy, count, digest);
+        }
         var upgraded = Flyway.configure().dataSource(source).locations("classpath:db/migration").load();
-        assertThat(upgraded.migrate().migrationsExecuted).isOne();
         upgraded.validate();
         assertThat(upgraded.migrate().migrationsExecuted).isZero();
         assertLegacySeal(source, legacy, count, digest);
@@ -116,9 +123,9 @@ class JdbcLanceBlobExtentClosureMigrationTest {
             var probe = probe(c);
             var proof = JdbcLanceBlobExtentParents.originalLegacyOrigins(probe.connection(), reservation);
             assertThat(proof.members()).hasSize(4);
-            assertThat(proof.members().stream().map(JdbcLanceBlobExtentParents.LegacyMemberOrigin::version))
+            assertThat(proof.members().stream().map(OriginMember::version))
                     .containsExactlyInAnyOrder(1L, 1L, 2L, 2L);
-            assertThat(proof.members().stream().map(JdbcLanceBlobExtentParents.LegacyMemberOrigin::membershipId))
+            assertThat(proof.members().stream().map(OriginMember::membershipId))
                     .containsExactlyInAnyOrder(first, first, latest, latest);
             assertThat(proof.prior().objects()).isEqualTo(4);
             assertThat(proof.prior().packSha256()).isEmpty();
@@ -328,7 +335,7 @@ class JdbcLanceBlobExtentClosureMigrationTest {
                     .isEqualTo(oss ? 0 : 2);
             var create = reserve(c, legacy, "e".repeat(64), "extent-create", 1, true);
             assertThatThrownBy(() -> enroll(c, create, 2)).isInstanceOf(SQLException.class)
-                    .hasMessageContaining("current accepted base CAS");
+                    .hasMessageContaining("Extent CREATE requires its original empty unpublished source head CAS");
             execute(c, "UPDATE managed_source_publications SET state='ABORTED' WHERE fingerprint=?", create.id());
             var first = reserve(c, legacy, "a".repeat(64), "extent-first", MAX_NEW_ROWS);
             enroll(c, first, 2);
@@ -352,7 +359,7 @@ class JdbcLanceBlobExtentClosureMigrationTest {
                     .isGreaterThan(4096);
             var stale = reserve(c, legacy, "d".repeat(64), "extent-stale", 1);
             assertThatThrownBy(() -> enroll(c, stale, 2)).isInstanceOf(SQLException.class)
-                    .hasMessageContaining("current accepted base CAS");
+                    .hasMessageContaining("Extent APPEND requires its original current accepted base CAS");
             execute(c, "UPDATE managed_source_publications SET state='ABORTED' WHERE fingerprint=?", stale.id());
             var second = reserve(c, first.id(), "b".repeat(64), "extent-second", 3);
             enroll(c, second, 2);

@@ -1,60 +1,50 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.LanceBlobExtentLookup.Proofs;
+import org.pangrova.protocol.catalog.LanceBlobExtentLookup.Receipts;
+import org.pangrova.protocol.catalog.LanceBlobExtentLookup.Creator;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.protocol.catalog.AcceptedSourceClosure;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
-import org.pangrova.protocol.catalog.LanceBlobMemberProofVerifier;
-import org.pangrova.protocol.v2.LanceBlobMemberProof;
-import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.List;
 
 /** Private selected proof lookup. Caller must already hold the original accepted-source read authority. */
 final class JdbcLanceBlobExtentSelectedMembers {
     private JdbcLanceBlobExtentSelectedMembers() {}
 
-    static List<LanceReadObjectReceipt> selected(Connection c, AcceptedSourceSnapshot reference,
-            List<LanceBlobMemberProof> supplied) throws SQLException {
+    static Receipts selected(Connection c, AcceptedSourceSnapshot reference,
+            Proofs proofs) throws SQLException {
         var parent = JdbcLanceBlobExtentParents.accepted(c, reference);
-        var proofs = List.copyOf(supplied);
-        var actual = lookup(c, reference, parent, proofs);
-        var result = new ArrayList<LanceReadObjectReceipt>(proofs.size());
-        for (int i = 0; i < proofs.size(); i++) {
-            result.add(LanceBlobMemberProofVerifier.requireExact(reference, parent.closure().extentPack().root(),
-                    proofs.get(i), actual.get(i)));
-        }
-        return List.copyOf(result);
+        return proofs.verify(reference, parent.closure(), lookup(c, reference, parent, proofs));
     }
 
     // Private original owner lookup: caller must use the exact typed proof verifier before exposing receipts.
     // A parent may be supplied only inside the same held transaction that rehydrated it.
     static List<ExactReceipt> lookup(Connection c, AcceptedSourceSnapshot reference,
-            JdbcLanceBlobExtentParents.ExtentParent parent, List<LanceBlobMemberProof> supplied) throws SQLException {
+            JdbcLanceBlobExtentParents.ExtentParent parent, Proofs proofs) throws SQLException {
         if (c.getAutoCommit() || !parent.closure().publication().equals(
                 org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(reference))) {
             throw invalid();
         }
-        var proofs = List.copyOf(supplied);
         if (proofs.size() > AcceptedSourceClosure.Lookup.MAX_SELECTED_MEMBERS) throw invalid();
+        var requested = new Creator[proofs.size()];
         var paths = new String[proofs.size()];
         var creators = new String[proofs.size()];
         for (int i = 0; i < proofs.size(); i++) {
-            var proof = proofs.get(i);
-            LanceBlobMemberProofVerifier.requireShape(reference, proof);
-            paths[i] = proof.getRelativePath();
+            requested[i] = proofs.creator(reference, i);
+            paths[i] = requested[i].path();
             if (i > 0 && paths[i - 1].compareTo(paths[i]) >= 0) throw invalid();
-            creators[i] = HexFormat.of().formatHex(proof.getCreatedIntentSha256().toByteArray());
+            creators[i] = requested[i].fingerprint();
         }
         // Read the same retained typed source even for an empty selection, not legacy absent fallback.
-        var root = parent.closure().extentPack().root();
-        if (proofs.size() > root.getDataObjects()) throw invalid();
-        if (proofs.isEmpty()) return List.of();
+        if (proofs.size() > parent.closure().dataObjects()) throw invalid();
+        if (proofs.size() == 0) return List.of();
 
         var results = new ArrayList<ExactReceipt>(proofs.size());
         var creatorArray = c.createArrayOf("text", creators);
@@ -91,9 +81,9 @@ final class JdbcLanceBlobExtentSelectedMembers {
                     while (rows.next()) {
                         int index = results.size();
                         if (index >= proofs.size() || rows.getLong("ordinality") != index + 1L) throw invalid();
-                        var proof = proofs.get(index);
-                        if (rows.getLong("published_version") != proof.getCreatedVersion()
-                                || !rows.getString("role").equals(proof.getRole() == 3 ? "DATA" : "MEDIA")) {
+                        var proof = requested[index];
+                        if (rows.getLong("published_version") != proof.version()
+                                || !rows.getString("role").equals(proof.role())) {
                             throw invalid();
                         }
                         var receipt = new ExactReceipt(reference.datasetUri() + "/" + rows.getString("relative_path"),

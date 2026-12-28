@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -26,6 +27,11 @@ public record PaimonRetainedFileRead(PaimonRetainedPublication publication, Cand
 
     /** Prepared by the retained SDK file scan, not by a mutable name or client-supplied locator. */
     public record Candidate(List<Long> ordinals, DataSplit descriptor) {
+        public boolean matchesFingerprint(SourceCatalogDeclaration declaration) {
+            return CatalogDeploymentFingerprint.matches(
+                    descriptor.getCatalog().getConfigurationFingerprint(), declaration);
+        }
+
         public Candidate(long ordinal, DataSplit descriptor) {
             this(List.of(ordinal), descriptor);
         }

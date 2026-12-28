@@ -55,10 +55,7 @@ public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
     @Override
     public boolean supportsOssLogicalRead(
             org.pangrova.protocol.catalog.PaimonOssLogicalReadSource source) {
-        var declaration = source.catalog();
-        return declaration.getCatalogName().equals(deployment.catalog())
-                && declaration.getCatalogIncarnationId().equals(deployment.incarnation())
-                && declaration.getCatalogRevision() == deployment.revision() && paimonOssLogicalRead.test(source);
+        return source.matches(deployment) && paimonOssLogicalRead.test(source);
     }
 
     @Override public boolean supportsSnapshotHistory(Selected boundary) {

@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.LanceBlobExtentLookup.Proofs;
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -72,7 +73,7 @@ class JdbcLanceBlobExtentSelectedMembersIntegrationTest {
             var prior = original.prior();
             var facts = new ArrayList<Fact>();
             original.members().forEach(origin -> facts.add(new Fact(
-                    wire(ref.datasetUri(), origin.receipt()), origin.role().getNumber(),
+                    wire(ref.datasetUri(), origin.receipt()), origin.roleNumber(),
                     origin.version(), HEX.parseHex(origin.membershipId()))));
             String path = "data/" + candidate.id() + ".lance";
             String uri = ref.datasetUri();
@@ -95,22 +96,25 @@ class JdbcLanceBlobExtentSelectedMembersIntegrationTest {
             var proofs = facts.stream().map(oracle::proof).toList();
             c.setAutoCommit(false);
             var observed = JdbcLanceBlobExtentClosureMigrationTest.probe(c);
-            var selected = JdbcLanceBlobExtentSelectedMembers.selected(observed.connection(), accepted, proofs);
+            var selected = JdbcLanceBlobExtentSelectedMembers.selected(
+                    observed.connection(), accepted, new Proofs(proofs)).values();
             assertThat(selected).containsExactlyElementsOf(facts.stream().map(Fact::wire).toList());
             assertThat(observed.statements()).hasSize(3).noneMatch(sql -> sql.contains("closure_members"));
             assertThat(proofs).allMatch(proof -> proof.getSparseProof().size() > 2);
-            assertThat(JdbcLanceBlobExtentSelectedMembers.selected(c, accepted, List.of())).isEmpty();
-            assertThat(JdbcLanceBlobExtentSelectedMembers.selected(c, accepted, List.of(proofs.get(0))))
+            assertThat(JdbcLanceBlobExtentSelectedMembers.selected(
+                    c, accepted, new Proofs(List.of())).values()).isEmpty();
+            assertThat(JdbcLanceBlobExtentSelectedMembers.selected(
+                    c, accepted, new Proofs(List.of(proofs.get(0)))).values())
                     .containsExactly(facts.get(0).wire());
-            assertThatThrownBy(() -> JdbcLanceBlobExtentSelectedMembers.selected(c, accepted,
-                    List.of(proofs.get(0), proofs.get(0)))).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> JdbcLanceBlobExtentSelectedMembers.selected(
+                    c, accepted, new Proofs(List.of(proofs.get(0), proofs.get(0)))).values()).isInstanceOf(IllegalStateException.class);
             assertOrdinaryMismatches(c, accepted, proofs, prior.version(), legacy);
             var extra = proofs.get(proofs.size() - 1).toBuilder().setRelativePath("data/zz-extra.lance").build();
             var excessive = new ArrayList<>(proofs);
             excessive.add(extra);
             var tooMany = JdbcLanceBlobExtentClosureMigrationTest.probe(c);
             assertThatThrownBy(() -> JdbcLanceBlobExtentSelectedMembers.selected(
-                    tooMany.connection(), accepted, excessive))
+                    tooMany.connection(), accepted, new Proofs(excessive)).values())
                     .isInstanceOf(IllegalStateException.class);
             assertThat(tooMany.statements()).hasSize(2);
             c.rollback();
@@ -274,10 +278,12 @@ class JdbcLanceBlobExtentSelectedMembersIntegrationTest {
                 .findFirst().orElseThrow();
         var outdated = current.toBuilder().setCreatedVersion(formerVersion)
                 .setCreatedIntentSha256(ByteString.fromHex(formerIntent)).build();
-        assertThatThrownBy(() -> JdbcLanceBlobExtentSelectedMembers.selected(c, accepted, List.of(outdated)))
+        assertThatThrownBy(() -> JdbcLanceBlobExtentSelectedMembers.selected(
+                    c, accepted, new Proofs(List.of(outdated))).values())
                 .isInstanceOf(IllegalStateException.class);
         var incompatible = current.toBuilder().setSparseProof(ByteString.copyFrom(new byte[]{0, 0})).build();
-        assertThatThrownBy(() -> JdbcLanceBlobExtentSelectedMembers.selected(c, accepted, List.of(incompatible)))
+        assertThatThrownBy(() -> JdbcLanceBlobExtentSelectedMembers.selected(
+                    c, accepted, new Proofs(List.of(incompatible))).values())
                 .isInstanceOf(IllegalArgumentException.class);
     }
 

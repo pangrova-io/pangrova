@@ -45,9 +45,7 @@ public final class JdbcIcebergCompactionSuccessor implements IcebergCompactionAd
                 || grant.epoch() <= request.run().epoch() || grant.holder().equals(request.run().holder())) {
             throw new IllegalArgumentException("Expected higher Iceberg publication grants for this execution");
         }
-        var catalog = request.catalog();
-        deployment = new SourceCatalogDeployment(catalog.getCatalogName(), catalog.getCatalogIncarnationId(),
-                catalog.getCatalogRevision());
+        deployment = request.deployment();
     }
 
     /** Cross-domain reconciliation runs under both of the catalog transaction's locked grants. */

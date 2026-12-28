@@ -67,8 +67,8 @@ final class JdbcFrozenStagePreparation {
                 WHERE worker_id=? AND admission_domain_id=? AND incarnation_id=? FOR SHARE
                 """)) {
             query.setString(1, original.workerId());
-            query.setString(2, original.worker().admissionDomainId());
-            query.setString(3, original.worker().incarnationId());
+            query.setString(2, original.workerDomain());
+            query.setString(3, original.workerIncarnation());
             try (var rows = query.executeQuery()) {
                 if (!rows.next() || !original.matchesRegisteredInventory(rows.getString(1))) {
                     throw new SecurityException("Frozen Stage callback differs from its qualified Worker inventory");

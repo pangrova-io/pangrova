@@ -5,7 +5,6 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.text.Utf8Order;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
-import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 
 import java.security.MessageDigest;
 import java.util.HashSet;
@@ -165,8 +164,8 @@ public record LanceCompactionFinalJoin(String invocationId, String requestSha256
 
     /** Uses the caller's authenticated live peer, never the alleged peer carried in this response. */
     public byte[] verifyOriginal(SourcePrepareInvocation invocation, LanceCompactionFinalWorkerLease lease,
-            LanceCompactionAuthority.FinalIdentity identity, String registeredWorker, WorkerExecutionIdentity live) {
-        requireJoinedIdentity(invocation, lease, identity, registeredWorker, live);
+            LanceCompactionAuthority.FinalIdentity identity, LanceCompactionFinalWorkerLease.Target authenticated) {
+        requireJoinedIdentity(invocation, lease, identity, authenticated);
         if (lease.indexedContributor() != null || (outcome instanceof Frozen frozen && frozen.index() != null)
                 || (outcome instanceof Observation observation && observation.index() != null)) {
             throw new IllegalArgumentException("Ordinary finalization cannot accept recorded BTree outputs");
@@ -175,8 +174,8 @@ public record LanceCompactionFinalJoin(String invocationId, String requestSha256
     }
 
     void requireJoinedIdentity(SourcePrepareInvocation invocation, LanceCompactionFinalWorkerLease lease,
-            LanceCompactionAuthority.FinalIdentity identity, String registeredWorker, WorkerExecutionIdentity live) {
-        lease.requireLocal(registeredWorker, live);
+            LanceCompactionAuthority.FinalIdentity identity, LanceCompactionFinalWorkerLease.Target authenticated) {
+        lease.requireLocal(authenticated);
         if (!worker.equals(lease.target()) || lease.role() != outcome.role()
                 || !invocationId.equals(invocation.invocationId())
                 || !identity.transactionId().toString().equals(invocation.executionId())

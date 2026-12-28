@@ -14,7 +14,7 @@ public final class LanceBlobStageRetirement {
     private LanceBlobStageRetirement() {}
 
     /** Verify canonical bytes of the result from the originally issued Worker invocation. */
-    public static LanceBlobStageControlResult verify(SourcePrepareInvocation invocation, byte[] response) {
+    public static void verify(SourcePrepareInvocation invocation, byte[] response) {
         if (response == null || response.length == 0 || response.length > MAX_BYTES) {
             throw new IllegalArgumentException("Blob stage retirement response exceeds its bound");
         }
@@ -26,7 +26,6 @@ public final class LanceBlobStageRetirement {
                     || !MessageDigest.isEqual(result.getRequestSha256().toByteArray(), invocation.requestSha256())) {
                 throw new IllegalArgumentException("Blob stage retirement differs from its original invocation");
             }
-            return result;
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Malformed original Blob stage retirement", malformed);
         }

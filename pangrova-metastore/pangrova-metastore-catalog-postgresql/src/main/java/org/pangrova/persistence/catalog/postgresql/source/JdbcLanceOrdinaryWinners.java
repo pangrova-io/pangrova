@@ -16,7 +16,6 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.Optional;
 
@@ -43,8 +42,6 @@ final class JdbcLanceOrdinaryWinners {
         for (var winner : elected) {
             result.add(retained(c, intent, reservation, winner));
         }
-        result.sort(Comparator.comparingInt((LanceOrdinaryPublication.Winner value) ->
-                value.attempt().getStageId()).thenComparingInt(value -> value.attempt().getPartitionId()));
         var baseManifest = Optional.<ExactReceipt>empty();
         if (reservation.baseSnapshot().isPresent()) {
             var accepted = reservation.baseSnapshot().orElseThrow();
@@ -52,9 +49,8 @@ final class JdbcLanceOrdinaryWinners {
             output.requireBaseReceipt(original);
             baseManifest = Optional.of(original);
         }
-        var publication = new LanceOrdinaryPublication(reservation, result, intent.timestampMs(), baseManifest,
-                output.operation());
-        if (LanceOrdinaryPublication.updatesStableRows(publication.operation())) {
+        var publication = output.publication(reservation, result, intent.timestampMs(), baseManifest);
+        if (publication.updatesStableRows()) {
             JdbcCatalogWriteGuard.requireOrdinaryActions(intent.authorizationReceipt(), intent.writeMode(),
                     publication.appendedRows() > 0);
         }

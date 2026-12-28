@@ -10,7 +10,6 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
-import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
@@ -162,8 +161,7 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
             requireReadable(c, expected, owner);
             var declaration = JdbcCatalogWriteGuard.currentDeclaration(c, expected.root().deployment());
             for (var candidate : batch) {
-                var fingerprint = candidate.descriptor().getCatalog().getConfigurationFingerprint();
-                if (!CatalogDeploymentFingerprint.matches(fingerprint, declaration)) {
+                if (!candidate.matchesFingerprint(declaration)) {
                     throw new SecurityException(
                             "Paimon selected file differs from the current retained catalog declaration");
                 }

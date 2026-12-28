@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.LanceBlobExtentLookup.Catalog;
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -45,7 +46,7 @@ class JdbcLanceBlobExtentSuccessorParentIntegrationTest {
                     "b".repeat(64), "extent-second");
             c.setAutoCommit(false);
             assertThat(JdbcLanceBlobExtentParents.originalIsExtent(c, secondReservation)).isTrue();
-            var firstParent = JdbcLanceBlobExtentParents.originalSuccessor(c, secondReservation, catalog(first));
+            var firstParent = JdbcLanceBlobExtentParents.originalSuccessor(c, secondReservation, new Catalog(catalog(first)));
             assertThat(firstParent.rows()).isEqualTo(4096);
             c.commit();
             c.setAutoCommit(true);
@@ -57,7 +58,7 @@ class JdbcLanceBlobExtentSuccessorParentIntegrationTest {
                 var probe = JdbcLanceBlobExtentClosureMigrationTest.probe(c);
                 assertThat(JdbcLanceBlobExtentParents.originalIsExtent(probe.connection(), thirdReservation)).isTrue();
                 var parent = JdbcLanceBlobExtentParents.originalSuccessor(probe.connection(), thirdReservation,
-                        catalog(second));
+                        new Catalog(catalog(second)));
                 assertThat(parent.rows()).isEqualTo(4098);
                 assertThat(parent.prior().packSha256()).isEqualTo(parent.closure().extentPack().root().getPackSha256());
                 assertThat(parent.closure().extentPack().root().getParentPackSha256())

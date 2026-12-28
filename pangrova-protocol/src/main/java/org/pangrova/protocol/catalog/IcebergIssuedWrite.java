@@ -60,6 +60,8 @@ public record IcebergIssuedWrite(byte[] canonicalSeal, SourceCatalogDeployment d
 
     /** Parse a fresh immutable SDK-independent identity from the original owned bytes. */
     public TaskAdmissionSealRequest seal() { return parseSeal(canonicalSeal); }
+    public Partition partition() { return Partition.from(seal()); }
+    public long deadlineEpochMs() { return seal().getDeadlineEpochMs(); }
 
     private static TaskAdmissionSealRequest parseSeal(byte[] bytes) {
         try {

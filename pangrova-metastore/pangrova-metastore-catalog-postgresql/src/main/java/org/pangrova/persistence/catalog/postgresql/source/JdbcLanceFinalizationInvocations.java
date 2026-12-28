@@ -97,7 +97,7 @@ final class JdbcLanceFinalizationInvocations {
                 new IllegalStateException("No original Lance finalization invocation to acknowledge"));
         var invocation = found.issuance();
         requireAssigned(invocation, endpoint, digest);
-        byte[] response = joined.verifyOriginal(invocation, lease, identity, worker.workerId(), worker.identity());
+        byte[] response = joined.verifyOriginal(invocation, lease, identity, worker);
         // The existing lane owns publication; this only records genuine drain. Both roles must
         // have verified immutable final objects and neither a new response nor an expiry imputes success.
         requireJoinedMetadata(verifiedFinalPair(connection, reservation), identity, joined.outcome());
@@ -125,7 +125,7 @@ final class JdbcLanceFinalizationInvocations {
                 LanceFinalizationReadPlan.from(dispatch.admission()), publication.identity(),
                 reservation.receiptProtocol(), new LanceFinalizationCatalogExchange.RoleInput(lease, issuance), null);
         var proof = LanceIndexedCompactionProof.verifyProducer(
-                joined, expected, source, worker.workerId(), worker.identity());
+                joined, expected, source, worker);
         var inventory = proof.inventory();
         var receipts = inventory.requireVerifiedSlots(publication.reopenOriginalOutputs());
         inventory.verifyJoined(receipts, publication.objects().verifiedOutputs());
@@ -156,7 +156,7 @@ final class JdbcLanceFinalizationInvocations {
                 dispatch.originalProducer().orElseThrow());
         byte[] response = LanceIndexedCompactionProof.verifyObserverDigest(
                 joined, expected, source, publication,
-                worker.workerId(), worker.identity());
+                worker);
         JdbcSourcePreparationInvocations.acknowledge(connection, reservation, issuance, response);
         return new Original(issuance, Optional.of(response));
     }

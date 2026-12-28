@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.OriginalSdkWriteIssuance.Partition;
 import org.pangrova.persistence.catalog.postgresql.enums.WriteReceiptAdoption;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
@@ -97,7 +98,7 @@ final class JdbcIcebergWorkerReceipts {
         String handle = IcebergIssuedWrite.originalOutputHandleSha256(intent.writeOutputBinding());
         var result = new ArrayList<Worker>(fragments.size());
         var tasks = new HashSet<String>();
-        var selectedPartitions = new HashSet<String>();
+        var selectedPartitions = new HashSet<Partition>();
         for (byte[] bytes : fragments) {
             var receipt = Optional.<IcebergWorkerWriteReceipt>empty();
             IcebergIssuedWrite allocation;
@@ -116,9 +117,9 @@ final class JdbcIcebergWorkerReceipts {
             if (!tasks.add(allocation.taskId())) {
                 throw new IllegalArgumentException("Original Iceberg winners repeat an issued attempt");
             }
-            var attempt = allocation.seal().getAttempt();
+            var partition = allocation.partition();
             if (operation == IcebergPublicationOperation.APPEND
-                    && !selectedPartitions.add(attempt.getStageId() + ":" + attempt.getPartitionId())) {
+                    && !selectedPartitions.add(partition)) {
                 throw new IllegalArgumentException("Original Iceberg APPEND repeats an elected partition");
             }
             result.add(new Worker(JdbcOriginalWorkerIssuance.requireEvent(c, allocation), receipt));

@@ -645,6 +645,14 @@ public final class LanceBlobCandidateCodec {
         return selection(candidate, grant, retirement, parent, media, Optional.empty());
     }
 
+    public static OriginalSelection retainedSelection(LanceBlobStageEvidence.Candidate candidate,
+            LanceBlobStageEvidence.Expected grant, byte[] retirement, Optional<LanceBlobAppendParent> parent,
+            byte[] binding, String queryId, String tenant) {
+        var media = LanceOriginalInputCohort.retainedMedia(binding).map(LanceOriginalInputCohort.RetainedMedia::wire);
+        var file = LanceOriginalInputCohort.retainedFile(binding, queryId, tenant);
+        return selection(candidate, grant, retirement, parent, media, file);
+    }
+
     /** Independently compare the exact appended bytes, without reissuing the retained source read. */
     public static OriginalSelection selection(LanceBlobStageEvidence.Candidate candidate,
             LanceBlobStageEvidence.Expected grant, byte[] retirement, Optional<LanceBlobAppendParent> parent,

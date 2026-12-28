@@ -73,6 +73,9 @@ public interface LanceOrdinaryFileAuthority extends LanceSourceDefinitions.Ordin
         }
 
         /** Validate the original canonical registered inventory before comparing its identity. */
+        public String workerDomain() { return worker.admissionDomainId(); }
+        public String workerIncarnation() { return worker.incarnationId(); }
+
         public boolean matchesRegisteredInventory(String persisted) {
             return matchesInventory(
                     org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(persisted));

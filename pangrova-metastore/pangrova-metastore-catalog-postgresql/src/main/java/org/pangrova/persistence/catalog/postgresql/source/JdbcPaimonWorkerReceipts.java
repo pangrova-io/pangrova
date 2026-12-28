@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.OriginalSdkWriteIssuance.Partition;
 import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
@@ -195,7 +196,7 @@ final class JdbcPaimonWorkerReceipts {
         var workers = new ArrayList<FixedWorker>();
         var tasks = new HashSet<String>();
         var uris = new HashSet<String>();
-        var partitions = new HashSet<String>();
+        var partitions = new HashSet<Partition>();
         for (byte[] wire : fragments) {
             var receipt = Optional.<PaimonFixedWorkerWriteReceipt>empty();
             PaimonFixedIssuedOutputs allocation;
@@ -215,9 +216,9 @@ final class JdbcPaimonWorkerReceipts {
                     || !allocation.uris().stream().allMatch(uris::add)) {
                 throw new IllegalArgumentException("Fixed Paimon Worker winners differ from their original owners");
             }
-            var attempt = allocation.original().seal().getAttempt();
+            var partition = allocation.original().partition();
             if ("INSERT".equals(intent.writeMode())
-                    && !partitions.add(attempt.getStageId() + ":" + attempt.getPartitionId())) {
+                    && !partitions.add(partition)) {
                 throw new IllegalArgumentException("Original Paimon APPEND repeats an elected partition");
             }
             UUID event = JdbcOriginalWorkerIssuance.requireEvent(c, allocation);
@@ -246,7 +247,7 @@ final class JdbcPaimonWorkerReceipts {
         var result = new ArrayList<Worker>(fragments.size());
         var tasks = new HashSet<String>();
         var uris = new HashSet<String>();
-        var partitions = new HashSet<String>();
+        var partitions = new HashSet<Partition>();
         for (byte[] bytes : fragments) {
             var receipt = Optional.<PaimonWorkerWriteReceipt>empty();
             PaimonIssuedWrite allocation;
@@ -263,9 +264,9 @@ final class JdbcPaimonWorkerReceipts {
                     || !tasks.add(allocation.taskId()) || !uris.add(allocation.uri())) {
                 throw new IllegalArgumentException("Paimon original Worker winners differ from their elected owners");
             }
-            var attempt = allocation.seal().getAttempt();
+            var partition = allocation.partition();
             if ("INSERT".equals(intent.writeMode())
-                    && !partitions.add(attempt.getStageId() + ":" + attempt.getPartitionId())) {
+                    && !partitions.add(partition)) {
                 throw new IllegalArgumentException("Original Paimon APPEND repeats an elected partition");
             }
             UUID event = JdbcOriginalWorkerIssuance.requireEvent(c, allocation);

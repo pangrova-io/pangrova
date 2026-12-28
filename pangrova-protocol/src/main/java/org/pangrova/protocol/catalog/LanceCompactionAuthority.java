@@ -155,8 +155,8 @@ public interface LanceCompactionAuthority {
 
         /** Decode the original journal entry without transferring transport ownership to the catalog store. */
         public static AssignedPlanningSource fromJournal(StageSource source, byte[] stored,
-                LanceRecordedPlanningCommand locator, ExecutionAnchor owner, WorkerExecutionIdentity worker,
-                long exactDeadline) {
+                LanceRecordedPlanningCommand locator, ExecutionAnchor owner,
+                LanceCompactionFinalWorkerLease.Target worker, long exactDeadline) {
             final TaskAdmissionSealRequest original;
             try {
                 original = TaskAdmissionSealRequest.parseFrom(stored);
@@ -165,7 +165,7 @@ public interface LanceCompactionAuthority {
             }
             var attempt = original.getAttempt();
             var issued = attempt.getExecutionOwner();
-            if (!worker.toProto().equals(attempt.getWorkerExecutionIdentity())
+            if (!worker.identity().toProto().equals(attempt.getWorkerExecutionIdentity())
                     || !owner.ownerId().equals(issued.getOwnerId())
                     || !owner.ownerIncarnation().equals(issued.getOwnerIncarnation())
                     || owner.fencingToken() != issued.getFencingToken()) {
@@ -658,6 +658,10 @@ public interface LanceCompactionAuthority {
     /** Verified observer and format-owned replacement; the catalog reopens all persisted members before adopting. */
     record FinalizationAdoption(FinalizationDispatch dispatch, CompactionMaintenance.SettlementSource settlements,
             LanceCompactionFinalJoin joined, String workerId, WorkerExecutionIdentity worker, SourceTableState next) {
+        public LanceCompactionFinalWorkerLease.Target authenticatedTarget() {
+            return new LanceCompactionFinalWorkerLease.Target(workerId, worker);
+        }
+
         public FinalizationAdoption {
             Objects.requireNonNull(dispatch);
             Objects.requireNonNull(settlements);

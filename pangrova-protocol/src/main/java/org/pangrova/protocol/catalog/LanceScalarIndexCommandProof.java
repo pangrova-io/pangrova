@@ -108,6 +108,10 @@ public final class LanceScalarIndexCommandProof {
             }
         }
 
+        public String executionId() { return request.getOriginalOssSelectedOwner().getExecutionId(); }
+        public String principal() { return request.getSecurity().getPrincipal(); }
+        public byte[] authorizationScope() { return request.getOriginalSchemaAuthorizationScope().toByteArray(); }
+
         /** Only the original durable closure can confirm a manifest observation. */
         public void requireClosure(AcceptedSourceClosure closure) {
             closure.requireLegacy();
