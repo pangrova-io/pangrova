@@ -38,6 +38,22 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
  */
 final class JdbcMaterializationPublications {
 
+    private static final String AUTHORITY = """
+            WITH authority AS MATERIALIZED (
+                SELECT l.epoch, l.holder_id, l.expires_at AS control_deadline,
+                       a.owner_id, a.owner_incarnation, a.fencing_token, a.expires_at AS execution_deadline
+                FROM execution_anchor a CROSS JOIN distributed_lease l
+                WHERE a.execution_id=? AND l.lease_key='coordinator_leader'
+            """;
+    private static final String LIVE = """
+            )
+            SELECT holder_id, owner_id, owner_incarnation, fencing_token
+            FROM authority WHERE epoch=? AND control_deadline > clock_timestamp()
+                AND execution_deadline > clock_timestamp() AND ? > clock_timestamp()
+            """;
+    private static final String OBSERVE_AUTHORITY = AUTHORITY + LIVE;
+    private static final String LOCK_AUTHORITY = AUTHORITY + " FOR SHARE OF a,l " + LIVE;
+
     private final JdbcMaterializationSql sql;
     private final MaterializationRepository repository;
 
@@ -190,8 +206,8 @@ final class JdbcMaterializationPublications {
 
     private PublicationResult publishInTransaction(Connection connection, PublishCommand command,
             MaterializationEvent event, Instant now) throws SQLException {
+        var authority = requireLiveFence(connection, command.fence(), OBSERVE_AUTHORITY);
         Head head = lockHead(connection, command);
-        requireLiveFence(connection, command.fence());
         requireCommittedAttempt(connection, command);
         requireCommittedGeneration(connection, command);
         JdbcMaterializationScheduling.lockRegistryEpoch(connection, command.object().tenant());
@@ -207,9 +223,15 @@ final class JdbcMaterializationPublications {
         publishGeneration(connection, command, now);
         publishAttempt(connection, command, now);
         recordPublication(connection, command, admission, mode.isPresent(), event, now);
-        return new PublicationResult(desired,
+        var result = new PublicationResult(desired,
                 JdbcMaterializationRows.publishedView(
                         command.generation(), command.evidence(), now), true);
+        // Waiting for publication rows must not obstruct renewals. Pin both original terms
+        // through commit and evaluate clock_timestamp() only after the share locks are held.
+        if (!authority.equals(requireLiveFence(connection, command.fence(), LOCK_AUTHORITY))) {
+            throw MaterializationException.fenceRejected("publication authority changed while waiting");
+        }
+        return result;
     }
 
     private Head lockHead(Connection connection, PublishCommand command) throws SQLException {
@@ -446,25 +468,23 @@ final class JdbcMaterializationPublications {
         }
     }
 
-    private void requireLiveFence(Connection connection, ExecutionFence fence) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT l.epoch, l.expires_at > clock_timestamp() AS leader_live, "
-                        + "a.expires_at > clock_timestamp() AS anchor_live, "
-                        + "? > clock_timestamp() AS lease_live "
-                        + "FROM distributed_lease l CROSS JOIN execution_anchor a "
-                        + "WHERE l.lease_key='coordinator_leader' AND a.execution_id=?")) {
-            setInstant(statement, 1, fence.leaseExpiresAt());
-            statement.setString(2, fence.executionAnchor());
+    private record PublicationAuthority(String holder, String owner, String incarnation, long token) {
+    }
+
+    private static PublicationAuthority requireLiveFence(Connection connection, ExecutionFence fence,
+            String query) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(query)) {
+            statement.setString(1, fence.executionAnchor());
+            statement.setLong(2, fence.controlEpoch());
+            setInstant(statement, 3, fence.leaseExpiresAt());
             try (ResultSet result = statement.executeQuery()) {
-                if (!result.next()
-                        || result.getLong("epoch") != fence.controlEpoch()
-                        || !result.getBoolean("leader_live")
-                        || !result.getBoolean("anchor_live")
-                        || !result.getBoolean("lease_live")) {
+                if (!result.next()) {
                     throw MaterializationException.fenceRejected(
                             "execution fence for anchor " + fence.executionAnchor()
                                     + " is not the live coordinator authority");
                 }
+                return new PublicationAuthority(result.getString("holder_id"), result.getString("owner_id"),
+                        result.getString("owner_incarnation"), result.getLong("fencing_token"));
             }
         }
     }

@@ -151,6 +151,13 @@ An empty identity cannot serve as an incremental snapshot boundary.
 Scheduled refreshes run on the bounded refresh executor. Each one enters
 ordinary query admission under its stored definer and tenant, obtains a
 journaled execution grant and advances to planning before CTAS dispatch.
+For PostgreSQL-backed refreshes, publication records the live leader and
+execution owner before waiting for the generation rows. Just before commit
+it locks both authority rows, checks their deadlines against database time
+and compares the original holder, epoch, owner, incarnation and fencing token.
+A takeover or expiry rolls back the generation, event and head changes
+together. Renewal by the same owner can proceed during the earlier wait.
+
 The scheduler waits for publication before settling the lease. A tenant
 mismatch, rejected admission or failed write cannot acknowledge a refresh.
 

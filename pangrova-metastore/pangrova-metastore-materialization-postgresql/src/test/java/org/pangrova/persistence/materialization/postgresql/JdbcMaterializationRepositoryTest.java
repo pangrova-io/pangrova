@@ -38,6 +38,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import java.util.stream.Stream;
 import org.pangrova.testing.testkit.postgres.JdbcMutationFault;
@@ -392,7 +393,8 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
             }
             var first = peers.submit(() -> new JdbcMaterializationRepository(dataSource).publish(publish, audit));
             var second = peers.submit(() -> new JdbcMaterializationRepository(dataSource).publish(publish, audit));
-            awaitPublicationWaiters(dataSource, peers, blocker);
+            awaitPublicationWaiters(dataSource, peers, blocker,
+                    "%FROM materialization.objects WHERE tenant_id=%FOR UPDATE%", 2);
             lock.commit();
             return List.of(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS));
         } finally {
@@ -401,8 +403,8 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         }
     }
 
-    private static void awaitPublicationWaiters(DataSource dataSource, ScheduledExecutorService executor, int blocker)
-            throws Exception {
+    private static void awaitPublicationWaiters(DataSource dataSource, ScheduledExecutorService executor, int blocker,
+            String query, int expected) throws Exception {
         var ready = new CompletableFuture<Void>();
         var poll = executor.scheduleWithFixedDelay(() -> {
             try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
@@ -412,13 +414,14 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
                       SELECT activity.pid FROM pg_stat_activity activity JOIN waiters
                         ON waiters.pid=ANY(pg_blocking_pids(activity.pid))
                       WHERE activity.datname=current_database()
-                        AND activity.query LIKE '%FROM materialization.objects WHERE tenant_id=%FOR UPDATE%'
+                        AND activity.query LIKE ?
                     )
                     SELECT count(*) FROM waiters
                     """)) {
                 statement.setInt(1, blocker);
+                statement.setString(2, query);
                 try (var rows = statement.executeQuery()) {
-                    if (rows.next() && rows.getInt(1) == 3) ready.complete(null);
+                    if (rows.next() && rows.getInt(1) == expected + 1) ready.complete(null);
                 }
             } catch (SQLException failure) {
                 ready.completeExceptionally(failure);
@@ -428,6 +431,88 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
             ready.get(10, TimeUnit.SECONDS);
         } finally {
             poll.cancel(false);
+        }
+    }
+
+    private enum FenceChange { REPLACE_CONTROL, EXPIRE_CONTROL, REPLACE_EXECUTION, RENEW }
+
+    @ParameterizedTest
+    @EnumSource(FenceChange.class)
+    void publicationRechecksTheOriginalTermAfterWaitingForTheCommand(FenceChange change) throws Exception {
+        DataSource source = MigratedPostgres.create();
+        var fixture = committedPublication(source);
+        var command = fixture.command();
+        var peers = Executors.newScheduledThreadPool(2);
+        try (var lock = source.getConnection()) {
+            lock.setAutoCommit(false);
+            int blocker;
+            try (var row = lock.prepareStatement("SELECT pg_backend_pid() FROM materialization.commands "
+                    + "WHERE tenant_id=? AND command_id=? FOR UPDATE")) {
+                row.setString(1, command.object().tenant().value());
+                row.setString(2, command.attempt().commandId().value());
+                try (var result = row.executeQuery()) {
+                    assertThat(result.next()).isTrue();
+                    blocker = result.getInt(1);
+                }
+            }
+            var pending = peers.submit(() -> fixture.repository().publish(command, fixture.audit()));
+            awaitPublicationWaiters(source, peers, blocker,
+                    "%FROM materialization.commands WHERE tenant_id=%FOR UPDATE%", 1);
+            advanceAuthority(lock, command, change);
+            lock.commit();
+            if (change == FenceChange.RENEW) {
+                assertThat(pending.get(10, TimeUnit.SECONDS).newlyPublished()).isTrue();
+                assertOriginalPublication(fixture);
+                return;
+            }
+            assertThatThrownBy(() -> pending.get(10, TimeUnit.SECONDS))
+                    .isInstanceOf(java.util.concurrent.ExecutionException.class)
+                    .cause().isInstanceOfSatisfying(MaterializationException.class,
+                            failure -> assertThat(failure.getErrorCode())
+                                    .isEqualTo(PangrovaErrorCode.MATERIALIZATION_FENCE_REJECTED));
+            assertThat(fixture.repository().findObject(command.object())).contains(fixture.header());
+            assertThat(fixture.repository().findAttemptCommand(command.object().tenant(),
+                    command.attempt().commandId()).orElseThrow().publication()).isEmpty();
+            assertThat(fixture.repository().findGeneration(command.generation().id()).orElseThrow().evidence())
+                    .contains(command.evidence());
+            try (var event = source.getConnection(); var row = event.prepareStatement(
+                    "SELECT 1 FROM materialization.events WHERE event_id=?")) {
+                row.setObject(1, UUID.fromString(fixture.audit().eventId()));
+                try (var result = row.executeQuery()) {
+                    assertThat(result.next()).isFalse();
+                }
+            }
+        } finally {
+            peers.shutdownNow();
+            assertThat(peers.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private static void advanceAuthority(Connection connection, PublishCommand command, FenceChange change)
+            throws SQLException {
+        try (var statement = connection.createStatement()) {
+            statement.execute("SET LOCAL lock_timeout = '3s'");
+        }
+        if (change == FenceChange.REPLACE_EXECUTION) {
+            try (var statement = connection.prepareStatement("""
+                    UPDATE execution_anchor SET owner_incarnation='new-boot', fencing_token=fencing_token+1,
+                        acquired_at=clock_timestamp(), expires_at=clock_timestamp()+interval '1 hour',
+                        version=version+1 WHERE execution_id=?
+                    """)) {
+                statement.setString(1, command.fence().executionAnchor());
+                assertThat(statement.executeUpdate()).isEqualTo(1);
+            }
+            return;
+        }
+        String mutation = switch (change) {
+            case REPLACE_CONTROL -> "epoch=epoch+1, holder_id='successor'";
+            case EXPIRE_CONTROL -> "expires_at=clock_timestamp()";
+            case RENEW -> "expires_at=expires_at+interval '1 hour'";
+            default -> throw new AssertionError(change);
+        };
+        try (var statement = connection.createStatement()) {
+            assertThat(statement.executeUpdate("UPDATE distributed_lease SET " + mutation
+                    + ", version=version+1 WHERE lease_key='coordinator_leader'")).isEqualTo(1);
         }
     }
 
