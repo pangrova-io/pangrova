@@ -950,7 +950,8 @@ final class ExecutionOwnerClientTlsTest {
                             }
                         }
                     }).addService(service).build().start();
-            client = new MetaClient(new MetaClientConfig("localhost", server.getPort(), new byte[]{1}, new byte[]{2},
+            client = new MetaClient(new MetaClientConfig("localhost", server.getPort(), "localhost",
+                    new byte[]{1}, new byte[]{2},
                     ca.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(),
                     fingerprint(serverIdentity.certificateChain())));
         }

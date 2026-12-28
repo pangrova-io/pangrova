@@ -422,7 +422,8 @@ class PangrovaCoordinatorMainTest {
     private static Map<String, String> metaConfig(Path ca, TestTlsAuthority.Identity coordinator,
             TestTlsAuthority.Identity issuer, TestTlsAuthority.Identity journal, Path ready) {
         return Map.ofEntries(
-                Map.entry("meta.client.host", "localhost"),
+                Map.entry("meta.client.host", "127.0.0.1"),
+                Map.entry("meta.client.tls-server-name", "localhost"),
                 Map.entry("meta.client.port", "9876"),
                 Map.entry("meta.client.cluster-incarnation", "0102"),
                 Map.entry("meta.client.group-id", "03"),

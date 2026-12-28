@@ -1810,12 +1810,12 @@ final class MetaSqlSessionEndToEndTlsTest {
                     .addService(new JournalService(state, objects))
                     .build().start();
             String serverPin = leafHex(serverIdentity.certificateChain());
-            coordinatorClient = new MetaClient(new MetaClientConfig("localhost", server.getPort(), CLUSTER,
+            coordinatorClient = new MetaClient(new MetaClientConfig("localhost", server.getPort(), "localhost", CLUSTER,
                     GROUP, authority.root(), coordinator.certificateChain(), coordinator.privateKey(), serverPin));
-            issuerClient = new MetaClient(new MetaClientConfig("localhost", server.getPort(), CLUSTER,
+            issuerClient = new MetaClient(new MetaClientConfig("localhost", server.getPort(), "localhost", CLUSTER,
                     GROUP, authority.root(), issuerIdentity.certificateChain(), issuerIdentity.privateKey(),
                     serverPin));
-            providerClient = new MetaClient(new MetaClientConfig("localhost", server.getPort(), CLUSTER,
+            providerClient = new MetaClient(new MetaClientConfig("localhost", server.getPort(), "localhost", CLUSTER,
                     GROUP, authority.root(), providerIdentity.certificateChain(), providerIdentity.privateKey(),
                     serverPin));
             var process = new MetaQueryOwner() {

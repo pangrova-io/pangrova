@@ -18,7 +18,8 @@ class MetaDeploymentSettingsTest {
     @Test void explicitOneRouteDefensiveBytesAndNoUnknownDefault(@TempDir Path dir) throws Exception {
         var config = input(dir);
         var settings = MetaDeploymentSettings.from(PangrovaConfiguration.fromYaml(config));
-        assertEquals("localhost", settings.host());
+        assertEquals("127.0.0.1", settings.host());
+        assertEquals("localhost", settings.tlsServerName());
         assertEquals(9876, settings.port());
         assertEquals(-1L, settings.ownerEpoch()); // exact uint64 max; no signed narrowing.
         assertArrayEquals(new byte[]{1, 2}, settings.clusterIncarnation());
@@ -90,7 +91,8 @@ class MetaDeploymentSettingsTest {
         var ca = Files.createFile(dir.resolve("ca.pem"));
         var cert = Files.createFile(dir.resolve("cert.pem"));
         var key = Files.createFile(dir.resolve("key.pem"));
-        return Map.ofEntries(Map.entry("meta.client.host", "localhost"), Map.entry("meta.client.port", "9876"),
+        return Map.ofEntries(Map.entry("meta.client.host", "127.0.0.1"),
+                Map.entry("meta.client.tls-server-name", "localhost"), Map.entry("meta.client.port", "9876"),
                 Map.entry("meta.client.cluster-incarnation", "0102"), Map.entry("meta.client.group-id", "03"),
                 Map.entry("meta.client.scope-id", "04"), Map.entry("meta.client.owner-epoch", "18446744073709551615"),
                 Map.entry("meta.client.directory-revision", "2"), Map.entry("meta.client.authority-epoch", "3"),

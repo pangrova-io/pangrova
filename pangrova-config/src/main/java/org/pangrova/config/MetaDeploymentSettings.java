@@ -18,7 +18,8 @@ import java.util.Objects;
 import java.util.Optional;
 
 /** Neutral explicit initial route and credential material; only the actual Meta service grants authority. */
-public record MetaDeploymentSettings(String host, int port, byte[] clusterIncarnation, byte[] groupId, byte[] scopeId,
+public record MetaDeploymentSettings(String host, int port, String tlsServerName,
+        byte[] clusterIncarnation, byte[] groupId, byte[] scopeId,
         long ownerEpoch, long directoryRevision, long authorityEpoch, Path rootCa, Path certificateChain,
         Path privateKey, String peerCertificateSha256) {
     private static final int MAX_PORT = 65_535;
@@ -27,6 +28,10 @@ public record MetaDeploymentSettings(String host, int port, byte[] clusterIncarn
 
     public MetaDeploymentSettings {
         Objects.requireNonNull(host);
+        if (tlsServerName == null || tlsServerName.isBlank()) {
+            throw new IllegalArgumentException("Missing explicit Meta setting: "
+                    + MetaDeploymentOptions.TLS_SERVER_NAME.key());
+        }
         if (host.isBlank() || port <= 0 || port > MAX_PORT || ownerEpoch == 0
                 || directoryRevision == 0 || authorityEpoch == 0) {
             throw new IllegalArgumentException("invalid selected Meta deployment");
@@ -174,6 +179,7 @@ public record MetaDeploymentSettings(String host, int port, byte[] clusterIncarn
             ConfigOption<String> certificate, ConfigOption<String> key) {
         return new MetaDeploymentSettings(required(config, MetaDeploymentOptions.HOST),
                 required(config, MetaDeploymentOptions.PORT),
+                required(config, MetaDeploymentOptions.TLS_SERVER_NAME),
                 decode(config.getString(MetaDeploymentOptions.CLUSTER)),
                 decode(config.getString(MetaDeploymentOptions.GROUP)),
                 decode(config.getString(MetaDeploymentOptions.SCOPE)),

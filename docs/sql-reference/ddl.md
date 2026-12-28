@@ -391,10 +391,9 @@ SHOW VIEWS FROM prod.analytics;
 
 ### Semantic Views
 
-A Semantic View definition is immutable and explicitly versioned. It is stored as
-governed metadata; the Coordinator does not scan or combine source-table data while
-executing these statements. Every `logicalTables[].source` value must use the
-fully-qualified `catalog.schema.table` form.
+A Semantic View stores immutable, explicitly versioned definitions as governed
+metadata. These statements do not scan or combine source data. Each
+`logicalTables[].source` must use the `catalog.schema.table` form.
 
 ```sql
 CREATE SEMANTIC VIEW [IF NOT EXISTS] [catalog.][schema.]view_name
@@ -403,18 +402,30 @@ AS '<definition-json>';
 
 ALTER SEMANTIC VIEW [catalog.][schema.]view_name
 PUBLISH VERSION positive_integer
-[EXPECTING VERSION current_active_version];
+[EXPECTING EPOCH current_publication_epoch];
 
-SHOW SEMANTIC VIEWS [FROM | IN [catalog.]schema];
+SHOW SEMANTIC VIEWS [FROM [catalog.]schema | IN [catalog.]schema];
 ```
 
-The first publication omits `EXPECTING VERSION` and succeeds only when no active
-version exists. Later publications must name the current active version; a stale
-fence fails without changing the active pointer. `IF NOT EXISTS` is idempotent only
-when the requested version already contains the same canonical definition.
-`SHOW SEMANTIC VIEWS` is control-plane bounded and fails when a schema contains
-more than 10,000 stored versions; use narrower schemas rather than treating it as
-a data export interface.
+`IF NOT EXISTS` succeeds for an existing version only if its canonical definition
+matches. Only a validated version can be published. The Coordinator checks
+`SELECT` access to every source table at creation and again at publication.
+
+`SHOW SEMANTIC VIEWS` returns one row per stored version. Before publication,
+`active` is false, `active_version` is null and `publication_epoch` is 0.
+Omit `EXPECTING EPOCH` for the first publication. It sets the epoch to 1, even if
+the first published version is 7. Every row for the view then reports the same
+`active_version` and `publication_epoch`. Only the active version has `active` set
+to true.
+
+For later publications, supply the current `publication_epoch` from
+`SHOW SEMANTIC VIEWS`. Each successful publication increments the epoch.
+Publishing versions 1, 2 and then 1 again leaves version 1 active at epoch 3.
+A writer that still expects epoch 1 cannot overwrite that publication. A missing
+or stale epoch leaves the active version and epoch unchanged.
+
+`SHOW SEMANTIC VIEWS` fails when a schema contains more than 10,000 stored
+versions.
 
 ---
 

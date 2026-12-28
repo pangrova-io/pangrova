@@ -90,7 +90,9 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     private final Object workerRefreshMonitor = new Object();
     private final Object renewalMonitor = new Object();
     private final ScheduledExecutorService scheduler;
-    private CoordinatorMembershipSession session;
+    // One-shot startup publishes the session before Register so cleanup can resolve a lost receipt.
+    // Local lease checks must not wait on startup or drain RPCs. Only started permits Ready admission.
+    private volatile CoordinatorMembershipSession session;
     private QueryOwnerEndpoint registeredQueryOwner;
     private volatile WorkerManager workerManager;
     private ScheduledFuture<?> renewalTask;
@@ -188,7 +190,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
 
     private static MetaClient dedicated(MetaDeploymentSettings settings, java.nio.file.Path certificateChain,
             java.nio.file.Path privateKey) {
-        return new MetaClient(new MetaClientConfig(settings.host(), settings.port(),
+        return new MetaClient(new MetaClientConfig(settings.host(), settings.port(), settings.tlsServerName(),
                 settings.clusterIncarnation(), settings.groupId(), settings.rootCa(),
                 certificateChain, privateKey, settings.peerCertificateSha256()));
     }

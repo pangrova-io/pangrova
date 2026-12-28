@@ -173,7 +173,8 @@ final class RustMetaServerInteropTest {
                     MetaRoute rootRoute = new MetaRoute(CLUSTER, GROUP, ROOT_SCOPE.toByteArray(), 1, genesisRev, 1);
 
                     // 2. Authorized Java MetaClient resolves root route via real Rust ReadIndex
-                    try (var adminClient = new MetaClient(new MetaClientConfig("localhost", userPort, CLUSTER, GROUP,
+                    try (var adminClient = new MetaClient(new MetaClientConfig("localhost", userPort, "localhost",
+                            CLUSTER, GROUP,
                             authority.root(), adminId.certificateChain(), adminId.privateKey(), userLeafHex))) {
                         Instant deadline = Instant.now().plusSeconds(5).truncatedTo(ChronoUnit.MICROS);
                         MetaRoute resolved = adminClient.resolveScopeRoute(rootRoute, ROOT_SCOPE, deadline);
@@ -248,8 +249,9 @@ final class RustMetaServerInteropTest {
                                 ((RootRecoveryAuthorityClient.Unavailable) deniedEnroll).reason());
 
                         // A valid CA leaf with no Administrator enrollment cannot read root controls.
-                        try (var unenrolledClient = new MetaClient(new MetaClientConfig("localhost", userPort,
-                                CLUSTER, GROUP, authority.root(), unauthId.certificateChain(),
+                        try (var unenrolledClient = new MetaClient(new MetaClientConfig(
+                                "localhost", userPort, "localhost", CLUSTER, GROUP, authority.root(),
+                                unauthId.certificateChain(),
                                 unauthId.privateKey(), userLeafHex))) {
                             var unenrolledRoot = unenrolledClient.rootRecoveryAuthority(rootRoute, genesisRev);
                             Instant unenrolledDeadline = Instant.now().plusSeconds(5)
@@ -289,7 +291,8 @@ final class RustMetaServerInteropTest {
                     }
 
                     // 4. Unauthorized Java client (valid CA, unenrolled leaf) fails closed with UNAVAILABLE/PERMISSION_DENIED
-                    try (var unauthClient = new MetaClient(new MetaClientConfig("localhost", userPort, CLUSTER, GROUP,
+                    try (var unauthClient = new MetaClient(new MetaClientConfig("localhost", userPort, "localhost",
+                            CLUSTER, GROUP,
                             authority.root(), unauthId.certificateChain(), unauthId.privateKey(), userLeafHex))) {
                         StatusRuntimeException denied = assertThrows(StatusRuntimeException.class,
                                 () -> unauthClient.resolveScopeRoute(rootRoute, ROOT_SCOPE,
@@ -300,7 +303,8 @@ final class RustMetaServerInteropTest {
                     }
 
                     // 5. Wrong server leaf pin in Java MetaPeerTrust rejects TLS handshake before any RPC
-                    try (var wrongPinClient = new MetaClient(new MetaClientConfig("localhost", userPort, CLUSTER, GROUP,
+                    try (var wrongPinClient = new MetaClient(new MetaClientConfig("localhost", userPort, "localhost",
+                            CLUSTER, GROUP,
                             authority.root(), adminId.certificateChain(), adminId.privateKey(), adminLeafHex))) {
                         StatusRuntimeException tlsFail = assertThrows(StatusRuntimeException.class,
                                 () -> wrongPinClient.resolveScopeRoute(rootRoute, ROOT_SCOPE,
@@ -316,7 +320,8 @@ final class RustMetaServerInteropTest {
                             .start();
                     try {
                         awaitReadyIndex(server2, 30);
-                        try (var adminAfter = new MetaClient(new MetaClientConfig("localhost", userPort, CLUSTER, GROUP,
+                        try (var adminAfter = new MetaClient(new MetaClientConfig("localhost", userPort, "localhost",
+                                CLUSTER, GROUP,
                                 authority.root(), adminId.certificateChain(), adminId.privateKey(), userLeafHex))) {
                             MetaRoute resolvedAfter = adminAfter.resolveScopeRoute(rootRoute, ROOT_SCOPE,
                                     Instant.now().plusSeconds(5).truncatedTo(ChronoUnit.MICROS));

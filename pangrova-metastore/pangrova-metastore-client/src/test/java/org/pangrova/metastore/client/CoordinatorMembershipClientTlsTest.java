@@ -1997,7 +1997,7 @@ final class CoordinatorMembershipClientTlsTest {
                             }
                         }
                     }).addService(service).addService(execution).build().start();
-            config = new MetaClientConfig("localhost", server.getPort(), new byte[]{1}, new byte[]{2},
+            config = new MetaClientConfig("localhost", server.getPort(), "localhost", new byte[]{1}, new byte[]{2},
                     authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(),
                     fingerprint(serverIdentity.certificateChain()));
             client = new MetaClient(config);

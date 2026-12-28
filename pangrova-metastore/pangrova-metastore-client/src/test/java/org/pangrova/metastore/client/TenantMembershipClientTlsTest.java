@@ -91,7 +91,8 @@ final class TenantMembershipClientTlsTest {
                 .clientAuth(ClientAuth.REQUIRE).build();
         server = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
                 .sslContext(tls).addService(service).build().start();
-        client = new MetaClient(new MetaClientConfig("localhost", server.getPort(), ROUTE.clusterIncarnation(),
+        client = new MetaClient(new MetaClientConfig("localhost", server.getPort(), "localhost",
+                ROUTE.clusterIncarnation(),
                 ROUTE.groupId(), authority.root(), actor.certificateChain(), actor.privateKey(), peer));
         source = client.sourceCatalogAuthority(ROUTE);
         deadline = Instant.now().plusSeconds(30);

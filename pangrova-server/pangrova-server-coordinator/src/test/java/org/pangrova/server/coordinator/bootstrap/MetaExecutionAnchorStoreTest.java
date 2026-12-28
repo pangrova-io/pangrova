@@ -118,7 +118,8 @@ final class MetaExecutionAnchorStoreTest {
         try (var input = Files.newInputStream(serverIdentity.certificateChain())) {
             String pin = Sha256Digests.sha256Hex(
                     CertificateFactory.getInstance("X.509").generateCertificate(input).getEncoded());
-            client = new MetaClient(new MetaClientConfig("localhost", server.getPort(), ROUTE.clusterIncarnation(),
+            client = new MetaClient(new MetaClientConfig("localhost", server.getPort(), "localhost",
+                    ROUTE.clusterIncarnation(),
                     ROUTE.groupId(), ca.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(), pin));
         }
         store = storeWithLimit(8);

@@ -22,7 +22,7 @@ public final class MetaClientDeployment implements AutoCloseable {
         }
         route = new MetaRoute(settings.clusterIncarnation(), settings.groupId(), settings.scopeId(),
                 settings.ownerEpoch(), settings.directoryRevision(), settings.authorityEpoch());
-        client = new MetaClient(new MetaClientConfig(settings.host(), settings.port(),
+        client = new MetaClient(new MetaClientConfig(settings.host(), settings.port(), settings.tlsServerName(),
                 settings.clusterIncarnation(), settings.groupId(), settings.rootCa(),
                 settings.certificateChain(), settings.privateKey(), settings.peerCertificateSha256()));
     }

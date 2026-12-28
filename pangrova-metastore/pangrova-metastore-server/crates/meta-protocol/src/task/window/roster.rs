@@ -184,6 +184,15 @@ impl TaskWindowRoot {
             seen_slots |= bit;
             // Superseded attempts may still hold credit until drain is proven.
             for attempt in &slot.attempts {
+                // The plan is immutable for the whole window, including replaced attempts
+                // whose dispatch still contributes to custody and recovery.
+                if attempt
+                    .dispatch
+                    .as_ref()
+                    .is_some_and(|d| d.plan_roster_sha256 != self.roster.plan_roster_sha256)
+                {
+                    return Err(CodecError::Inconsistent);
+                }
                 if !attempt.credit_released {
                     credits = credits
                         .checked_add(attempt.credit_cost)

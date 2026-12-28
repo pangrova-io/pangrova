@@ -614,3 +614,30 @@ These are separate CI runs. Their merge candidates share the same first parent,
 with identical Native, protocol, dependency and build configuration trees.
 The independent exports are byte-identical. This confirms the fixture update;
 it does not replace the current CI run's platform validation.
+
+### Generated values v3 and ExtensionMultiRel capture (2026-12-27)
+
+[Run 52114624849](https://github.com/pangrova-io/pangrova/actions/runs/52114624849)
+attempt 1 captured the unmodified output of `pangrova_function_export --catalogue`
+on both platforms. The merge commit `7c43c74099c264512d1923173528c2599b0e073d`
+has parents `21d5bdfc80b46f3a6c75f0af0f29e894badd2674` and
+`261787646940aab35768e0d66219faa5f18d9933`. The merge and the second parent
+have the same Git tree `e9b54ec8c502967613e5d3fcfac2550415a14cc2`.
+
+| Platform | Original capture | Archive SHA-256 |
+| --- | --- | --- |
+| Linux x86_64 | [17986054179](https://github.com/pangrova-io/pangrova/actions/runs/52114624849/artifacts/17986054179) | `13d9d9d572ed1d6da851ab4308713dd2cd12421e83f11b565a48d7ce74f36ef2` |
+| macOS ARM64 | [17980708680](https://github.com/pangrova-io/pangrova/actions/runs/52114624849/artifacts/17980708680) | `e0d6105441b798c1996fb6442764a0b0f7862988c3601264d848f43886361070` |
+
+Both archive digests match their upload logs. Each capture receipt identifies
+the same 784322-byte inventory with SHA-256
+`5fb8a3fc769aafac2e03d20752a97c4934d15636f82f286f8741c1c05a785371`.
+The payloads are byte-identical. Commit `501dcd247d5` introduced generated
+values build capability `3.0.0`, segment format 3 and the `model_input`
+argument. Commit `77082ea3588` added `ExtensionMultiRel` to the advertised
+relations. Both changes are present in these exports.
+
+The capture and retention steps succeeded. Both jobs then failed comparison
+against the previous fixture at byte 1900. This update takes the Linux
+payload unchanged and keeps the full byte comparison. Native regression
+and packaged Worker qualification remain separate checks.

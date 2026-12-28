@@ -215,7 +215,8 @@ class MetaBackupProviderServiceTest {
                                  storage.provider(ordinaryLocation, cancellation)),
                          java.util.Set.of(BackupProviderRoutes.scope(archiveLocation)),
                          java.util.Set.of(BackupProviderRoutes.scope(ordinaryLocation)));
-                 var meta = new MetaClient(new MetaClientConfig("localhost", rootServer.getPort(), new byte[]{1},
+                 var meta = new MetaClient(new MetaClientConfig("localhost", rootServer.getPort(), "localhost",
+                         new byte[]{1},
                          new byte[]{2}, ca.root(), provider.certificateChain(), provider.privateKey(),
                          HexFormat.of().formatHex(fingerprint(root.certificateChain()).toByteArray())))) {
                 var authority = meta.backupAuthority(ROUTE, "provider-id", process.identity());
@@ -1232,7 +1233,8 @@ class MetaBackupProviderServiceTest {
             RootFixture root, MetaCoverageExtensionReconcile reconcile) throws Exception {
         var replacement = ca.issue("replacement-provider", "localhost", false);
         root.replacement = fingerprint(replacement.certificateChain());
-        try (var meta = new MetaClient(new MetaClientConfig("localhost", port, new byte[]{1}, new byte[]{2},
+        try (var meta = new MetaClient(new MetaClientConfig("localhost", port, "localhost",
+                new byte[]{1}, new byte[]{2},
                 ca.root(), replacement.certificateChain(), replacement.privateKey(),
                 HexFormat.of().formatHex(fingerprint(server.certificateChain()).toByteArray())))) {
             var authority = meta.backupAuthority(ROUTE, "provider-id", root.replacementProcess);

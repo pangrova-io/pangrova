@@ -3275,7 +3275,7 @@ final class CoordinatorMetaRuntimeTlsTest {
     @Test
     void nonRootConfiguredScopeIsRejectedBeforeOpeningMetaEndpoint() throws Exception {
         try (var fixture = new Fixture()) {
-            var invalid = new MetaDeploymentSettings("localhost", fixture.port, CLUSTER, GROUP,
+            var invalid = new MetaDeploymentSettings("127.0.0.1", fixture.port, "localhost", CLUSTER, GROUP,
                     "system/not-root/v1".getBytes(StandardCharsets.US_ASCII), 1, 1, 1,
                     fixture.settings.rootCa(), fixture.settings.certificateChain(),
                     fixture.settings.privateKey(), fixture.settings.peerCertificateSha256());
@@ -3657,7 +3657,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                     .addService(new JournalService(fingerprint(providerIdentity.certificateChain())))
                     .build().start();
             port = server.getPort();
-            settings = new MetaDeploymentSettings("localhost", port, CLUSTER, GROUP,
+            settings = new MetaDeploymentSettings("127.0.0.1", port, "localhost", CLUSTER, GROUP,
                     "system/root-directory/v1".getBytes(StandardCharsets.US_ASCII), 1, 1, 1,
                     authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(),
                     fingerprint(serverIdentity.certificateChain()));

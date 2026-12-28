@@ -68,8 +68,8 @@ public final class CatalogConfigPublication {
         var intent = new DraftIntent(request.owner().anchor().executionId(), request.tenant(), request.principal(),
                 request.owner(), Optional.of(commitment), draft);
         String subject = request.attest().apply(intent);
-        var authority = new CatalogTransferReservation.Binding(intent, subject, policy.commitment(),
-                acceptance, request.deadline());
+        var authority = new CatalogTransferReservation.TransferAuthorization(intent, subject,
+                policy.commitment(), acceptance, request.deadline());
         var transfer = new CatalogTransferReservation(provider, authority, request.workflow(), prepared.intent());
         var reserved = coordinator.mutate(intent, subject, new SourceCatalogIntentCodec.Reserve(),
                 request.deadline(), request.workflow());

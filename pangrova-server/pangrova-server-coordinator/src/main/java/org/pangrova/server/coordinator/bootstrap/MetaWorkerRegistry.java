@@ -52,6 +52,7 @@ final class MetaWorkerRegistry implements FileCustodyPeerAuthority {
 
     private static final Logger LOG = LoggerFactory.getLogger(MetaWorkerRegistry.class);
 
+    @javax.annotation.concurrent.GuardedBy("this")
     private RegistryDiscovery discovery;
     private final WorkerShuffleDeployment shuffleDeployment;
     @javax.annotation.concurrent.GuardedBy("this")
@@ -145,7 +146,7 @@ final class MetaWorkerRegistry implements FileCustodyPeerAuthority {
             } else {
                 telemetryDeadline = now.plus(remaining.dividedBy(2)).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
             }
-            var published = convert(snapshot, now, Optional.of(telemetryDeadline));
+            var published = convert(snapshot, now, Optional.of(new TelemetryRead(selected, telemetryDeadline)));
             if (selected.selected().orElse(null) != snapshot) {
                 throw new IllegalStateException("Worker registry view expired before publication");
             }
@@ -242,16 +243,19 @@ final class MetaWorkerRegistry implements FileCustodyPeerAuthority {
         return 0;
     }
 
-    private List<CachedWorker> convert(Snapshot snapshot, Instant now, Optional<Instant> telemetryDeadline) {
+    /** Only the unlocked refresh path reads advisory samples from its own selected registry. */
+    private record TelemetryRead(RegistryDiscovery selected, Instant deadline) {}
+
+    private List<CachedWorker> convert(Snapshot snapshot, Instant now, Optional<TelemetryRead> samples) {
         List<CachedWorker> converted = new ArrayList<>(snapshot.members().size());
         for (Member member : snapshot.members().values()) {
-            convert(member, now, telemetryDeadline).ifPresent(worker ->
+            convert(member, now, samples).ifPresent(worker ->
                     converted.add(new CachedWorker(worker, member.lease().expiresAt())));
         }
         return List.copyOf(converted);
     }
 
-    private Optional<WorkerInfo> convert(Member member, Instant now, Optional<Instant> telemetryDeadline) {
+    private Optional<WorkerInfo> convert(Member member, Instant now, Optional<TelemetryRead> samples) {
         var lease = member.lease();
         if (lease.lifecycle() != Lifecycle.READY || member.transportFenced()
                 || !lease.expiresAt().isAfter(now)) {
@@ -269,7 +273,7 @@ final class MetaWorkerRegistry implements FileCustodyPeerAuthority {
             throw new IllegalArgumentException("Meta Worker capability inventory cannot be decoded", invalid);
         }
         CapabilityInventoryCodec.validate(inventory);
-        SoftSample sample = telemetryDeadline.flatMap(deadline -> telemetry(member, deadline))
+        SoftSample sample = samples.flatMap(read -> telemetry(member, read))
                 .orElse(SoftSample.empty());
         return Optional.of(new WorkerInfo(
                 member.workerId(), registration.getHost(), registration.getHttpPort(),
@@ -322,9 +326,9 @@ final class MetaWorkerRegistry implements FileCustodyPeerAuthority {
                 stage.getMaxSourceBytes(), Set.copyOf(stage.getAllowedMimeTypesList()));
     }
 
-    private Optional<SoftSample> telemetry(Member member, Instant deadline) {
+    private static Optional<SoftSample> telemetry(Member member, TelemetryRead read) {
         try {
-            Optional<HeartbeatRequest> current = discovery.readWorkerTelemetry(member, deadline);
+            Optional<HeartbeatRequest> current = read.selected().readWorkerTelemetry(member, read.deadline());
             if (current.isEmpty()) {
                 return Optional.empty();
             }

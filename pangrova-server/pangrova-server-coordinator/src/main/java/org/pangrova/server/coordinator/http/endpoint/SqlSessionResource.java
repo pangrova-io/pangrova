@@ -40,6 +40,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -82,14 +83,26 @@ public final class SqlSessionResource {
     }
 
     /** The same selected tenant must remain publishable throughout the operation. */
-    public record ActiveTenant(SqlSessionState.Owner owner, SqlSessionStore store, Runnable validate) {
-        public ActiveTenant {
-            Objects.requireNonNull(owner, "session owner");
+    public static final class ActiveTenant {
+        private final SqlSessionState.Owner owner;
+        private final Runnable validate;
+        private final Function<SqlSessionState.Open, SqlSessionState> open;
+        private final Function<UUID, SqlSessionState> head;
+        private final Function<SqlSessionState.ReceiptKey, Optional<SqlSessionState>> receipt;
+        private final Consumer<UUID> close;
+
+        /** Bind each operation once so a request cannot supply a different owner or obtain the store. */
+        public ActiveTenant(SqlSessionState.Owner owner, SqlSessionStore store, Runnable validate) {
+            this.owner = Objects.requireNonNull(owner, "session owner");
             Objects.requireNonNull(store, "SQL session store");
-            Objects.requireNonNull(validate, "membership check");
+            this.validate = Objects.requireNonNull(validate, "membership check");
+            open = request -> store.openOrReplay(owner, request);
+            head = id -> store.activeHead(owner, id);
+            receipt = key -> store.mutationReceipt(owner, key);
+            close = id -> store.close(owner, id);
         }
 
-        void requireCurrent() {
+        private void requireCurrent() {
             validate.run();
         }
     }
@@ -107,7 +120,7 @@ public final class SqlSessionResource {
     public Response open(InputStream body, @HeaderParam("Idempotency-Key") List<String> keys,
             @Context ContainerRequestContext context) {
         return authorize(context, () -> parseOpen(body, keys), SqlSessionForegroundRequests::open,
-                (access, request) -> Response.ok(receipt(access.store().openOrReplay(access.owner(), request))));
+                (access, request) -> Response.ok(receipt(access.open.apply(request))));
     }
 
     /** An active head is only a discovery receipt; submission must still admit its exact revision. */
@@ -115,7 +128,7 @@ public final class SqlSessionResource {
     @Path("/{sessionId}")
     public Response activeHead(@PathParam("sessionId") String sessionId, @Context ContainerRequestContext context) {
         return authorize(context, () -> canonicalUuid(sessionId), SqlSessionForegroundRequests::activeHead,
-                (access, session) -> Response.ok(receipt(access.store().activeHead(access.owner(), session))));
+                (access, session) -> Response.ok(receipt(access.head.apply(session))));
     }
 
     /** Replays a specific accepted SET operation, even after a later revision or closure. */
@@ -126,7 +139,7 @@ public final class SqlSessionResource {
         return authorize(context,
                 () -> new SqlSessionState.ReceiptKey(canonicalUuid(sessionId), canonicalUuid(queryId).toString()),
                 SqlSessionForegroundRequests::assignmentReceipt, (access, key) -> {
-                    var accepted = access.store().mutationReceipt(access.owner(), key)
+                    var accepted = access.receipt.apply(key)
                             .orElseThrow(() -> new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE));
                     return Response.ok(receipt(accepted));
                 });
@@ -138,7 +151,7 @@ public final class SqlSessionResource {
     public Response close(@PathParam("sessionId") String sessionId, @Context ContainerRequestContext context) {
         return authorize(context, () -> canonicalUuid(sessionId), SqlSessionForegroundRequests::close,
                 (access, session) -> {
-                    access.store().close(access.owner(), session);
+                    access.close.accept(session);
                     return Response.noContent();
                 });
     }
@@ -166,7 +179,7 @@ public final class SqlSessionResource {
         }
         var tenant = tenants.resolve(user);
         tenant.requireCurrent();
-        var owner = tenant.owner();
+        var owner = tenant.owner;
         String claim = user.attributes().get("tenant_id");
         if (!owner.principal().equals(user.principal()) || claim != null && !claim.equals(owner.tenantId())) {
             throw new AuthorizationDeniedException("Active tenant membership is required");

@@ -158,6 +158,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket) implements LiveQueryHostScena
         var provider = deployment.catalogProvider().orElseThrow();
         var configuration = PangrovaConfiguration.fromYaml(Map.ofEntries(
                 Map.entry("meta.client.host", tls.hostname()),
+                Map.entry("meta.client.tls-server-name", tls.tlsServerName()),
                 Map.entry("meta.client.port", Integer.toString(tls.port())),
                 Map.entry("meta.client.cluster-incarnation", HEX.formatHex(root.clusterIncarnation())),
                 Map.entry("meta.client.group-id", HEX.formatHex(root.groupId())),

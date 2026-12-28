@@ -26,13 +26,6 @@ public record MetaClientConfig(
     private static final int MAX_SERVER_NAME = 253;
     private static final int MAX_LABEL = 63;
 
-    /** Backward-compatible endpoint whose TLS authority/SNI is the dial hostname. */
-    public MetaClientConfig(String hostname, int port, byte[] clusterIncarnation, byte[] groupId, Path rootCa,
-            Path certificateChain, Path privateKey, String peerCertificateSha256) {
-        this(hostname, port, hostname, clusterIncarnation, groupId, rootCa, certificateChain, privateKey,
-                peerCertificateSha256);
-    }
-
     public MetaClientConfig {
         Objects.requireNonNull(hostname);
         Objects.requireNonNull(tlsServerName);

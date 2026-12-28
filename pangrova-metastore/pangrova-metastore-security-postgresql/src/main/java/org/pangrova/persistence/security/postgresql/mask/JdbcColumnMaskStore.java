@@ -30,6 +30,7 @@ public final class JdbcColumnMaskStore extends JdbcPolicyStoreBase
     private static final String IDENTITY_MASKS = MASK_COLUMNS
             + "WHERE enabled AND (table_id=CAST(? AS uuid) OR "
             + "(table_id IS NULL AND catalog_name=? AND schema_name=? AND table_name=?))";
+    private static final String SELECTED_COLUMNS = " AND column_name=ANY(?)";
     private static final String MASK_ORDER = " ORDER BY mask_id";
 
     public JdbcColumnMaskStore(DataSource dataSource) {
@@ -76,9 +77,7 @@ public final class JdbcColumnMaskStore extends JdbcPolicyStoreBase
     public static List<ColumnMask> listForCurrentTable(Connection connection, java.util.UUID tableId,
             String catalog, String schema, String table, Set<String> columns) throws SQLException {
         if (columns != null && columns.isEmpty()) return List.of();
-        String predicate = tableId == null ? TABLE_MASKS : IDENTITY_MASKS;
-        try (var statement = connection.prepareStatement(predicate
-                + (columns == null ? "" : " AND column_name=ANY(?)") + MASK_ORDER)) {
+        try (var statement = prepareMasks(connection, tableId != null, columns != null)) {
             int pos = 1;
             if (tableId != null) statement.setObject(pos++, tableId);
             statement.setString(pos++, catalog);
@@ -98,20 +97,20 @@ public final class JdbcColumnMaskStore extends JdbcPolicyStoreBase
     /** Reads all requested columns on the caller's existing authorization transaction. */
     public static List<ColumnMask> listEnabledForColumns(Connection connection, String catalog, String schema,
             String table, Set<String> columns) throws SQLException {
-        if (columns.isEmpty()) {
-            return List.of();
+        return listForCurrentTable(connection, null, catalog, schema, table,
+                java.util.Objects.requireNonNull(columns, "columns"));
+    }
+
+    private static PreparedStatement prepareMasks(Connection connection, boolean byIdentity, boolean filterColumns)
+            throws SQLException {
+        if (byIdentity) {
+            return filterColumns
+                    ? connection.prepareStatement(IDENTITY_MASKS + SELECTED_COLUMNS + MASK_ORDER)
+                    : connection.prepareStatement(IDENTITY_MASKS + MASK_ORDER);
         }
-        try (PreparedStatement statement = connection.prepareStatement(
-                TABLE_MASKS + " AND column_name=ANY(?)" + MASK_ORDER)) {
-            bindTable(statement, catalog, schema, table);
-            Array names = connection.createArrayOf("text", columns.toArray(String[]::new));
-            try {
-                statement.setArray(4, names);
-                return readMasks(statement);
-            } finally {
-                names.free();
-            }
-        }
+        return filterColumns
+                ? connection.prepareStatement(TABLE_MASKS + SELECTED_COLUMNS + MASK_ORDER)
+                : connection.prepareStatement(TABLE_MASKS + MASK_ORDER);
     }
 
     private static void bindTable(PreparedStatement statement, String catalog, String schema, String table)

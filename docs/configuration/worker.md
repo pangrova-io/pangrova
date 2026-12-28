@@ -351,8 +351,9 @@ absent in Meta mode, and the legacy handshake remains in use when Meta is not se
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `meta.client.host` | string | — | Selected Meta TLS hostname |
+| `meta.client.host` | string | — | MetaServer dial address |
 | `meta.client.port` | int | — | Selected Meta TLS port |
+| `meta.client.tls-server-name` | string | — | Required TLS authority for certificate verification and SNI. For example, dial `10.0.0.8` with the certificate name `meta.example.org`. Set it explicitly even when it matches the dial address. The CA and leaf pin are also required. |
 | `meta.client.cluster-incarnation` | hex | — | Exact opaque cluster incarnation |
 | `meta.client.group-id` | hex | — | Exact selected physical group |
 | `meta.client.scope-id` | hex | — | Exact current root scope, `system/root-directory/v1` encoded as bytes |

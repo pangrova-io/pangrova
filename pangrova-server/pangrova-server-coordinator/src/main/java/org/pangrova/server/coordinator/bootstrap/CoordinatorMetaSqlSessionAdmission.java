@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import io.grpc.StatusRuntimeException;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.server.coordinator.bootstrap.MetaQueryJournalPublisher.InitialQueryEvent;
 import org.pangrova.metastore.client.MetaCallDeadline;
@@ -52,7 +53,7 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         void bind(SqlSessionAdmission selected, String acceptanceSha256, UUID eventId, int maximumEventBytes) {
             var expected = org.pangrova.metastore.client.QueryJournalIntentCodec
                     .eventAcceptanceSha256(admission.admissionSha256(), eventId);
-            if (!expected.equals(acceptanceSha256)) {
+            if (!Sha256Digests.equalSha256(expected, acceptanceSha256)) {
                 throw new IllegalArgumentException("Journal event differs from the frozen SQL admission");
             }
             var binding = new InitialQueryEvent(ddlOwner, eventId, admission.admittedAt().toEpochMilli(),

@@ -66,9 +66,10 @@ final class MetaClientTlsTest {
             try {
                 var route = new MetaRoute(new byte[] {1}, new byte[] {2}, new byte[] {3}, 1, 1, 1);
                 assertThrows(IllegalArgumentException.class, () -> new MetaClientConfig("localhost",
-                        server.getPort(), new byte[] {1}, new byte[] {2}, authority.root(),
+                        server.getPort(), "localhost", new byte[] {1}, new byte[] {2}, authority.root(),
                         clientIdentity.certificateChain(), clientIdentity.privateKey(), "AB".repeat(32)));
-                var config = new MetaClientConfig("localhost", server.getPort(), new byte[] {1}, new byte[] {2},
+                var config = new MetaClientConfig("localhost", server.getPort(), "localhost",
+                        new byte[] {1}, new byte[] {2},
                         authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(), pin);
                 assertEquals("localhost", config.tlsServerName());
                 try (var client = new MetaClient(config)) {
@@ -82,9 +83,9 @@ final class MetaClientTlsTest {
                 }
                 assertEquals(2, calls.get());
                 for (var wrong : new MetaClientConfig[] {
-                        new MetaClientConfig("localhost", server.getPort(), new byte[] {1}, new byte[] {2},
+                        new MetaClientConfig("localhost", server.getPort(), "localhost", new byte[] {1}, new byte[] {2},
                                 authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(), otherPin),
-                        new MetaClientConfig("127.0.0.1", server.getPort(), new byte[] {1}, new byte[] {2},
+                        new MetaClientConfig("127.0.0.1", server.getPort(), "127.0.0.1", new byte[] {1}, new byte[] {2},
                                 authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(), pin),
                         new MetaClientConfig("127.0.0.1", server.getPort(), "other.example", new byte[] {1},
                                 new byte[] {2}, authority.root(), clientIdentity.certificateChain(),

@@ -16,8 +16,13 @@ import org.pangrova.protocol.meta.v1.RootExecutionOwnerScopePolicy;
 import org.pangrova.protocol.meta.v1.RootQueryJournalProviderPolicy;
 import org.pangrova.protocol.meta.v1.RootScopeArchivePolicy;
 import org.pangrova.protocol.meta.v1.TaskWindowDispatchAction;
+import org.pangrova.protocol.meta.v1.TaskWindowCancelAction;
+import org.pangrova.protocol.meta.v1.TaskWindowCompleteAction;
+import org.pangrova.protocol.meta.v1.TaskWindowDrainState;
+import org.pangrova.protocol.meta.v1.TaskWindowInterval;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
 import org.pangrova.protocol.meta.v1.TaskWindowOpenAction;
+import org.pangrova.protocol.meta.v1.TaskWindowOutcome;
 import org.pangrova.protocol.meta.v1.TaskWindowOwnerFence;
 import org.pangrova.protocol.meta.v1.TaskWindowReserveAction;
 import org.pangrova.protocol.meta.v1.TaskWindowScopeFence;
@@ -32,6 +37,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -139,6 +145,76 @@ final class LiveTaskWindowRecovery {
         assertEquals(TaskWindowUnavailable.Reason.CONFLICT, delayed.submit().getUnavailable().getReason());
         assertInstanceOf(TaskWindowRecovery.Changed.class,
                 recovery.prepare(current, ByteString.copyFromUtf8("late-dispatched"), bytes(6, 16), 1, deadline()));
+        verifyCustody(recovery, request);
+    }
+
+    private static void verifyCustody(TaskWindowRecovery recovery, TaskWindowMutationRequest sent) throws IOException {
+        var original = sent.getDispatch();
+        var cancel = TaskWindowCancelAction.newBuilder().setOwnerFence(original.getOwnerFence())
+                .setSlotIndex(0).setAttemptNumber(2).setAttemptId(original.getAttemptId())
+                .setRequestChecksum(original.getRequestChecksum()).setProvenDrain(false).setCancelWindow(false);
+        var draft = sent.toBuilder().setOperationId(ByteString.copyFromUtf8("unproven"))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline())).setCancel(cancel);
+        var denied = recovery.cancel(draft.build()).submit();
+        assertEquals(TaskWindowUnavailable.Reason.DRAIN_UNPROVEN, denied.getUnavailable().getReason());
+        var action = TaskWindowCompleteAction.newBuilder().setOwnerFence(original.getOwnerFence())
+                .setSlotIndex(0).setAttemptNumber(2).setAttemptId(original.getAttemptId())
+                .setRequestChecksum(original.getRequestChecksum())
+                .setOutcome(TaskWindowOutcome.TASK_WINDOW_OUTCOME_FINISHED)
+                .setDrainState(TaskWindowDrainState.TASK_WINDOW_DRAIN_STATE_DRAINING)
+                .setWinningAttemptNumber(2).setCanonicalOutputManifestRef(manifest("task-window/output"))
+                .addCoverage(TaskWindowInterval.newBuilder().setStart(0).setEnd(0))
+                .addCoverage(TaskWindowInterval.newBuilder().setStart(1).setEnd(1));
+        action.setReportSha256(report(action.build()));
+        var completion = draft.setOperationId(ByteString.copyFromUtf8("finish"))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline())).setComplete(action).build();
+        assertThrows(IllegalArgumentException.class, () -> recovery.complete(completion, "other"));
+        var finished = recovery.complete(completion, TASK);
+        assertTrue(recovery.resolve(finished.original(), deadline()).hasMissing());
+        var result = finished.submit();
+        assertTrue(result.getReceipt().hasCompleted(), result::toString);
+        assertEquals(2, result.getReceipt().getConfirmedFrontier());
+        assertEquals(1, result.getReceipt().getCreditsUsed());
+        assertFalse(result.getReceipt().getReleased());
+        assertEquals(result.getReceipt(), recovery.resolve(finished.original(), deadline()).getReceipt());
+        assertThrows(IllegalStateException.class, finished::submit);
+
+        // Fixture proof exercises the wire contract. The Worker process test observes physical exit separately.
+        cancel.setProvenDrain(true).setDrainProofSha256(bytes(17, 32));
+        var drain = recovery.cancel(draft.setOperationId(ByteString.copyFromUtf8("drained"))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline())).setCancel(cancel).build());
+        assertTrue(recovery.resolve(drain.original(), deadline()).hasMissing());
+        var released = drain.submit();
+        assertTrue(released.getReceipt().hasCancelled(), released::toString);
+        assertTrue(released.getReceipt().getReleased());
+        assertEquals(2, released.getReceipt().getConfirmedFrontier());
+        assertEquals(0, released.getReceipt().getCreditsUsed());
+        assertEquals(released.getReceipt(), recovery.resolve(drain.original(), deadline()).getReceipt());
+        assertThrows(IllegalStateException.class, drain::submit);
+    }
+
+    /** Independent report for slot zero, second attempt, covering both expected roster entries. */
+    private static ByteString report(TaskWindowCompleteAction action) throws IOException {
+        var bytes = new ByteArrayOutputStream();
+        try (var out = new DataOutputStream(bytes)) {
+            out.writeBytes("PANGROVA-META-TASK-WINDOW-REPORT-V1\0");
+            frame(out, ByteString.copyFromUtf8(EXECUTION));
+            frame(out, WINDOW);
+            out.writeInt(1);
+            out.writeInt(0);
+            out.writeInt(2);
+            action.getAttemptId().writeTo(out);
+            action.getRequestChecksum().writeTo(out);
+            frame(out, ByteString.copyFromUtf8(TASK));
+            out.writeByte(1);
+            out.writeByte(2);
+            out.writeBoolean(true);
+            out.writeInt(2);
+            out.writeLong(3);
+            out.writeBoolean(true);
+            frame(out, action.getCanonicalOutputManifestRef());
+        }
+        return WorkerRegistryIntentCodec.sha256(ByteString.copyFrom(bytes.toByteArray()));
     }
 
     private static Instant deadline() { return Instant.now().plusSeconds(4).truncatedTo(ChronoUnit.MICROS); }
@@ -185,10 +261,14 @@ final class LiveTaskWindowRecovery {
     }
 
     static ByteString manifest() throws IOException {
+        return manifest("task-window/live-roster");
+    }
+
+    private static ByteString manifest(String key) throws IOException {
         var buffer = new ByteArrayOutputStream();
         try (var out = new DataOutputStream(buffer)) {
             ImmutableRootRefCodec.writeObject(out, new ObjectRef(new ExactObjectRevision(StorageType.S3,
-                    "41".repeat(32), "task-window/live-roster", "live-v1", 64), "42".repeat(32)));
+                    "41".repeat(32), key, "live-v1", 64), "42".repeat(32)));
         }
         return ByteString.copyFrom(buffer.toByteArray());
     }

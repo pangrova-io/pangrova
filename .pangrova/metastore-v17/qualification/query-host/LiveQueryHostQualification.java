@@ -90,7 +90,8 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             LiveQueryHostScenario.Deployment deployment, Routes routes) {
         var root = deployment.root();
         var tls = deployment.coordinator();
-        var meta = new MetaDeploymentSettings(tls.hostname(), tls.port(), root.clusterIncarnation(), root.groupId(),
+        var meta = new MetaDeploymentSettings(tls.hostname(), tls.port(), tls.tlsServerName(),
+                root.clusterIncarnation(), root.groupId(),
                 root.scopeId(), root.ownerEpoch(), root.directoryRevision(), root.authorityEpoch(),
                 tls.rootCa(), tls.certificateChain(), tls.privateKey(), tls.peerCertificateSha256());
         var sessions = new MetaSqlSessionSettings(deployment.issuer().certificateChain(), deployment.issuer().privateKey(),

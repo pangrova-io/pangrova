@@ -3,6 +3,8 @@ package org.pangrova.metastore.client.task;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
+import org.pangrova.metastore.client.TaskWindowCancellation;
+import org.pangrova.metastore.client.TaskWindowCompletion;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationReceipt;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
 import org.pangrova.protocol.meta.v1.TaskWindowObservation;
@@ -111,18 +113,22 @@ public final class TaskWindowChecks {
                 && receipt.getWindowId().equals(original.getWindowId())
                 && receipt.getWindowAttemptNumber() != 0
                 && receipt.getWindowAttemptNumber() == original.getWindowAttemptNumber()
-                && receipt.getState() == TaskWindowState.TASK_WINDOW_STATE_OPEN
-                && receipt.hasReleased() && !receipt.getReleased()
+                && validState(receipt.getState()) && receipt.hasReleased()
                 && receipt.hasSlotsReserved() && receipt.getSlotsReserved() >= 0 && receipt.getSlotsReserved() <= 64
                 && receipt.hasCreditsUsed() && receipt.getCreditsUsed() >= 0 && receipt.getCreditsUsed() <= MAX_CREDITS,
                 "Foreign task window receipt");
         long bits = coverage(receipt.getCoverageBitmap(), receipt.hasConfirmedFrontier(),
                 receipt.getConfirmedFrontier());
-        require(bits != -1L, "Open window has complete coverage");
+        if (!original.hasComplete() && !original.hasCancel()) {
+            require(receipt.getState() == TaskWindowState.TASK_WINDOW_STATE_OPEN
+                    && !receipt.getReleased() && bits != -1L, "Expected an unreleased open window");
+        }
         switch (original.getActionCase()) {
             case OPEN -> requireOpened(original, receipt, bits);
             case RESERVE -> requireReserved(original, receipt, bits);
             case DISPATCH -> requireDispatched(original, receipt, bits);
+            case COMPLETE -> TaskWindowCompletion.requireReceipt(original, receipt, bits);
+            case CANCEL -> TaskWindowCancellation.requireReceipt(original, receipt, bits);
             case REPLACE -> requireReplaced(original, receipt);
             default -> throw new IllegalArgumentException("Unsupported task window receipt");
         }

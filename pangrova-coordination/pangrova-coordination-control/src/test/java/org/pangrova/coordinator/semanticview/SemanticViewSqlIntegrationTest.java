@@ -54,6 +54,7 @@ import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.api.identity.UserIdentity;
 
+import javax.sql.DataSource;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
@@ -74,12 +75,13 @@ class SemanticViewSqlIntegrationTest {
     private static final UserIdentity USER = new UserIdentity(
             "semantic-owner", Set.of("semantic-admin"), Map.of(), Instant.EPOCH);
 
+    private DataSource dataSource;
     private SemanticViewStore store;
     private QuerySession session;
 
     @BeforeEach
     void setUp() throws Exception {
-        var dataSource = SharedPostgresContainer.migratedDataSource("semantic_sql");
+        dataSource = SharedPostgresContainer.migratedDataSource("semantic_sql");
         store = new JdbcSemanticViewStore(dataSource);
         session = new QuerySession(
                 "semantic-query", Map.of("catalog", "lake", "schema", "sales"),
@@ -124,6 +126,40 @@ class SemanticViewSqlIntegrationTest {
     }
 
     @Test
+    void firstPublicationRequiresAnAbsentPointerAndStartsAtEpochOne() {
+        var completed = new AtomicReference<StatementResult>();
+        var dispatcher = dispatcher(fullAccess(), completed);
+        dispatch(dispatcher, createSql(7, false, "gross_revenue"), "q-create-7", session);
+        String publish = "ALTER SEMANTIC VIEW revenue PUBLISH VERSION 7";
+
+        assertThatThrownBy(() -> dispatch(dispatcher, publish + " EXPECTING EPOCH 1", "q-no-head", session))
+                .isInstanceOfSatisfying(PangrovaException.class, failure ->
+                        assertThat(failure.getErrorCode()).isEqualTo(PangrovaErrorCode.METADATA_STALE_EPOCH));
+        dispatch(dispatcher, "SHOW SEMANTIC VIEWS", "q-unpublished", session);
+        assertThat(completed.get().rows()).singleElement().satisfies(row -> {
+            assertThat(row.getLong("version")).isEqualTo(7L);
+            assertThat(row.getBoolean("active")).isFalse();
+            assertThat(row.getLong("active_version")).isNull();
+            assertThat(row.getLong("publication_epoch")).isZero();
+        });
+
+        dispatch(dispatcher, publish, "q-initial", session);
+        assertThat(completed.get().rows()).singleElement().satisfies(row -> {
+            assertThat(row.getLong("active_version")).isEqualTo(7L);
+            assertThat(row.getLong("publication_epoch")).isEqualTo(1L);
+        });
+        assertThatThrownBy(() -> dispatch(dispatcher, publish, "q-unfenced", session))
+                .isInstanceOfSatisfying(PangrovaException.class, failure ->
+                        assertThat(failure.getErrorCode()).isEqualTo(PangrovaErrorCode.METADATA_STALE_EPOCH));
+        dispatch(dispatcher, "SHOW SEMANTIC VIEWS", "q-published", session);
+        assertThat(completed.get().rows()).singleElement().satisfies(row -> {
+            assertThat(row.getBoolean("active")).isTrue();
+            assertThat(row.getLong("active_version")).isEqualTo(7L);
+            assertThat(row.getLong("publication_epoch")).isEqualTo(1L);
+        });
+    }
+
+    @Test
     void ifNotExistsRejectsDifferentContentAndPublishRejectsStaleFence() {
         StatementDispatcher dispatcher = dispatcher(fullAccess(), new AtomicReference<>());
         dispatch(dispatcher, createSql(1, false, "gross_revenue"),
@@ -146,6 +182,27 @@ class SemanticViewSqlIntegrationTest {
                 .isInstanceOf(PangrovaException.class)
                 .satisfies(failure -> assertThat(((PangrovaException) failure).getErrorCode())
                         .isEqualTo(PangrovaErrorCode.METADATA_STALE_EPOCH));
+
+        // Reopen the same database with a fresh store, service and dispatcher after 1 -> 2 -> 1.
+        store = new JdbcSemanticViewStore(dataSource);
+        var completed = new AtomicReference<StatementResult>();
+        var reopened = dispatcher(fullAccess(), completed);
+        dispatch(reopened, "SHOW SEMANTIC VIEWS", "q-reopened", session);
+        var rows = completed.get().rows();
+        assertThat(rows).extracting(row -> row.getLong("version")).containsExactly(2L, 1L);
+        assertThat(rows).allSatisfy(row -> {
+            assertThat(row.getLong("active_version")).isEqualTo(1L);
+            assertThat(row.getLong("publication_epoch")).isEqualTo(3L);
+            assertThat(row.getBoolean("active")).isEqualTo(row.getLong("version") == 1L);
+        });
+
+        long epoch = rows.get(0).getLong("publication_epoch");
+        dispatch(reopened, "ALTER SEMANTIC VIEW revenue PUBLISH VERSION 2 EXPECTING EPOCH " + epoch,
+                "q-republish", session);
+        assertThat(completed.get().rows()).singleElement().satisfies(row -> {
+            assertThat(row.getLong("active_version")).isEqualTo(2L);
+            assertThat(row.getLong("publication_epoch")).isEqualTo(4L);
+        });
     }
 
     @Test

@@ -374,10 +374,12 @@ final class WorkerMetaStartupTest {
 
     private static Map<String, String> route(Path ca) {
         var scope = "system/root-directory/v1".getBytes(StandardCharsets.US_ASCII);
-        return new HashMap<>(Map.of("meta.client.host", "localhost", "meta.client.port", "9876",
+        var route = new HashMap<>(Map.of("meta.client.host", "localhost", "meta.client.port", "9876",
                 "meta.client.cluster-incarnation", "0102", "meta.client.group-id", "03",
                 "meta.client.scope-id", HexFormat.of().formatHex(scope), "meta.client.owner-epoch", "1",
                 "meta.client.directory-revision", "2", "meta.client.authority-epoch", "3",
                 "meta.client.root-ca", ca.toString(), "meta.client.peer-certificate-sha256", "ab".repeat(32)));
+        route.put("meta.client.tls-server-name", "localhost");
+        return route;
     }
 }

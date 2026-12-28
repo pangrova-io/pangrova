@@ -424,7 +424,8 @@ final class CatalogConfigPublicationTlsTest {
         }
 
         private MetaClient channel(TestTlsAuthority.Identity identity, String pin) {
-            return new MetaClient(new MetaClientConfig("localhost", server.getPort(), new byte[]{1}, new byte[]{2},
+            return new MetaClient(new MetaClientConfig("localhost", server.getPort(), "localhost",
+                    new byte[]{1}, new byte[]{2},
                     tls.root(), identity.certificateChain(), identity.privateKey(), pin));
         }
 

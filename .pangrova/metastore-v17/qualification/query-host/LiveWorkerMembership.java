@@ -47,7 +47,8 @@ public final class LiveWorkerMembership {
 
     public AutoCloseable register(Path directory, MetaRoute root, MetaRoute registry, MetaClientConfig tls,
             String certificate, ByteString fixture, Consumer<WorkerProcessIdentity> enroll) throws Exception {
-        var settings = new MetaDeploymentSettings(tls.hostname(), tls.port(), root.clusterIncarnation(), root.groupId(),
+        var settings = new MetaDeploymentSettings(tls.hostname(), tls.port(), tls.tlsServerName(),
+                root.clusterIncarnation(), root.groupId(),
                 root.scopeId(), root.ownerEpoch(), root.directoryRevision(), root.authorityEpoch(),
                 tls.rootCa(), tls.certificateChain(), tls.privateKey(), tls.peerCertificateSha256());
         var selected = new MetaDeploymentSettings.WorkerIdentity(settings, certificate);

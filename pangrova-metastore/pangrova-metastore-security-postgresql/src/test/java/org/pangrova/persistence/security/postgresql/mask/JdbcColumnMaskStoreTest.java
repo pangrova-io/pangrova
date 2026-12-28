@@ -68,6 +68,12 @@ class JdbcColumnMaskStoreTest extends ContainerTestBase {
         try (var tx = source.getConnection()) {
             assertThat(JdbcColumnMaskStore.listForCurrentTable(tx, current, "cat", "db", "new",
                     java.util.Set.of("email"))).extracting(ColumnMask::maskName).containsExactly("origin");
+            assertThat(JdbcColumnMaskStore.listForCurrentTable(tx, null, "cat", "db", "new",
+                    java.util.Set.of("email"))).extracting(ColumnMask::maskName).containsExactly("replacement");
+            assertThat(JdbcColumnMaskStore.listForCurrentTable(tx, current, "cat", "db", "new",
+                    java.util.Set.of())).isEmpty();
+            assertThat(JdbcColumnMaskStore.listEnabledForColumns(tx, "cat", "db", "new",
+                    java.util.Set.of("extra"))).extracting(ColumnMask::maskName).containsExactly("unbound");
         }
     }
 

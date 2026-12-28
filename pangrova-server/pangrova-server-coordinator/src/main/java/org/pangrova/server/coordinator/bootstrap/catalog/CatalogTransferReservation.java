@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap.catalog;
 
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
@@ -17,10 +18,11 @@ import java.time.Instant;
 
 /** One fresh provider START. A previously entered or ambiguous reservation cannot issue a PUT. */
 final class CatalogTransferReservation implements ReservedObjectTransfer.OriginalReservation {
-    record Binding(DraftIntent draft, String subject, String policy, String acceptance, Instant deadline) {}
+    record TransferAuthorization(DraftIntent draft, String subject, String policy,
+            String acceptance, Instant deadline) {}
 
     private final SourceCatalogAuthorityClient provider;
-    private final Binding binding;
+    private final TransferAuthorization authorization;
     private final MetaCallDeadline workflow;
     private final ReservedObjectTransfer.Intent intent;
     private final Start start;
@@ -31,16 +33,16 @@ final class CatalogTransferReservation implements ReservedObjectTransfer.Origina
     private ExactObjectRevision acknowledged;
     private boolean attempted;
 
-    CatalogTransferReservation(SourceCatalogAuthorityClient provider, Binding binding,
+    CatalogTransferReservation(SourceCatalogAuthorityClient provider, TransferAuthorization authorization,
             MetaCallDeadline workflow, ReservedObjectTransfer.Intent intent) {
         this.provider = provider;
-        this.binding = binding;
+        this.authorization = authorization;
         this.workflow = workflow;
         this.intent = intent;
-        if (!binding.draft().draft().target().equals(new ObjectTarget(intent.target(), intent.sha256()))) {
+        if (!authorization.draft().draft().target().equals(new ObjectTarget(intent.target(), intent.sha256()))) {
             throw new IllegalArgumentException("Catalog approval differs from the exact immutable target");
         }
-        var actor = provider.currentProviderActor(binding.deadline(), workflow);
+        var actor = provider.currentProviderActor(authorization.deadline(), workflow);
         start = new Start(provider.requireProviderActor(actor, workflow));
     }
 
@@ -51,11 +53,13 @@ final class CatalogTransferReservation implements ReservedObjectTransfer.Origina
     public synchronized void start() throws IOException {
         if (attempted) throw new IOException("Original catalog transfer has already attempted START");
         attempted = true;
-        var result = provider.mutate(binding.draft(), binding.subject(), start, binding.deadline(), workflow);
+        var result = provider.mutate(authorization.draft(), authorization.subject(), start,
+                authorization.deadline(), workflow);
         if (!(result instanceof SourceCatalogAuthorityClient.Entered entered)) {
             throw new IOException("Catalog provider did not obtain a new durable START");
         }
-        proof = entered.claimStart(binding.draft(), binding.subject(), start, binding.deadline(), workflow);
+        proof = entered.claimStart(authorization.draft(), authorization.subject(), start,
+                authorization.deadline(), workflow);
     }
 
     @Override
@@ -73,10 +77,10 @@ final class CatalogTransferReservation implements ReservedObjectTransfer.Origina
     void requireVerification() throws IOException {
         if (acknowledgement == null) throw new IOException("No committed original catalog ACK");
         var receipt = acknowledgement.receipt();
-        var result = provider.readTransfer(binding.draft(), binding.subject(), start,
-                binding.deadline(), binding.deadline(),
+        var result = provider.readTransfer(authorization.draft(), authorization.subject(), start,
+                authorization.deadline(), authorization.deadline(),
                 CatalogConfigTransferReadPurpose.CATALOG_CONFIG_TRANSFER_READ_PURPOSE_LIVE_ORIGINAL_DDL,
-                binding.policy(), binding.acceptance(), workflow);
+                authorization.policy(), authorization.acceptance(), workflow);
         if (!(result instanceof SourceCatalogAuthorityClient.VerifiedTransfer selected)
                 || selected.observation().getCellRevision() != receipt.getAppliedRevision()
                 || !selected.observation().getTransferSha256().equals(
@@ -91,19 +95,20 @@ final class CatalogTransferReservation implements ReservedObjectTransfer.Origina
 
     @Override
     public ReservedObjectTransfer.Verified confirm(ExactObjectRevision original, String sha256) throws IOException {
-        if (!readbackAuthorized || !original.equals(acknowledged) || !intent.sha256().equals(sha256)) {
+        if (!readbackAuthorized || !original.equals(acknowledged)
+                || !Sha256Digests.equalSha256(intent.sha256(), sha256)) {
             throw new IOException("Catalog verification differs from the original ACK");
         }
         readbackAuthorized = false;
-        var draft = binding.draft().draft();
+        var draft = authorization.draft().draft();
         commit(new SourceCatalogIntentCodec.Verify(start.actor(), proof, new ObjectRef(original, sha256),
-                draft.projection(), draft.configurationFingerprint()), binding.deadline(), workflow);
+                draft.projection(), draft.configurationFingerprint()), authorization.deadline(), workflow);
         return new ReservedObjectTransfer.Verified(original, sha256);
     }
 
     private SourceCatalogAuthorityClient.Committed commit(SourceCatalogIntentCodec.CatalogAction action,
             Instant deadline, MetaCallDeadline budget) throws IOException {
-        var result = provider.mutate(binding.draft(), binding.subject(), action, deadline, budget);
+        var result = provider.mutate(authorization.draft(), authorization.subject(), action, deadline, budget);
         if (!(result instanceof SourceCatalogAuthorityClient.Committed committed)) {
             throw new IOException("Original catalog transition lacks an authoritative receipt");
         }

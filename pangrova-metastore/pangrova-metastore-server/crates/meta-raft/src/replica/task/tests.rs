@@ -2093,6 +2093,52 @@ async fn window_pure(
 }
 
 #[tokio::test]
+async fn superseded_dispatch_from_another_roster_prevents_window_read_and_snapshot() {
+    use meta_protocol::task::window::{task_window_slot_key, TaskWindowSlot};
+    use meta_state_machine::task::window::read_window;
+    use meta_storage::{AtomicBatch, CommitOutcome};
+
+    let fixture = Fixture::new();
+    let (db, sm, mut execution) = fixture.qualified().await;
+    let anchor = acquire(&mut execution, &db, &sm, "execution-history").await;
+    let id = task_identity("execution-history", "history");
+    window_pure(&mut execution, &db, &sm, &owner_fence(&anchor), &id).await;
+    let generation = generation(&db);
+    let key = task_window_slot_key(generation, &id, 0).unwrap();
+    let pinned = db.read_view().unwrap();
+    let original = pinned.read(Family::State, &key).unwrap().unwrap();
+    let (revision, mut slot) = TaskWindowSlot::decode(&original).unwrap();
+    let read = |view: &meta_storage::ReadView<'_>| {
+        read_window(
+            view,
+            generation,
+            &id,
+            execution.root.next_index - 1,
+            1,
+            fixture.apply.scan_bytes,
+        )
+    };
+    let before = read(&pinned).unwrap().unwrap();
+    sm.qualification_records().await.unwrap();
+    slot.attempts[0]
+        .dispatch
+        .as_mut()
+        .unwrap()
+        .plan_roster_sha256 = [9; 32];
+    let mut batch = AtomicBatch::new(fixture.batch);
+    batch
+        .put(Family::State, &key, &slot.encode(revision).unwrap())
+        .unwrap();
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    assert_eq!(read(&pinned).unwrap().unwrap(), before);
+    assert_eq!(
+        read(&db.read_view().unwrap()).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert!(sm.qualification_records().await.is_err());
+}
+
+#[tokio::test]
 async fn selected_window_enforces_page_limits_and_exact_root_slot_closure() {
     use meta_protocol::task::window::task_window_slot_key;
     use meta_state_machine::task::window::read_window;

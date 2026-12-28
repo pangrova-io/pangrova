@@ -7,7 +7,9 @@ import org.pangrova.config.ConfigOptions;
 public final class MetaDeploymentOptions {
     private MetaDeploymentOptions() {}
 
-    public static final ConfigOption<String> HOST = required("meta.client.host", "Selected Meta TLS hostname");
+    public static final ConfigOption<String> HOST = required("meta.client.host", "Selected Meta network address");
+    public static final ConfigOption<String> TLS_SERVER_NAME = required("meta.client.tls-server-name",
+            "Explicit Meta TLS authority for certificate verification and server name indication");
     public static final ConfigOption<Integer> PORT = ConfigOptions.key("meta.client.port").intType()
             .withDescription("Selected Meta TLS port").build();
     public static final ConfigOption<String> CLUSTER = required("meta.client.cluster-incarnation",

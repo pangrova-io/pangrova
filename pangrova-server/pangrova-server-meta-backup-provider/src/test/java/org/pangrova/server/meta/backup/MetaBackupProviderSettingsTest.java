@@ -172,7 +172,8 @@ class MetaBackupProviderSettingsTest {
         var ready = Files.createDirectory(directory.resolve("ready"));
         var material = Files.createFile(directory.resolve("pem"));
         var values = new HashMap<String, String>();
-        values.putAll(Map.ofEntries(Map.entry("meta.client.host", "localhost"), Map.entry("meta.client.port", "9876"),
+        values.putAll(Map.ofEntries(Map.entry("meta.client.host", "127.0.0.1"),
+                Map.entry("meta.client.tls-server-name", "localhost"), Map.entry("meta.client.port", "9876"),
                 Map.entry("meta.client.cluster-incarnation", "01"), Map.entry("meta.client.group-id", "02"),
                 Map.entry("meta.client.scope-id", java.util.HexFormat.of().formatHex(
                         "system/root-directory/v1".getBytes(java.nio.charset.StandardCharsets.UTF_8))),

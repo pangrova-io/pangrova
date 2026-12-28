@@ -125,7 +125,8 @@ final class RootDirectoryReadClientTlsTest {
             try (var input = Files.newInputStream(serverIdentity.certificateChain())) {
                 String pin = Sha256Digests.sha256Hex(CertificateFactory.getInstance("X.509")
                         .generateCertificate(input).getEncoded());
-                client = new MetaClient(new MetaClientConfig("localhost", server.getPort(), new byte[]{1}, new byte[]{2},
+                client = new MetaClient(new MetaClientConfig("localhost", server.getPort(), "localhost",
+                        new byte[]{1}, new byte[]{2},
                         authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(), pin));
             }
         }

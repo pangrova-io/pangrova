@@ -89,6 +89,34 @@ fn full_width_coverage_and_slot_identity_are_independent() {
 }
 
 #[test]
+fn each_dispatch_must_match_the_window_plan_even_after_replacement() {
+    let mut history = slot();
+    history.sink = TaskWindowSinkContract::PureIdempotent;
+    let mut first = dispatched(attempt(1, 1, 2));
+    first.state = TaskWindowAttemptState::Superseded;
+    history.attempts = vec![first, dispatched(attempt(2, 2, 1))];
+    let mut window = root();
+    window.slots_reserved = 1;
+    window.credits_used = 3;
+    window
+        .validate_with_slots(std::slice::from_ref(&history))
+        .unwrap();
+    for index in 0..history.attempts.len() {
+        let mut other = history.clone();
+        other.attempts[index]
+            .dispatch
+            .as_mut()
+            .unwrap()
+            .plan_roster_sha256 = [9; 32];
+        let (_, restored) = TaskWindowSlot::decode(&other.encode(4).unwrap()).unwrap();
+        assert_eq!(
+            window.validate_with_slots(&[restored]),
+            Err(CodecError::Inconsistent)
+        );
+    }
+}
+
+#[test]
 fn superseded_dispatch_is_charged_until_drain_is_proven() {
     let mut history = slot();
     history.sink = TaskWindowSinkContract::PureIdempotent;

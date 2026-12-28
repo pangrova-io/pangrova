@@ -242,7 +242,7 @@ final class MetaSqlSessionStoreTest {
                     .addService(service)
                     .build()
                     .start();
-            client = new MetaClient(new MetaClientConfig("localhost", server.getPort(), CLUSTER, GROUP,
+            client = new MetaClient(new MetaClientConfig("localhost", server.getPort(), "localhost", CLUSTER, GROUP,
                     authority.root(), clientId.certificateChain(), clientId.privateKey(), serverPin));
         }
 

@@ -542,7 +542,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             var executionScope = LiveTaskWindowRecovery.SCOPE;
             var executionPending = pending(rootAdmin.readScopeStatus(executionScope, deadline(10), call(deadline(10))));
             assertEquals(execution, executionPending.route());
-            LiveJournalQualification.qualify(new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
+            LiveJournalQualification.qualify(new MetaClientConfig("localhost", userPort, "localhost",
+                    CLUSTER, GROUP, authority.root(),
                     adminId.certificateChain(), adminId.privateKey(), userLeafHex),
                     executionSpec, executionPending, journalSigner, adminLeaf, adminRev);
             for (MetaRoute route : List.of(sourceRoute, workerRoute, coordRoute, execution)) {
@@ -610,7 +611,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                             client(clients, authority, config, userPort, userLeafHex));
                     catalogProvider = Optional.of(config);
                 }
-                var workerTls = new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
+                var workerTls = new MetaClientConfig("localhost", userPort, "localhost",
+                        CLUSTER, GROUP, authority.root(),
                         alphaId.certificateChain(), alphaId.privateKey(), userLeafHex);
                 var worker = new LiveQueryHostScenario.WorkerDeployment(work, rootRoute, workerRoute, workerTls,
                         HexFormat.of().formatHex(alphaLeaf), ByteString.copyFrom(inventory),
@@ -622,7 +624,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     assertNotNull(running);
                     var hostId = authority.issueForMappedEndpoint("query-host", "localhost", loopback);
                     var hostLeaf = HexFormat.of().parseHex(leafSha256Hex(hostId.certificateChain()));
-                    var coordinator = new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
+                    var coordinator = new MetaClientConfig("localhost", userPort, "localhost",
+                            CLUSTER, GROUP, authority.root(),
                             hostId.certificateChain(), hostId.privateKey(), userLeafHex);
                     var deployment = new LiveQueryHostScenario.Deployment(work, rootRoute, coordinator, issuerId, journalId,
                             catalogProvider, identity -> enroll(enrolled, actor(hostLeaf,
@@ -650,7 +653,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     var readerId = authority.issueForMappedEndpoint("query-reader", "localhost", loopback);
                     var readerLeaf = HexFormat.of().parseHex(leafSha256Hex(readerId.certificateChain()));
                     assertFalse(java.util.Arrays.equals(hostLeaf, readerLeaf));
-                    var reader = new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
+                    var reader = new MetaClientConfig("localhost", userPort, "localhost",
+                            CLUSTER, GROUP, authority.root(),
                             readerId.certificateChain(), readerId.privateKey(), userLeafHex);
                     var admin = client(clients, authority, adminId, userPort, userLeafHex)
                             .rootRecoveryAuthority(rootRoute, adminRev);
@@ -684,7 +688,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             LiveCoordinatorAuthority.verifyForeignInstallation(coordBClient, coordRoute,
                     coordSessionB.expectedPrivatePeerFence(), coordSessionA);
             var tenantMembership = LiveTenantMembership.verify(coordAClient.sourceCatalogAuthority(sourceRoute));
-            var coordinatorTls = new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
+            var coordinatorTls = new MetaClientConfig("localhost", userPort, "localhost",
+                    CLUSTER, GROUP, authority.root(),
                     coordAId.certificateChain(), coordAId.privateKey(), userLeafHex);
             var issuerClient = client(clients, authority, issuerId, userPort, userLeafHex);
             var journalClient = client(clients, authority, journalId, userPort, userLeafHex);
@@ -709,10 +714,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                         coordAClient.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8),
                         coordBClient.executionOwner(execution, coordSessionB.expectedPrivatePeerFence(), 8));
                 LiveWorkerAuthority.verifyReceipt(alphaClient, workerRoute, alpha.current().orElseThrow(), hardLease);
-                var roleDeadline = deadline(10);
-                var retained = readWorkerRoles(rootAdmin, workerRoute, roleDeadline, call(roleDeadline));
-                assertEquals(workerRoles.getCurrent(), retained.getCurrent());
-                assertEquals(workerRoles.getOrdinaryScoped(), retained.getOrdinaryScoped());
+                checkpointWorkerRoles(rootAdmin, workerRoute, rootTarget, workerRoles);
                 for (var active : clients) {
                     active.close();
                 }
@@ -766,12 +768,13 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     assertEquals(lagging.selected().orElseThrow().cut().applied(),
                             current.selected().orElseThrow().cut().applied());
                 }
+                var checkpoint = checkpointWorkerRoles(rootAdmin, workerRoute, rootTarget, workerRoles);
                 for (var active : clients) {
                     active.close();
                 }
                 var restarted = restartRegistryServer(binary, configPath, processes, server);
                 var adminAfter = client(clients, authority, adminId, userPort, userLeafHex);
-                requireRestartedRoles(adminAfter.rootRecoveryAuthority(rootRoute, adminRev), workerRoute, workerRoles);
+                requireRestartedRoles(adminAfter.rootRecoveryAuthority(rootRoute, adminRev), workerRoute, checkpoint);
                 var coordAfter = client(clients, authority, coordAId, userPort, userLeafHex);
                 var issuerAfter = client(clients, authority, issuerId, userPort, userLeafHex);
                 var journalAfter = client(clients, authority, journalId, userPort, userLeafHex);
@@ -997,12 +1000,13 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 sameMember.acknowledge(response.getPage().getNext());
             }
             var pendingList = pendingListPage(coordAClient, alphaClient, workerRoute);
+            var checkpoint = checkpointWorkerRoles(rootAdmin, workerRoute, rootTarget, workerRoles);
             coordAClient.close();
             coordBClient.close();
             adminFinal.close();
             var restarted = restartRegistryServer(binary, configPath, processes, server);
             MetaClient adminAfter = client(clients, authority, adminId, userPort, userLeafHex);
-            requireRestartedRoles(adminAfter.rootRecoveryAuthority(rootRoute, adminRev), workerRoute, workerRoles);
+            requireRestartedRoles(adminAfter.rootRecoveryAuthority(rootRoute, adminRev), workerRoute, checkpoint);
             MetaClient coordAfter = client(clients, authority, coordAId, userPort, userLeafHex);
             assertTrue(continueList(coordAfter, pendingList).hasResyncRequired(),
                     "Restart must invalidate the unconsumed List token for its original Coordinator");
@@ -1117,7 +1121,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
 
     private static MetaClient client(List<MetaClient> clients, TestTlsAuthority authority,
             TestTlsAuthority.Identity identity, int userPort, String userLeafHex) {
-        var client = new MetaClient(new MetaClientConfig("localhost", userPort, CLUSTER, GROUP, authority.root(),
+        var client = new MetaClient(new MetaClientConfig("localhost", userPort, "localhost",
+                CLUSTER, GROUP, authority.root(),
                 identity.certificateChain(), identity.privateKey(), userLeafHex));
         clients.add(client);
         return client;
@@ -1346,6 +1351,37 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         return restarted;
     }
 
+    // Background maintenance can advance the floor while the workload runs. Validate that transition
+    // against the independently selected voter grant, then require exact equality across the restart.
+    private static RootSnapshotSlotObservation checkpointWorkerRoles(RootRecoveryAuthorityClient admin,
+            MetaRoute route, RootSnapshotTarget target, RootSnapshotSlotObservation initial) {
+        Instant end = deadline(10);
+        var workflow = call(end);
+        var observed = readWorkerRoles(admin, route, end, workflow);
+        var previous = initial.getCurrent();
+        var current = observed.getCurrent();
+        assertEquals(initial.getOrdinaryScoped(), observed.getOrdinaryScoped());
+        if (current.hasQualified()) {
+            assertEquals(previous, current);
+        } else {
+            assertTrue(current.hasQualifiedAdvance());
+            assertEquals(previous.getCertificateSha256(), current.getCertificateSha256());
+            assertEquals(previous.getRole(), current.getRole());
+            var advance = current.getQualifiedAdvance();
+            assertTrue(MetaWireCodec.later(initial.getApplied(), advance.getAttempt().getCreated()));
+            assertTrue(MetaWireCodec.later(previous.getQualified().getFloor(), advance.getFloor()));
+            assertTrue(MetaWireCodec.later(previous.getQualified().getActivated(), advance.getActivated()));
+            var grant = assertInstanceOf(SnapshotSlot.class,
+                    admin.readGrantSlot(route, target, NoPending.EXPECTED, end, workflow)).observation().getCurrent();
+            assertTrue(grant.getActive() && grant.hasQualifiedAdvance(), grant::toString);
+            assertEquals(target, grant.getGrant().getTarget());
+            assertEquals(current.getRecordSha256(), grant.getGrant().getRoleSha256());
+            assertEquals(current.getExpiresAt(), grant.getExpiresAt());
+            assertEquals(advance, grant.getQualifiedAdvance());
+        }
+        return observed;
+    }
+
     private static void requireRestartedRoles(RootRecoveryAuthorityClient admin, MetaRoute workerRoute,
             RootSnapshotSlotObservation workerRoles) {
         Instant roleDeadline = deadline(10);
@@ -1549,6 +1585,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                         target, NoPending.EXPECTED, d, workflow));
         assertEquals(RootRecoveryUnavailableReason.ROOT_RECOVERY_UNAVAILABLE_REASON_PERMISSION_DENIED, stale.reason());
         var observed = readWorkerRoles(admin, target, d, workflow);
+        assertTrue(observed.getCurrent().hasQualified(), observed::toString);
         assertTrue(Long.compareUnsigned(observed.getApplied().getIndex(), issued.appliedRevision()) > 0);
         assertEquals(before.getCurrent(), observed.getCurrent());
         var role = observed.getOrdinaryScoped();
@@ -1567,7 +1604,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         var observed = assertInstanceOf(SnapshotSlot.class, result, result::toString).observation();
         assertFalse(observed.hasScopedArchive() || observed.hasPolicyRecordSha256() || observed.hasPending());
         var install = observed.getCurrent();
-        assertTrue(install.getActive() && install.hasQualified(), install::toString);
+        assertTrue(install.getActive() && (install.hasQualified() || install.hasQualifiedAdvance()),
+                install::toString);
         assertEquals(1, install.getRole().getCapabilities());
         var retention = observed.getOrdinaryScoped();
         assertTrue(retention.getActive() && retention.hasScopedOrdinary());

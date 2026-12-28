@@ -15,6 +15,7 @@ import org.pangrova.protocol.meta.v1.TaskWindowSinkContract;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 
 import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.require;
 import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.requireOpaque;
@@ -54,6 +55,14 @@ final class TaskWindowIntentCodec {
                 case DISPATCH -> {
                     owner(out, input, 3, input.getDispatch().getOwnerFence());
                     dispatch(out, input.getDispatch());
+                }
+                case COMPLETE -> {
+                    owner(out, input, 4, input.getComplete().getOwnerFence());
+                    TaskWindowCompletion.append(out, input.getComplete());
+                }
+                case CANCEL -> {
+                    owner(out, input, 5, input.getCancel().getOwnerFence());
+                    TaskWindowCancellation.append(out, input.getCancel());
                 }
                 case REPLACE -> {
                     owner(out, input, 6, input.getReplace().getOwnerFence());
@@ -124,8 +133,9 @@ final class TaskWindowIntentCodec {
         action.getAttemptId().writeTo(out);
     }
 
-    private static boolean validTask(String task) {
-        return !task.isBlank() && task.indexOf(0) < 0 && task.codePointCount(0, task.length()) <= 256;
+    static boolean validTask(String task) {
+        return task != null && task.length() <= 512 && !task.isBlank() && task.indexOf(0) < 0
+                && task.codePointCount(0, task.length()) <= 256 && StandardCharsets.UTF_8.newEncoder().canEncode(task);
     }
 
     private static void dispatch(DataOutputStream out, TaskWindowDispatchAction action) throws IOException {
@@ -161,7 +171,7 @@ final class TaskWindowIntentCodec {
         out.writeLong(action.getCreditCost());
     }
 
-    private static void frame(DataOutputStream out, ByteString value) throws IOException {
+    static void frame(DataOutputStream out, ByteString value) throws IOException {
         out.writeShort(value.size());
         value.writeTo(out);
     }

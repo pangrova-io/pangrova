@@ -81,6 +81,22 @@ public final class TaskWindowRecovery {
         return operation(copy);
     }
 
+    /** Bind a supplied completion report to its original dispatched task before submission. */
+    public Operation complete(TaskWindowMutationRequest draft, String taskId) {
+        var copy = unsigned(draft);
+        require(copy.hasComplete(), "Expected a Complete");
+        var operation = operation(copy);
+        TaskWindowCompletion.requireReport(copy, taskId);
+        return operation;
+    }
+
+    /** Prepare cancellation with the caller's original attempt and any independently obtained drain proof. */
+    public Operation cancel(TaskWindowMutationRequest draft) {
+        var copy = unsigned(draft);
+        require(copy.hasCancel(), "Expected a Cancel");
+        return operation(copy);
+    }
+
     private static TaskWindowMutationRequest unsigned(TaskWindowMutationRequest draft) {
         requireSize(draft);
         var copy = MetaWireCodec.snapshot(draft, TaskWindowMutationRequest.parser());

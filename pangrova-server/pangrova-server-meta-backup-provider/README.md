@@ -23,7 +23,7 @@ provider process is still running.
 
 Required explicit configuration fields, expressed as YAML dotted keys:
 
-- `meta.client.host`, `port`, `cluster-incarnation`, `group-id`, `scope-id`,
+- `meta.client.host`, `port`, `tls-server-name`, `cluster-incarnation`, `group-id`, `scope-id`,
   `owner-epoch`, `directory-revision`, `authority-epoch`, `root-ca`,
   `certificate-chain`, `private-key`, `peer-certificate-sha256`. The initial
   route must name the exact current root group and canonical

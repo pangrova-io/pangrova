@@ -72,7 +72,8 @@ final class LiveMetaBackupProviderPeer implements AutoCloseable {
     LiveMetaBackupProviderPeer(PathContext tls, MetaRoute rootRoute, TestTlsAuthority.Identity provider,
             String logicalId, String processIncarnation, byte[] providerLeaf, byte[] adminLeaf)
             throws Exception {
-        metaClient = new MetaClient(new MetaClientConfig("localhost", tls.userPort(), tls.cluster(), tls.group(),
+        metaClient = new MetaClient(new MetaClientConfig("localhost", tls.userPort(), "localhost",
+                tls.cluster(), tls.group(),
                 tls.ca(), provider.certificateChain(), provider.privateKey(), tls.userLeafHex()));
         authority = metaClient.backupAuthority(rootRoute, logicalId, processIncarnation);
         var service = new MetaBackupProviderServiceGrpc.MetaBackupProviderServiceImplBase() {

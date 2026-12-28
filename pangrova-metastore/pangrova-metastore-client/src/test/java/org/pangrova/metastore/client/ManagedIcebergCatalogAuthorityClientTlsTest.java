@@ -622,7 +622,8 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
                     .clientAuth(ClientAuth.REQUIRE).build();
             server = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
                     .sslContext(ssl).addService(service).build().start();
-            client = new MetaClient(new MetaClientConfig("localhost", server.getPort(), new byte[]{1}, new byte[]{2},
+            client = new MetaClient(new MetaClientConfig("localhost", server.getPort(), "localhost",
+                    new byte[]{1}, new byte[]{2},
                     authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(),
                     fingerprint(serverIdentity.certificateChain())));
         }

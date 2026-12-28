@@ -819,7 +819,10 @@ On a group transfer, both the ownership epoch and the root directory
 revision must advance. Log positions from different groups are independent.
 
 The task-window state machine validates the root, slot identities and revision
-bounds for reads, writes and snapshot verification. Snapshot validation checks
+bounds for reads, writes and snapshot verification. Every stored dispatch
+must match the plan roster digest on its window root. This includes older
+attempts after replacement and after drain. A mismatch prevents use of
+the window as proof of release. Snapshot validation checks
 each window's complete slot set once. It also verifies that every stored slot
 has a corresponding root and that the total matches the expected slot count.
 
@@ -857,6 +860,15 @@ roster and request checksum. Save and submit it under the same single-use
 rule. A committed Dispatch prevents replacement of that external write.
 It cannot establish delivery, current Worker authorization or physical
 drain. Callers remain responsible for durable scheduler state.
+
+Use `complete(draft, taskId)` with the original task ID and report digest.
+The client verifies the report against the operation and the union of its
+coverage intervals. A finished attempt may still be draining. Completion
+of all roster entries does not by itself return outstanding credits.
+For a dispatched attempt, `cancel(draft)` requires the original request
+checksum and independently obtained drain evidence to release the hold.
+A caller must retain the original evidence. The service checks the proof
+digest's presence and encoding and does not inspect the Worker process.
 
 A window covers between one and 64 slots. Completion requires exactly the
 declared slots. Empty windows, excess coverage bits and out-of-range widths

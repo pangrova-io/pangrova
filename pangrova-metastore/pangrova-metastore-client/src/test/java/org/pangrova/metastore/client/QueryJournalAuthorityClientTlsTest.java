@@ -712,10 +712,12 @@ final class QueryJournalAuthorityClientTlsTest {
                             out.onCompleted();
                         }
                     }).build().start();
-            client = new MetaClient(new MetaClientConfig("localhost", server.getPort(), new byte[]{1}, new byte[]{2},
+            client = new MetaClient(new MetaClientConfig("localhost", server.getPort(), "localhost",
+                    new byte[]{1}, new byte[]{2},
                     authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(),
                     fingerprint(serverIdentity.certificateChain())));
-            issuerClient = new MetaClient(new MetaClientConfig("localhost", server.getPort(), new byte[]{1},
+            issuerClient = new MetaClient(new MetaClientConfig("localhost", server.getPort(), "localhost",
+                    new byte[]{1},
                     new byte[]{2}, authority.root(), issuerIdentity.certificateChain(), issuerIdentity.privateKey(),
                     fingerprint(serverIdentity.certificateChain())));
         }
