@@ -313,6 +313,14 @@ channel. Renewal preserves the current lifecycle and cannot shorten the
 lease. Marking the Worker ready, starting drain or unregistering preserves
 the expiry. Only registration, replacement and renewal can grant a new lease.
 
+If the process exits with registration, drain or retirement still unresolved,
+the Worker reports the failure and retains its admission identity. It does
+not claim a successful unregister or release the incarnation for reuse.
+After the local task owners, backends and writers have stopped, the Worker
+shuts down Native and finalizes the process SDK even if the remote outcome
+remains unknown. A failed local drain blocks that finalization. On restart,
+use the same admission directory to reconcile the original membership.
+
 Meta mode does not start the legacy HTTP heartbeat sender. In its place,
 `WorkerHeartbeatBootstrap` schedules one bounded soft telemetry sender at
 `worker.heartbeat-interval` on the same selected mTLS channel while the exact

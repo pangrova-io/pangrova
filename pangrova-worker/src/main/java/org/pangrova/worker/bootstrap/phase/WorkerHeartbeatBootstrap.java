@@ -157,14 +157,17 @@ public final class WorkerHeartbeatBootstrap {
     }
 
     /** Stops new Meta work before the physical task drain while keeping the hard lease alive. */
-    public static void beginDrain(WorkerComponentRefs refs) {
+    public static void beginDrain(WorkerComponentRefs refs,
+            org.pangrova.worker.bootstrap.lifecycle.WorkerCleanupSteps retirement) {
         var meta = refs.metaMembership();
         if (meta != null) {
             if (refs.taskManager() != null) {
                 refs.taskManager().fenceAdmission();
             }
-            meta.beginDrain();
-            LOG.info("event=meta_membership_drain_begun");
+            retirement.attempt(() -> {
+                meta.beginDrain();
+                LOG.info("event=meta_membership_drain_begun");
+            });
         }
     }
 

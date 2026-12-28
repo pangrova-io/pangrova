@@ -141,7 +141,7 @@ public final class PangrovaWorkerMain {
                 bootstrap.start();
                 shutdown.started(bootstrap::shutdownForProcessExit);
             } catch (Exception | Error failure) {
-                shutdown.failed(failure, bootstrap::shutdown);
+                shutdown.failed(failure, bootstrap::shutdownForProcessExit);
                 throw failure;
             }
             LOG.info("event=worker_process_started workerId={}", config.workerId());

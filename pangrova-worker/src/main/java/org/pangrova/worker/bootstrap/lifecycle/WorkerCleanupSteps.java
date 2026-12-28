@@ -20,6 +20,13 @@ public final class WorkerCleanupSteps {
         }
     }
 
+    /** Run a dependent step only after all preceding steps in this group succeeded. */
+    public void then(Runnable close) {
+        if (failure == null) {
+            attempt(close);
+        }
+    }
+
     /** Prevents entering a dependent cleanup phase after an earlier failure. */
     public void requireSuccess() {
         if (failure instanceof RuntimeException runtime) {

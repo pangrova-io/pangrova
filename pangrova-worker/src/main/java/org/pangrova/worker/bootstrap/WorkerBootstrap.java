@@ -660,13 +660,26 @@ public final class WorkerBootstrap {
 
     /** Executes the ordered shutdown sequence (reverse of startup). */
     public void shutdown() {
+        shutdown(false);
+    }
+
+    private void shutdown(boolean processExit) {
         if (!lifecycle.beginShutdown(refs)) {
+            // Startup rollback may already have drained the runtime before the process hook runs.
+            if (processExit && refs.nativeAllocationListener() != null) {
+                NativeRuntime.finalizeNativeProcess();
+            }
             return;
         }
         boolean success = false;
         try {
             LOG.info("event=worker_shutdown_start workerId={}", config.workerId());
-            new WorkerBootstrapCleanup(refs).close(config, observability);
+            var cleanup = new WorkerBootstrapCleanup(refs);
+            if (processExit) {
+                cleanup.closeForProcessExit(config, observability);
+            } else {
+                cleanup.close(config, observability);
+            }
             success = true;
             LOG.info("event=worker_shutdown_completed workerId={}", config.workerId());
         } finally {
@@ -676,8 +689,7 @@ public final class WorkerBootstrap {
 
     /** Drains this Worker and finalizes Native resources at process exit. */
     public void shutdownForProcessExit() {
-        shutdown();
-        NativeRuntime.finalizeNativeProcess();
+        shutdown(true);
     }
 
     private void completeCleanup(boolean success) {
