@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.persistence.coordination.api.provider.CoordinationProvider;
 import org.pangrova.persistence.coordination.api.provider.CoordinationProviderFactory;
+import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -10,6 +11,7 @@ import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.ServiceLoader;
 
 /** Opens the selected membership and lease backend for the lifetime of this Coordinator. */
@@ -18,6 +20,19 @@ final class CoordinatorLeaseBootstrap {
     private static final String PREFIX = "pangrova.coordination.lease.";
 
     private CoordinatorLeaseBootstrap() {}
+
+    /** Meta owns maintenance leadership. Query control and scheduled table maintenance still use SQL fences. */
+    static Optional<CoordinationProvider> forMetadata(DataSource dataSource, CoordinatorDeploymentRole role,
+            boolean meta, boolean streaming) {
+        if (meta && role == CoordinatorDeploymentRole.MAINTENANCE && !streaming) {
+            if (System.getProperty(PREFIX + "backend") != null) {
+                throw new IllegalStateException(
+                        "A Meta maintenance process without table scheduling cannot select a control lease backend");
+            }
+            return Optional.empty();
+        }
+        return Optional.of(resolve(dataSource));
+    }
 
     static CoordinationProvider resolve(DataSource dataSource) {
         return open(dataSource, System.getProperty(PREFIX + "backend", "jdbc"),

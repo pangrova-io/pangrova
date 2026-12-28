@@ -1534,6 +1534,13 @@ or database fallback. Use a dedicated Meta QUERY host for these statements.
 A PostgreSQL data source for other domains cannot enable Semantic Views.
 The shared evaluation datasets and runs retain their own persistence path.
 
+PostgreSQL migration V434 removes the two unused V26 Semantic View tables
+only when both are empty. Run the migration at READ COMMITTED so that
+the check sees every writer that committed while it waited for exclusive
+locks. A different isolation level or retained data stops the migration.
+Both tables remain intact on failure. The migration does not import or
+discard any definitions, change evaluation data or enable a JDBC reader.
+
 The source group stores the definition's exact object version, SHA-256,
 owner, validation state and ordered source table identities. The canonical
 JSON is bounded at 1 MiB and stays outside the state machine. The encoded

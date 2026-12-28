@@ -492,3 +492,8 @@ transaction, and release only after that receipt plus a positive provider
 release observation. Legacy evidence contract 0 rows and unqualified ordinary
 source pins retain their existing behavior; historical V309 rows are not
 rewritten.
+
+V434 retires the two empty Semantic View tables created by the immutable V26
+migration. It requires PostgreSQL READ COMMITTED isolation and holds both tables
+under exclusive locks until commit. If either table contains data, migration
+stops and retains both tables. The V26 evaluation tables remain in use.

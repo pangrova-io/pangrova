@@ -17,7 +17,6 @@ import org.pangrova.common.concurrency.GuardedBy;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.pangrova.coordination.api.leadership.MaintenanceLeadershipListener;
 import org.pangrova.coordinator.resilience.resilience4j.ResilienceRegistry;
-import org.pangrova.coordinator.generation.DurableGenerationPublisher.PollSettings;
 import org.pangrova.governance.api.quality.QualityRuleStore;
 import org.pangrova.governance.runtime.GovernanceContext;
 import org.pangrova.governance.runtime.GovernanceDeps;
@@ -34,7 +33,6 @@ import org.pangrova.coordinator.query.statement.ControlledTableMaintenance;
 import org.pangrova.coordinator.query.statement.WorkerCompactionRunHost;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
-import org.pangrova.persistence.generation.api.publication.GenerationPublicationStore;
 import org.pangrova.persistence.governance.postgresql.JdbcGovernanceAuditTrail;
 import org.pangrova.persistence.security.memory.tenant.InMemoryTenantStore;
 import org.pangrova.persistence.streaming.memory.InMemoryCdcRegistrationStore;
@@ -136,7 +134,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         catalogMaintenance = new CatalogMaintenance(cleanupExecutor);
     }
 
-    // Distributed lease (shared across indexing and DT refresh)
+    // Table maintenance lease. Indexing borrows the maintenance election directly.
     @GuardedBy("this")
     private org.pangrova.persistence.coordination.api.lease.DistributedLease distributedLease;
 
@@ -479,96 +477,14 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
                        org.pangrova.metadata.catalog.registry.CatalogRegistry catalog,
                        org.pangrova.observability.api.metrics.MetricsProvider metricsProvider,
                        org.pangrova.security.api.authorization.AccessControl accessControl,
-                       String baseIndexPath,
-                       org.pangrova.persistence.coordination.api.lease.DistributedLease lease) {
-        startIndexing(metadataStore, buildClaims, catalog, metricsProvider, accessControl,
-                baseIndexPath, lease, null);
-    }
-
-    void startIndexing(org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore metadataStore,
-                       org.pangrova.persistence.indexing.api.build.IndexBuildClaimRepository buildClaims,
-                       org.pangrova.metadata.catalog.registry.CatalogRegistry catalog,
-                       org.pangrova.observability.api.metrics.MetricsProvider metricsProvider,
-                       org.pangrova.security.api.authorization.AccessControl accessControl,
-                       String baseIndexPath,
-                       org.pangrova.persistence.coordination.api.lease.DistributedLease lease,
-                       GenerationJobStore artifactBuildStore) {
-        startIndexing(metadataStore, buildClaims, catalog, metricsProvider, accessControl,
-                baseIndexPath, lease, artifactBuildStore, null);
-    }
-
-    void startIndexing(org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore metadataStore,
-                       org.pangrova.persistence.indexing.api.build.IndexBuildClaimRepository buildClaims,
-                       org.pangrova.metadata.catalog.registry.CatalogRegistry catalog,
-                       org.pangrova.observability.api.metrics.MetricsProvider metricsProvider,
-                       org.pangrova.security.api.authorization.AccessControl accessControl,
-                       String baseIndexPath,
-                       org.pangrova.persistence.coordination.api.lease.DistributedLease lease,
-                       GenerationJobStore artifactBuildStore,
-                       GenerationPublicationStore artifactPublicationStore) {
-        startIndexing(metadataStore, buildClaims, catalog, metricsProvider, accessControl,
-                baseIndexPath, lease, artifactBuildStore,
-                artifactPublicationStore, null, null);
-    }
-
-    void startIndexing(org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore metadataStore,
-                       org.pangrova.persistence.indexing.api.build.IndexBuildClaimRepository buildClaims,
-                       org.pangrova.metadata.catalog.registry.CatalogRegistry catalog,
-                       org.pangrova.observability.api.metrics.MetricsProvider metricsProvider,
-                       org.pangrova.security.api.authorization.AccessControl accessControl,
-                       String baseIndexPath,
-                       org.pangrova.persistence.coordination.api.lease.DistributedLease lease,
-                       GenerationJobStore artifactBuildStore,
-                       GenerationPublicationStore artifactPublicationStore,
-                       org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection leaderElection) {
-        startIndexing(metadataStore, buildClaims, catalog, metricsProvider, accessControl,
-                baseIndexPath, lease, artifactBuildStore,
-                artifactPublicationStore, leaderElection, null,
-                org.pangrova.coordinator.generation.DurableGenerationPublisher.defaultSettings(), null);
-    }
-
-    void startIndexing(org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore metadataStore,
-                       org.pangrova.persistence.indexing.api.build.IndexBuildClaimRepository buildClaims,
-                       org.pangrova.metadata.catalog.registry.CatalogRegistry catalog,
-                       org.pangrova.observability.api.metrics.MetricsProvider metricsProvider,
-                       org.pangrova.security.api.authorization.AccessControl accessControl,
-                       String baseIndexPath,
-                       org.pangrova.persistence.coordination.api.lease.DistributedLease lease,
-                       GenerationJobStore artifactBuildStore,
-                       GenerationPublicationStore artifactPublicationStore,
-                       org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection leaderElection,
-                       org.pangrova.indexing.config.IndexingConfig indexingConfig) {
-        startIndexing(metadataStore, buildClaims, catalog, metricsProvider, accessControl,
-                baseIndexPath, lease, artifactBuildStore, artifactPublicationStore,
-                leaderElection, indexingConfig,
-                org.pangrova.coordinator.generation.DurableGenerationPublisher.defaultSettings(), null);
-    }
-
-    void startIndexing(org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore metadataStore,
-                       org.pangrova.persistence.indexing.api.build.IndexBuildClaimRepository buildClaims,
-                       org.pangrova.metadata.catalog.registry.CatalogRegistry catalog,
-                       org.pangrova.observability.api.metrics.MetricsProvider metricsProvider,
-                       org.pangrova.security.api.authorization.AccessControl accessControl,
-                       String baseIndexPath,
-                       org.pangrova.persistence.coordination.api.lease.DistributedLease lease,
-                       GenerationJobStore artifactBuildStore,
-                       GenerationPublicationStore artifactPublicationStore,
-                       org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection leaderElection,
-                       org.pangrova.indexing.config.IndexingConfig indexingConfig,
-                       PollSettings publicationSettings,
+                       IndexingBootstrap candidate,
                        org.pangrova.security.api.secret.SecretResolver secrets) {
-        IndexingBootstrap candidate = null;
         try {
-            candidate = new IndexingBootstrap(
-                    baseIndexPath, lease, artifactBuildStore,
-                    artifactPublicationStore, leaderElection, indexingConfig, publicationSettings);
             candidate.start(metadataStore, buildClaims, catalog, metricsProvider, accessControl, secrets);
             indexingBootstrap = candidate;
             LOG.info("Phase: indexing — initialized");
         } catch (RuntimeException | Error failure) {
-            if (candidate != null) {
-                ResourceCloser.closeOnFailure(failure, candidate);
-            }
+            ResourceCloser.closeOnFailure(failure, candidate);
             if (failure instanceof Error error) {
                 throw error;
             }

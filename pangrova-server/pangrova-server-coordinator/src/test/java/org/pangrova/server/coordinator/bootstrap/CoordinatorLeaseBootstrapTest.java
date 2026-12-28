@@ -5,6 +5,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
+import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
 
 import java.time.Duration;
 import java.util.HashMap;
@@ -32,6 +33,34 @@ class CoordinatorLeaseBootstrapTest {
             if (value == null) System.clearProperty(key);
             else System.setProperty(key, value);
         });
+    }
+
+    @Test
+    void metaMaintenanceWithoutTableSchedulingDoesNotOpenAnotherAuthority() {
+        System.clearProperty(BACKEND);
+        assertThat(CoordinatorLeaseBootstrap.forMetadata(null, CoordinatorDeploymentRole.MAINTENANCE,
+                true, false)).isEmpty();
+        for (String backend : new String[] {"jdbc", "zk", "unknown"}) {
+            System.setProperty(BACKEND, backend);
+            assertThatThrownBy(() -> CoordinatorLeaseBootstrap.forMetadata(null,
+                    CoordinatorDeploymentRole.MAINTENANCE, true, false))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("cannot select");
+        }
+    }
+
+    @Test
+    void allOtherMetadataRolesStillRequireTheirConfiguredProvider() {
+        System.setProperty(BACKEND, "unknown");
+        for (var role : CoordinatorDeploymentRole.values()) {
+            assertThatThrownBy(() -> CoordinatorLeaseBootstrap.forMetadata(null, role, false, false))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Unknown coordination");
+            assertThatThrownBy(() -> CoordinatorLeaseBootstrap.forMetadata(null, role, true, true))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Unknown coordination");
+            if (role.isQuery()) {
+                assertThatThrownBy(() -> CoordinatorLeaseBootstrap.forMetadata(null, role, true, false))
+                        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Unknown coordination");
+            }
+        }
     }
 
     @Test
@@ -76,9 +105,11 @@ class CoordinatorLeaseBootstrapTest {
     void defaultAndExplicitJdbcShareTheRealRelationalLeaseAndFencing() throws Exception {
         var dataSource = SharedPostgresContainer.migratedDataSource("bootstrap_lease_selection");
         System.clearProperty(BACKEND);
-        var first = CoordinatorLeaseBootstrap.resolve(dataSource);
+        var first = CoordinatorLeaseBootstrap.forMetadata(dataSource, CoordinatorDeploymentRole.COMBINED,
+                false, false).orElseThrow();
         System.setProperty(BACKEND, " JDBC ");
-        var second = CoordinatorLeaseBootstrap.resolve(dataSource);
+        var second = CoordinatorLeaseBootstrap.forMetadata(dataSource, CoordinatorDeploymentRole.MAINTENANCE,
+                true, true).orElseThrow();
         assertThat(first.registry()).isNotNull();
         assertThat(second.registry()).isNotNull();
         var acquired = first.lease().tryAcquire("actual-lease", "owner-one", Duration.ofSeconds(30)).orElseThrow();

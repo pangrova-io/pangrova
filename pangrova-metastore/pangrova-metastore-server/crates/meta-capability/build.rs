@@ -85,6 +85,25 @@ fn generate_original_v2() {
     let mut config = Config::new();
     config.include_file("original_v2.rs");
     config.btree_map(["."]);
+    // Keep large oneof payloads out of every sibling variant. These are exact
+    // protobuf field paths, so the wire descriptor and field tags stay unchanged.
+    const V2: &str = "pangrova.protocol.v2";
+    for field in [
+        "FunctionRewriteArgument.source.literal",
+        "FileSplitDetail.read_unit.scan_partition",
+        "FileSplitDetail.connector.system_table",
+        "ExchangeInputBinding.transport.external",
+        "RuntimeFilter.predicate.range",
+        "WriteOutputBinding.binding.lance",
+        "WriteOutputBinding.binding.connector",
+        "WriteOutputBinding.binding.physical",
+        "RelationDetailEnvelope.detail.training_read",
+        "RelationDetailEnvelope.detail.retained_blob_read",
+        "RelationDetailEnvelope.detail.generated_input_witness_read",
+        "LanceRealtimeMergeRequest.operation.observe",
+    ] {
+        config.boxed(format!(".{V2}.{field}"));
+    }
     config
         .file_descriptor_set_path(&descriptor)
         .skip_protoc_run()

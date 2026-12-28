@@ -2,8 +2,10 @@ package org.pangrova.connector.iceberg;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 
@@ -30,18 +32,31 @@ final class IcebergReservedObjectWriter implements IcebergOriginalObjectTransfer
                 throws IOException;
     }
 
-    /** A thin adapter to the shared durable host port; the tested physical transfer remains unchanged. */
-    static Ledger bound(CatalogWriteObjectReservation.Authority authority) {
-        return new BoundLedger(authority);
-    }
-
-    private static final class BoundLedger implements Ledger {
+    /** One original plan for the full lifetime of an SDK upload or ACK recovery. */
+    static final class BoundLedger implements Ledger {
         private final CatalogWriteObjectReservation.Authority authority;
         private final CatalogWriteObjectReservation.Plan plan;
 
-        private BoundLedger(CatalogWriteObjectReservation.Authority authority) {
+        BoundLedger(CatalogWriteObjectReservation.Authority authority) {
             this.authority = Objects.requireNonNull(authority);
             plan = Objects.requireNonNull(authority.plan());
+        }
+
+        static BoundLedger bind(CatalogWriteObjectReservation.Authority authority, ObjectStoreAccessorProvider owner) {
+            try {
+                return new BoundLedger(authority);
+            } catch (RuntimeException | Error failure) {
+                ResourceCloser.closeOnFailure(failure, owner);
+                throw failure;
+            }
+        }
+
+        CatalogWriteObjectReservation.Plan plan() { return plan; }
+
+        private void requireCurrent() {
+            if (!plan.equals(authority.plan())) {
+                throw new IllegalStateException("Iceberg host changed its original write plan");
+            }
         }
 
         @Override
@@ -50,6 +65,7 @@ final class IcebergReservedObjectWriter implements IcebergOriginalObjectTransfer
             if (!plan.executionId().equals(execution) || !plan.scope().equals(scope)) {
                 throw new IOException("SDK write plan differs from its durable host");
             }
+            requireCurrent();
             var reserved = authority.reserve(uri, size, sha);
             if (!plan.equals(reserved.plan())) throw new IOException("Host reserved an object for another write plan");
             return new Slot(reserved.id(), execution, scope, reserved.uri(), reserved.bytes(), reserved.sha256());
@@ -62,16 +78,30 @@ final class IcebergReservedObjectWriter implements IcebergOriginalObjectTransfer
             return new CatalogWriteObjectReservation(slot.id(), plan, slot.uri(), slot.size(), slot.sha256());
         }
 
-        @Override public void start(Slot slot) throws IOException { authority.start(shared(slot)); }
+        @Override public void start(Slot slot) throws IOException {
+            requireCurrent();
+            authority.start(shared(slot));
+            requireCurrent();
+        }
+
         @Override public void acknowledge(Slot slot, ExactObjectRevision original) throws IOException {
+            // A successful PUT must first deposit its exact version against the original slot.
             authority.acknowledge(shared(slot), original);
         }
+
         @Override public ExactObjectRevision acknowledged(Slot slot) throws IOException {
-            return authority.acknowledged(shared(slot));
+            requireCurrent();
+            var original = authority.acknowledged(shared(slot));
+            requireCurrent();
+            return original;
         }
+
         @Override public CatalogObjectMembership.Receipt confirm(Slot slot, ExactObjectRevision original,
                 String observedSha256) throws IOException {
-            return authority.confirm(shared(slot), original, observedSha256);
+            requireCurrent();
+            var receipt = authority.confirm(shared(slot), original, observedSha256);
+            requireCurrent();
+            return receipt;
         }
     }
 

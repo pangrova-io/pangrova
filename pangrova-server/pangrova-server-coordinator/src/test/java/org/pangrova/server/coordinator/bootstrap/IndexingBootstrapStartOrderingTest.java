@@ -29,6 +29,8 @@ import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.pangrova.coordinator.generation.DurableGenerationPublisher.defaultSettings;
 
 /**
  * Regression smoke test for the indexing-bootstrap startup ordering defect
@@ -65,7 +67,7 @@ class IndexingBootstrapStartOrderingTest {
     @DisplayName("start() completes without throwing (no swallowed init exception)")
     void startDoesNotThrow() {
         IndexingBootstrap bootstrap = new IndexingBootstrap(
-                indexDir.toString(), new NoOpLease());
+                indexDir.toString(), new NoOpLease(), null, null);
         try {
             assertThatCode(() -> bootstrap.start(
                     new NoOpIndexMetadataStore(), new UnusedBuildClaims(),
@@ -87,9 +89,8 @@ class IndexingBootstrapStartOrderingTest {
     @DisplayName("startup performs fenced recovery before starting maintenance schedulers")
     void startupRecoveryRunsBeforeMaintenanceSchedulers() {
         var store = new NoOpIndexMetadataStore();
-        var leader = new MaintenanceLeaderElection(new InMemoryDistributedLease(), "startup-recovery");
-        IndexingBootstrap bootstrap = new IndexingBootstrap(
-                indexDir.toString(), new NoOpLease(), null, null, leader);
+        var lease = new InMemoryDistributedLease();
+        IndexingBootstrap bootstrap = new IndexingBootstrap(indexDir.toString(), lease, null, null);
         try {
             bootstrap.start(store, new UnusedBuildClaims(),
                     new CatalogRegistry(memoryTableStores(), new EmptyCatalogDeployments()),
@@ -104,7 +105,8 @@ class IndexingBootstrapStartOrderingTest {
     @Test
     void garbageCollectionStartsOnlyAfterMaintenanceLeadership() throws Exception {
         var leader = new MaintenanceLeaderElection(new InMemoryDistributedLease(), "index-gc-start");
-        try (var bootstrap = new IndexingBootstrap(indexDir.toString(), new NoOpLease(), null, null, leader)) {
+        try (var bootstrap = new IndexingBootstrap(
+                indexDir.toString(), leader, null, null, null, defaultSettings())) {
             bootstrap.start(new NoOpIndexMetadataStore(), new UnusedBuildClaims(),
                     new CatalogRegistry(memoryTableStores(), new EmptyCatalogDeployments()), null, null);
             var collectorField = IndexingBootstrap.class.getDeclaredField("garbageCollector");
@@ -133,8 +135,7 @@ class IndexingBootstrapStartOrderingTest {
                 new CatalogRegistry(memoryTableStores(), new EmptyCatalogDeployments()),
                 null,
                 null,
-                indexDir.toString(),
-                new NoOpLease());
+                new IndexingBootstrap(indexDir.toString(), new NoOpLease(), null, null), null);
 
         assertThat(wiring.getIndexingBootstrap())
                 .as("indexing bootstrap must be non-null — a swallowed init NPE leaves it null")
@@ -143,11 +144,69 @@ class IndexingBootstrapStartOrderingTest {
     }
 
     @Test
+    void sharedMaintenanceElectionStartsIndexingBeforeRegistrationWithoutAnotherLease() {
+        var lease = new MetaMaintenanceLease(deadline -> {
+            throw new AssertionError("Index initialization must not call the maintenance authority");
+        });
+        var election = MaintenanceLeaderElection.afterRegistration(lease, () -> {
+            throw new AssertionError("Coordinator registration has not completed");
+        });
+        wiring = new ModuleIntegrationBootstrap();
+        var store = new NoOpIndexMetadataStore();
+
+        wiring.startIndexing(store, new UnusedBuildClaims(),
+                new CatalogRegistry(memoryTableStores(), new EmptyCatalogDeployments()),
+                null, null, new IndexingBootstrap(indexDir.toString(), election, null, null,
+                        null, defaultSettings()), null);
+
+        assertThat(wiring.getIndexingBootstrap()).isNotNull();
+        assertThat(store.recoveryLookups).isZero();
+        assertThat(store.schemaRecoveryStarted.getCount()).isOne();
+        assertThat(election.verifiedHeldEpoch()).isEmpty();
+    }
+
+    @Test
+    void sharedRecoveryRunsOnlyUnderTheElectedTermAndCannotReleaseItOnClose() {
+        var lease = new InMemoryDistributedLease();
+        var election = new MaintenanceLeaderElection(lease, "registered");
+        var peer = new MaintenanceLeaderElection(lease, "peer");
+        var store = new NoOpIndexMetadataStore();
+        long replacement;
+        try (var bootstrap = new IndexingBootstrap(
+                indexDir.toString(), election, null, null, null, defaultSettings())) {
+            bootstrap.start(store, new UnusedBuildClaims(),
+                    new CatalogRegistry(memoryTableStores(), new EmptyCatalogDeployments()), null, null);
+            assertThatThrownBy(bootstrap::onLeaderElected).isInstanceOf(IllegalStateException.class);
+            assertThat(store.recoveryLookups).isZero();
+            long first = election.acquireOrRenewEpoch().orElseThrow();
+            store.failRecovery = true;
+            assertThatThrownBy(bootstrap::onLeaderElected).isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("Injected startup recovery failure");
+            assertThat(store.schemaRecoveryStarted.getCount()).isOne();
+            assertThat(store.recoveryLookups).isOne();
+            bootstrap.onLeadershipLost();
+            assertThat(election.release()).isTrue();
+            assertThat(peer.tryAcquireOrRenew()).isTrue();
+            assertThatThrownBy(bootstrap::onLeaderElected).isInstanceOf(IllegalStateException.class);
+            assertThat(store.recoveryLookups).isOne();
+            assertThat(peer.release()).isTrue();
+            replacement = election.acquireOrRenewEpoch().orElseThrow();
+            assertThat(replacement).isGreaterThan(first);
+            store.failRecovery = false;
+            bootstrap.onLeaderElected();
+            assertThat(store.recoveryLookups).isEqualTo(2);
+            bootstrap.onLeadershipLost();
+        }
+        assertThat(election.holdsEpoch(replacement)).isTrue();
+        assertThat(election.release()).isTrue();
+    }
+
+    @Test
     void schemaRecoveryWaitsForElectedMaintenanceLifecycle() throws Exception {
         var store = new NoOpIndexMetadataStore();
         var leader = new MaintenanceLeaderElection(new InMemoryDistributedLease(), "schema-recovery");
         IndexingBootstrap bootstrap = new IndexingBootstrap(
-                indexDir.toString(), new NoOpLease(), null, null, leader);
+                indexDir.toString(), leader, null, null, null, defaultSettings());
         try {
             bootstrap.start(store, new UnusedBuildClaims(),
                     new CatalogRegistry(memoryTableStores(), new EmptyCatalogDeployments()), null, null);
@@ -174,7 +233,7 @@ class IndexingBootstrapStartOrderingTest {
 
         wiring.startIndexing(store, new UnusedBuildClaims(),
                 new CatalogRegistry(memoryTableStores(), new EmptyCatalogDeployments()),
-                null, null, indexDir.toString(), lease);
+                null, null, new IndexingBootstrap(indexDir.toString(), lease, null, null), null);
 
         assertThat(wiring.getIndexingBootstrap()).isNull();
         assertThat(lease.currentHolder("maintenance-control")).isEmpty();
@@ -215,7 +274,8 @@ class IndexingBootstrapStartOrderingTest {
         var store = new NoOpIndexMetadataStore();
         store.failSchemaDiagnostics = true;
         var leader = new MaintenanceLeaderElection(new InMemoryDistributedLease(), "schema-diagnostics");
-        IndexingBootstrap bootstrap = new IndexingBootstrap(indexDir.toString(), new NoOpLease(), null, null, leader);
+        IndexingBootstrap bootstrap = new IndexingBootstrap(
+                indexDir.toString(), leader, null, null, null, defaultSettings());
         try {
             bootstrap.start(store, new UnusedBuildClaims(),
                     new CatalogRegistry(memoryTableStores(), new EmptyCatalogDeployments()), null, null);

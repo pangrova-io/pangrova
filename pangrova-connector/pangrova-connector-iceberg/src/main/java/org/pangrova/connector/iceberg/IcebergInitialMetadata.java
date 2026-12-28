@@ -154,12 +154,14 @@ final class IcebergInitialMetadata {
             CatalogWriteObjectReservation.Authority authority, Map<String, String> resolvedCatalog,
             Path drafts, long spoolLimit) throws IOException {
         require(declaration, seed);
-        seed.requirePlan(authority.plan());
+        var ledger = new IcebergReservedObjectWriter.BoundLedger(authority);
+        seed.requirePlan(ledger.plan());
+        IcebergReservedWritePlan.requireDeployment(declaration, ledger.plan());
         var profile = IcebergReservedWritePlan.resolvedCompactionProfile(declaration, seed.scope(), resolvedCatalog);
         var location = new ObjectLocation(profile, profile.prefix());
         var limit = IcebergReservedFileIO.Limits.boundedSpool(spoolLimit, spoolLimit);
         var limits = new IcebergReservedFileIO.Limits(limit, limit, 1024 * 1024, 4);
-        try (var io = IcebergReservedFileIO.open(authority, location, ObjectStoreProviders.openExplicit(profile),
+        try (var io = IcebergReservedFileIO.openBound(ledger, location, ObjectStoreProviders.openExplicit(profile),
                 drafts, limits, Map.of())) {
             try (var output = io.newOutputFile(seed.metadataUri()).create()) {
                 output.write(seed.wire());

@@ -933,8 +933,11 @@ public final class CoordinatorBootstrap {
                 throw new IllegalStateException("metadataEnabled=true but metadataJdbcConfig is null");
             }
             metadataDataSource = PooledDataSourceFactory.create(jdbc.jdbcUrl(), jdbc.username(), jdbc.password());
-            coordinationProvider = CoordinatorLeaseBootstrap.resolve(metadataDataSource);
-            distributedLease = java.util.Objects.requireNonNull(coordinationProvider.lease(), "coordination lease");
+            CoordinatorLeaseBootstrap.forMetadata(metadataDataSource, config.role(), metaDeployment != null,
+                    config.streamingEnabled()).ifPresent(provider -> {
+                        coordinationProvider = provider;
+                        distributedLease = java.util.Objects.requireNonNull(provider.lease(), "coordination lease");
+                    });
             SchemaMigrationRunner.migrate(metadataDataSource);
             if (metaDeployment == null) {
                 coordinatorRegistry = java.util.Objects.requireNonNull(coordinationProvider.registry(),
@@ -1288,18 +1291,14 @@ public final class CoordinatorBootstrap {
                     observability != null ? observability.metricsProvider() : null;
             org.pangrova.security.api.authorization.AccessControl accessControl =
                     security != null ? security.accessControl() : null;
-            moduleBootstrap.startIndexing(
-                    indexMetadataStore,
-                    new JdbcIndexBuildClaimRepository(metadataDataSource),
-                    catalogRegistry, metricsProvider, accessControl,
-                    config.baseIndexPath(), distributedLease,
-                    jdbcStores.generations().builds(
-                            metadataDataSource),
+            var indexing = new IndexingBootstrap(config.baseIndexPath(), maintenanceLeaderElection,
+                    jdbcStores.generations().builds(metadataDataSource),
                     IndexingBootstrap.publicationRouter(jdbcStores.generations().indexPublications(metadataDataSource),
                             jdbcStores.generations().generatedPublications(metadataDataSource),
                             jdbcStores.generations().tabularPublications(metadataDataSource)),
-                    maintenanceLeaderElection, config.indexingConfig(), config.artifactPublicationSettings(),
-                    secretResolver);
+                    config.indexingConfig(), config.artifactPublicationSettings());
+            moduleBootstrap.startIndexing(indexMetadataStore, new JdbcIndexBuildClaimRepository(metadataDataSource),
+                    catalogRegistry, metricsProvider, accessControl, indexing, secretResolver);
             LOG.info("event=phase_started phase=indexing");
         } catch (Exception e) {
             LOG.warn("event=phase_failed phase=indexing error={}", e.getMessage(), e);
@@ -1374,6 +1373,9 @@ public final class CoordinatorBootstrap {
     org.pangrova.persistence.coordination.api.lease.DistributedLease ensureDistributedLease() {
         if (distributedLease != null) {
             return distributedLease;
+        }
+        if (metadataDataSource != null) {
+            throw new IllegalStateException("No control lease was selected for this metadata role");
         }
         if (System.getProperty("pangrova.coordination.lease.backend") != null) {
             throw new IllegalStateException("The explicitly configured coordination lease backend requires "

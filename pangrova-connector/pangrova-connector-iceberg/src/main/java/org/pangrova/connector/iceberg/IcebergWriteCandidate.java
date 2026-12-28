@@ -39,12 +39,20 @@ public final class IcebergWriteCandidate {
             String baseUri, Map<String, CatalogObjectMembership.Receipt> admitted,
             ObjectStoreAccessorProvider owner, Path spool, IcebergReservedFileIO.Limits limits) throws IOException {
         Objects.requireNonNull(owner);
+        return prepareBound(intent, declaration, IcebergReservedObjectWriter.BoundLedger.bind(authority, owner),
+                baseUri, admitted, owner, spool, limits);
+    }
+
+    static IcebergCatalogPublication.Request prepareBound(IcebergOriginalWriteIntent intent,
+            SourceCatalogDeclaration declaration, IcebergReservedObjectWriter.BoundLedger ledger,
+            String baseUri, Map<String, CatalogObjectMembership.Receipt> admitted,
+            ObjectStoreAccessorProvider owner, Path spool, IcebergReservedFileIO.Limits limits) throws IOException {
         IcebergOutputTableHandle handle;
         ObjectLocation location;
         CatalogWriteObjectReservation.Plan plan;
         IcebergPublicationOperation operation;
         try {
-            plan = Objects.requireNonNull(authority).plan();
+            plan = ledger.plan();
             IcebergReservedWritePlan.verify(intent, declaration, plan, baseUri);
             handle = IcebergReservedWritePlan.verifiedHandle(intent, declaration, plan);
             operation = intent.cdcSource() == null
@@ -54,7 +62,7 @@ public final class IcebergWriteCandidate {
             ResourceCloser.closeOnFailure(failure, owner);
             throw failure;
         }
-        try (var io = IcebergReservedFileIO.open(authority, location, owner, spool, limits, admitted)) {
+        try (var io = IcebergReservedFileIO.openBound(ledger, location, owner, spool, limits, admitted)) {
             var base = IcebergPublicationMetadata.read(io, baseUri);
             var operations = new CandidateOperations(io, base, candidateUri(plan, base));
             var table = new BaseTable(new IcebergDeclarationTableOperations(operations, handle),

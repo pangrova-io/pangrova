@@ -124,18 +124,14 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
             ObjectStoreAccessorProvider owner, Path spool, Limits limits,
             Map<String, CatalogObjectMembership.Receipt> admitted) {
         Objects.requireNonNull(owner);
-        IcebergReservedObjectWriter.Ledger ledger;
-        CatalogWriteObjectReservation.Plan plan;
-        try {
-            plan = Objects.requireNonNull(authority.plan());
-            if (plan.provider() != location.profile().type()) {
-                throw new IllegalArgumentException("SDK writer differs from the original provider");
-            }
-            ledger = IcebergReservedObjectWriter.bound(authority);
-        } catch (RuntimeException | Error failure) {
-            ResourceCloser.closeOnFailure(failure, owner);
-            throw failure;
-        }
+        return openBound(IcebergReservedObjectWriter.BoundLedger.bind(authority, owner),
+                location, owner, spool, limits, admitted);
+    }
+
+    static IcebergReservedFileIO openBound(IcebergReservedObjectWriter.BoundLedger ledger,
+            ObjectLocation location, ObjectStoreAccessorProvider owner, Path spool, Limits limits,
+            Map<String, CatalogObjectMembership.Receipt> admitted) {
+        var plan = ledger.plan();
         return open(plan.executionId(), plan.scope(), location, owner, ledger, spool, limits, admitted, plan);
     }
 
@@ -144,13 +140,14 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
             CatalogWriteObjectReservation slot, ObjectLocation location, ObjectStoreAccessorProvider owner)
             throws IOException {
         try (owner) {
-            var plan = authority.plan();
+            var ledger = new IcebergReservedObjectWriter.BoundLedger(authority);
+            var plan = ledger.plan();
             if (!plan.equals(slot.plan()) || plan.provider() != location.profile().type()) {
                 throw new IllegalArgumentException("SDK recovery differs from its original slot authority");
             }
             var objects = new IcebergExactObjectScope(plan.scope().tableRoot(), location, owner);
             var writer = new IcebergReservedObjectWriter(plan.executionId(), plan.scope(), objects,
-                    location, owner.accessor(location.profile()), IcebergReservedObjectWriter.bound(authority));
+                    location, owner.accessor(location.profile()), ledger);
             return writer.recoverAcknowledged(new IcebergReservedObjectWriter.Slot(slot.id(), plan.executionId(),
                     plan.scope(), slot.uri(), slot.bytes(), slot.sha256()));
         }
@@ -168,6 +165,9 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
             CatalogWriteObjectReservation.Plan boundPlan) {
         Objects.requireNonNull(owner);
         try {
+            if (boundPlan != null && boundPlan.provider() != location.profile().type()) {
+                throw new IllegalArgumentException("SDK writer differs from the original provider");
+            }
             return new IcebergReservedFileIO(scope, location, owner,
                     (objects, accessor) -> new IcebergReservedObjectWriter(
                             execution, scope, objects, location, accessor, ledger), spool, limits, admitted, boundPlan);

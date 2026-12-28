@@ -1275,7 +1275,7 @@ fn original_task_selection_preflight_fails_closed_without_exact_current_source_s
                     target_table: "catalog.db.records".into(),
                     write_mode: "INSERT".into(),
                     output_binding: Some(WriteOutputBinding {
-                        binding: Some(Binding::Lance(bound)),
+                        binding: Some(Binding::Lance(Box::new(bound))),
                     }),
                     ..Default::default()
                 }),
@@ -1289,7 +1289,7 @@ fn original_task_selection_preflight_fails_closed_without_exact_current_source_s
             ..Default::default()
         };
         let write = WriteOutputBinding {
-            binding: Some(Binding::Lance(original)),
+            binding: Some(Binding::Lance(Box::new(original))),
         };
         let raw_request = frames::encode_original_task_request(&request);
         let raw_seal = frames::encode_task_admission_seal(&seal);

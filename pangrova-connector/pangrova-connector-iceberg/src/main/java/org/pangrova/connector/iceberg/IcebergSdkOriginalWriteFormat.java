@@ -209,12 +209,13 @@ public final class IcebergSdkOriginalWriteFormat implements IcebergOriginalSdkWr
             SourceCatalogDeclaration declaration, CatalogWriteObjectReservation.Authority authority, String baseUri,
             Map<String, CatalogObjectMembership.Receipt> admitted, Map<String, String> resolvedCatalog,
             Path drafts, long spoolLimit) throws java.io.IOException {
-        verifyPlan(intent, declaration, authority.plan(), baseUri);
+        var ledger = new IcebergReservedObjectWriter.BoundLedger(authority);
+        verifyPlan(intent, declaration, ledger.plan(), baseUri);
         var profile = IcebergReservedWritePlan.resolvedCompactionProfile(
-                declaration, authority.plan().scope(), resolvedCatalog);
+                declaration, ledger.plan().scope(), resolvedCatalog);
         long bounded = IcebergReservedFileIO.Limits.boundedSpool(spoolLimit, spoolLimit);
         var limits = new IcebergReservedFileIO.Limits(bounded, bounded, 1024 * 1024, 4);
-        return IcebergWriteCandidate.prepare(intent, declaration, authority, baseUri, admitted,
+        return IcebergWriteCandidate.prepareBound(intent, declaration, ledger, baseUri, admitted,
                 ObjectStoreProviders.openExplicit(profile), drafts, limits);
     }
 
@@ -255,8 +256,9 @@ public final class IcebergSdkOriginalWriteFormat implements IcebergOriginalSdkWr
     public void recoverAcknowledged(SourceCatalogDeclaration declaration, Map<String, String> resolvedCatalog,
             CatalogWriteObjectReservation.Authority authority, CatalogWriteObjectReservation original)
             throws java.io.IOException {
+        IcebergReservedWritePlan.requireDeployment(declaration, original.plan());
         var profile = IcebergReservedWritePlan.resolvedCompactionProfile(
-                declaration, authority.plan().scope(), resolvedCatalog);
+                declaration, original.plan().scope(), resolvedCatalog);
         IcebergReservedFileIO.recoverAcknowledged(authority, original,
                 new ObjectLocation(profile, profile.prefix()), ObjectStoreProviders.openExplicit(profile));
     }

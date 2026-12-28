@@ -27,10 +27,10 @@ fn task_selection_preserves_original_v2_bytes() {
         [0x0a, 1, b'w', 0x38, 9]
     );
     let write = WriteOutputBinding {
-        binding: Some(Binding::Lance(LanceWriteBinding {
+        binding: Some(Binding::Lance(Box::new(LanceWriteBinding {
             original_input_allocation: Some(allocation),
             ..Default::default()
-        })),
+        }))),
     };
     assert_eq!(encode_original_task_request(&request), REQUEST);
     assert_eq!(encode_task_admission_seal(&seal), SEAL);

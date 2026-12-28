@@ -1066,9 +1066,22 @@ separate HA database and no `coordinator.ha.jdbc-url` config option.
 
 ### Distributed lease backend (JVM system properties)
 
-The Coordinator distribution includes JDBC and ZooKeeper factories. Both the leader lease and the membership registry use the selected factory. JDBC is the default. To run
-leader election on a fault-tolerant ZooKeeper quorum instead, set these JVM
-system properties (`-D...`) on every coordinator. Explicit backend selection requires metadata and its JDBC data source for the durable journal. A loopback role with metadata disabled can use a process-local lease only when the backend property is absent.
+For a standalone `MAINTENANCE` role using Meta with `streaming.enabled=false`,
+omit `pangrova.coordination.lease.backend`. Explicit backend selection in
+that configuration rejects startup. The Coordinator registers with Meta,
+acquires the maintenance term and recovers stalled index builds before
+scheduling work. Indexing cannot acquire or release a separate term.
+The metadata and indexing stores still require JDBC.
+
+With streaming enabled, periodic table maintenance still uses SQL leases.
+Query roles with JDBC metadata also require a control leader for writes
+protected inside a database transaction. The dedicated Meta QUERY process
+uses neither of those leases.
+
+For deployments selecting a control backend, the distribution includes
+JDBC and ZooKeeper factories. JDBC is the default. To use ZooKeeper for
+leader election, set these JVM properties on each participating Coordinator.
+Explicit backend selection requires metadata and its JDBC data source for the durable journal. A loopback role with metadata disabled can use a process-local lease only when the backend property is absent.
 
 | System property | Default | Description |
 |-----------------|---------|-------------|
