@@ -742,6 +742,83 @@ final class MetaSqlSessionEndToEndTlsTest {
     }
 
     @Test
+    void journalReadSeparatesOrdinaryOutageFromSessionPrivacyAndQuota() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)))) {
+            var lifecycle = fixture.lifecycle(new InMemoryQueryStateJournal());
+            String sql = "SELECT 1";
+            String queryId = UUID.randomUUID().toString();
+            var request = ordinaryRequest(fixture, sql);
+            var proof = proof(issuer, fixture.authentication, queryId, request.requestFingerprint());
+            var ordinary = lifecycle.prepareOrdinary(ordinarySession(queryId, proof), request,
+                    Optional.of(proof), false);
+            var selected = selectedRequest(issuer, fixture.authentication, UUID.randomUUID().toString(),
+                    fixture.openSession().selection(), sql);
+            var session = new QueryAcceptanceRequest(PRINCIPAL, QueryRequestFingerprint.keyDigest("selected-key"),
+                    selected.scopedRequestFingerprint(), null, true);
+
+            fixture.state.acceptanceOutage = SourceAuthorityUnavailable.Reason.NO_QUORUM;
+            assertJournalUnavailable(ordinary::retained);
+            assertSqlSessionFailure(() -> lifecycle.findSessionAcceptance(selected, selected.query(), session, sql),
+                    SqlSessionFailureReason.UNAVAILABLE);
+            fixture.state.acceptanceOutage = SourceAuthorityUnavailable.Reason.PERMISSION_DENIED;
+            assertSqlSessionFailure(ordinary::retained, SqlSessionFailureReason.UNAVAILABLE);
+            fixture.state.acceptanceOutage = SourceAuthorityUnavailable.Reason.CAPACITY;
+            assertSqlSessionFailure(ordinary::retained, SqlSessionFailureReason.ACTIVE_QUOTA);
+            assertThat(fixture.state.acceptanceReads).hasValue(4);
+            assertThat(fixture.state.initialReservations).hasValue(0);
+            assertThat(fixture.state.freezeWrites).hasValue(0);
+            assertThat(fixture.objects.puts).hasValue(0);
+        }
+    }
+
+    @Test
+    void unresolvedOrdinaryReservationIsUnavailableAndCannotBeIssuedTwice() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)))) {
+            var lifecycle = fixture.lifecycle(new InMemoryQueryStateJournal());
+            String sql = "SELECT 1";
+            String queryId = UUID.randomUUID().toString();
+            var request = ordinaryRequest(fixture, sql);
+            var proof = proof(issuer, fixture.authentication, queryId, request.requestFingerprint());
+            var prepared = lifecycle.prepareOrdinary(ordinarySession(queryId, proof), request,
+                    Optional.of(proof), false);
+            var state = new QueryStateMachine();
+            state.bindSql(sql);
+            var anchor = fixture.registerAnchor(queryId);
+            state.bindJournalGrant(anchor);
+            fixture.state.loseInitialReservationReceipt = true;
+
+            var tenant = fixture.tenant(proof.identity());
+            assertJournalUnavailable(() -> prepared.accept(state, anchor, QueryAcceptance.DEFAULT_RETENTION_MS,
+                    Optional.of(tenant)));
+            assertThat(state.hasJournalOwnership()).isFalse();
+            assertThat(fixture.state.journals).containsOnlyKeys(queryId);
+            assertThat(fixture.state.journal(queryId).accepted).isFalse();
+
+            // The same explicit key now selects the unresolved reservation, not a new execution.
+            String retryId = UUID.randomUUID().toString();
+            var replay = proof(issuer, fixture.authentication, retryId, request.requestFingerprint());
+            var retry = lifecycle.prepareOrdinary(ordinarySession(retryId, replay), request,
+                    Optional.of(replay), false);
+            assertJournalUnavailable(retry::retained);
+            assertThat(fixture.state.initialReservations).hasValue(1);
+            assertThat(fixture.state.freezeWrites).hasValue(1);
+            assertThat(fixture.objects.puts).hasValue(0);
+            assertThat(fixture.state.sessions).isEmpty();
+        }
+    }
+
+    private static void assertJournalUnavailable(org.assertj.core.api.ThrowableAssert.ThrowingCallable call) {
+        var failure = org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class, () -> call.call());
+        var mapper = new org.pangrova.server.coordinator.http.endpoint.CoordinatorExceptionMapper();
+        try (var response = mapper.toResponse(failure)) {
+            assertThat(response.getStatus()).isEqualTo(503);
+            var error = (org.pangrova.common.client.error.ErrorDetail) response.getEntity();
+            assertThat(error.errorCode()).isEqualTo("COORDINATOR-0002");
+            assertThat(error.message()).doesNotContain("session", "SELECT", PRINCIPAL, TENANT);
+        }
+    }
+
+    @Test
     void ordinaryReservationDoesNotOutliveFrozenAdmission() throws Exception {
         try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)))) {
             var process = new ProcessIncarnationStore.Identity(UUID.randomUUID().toString(), INCARNATION);
@@ -2047,6 +2124,8 @@ final class MetaSqlSessionEndToEndTlsTest {
         volatile boolean providerEnrolled = true;
         volatile long providerEnrollmentRevision = 9L;
         volatile CoordinatorMemberLifecycle membership = CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY;
+        volatile SourceAuthorityUnavailable.Reason acceptanceOutage;
+        volatile boolean loseInitialReservationReceipt;
         volatile boolean budgetProvisioned = true;
         volatile boolean journalPolicyQualified = true;
         volatile boolean competingClose;
@@ -2936,7 +3015,9 @@ final class MetaSqlSessionEndToEndTlsTest {
             var journal = new JournalState(draft, event);
             state.journals.put(draft.executionId(), journal);
             state.idempotency.put(indexKey, draft.executionId());
-            return reply(request, journal, false);
+            var receipt = reply(request, journal, false);
+            return state.loseInitialReservationReceipt
+                    ? unavailable(SourceAuthorityUnavailable.Reason.UNAVAILABLE) : receipt;
         }
 
         private QueryJournalMutationResponse reserveTerminal(QueryJournalMutationRequest request, byte[] body) {
@@ -3286,6 +3367,13 @@ final class MetaSqlSessionEndToEndTlsTest {
                     return;
                 }
                 state.acceptanceReads.incrementAndGet();
+                var outage = state.acceptanceOutage;
+                if (outage != null) {
+                    out.onNext(ReadQueryJournalAcceptanceResponse.newBuilder().setUnavailable(
+                            SourceAuthorityUnavailable.newBuilder().setReason(outage)).build());
+                    out.onCompleted();
+                    return;
+                }
                 String queryId = request.hasQueryId() ? request.getQueryId()
                         : state.idempotency.get(request.getPrincipal() + ":"
                         + hex(request.getOriginalIdempotencyKeySha256().toByteArray()));

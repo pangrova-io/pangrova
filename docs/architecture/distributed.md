@@ -596,6 +596,19 @@ when dispatch enters transport. The Coordinator releases a prepared attempt
 on rollback and holds an entered attempt until it accepts the exact physical
 drain receipt.
 
+Before sending a batch of stage partitions, the Coordinator checks that every
+issuance belongs to the same query and execution owner, with distinct event
+identities. It records the whole batch in the query journal and checks the
+earliest task deadline again before the first send. A rejected batch sends
+nothing. An exact retry keeps the original scheduling timestamp. Reusing
+a task identifier with a changed attempt or Worker is rejected.
+
+Acknowledgements can overlap. Once a send, registration or acknowledgement
+has failed, the Coordinator stops sending the rest of the batch. Every
+journaled attempt remains accountable, including attempts whose send result
+is unknown. Recovery checks each original Worker admission seal before
+retiring the batch.
+
 #### 5.2.1 Scheduling Rules by Memory Pressure
 
 | Worker Memory Pressure | Scheduling Decision | Rationale |

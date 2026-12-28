@@ -15,6 +15,7 @@ import org.pangrova.common.api.annotation.Internal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.UnaryOperator;
@@ -139,12 +140,12 @@ public final class StagePartitionDispatcher {
         if (candidates.size() > QueryStateJournal.MAX_TASK_ISSUANCE_BATCH) {
             throw new IllegalArgumentException("Task issuance cohort exceeds its bound");
         }
-        List<Candidate> bound = new ArrayList<>(candidates.size());
+        var cohort = List.copyOf(candidates);
+        List<Candidate> bound = new ArrayList<>(cohort.size());
         try {
-            for (var candidate : candidates) bound.add(preparer.apply(candidate));
+            for (var candidate : cohort) bound.add(preparer.apply(candidate));
             if (journal != null && !bound.isEmpty()) {
-                journal.accept(bound.stream()
-                        .map(issuance).toList());
+                journal.accept(QueryStateJournal.requireTaskIssuanceCohort(bound.stream().map(issuance).toList()));
             }
         } catch (RuntimeException | Error failure) {
             for (var candidate : bound) {
@@ -156,7 +157,27 @@ public final class StagePartitionDispatcher {
             }
             throw failure;
         }
-        return bound.stream().map(candidate -> send(candidate, beforeSend)).toList();
+        return sendCohort(bound, beforeSend);
+    }
+
+    private List<Issued> sendCohort(List<Candidate> bound, Consumer<SubmitTaskRequest> beforeSend) {
+        // A journal write or the first task-local registration can outlive a different task's lease.
+        // Check the entire window before the first send without shortening individual ACK deadlines.
+        long firstSendBy = bound.stream().mapToLong(candidate -> candidate.request().taskRequest()
+                .getDeadlineEpochMs()).min().orElse(Long.MAX_VALUE);
+        var stopped = new AtomicReference<Throwable>();
+        var issued = new ArrayList<Issued>(bound.size());
+        for (var candidate : bound) {
+            var task = send(candidate, beforeSend, firstSendBy, stopped);
+            issued.add(task);
+            // Sends may overlap. A known failure closes admission for the unsent suffix without
+            // waiting for unrelated acknowledgements or retiring any journaled attempt.
+            task.acknowledgement().whenComplete((ignored, failure) -> {
+                if (failure != null) stopped.compareAndSet(null, failure);
+            });
+            firstSendBy = Long.MAX_VALUE;
+        }
+        return List.copyOf(issued);
     }
 
     public record Candidate(SubmitTaskRequest request, WorkerInfo worker) { }
@@ -186,14 +207,17 @@ public final class StagePartitionDispatcher {
         return new Candidate(bound, candidate.worker());
     }
 
-    private Issued send(Candidate candidate, Consumer<SubmitTaskRequest> beforeSend) {
+    private Issued send(Candidate candidate, Consumer<SubmitTaskRequest> beforeSend,
+            long firstSendBy, AtomicReference<Throwable> stopped) {
         var bound = candidate.request();
         var worker = candidate.worker();
         try {
-            long remaining = remainingMillis(bound);
+            requireCohortOpen(firstSendBy, stopped.get());
+            remainingMillis(bound);
             canceller.enterTaskDispatch(bound);
             beforeSend.accept(bound);
-            remaining = remainingMillis(bound);
+            requireCohortOpen(firstSendBy, stopped.get());
+            long remaining = remainingMillis(bound);
             var response = dispatcher.dispatchBoundAsync(bound, worker)
                     .orTimeout(remaining, java.util.concurrent.TimeUnit.MILLISECONDS);
             var acknowledged = response.thenApply(result -> {
@@ -213,6 +237,13 @@ public final class StagePartitionDispatcher {
         }
     }
 
+    private static void requireCohortOpen(long firstSendBy, Throwable failure) {
+        if (failure != null) throw new IllegalStateException("Earlier task dispatch failed in this cohort", failure);
+        if (System.currentTimeMillis() >= firstSendBy) {
+            throw new IllegalStateException("Task cohort deadline expired before first HTTP dispatch");
+        }
+    }
+
     private static long remainingMillis(SubmitTaskRequest request) {
         long remaining = Math.subtractExact(request.taskRequest().getDeadlineEpochMs(), System.currentTimeMillis());
         if (remaining <= 0) {
@@ -221,7 +252,7 @@ public final class StagePartitionDispatcher {
         return remaining;
     }
 
-    /** Only actual HTTP-dispatched partitions have this value; restored winners do not. */
+    /** Each prepared attempt retains its own outcome, including failures that prevented transport entry. */
     public record Issued(SubmitTaskRequest request, CompletableFuture<DispatchResult> acknowledgement) {}
 
     private static void requirePreservedAttempt(SubmitTaskRequest request, SubmitTaskRequest bound) {

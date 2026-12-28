@@ -255,6 +255,10 @@ final class TaskIdentityRegistry {
             scheduled = new org.pangrova.query.api.journal.TaskStateEvent(
                     TaskJournalEventContext.scheduled(request.taskRequest(), System.currentTimeMillis()),
                     canonicalAttempt.getQueryOrJobId(), taskId, null, "SCHEDULED", canonicalAttempt.getStageId(), 0L);
+        } else if (!scheduled.context().equals(TaskJournalEventContext.scheduled(
+                request.taskRequest(), scheduled.context().timestampMs()))) {
+            // Unentered rollback retains the original event for an exact retry, never for a new target.
+            throw new IllegalStateException("Scheduled task event belongs to another attempt: " + taskId);
         }
         if (!identities.containsKey(taskId) && identities.size()
                 >= org.pangrova.protocol.constants.TerminalReportDeliveryPolicy.MAX_RETAINED_IDENTITIES) {

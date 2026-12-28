@@ -241,8 +241,14 @@ final class MetaQueryJournalPublisher {
                 request.requestFingerprint(), frozen.admissionSha256(), assignment, request.explicitKey(),
                 retentionMs, eventId, frozen.admittedAt().toEpochMilli(),
                 QueryJournalIntentCodec.eventAcceptanceSha256(frozen.admissionSha256(), eventId));
-        int limit = transfer.publishInitial(fields, MetaQueryReceiptFrame.initial(fields, ticket(request)),
-                journalDeadline, workflow, requireCurrent);
+        int limit;
+        try {
+            limit = transfer.publishInitial(fields, MetaQueryReceiptFrame.initial(fields, ticket(request)),
+                    journalDeadline, workflow, requireCurrent);
+        } catch (MetaQueryJournalTransfer.StepUnavailable failure) {
+            throw unavailable(failure.getMessage(), failure.reason(),
+                    original.origin() instanceof SourceIssuerIntentCodec.Ordinary);
+        }
         return new InitialQueryEvent(owner, fields.eventId(), fields.timestampMillis(),
                 fields.acceptanceSha256(), subject, frozen.expiresAt(), limit);
     }
@@ -280,6 +286,12 @@ final class MetaQueryJournalPublisher {
         try {
             return publishInitial(owner, frozen.admission(), request, retentionMs,
                     Optional.empty(), deadline, workflow, requireCurrent);
+        } catch (StatusRuntimeException failure) {
+            switch (failure.getStatus().getCode()) {
+                case UNAVAILABLE, DEADLINE_EXCEEDED -> throw unavailable("publish_transport",
+                        SourceAuthorityUnavailable.Reason.UNAVAILABLE, true);
+                default -> throw failure;
+            }
         } catch (IOException failure) {
             throw new IllegalStateException("Meta query journal event provider I/O failed", failure);
         }
@@ -410,17 +422,14 @@ final class MetaQueryJournalPublisher {
                 if (value == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_CONFLICT) {
                     throw new IdempotencyConflictException();
                 }
-                if (value == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_PENDING_HELD
-                        || value == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_RECEIPT_EXPIRED) {
-                    throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+                if (sessionSql.isEmpty()
+                        && value == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_PENDING_HELD) {
+                    throw pendingAcceptance();
                 }
                 throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
             }
             var unavailable = (QueryJournalAuthorityClient.Unavailable) result;
-            if (unavailable.reason() == SourceAuthorityUnavailable.Reason.CAPACITY) {
-                throw new SqlSessionException(SqlSessionFailureReason.ACTIVE_QUOTA);
-            }
-            throw MetaQueryJournalTransfer.unavailable("read_acceptance", unavailable.reason());
+            throw unavailable("read_acceptance", unavailable.reason(), sessionSql.isEmpty());
         } catch (StatusRuntimeException failure) {
             var code = failure.getStatus().getCode();
             if (code == Status.Code.PERMISSION_DENIED || code == Status.Code.UNAUTHENTICATED) {
@@ -430,11 +439,28 @@ final class MetaQueryJournalPublisher {
             if (code == Status.Code.DATA_LOSS || code == Status.Code.INVALID_ARGUMENT) {
                 throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
             }
-            throw MetaQueryJournalTransfer.unavailable("read_acceptance_transport",
-                    SourceAuthorityUnavailable.Reason.UNAVAILABLE);
+            throw unavailable("read_acceptance_transport",
+                    SourceAuthorityUnavailable.Reason.UNAVAILABLE, sessionSql.isEmpty());
         } catch (IOException failure) {
             throw new IllegalStateException("Meta query journal retained read failed", failure);
         }
+    }
+
+    private static RuntimeException unavailable(String step, SourceAuthorityUnavailable.Reason reason,
+            boolean ordinary) {
+        LOG.warn("event=meta_query_journal_step_unavailable step={} reason={}", step, reason);
+        boolean dependencyFailure = switch (reason) {
+            case UNAVAILABLE, DEADLINE, NO_QUORUM, STALE_ROUTE, CLOCK_REGRESSION, ARCHIVE_UNAVAILABLE -> true;
+            default -> false;
+        };
+        if (ordinary && dependencyFailure) return pendingAcceptance();
+        return new SqlSessionException(reason == SourceAuthorityUnavailable.Reason.CAPACITY
+                ? SqlSessionFailureReason.ACTIVE_QUOTA : SqlSessionFailureReason.UNAVAILABLE);
+    }
+
+    private static QueryRejectedException pendingAcceptance() {
+        // A lost reply can follow a durable mutation. Never report a missing session or imply absence.
+        return new QueryRejectedException("Meta query acceptance could not be confirmed");
     }
 
     private static void requireProcess(Runnable requireLease) {
@@ -551,6 +577,8 @@ final class MetaQueryJournalPublisher {
         try {
             var content = MetaQueryReceiptFrame.forPublication(fields, outcome, binding.maximumEventBytes());
             transfer.publishTerminal(fields, content, deadline, workflow, attempt);
+        } catch (MetaQueryJournalTransfer.StepUnavailable failure) {
+            throw unavailable(failure.getMessage(), failure.reason(), false);
         } catch (IOException failure) {
             throw new IllegalStateException("Meta query journal terminal provider I/O failed", failure);
         }

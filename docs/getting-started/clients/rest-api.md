@@ -321,6 +321,12 @@ distinct terminal event under the same execution grant. Selecting a
 session or changing its revision changes the request identity. An
 ordinary request cannot issue a session assignment.
 
+If MetaServer cannot confirm an ordinary query's journal reservation, or
+the original reservation is still pending when you resubmit the same
+request, the Coordinator returns HTTP 503 with `COORDINATOR-0002`. The
+reservation may already exist. Keep the original `Idempotency-Key` and
+request unchanged. Using a different key could start another execution.
+
 With a PostgreSQL query journal the Coordinator atomically records the principal, journal key digest, canonical request
 fingerprint, lineage, and a deterministic `QUEUED`/`PENDING` acceptance receipt in
 the initial journal row. A normal new acceptance performs one journal INSERT and no

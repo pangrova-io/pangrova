@@ -29,10 +29,6 @@ import org.pangrova.protocol.meta.v1.QueryJournalTransferPhase;
 import org.pangrova.protocol.meta.v1.QueryJournalTransferPurpose;
 import org.pangrova.protocol.meta.v1.RootScopeArchivePolicy;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
-import org.pangrova.query.api.enums.SqlSessionFailureReason;
-import org.pangrova.query.api.exception.SqlSessionException;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -46,7 +42,6 @@ import java.util.function.LongSupplier;
 
 /** Publishes one accepted or terminal binary event through its original immutable provider slot. */
 final class MetaQueryJournalTransfer {
-    private static final Logger LOG = LoggerFactory.getLogger(MetaQueryJournalTransfer.class);
     private static final String CONTENT_TYPE = "application/octet-stream";
 
     private final QueryJournalAuthorityClient coordinator;
@@ -138,7 +133,7 @@ final class MetaQueryJournalTransfer {
         requireLive.run();
         var start = provider.mutate(QueryJournalIntentCodec.start(selector, actor, terminal, startDeadline), workflow);
         if (start instanceof QueryJournalAuthorityClient.Unavailable unavailable) {
-            throw unavailable("start", unavailable.reason());
+            throw new StepUnavailable("start", unavailable.reason());
         }
         if (!(start instanceof QueryJournalAuthorityClient.Entered entered)) {
             throw new IllegalStateException("Meta query journal start did not enter provider I/O");
@@ -189,7 +184,7 @@ final class MetaQueryJournalTransfer {
         var read = provider.readTransfer(reservation.selector(), event.terminal(),
                 QueryJournalTransferPurpose.QUERY_JOURNAL_TRANSFER_LIVE_ORIGINAL_OWNER, deadline, workflow);
         if (read instanceof QueryJournalAuthorityClient.Unavailable unavailable) {
-            throw unavailable("transfer read", unavailable.reason());
+            throw new StepUnavailable("transfer read", unavailable.reason());
         }
         if (!(read instanceof VerifiedTransfer verified)) {
             throw new IllegalStateException("Meta query journal transfer read has no verified value");
@@ -206,7 +201,7 @@ final class MetaQueryJournalTransfer {
     }
 
     private long acknowledge(Selector selector, ProviderActor actor, ObjectTarget target, ObjectRef original,
-            String startSha, boolean terminal, long started) {
+            String startSha, boolean terminal, long started) throws StepUnavailable {
         // A joined PUT has already created an immutable version. Its custody-only ACK is mandatory even
         // after foreground expiry. This separate deadline cannot be used for readback or publication.
         Instant deadline = MetaCallDeadline.absoluteAfter(custodyTimeout);
@@ -215,9 +210,10 @@ final class MetaQueryJournalTransfer {
                 selector, actor, startSha, target, original, terminal, deadline), custody), started);
     }
 
-    private static long committed(String step, QueryJournalAuthorityClient.MutationResult result, long previous) {
+    private static long committed(String step, QueryJournalAuthorityClient.MutationResult result, long previous)
+            throws StepUnavailable {
         if (result instanceof QueryJournalAuthorityClient.Unavailable unavailable) {
-            throw unavailable(step, unavailable.reason());
+            throw new StepUnavailable(step, unavailable.reason());
         }
         if (!(result instanceof QueryJournalAuthorityClient.Committed committed)) {
             throw new IllegalStateException("Meta query journal " + step + " did not commit");
@@ -304,9 +300,19 @@ final class MetaQueryJournalTransfer {
         return Instant.ofEpochSecond(value.getEpochSecond(), value.getNano());
     }
 
-    static SqlSessionException unavailable(String step, SourceAuthorityUnavailable.Reason reason) {
-        LOG.warn("event=meta_query_journal_step_unavailable step={} reason={}", step, reason);
-        return new SqlSessionException(reason == SourceAuthorityUnavailable.Reason.CAPACITY
-                ? SqlSessionFailureReason.ACTIVE_QUOTA : SqlSessionFailureReason.UNAVAILABLE);
+    /** Only the publisher knows whether this failure belongs to an ordinary or a session query. */
+    static final class StepUnavailable extends IOException {
+        @java.io.Serial
+        private static final long serialVersionUID = 1L;
+        private final SourceAuthorityUnavailable.Reason reason;
+
+        StepUnavailable(String step, SourceAuthorityUnavailable.Reason reason) {
+            super(step);
+            this.reason = reason;
+        }
+
+        SourceAuthorityUnavailable.Reason reason() {
+            return reason;
+        }
     }
 }
