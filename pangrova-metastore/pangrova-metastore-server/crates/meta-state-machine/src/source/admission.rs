@@ -518,6 +518,14 @@ pub fn qualify_source_transport(
             }
             SourceAuthorization { expires_at: None }
         }
+        SourceIntent::QualityResult(i) => {
+            let Some(auth) =
+                quality::authorize_result(&mut selected, i, target, now, &policy, provider)?
+            else {
+                no!()
+            };
+            auth
+        }
         SourceIntent::Quality(i) => {
             let Some((auth, _)) = quality::authorize(&mut selected, i, target, now, provider)?
             else {

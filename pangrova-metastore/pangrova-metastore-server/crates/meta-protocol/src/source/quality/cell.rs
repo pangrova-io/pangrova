@@ -19,7 +19,21 @@ const NAME: u8 = 2;
 const RETIRED: u8 = 3;
 const OWNED: u8 = 4;
 const TABLE: u8 = 5;
-const MAX_CELL: usize = 16 * 1024;
+const RESULT: u8 = 6;
+const EXECUTION: u8 = 7;
+pub(super) const MAX_CELL: usize = 16 * 1024;
+pub fn quality_result_key(generation: u64, event: &Hash) -> Result<Vec<u8>, CodecError> {
+    require_hash(event)?;
+    let mut key = prefix(generation, RESULT)?;
+    key.extend(event);
+    Ok(key)
+}
+pub fn quality_execution_key(generation: u64, execution_id: &str) -> Result<Vec<u8>, CodecError> {
+    crate::command::opaque(execution_id.as_bytes())?;
+    let mut key = prefix(generation, EXECUTION)?;
+    framed(&mut key, execution_id.as_bytes())?;
+    Ok(key)
+}
 
 fn prefix(generation: u64, kind: u8) -> Result<Vec<u8>, CodecError> {
     let mut key = generation_prefix(generation)?;
@@ -195,6 +209,11 @@ pub struct QualityTableRevision {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QualityCell {
     Rule(Box<QualityRule>),
+    Result(Box<super::QualityEvent>),
+    Execution {
+        execution_id: String,
+        event_sha256: Hash,
+    },
     Name(QualityName),
     Retired(QualityOwner),
     Table(QualityTableRevision),
@@ -203,6 +222,8 @@ pub enum QualityCell {
 impl QualityCell {
     pub fn key(&self, generation: u64) -> Result<Vec<u8>, CodecError> {
         match self {
+            Self::Result(v) => quality_result_key(generation, &v.request.event_sha256()?),
+            Self::Execution { execution_id, .. } => quality_execution_key(generation, execution_id),
             Self::Rule(v) => quality_rule_key(generation, v.owner.rule_id),
             Self::Name(v) => {
                 if let Some(principal) = &v.principal {
@@ -224,6 +245,20 @@ impl QualityCell {
         positive(revision)?;
         let mut p = Vec::new();
         match self {
+            Self::Result(v) => {
+                p.push(RESULT);
+                v.append(&mut p, revision)?;
+            }
+            Self::Execution {
+                execution_id,
+                event_sha256,
+            } => {
+                p.push(EXECUTION);
+                crate::command::opaque(execution_id.as_bytes())?;
+                framed(&mut p, execution_id.as_bytes())?;
+                require_hash(event_sha256)?;
+                p.extend(event_sha256);
+            }
             Self::Rule(v) => {
                 if revision != v.owner.rule_id {
                     return Err(CodecError::Inconsistent);
@@ -287,6 +322,11 @@ impl QualityCell {
         }
         let mut r = Cursor::new(payload);
         let cell = match r.u8()? {
+            RESULT => Self::Result(Box::new(super::QualityEvent::read(&mut r)?)),
+            EXECUTION => Self::Execution {
+                execution_id: string(&mut r, crate::command::MAX_ID_BYTES)?,
+                event_sha256: hash(&mut r)?,
+            },
             RULE => Self::Rule(Box::new(QualityRule {
                 owner: QualityOwner::read(&mut r)?,
                 principal: string(&mut r, 1536)?,

@@ -135,7 +135,8 @@ pub(crate) async fn resolve_scope(
                 }
                 RootActorRole::AuthenticationIssuer
                 | RootActorRole::CatalogConfigProvider
-                | RootActorRole::SemanticDefinitionProvider => {
+                | RootActorRole::SemanticDefinitionProvider
+                | RootActorRole::QualityResultProvider => {
                     scope_id == directory::SECURITY_SOURCE_PUBLICATION_SCOPE
                 }
                 RootActorRole::Shuffle => scope_id == directory::SHUFFLE_CUSTODY_SCOPE,

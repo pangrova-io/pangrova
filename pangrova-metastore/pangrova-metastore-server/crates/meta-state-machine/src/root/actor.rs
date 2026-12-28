@@ -179,6 +179,7 @@ pub(crate) fn stage(
                 }
                 RootActorRole::AuthenticationIssuer
                 | RootActorRole::CatalogConfigProvider
+                | RootActorRole::QualityResultProvider
                 | RootActorRole::SemanticDefinitionProvider => {
                     directory::SECURITY_SOURCE_PUBLICATION_SCOPE
                 }
@@ -220,6 +221,7 @@ pub(crate) fn stage(
                     | RootActorRole::AuthenticationIssuer
                     | RootActorRole::BackupProvider
                     | RootActorRole::CatalogConfigProvider
+                    | RootActorRole::QualityResultProvider
                     | RootActorRole::SemanticDefinitionProvider
                     | RootActorRole::QueryJournalProvider
                     | RootActorRole::Shuffle

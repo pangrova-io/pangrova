@@ -2722,6 +2722,7 @@ file {
     value { name: "ROOT_ENROLLMENT_ROLE_CATALOG_CONFIG_PROVIDER" number: 7 }
     value { name: "ROOT_ENROLLMENT_ROLE_QUERY_JOURNAL_PROVIDER" number: 8 }
     value { name: "ROOT_ENROLLMENT_ROLE_SEMANTIC_DEFINITION_PROVIDER" number: 9 }
+    value { name: "ROOT_ENROLLMENT_ROLE_QUALITY_RESULT_PROVIDER" number: 10 }
   }
   service {
     name: "RootRecoveryControlService"
@@ -2877,6 +2878,7 @@ file {
     field { name: "managed_iceberg" number: 23 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "managedIceberg" }
     field { name: "semantic" number: 24 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "semantic" }
     field { name: "quality_rule" number: 25 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "qualityRule" }
+    field { name: "quality_result" number: 26 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "qualityResult" }
     oneof_decl { name: "action" }
     reserved_range { start: 5 end: 10 }
   }
@@ -3060,6 +3062,15 @@ file {
     field { name: "committed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "committedAt" }
   }
   message_type {
+    name: "SourceQualityResultOutcome"
+    field { name: "action" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "action" }
+    field { name: "event_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "eventSha256" }
+    field { name: "content_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "contentSha256" }
+    field { name: "start_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "startSha256" proto3_optional: true }
+    field { name: "committed_at" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "committedAt" }
+    oneof_decl { name: "_start_sha256" }
+  }
+  message_type {
     name: "SourceSemanticOutcome"
     field { name: "action" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "action" }
     field { name: "version" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "version" }
@@ -3096,6 +3107,7 @@ file {
     field { name: "managed_iceberg_catalog" number: 26 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergCatalogOutcome" oneof_index: 0 json_name: "managedIcebergCatalog" }
     field { name: "semantic" number: 27 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSemanticOutcome" oneof_index: 0 json_name: "semantic" }
     field { name: "quality_rule" number: 28 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceQualityRuleOutcome" oneof_index: 0 json_name: "qualityRule" }
+    field { name: "quality_result" number: 29 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceQualityResultOutcome" oneof_index: 0 json_name: "qualityResult" }
     oneof_decl { name: "outcome" }
     oneof_decl { name: "_applied_revision" }
     reserved_range { start: 5 end: 10 }
@@ -3112,6 +3124,7 @@ file {
       value { name: "CATALOG_CONFIG" number: 3 }
       value { name: "NATIVE_PROVIDER" number: 4 }
       value { name: "SEMANTIC" number: 5 }
+      value { name: "QUALITY_RESULT" number: 6 }
     }
   }
   message_type {
@@ -3830,6 +3843,7 @@ file {
     value { name: "SOURCE_INTENT_KIND_STORAGE_PROFILE" number: 42 }
     value { name: "SOURCE_INTENT_KIND_SEMANTIC" number: 43 }
     value { name: "SOURCE_INTENT_KIND_QUALITY_RULE" number: 44 }
+    value { name: "SOURCE_INTENT_KIND_QUALITY_RESULT" number: 45 }
   }
   enum_type {
     name: "CatalogConfigTransferReadPurpose"

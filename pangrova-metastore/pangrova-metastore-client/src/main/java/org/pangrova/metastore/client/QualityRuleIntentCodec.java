@@ -83,22 +83,26 @@ final class QualityRuleIntentCodec {
                 .setQualityRule(encoded.envelope()).build();
     }
 
+    static void writeScope(java.io.DataOutputStream out, SourceCatalogIntentCodec.DdlOwner owner,
+            String acceptanceSha256, QualityRuleAuthorityClient.Scope scope) throws IOException {
+        SourceCatalogIntentCodec.writeOwner(out, owner);
+        out.write(digestBytes(acceptanceSha256));
+        text(out, scope.principal(), MAX_PRINCIPAL_BYTES);
+        out.writeLong(scope.authorizationRevision());
+        text(out, scope.tenant(), 256);
+        text(out, scope.catalog(), 256);
+        text(out, scope.catalogIncarnation(), 256);
+        text(out, scope.schema(), 256);
+        text(out, scope.table(), 256);
+        out.writeLong(scope.tableUuid().getMostSignificantBits());
+        out.writeLong(scope.tableUuid().getLeastSignificantBits());
+    }
+
     private static byte[] body(Intent intent) {
         return encode(out -> {
             var action = intent.action();
             out.writeByte(action.tag());
-            SourceCatalogIntentCodec.writeOwner(out, intent.owner());
-            out.write(digestBytes(intent.acceptanceSha256()));
-            var scope = intent.scope();
-            text(out, scope.principal(), MAX_PRINCIPAL_BYTES);
-            out.writeLong(scope.authorizationRevision());
-            text(out, scope.tenant(), 256);
-            text(out, scope.catalog(), 256);
-            text(out, scope.catalogIncarnation(), 256);
-            text(out, scope.schema(), 256);
-            text(out, scope.table(), 256);
-            out.writeLong(scope.tableUuid().getMostSignificantBits());
-            out.writeLong(scope.tableUuid().getLeastSignificantBits());
+            writeScope(out, intent.owner(), intent.acceptanceSha256(), intent.scope());
             text(out, action.name(), MAX_NAME_BYTES);
             if (action instanceof Drop drop) {
                 out.writeLong(drop.ruleId());

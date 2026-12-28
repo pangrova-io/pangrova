@@ -767,7 +767,11 @@ pub(crate) fn stage_source_authority(
         )
         .map_err(err)?;
     if mutation.entered_now {
-        if matches!(cmd.intent, SourceIntent::Semantic(_)) {
+        if matches!(cmd.intent, SourceIntent::QualityResult(_)) {
+            Ok(TypedResponse::QualityResultEntered {
+                receipt: mutation.receipt,
+            })
+        } else if matches!(cmd.intent, SourceIntent::Semantic(_)) {
             Ok(TypedResponse::SemanticEntered {
                 receipt: mutation.receipt,
             })

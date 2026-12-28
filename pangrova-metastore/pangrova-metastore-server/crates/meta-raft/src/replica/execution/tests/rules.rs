@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Real foreground journal, signed issuer and managed Iceberg catalog in one group.
+mod result;
 mod schedule;
+pub(super) const RESULT_CERT: [u8; 32] = [75; 32];
 use super::{ddl::*, *};
 use meta_protocol::{
     journal::acceptance::JournalProviderActor,
@@ -26,6 +28,7 @@ pub(super) fn configure(
     page: &mut SourceBootstrapImportPage,
     named: bool,
 ) {
+    policy.frame_provider.purpose_mask |= RESULT_PURPOSE;
     let mut catalog = page
         .rows
         .iter()
@@ -176,6 +179,7 @@ pub(super) async fn exercise(
     member: MembershipLimits,
     limits: ApplyLimits,
     named: bool,
+    result_provider: Option<u64>,
 ) {
     let (_, AclCell::AuthorizationRevision(authorization_revision)) = AclCell::decode(&value(
         db,
@@ -298,6 +302,20 @@ pub(super) async fn exercise(
         }
     )
     .is_none());
+    let check = Box::pin(result::exercise(
+        sm,
+        f,
+        &Foreground {
+            db,
+            route,
+            issuer: &issuer,
+            journal_actor: journal_actor.clone(),
+        },
+        &scope,
+        rule_id,
+        result_provider.unwrap(),
+    ))
+    .await;
     let discovery = schedule::Discovery {
         db,
         route,
@@ -339,6 +357,7 @@ pub(super) async fn exercise(
     let remove = quality(f, &drop);
     let removed = receipt(submit(sm, f, &remove).await);
     assert_eq!(receipt(submit(sm, f, &remove).await), removed);
+    check.after_drop(db, sm, f).await;
     let empty = observed(f, &scope).unwrap();
     assert_eq!(empty.rule_revision, removed.applied_revision);
     assert!(empty.rows.is_empty());
@@ -360,6 +379,7 @@ pub(super) async fn exercise(
     snapshot(sm, f).await;
     assert!(observed(f, &scope).is_none());
     denied(submit(sm, f, &create).await);
+    check.after_drop(db, sm, f).await;
     let mut current = scope.clone();
     current.target.table_uuid = [18; 16];
     assert_eq!(observed(f, &current).unwrap().rule_revision, 0);

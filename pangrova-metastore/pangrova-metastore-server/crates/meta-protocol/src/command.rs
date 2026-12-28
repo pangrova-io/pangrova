@@ -642,6 +642,9 @@ pub enum TypedResponse {
     CatalogConfigEntered {
         receipt: crate::source::publication::SourceAuthorityReceipt,
     },
+    QualityResultEntered {
+        receipt: crate::source::publication::SourceAuthorityReceipt,
+    },
     SemanticEntered {
         receipt: crate::source::publication::SourceAuthorityReceipt,
     },

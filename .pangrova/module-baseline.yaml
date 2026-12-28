@@ -1654,7 +1654,8 @@ artifacts:
     imports:
       main:
         - pangrova-common
-      test: []
+      test:
+        - pangrova-common
     exportedPackages:
       - org.pangrova.governance.api.audit
       - org.pangrova.governance.api.classification

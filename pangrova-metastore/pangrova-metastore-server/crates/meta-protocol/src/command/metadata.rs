@@ -127,6 +127,7 @@ pub fn source_dispatch_time_mut(command: &mut SourceAuthorityCommand) -> Option<
             | SourceIntent::FileSpace(_)
             | SourceIntent::StorageProfile(_)
             | SourceIntent::Quality(_)
+            | SourceIntent::QualityResult(_)
             | SourceIntent::Semantic(_)
     ) {
         Some(&mut command.observed_at)

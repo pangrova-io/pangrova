@@ -2,8 +2,7 @@
 //! A publication may only point back to a validated version of this exact view.
 use super::{err, AclIdentity, SourceRelativeValue, SourceSnapshotContext};
 use meta_protocol::{
-    object::transfer::require_historical_actor,
-    root::directory::{self, RootActorEnrollment, RootActorProcess, RootActorRole},
+    root::directory::RootActorRole,
     source::{
         policy::{source_scope_policy_key, SourceScopePolicy},
         semantic::{
@@ -12,7 +11,6 @@ use meta_protocol::{
         },
         subject::source_subject_key,
     },
-    storage::PersistedLogId,
 };
 use std::io;
 
@@ -25,36 +23,6 @@ impl SourceSnapshotContext<'_, '_> {
             return Err(err("semantic row type mismatch"));
         };
         Ok((row.revision, value))
-    }
-
-    fn historical_actor(
-        &mut self,
-        role: RootActorRole,
-        certificate: [u8; 32],
-        original: u64,
-        at: PersistedLogId,
-    ) -> io::Result<RootActorEnrollment> {
-        let raw =
-            self.raw(&directory::actor_enrollment_key(self.generation, certificate).map_err(err)?)?;
-        let (rev, enrollment) = RootActorEnrollment::decode(&raw).map_err(err)?;
-        let key = RootActorProcess::for_actor(&enrollment)
-            .map_err(err)?
-            .key(self.generation)
-            .map_err(err)?;
-        let (process_rev, process) = RootActorProcess::decode(&self.raw(&key)?).map_err(err)?;
-        require_historical_actor(
-            at,
-            self.applied_log,
-            original,
-            role,
-            certificate,
-            rev,
-            &enrollment,
-            process_rev,
-            &process,
-        )
-        .map_err(err)?;
-        Ok(enrollment)
     }
 
     fn check_pending_definition(&mut self, slot: &SemanticTransfer) -> io::Result<()> {
@@ -179,6 +147,7 @@ impl SourceSnapshotContext<'_, '_> {
 mod tests {
     use super::*;
     use crate::source::tests::{semantic_version, source_test_db};
+    use meta_protocol::storage::PersistedLogId;
     use meta_protocol::{
         command::InstantValue,
         source::{
@@ -186,7 +155,6 @@ mod tests {
             publication::validate_source_relative_record,
             semantic::{SemanticPublication, SemanticValidation},
         },
-        storage::PersistedLogId,
     };
     use meta_storage::{AtomicBatch, CommitOutcome, Family};
 

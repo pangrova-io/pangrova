@@ -1648,6 +1648,38 @@ pub enum RootActorRole {
     CatalogConfigProvider,
     QueryJournalProvider,
     SemanticDefinitionProvider,
+    QualityResultProvider,
+}
+impl RootActorRole {
+    fn number(&self) -> u8 {
+        match self {
+            RootActorRole::Coordinator => 1,
+            RootActorRole::Worker => 2,
+            RootActorRole::Administrator => 3,
+            RootActorRole::AuthenticationIssuer => 4,
+            RootActorRole::BackupProvider => 5,
+            RootActorRole::Shuffle => 6,
+            RootActorRole::CatalogConfigProvider => 7,
+            RootActorRole::QueryJournalProvider => 8,
+            RootActorRole::SemanticDefinitionProvider => 9,
+            RootActorRole::QualityResultProvider => 10,
+        }
+    }
+    fn read(c: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        Ok(match c.u8()? {
+            1 => RootActorRole::Coordinator,
+            2 => RootActorRole::Worker,
+            3 => RootActorRole::Administrator,
+            4 => RootActorRole::AuthenticationIssuer,
+            5 => RootActorRole::BackupProvider,
+            6 => RootActorRole::Shuffle,
+            7 => RootActorRole::CatalogConfigProvider,
+            8 => RootActorRole::QueryJournalProvider,
+            9 => RootActorRole::SemanticDefinitionProvider,
+            10 => RootActorRole::QualityResultProvider,
+            _ => return Err(CodecError::NonCanonical),
+        })
+    }
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RootActorEnrollment {
@@ -1735,7 +1767,9 @@ impl RootActorEnrollment {
         }
         if matches!(
             self.role,
-            RootActorRole::CatalogConfigProvider | RootActorRole::SemanticDefinitionProvider
+            RootActorRole::CatalogConfigProvider
+                | RootActorRole::QualityResultProvider
+                | RootActorRole::SemanticDefinitionProvider
         ) && self.allowed_scopes.as_slice() != [SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec()]
         {
             return Err(CodecError::Inconsistent);
@@ -1761,17 +1795,7 @@ impl RootActorEnrollment {
         let mut p = Vec::new();
         framed(&mut p, &self.cluster_incarnation)?;
         p.extend(self.certificate_sha256);
-        p.push(match self.role {
-            RootActorRole::Coordinator => 1,
-            RootActorRole::Worker => 2,
-            RootActorRole::Administrator => 3,
-            RootActorRole::AuthenticationIssuer => 4,
-            RootActorRole::BackupProvider => 5,
-            RootActorRole::Shuffle => 6,
-            RootActorRole::CatalogConfigProvider => 7,
-            RootActorRole::QueryJournalProvider => 8,
-            RootActorRole::SemanticDefinitionProvider => 9,
-        });
+        p.push(self.role.number());
         framed(&mut p, self.logical_id.as_bytes())?;
         framed(&mut p, self.process_incarnation.as_bytes())?;
         match &self.worker_admission_domain_id {
@@ -1817,18 +1841,7 @@ impl RootActorEnrollment {
         let mut c = Cursor::new(p);
         let cluster_incarnation = read_id(&mut c)?;
         let certificate_sha256 = c.take(32)?.try_into().map_err(|_| CodecError::Truncated)?;
-        let role = match c.u8()? {
-            1 => RootActorRole::Coordinator,
-            2 => RootActorRole::Worker,
-            3 => RootActorRole::Administrator,
-            4 => RootActorRole::AuthenticationIssuer,
-            5 => RootActorRole::BackupProvider,
-            6 => RootActorRole::Shuffle,
-            7 => RootActorRole::CatalogConfigProvider,
-            8 => RootActorRole::QueryJournalProvider,
-            9 => RootActorRole::SemanticDefinitionProvider,
-            _ => return Err(CodecError::NonCanonical),
-        };
+        let role = RootActorRole::read(&mut c)?;
         let logical_id = read_text(&mut c)?;
         let process_incarnation = read_text(&mut c)?;
         let worker_admission_domain_id = if read_flag(&mut c)? {
@@ -1946,17 +1959,7 @@ impl RootActorEnrollment {
             return RootActorProcess::worker_identity(&self.worker_identity()?);
         }
         let mut p = Vec::new();
-        p.push(match self.role {
-            RootActorRole::Coordinator => 1,
-            RootActorRole::Worker => 2,
-            RootActorRole::Administrator => 3,
-            RootActorRole::AuthenticationIssuer => 4,
-            RootActorRole::BackupProvider => 5,
-            RootActorRole::Shuffle => 6,
-            RootActorRole::CatalogConfigProvider => 7,
-            RootActorRole::QueryJournalProvider => 8,
-            RootActorRole::SemanticDefinitionProvider => 9,
-        });
+        p.push(self.role.number());
         framed(&mut p, self.logical_id.as_bytes())?;
         framed(&mut p, self.process_incarnation.as_bytes())?;
         match &self.worker_admission_domain_id {
@@ -2001,7 +2004,7 @@ impl RootActorProcess {
     fn validate(&self) -> Result<(), CodecError> {
         nonzero(&self.certificate_sha256)?;
         let mut c = Cursor::new(&self.identity);
-        let role = c.u8()?;
+        let role = RootActorRole::read(&mut c)?;
         let logical = read_text(&mut c)?;
         let process = read_text(&mut c)?;
         if logical.chars().count() > 128
@@ -2018,8 +2021,13 @@ impl RootActorProcess {
         };
         c.finish()?;
         match (role, admission) {
-            (2, Some(id)) if canonical_uuid(&id) && canonical_uuid(&process) => Ok(()),
-            (1 | 3..=9, None) => Ok(()),
+            (RootActorRole::Worker, Some(id))
+                if canonical_uuid(&id) && canonical_uuid(&process) =>
+            {
+                Ok(())
+            }
+            (RootActorRole::Worker, _) => Err(CodecError::Inconsistent),
+            (_, None) => Ok(()),
             _ => Err(CodecError::Inconsistent),
         }
     }
@@ -2916,6 +2924,10 @@ mod scoped_role_process_tests {
             ),
             (
                 RootActorRole::SemanticDefinitionProvider,
+                SECURITY_SOURCE_PUBLICATION_SCOPE,
+            ),
+            (
+                RootActorRole::QualityResultProvider,
                 SECURITY_SOURCE_PUBLICATION_SCOPE,
             ),
             (RootActorRole::QueryJournalProvider, EXECUTION_OWNER_SCOPE),

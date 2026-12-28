@@ -175,6 +175,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_STORAGE_PROFILE = 42;
   SOURCE_INTENT_KIND_SEMANTIC = 43;
   SOURCE_INTENT_KIND_QUALITY_RULE = 44;
+  SOURCE_INTENT_KIND_QUALITY_RESULT = 45;
 }
 
 message SourceAuthorityMutationRequest {
@@ -200,6 +201,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope managed_iceberg = 23;
     IntentEnvelope semantic = 24;
     IntentEnvelope quality_rule = 25;
+    IntentEnvelope quality_result = 26;
   }
 }
 
@@ -362,6 +364,15 @@ message SourceQualityRuleOutcome {
   AnchorInstant committed_at = 3;
 }
 
+// Only a new START grants an upload. Replayed receipts never authorize a PUT.
+message SourceQualityResultOutcome {
+  uint32 action = 1; // Reserve, Start, Ack, Verify, Commit (1 through 5).
+  bytes event_sha256 = 2;
+  bytes content_sha256 = 3;
+  optional bytes start_sha256 = 4;
+  AnchorInstant committed_at = 5;
+}
+
 message SourceSemanticOutcome {
   uint32 action = 1; // Reserve, Start, Ack, Verify, Commit, Publish (1 through 6).
   uint64 version = 2;
@@ -398,6 +409,7 @@ message SourceAuthorityMutationReceipt {
     ManagedIcebergCatalogOutcome managed_iceberg_catalog = 26;
     SourceSemanticOutcome semantic = 27;
     SourceQualityRuleOutcome quality_rule = 28;
+    SourceQualityResultOutcome quality_result = 29;
   }
 }
 
@@ -409,6 +421,7 @@ message SourceAuthorityEntered {
     CATALOG_CONFIG = 3;
     NATIVE_PROVIDER = 4;
     SEMANTIC = 5;
+    QUALITY_RESULT = 6;
   }
   Kind kind = 1;
   SourceAuthorityMutationReceipt receipt = 2;

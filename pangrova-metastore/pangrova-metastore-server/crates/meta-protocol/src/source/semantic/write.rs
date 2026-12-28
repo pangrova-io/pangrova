@@ -139,39 +139,9 @@ impl SemanticDraft {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SemanticProof {
-    pub start_sha256: Hash,
-    pub revision: ImmutableObjectRef,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SemanticAction {
-    Reserve,
-    Start,
-    Ack(SemanticProof),
-    Verify(SemanticProof),
-    Commit(SemanticProof),
-}
-
-impl SemanticAction {
-    pub fn number(&self) -> u8 {
-        match self {
-            Self::Reserve => 1,
-            Self::Start => 2,
-            Self::Ack(_) => 3,
-            Self::Verify(_) => 4,
-            Self::Commit(_) => 5,
-        }
-    }
-    pub fn proof(&self) -> Option<&SemanticProof> {
-        match self {
-            Self::Ack(p) | Self::Verify(p) | Self::Commit(p) => Some(p),
-            _ => None,
-        }
-    }
-}
-
+pub use crate::object::transfer::{
+    OriginalAction as SemanticAction, OriginalProof as SemanticProof,
+};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SemanticMutation {
     Create {

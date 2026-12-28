@@ -479,13 +479,13 @@ fn roster_requires_explicit_purpose_and_selected_tenant_scope() {
         size_bytes: 123,
         content_sha256: [3; 32],
     };
-    for mask in [15, 31, 47, 63, 79, 127] {
+    for mask in [15, 31, 47, 63, 64, 79, 95, 111, 127, 191, 255] {
         policy.purpose_mask = mask;
         assert_eq!(
             policy
                 .require_task_roster("tenant", "execution", &roster)
                 .is_ok(),
-            matches!(mask, 47 | 63)
+            matches!(mask, 47 | 63 | 111 | 127)
         );
     }
     policy.purpose_mask = 63;

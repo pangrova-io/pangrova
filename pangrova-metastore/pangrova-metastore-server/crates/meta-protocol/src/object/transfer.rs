@@ -1,9 +1,44 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Shared chronology of actual durable transfer phases, not an authorization.
 use crate::{
+    index::Hash,
+    object::ImmutableObjectRef,
     root::directory::{RootActorEnrollment, RootActorProcess, RootActorRole},
     storage::{CodecError, Cursor, PersistedLogId},
 };
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OriginalProof {
+    pub start_sha256: Hash,
+    pub revision: ImmutableObjectRef,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OriginalAction {
+    Reserve,
+    Start,
+    Ack(OriginalProof),
+    Verify(OriginalProof),
+    Commit(OriginalProof),
+}
+
+impl OriginalAction {
+    pub fn number(&self) -> u8 {
+        match self {
+            Self::Reserve => 1,
+            Self::Start => 2,
+            Self::Ack(_) => 3,
+            Self::Verify(_) => 4,
+            Self::Commit(_) => 5,
+        }
+    }
+    pub fn proof(&self) -> Option<&OriginalProof> {
+        match self {
+            Self::Ack(p) | Self::Verify(p) | Self::Commit(p) => Some(p),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OriginalTransferPhase {

@@ -210,6 +210,13 @@ public final class MetaClient implements AutoCloseable {
                 java.util.HexFormat.of().formatHex(selected.localLeafSha256().toByteArray()));
     }
 
+    /** Quality result authority bound to this Coordinator's source channel. */
+    QualityResultAuthorityClient qualityResultAuthority(MetaRoute route) {
+        requireRoute(route);
+        return new QualityResultAuthorityClient(selected.channel(), route,
+                java.util.HexFormat.of().formatHex(selected.localLeafSha256().toByteArray()));
+    }
+
     /** Single-submission Semantic View mutations through this authenticated channel. */
     SemanticDefinitionAuthorityClient semanticDefinitionAuthority(MetaRoute route) {
         requireRoute(route);

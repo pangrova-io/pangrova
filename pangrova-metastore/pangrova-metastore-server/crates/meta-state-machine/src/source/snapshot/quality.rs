@@ -63,6 +63,17 @@ impl SourceSnapshotContext<'_, '_> {
     pub(super) fn check_quality(&mut self, revision: u64, cell: &QualityCell) -> io::Result<()> {
         let g = self.generation;
         match cell {
+            QualityCell::Result(event) => self.check_event(revision, event)?,
+            QualityCell::Execution { event_sha256, .. } => {
+                let (at, QualityCell::Result(event)) =
+                    self.quality_row(quality_result_key(g, event_sha256).map_err(err)?)?
+                else {
+                    return Err(err("missing quality result primary"));
+                };
+                if at != revision || event.index() != *cell {
+                    return Err(err("quality execution index mismatch"));
+                }
+            }
             QualityCell::Rule(rule) => {
                 self.quality_owner(revision, &rule.owner)?;
                 if rule.created_at > self.clock
@@ -117,6 +128,136 @@ impl SourceSnapshotContext<'_, '_> {
                     return Err(err("quality cursor references a different table"));
                 }
             }
+        }
+        Ok(())
+    }
+}
+
+impl SourceSnapshotContext<'_, '_> {
+    fn check_event(&mut self, revision: u64, event: &QualityEvent) -> io::Result<()> {
+        use meta_protocol::source::{
+            policy::{source_scope_policy_key, SourceScopePolicy},
+            subject::source_subject_key,
+        };
+        event.require_at(self.applied_log).map_err(err)?;
+        let g = self.generation;
+        let index = event.index();
+        if self.quality_row(index.key(g).map_err(err)?)? != (revision, index)
+            || event.committed.is_some_and(|(_, t)| t > self.clock)
+        {
+            return Err(err("quality event index or clock mismatch"));
+        }
+        let request = &event.request;
+        let owner = &request.owner;
+        let draft = &event.draft;
+        let (at, policy) =
+            SourceScopePolicy::decode(&self.raw(&source_scope_policy_key(g).map_err(err)?)?)
+                .map_err(err)?;
+        draft
+            .require_policy(request, &policy.frame_provider)
+            .map_err(err)?;
+        let key = source_subject_key(g, owner.execution_id.as_bytes()).map_err(err)?;
+        let row = self
+            .optional_record(key)?
+            .ok_or_else(|| err("missing attested result subject"))?;
+        let SourceRelativeValue::Subject(subject) = row.value else {
+            return Err(err("unexpected result subject"));
+        };
+        if at >= event.reserved_at.index
+            || row.revision >= event.reserved_at.index
+            || subject.principal != request.principal
+            || subject.tenant != request.target.tenant
+            || subject.statement_sha256
+                != event
+                    .intent(QualityResultAction::Reserve)
+                    .statement_sha256()
+                    .map_err(err)?
+        {
+            return Err(err("quality result does not match its original statement"));
+        }
+        // A late ACK records custody only, even after the coordinator or rule retired.
+        let effect = event
+            .committed
+            .map(|(cut, _)| cut)
+            .or(event.cuts.verified_cut())
+            .or(event.cuts.start_cut())
+            .unwrap_or(event.reserved_at);
+        let coordinator = self.historical_actor(
+            RootActorRole::Coordinator,
+            owner.coordinator_certificate_sha256,
+            owner.coordinator_enrollment_revision,
+            effect,
+        )?;
+        if coordinator.logical_id != owner.owner_id
+            || coordinator.process_incarnation != owner.owner_incarnation
+        {
+            return Err(err("quality result coordinator mismatch"));
+        }
+        self.historical_actor(
+            RootActorRole::QualityResultProvider,
+            draft.provider_certificate_sha256,
+            draft.provider_enrollment_revision,
+            event.current(),
+        )?;
+        match self
+            .optional_record(quality_rule_key(g, request.rule_id).map_err(err)?)?
+            .map(|r| r.value)
+        {
+            Some(SourceRelativeValue::Quality(QualityCell::Rule(rule)))
+                if rule.owner.matches(&request.target) && rule.principal == request.principal => {}
+            None => {
+                let (dropped, QualityCell::Retired(original)) =
+                    self.quality_row(quality_retired_key(g, request.rule_id).map_err(err)?)?
+                else {
+                    return Err(err("missing retained quality result owner"));
+                };
+                if dropped <= effect.index || !original.matches(&request.target) {
+                    return Err(err("quality result belongs to another rule generation"));
+                }
+            }
+            _ => return Err(err("quality result ownership mismatch")),
+        }
+        self.check_result_acceptance(event, effect)
+    }
+
+    fn check_result_acceptance(
+        &mut self,
+        event: &QualityEvent,
+        effect: PersistedLogId,
+    ) -> io::Result<()> {
+        use meta_protocol::journal::{
+            acceptance::{query_acceptance_key, QueryJournalRecord},
+            provider::MAX_JOURNAL_EVENT_BYTES,
+        };
+        let request = &event.request;
+        let key =
+            query_acceptance_key(self.generation, &request.owner.execution_id).map_err(err)?;
+        let (revision, record) =
+            QueryJournalRecord::decode(&self.raw(&key)?, MAX_JOURNAL_EVENT_BYTES).map_err(err)?;
+        record.require_at(self.applied_log).map_err(err)?;
+        let QueryJournalRecord::Accepted {
+            value,
+            accepted_transfer,
+            terminal_proof,
+            terminal_transfer,
+        } = record
+        else {
+            return Err(err("quality result missing accepted query"));
+        };
+        if revision > self.applied
+            || value.original_owner != request.owner
+            || value.subject.principal != request.principal
+            || value.subject.tenant != request.target.tenant
+            || value.accepted.acceptance_sha256 != request.acceptance_sha256
+            || value.assignment_statement_sha256.is_some()
+            || accepted_transfer.committed_at.index >= event.reserved_at.index
+            || !accepted_transfer
+                .committed_at
+                .at_or_before(event.reserved_at)
+            || terminal_proof.is_some_and(|p| p.reserved_at.index <= effect.index)
+            || terminal_transfer.is_some_and(|t| t.transfer.reserved_at.index <= effect.index)
+        {
+            return Err(err("quality result is outside original accepted execution"));
         }
         Ok(())
     }

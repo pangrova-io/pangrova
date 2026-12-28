@@ -6,10 +6,11 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.SemanticDefinitionAuthorityClient;
-import org.pangrova.metastore.client.SemanticDefinitionAuthorityClient.Action;
-import org.pangrova.metastore.client.SemanticDefinitionAuthorityClient.Committed;
+import org.pangrova.metastore.client.SourceObjectTransfer;
+import org.pangrova.metastore.client.SourceObjectTransfer.Action;
+import org.pangrova.metastore.client.SourceObjectTransfer.Committed;
 import org.pangrova.metastore.client.SemanticDefinitionAuthorityClient.Intent;
-import org.pangrova.metastore.client.SemanticDefinitionAuthorityClient.Unavailable;
+import org.pangrova.metastore.client.SourceObjectTransfer.Unavailable;
 import org.pangrova.metastore.client.SemanticViewAuthorityClient;
 import org.pangrova.metastore.client.SemanticViewAuthorityClient.Scope;
 import org.pangrova.metastore.client.SemanticViewAuthorityClient.Source;
@@ -86,12 +87,12 @@ final class MetaSemanticMutation {
         var prepared = storage.prepare(scope.tenant(), context.queryId(), version);
         var intent = attest(version, sources,
                 new SemanticDefinitionAuthorityClient.Create(prepared.target(), ifNotExists, actor));
-        var reservation = commit(coordinator, intent, new SemanticDefinitionAuthorityClient.Reserve());
+        var reservation = commit(coordinator, intent, new SourceObjectTransfer.Reserve());
         if (reservation.getExisting()) return reservation;
         requireCurrent();
-        var started = provider.mutate(intent, new SemanticDefinitionAuthorityClient.Start(), deadline, workflow);
+        var started = provider.mutate(intent, new SourceObjectTransfer.Start(), deadline, workflow);
         if (started instanceof Unavailable unavailable) throw rejected(unavailable.reason());
-        if (!(started instanceof SemanticDefinitionAuthorityClient.Entered entered)) {
+        if (!(started instanceof SourceObjectTransfer.Entered entered)) {
             throw new IOException("Semantic definition transfer requires a new START");
         }
         String proof = entered.claimStart(intent, deadline, workflow);
@@ -99,15 +100,15 @@ final class MetaSemanticMutation {
         var original = storage.submit(prepared, workflow);
         // The provider owns the original ACK even if foreground authorization expired during the upload.
         var custody = MetaCallDeadline.absoluteAfter(ACK_TIMEOUT);
-        var ack = submitOnce(provider, intent, new SemanticDefinitionAuthorityClient.Ack(proof, original),
+        var ack = submitOnce(provider, intent, new SourceObjectTransfer.Ack(proof, original),
                 custody, MetaCallDeadline.start(custody, ACK_TIMEOUT));
         requireCommitted(ack);
         requireCurrent();
         var verified = storage.read(scope.tenant(), original, version.definitionSha256(),
                 workflow, this::requireCurrent);
         if (!verified.equals(version.definitionJson())) throw new IOException("Original definition differs");
-        commit(provider, intent, new SemanticDefinitionAuthorityClient.Verify(proof, original));
-        return commit(coordinator, intent, new SemanticDefinitionAuthorityClient.Commit(proof, original));
+        commit(provider, intent, new SourceObjectTransfer.Verify(proof, original));
+        return commit(coordinator, intent, new SourceObjectTransfer.Commit(proof, original));
     }
 
     Optional<SemanticViewPublication> publish(SemanticViewVersion target, OptionalLong expectedEpoch,
@@ -136,7 +137,7 @@ final class MetaSemanticMutation {
     }
 
     /** Resolve only the original request after an uncertain reply. No retransmission or new START. */
-    private static SemanticDefinitionAuthorityClient.MutationResult submitOnce(
+    private static SourceObjectTransfer.MutationResult submitOnce(
             SemanticDefinitionAuthorityClient client, Intent intent, Action action,
             Instant deadline, MetaCallDeadline workflow) {
         try {
@@ -153,7 +154,7 @@ final class MetaSemanticMutation {
         throw rejected(Reason.UNAVAILABLE);
     }
 
-    private static SourceSemanticOutcome requireCommitted(SemanticDefinitionAuthorityClient.MutationResult result) {
+    private static SourceSemanticOutcome requireCommitted(SourceObjectTransfer.MutationResult result) {
         if (result instanceof Committed committed) return committed.receipt().getSemantic();
         if (result instanceof Unavailable error) throw rejected(error.reason());
         throw new IllegalStateException("Unexpected Semantic View transfer result");

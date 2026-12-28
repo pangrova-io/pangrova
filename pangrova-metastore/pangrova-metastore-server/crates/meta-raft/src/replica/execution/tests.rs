@@ -2635,6 +2635,21 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         "original-test-journal-provider",
     )
     .await;
+    let result_provider = if matches!(scenario, JournalScenario::Rules(false)) {
+        Some(
+            enroll_fixture_role(
+                &sm,
+                &mut f,
+                &source,
+                RootActorRole::QualityResultProvider,
+                rules::RESULT_CERT,
+                "quality-result-provider",
+            )
+            .await,
+        )
+    } else {
+        None
+    };
     let semantic_provider = if matches!(scenario, JournalScenario::Semantic) {
         Some(
             enroll_fixture_role(
@@ -3211,6 +3226,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             member,
             apply_limits,
             named,
+            result_provider,
         ))
         .await;
         return;

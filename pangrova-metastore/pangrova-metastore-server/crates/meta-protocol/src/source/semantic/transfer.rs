@@ -13,15 +13,6 @@ pub struct SemanticTransfer {
     pub phase: FrameTransferPhase,
 }
 
-fn chronology(phase: &FrameTransferPhase) -> OriginalTransferPhase {
-    match phase {
-        FrameTransferPhase::Reserved => OriginalTransferPhase::Reserved,
-        FrameTransferPhase::Started { .. } => OriginalTransferPhase::Started,
-        FrameTransferPhase::Acknowledged { .. } => OriginalTransferPhase::Acknowledged,
-        FrameTransferPhase::Verified { .. } => OriginalTransferPhase::Verified,
-    }
-}
-
 impl SemanticTransfer {
     pub fn reserve(
         request: &SemanticRequest,
@@ -66,26 +57,14 @@ impl SemanticTransfer {
         operation_sha256: Hash,
         applied: PersistedLogId,
     ) -> Result<(), CodecError> {
-        let (phase, cuts) = match action {
-            SemanticAction::Start => (
-                self.phase.start(operation_sha256)?,
-                self.cuts.started(applied)?,
-            ),
-            SemanticAction::Ack(proof) => {
-                self.draft
-                    .target
-                    .require_matches(&proof.revision, MAX_DEFINITION_BYTES)?;
-                (
-                    self.phase.ack(proof.start_sha256, proof.revision.clone())?,
-                    self.cuts.acknowledged(applied)?,
-                )
-            }
-            SemanticAction::Verify(proof) => (
-                self.phase.verify(proof.start_sha256, &proof.revision)?,
-                self.cuts.verified(applied)?,
-            ),
-            _ => return Err(CodecError::Inconsistent),
-        };
+        let (phase, cuts) = self.phase.advance_original(
+            self.cuts,
+            action,
+            operation_sha256,
+            applied,
+            &self.draft.target,
+            MAX_DEFINITION_BYTES,
+        )?;
         cuts.require_reservation(self.reserved_at, applied)?;
         self.phase = phase;
         self.cuts = cuts;
@@ -131,7 +110,7 @@ impl SemanticTransfer {
         self.phase
             .append(p, &self.draft.target, MAX_DEFINITION_BYTES)?;
         self.reserved_at.append_payload(p);
-        self.cuts.append(chronology(&self.phase), p)?;
+        self.cuts.append(self.phase.chronology(), p)?;
         let current = self
             .cuts
             .verified_cut()
@@ -148,7 +127,7 @@ impl SemanticTransfer {
         let draft = SemanticDraft::read(r)?;
         let phase = FrameTransferPhase::read(r, MAX_DEFINITION_BYTES)?;
         let reserved_at = PersistedLogId::read_payload(r)?;
-        let cuts = OriginalTransferCuts::read(chronology(&phase), r)?;
+        let cuts = OriginalTransferCuts::read(phase.chronology(), r)?;
         Ok(Self {
             request,
             draft,

@@ -11,6 +11,7 @@ use meta_protocol::{
         ManagedFormat, ManagedFormatHead, ManagedFormatIdentity, ManagedFormatJournalPhase,
         NativeNameIndex, PaimonReferenceRevision,
     },
+    object::transfer::require_historical_actor,
     root::directory::{
         self, RootActorEnrollment, RootActorProcess, RootActorRole,
         SECURITY_SOURCE_PUBLICATION_SCOPE,
@@ -22,6 +23,7 @@ use meta_protocol::{
         SourceRelativeValue, WriteState,
     },
     source::session::{self as sql, SqlSessionCell},
+    storage::PersistedLogId,
 };
 use meta_storage::{Family, ReadView};
 use std::{
@@ -112,6 +114,36 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
         self.projected = rows;
         self
     }
+    fn historical_actor(
+        &mut self,
+        role: RootActorRole,
+        certificate: [u8; 32],
+        original: u64,
+        at: PersistedLogId,
+    ) -> io::Result<RootActorEnrollment> {
+        let raw =
+            self.raw(&directory::actor_enrollment_key(self.generation, certificate).map_err(err)?)?;
+        let (rev, enrollment) = RootActorEnrollment::decode(&raw).map_err(err)?;
+        let key = RootActorProcess::for_actor(&enrollment)
+            .map_err(err)?
+            .key(self.generation)
+            .map_err(err)?;
+        let (process_rev, process) = RootActorProcess::decode(&self.raw(&key)?).map_err(err)?;
+        require_historical_actor(
+            at,
+            self.applied_log,
+            original,
+            role,
+            certificate,
+            rev,
+            &enrollment,
+            process_rev,
+            &process,
+        )
+        .map_err(err)?;
+        Ok(enrollment)
+    }
+
     fn optional_raw(&mut self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
         self.remaining_records = self
             .remaining_records

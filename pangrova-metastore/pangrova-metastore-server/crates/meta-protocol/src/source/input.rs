@@ -2,9 +2,11 @@
 //! only the exact immutable request reference after verified original IO.
 use crate::{
     index::Hash,
+    object::transfer::{OriginalAction, OriginalTransferCuts, OriginalTransferPhase},
     object::ImmutableObjectRef,
     source::prepare::OriginalPublicationAllocation,
     source::stage::{OriginalStageIssue, StageWorker},
+    storage::PersistedLogId,
     storage::{CodecError, Cursor},
 };
 use sha2::{Digest, Sha256};
@@ -413,7 +415,11 @@ impl FrameProviderPolicy {
     /// Only explicit source policy can opt into task-window originals.
     pub const TASK_WINDOW_PURPOSE: u8 = 32;
     pub(crate) fn allowed_purposes(mask: u8) -> bool {
-        mask & !(15 | super::semantic::DEFINITION_PURPOSE | Self::TASK_WINDOW_PURPOSE) == 0
+        mask & !(15
+            | super::semantic::DEFINITION_PURPOSE
+            | Self::TASK_WINDOW_PURPOSE
+            | super::quality::RESULT_PURPOSE)
+            == 0
     }
     pub fn require_task_roster(
         &self,
@@ -521,6 +527,42 @@ pub enum FrameTransferPhase {
     },
 }
 impl FrameTransferPhase {
+    pub(crate) fn chronology(&self) -> OriginalTransferPhase {
+        match self {
+            FrameTransferPhase::Reserved => OriginalTransferPhase::Reserved,
+            FrameTransferPhase::Started { .. } => OriginalTransferPhase::Started,
+            FrameTransferPhase::Acknowledged { .. } => OriginalTransferPhase::Acknowledged,
+            FrameTransferPhase::Verified { .. } => OriginalTransferPhase::Verified,
+        }
+    }
+
+    pub(crate) fn advance_original(
+        &self,
+        cuts: OriginalTransferCuts,
+        action: &OriginalAction,
+        operation_sha256: Hash,
+        applied: PersistedLogId,
+        target: &crate::object::ImmutableObjectTarget,
+        maximum: u64,
+    ) -> Result<(Self, OriginalTransferCuts), CodecError> {
+        let (phase, cuts) = match action {
+            OriginalAction::Start => (self.start(operation_sha256)?, cuts.started(applied)?),
+            OriginalAction::Ack(proof) => {
+                target.require_matches(&proof.revision, maximum)?;
+                (
+                    self.ack(proof.start_sha256, proof.revision.clone())?,
+                    cuts.acknowledged(applied)?,
+                )
+            }
+            OriginalAction::Verify(proof) => (
+                self.verify(proof.start_sha256, &proof.revision)?,
+                cuts.verified(applied)?,
+            ),
+            _ => return Err(CodecError::Inconsistent),
+        };
+        Ok((phase, cuts))
+    }
+
     pub(crate) fn append(
         &self,
         p: &mut Vec<u8>,

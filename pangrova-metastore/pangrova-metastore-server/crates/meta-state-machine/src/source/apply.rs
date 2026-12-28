@@ -9,6 +9,7 @@ mod catalog_mutation;
 mod file_registry;
 mod managed;
 mod quality;
+mod quality_result;
 mod semantic;
 mod session;
 mod task;
@@ -128,6 +129,7 @@ impl Transition<'_> {
             SourceIntent::AttestSubject(subject) => self.attest_subject(selected, subject),
             SourceIntent::SqlSession(i) => self.sql_session(selected, i),
             SourceIntent::FreezeQuery(i) => self.freeze_query(selected, i),
+            SourceIntent::QualityResult(i) => self.quality_result(selected, i),
             SourceIntent::Quality(i) => self.quality_mutation(selected, i),
             SourceIntent::Semantic(i) => self.semantic_mutation(selected, i),
             SourceIntent::ManagedIcebergCatalog(i) => self.managed_iceberg_catalog(selected, i),

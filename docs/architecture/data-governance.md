@@ -54,6 +54,26 @@ does not grant execution rights. A scheduled query must still present its
 original term at admission and journal commit. A successor cannot use a
 previous holder's pending admission to launch a second query.
 
+### Manual measurement records on Meta
+
+A manual measurement identifies one rule in one accepted execution for
+one tenant. The immutable payload includes the exact rule definition,
+table UUID, execution identity, source revisions, counts and diagnostic
+result. A change of source revision or payload under the same logical
+event conflicts with the first reservation. The payload is limited to
+1 MiB. Meta stores the commitment and the exact version reference.
+
+The Coordinator reserves the event. Only a newly committed START allows
+the separately enrolled quality result provider to upload it once.
+The provider acknowledges the returned version and verifies its contents
+before the Coordinator can commit. A replayed START or a lookup cannot
+authorize another upload. A provider can acknowledge an outstanding
+version after authority changes, but that acknowledgment alone cannot
+publish a result. Recovery verifies the event and execution index together.
+
+This storage protocol does not enable manual or scheduled evaluation on
+the dedicated QUERY endpoint.
+
 ### Governance service with a controlled table registry
 
 Production rule reads and saves use a stable controlled-table UUID. Catalog, schema

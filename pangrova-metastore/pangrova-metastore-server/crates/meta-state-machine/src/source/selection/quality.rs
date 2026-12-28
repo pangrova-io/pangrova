@@ -14,8 +14,12 @@ impl TableCell for QualityCell {
     fn value_at(&self, revision: u64) -> Result<Vec<u8>, CodecError> {
         self.encode(revision)
     }
-    fn decode_at(raw: &[u8], _: PersistedLogId) -> io::Result<(u64, Self)> {
-        Self::decode(raw).map_err(err)
+    fn decode_at(raw: &[u8], applied: PersistedLogId) -> io::Result<(u64, Self)> {
+        let (revision, cell) = Self::decode(raw).map_err(err)?;
+        if let QualityCell::Result(event) = &cell {
+            event.require_at(applied).map_err(err)?;
+        }
+        Ok((revision, cell))
     }
 }
 
@@ -63,5 +67,33 @@ impl Selected<'_, '_> {
             return Err(err("retired quality rule still active"));
         }
         Ok((!self.exhausted).then_some(rule))
+    }
+}
+
+impl LogicalRow for QualityEvent {
+    type Cell = QualityCell;
+    fn records(&self) -> Vec<Self::Cell> {
+        vec![QualityCell::Result(Box::new(self.clone())), self.index()]
+    }
+}
+
+impl Selected<'_, '_> {
+    pub(in crate::source) fn quality_event(
+        &mut self,
+        request: &QualityResultRequest,
+    ) -> io::Result<Option<Box<QualityEvent>>> {
+        let key = quality_result_key(self.generation, &request.event_sha256().map_err(err)?)
+            .map_err(err)?;
+        let Some((revision, QualityCell::Result(event))) = self.table_cell(key)? else {
+            return Ok(None);
+        };
+        let index = event.index();
+        if self.table_cell(index.key(self.generation).map_err(err)?)? != Some((revision, index)) {
+            if self.exhausted {
+                return Ok(None);
+            }
+            return Err(err("quality event lost its execution index"));
+        }
+        Ok(Some(event))
     }
 }

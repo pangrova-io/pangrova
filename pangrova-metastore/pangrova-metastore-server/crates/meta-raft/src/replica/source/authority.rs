@@ -802,7 +802,8 @@ pub(in crate::replica) fn select_source_grant_actor(
         | RootActorRole::Worker
         | RootActorRole::AuthenticationIssuer
         | RootActorRole::CatalogConfigProvider
-        | RootActorRole::SemanticDefinitionProvider => {
+        | RootActorRole::SemanticDefinitionProvider
+        | RootActorRole::QualityResultProvider => {
             let (_, _, transport) = match select_actor(
                 inner,
                 view,
@@ -1128,6 +1129,7 @@ pub(crate) async fn read_current_source_actor(
         RootActorRole::AuthenticationIssuer
             | RootActorRole::CatalogConfigProvider
             | RootActorRole::SemanticDefinitionProvider
+            | RootActorRole::QualityResultProvider
     ) {
         return Err(ReadFailure::PermissionDenied);
     }
@@ -1833,6 +1835,7 @@ mod route_tests {
             (AuthenticationIssuer, &source, &source),
             (CatalogConfigProvider, &source, &source),
             (SemanticDefinitionProvider, &source, &source),
+            (QualityResultProvider, &source, &source),
             (QueryJournalProvider, &execution, &execution),
         ] {
             let selected = actor_registry(&role, &root, target, |_| panic!("duplicate route read"));
