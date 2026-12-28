@@ -3115,6 +3115,95 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     @Test
+    void semanticAclRejoinsOnlyTheSelectedRenewalWithoutChangingTheCut() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            var reader = catalogReader(fixture);
+            var user = new UserIdentity("alice", java.util.Set.of(), Map.of("tenant_id", "tenant-a"), Instant.EPOCH);
+            var executor = ManagedExecutorFactory.newSingleThreadExecutor("semantic-acl-renewal");
+            var release = new CountDownLatch(1);
+            try {
+                var observed = reader.semanticAccess(user, "tenant-a");
+                long revision = observed.revision();
+                holdNextRenewal(fixture, release);
+                var pending = executor.submit(() -> reader.semanticAccess(user, "tenant-a").revision());
+                assertThatThrownBy(() -> pending.get(75, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+                assertThat(fixture.sourceAuthority.aclReads).hasValue(1);
+                release.countDown();
+                assertThat(pending.get(2, TimeUnit.SECONDS)).isEqualTo(revision);
+                assertThat(observed.revision()).isEqualTo(revision);
+                assertThat(fixture.sourceAuthority.aclReads).hasValue(2);
+            } finally {
+                release.countDown();
+                executor.shutdownNow();
+                assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
+    @Test
+    void semanticAclDoesNotRefetchAnObservationDuringRenewal() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            var reader = catalogReader(fixture);
+            var reply = new java.util.concurrent.CompletableFuture<Runnable>();
+            fixture.sourceAuthority.deliverAcl = reply::complete;
+            var executor = ManagedExecutorFactory.newSingleThreadExecutor("meta-acl-after-read");
+            var release = new CountDownLatch(1);
+            try {
+                var pending = executor.submit(() -> reader.read("tenant-a", "alice"));
+                var deliver = reply.get(2, TimeUnit.SECONDS);
+                holdNextRenewal(fixture, release);
+                deliver.run();
+                assertThatThrownBy(() -> pending.get(75, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+                release.countDown();
+                pending.get(2, TimeUnit.SECONDS).requireLive();
+                assertThat(fixture.sourceAuthority.aclReads).hasValue(1);
+            } finally {
+                release.countDown();
+                executor.shutdownNow();
+                assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
+    @Test
+    void executionAuthorityRetainsTheOriginalFenceAndBudgetAcrossRenewal() throws Exception {
+        try (var fixture = new Fixture()) {
+            var runtime = fixture.runtime;
+            runtime.start(18080);
+            var executor = ManagedExecutorFactory.newSingleThreadExecutor("execution-renewal");
+            var release = new CountDownLatch(1);
+            try {
+                var first = runtime.executionAnchorAuthority(8, executionBudget());
+                holdNextRenewal(fixture, release);
+                var shortBudget = Duration.ofMillis(75);
+                var limited = MetaCallDeadline.start(MetaCallDeadline.absoluteAfter(shortBudget), shortBudget);
+                assertThatThrownBy(() -> runtime.executionAnchorAuthority(8, limited))
+                        .isInstanceOf(IllegalStateException.class);
+                var original = executionBudget();
+                var pending = executor.submit(() -> runtime.executionAnchorAuthority(8, original));
+                assertThatThrownBy(() -> pending.get(75, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+                release.countDown();
+                var confirmed = pending.get(2, TimeUnit.SECONDS);
+                assertThat(confirmed.fence()).isEqualTo(first.fence());
+                assertThat(confirmed.client()).isSameAs(first.client());
+                confirmed.requireReady().accept(original);
+                assertThatThrownBy(() -> runtime.executionAnchorAuthority(8, limited))
+                        .isInstanceOfSatisfying(io.grpc.StatusRuntimeException.class, failure ->
+                                assertThat(failure.getStatus().getCode()).isEqualTo(io.grpc.Status.Code.DEADLINE_EXCEEDED));
+                runtime.beginDrain();
+                assertThatThrownBy(() -> confirmed.requireReady().accept(executionBudget()))
+                        .isInstanceOf(IllegalStateException.class);
+            } finally {
+                release.countDown();
+                executor.shutdownNow();
+                assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
+    @Test
     void tenantReadWaitsOnlyForTheRenewalAlreadyInFlight() throws Exception {
         try (var fixture = new Fixture()) {
             fixture.runtime.start(18080);

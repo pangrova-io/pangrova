@@ -44,7 +44,8 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
-import java.util.function.Supplier;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
 import static org.pangrova.server.coordinator.bootstrap.MetaExecutionGrants.anchor;
 import static org.pangrova.server.coordinator.bootstrap.MetaExecutionGrants.expected;
@@ -67,7 +68,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
     private static final Duration STATUS_BUDGET = Duration.ofSeconds(5);
 
     record Authority(ExecutionOwnerClient client, CoordinatorProcessFence fence,
-            Optional<CoordinatorMembershipSession> membership, Runnable requireReady) {
+            Optional<CoordinatorMembershipSession> membership, Consumer<MetaCallDeadline> requireReady) {
         Authority {
             Objects.requireNonNull(client, "client");
             Objects.requireNonNull(fence, "fence");
@@ -76,7 +77,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
         }
     }
 
-    private final Supplier<Authority> authority;
+    private final Function<MetaCallDeadline, Authority> authority;
     private final int maxAnchors;
     private final MetaCoordinatorWork coordinatorWork;
     private volatile Authority selected;
@@ -108,7 +109,8 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
 
     private record ReleaseCheck(Withheld pending, ExecutionAnchor renewed) {}
 
-    MetaExecutionAnchorStore(Supplier<Authority> authority, int maxAnchors, ProcessIncarnationStore.Identity process) {
+    MetaExecutionAnchorStore(Function<MetaCallDeadline, Authority> authority, int maxAnchors,
+            ProcessIncarnationStore.Identity process) {
         this.authority = Objects.requireNonNull(authority, "authority");
         this.coordinatorWork = new MetaCoordinatorWork(process);
         if (maxAnchors <= 0) throw new IllegalArgumentException("Invalid Meta execution anchor bound");
@@ -120,7 +122,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
             String ownerIncarnation, Duration leaseDuration) {
         return roster.changeLease((absolute, budget) -> {
             MetaExecutionGrants.requireIdentity(executionId, ownerId, ownerIncarnation, leaseDuration);
-            Authority current = authority();
+            Authority current = authority(budget);
             requireReady(current, budget);
             MetaExecutionGrants.requireOwnProcess(current.fence(), ownerId, ownerIncarnation);
             requireSettled(executionId);
@@ -147,7 +149,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
             String ownerIncarnation, Duration leaseDuration, String tenantId, int maxConcurrentQueries) {
         return roster.changeLease((absolute, budget) -> {
             MetaExecutionGrants.requireIdentity(executionId, ownerId, ownerIncarnation, leaseDuration);
-            Authority current = authority();
+            Authority current = authority(budget);
             MetaExecutionGrants.requireOwnProcess(current.fence(), ownerId, ownerIncarnation);
             // Only a fresh execution can reserve a slot. A prior owner, even expired, cannot be adopted here.
             var permit = ExecutionTenantPermit.newBuilder().setTenantId(Objects.requireNonNull(tenantId, "tenantId"))
@@ -181,13 +183,13 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
                     .setOperationId(operationId())
                     .setRenewOwned(ExecutionRenewOwned.newBuilder().setLeaseMillis(leaseDuration.toMillis()))
                     .build();
-            requireRegistered(current);
-            resolveOutstanding();
-            requireRegistered(current);
+            requireRegistered(current, budget);
+            resolveOutstanding(current);
+            requireRegistered(current, budget);
             budget.requireLive();
             var response = submit(current.client().begin(action, absolute));
             // Existing work can renew during drain, but a delayed receipt cannot extend its lease.
-            requireRegistered(current);
+            requireRegistered(current, budget);
             budget.requireLive();
             if (response.hasRejected()) {
                 throw new IllegalStateException(
@@ -200,7 +202,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
             var renewed = MetaExecutionGrants.liveRoster(current.fence(),
                     receipt.getRenewedOwned().getAnchorsList(), leaseDuration);
             var published = recoverWithheld(current, renewed, receipt.getAppliedRevision(), budget);
-            requireRegistered(current);
+            requireRegistered(current, budget);
             budget.requireLive();
             Instant now = Instant.now();
             for (var value : published) {
@@ -214,7 +216,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
     boolean reserveCoordinatorStatement(ExecutionAnchor grant, Instant admissionExpiry) {
         return roster.shared(admissionExpiry, (absolute, budget) -> {
             Objects.requireNonNull(grant, "grant");
-            var current = authority();
+            var current = authority(budget);
             MetaExecutionGrants.requireOwnProcess(current.fence(), grant.ownerId(), grant.ownerIncarnation());
             requireReady(current, budget);
             requireSettled(grant.executionId());
@@ -274,10 +276,10 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
     /** Record only the joined statement. A pending journal terminal still owns the grant and its charge. */
     void recordCoordinatorExit(ExecutionAnchor grant) {
         roster.shared((absolute, budget) -> {
-            Authority current = authority();
+            Authority current = authority(budget);
             MetaExecutionGrants.requireOwnProcess(current.fence(), grant.ownerId(), grant.ownerIncarnation());
-            requireRegistered(current);
-            var observed = drainedOwnership(current, grant, absolute);
+            requireRegistered(current, budget);
+            var observed = drainedOwnership(current, grant, absolute, budget);
             if (observed.isEmpty()
                     || !coordinatorWork.matches(grant, observed.orElseThrow().observation().getOwner())) {
                 throw new IllegalStateException("Coordinator exit requires the original execution grant");
@@ -289,7 +291,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
     private record DrainedOwnership(ExecutionOwnershipObservation observation, ExecutionAnchor releaseGrant) {}
 
     private Optional<DrainedOwnership> drainedOwnership(Authority current, ExecutionAnchor grant,
-            Instant absolute) {
+            Instant absolute, MetaCallDeadline budget) {
         requireSettled(grant.executionId());
         var observed = readOwnership(current, grant.executionId(), absolute, 0);
         if (!observed.hasOwner()) return Optional.empty();
@@ -299,14 +301,14 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
             return Optional.empty();
         }
         return Optional.of(persisted.getCoordinatorWork().getExited()
-                ? new DrainedOwnership(observed, grant) : confirmLocalExit(current, grant, observed, absolute));
+                ? new DrainedOwnership(observed, grant) : confirmLocalExit(current, grant, observed, absolute, budget));
     }
 
     private boolean finish(ExecutionAnchor anchor, Release release) {
         return roster.changeLease((absolute, budget) -> {
             Objects.requireNonNull(anchor, "anchor");
-            Authority current = authority();
-            requireRegistered(current);
+            Authority current = authority(budget);
+            requireRegistered(current, budget);
             if (!anchor.ownerId().equals(current.fence().getIdentity().getCoordinatorId())
                     || !anchor.ownerIncarnation().equals(current.fence().getIdentity().getIncarnation())) {
                 return false;
@@ -314,7 +316,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
             ExecutionOwnershipObservation observation;
             var releaseGrant = anchor;
             if (release == Release.LOCALLY_DRAINED) {
-                var drained = drainedOwnership(current, anchor, absolute);
+                var drained = drainedOwnership(current, anchor, absolute, budget);
                 if (drained.isEmpty()) return false;
                 var joined = drained.orElseThrow();
                 observation = joined.observation();
@@ -331,7 +333,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
             if (!live(persisted)) return false;
             var actual = anchor(persisted.getAnchor());
             if (!sameGrant(anchor, actual) || actual.expiresAt().isBefore(anchor.expiresAt())) return false;
-            requireRegistered(current);
+            requireRegistered(current, budget);
             // A newer lease may have raced the local close. Never mutate a substituted version here.
             if (!actual.equals(releaseGrant) || release != Release.YIELD && !observation.getRetirementReady()) {
                 if (release.canDefer()) deferRetirement(observation);
@@ -356,16 +358,16 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
     }
 
     private DrainedOwnership confirmLocalExit(Authority current, ExecutionAnchor grant,
-            ExecutionOwnershipObservation observed, Instant absolute) {
+            ExecutionOwnershipObservation observed, Instant absolute, MetaCallDeadline budget) {
         String id = grant.executionId();
         var releaseGrant = grant;
-        var response = submitExit(current, observed.getOwner(), absolute);
+        var response = submitExit(current, observed.getOwner(), absolute, budget);
         if (response.hasRejected() && response.getRejected().getReason() == ExecutionOwnerRejected.Reason.CONFLICT) {
             // An explicit CAS rejection permits one re-selection. Missing or uncertain receipts stay fenced.
-            requireRegistered(current);
+            requireRegistered(current, budget);
             requireSettled(id);
             var fresh = readOwnership(current, id, absolute, observed.getApplied().getIndex());
-            requireRegistered(current);
+            requireRegistered(current, budget);
             requireSettled(id);
             switch (coordinatorWork.exitSuccessor(grant, observed, fresh)) {
                 case EXITED -> {
@@ -374,7 +376,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
                 case RENEWED -> {
                     observed = fresh;
                     releaseGrant = anchor(fresh.getOwner().getAnchor());
-                    response = submitExit(current, fresh.getOwner(), absolute);
+                    response = submitExit(current, fresh.getOwner(), absolute, budget);
                 }
                 default -> throw new IllegalStateException("Coordinator work exit conflict is unresolved");
             }
@@ -383,7 +385,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
             throw new IllegalStateException("Coordinator work exit rejected: " + response.getRejected().getReason());
         }
         MetaCoordinatorWork.requireCommitted(response, observed);
-        requireRegistered(current);
+        requireRegistered(current, budget);
         var confirmed = readOwnership(current, id, absolute, response.getReceipt().getAppliedRevision());
         coordinatorWork.requireExit(confirmed, response);
         // A second renewal may advance just the row version within the same clock tick.
@@ -393,10 +395,10 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
     }
 
     private ExecutionOwnerMutationResponse submitExit(Authority current, PersistedExecutionOwnership owner,
-            Instant absolute) {
+            Instant absolute, MetaCallDeadline budget) {
         var request = ExecutionOwnerMutationRequest.newBuilder().setExecutionId(owner.getAnchor().getExecutionId())
                 .setOperationId(operationId()).setExitCoordinatorWork(coordinatorWork.action(expected(owner))).build();
-        requireRegistered(current);
+        requireRegistered(current, budget);
         return submit(current.client().begin(request, absolute), absolute);
     }
 
@@ -473,7 +475,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
                     || leaseDuration.isNegative() || maxBatchSize <= 0) {
                 throw new IllegalArgumentException("Invalid Meta expired execution claim");
             }
-            Authority current = authority();
+            Authority current = authority(budget);
             requireReady(current, budget);
             MetaExecutionGrants.requireOwnProcess(current.fence(), newOwnerId, newOwnerIncarnation);
             if (maxBatchSize > maxAnchors) {
@@ -492,7 +494,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
     public boolean isQueryRetired(String executionId) {
         return roster.shared((absolute, budget) -> {
             Objects.requireNonNull(executionId, "executionId");
-            return readPersisted(authority(), executionId, absolute)
+            return readPersisted(authority(budget), executionId, absolute)
                     .map(PersistedExecutionOwnership::getRetired).orElse(false);
         });
     }
@@ -501,7 +503,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
     public Optional<ExecutionAnchor> current(String executionId) {
         return roster.shared((absolute, budget) -> {
             Objects.requireNonNull(executionId, "executionId");
-            Authority current = authority();
+            Authority current = authority(budget);
             requireSettled(executionId);
             var observed = readPersisted(current, executionId, absolute);
             if (observed.isEmpty()) return Optional.empty();
@@ -511,7 +513,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
             if (actual.getOwnerId().equals(process.getCoordinatorId())
                     && actual.getOwnerIncarnation().equals(process.getIncarnation())) {
                 requireSettled(executionId);
-                requireRegistered(current);
+                requireRegistered(current, budget);
             }
             return live(persisted) ? Optional.of(anchor(actual)) : Optional.empty();
         });
@@ -594,7 +596,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
 
     // Unresolved grants and releases fence roster changes. A work marker fences only its own execution.
     // Bound each tick to one status read, rotating markers so one missing receipt cannot starve the rest.
-    private void resolveOutstanding() {
+    private void resolveOutstanding(Authority current) {
         ExecutionOwnerOperation operation;
         synchronized (this) {
             if (unresolved.isEmpty()) return;
@@ -606,14 +608,14 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
             }
         }
         if (operation.isCoordinatorWork()) {
-            resolveWorkMarker(operation);
+            resolveWorkMarker(current, operation);
             return;
         }
         var original = operation.original();
         ResolveExecutionOwnerResponse status;
         try {
             status = operation.reconcileOwnership(
-                    MetaCallDeadline.absoluteAfter(STATUS_BUDGET), authority().membership());
+                    MetaCallDeadline.absoluteAfter(STATUS_BUDGET), current.membership());
         } catch (StatusRuntimeException failure) {
             throw new IllegalStateException("Meta execution owner status RPC failed: "
                     + failure.getStatus().getCode(), failure);
@@ -632,11 +634,11 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
         }
     }
 
-    private void resolveWorkMarker(ExecutionOwnerOperation operation) {
+    private void resolveWorkMarker(Authority current, ExecutionOwnerOperation operation) {
         String id = operation.original().getExecutionId();
         try {
             if (operation.reconcileCoordinatorWork(MetaCallDeadline.absoluteAfter(Duration.ofSeconds(1)),
-                    authority().membership())) {
+                    current.membership())) {
                 synchronized (this) {
                     unresolved.remove(id, operation);
                 }
@@ -683,6 +685,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
         long reserve = budget.remainingNanos() - RELEASE_BUDGET.toNanos();
         if (reserve <= RELEASE_BUDGET.toNanos()) return;
         var absolute = MetaCallDeadline.absoluteAfter(RELEASE_BUDGET);
+        var releaseBudget = MetaCallDeadline.start(absolute, RELEASE_BUDGET);
         for (var check : checks) {
             if (budget.remainingNanos() <= reserve) return;
             String id = check.renewed().executionId();
@@ -692,7 +695,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
                 withheld.put(id, withheld.remove(id));
             }
             try {
-                releaseDeferred(current, check, revision, absolute);
+                releaseDeferred(current, check, revision, absolute, releaseBudget);
             } catch (StatusRuntimeException | IllegalStateException failure) {
                 LOG.error("event=meta_execution_release_pending queryId={} fencingToken={}",
                         id, check.renewed().fencingToken(), failure);
@@ -702,8 +705,9 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
         }
     }
 
-    private void releaseDeferred(Authority current, ReleaseCheck check, long revision, Instant absolute) {
-        requireRegistered(current);
+    private void releaseDeferred(Authority current, ReleaseCheck check, long revision,
+            Instant absolute, MetaCallDeadline budget) {
+        requireRegistered(current, budget);
         var renewed = check.renewed();
         var pending = check.pending();
         var observation = readOwnership(current, renewed.executionId(), absolute, revision);
@@ -715,7 +719,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
         }
         var release = pending.release().orElse(Release.YIELD);
         if (release == Release.RETIRE && !observation.getRetirementReady()) return;
-        requireRegistered(current);
+        requireRegistered(current, budget);
         var next = Withheld.pending(observation.getApplied().getIndex(), observed, release);
         synchronized (this) {
             if (withheld.get(renewed.executionId()) != check.pending()
@@ -802,17 +806,19 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
         }
     }
 
-    private Authority authority() {
+    private Authority authority(MetaCallDeadline budget) {
         Authority cached = selected;
         if (cached != null) return cached;
         synchronized (this) {
-            if (selected == null) selected = Objects.requireNonNull(authority.get(), "Meta execution authority");
+            if (selected == null) {
+                selected = Objects.requireNonNull(authority.apply(budget), "Meta execution authority");
+            }
             return selected;
         }
     }
 
-    private Authority requireRegistered(Authority current) {
-        var active = Objects.requireNonNull(authority.get(), "Meta execution authority");
+    private Authority requireRegistered(Authority current, MetaCallDeadline budget) {
+        var active = Objects.requireNonNull(authority.apply(budget), "Meta execution authority");
         if (active.client() != current.client() || !active.fence().equals(current.fence())) {
             throw new IllegalStateException("Meta execution authority changed its selected process fence");
         }
@@ -820,7 +826,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
     }
 
     private void requireReady(Authority current, MetaCallDeadline budget) {
-        requireRegistered(current).requireReady().run();
+        requireRegistered(current, budget).requireReady().accept(budget);
         budget.requireLive();
     }
 

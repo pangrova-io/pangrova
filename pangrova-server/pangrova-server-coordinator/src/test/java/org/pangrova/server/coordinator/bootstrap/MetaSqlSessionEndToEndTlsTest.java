@@ -822,9 +822,9 @@ final class MetaSqlSessionEndToEndTlsTest {
     void ordinaryReservationDoesNotOutliveFrozenAdmission() throws Exception {
         try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)))) {
             var process = new ProcessIncarnationStore.Identity(UUID.randomUUID().toString(), INCARNATION);
-            var anchors = new MetaExecutionAnchorStore(() -> new MetaExecutionAnchorStore.Authority(
+            var anchors = new MetaExecutionAnchorStore(workflow -> new MetaExecutionAnchorStore.Authority(
                     fixture.coordinatorClient.executionOwner(fixture.executionRoute, fixture.state.currentFence, 8),
-                    fixture.state.currentFence, Optional.empty(), fixture::requireReady), 8, process);
+                    fixture.state.currentFence, Optional.empty(), budget -> fixture.requireReady()), 8, process);
             var local = org.pangrova.coordinator.query.QueryManagerCollaborators.journal(
                     new InMemoryQueryStateJournal(), null);
             var lifecycle = new MetaQueryJournalLifecycle.Authority(fixture.provider,

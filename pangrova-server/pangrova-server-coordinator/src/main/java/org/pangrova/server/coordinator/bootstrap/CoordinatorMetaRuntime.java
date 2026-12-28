@@ -367,10 +367,17 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     }
 
     /** Exact execution-owner authority for the single Meta anchor store. */
-    synchronized MetaExecutionAnchorStore.Authority executionAnchorAuthority(int maxAnchors) {
-        ExecutionOwnerClient owner = executionOwner(maxAnchors);
-        return new MetaExecutionAnchorStore.Authority(owner, session.expectedPrivatePeerFence(),
-                java.util.Optional.of(session), this::requireLive);
+    MetaExecutionAnchorStore.Authority executionAnchorAuthority(int maxAnchors, MetaCallDeadline workflow) {
+        // A selected renewal temporarily clears local admission. Join only that transition,
+        // outside the runtime monitor and within this operation's original budget.
+        workflow.requireLive();
+        if (!registeredLeaseLive()) requireConfirmedReady(workflow);
+        synchronized (this) {
+            workflow.requireLive();
+            ExecutionOwnerClient owner = executionOwner(maxAnchors);
+            return new MetaExecutionAnchorStore.Authority(owner, session.expectedPrivatePeerFence(),
+                    java.util.Optional.of(session), this::requireConfirmedReady);
+        }
     }
 
     /** Original selected query-journal client on the same authenticated channel. */

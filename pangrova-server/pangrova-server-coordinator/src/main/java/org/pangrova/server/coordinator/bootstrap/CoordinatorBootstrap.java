@@ -1180,12 +1180,12 @@ public final class CoordinatorBootstrap {
         }
         org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore executionAnchors;
         if (metaMode) {
-            metaExecutionAnchors = new MetaExecutionAnchorStore(() -> {
+            metaExecutionAnchors = new MetaExecutionAnchorStore(workflow -> {
                 CoordinatorMetaRuntime runtime = metaRuntime;
                 if (runtime == null) {
                     throw new IllegalStateException("Coordinator Meta runtime is not initialized");
                 }
-                return runtime.executionAnchorAuthority(CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS);
+                return runtime.executionAnchorAuthority(CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS, workflow);
             }, CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS, processStore.identity());
             executionAnchors = metaExecutionAnchors;
         } else {

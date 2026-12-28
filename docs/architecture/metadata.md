@@ -1393,6 +1393,11 @@ The target and source catalogs must be active, serving and visible to the
 tenant. An absent version or pointer is authoritative only after these
 target checks succeed. The Coordinator lease and the group's recovery
 deadline both bound the observation.
+A catalog access check or execution anchor operation that overlaps an
+already selected Ready renewal may wait for that transition within its
+original deadline. It retains the original observation and process fence.
+The wait cannot extend the observation, replace the statement or issue a
+new renewal. Unconfirmed ownership cannot authorize a new operation.
 
 A status listing requires schema `SELECT` and `SHOW_TABLES`. It returns the
 owner, creation time, validation state and current publication coordinates

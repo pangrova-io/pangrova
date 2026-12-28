@@ -139,8 +139,10 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
         if (runtime == null) {
             throw new CatalogBackendException("Meta catalog ACL authority is not initialized");
         }
+        Instant deadline = Instant.now().plus(CALL_TIMEOUT).truncatedTo(ChronoUnit.MICROS);
+        MetaCallDeadline workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
         try {
-            runtime.requireLive();
+            runtime.requireConfirmedReady(workflow);
         } catch (RuntimeException unavailable) {
             throw new CatalogBackendException("Meta catalog ACL authority requires live Coordinator readiness",
                     unavailable);
@@ -151,8 +153,6 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
         } catch (RuntimeException unavailable) {
             throw new CatalogBackendException("Meta catalog ACL authority is unavailable", unavailable);
         }
-        Instant deadline = Instant.now().plus(CALL_TIMEOUT).truncatedTo(ChronoUnit.MICROS);
-        MetaCallDeadline workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
         try {
             var result = tenant.isPresent()
                     ? client.readCatalogAcl(tenant.orElseThrow(), principal, Optional.empty(),
@@ -209,7 +209,8 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
         @Override
         public void requireLive() {
             try {
-                runtime.requireLive();
+                // Keep the original observation and budget while a selected membership renewal finishes.
+                runtime.requireConfirmedReady(workflow);
                 verified.requireLive();
             } catch (IllegalStateException | StatusRuntimeException unavailable) {
                 throw new CatalogBackendException("Meta catalog ACL authority is no longer live", unavailable);

@@ -126,10 +126,10 @@ final class MetaExecutionAnchorStoreTest {
     }
 
     private MetaExecutionAnchorStore storeWithLimit(int maximum) {
-        return new MetaExecutionAnchorStore(() -> {
+        return new MetaExecutionAnchorStore(workflow -> {
             if (!service.registered) throw new IllegalStateException("Coordinator retired");
             var owner = client.executionOwner(ROUTE, OWNER, maximum);
-            return new MetaExecutionAnchorStore.Authority(owner, service.currentFence, Optional.empty(), () -> {
+            return new MetaExecutionAnchorStore.Authority(owner, service.currentFence, Optional.empty(), budget -> {
                 if (!service.ready) throw new IllegalStateException("Coordinator draining");
             });
         }, maximum, PROCESS);
