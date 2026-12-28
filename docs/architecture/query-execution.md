@@ -727,7 +727,7 @@ declared non-null result type is preserved across stage exchange schemas.
 ### 3.2 Exchange Types
 
 The Coordinator, query journal and Shuffle service use the same
-`org.pangrova.protocol.shuffle` records to identify an original adaptive
+`org.pangrova.protocol.shuffle.codec` records to identify an original adaptive
 layout and its bounded set of compute writers. These records carry no
 Worker grant. Before deriving an attempt digest, the Shuffle intent uses
 `execution.identity.TaskAttemptIdentity` to validate the task and its

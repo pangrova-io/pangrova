@@ -1,7 +1,7 @@
 package org.pangrova.shuffle.server;
 
-import org.pangrova.protocol.shuffle.OriginalAdaptiveLayoutHeader;
-import org.pangrova.protocol.shuffle.OriginalAdaptiveShuffleIntent;
+import org.pangrova.protocol.shuffle.codec.OriginalAdaptiveLayoutHeader;
+import org.pangrova.protocol.shuffle.codec.OriginalAdaptiveShuffleIntent;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.shuffle.security.enums.CapabilityOperation;
 import org.pangrova.shuffle.server.enums.ShuffleAllocationState;

@@ -1,4 +1,4 @@
-package org.pangrova.protocol.shuffle;
+package org.pangrova.protocol.shuffle.codec;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import org.pangrova.common.api.annotation.Internal;

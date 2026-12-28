@@ -1,4 +1,4 @@
-package org.pangrova.protocol.shuffle;
+package org.pangrova.protocol.shuffle.codec;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
