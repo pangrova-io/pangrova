@@ -51,6 +51,8 @@ import org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment;
 import org.pangrova.protocol.meta.v1.CurrentAnchorUnavailable;
 import org.pangrova.protocol.meta.v1.CurrentExecutionAnchor;
 import org.pangrova.protocol.meta.v1.ExecutionAcquireFresh;
+import org.pangrova.protocol.meta.v1.ExecutionAcquireQualityRead;
+import org.pangrova.protocol.meta.v1.ExecutionQualityParent;
 import org.pangrova.protocol.meta.v1.ExecutionClaimExpired;
 import org.pangrova.protocol.meta.v1.ExecutionClaimedExpired;
 import org.pangrova.protocol.meta.v1.ExecutionCoordinatorWork;
@@ -358,13 +360,18 @@ final class CoordinatorMembershipClientTlsTest {
         assertTrue(lost.unresolved());
     }
 
-    private enum GrantAction { FRESH, TENANT, CLAIM }
+    private enum GrantAction { FRESH, TENANT, QUALITY, CLAIM }
 
     private static ExecutionOwnerMutationRequest grantAction(GrantAction action, String operation) {
         var request = ExecutionOwnerMutationRequest.newBuilder().setOperationId(ByteString.copyFromUtf8(operation));
         if (action == GrantAction.CLAIM) {
             return request.setClaimExpired(ExecutionClaimExpired.newBuilder().setLeaseMillis(5000)
                     .setMaxBatch(1)).build();
+        }
+        if (action == GrantAction.QUALITY) {
+            return request.setExecutionId("new-query").setAcquireQualityRead(ExecutionAcquireQualityRead.newBuilder()
+                    .setParentExecutionId("source-query").setParentFencingToken(9).setTenantId("tenant")
+                    .setLeaseMillis(5000)).build();
         }
         var fresh = ExecutionAcquireFresh.newBuilder().setLeaseMillis(5000);
         if (action == GrantAction.TENANT) {
@@ -1832,10 +1839,18 @@ final class CoordinatorMembershipClientTlsTest {
                 return receipt(request).setClaimedExpired(ExecutionClaimedExpired.newBuilder()
                         .addAnchors(grant)).build();
             }
-            grant.setExecutionId(request.getExecutionId())
-                    .setExpiresAt(at(acquired.plusMillis(request.getAcquireFresh().getLeaseMillis())));
-            return receipt(request).setAnchor(PersistedExecutionOwnership.newBuilder().setAnchor(grant)
-                    .setVersion(1).setRecoveryDrainState(0).setRetired(false)).build();
+            var row = PersistedExecutionOwnership.newBuilder().setVersion(1).setRecoveryDrainState(0).setRetired(false);
+            long lease = request.getAcquireFresh().getLeaseMillis();
+            if (request.hasAcquireQualityRead()) {
+                var read = request.getAcquireQualityRead();
+                row.setQueryTenant(read.getTenantId()).setQualityParent(ExecutionQualityParent.newBuilder()
+                        .setExecutionId(read.getParentExecutionId()).setFencingToken(read.getParentFencingToken()));
+                lease = read.getLeaseMillis();
+            } else if (request.getAcquireFresh().hasTenantPermit()) {
+                row.setQueryTenant(request.getAcquireFresh().getTenantPermit().getTenantId());
+            }
+            grant.setExecutionId(request.getExecutionId()).setExpiresAt(at(acquired.plusMillis(lease)));
+            return receipt(request).setAnchor(row.setAnchor(grant)).build();
         }
 
         PersistedExecutionOwnership pendingExit() {
@@ -1847,14 +1862,16 @@ final class CoordinatorMembershipClientTlsTest {
                     .setDomainId("12345678-1234-4234-9234-123456789abc")
                     .setIncarnationId(anchor.ownerIncarnation()).setExited(false);
             return PersistedExecutionOwnership.newBuilder().setAnchor(grant).setVersion(4)
-                    .setRecoveryDrainState(0).setRetired(false).setCoordinatorWork(pending).build();
+                    .setQueryTenant("tenant").setRecoveryDrainState(0).setRetired(false)
+                    .setCoordinatorWork(pending).build();
         }
 
         @Override public void mutateExecutionOwner(ExecutionOwnerMutationRequest request,
                 StreamObserver<ExecutionOwnerMutationResponse> out) {
             if (!leaf.equals(TLS_LEAF.get())) throw Status.PERMISSION_DENIED.asRuntimeException();
             assertEquals(MetaWireCodec.encodeRoute(EXECUTION_ROUTE), request.getRoute());
-            if (request.hasRenewOwned() || request.hasAcquireFresh() || request.hasClaimExpired()) {
+            if (request.hasRenewOwned() || request.hasAcquireFresh() || request.hasAcquireQualityRead()
+                    || request.hasClaimExpired()) {
                 assertEquals(ExecutionOwnerIntentCodec.digest(request), request.getIntentSha256());
                 ownershipCalls++;
                 if (lostOwnership == null) {

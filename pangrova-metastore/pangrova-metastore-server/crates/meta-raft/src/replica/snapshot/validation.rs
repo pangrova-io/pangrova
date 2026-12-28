@@ -216,7 +216,7 @@ impl SnapshotOwner {
                     }
                     _ => return Err(err("snapshot anchor has no exact owner index")),
                 }
-                if let Some((parent, _historical_token)) = &anchor.quality_parent {
+                if let Some((parent, historical_token)) = &anchor.quality_parent {
                     // Original FK requires parent existence. Historical token
                     // can differ after parent reclaim; never rewrite it.
                     let key = state::authoritative_anchor_key(generation, parent).map_err(ioerr)?;
@@ -225,8 +225,21 @@ impl SnapshotOwner {
                     let v = self
                         .typed(manifest, SnapshotFamily::State, &relative, &raw, apply)
                         .map_err(ioerr)?;
-                    if !matches!(v.value, RelativeValue::Anchor(_)) {
+                    let RelativeValue::Anchor(original) = v.value else {
                         return Err(err("snapshot quality parent closure missing"));
+                    };
+                    // Live pairs are checked from the unique reverse row. Retired
+                    // children retain their original evidence after parent reclaim.
+                    if anchor.retired
+                        && (original.quality_parent.is_some()
+                            || original.anchor.fencing_token < *historical_token
+                            || original.query_tenant != anchor.query_tenant
+                            || original
+                                .coordinator_work
+                                .as_ref()
+                                .is_none_or(|work| work.token != *historical_token))
+                    {
+                        return Err(err("retired quality child lost its charged parent"));
                     }
                 }
             }

@@ -19,6 +19,18 @@ import java.util.Objects;
 final class MetaExecutionGrants {
     private MetaExecutionGrants() {}
 
+    /** A permit owner and a linked reader share the tenant but never the same release scope. */
+    record TenantCharge(String tenant, String parent, long parentToken) {
+        static TenantCharge of(PersistedExecutionOwnership owner) {
+            var link = owner.getQualityParent();
+            return new TenantCharge(owner.getQueryTenant(), link.getExecutionId(), link.getFencingToken());
+        }
+
+        boolean matches(PersistedExecutionOwnership owner) {
+            return equals(of(owner));
+        }
+    }
+
     static boolean sameGrant(ExecutionAnchor before, ExecutionAnchor after) {
         return before.executionId().equals(after.executionId()) && before.ownerId().equals(after.ownerId())
                 && before.ownerIncarnation().equals(after.ownerIncarnation())
@@ -87,7 +99,8 @@ final class MetaExecutionGrants {
             throw new IllegalStateException("Missing exact Meta execution release receipt");
         }
         var released = response.getReceipt().getAnchor();
-        if (released.getRecoveryDrainState() != prior.getRecoveryDrainState()
+        if (!TenantCharge.of(prior).matches(released)
+                || released.getRecoveryDrainState() != prior.getRecoveryDrainState()
                 || released.hasCoordinatorWork() != prior.hasCoordinatorWork()
                 || !released.getCoordinatorWork().equals(prior.getCoordinatorWork())
                 || !released.getAnchor().getAcquiredAt().equals(prior.getAnchor().getAcquiredAt())) {

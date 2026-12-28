@@ -215,7 +215,7 @@ impl AnchorState {
             .is_some_and(|work| !work.exited)
     }
 
-    fn payload(&self) -> Result<Vec<u8>, CodecError> {
+    pub(crate) fn payload(&self) -> Result<Vec<u8>, CodecError> {
         let mut p = Vec::new();
         append_anchor(&self.anchor, &mut p)?;
         if self.version <= 0
@@ -245,8 +245,13 @@ impl AnchorState {
         match &self.quality_parent {
             None => p.push(0),
             Some((id, t)) => {
-                identity(id, 128)?;
-                if *t <= 0 || *id == self.anchor.execution_id {
+                crate::execution::owner::id(id)?;
+                if *t <= 0
+                    || *t >= self.anchor.fencing_token
+                    || *id == self.anchor.execution_id
+                    || self.query_tenant.is_none()
+                    || self.coordinator_work.is_some()
+                {
                     return Err(CodecError::Inconsistent);
                 }
                 p.push(1);
@@ -271,28 +276,31 @@ impl AnchorState {
             return Err(CodecError::Feature);
         }
         let mut c = Cursor::new(p);
-        let v = Self {
-            anchor: read_anchor(&mut c)?,
-            version: c.u64()? as i64,
-            recovery_drain_state: c.u8()?,
-            retired: flag(&mut c)?,
-            query_tenant: if flag(&mut c)? {
-                Some(crate::execution::tenant::read_id(&mut c)?)
-            } else {
-                None
-            },
-            coordinator_work: crate::execution::owner::CoordinatorWork::read(&mut c)?,
-            quality_parent: if flag(&mut c)? {
-                Some((read_text(&mut c)?, c.u64()? as i64))
-            } else {
-                None
-            },
-        };
+        let v = Self::read_payload(&mut c)?;
         c.finish()?;
         if v.payload()? != p {
             return Err(CodecError::NonCanonical);
         }
         Ok((rev, v))
+    }
+    pub(crate) fn read_payload(c: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            anchor: read_anchor(c)?,
+            version: c.u64()? as i64,
+            recovery_drain_state: c.u8()?,
+            retired: flag(c)?,
+            query_tenant: if flag(c)? {
+                Some(crate::execution::tenant::read_id(c)?)
+            } else {
+                None
+            },
+            coordinator_work: crate::execution::owner::CoordinatorWork::read(c)?,
+            quality_parent: if flag(c)? {
+                Some((read_text(c)?, c.u64()? as i64))
+            } else {
+                None
+            },
+        })
     }
 }
 fn flag(c: &mut Cursor<'_>) -> Result<bool, CodecError> {
@@ -1715,7 +1723,7 @@ pub fn validate_relative_record(
             value,
         });
     }
-    if matches!(k.first(), Some(45..=49 | 53..=54 | 64)) {
+    if matches!(k.first(), Some(45..=49 | 53..=54 | 64 | 66)) {
         let record = crate::execution::owner::validate_relative_record(auxiliary, k, value)?;
         let scope_id = record.scope_id.clone();
         let revision = record.revision;
@@ -2125,7 +2133,7 @@ mod tests {
                 incarnation_id: "incarnation".into(),
                 exited: true,
             }),
-            quality_parent: Some(("parent".into(), 4)),
+            quality_parent: None,
         };
         (
             a,

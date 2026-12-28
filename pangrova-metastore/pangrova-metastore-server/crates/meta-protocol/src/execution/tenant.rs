@@ -38,7 +38,7 @@ pub struct QuerySlot {
 
 impl QuerySlot {
     pub fn for_anchor(anchor: &AnchorState) -> Option<Self> {
-        if anchor.retired {
+        if anchor.retired || anchor.quality_parent.is_some() {
             return None;
         }
         Some(Self {
@@ -96,6 +96,93 @@ impl QuerySlot {
             return Err(CodecError::NonCanonical);
         }
         Ok((revision, slot))
+    }
+}
+
+// A single active child shares its parent's charge. The link is independent
+// of the child's current fencing token so recovery cannot free the charge.
+pub(super) const CHILD_TAG: u8 = 66;
+const MAX_CHILD_PAYLOAD: usize = MAX_PAYLOAD + 2 + 512 + 8;
+
+pub fn quality_child_key(generation: u64, parent: &str) -> Result<Vec<u8>, CodecError> {
+    owner::id(parent)?;
+    owner::key(
+        generation,
+        CHILD_TAG,
+        EXECUTION_OWNER_SCOPE,
+        &[parent.as_bytes()],
+    )
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct QualityChild {
+    pub parent_execution_id: String,
+    pub parent_fencing_token: i64,
+    pub execution_id: String,
+    pub tenant_id: String,
+}
+
+impl QualityChild {
+    pub fn for_anchor(anchor: &AnchorState) -> Option<Self> {
+        if anchor.retired {
+            return None;
+        }
+        let (id, token) = anchor.quality_parent.as_ref()?;
+        Some(Self {
+            parent_execution_id: id.clone(),
+            parent_fencing_token: *token,
+            execution_id: anchor.anchor.execution_id.clone(),
+            tenant_id: anchor.query_tenant.clone()?,
+        })
+    }
+
+    pub fn key(&self, generation: u64) -> Result<Vec<u8>, CodecError> {
+        quality_child_key(generation, &self.parent_execution_id)
+    }
+
+    pub fn encode(&self, revision: u64) -> Result<Vec<u8>, CodecError> {
+        owner::id(&self.parent_execution_id)?;
+        owner::id(&self.execution_id)?;
+        validate_id(&self.tenant_id)?;
+        if self.parent_fencing_token <= 0 || self.parent_execution_id == self.execution_id {
+            return Err(CodecError::Inconsistent);
+        }
+        let mut p = Vec::new();
+        framed(&mut p, self.parent_execution_id.as_bytes())?;
+        p.extend(self.parent_fencing_token.to_be_bytes());
+        framed(&mut p, self.execution_id.as_bytes())?;
+        framed(&mut p, self.tenant_id.as_bytes())?;
+        encode(
+            Kind::ExecutionQualityChild,
+            revision,
+            EXECUTION_OWNER_FEATURE,
+            &p,
+            MAX_CHILD_PAYLOAD,
+        )
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<(u64, Self), CodecError> {
+        let (revision, features, p) = decode(
+            Kind::ExecutionQualityChild,
+            raw,
+            EXECUTION_OWNER_FEATURE,
+            MAX_CHILD_PAYLOAD,
+        )?;
+        if features != EXECUTION_OWNER_FEATURE {
+            return Err(CodecError::Feature);
+        }
+        let mut c = Cursor::new(p);
+        let child = Self {
+            parent_execution_id: owner::read_id(&mut c)?,
+            parent_fencing_token: c.u64()? as i64,
+            execution_id: owner::read_id(&mut c)?,
+            tenant_id: read_id(&mut c)?,
+        };
+        c.finish()?;
+        if child.encode(revision)? != raw {
+            return Err(CodecError::NonCanonical);
+        }
+        Ok((revision, child))
     }
 }
 

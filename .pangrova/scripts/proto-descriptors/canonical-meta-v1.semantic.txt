@@ -1782,6 +1782,15 @@ file {
     oneof_decl { name: "_max_concurrent_queries" }
   }
   message_type {
+    name: "ExecutionAcquireQualityRead"
+    field { name: "parent_execution_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "parentExecutionId" }
+    field { name: "parent_fencing_token" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "parentFencingToken" proto3_optional: true }
+    field { name: "tenant_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenantId" }
+    field { name: "lease_millis" number: 4 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 1 json_name: "leaseMillis" proto3_optional: true }
+    oneof_decl { name: "_parent_fencing_token" }
+    oneof_decl { name: "_lease_millis" }
+  }
+  message_type {
     name: "ExecutionAcquireFresh"
     field { name: "lease_millis" number: 1 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "leaseMillis" proto3_optional: true }
     field { name: "tenant_permit" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionTenantPermit" json_name: "tenantPermit" }
@@ -1891,6 +1900,7 @@ file {
     field { name: "renew_maintenance" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionRenewMaintenance" oneof_index: 0 json_name: "renewMaintenance" }
     field { name: "release_maintenance" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionReleaseMaintenance" oneof_index: 0 json_name: "releaseMaintenance" }
     field { name: "close_expired_scheduled_quality" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionCloseExpiredScheduledQuality" oneof_index: 0 json_name: "closeExpiredScheduledQuality" }
+    field { name: "acquire_quality_read" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionAcquireQualityRead" oneof_index: 0 json_name: "acquireQualityRead" }
     oneof_decl { name: "action" }
   }
   message_type {
@@ -1990,15 +2000,24 @@ file {
     oneof_decl { name: "_exited" }
   }
   message_type {
+    name: "ExecutionQualityParent"
+    field { name: "execution_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "fencing_token" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "fencingToken" proto3_optional: true }
+    oneof_decl { name: "_fencing_token" }
+  }
+  message_type {
     name: "PersistedExecutionOwnership"
     field { name: "anchor" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentExecutionAnchor" json_name: "anchor" }
     field { name: "version" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "version" proto3_optional: true }
     field { name: "recovery_drain_state" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "recoveryDrainState" proto3_optional: true }
     field { name: "retired" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 2 json_name: "retired" proto3_optional: true }
     field { name: "coordinator_work" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionCoordinatorWork" json_name: "coordinatorWork" }
+    field { name: "quality_parent" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionQualityParent" json_name: "qualityParent" }
+    field { name: "query_tenant" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 3 json_name: "queryTenant" proto3_optional: true }
     oneof_decl { name: "_version" }
     oneof_decl { name: "_recovery_drain_state" }
     oneof_decl { name: "_retired" }
+    oneof_decl { name: "_query_tenant" }
   }
   message_type {
     name: "ExecutionOwnershipObservation"

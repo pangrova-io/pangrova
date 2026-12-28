@@ -114,6 +114,15 @@ message ExecutionTenantPermit {
   optional uint32 max_concurrent_queries = 2;
 }
 
+// A child borrows its live parent's charged tenant slot. It cannot own
+// another child, and the parent cannot retire before the child does.
+message ExecutionAcquireQualityRead {
+  string parent_execution_id = 1;
+  optional int64 parent_fencing_token = 2;
+  string tenant_id = 3;
+  optional int64 lease_millis = 4;
+}
+
 message ExecutionAcquireFresh {
   optional int64 lease_millis = 1;
   ExecutionTenantPermit tenant_permit = 2;
@@ -199,6 +208,7 @@ message ExecutionOwnerMutationRequest {
     ExecutionRenewMaintenance renew_maintenance = 17;
     ExecutionReleaseMaintenance release_maintenance = 18;
     ExecutionCloseExpiredScheduledQuality close_expired_scheduled_quality = 19;
+    ExecutionAcquireQualityRead acquire_quality_read = 20;
   }
 }
 
@@ -292,12 +302,19 @@ message ExecutionCoordinatorWork {
   optional bool exited = 4;
 }
 
+message ExecutionQualityParent {
+  string execution_id = 1;
+  optional int64 fencing_token = 2;
+}
+
 message PersistedExecutionOwnership {
   CurrentExecutionAnchor anchor = 1;
   optional int64 version = 2;
   optional uint32 recovery_drain_state = 3;
   optional bool retired = 4;
   ExecutionCoordinatorWork coordinator_work = 5;
+  ExecutionQualityParent quality_parent = 6;
+  optional string query_tenant = 7;
 }
 
 message ExecutionOwnershipObservation {

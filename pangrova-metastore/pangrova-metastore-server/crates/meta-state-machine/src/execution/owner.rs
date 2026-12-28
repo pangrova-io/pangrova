@@ -591,11 +591,13 @@ pub(crate) fn stage(
         intent.action,
         ExecutionAction::ReserveCoordinatorWork { .. }
     );
+    let quality = matches!(intent.action, ExecutionAction::AcquireQualityRead { .. });
     // Reserve selects the source route and its clock with the original admission below.
     if acquire && !require_current_catalog(view, g, before, &cmd.route, cmd.observed_at, batch)? {
         return Ok(reject(Reject::PermissionDenied));
     }
-    if (acquire || reserve) && !current_invalidation(view, g, before, &authority, batch)? {
+    if (acquire || reserve || quality) && !current_invalidation(view, g, before, &authority, batch)?
+    {
         return Ok(reject(Reject::PermissionDenied));
     }
     let anchor_key = state::authoritative_anchor_key(g, &intent.execution_id).map_err(err)?;
@@ -694,6 +696,7 @@ pub(crate) fn stage(
         intent.action,
         ExecutionAction::AcquireFresh { .. }
             | ExecutionAction::AcquireTenant { .. }
+            | ExecutionAction::AcquireQualityRead { .. }
             | ExecutionAction::ReplaceExpired { .. }
     ) && original_index
         .as_ref()
@@ -737,12 +740,33 @@ pub(crate) fn stage(
             return Ok(reject(reason));
         }
     };
-    if reserve
+    let slots = super::tenant::SelectedSlots {
+        view,
+        generation: g,
+        previous: before,
+        capacity: snapshot,
+        budget,
+    };
+    let parent;
+    let work_anchor = if quality {
+        parent = match slots.quality_parent(&plan.anchor, batch)? {
+            Ok(anchor) => anchor,
+            Err(reason) => {
+                advance(batch)?;
+                return Ok(reject(reason));
+            }
+        };
+        &parent
+    } else {
+        &plan.anchor
+    };
+    if (reserve || quality)
         && !crate::source::journal::permits_coordinator_work(
             view,
             selected,
             crate::source::journal::WorkReservation {
-                anchor: &plan.anchor,
+                anchor: work_anchor,
+                action: &intent.action,
                 command: cmd,
                 deadline: intent.absolute_deadline,
                 max_event_bytes: budget.max_journal_event_bytes,
@@ -754,13 +778,6 @@ pub(crate) fn stage(
     {
         return Ok(reject(Reject::PermissionDenied));
     }
-    let slots = super::tenant::SelectedSlots {
-        view,
-        generation: g,
-        previous: before,
-        capacity: snapshot,
-        budget,
-    };
     let charge = match slots.plan(
         &intent.action,
         anchor.as_ref().map(|(_, a)| a),
@@ -835,6 +852,8 @@ pub(crate) fn stage(
             recovery_drain_state: plan.anchor.recovery_drain_state,
             retired: plan.anchor.retired,
             coordinator_work: plan.anchor.coordinator_work.clone(),
+            query_tenant: plan.anchor.query_tenant.clone(),
+            quality_parent: plan.anchor.quality_parent.clone(),
         },
     };
     let receipt_value = OperationReceipt::ExecutionOwner(receipt.clone());

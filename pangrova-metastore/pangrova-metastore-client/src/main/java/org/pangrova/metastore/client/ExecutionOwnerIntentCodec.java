@@ -27,6 +27,7 @@ final class ExecutionOwnerIntentCodec {
     private static final int MAINTENANCE_ACQUIRE = 11;
     private static final int MAINTENANCE_RENEW = 12;
     private static final int MAINTENANCE_RELEASE = 13;
+    private static final int ACQUIRE_QUALITY_READ = 15;
 
     private ExecutionOwnerIntentCodec() {}
 
@@ -50,6 +51,7 @@ final class ExecutionOwnerIntentCodec {
             switch (request.getActionCase()) {
                 case CLOSE_EXPIRED_SCHEDULED_QUALITY -> ScheduledQualityRecoveryCodec.encode(out, request);
                 case ACQUIRE_MAINTENANCE, RENEW_MAINTENANCE, RELEASE_MAINTENANCE -> maintenance(out, request);
+                case ACQUIRE_QUALITY_READ -> qualityRead(out, request);
                 case ACQUIRE_FRESH -> {
                     var acquire = request.getAcquireFresh();
                     require(acquire.hasLeaseMillis() && acquire.getLeaseMillis() > 0, "Invalid execution lease");
@@ -97,6 +99,22 @@ final class ExecutionOwnerIntentCodec {
         } catch (IOException impossible) {
             throw new AssertionError(impossible);
         }
+    }
+
+    static void requireQualityParent(String executionId, String parent, long token) {
+        AnchorIdentity.requireOrdinaryExecution(parent);
+        require(!executionId.equals(parent) && token > 0, "Invalid original quality parent");
+    }
+
+    private static void qualityRead(DataOutputStream out, ExecutionOwnerMutationRequest request) throws IOException {
+        var read = request.getAcquireQualityRead();
+        requireQualityParent(request.getExecutionId(), read.getParentExecutionId(), read.getParentFencingToken());
+        require(read.getLeaseMillis() > 0, "Invalid quality read lease");
+        out.writeByte(ACQUIRE_QUALITY_READ);
+        frame(out, read.getParentExecutionId().getBytes(StandardCharsets.UTF_8));
+        out.writeLong(read.getParentFencingToken());
+        frame(out, tenantIdBytes(read.getTenantId()));
+        out.writeLong(read.getLeaseMillis());
     }
 
     static boolean maintenance(ExecutionOwnerMutationRequest request) {

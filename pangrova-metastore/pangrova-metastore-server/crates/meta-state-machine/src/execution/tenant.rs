@@ -7,7 +7,7 @@ use crate::{
 use meta_protocol::{
     execution::{
         owner::{ExecutionAction, ExecutionOwnerBudget, ExecutionOwnerRejection as Reject},
-        tenant::{slot_range, QuerySlot},
+        tenant::{quality_child_key, slot_range, QualityChild, QuerySlot},
     },
     state::{self, AnchorState},
     storage::PersistedLogId,
@@ -75,6 +75,23 @@ impl SelectedSlots<'_, '_> {
         let g = self.generation;
         let id = &after.anchor.execution_id;
         match action {
+            ExecutionAction::AcquireQualityRead { .. } => {
+                let child =
+                    QualityChild::for_anchor(after).ok_or_else(|| err("missing child identity"))?;
+                let key = child.key(g).map_err(err)?;
+                if self
+                    .view
+                    .read(Family::Auxiliary, &key)
+                    .map_err(err)?
+                    .is_some()
+                {
+                    return Ok(Err(Reject::Conflict));
+                }
+                Ok(Ok(SlotChange::Reserve {
+                    key,
+                    value: child.encode(revision).map_err(err)?,
+                }))
+            }
             ExecutionAction::AcquireTenant {
                 tenant_id,
                 max_concurrent_queries,
@@ -136,6 +153,16 @@ impl SelectedSlots<'_, '_> {
                 if matches!(action, ExecutionAction::ReplaceExpired { .. }) {
                     return Ok(Ok(SlotChange::Unchanged));
                 }
+                if let Some(child) = before.and_then(QualityChild::for_anchor) {
+                    let key = child.key(g).map_err(err)?;
+                    let value = need(self.view, Family::Auxiliary, &key)?;
+                    let (r, current) = QualityChild::decode(&value).map_err(err)?;
+                    prior(r, self.previous.index)?;
+                    if child != current {
+                        return Err(err("retiring child does not own its parent link"));
+                    }
+                    return Ok(Ok(SlotChange::Release { key, value }));
+                }
                 let Some(slot) = before.and_then(QuerySlot::for_anchor) else {
                     return Ok(Ok(SlotChange::Unchanged));
                 };
@@ -144,6 +171,67 @@ impl SelectedSlots<'_, '_> {
             }
             _ => Ok(Ok(SlotChange::Unchanged)),
         }
+    }
+
+    /// The child borrows an existing charged parent, never a caller's
+    /// concurrency allowance. Only the original foreground owner can open it.
+    pub(super) fn quality_parent(
+        &self,
+        child: &AnchorState,
+        batch: &mut AtomicBatch,
+    ) -> io::Result<Result<AnchorState, Reject>> {
+        let (id, token) = child
+            .quality_parent
+            .as_ref()
+            .ok_or_else(|| err("missing parent identity"))?;
+        let g = self.generation;
+        let key = state::authoritative_anchor_key(g, id).map_err(err)?;
+        let Some(raw) = self.view.read(Family::State, &key).map_err(err)? else {
+            return Ok(Err(Reject::Conflict));
+        };
+        let (revision, parent) = AnchorState::decode(&raw).map_err(err)?;
+        prior(revision, self.previous.index)?;
+        let grant = &parent.anchor;
+        if &grant.execution_id != id {
+            return Err(err("parent anchor key mismatch"));
+        }
+        let now = child.anchor.acquired_at;
+        if grant.fencing_token != *token
+            || grant.acquired_at > now
+            || grant.expires_at <= now
+            || parent.retired
+            || parent.recovery_drain_state != 0
+        {
+            return Ok(Err(Reject::Conflict));
+        }
+        if grant.owner_id != child.anchor.owner_id
+            || grant.owner_incarnation != child.anchor.owner_incarnation
+            || parent.quality_parent.is_some()
+            || !parent.coordinator_work_pending()
+            || parent.query_tenant != child.query_tenant
+        {
+            return Ok(Err(Reject::PermissionDenied));
+        }
+        let ik =
+            state::authoritative_owner_index_key(g, &grant.owner_id, &grant.owner_incarnation, id)
+                .map_err(err)?;
+        let iv = need(self.view, Family::Auxiliary, &ik)?;
+        let (ir, index) = state::OwnerIndex::decode(&iv).map_err(err)?;
+        if ir != revision || index.token != *token || index.version != parent.version {
+            return Err(err("parent execution owner mismatch"));
+        }
+        let slot = QuerySlot::for_anchor(&parent).ok_or_else(|| err("parent missing charge"))?;
+        let (sk, sv) = self.selected_slot(&slot)?;
+        batch
+            .compare(Family::State, &key, Some(&raw))
+            .map_err(err)?;
+        batch
+            .compare(Family::Auxiliary, &ik, Some(&iv))
+            .map_err(err)?;
+        batch
+            .compare(Family::Auxiliary, &sk, Some(&sv))
+            .map_err(err)?;
+        Ok(Ok(parent))
     }
 
     fn selected_slot(&self, expected: &QuerySlot) -> io::Result<(Vec<u8>, Vec<u8>)> {
@@ -162,8 +250,21 @@ impl SelectedSlots<'_, '_> {
     pub(super) fn execution_drained(
         &self,
         id: &str,
-        batch: Option<&mut AtomicBatch>,
+        mut batch: Option<&mut AtomicBatch>,
     ) -> io::Result<bool> {
+        // Expiry or recorded parent exit is not proof that a child stopped.
+        let key = quality_child_key(self.generation, id).map_err(err)?;
+        if self
+            .view
+            .read(Family::Auxiliary, &key)
+            .map_err(err)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        if let Some(b) = batch.as_deref_mut() {
+            b.compare(Family::Auxiliary, &key, None).map_err(err)?;
+        }
         if !crate::source::journal::permits_retirement(
             self.view,
             self.generation,

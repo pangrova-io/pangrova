@@ -89,6 +89,30 @@ pub(super) fn plan_owned_leases(
             return Err(CodecError::Inconsistent);
         }
         if !a.retired && v.expires_at > now {
+            // Yield always shortens both leases. A drain-only successor may
+            // finish cleanup but cannot resume the original execution.
+            if lease.is_some() && a.recovery_drain_state == 0 {
+                if let Some((id, token)) = &a.quality_parent {
+                    let Ok(i) = roster.binary_search_by(|(p, _)| p.anchor.execution_id.cmp(id))
+                    else {
+                        return Err(CodecError::Inconsistent);
+                    };
+                    let parent = &roster[i].0;
+                    if parent.retired
+                        || parent.quality_parent.is_some()
+                        || parent.anchor.fencing_token != *token
+                        || parent.query_tenant != a.query_tenant
+                    {
+                        return Err(CodecError::Inconsistent);
+                    }
+                    if parent.anchor.expires_at <= now
+                        || !parent.coordinator_work_pending()
+                        || parent.recovery_drain_state != 0
+                    {
+                        continue;
+                    }
+                }
+            }
             let mut next = a.clone();
             next.anchor.expires_at = expiry;
             next.version = next.version.checked_add(1).ok_or(CodecError::Bounds)?;
@@ -163,7 +187,8 @@ pub(super) fn plan(
     let (anchor, token, allocated) = match (&intent.action, current, index) {
         (
             ExecutionAction::AcquireFresh { lease_millis }
-            | ExecutionAction::AcquireTenant { lease_millis, .. },
+            | ExecutionAction::AcquireTenant { lease_millis, .. }
+            | ExecutionAction::AcquireQualityRead { lease_millis, .. },
             None,
             None,
         ) => {
@@ -174,6 +199,19 @@ pub(super) fn plan(
                 return Ok(Err(Protected));
             }
             let (token, next) = highwater.issue()?;
+            let quality_parent = if let ExecutionAction::AcquireQualityRead {
+                parent_execution_id,
+                parent_fencing_token,
+                ..
+            } = &intent.action
+            {
+                if *parent_fencing_token >= next {
+                    return Ok(Err(Conflict));
+                }
+                Some((parent_execution_id.clone(), *parent_fencing_token))
+            } else {
+                None
+            };
             (
                 AnchorState {
                     anchor: AnchorReceipt {
@@ -188,11 +226,14 @@ pub(super) fn plan(
                     recovery_drain_state: 0,
                     retired: false,
                     query_tenant: match &intent.action {
-                        ExecutionAction::AcquireTenant { tenant_id, .. } => Some(tenant_id.clone()),
+                        ExecutionAction::AcquireTenant { tenant_id, .. }
+                        | ExecutionAction::AcquireQualityRead { tenant_id, .. } => {
+                            Some(tenant_id.clone())
+                        }
                         _ => None,
                     },
                     coordinator_work: None,
-                    quality_parent: None,
+                    quality_parent,
                 },
                 token,
                 true,
@@ -211,6 +252,9 @@ pub(super) fn plan(
                 || current.recovery_drain_state != 0
             {
                 return Ok(Err(Conflict));
+            }
+            if current.quality_parent.is_some() {
+                return Ok(Err(PermissionDenied));
             }
             let mut out = current.clone();
             if matches!(

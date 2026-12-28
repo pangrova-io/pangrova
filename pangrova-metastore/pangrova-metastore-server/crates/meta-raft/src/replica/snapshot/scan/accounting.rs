@@ -104,6 +104,7 @@ impl GenerationQuota {
             anchor
                 .quality_parent
                 .as_ref()
+                .filter(|_| !anchor.retired)
                 .map(|(parent, _)| (parent, parents)),
         ) {
             self.unique_records = self

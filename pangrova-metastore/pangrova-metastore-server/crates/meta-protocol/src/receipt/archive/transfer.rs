@@ -64,6 +64,8 @@ impl ArchiveActor {
             || a.acquired_at > clock
             || a.expires_at <= clock
             || current.recovery_drain_state != 0
+            || current.quality_parent.is_some()
+            || current.retired
         {
             return Err(CodecError::Inconsistent);
         }
@@ -1866,6 +1868,16 @@ mod tests {
             coordinator_work: None,
             quality_parent: None,
         }
+    }
+    #[test]
+    fn borrowed_quality_execution_is_not_an_archive_grant() {
+        let authority = actor(2);
+        let mut child = anchor(&authority, 30);
+        authority.actor.require_current(&child, time(5)).unwrap();
+        child.query_tenant = Some("tenant".into());
+        child.quality_parent = Some(("parent".into(), 1));
+        child.encode(1).unwrap();
+        assert!(authority.actor.require_current(&child, time(5)).is_err());
     }
     fn target(state: &ArchiveTransferState, kind: SlotKind, bytes: &[u8]) -> ImmutableObjectTarget {
         ImmutableObjectTarget {

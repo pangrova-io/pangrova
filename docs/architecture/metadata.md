@@ -223,6 +223,15 @@ renewal and yield against the complete selected roster. A capacity rejection
 does not update a subset of leases. The protocol owns canonical intent
 validation, receipts and the window proof shared with snapshot verification.
 
+A quality read can borrow one charged query slot. The state machine checks
+the live parent owner, its exact fencing token, the accepted journal entry,
+active Coordinator work and the tenant reservation in one view. The child
+anchor and the unique parent-to-child entry in the auxiliary index commit
+together. The original parent ID, token and tenant remain on the child
+receipt after retirement. Snapshot validation reconstructs the active links
+and checks them against the anchors. A historical receipt cannot reactivate
+a retired link.
+
 Genesis and target bootstrap check the selected membership against the
 signed initial commitment. Each Root replica retains one verified history
 record for peer traffic and readiness checks. Every check rereads the

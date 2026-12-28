@@ -498,6 +498,15 @@ nested child, or a stale parent cannot acquire this reservation. An interrupted
 parent retains the charge until recovery can retire it after the reader drains.
 Scheduled checks acquire their own capacity under the maintenance term.
 
+On the MetaServer path, the Coordinator obtains a separately fenced child
+through the execution owner API. A child cannot reserve Coordinator work,
+start an ordinary statement or lend the slot again. The parent retains its
+charge through expiry and recorded work exit until the child has drained and
+retired. A lost reply requires resolution of the original operation before
+the caller can release the child. This reservation alone grants no table
+access. The dedicated QUERY endpoint supports rule management only. It does
+not yet execute checks or scheduled evaluations.
+
 When the committed read passes, the write gate also checks a provable literal
 append. An eligible INSERT has one elected connector PageSink task, one closed
 output manifest and a source-free literal input. The coordinator verifies the

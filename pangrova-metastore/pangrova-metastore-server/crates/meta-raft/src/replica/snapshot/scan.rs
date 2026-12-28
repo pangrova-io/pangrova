@@ -47,7 +47,7 @@ impl SnapshotOwner {
             );
         }
         // Original execution_anchor execution_id is globally unique; V362
-        // additionally gives each non-null quality_parent_id at most one
+        // additionally gives each non-null quality_parent_id at most one live
         // child. Prove exact (not probabilistic) uniqueness across the
         // bounded whole generation, even across logical scope prefixes.
         let mut executions = BTreeSet::new();

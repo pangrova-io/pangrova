@@ -14,6 +14,7 @@ use meta_protocol::{
         ExecutionOwnerReceipt, ExecutionOwnerRejection, ExpectedExecution, ScheduledQualityCursor,
     },
     rpc as wire,
+    state::AnchorState,
 };
 use meta_raft::replica::ReadFailure;
 use prost::Message;
@@ -73,6 +74,12 @@ pub(super) fn mutation(
         A::ReleaseMaintenance(v) => ExecutionAction::ReleaseMaintenance {
             epoch: required(v.epoch, "maintenance epoch")?,
         },
+        A::AcquireQualityRead(v) => ExecutionAction::AcquireQualityRead {
+            parent_execution_id: v.parent_execution_id,
+            parent_fencing_token: required(v.parent_fencing_token, "quality parent fencing token")?,
+            tenant_id: v.tenant_id,
+            lease_millis: required(v.lease_millis, "quality read lease")?,
+        },
         A::AcquireFresh(v) => {
             let lease_millis = required(v.lease_millis, "execution lease")?;
             match v.tenant_permit {
@@ -131,7 +138,25 @@ pub(super) fn mutation(
     }
     Ok((r, intent, digest))
 }
-pub(super) fn coordinator_work(work: CoordinatorWork) -> wire::ExecutionCoordinatorWork {
+// Exact resolution and current ownership must expose the same parent identity.
+pub(super) fn ownership(state: AnchorState) -> wire::PersistedExecutionOwnership {
+    wire::PersistedExecutionOwnership {
+        anchor: Some(anchor(state.anchor)),
+        version: Some(state.version),
+        recovery_drain_state: Some(state.recovery_drain_state.into()),
+        retired: Some(state.retired),
+        coordinator_work: state.coordinator_work.map(coordinator_work),
+        quality_parent: state.quality_parent.map(|(execution_id, token)| {
+            wire::ExecutionQualityParent {
+                execution_id,
+                fencing_token: Some(token),
+            }
+        }),
+        query_tenant: state.query_tenant,
+    }
+}
+
+fn coordinator_work(work: CoordinatorWork) -> wire::ExecutionCoordinatorWork {
     wire::ExecutionCoordinatorWork {
         token: Some(work.token),
         domain_id: work.domain_id,
@@ -186,18 +211,22 @@ pub(super) fn receipt(
         }
         ExecutionOwnerOutcome::Maintenance { term } => Outcome::Maintenance(maintenance_term(term)),
         ExecutionOwnerOutcome::Anchor {
-            anchor: a,
+            anchor,
             anchor_version,
             recovery_drain_state,
             retired,
-            coordinator_work: work,
-        } => Outcome::Anchor(wire::PersistedExecutionOwnership {
-            coordinator_work: work.map(coordinator_work),
-            anchor: Some(anchor(a)),
-            version: Some(anchor_version),
-            recovery_drain_state: Some(recovery_drain_state.into()),
-            retired: Some(retired),
-        }),
+            coordinator_work,
+            quality_parent,
+            query_tenant,
+        } => Outcome::Anchor(ownership(AnchorState {
+            anchor,
+            version: anchor_version,
+            recovery_drain_state,
+            retired,
+            coordinator_work,
+            quality_parent,
+            query_tenant,
+        })),
         ExecutionOwnerOutcome::RenewedOwned { anchors } => {
             Outcome::RenewedOwned(wire::ExecutionRenewedOwned {
                 anchors: anchors.into_iter().map(anchor).collect(),
@@ -367,6 +396,8 @@ mod bulk_wire_tests {
             owner,
             outcome: ExecutionOwnerOutcome::Anchor {
                 anchor: anchors[0].clone(),
+                quality_parent: None,
+                query_tenant: Some("tenant".into()),
                 coordinator_work: Some(CoordinatorWork {
                     token: anchors[0].fencing_token,
                     domain_id: "12345678-1234-4234-9234-123456789abc".into(),

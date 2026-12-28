@@ -42,7 +42,7 @@ pub fn require_scope(scope: &[u8]) -> Result<(), CodecError> {
     }
     Ok(())
 }
-pub(super) fn id(v: &str) -> Result<(), CodecError> {
+pub(crate) fn id(v: &str) -> Result<(), CodecError> {
     state::authoritative_anchor_key(1, v)?;
     if v == ROOT_RECOVERY_EXECUTION_ID {
         return Err(bad());
@@ -1170,6 +1170,12 @@ pub enum ExecutionAction {
     AcquireFresh {
         lease_millis: i64,
     },
+    AcquireQualityRead {
+        parent_execution_id: String,
+        parent_fencing_token: i64,
+        tenant_id: String,
+        lease_millis: i64,
+    },
     AcquireTenant {
         lease_millis: i64,
         tenant_id: String,
@@ -1310,6 +1316,26 @@ impl ExecutionOwnerIntent {
                 p.push(1);
                 p.extend(lease_millis.to_be_bytes())
             }
+            ExecutionAction::AcquireQualityRead {
+                parent_execution_id,
+                parent_fencing_token,
+                tenant_id,
+                lease_millis,
+            } => {
+                id(parent_execution_id)?;
+                super::tenant::validate_id(tenant_id)?;
+                if parent_execution_id == &self.execution_id
+                    || *parent_fencing_token <= 0
+                    || *lease_millis <= 0
+                {
+                    return Err(bad());
+                }
+                p.push(15);
+                framed(p, parent_execution_id.as_bytes())?;
+                p.extend(parent_fencing_token.to_be_bytes());
+                framed(p, tenant_id.as_bytes())?;
+                p.extend(lease_millis.to_be_bytes());
+            }
             ExecutionAction::AcquireTenant {
                 lease_millis,
                 tenant_id,
@@ -1401,6 +1427,12 @@ impl ExecutionOwnerIntent {
                 epoch: c.u64()? as i64,
             },
             1 => ExecutionAction::AcquireFresh {
+                lease_millis: c.u64()? as i64,
+            },
+            15 => ExecutionAction::AcquireQualityRead {
+                parent_execution_id: read_id(c)?,
+                parent_fencing_token: c.u64()? as i64,
+                tenant_id: super::tenant::read_id(c)?,
                 lease_millis: c.u64()? as i64,
             },
             7 => ExecutionAction::AcquireTenant {
@@ -1577,6 +1609,8 @@ pub enum ExecutionOwnerOutcome {
         recovery_drain_state: u8,
         retired: bool,
         coordinator_work: Option<CoordinatorWork>,
+        quality_parent: Option<(String, i64)>,
+        query_tenant: Option<String>,
     },
     RenewedOwned {
         anchors: Vec<AnchorReceipt>,
@@ -1634,24 +1668,23 @@ impl ExecutionOwnerReceipt {
                 recovery_drain_state,
                 retired,
                 coordinator_work,
+                quality_parent,
+                query_tenant,
             } => {
                 self.require_anchor_owner(anchor)?;
-                if *anchor_version <= 0 || *recovery_drain_state > 2 {
-                    return Err(bad());
-                }
                 p.push(1);
-                state::append_anchor(anchor, &mut p)?;
-                p.extend(anchor_version.to_be_bytes());
-                p.push(*recovery_drain_state);
-                p.push(u8::from(*retired));
-                CoordinatorWork::append(
-                    coordinator_work.as_ref(),
-                    anchor,
-                    *anchor_version,
-                    *recovery_drain_state,
-                    *retired,
-                    &mut p,
-                )?;
+                p.extend(
+                    AnchorState {
+                        anchor: anchor.clone(),
+                        version: *anchor_version,
+                        recovery_drain_state: *recovery_drain_state,
+                        retired: *retired,
+                        coordinator_work: coordinator_work.clone(),
+                        quality_parent: quality_parent.clone(),
+                        query_tenant: query_tenant.clone(),
+                    }
+                    .payload()?,
+                );
             }
             ExecutionOwnerOutcome::RenewedOwned { anchors }
             | ExecutionOwnerOutcome::ClaimedExpired { anchors } => {
@@ -1739,17 +1772,18 @@ impl ExecutionOwnerReceipt {
         let owner = coordinator::read_fence(&mut c)?;
         let tag = c.u8()?;
         let outcome = match tag {
-            1 => ExecutionOwnerOutcome::Anchor {
-                anchor: state::read_anchor(&mut c)?,
-                anchor_version: c.u64()? as i64,
-                recovery_drain_state: c.u8()?,
-                retired: match c.u8()? {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(CodecError::NonCanonical),
-                },
-                coordinator_work: CoordinatorWork::read(&mut c)?,
-            },
+            1 => {
+                let state = AnchorState::read_payload(&mut c)?;
+                ExecutionOwnerOutcome::Anchor {
+                    anchor: state.anchor,
+                    anchor_version: state.version,
+                    recovery_drain_state: state.recovery_drain_state,
+                    retired: state.retired,
+                    coordinator_work: state.coordinator_work,
+                    quality_parent: state.quality_parent,
+                    query_tenant: state.query_tenant,
+                }
+            }
             2 | 5 => {
                 let count = usize::try_from(c.u32()?).map_err(|_| CodecError::Bounds)?;
                 if count > max_anchors || count > c.rest.len() / 40 {
@@ -1829,6 +1863,8 @@ impl ExecutionOwnerReceipt {
                     recovery_drain_state: 0,
                     retired: false,
                     coordinator_work: Some(work),
+                    quality_parent: None,
+                    query_tenant: Some(_),
                 },
                 ExecutionAction::ReserveCoordinatorWork { old, domain_id }
                 | ExecutionAction::ExitCoordinatorWork { old, domain_id },
@@ -1853,10 +1889,35 @@ impl ExecutionOwnerReceipt {
                     recovery_drain_state: 0,
                     retired: false,
                     coordinator_work: None,
+                    quality_parent,
+                    query_tenant,
                 },
-                ExecutionAction::AcquireFresh { .. } | ExecutionAction::AcquireTenant { .. },
+                action,
             ) if anchor.execution_id == intent.execution_id
-                && anchor.expires_at > anchor.acquired_at =>
+                && anchor.expires_at > anchor.acquired_at
+                && match action {
+                    ExecutionAction::AcquireFresh { .. } => {
+                        quality_parent.is_none() && query_tenant.is_none()
+                    }
+                    ExecutionAction::AcquireTenant { tenant_id, .. } => {
+                        quality_parent.is_none() && query_tenant.as_ref() == Some(tenant_id)
+                    }
+                    ExecutionAction::AcquireQualityRead {
+                        parent_execution_id,
+                        parent_fencing_token,
+                        tenant_id,
+                        lease_millis,
+                    } => {
+                        quality_parent.as_ref().is_some_and(|(id, token)| {
+                            id == parent_execution_id
+                                && token == parent_fencing_token
+                                && anchor.fencing_token > *token
+                        }) && query_tenant.as_ref() == Some(tenant_id)
+                            && state::plus_millis(anchor.acquired_at, *lease_millis)?
+                                == anchor.expires_at
+                    }
+                    _ => false,
+                } =>
             {
                 Ok(())
             }
@@ -1867,6 +1928,7 @@ impl ExecutionOwnerReceipt {
                     recovery_drain_state: 1,
                     retired: false,
                     coordinator_work,
+                    ..
                 },
                 ExecutionAction::ReplaceExpired { old, .. },
             ) if anchor.execution_id == intent.execution_id
@@ -1940,6 +2002,7 @@ pub enum ExecutionRelativeValue {
     WindowIndex(ExecutionReadWindowIndex),
     ExpiryIndex(ExecutionExpiryIndex),
     QuerySlot(super::tenant::QuerySlot),
+    QualityChild(super::tenant::QualityChild),
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExecutionRelativeRecord {
@@ -2023,6 +2086,15 @@ pub fn validate_relative_record(
                 window_index_key(1, &execution, read_id)?,
                 r,
                 ExecutionRelativeValue::WindowIndex(v),
+            )
+        }
+        (super::tenant::CHILD_TAG, true) => {
+            let (revision, child) = super::tenant::QualityChild::decode(value)?;
+            c.take(c.rest.len())?;
+            (
+                child.key(1)?,
+                revision,
+                ExecutionRelativeValue::QualityChild(child),
             )
         }
         (super::tenant::SLOT_TAG, true) => {
@@ -2115,6 +2187,15 @@ mod tests {
                     max_concurrent_queries: 3,
                 },
             ),
+            (
+                "quality",
+                ExecutionAction::AcquireQualityRead {
+                    parent_execution_id: "parent".into(),
+                    parent_fencing_token: 7,
+                    tenant_id: "租户a".into(),
+                    lease_millis: 5000,
+                },
+            ),
             ("retire", ExecutionAction::Retire { old: own.clone() }),
             (
                 "reserve-work",
@@ -2146,6 +2227,7 @@ mod tests {
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>();
             let expected = match name {
+                "quality" => "7a6c053de17175425aeec9b0aab9d0165db0dc002d912f4800c4445a24a3481d",
                 "acquire" => "af93353ad1c61fa6262be82c50d3a264532ecfe49e7d22b76ff14d84937e85bf",
                 "replace" => "43bae4939ca6ece15148c08ad7967f7e6b8f8ccdce094d32a52c98019c59b888",
                 "limited" => "8dda656223336918e837868c5c33120f81046eb513ee9052acc697b92e7b87d6",
@@ -2185,6 +2267,76 @@ mod tests {
                     .map(|b| format!("{b:02x}"))
                     .collect::<String>()
             );
+        }
+    }
+    #[test]
+    fn quality_receipt_binds_its_parent_tenant_token_and_granted_duration() {
+        let i = intent(
+            "owner",
+            ExecutionAction::AcquireQualityRead {
+                parent_execution_id: "parent".into(),
+                parent_fencing_token: 7,
+                tenant_id: "tenant".into(),
+                lease_millis: 5000,
+            },
+        );
+        assert_eq!(
+            ExecutionOwnerIntent::decode_body(&i.encode_body().unwrap()).unwrap(),
+            i
+        );
+        let r = ExecutionOwnerReceipt {
+            operation_id: i.operation_id.clone(),
+            intent_sha256: i.digest().unwrap(),
+            absolute_deadline: i.absolute_deadline,
+            applied_revision: 10,
+            owner: i.owner.clone(),
+            outcome: ExecutionOwnerOutcome::Anchor {
+                anchor: AnchorReceipt {
+                    execution_id: i.execution_id.clone(),
+                    owner_id: "owner".into(),
+                    owner_incarnation: "inc".into(),
+                    fencing_token: 8,
+                    acquired_at: t(1),
+                    expires_at: t(6),
+                },
+                anchor_version: 1,
+                recovery_drain_state: 0,
+                retired: false,
+                coordinator_work: None,
+                query_tenant: Some("tenant".into()),
+                quality_parent: Some(("parent".into(), 7)),
+            },
+        };
+        let raw = r.encode(32768).unwrap();
+        let restored = ExecutionOwnerReceipt::decode(&raw, 32768, 1).unwrap();
+        assert_eq!(restored, r);
+        restored.require_replay(&i).unwrap();
+        for test in 0..7 {
+            let mut bad = r.clone();
+            let ExecutionOwnerOutcome::Anchor {
+                anchor,
+                query_tenant,
+                quality_parent,
+                ..
+            } = &mut bad.outcome
+            else {
+                unreachable!()
+            };
+            match test {
+                0 => *quality_parent = None,
+                1 => *quality_parent = Some(("other".into(), 7)),
+                2 => *query_tenant = Some("other".into()),
+                3 => anchor.expires_at = t(7),
+                4 => *quality_parent = Some(("parent".into(), 8)),
+                5 => *query_tenant = None,
+                _ => *quality_parent = Some((i.execution_id.clone(), 7)),
+            }
+            if test < 4 {
+                bad.encode(32768).unwrap();
+                assert!(bad.require_replay(&i).is_err());
+            } else {
+                assert!(bad.encode(32768).is_err());
+            }
         }
     }
     #[test]
@@ -2281,6 +2433,8 @@ mod tests {
                 retired: false,
                 recovery_drain_state: 0,
                 coordinator_work: Some(work),
+                quality_parent: None,
+                query_tenant: Some("tenant".into()),
             },
         };
         let accepted = receipt(marker.clone());

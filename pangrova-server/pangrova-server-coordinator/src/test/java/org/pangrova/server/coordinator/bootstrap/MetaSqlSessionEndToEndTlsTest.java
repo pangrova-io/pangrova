@@ -2378,6 +2378,7 @@ final class MetaSqlSessionEndToEndTlsTest {
         private PersistedExecutionOwnership.Builder owner(String id) {
             var anchor = state.anchors.get(id);
             return PersistedExecutionOwnership.newBuilder().setVersion(1).setRetired(false)
+                    .setQueryTenant(state.admissions.get(id).tenant())
                     .setRecoveryDrainState(0).setAnchor(CurrentExecutionAnchor.newBuilder()
                             .setExecutionId(id).setOwnerId(anchor.ownerId())
                             .setOwnerIncarnation(anchor.ownerIncarnation())

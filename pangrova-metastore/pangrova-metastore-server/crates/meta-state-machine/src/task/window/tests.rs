@@ -261,6 +261,17 @@ fn sparse_slot_preserves_lease_expiry_and_requires_drain_before_quota_release() 
             advance(10, 9, &anchor, open.clone()),
             Err(Reject::ClockRegression)
         );
+        let mut child = anchor.clone();
+        child.quality_parent = Some(("parent".into(), 8));
+        child.query_tenant = Some("tenant".into());
+        let mut recovery = anchor.clone();
+        recovery.recovery_drain_state = 1;
+        for excluded in [&child, &recovery] {
+            assert_eq!(
+                advance(10, 10, excluded, open.clone()),
+                Err(Reject::PermissionDenied)
+            );
+        }
         assert_eq!(advance(10, 10, &anchor, open), Ok((1, 4, 4, 0)));
         let reserve = |slot_index, attempt_id| Action::Reserve {
             owner_fence: owner.clone(),
@@ -293,6 +304,12 @@ fn sparse_slot_preserves_lease_expiry_and_requires_drain_before_quota_release() 
             plan_roster_sha256: [1; 32],
             request_checksum: [7; 32],
         };
+        for excluded in [&child, &recovery] {
+            assert_eq!(
+                advance(13, 14, excluded, dispatch.clone()),
+                Err(Reject::PermissionDenied)
+            );
+        }
         let mut renewed = anchor.clone();
         renewed.version += 1;
         renewed.anchor.expires_at = instant(40);

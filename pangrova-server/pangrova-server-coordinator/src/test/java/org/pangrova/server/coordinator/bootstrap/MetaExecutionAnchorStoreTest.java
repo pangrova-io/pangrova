@@ -38,6 +38,7 @@ import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationResponse;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerRejected;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerServiceGrpc;
 import org.pangrova.protocol.meta.v1.ExecutionOwnershipObservation;
+import org.pangrova.protocol.meta.v1.ExecutionQualityParent;
 import org.pangrova.protocol.meta.v1.ExecutionRenewedOwned;
 import org.pangrova.protocol.meta.v1.PersistedExecutionOwnership;
 import org.pangrova.protocol.meta.v1.RaftLogId;
@@ -155,6 +156,94 @@ final class MetaExecutionAnchorStoreTest {
         assertEquals(9, granted.fencingToken());
         assertEquals(service.readDeadline, service.original.getAbsoluteDeadline());
         assertResolvedOnce();
+    }
+
+    private static ExecutionAnchor qualityParent(String incarnation) {
+        var now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        return new ExecutionAnchor("parent", "coord", incarnation, 7, now.minusSeconds(1), now.plusSeconds(20));
+    }
+
+    @Test
+    void lostChildReceiptResolvesOnceWithoutAnotherPermitOrCoordinatorWork() {
+        service.reply = Reply.LOST;
+        var parent = qualityParent("one");
+        var grant = store.tryAcquireQualityRead("query", parent, LEASE, "租户a").orElseThrow();
+        assertResolvedOnce();
+        assertFalse(service.original.hasAcquireFresh());
+        var action = service.original.getAcquireQualityRead();
+        assertEquals("parent", action.getParentExecutionId());
+        assertEquals(parent.fencingToken(), action.getParentFencingToken());
+        assertEquals("租户a", action.getTenantId());
+        assertEquals(LEASE.toMillis(), action.getLeaseMillis());
+        assertTrue(grant.publicationRevision().isEmpty());
+        assertFalse(store.reserveCoordinatorStatement(grant.anchor(), parent.expiresAt()));
+        assertEquals(1, service.mutations.get());
+        assertTrue(store.releaseLocallyDrainedQuery(grant.anchor()));
+        assertEquals(1, service.retirements.get());
+        assertEquals("query", service.original.getExecutionId());
+        assertEquals(9, service.original.getRetireOwner().getExpected().getFencingToken());
+        assertEquals(7, service.persisted.getQualityParent().getFencingToken());
+        assertEquals("租户a", service.persisted.getQueryTenant());
+        assertTrue(store.isQueryRetired("query"));
+    }
+
+    @Test
+    void wrongParentInvalidTenantAndDrainCannotSubmitAChild() {
+        var parent = qualityParent("one");
+        assertThrows(IllegalArgumentException.class,
+                () -> store.tryAcquireQualityRead("query", qualityParent("other"), LEASE, "tenant"));
+        assertThrows(IllegalArgumentException.class,
+                () -> store.tryAcquireQualityRead("parent", parent, LEASE, "tenant"));
+        assertThrows(IllegalArgumentException.class,
+                () -> store.tryAcquireQualityRead("query", parent, LEASE, " tenant"));
+        service.ready = false;
+        assertThrows(IllegalStateException.class,
+                () -> store.tryAcquireQualityRead("query", parent, LEASE, "tenant"));
+        assertEquals(0, service.mutations.get());
+        service.ready = true;
+        service.denial = ExecutionOwnerRejected.Reason.PROTECTED;
+        assertTrue(store.tryAcquireQualityRead("query", parent, LEASE, "tenant").isEmpty());
+        assertEquals(1, service.mutations.get());
+        assertTrue(service.original.hasAcquireQualityRead());
+    }
+
+    @Test
+    void unresolvedChildCannotBeReenteredOrPublishedAndOnlyRetiresItsOwnGrant() {
+        service.reply = Reply.MISSING;
+        var parent = qualityParent("one");
+        assertThrows(IllegalStateException.class,
+                () -> store.tryAcquireQualityRead("query", parent, LEASE, "tenant"));
+        assertThrows(IllegalStateException.class,
+                () -> store.tryAcquireQualityRead("query", parent, LEASE, "tenant"));
+        assertResolvedOnce();
+        var original = service.original;
+        service.reply = Reply.LIVE;
+        var expected = service.persisted.getQualityParent();
+        service.persisted = service.persisted.toBuilder().setQualityParent(expected.toBuilder().setFencingToken(6))
+                .build();
+        assertEquals(List.of(), store.renewOwned("coord", "one", LEASE));
+        assertEquals(original, service.resolved);
+        assertEquals(0, service.retirements.get());
+        service.persisted = service.persisted.toBuilder().setQualityParent(expected).setQueryTenant("other").build();
+        assertEquals(List.of(), store.renewOwned("coord", "one", LEASE));
+        assertEquals(0, service.retirements.get());
+        service.persisted = service.persisted.toBuilder().setQueryTenant("tenant").build();
+        assertEquals(List.of(), store.renewOwned("coord", "one", LEASE));
+        assertEquals(1, service.acquisitions.get());
+        assertEquals(0, service.yields.get());
+        assertEquals(1, service.retirements.get());
+        assertEquals("query", service.original.getExecutionId());
+        assertEquals(9, service.original.getRetireOwner().getExpected().getFencingToken());
+        assertTrue(store.isQueryRetired("query"));
+    }
+
+    @Test
+    void unchargedExecutionCannotStartCoordinatorWork() {
+        var grant = store.tryAcquire("query", "coord", "one", LEASE).orElseThrow();
+        assertFalse(service.persisted.hasQueryTenant());
+        assertFalse(store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+        assertEquals(1, service.mutations.get());
+        assertFalse(service.persisted.hasCoordinatorWork());
     }
 
     @Test
@@ -1651,8 +1740,19 @@ final class MetaExecutionAnchorStoreTest {
                     grant = grant.toBuilder().setFencingToken(persisted.getAnchor().getFencingToken() + 1).build();
                 }
                 long version = replace ? request.getReplaceExpired().getExpected().getVersion() + 1 : 1;
-                persisted = PersistedExecutionOwnership.newBuilder().setVersion(version)
-                        .setRecoveryDrainState(replace ? 1 : 0).setRetired(false).setAnchor(grant).build();
+                var next = PersistedExecutionOwnership.newBuilder().setVersion(version)
+                        .setRecoveryDrainState(replace ? 1 : 0).setRetired(false).setAnchor(grant);
+                if (request.hasAcquireQualityRead()) {
+                    var read = request.getAcquireQualityRead();
+                    next.setQueryTenant(read.getTenantId()).setQualityParent(ExecutionQualityParent.newBuilder()
+                            .setExecutionId(read.getParentExecutionId()).setFencingToken(read.getParentFencingToken()));
+                } else if (request.getAcquireFresh().hasTenantPermit()) {
+                    next.setQueryTenant(request.getAcquireFresh().getTenantPermit().getTenantId());
+                } else if (replace && persisted != null && persisted.hasQueryTenant()) {
+                    next.setQueryTenant(persisted.getQueryTenant());
+                    if (persisted.hasQualityParent()) next.setQualityParent(persisted.getQualityParent());
+                }
+                persisted = next.build();
                 result.setAnchor(persisted);
             }
             if (inheritedWork != null && (request.hasReplaceExpired() || request.hasClaimExpired())) {

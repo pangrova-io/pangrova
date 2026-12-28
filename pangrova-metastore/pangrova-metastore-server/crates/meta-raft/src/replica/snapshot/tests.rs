@@ -277,6 +277,7 @@ fn attach_parent(
     let old = row.2.len();
     let (ar, mut anchor) = AnchorState::decode(&row.2).unwrap();
     anchor.quality_parent = Some((parent.execution_id.clone(), parent.fencing_token));
+    anchor.query_tenant = Some("tenant".into());
     row.2 = anchor.encode(ar).unwrap();
     let delta = row.2.len().checked_sub(old).unwrap() as u64;
     let key = owner::protection_key(1, child).unwrap();

@@ -792,6 +792,8 @@ fn original_mixed_roster_counts_exact_nonempty_anchor_and_holds_acquire() {
             anchor: anchor.clone(),
             anchor_version: 1,
             coordinator_work: None,
+            query_tenant: None,
+            quality_parent: None,
             recovery_drain_state: 0,
             retired: false,
         },

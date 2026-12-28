@@ -365,10 +365,7 @@ public final class ExecutionOwnerClient {
         var acquired = MetaWireCodec.decodeInstant(anchor.getAcquiredAt());
         var expires = MetaWireCodec.decodeInstant(anchor.getExpiresAt());
         switch (original.getActionCase()) {
-            case ACQUIRE_FRESH -> require(persisted.getVersion() == 1 && persisted.getRecoveryDrainState() == 0
-                    && !persisted.hasCoordinatorWork()
-                    && expires.equals(acquired.plusMillis(original.getAcquireFresh().getLeaseMillis())),
-                    "Different fresh execution receipt");
+            case ACQUIRE_FRESH, ACQUIRE_QUALITY_READ -> requireFresh(original, persisted, acquired, expires);
             case REPLACE_EXPIRED -> {
                 var old = original.getReplaceExpired().getExpected();
                 require(old.getVersion() < Long.MAX_VALUE && persisted.getVersion() == old.getVersion() + 1
@@ -399,6 +396,29 @@ public final class ExecutionOwnerClient {
             }
             default -> throw new IllegalArgumentException("Unexpected individual execution action");
         }
+    }
+
+    private static void requireFresh(ExecutionOwnerMutationRequest original, PersistedExecutionOwnership persisted,
+            Instant acquired, Instant expires) {
+        long lease;
+        if (original.hasAcquireQualityRead()) {
+            var read = original.getAcquireQualityRead();
+            var parent = persisted.getQualityParent();
+            require(persisted.hasQualityParent() && parent.getExecutionId().equals(read.getParentExecutionId())
+                    && parent.getFencingToken() == read.getParentFencingToken()
+                    && persisted.getQueryTenant().equals(read.getTenantId()),
+                    "Different quality read parent or tenant");
+            lease = read.getLeaseMillis();
+        } else {
+            var fresh = original.getAcquireFresh();
+            require(!persisted.hasQualityParent() && fresh.hasTenantPermit() == persisted.hasQueryTenant()
+                    && fresh.getTenantPermit().getTenantId().equals(persisted.getQueryTenant()),
+                    "Different fresh execution tenant permit");
+            lease = fresh.getLeaseMillis();
+        }
+        require(persisted.getVersion() == 1 && persisted.getRecoveryDrainState() == 0
+                && !persisted.hasCoordinatorWork() && expires.equals(acquired.plusMillis(lease)),
+                "Different fresh execution receipt");
     }
 
     private static void requireSameGrant(ExecutionExpectedOwner old, PersistedExecutionOwnership persisted) {
@@ -453,6 +473,7 @@ public final class ExecutionOwnerClient {
                 "Missing exact persisted ownership fields");
         var anchor = value.getAnchor();
         requireAnchor(anchor, executionId);
+        requireQueryBinding(value, anchor);
         if (!value.hasCoordinatorWork()) return;
         var work = value.getCoordinatorWork();
         ExecutionOwnerIntentCodec.requireWorkDomain(work.getDomainId());
@@ -460,8 +481,20 @@ public final class ExecutionOwnerClient {
         require(work.hasToken() && work.getToken() > 0 && work.hasExited() && value.getVersion() > 1,
                 "Invalid persisted Coordinator work");
         requireWorkGrant(work, anchor.getFencingToken(), anchor.getOwnerIncarnation());
-        require(work.getExited() || (!value.getRetired() && value.getRecoveryDrainState() == 0),
-                "Retired or recovering execution with active Coordinator work");
+        require(work.getExited()
+                || (value.hasQueryTenant() && !value.getRetired() && value.getRecoveryDrainState() == 0),
+                "Active Coordinator work requires a charged execution outside recovery");
+    }
+
+    private static void requireQueryBinding(PersistedExecutionOwnership value, CurrentExecutionAnchor anchor) {
+        if (value.hasQueryTenant()) requireTenantId(value.getQueryTenant());
+        if (value.hasQualityParent()) {
+            var parent = value.getQualityParent();
+            ExecutionOwnerIntentCodec.requireQualityParent(
+                    anchor.getExecutionId(), parent.getExecutionId(), parent.getFencingToken());
+            require(value.hasQueryTenant() && parent.getFencingToken() < anchor.getFencingToken()
+                    && !value.hasCoordinatorWork(), "Invalid original quality read ownership");
+        }
     }
 
     private static void requireWorkGrant(ExecutionCoordinatorWork work, long token, String incarnation) {

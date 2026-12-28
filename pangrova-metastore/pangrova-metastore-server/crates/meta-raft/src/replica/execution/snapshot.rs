@@ -6,6 +6,7 @@ use meta_protocol::{
         ExecutionReadWindow, ExecutionReadWindowIndex, ExecutionRelativeValue,
         ExecutionTokenHighwater, WindowProof,
     },
+    execution::tenant::{QualityChild, QuerySlot},
     root::directory::EXECUTION_OWNER_SCOPE,
     snapshot::SnapshotManifest,
     state::{self, AnchorState, OwnerIndex, RelativeValue, ValidatedRelativeRecord},
@@ -81,7 +82,7 @@ fn primary(
 
 // Check each retained witness against its primary with one point read. The
 // reverse direction would incorrectly require already archived receipts.
-fn require_work_history(
+fn require_grant_history(
     view: &ReadView<'_>,
     g: u64,
     manifest: &SnapshotManifest,
@@ -92,12 +93,30 @@ fn require_work_history(
         anchor_version,
         recovery_drain_state,
         retired,
-        coordinator_work: Some(original),
+        coordinator_work,
+        quality_parent,
+        query_tenant,
     } = &receipt.outcome
     else {
         return Ok(());
     };
     let (revision, current) = selected_anchor(view, g, manifest, &anchor.execution_id)?;
+    if &current.quality_parent != quality_parent
+        || &current.query_tenant != query_tenant
+        || revision < receipt.applied_revision
+        || current.version < *anchor_version
+        || (revision == receipt.applied_revision
+            && (current.version != *anchor_version
+                || current.anchor != *anchor
+                || current.recovery_drain_state != *recovery_drain_state
+                || current.retired != *retired
+                || &current.coordinator_work != coordinator_work))
+    {
+        return Err(err("execution anchor differs from retained grant"));
+    }
+    let Some(original) = coordinator_work else {
+        return Ok(());
+    };
     let Some(work) = &current.coordinator_work else {
         return Err(err("execution anchor lost retained Coordinator work"));
     };
@@ -243,6 +262,8 @@ pub(in crate::replica) struct ExecutionAccounting {
     expiries: u64,
     expected_expiries: u64,
     charged: u64,
+    active_children: u64,
+    child_links: u64,
     pending_exits: u64,
     slots: u64,
     task_windows: u64,
@@ -301,7 +322,13 @@ impl ExecutionAccounting {
                         .checked_add(1)
                         .ok_or_else(|| err("execution pending work count overflow"))?;
                 }
-                if a.query_tenant.is_some() && !a.retired {
+                if QualityChild::for_anchor(a).is_some() {
+                    self.active_children = self
+                        .active_children
+                        .checked_add(1)
+                        .ok_or_else(|| err("active child count overflow"))?;
+                }
+                if QuerySlot::for_anchor(a).is_some() {
                     self.charged = self
                         .charged
                         .checked_add(1)
@@ -394,11 +421,32 @@ impl ExecutionAccounting {
                     }
                     Some(&mut self.window_indexes)
                 }
+                ExecutionRelativeValue::QualityChild(link) => {
+                    let (revision, child) = primary(view, g, manifest, &link.execution_id)?;
+                    let (_, parent) = primary(view, g, manifest, &link.parent_execution_id)?;
+                    if record.revision > revision
+                        || QualityChild::for_anchor(&child).as_ref() != Some(link)
+                        || parent.anchor.fencing_token != link.parent_fencing_token
+                        || parent.retired
+                        || parent.quality_parent.is_some()
+                        || parent.recovery_drain_state != 0
+                        || parent.coordinator_work.is_none()
+                        || parent.query_tenant != child.query_tenant
+                        || (child.recovery_drain_state == 0
+                            && (child.anchor.owner_id != parent.anchor.owner_id
+                                || child.anchor.owner_incarnation
+                                    != parent.anchor.owner_incarnation))
+                    {
+                        return Err(err(
+                            "quality child link differs from original charged parent",
+                        ));
+                    }
+                    Some(&mut self.child_links)
+                }
                 ExecutionRelativeValue::QuerySlot(slot) => {
                     let (revision, anchor) = primary(view, g, manifest, &slot.execution_id)?;
                     if record.revision > revision
-                        || meta_protocol::execution::tenant::QuerySlot::for_anchor(&anchor).as_ref()
-                            != Some(slot)
+                        || QuerySlot::for_anchor(&anchor).as_ref() != Some(slot)
                     {
                         return Err(err("tenant slot does not match charged execution"));
                     }
@@ -459,7 +507,11 @@ impl ExecutionAccounting {
                                 .ok_or_else(|| err("released task row count overflow"))?;
                     } else {
                         let (_, anchor) = primary(view, g, manifest, &root.identity.execution_id)?;
-                        if anchor.retired || root.owner_fence.require_anchor(&anchor).is_err() {
+                        if anchor.retired
+                            || anchor.quality_parent.is_some()
+                            || anchor.recovery_drain_state != 0
+                            || root.owner_fence.require_anchor(&anchor).is_err()
+                        {
                             return Err(err(
                                 "live task window without its original execution fence",
                             ));
@@ -514,7 +566,7 @@ impl ExecutionAccounting {
                 )?)
                 .map_err(err)?;
                 r.require_issued(token).map_err(err)?;
-                require_work_history(view, g, manifest, r)?;
+                require_grant_history(view, g, manifest, r)?;
                 None
             }
             _ => None,
@@ -568,6 +620,7 @@ impl ExecutionAccounting {
                 || self.window_indexes != b.windows
                 || self.expiries != self.expected_expiries
                 || self.charged != self.slots
+                || self.active_children != self.child_links
                 || self.task_windows != b.task_windows
                 || self.task_window_slots != b.task_window_slots
                 || self.task_window_credits != b.task_window_credits

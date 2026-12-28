@@ -30,7 +30,7 @@ final class MetaCoordinatorWork {
     // Unlike ExecutionAnchor, the persisted row can have a zero-length lease after a same-tick yield.
     boolean matches(ExecutionAnchor grant, PersistedExecutionOwnership owner) {
         var value = owner.getAnchor();
-        return !owner.getRetired() && owner.getRecoveryDrainState() == 0
+        return !owner.getRetired() && !owner.hasQualityParent() && owner.getRecoveryDrainState() == 0
                 && grant.executionId().equals(value.getExecutionId())
                 && grant.ownerId().equals(value.getOwnerId())
                 && grant.ownerIncarnation().equals(value.getOwnerIncarnation())
@@ -45,6 +45,7 @@ final class MetaCoordinatorWork {
         var before = previous.getOwner();
         var renewed = current.getOwner();
         return current.hasOwner() && MetaWireCodec.later(previous.getApplied(), current.getApplied())
+                && MetaExecutionGrants.TenantCharge.of(before).matches(renewed)
                 && matches(grant, renewed) && !renewed.hasCoordinatorWork()
                 && renewed.getVersion() > before.getVersion()
                 && MetaWireCodec.decodeInstant(renewed.getAnchor().getExpiresAt())
@@ -88,6 +89,7 @@ final class MetaCoordinatorWork {
         var receipt = response.getReceipt();
         var persisted = receipt.getAnchor();
         if (!receipt.hasAnchor() || !persisted.getAnchor().equals(before.getOwner().getAnchor())
+                || !MetaExecutionGrants.TenantCharge.of(before.getOwner()).matches(persisted)
                 || Long.compareUnsigned(receipt.getAppliedRevision(), before.getApplied().getIndex()) <= 0) {
             throw new IllegalStateException("Coordinator work receipt changed its grant or predates the command");
         }
@@ -96,7 +98,8 @@ final class MetaCoordinatorWork {
     void requireExit(ExecutionOwnershipObservation after, ExecutionOwnerMutationResponse response) {
         var current = after.getOwner();
         var confirmed = response.getReceipt().getAnchor();
-        if (current.getVersion() < confirmed.getVersion() || !ownsMarker(current)
+        if (!MetaExecutionGrants.TenantCharge.of(confirmed).matches(current)
+                || current.getVersion() < confirmed.getVersion() || !ownsMarker(current)
                 || !current.getCoordinatorWork().getExited()) {
             throw new IllegalStateException("Coordinator physical exit is not confirmed on the current grant");
         }

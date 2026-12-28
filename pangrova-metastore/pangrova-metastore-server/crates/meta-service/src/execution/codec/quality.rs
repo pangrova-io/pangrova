@@ -155,3 +155,124 @@ fn close_page_preserves_optional_evidence_and_checks_publication_deadline() {
         assert_eq!(reply.operation_id, intent.operation_id);
     }
 }
+
+#[test]
+fn child_mutate_and_resolve_bind_the_charged_parent_fence_and_tenant() {
+    let child = wire::ExecutionAcquireQualityRead {
+        parent_execution_id: "parent".into(),
+        parent_fencing_token: Some(7),
+        tenant_id: "租户a".into(),
+        lease_millis: Some(5000),
+    };
+    let expected = ExecutionOwnerIntent {
+        operation_id: b"op".to_vec(),
+        execution_id: "execution".into(),
+        owner: CoordinatorFence {
+            identity: CoordinatorIdentity {
+                coordinator_id: "coordinator".into(),
+                incarnation: "one".into(),
+            },
+            generation: 1,
+            token: 1,
+        },
+        absolute_deadline: InstantValue {
+            epoch_second: 30,
+            nano: 0,
+        },
+        action: ExecutionAction::AcquireQualityRead {
+            parent_execution_id: child.parent_execution_id.clone(),
+            parent_fencing_token: 7,
+            tenant_id: child.tenant_id.clone(),
+            lease_millis: 5000,
+        },
+    };
+    let request = |v| wire::ExecutionOwnerMutationRequest {
+        route: Some(wire_route(MetaScopeRoute {
+            cluster_incarnation: b"cluster".to_vec(),
+            group_id: b"root".to_vec(),
+            scope_id: EXECUTION_OWNER_SCOPE.to_vec(),
+            owner_epoch: 1,
+            directory_revision: 23,
+            authority_epoch: 11,
+        })),
+        operation_id: expected.operation_id.clone(),
+        execution_id: expected.execution_id.clone(),
+        owner: Some(wire_coordinator_fence(expected.owner.clone())),
+        absolute_deadline: Some(wire_time(expected.absolute_deadline)),
+        intent_sha256: expected.digest().unwrap().to_vec(),
+        action: Some(Action::AcquireQualityRead(v)),
+    };
+    let raw = request(child.clone()).encode_to_vec();
+    let (_, decoded, digest) =
+        mutation(wire::ExecutionOwnerMutationRequest::decode(raw.as_slice()).unwrap()).unwrap();
+    assert_eq!(decoded, expected);
+    assert_eq!(
+        digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "7a6c053de17175425aeec9b0aab9d0165db0dc002d912f4800c4445a24a3481d"
+    );
+    for bad in [
+        wire::ExecutionAcquireQualityRead {
+            parent_fencing_token: None,
+            ..child.clone()
+        },
+        wire::ExecutionAcquireQualityRead {
+            parent_fencing_token: Some(8),
+            ..child.clone()
+        },
+        wire::ExecutionAcquireQualityRead {
+            lease_millis: None,
+            ..child.clone()
+        },
+        wire::ExecutionAcquireQualityRead {
+            tenant_id: "other".into(),
+            ..child.clone()
+        },
+        wire::ExecutionAcquireQualityRead {
+            parent_execution_id: "other".into(),
+            ..child.clone()
+        },
+    ] {
+        assert_eq!(
+            mutation(request(bad)).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+    let original = ExecutionOwnerReceipt {
+        operation_id: expected.operation_id.clone(),
+        intent_sha256: digest,
+        absolute_deadline: expected.absolute_deadline,
+        applied_revision: 9,
+        owner: expected.owner.clone(),
+        outcome: ExecutionOwnerOutcome::Anchor {
+            anchor: AnchorReceipt {
+                execution_id: expected.execution_id.clone(),
+                owner_id: expected.owner.identity.coordinator_id.clone(),
+                owner_incarnation: expected.owner.identity.incarnation.clone(),
+                fencing_token: 9,
+                acquired_at: at(10),
+                expires_at: at(15),
+            },
+            anchor_version: 1,
+            recovery_drain_state: 0,
+            retired: false,
+            coordinator_work: None,
+            quality_parent: Some(("parent".into(), 7)),
+            query_tenant: Some(child.tenant_id.clone()),
+        },
+    };
+    original.require_replay(&expected).unwrap();
+    let Some(Outcome::Anchor(value)) = receipt(original, || Ok(())).unwrap().outcome else {
+        panic!("missing quality ownership");
+    };
+    assert_eq!(value.query_tenant, Some(child.tenant_id));
+    assert_eq!(
+        value.quality_parent,
+        Some(wire::ExecutionQualityParent {
+            execution_id: child.parent_execution_id,
+            fencing_token: child.parent_fencing_token,
+        })
+    );
+}

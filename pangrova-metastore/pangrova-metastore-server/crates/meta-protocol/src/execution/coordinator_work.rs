@@ -27,6 +27,7 @@ impl CoordinatorWork {
         anchor_version: i64,
         retired: bool,
         coordinator_work: Option<Self>,
+        tenant: &str,
     ) -> OperationReceipt {
         OperationReceipt::ExecutionOwner(ExecutionOwnerReceipt {
             operation_id: vec![1; MAX_ID_BYTES],
@@ -50,6 +51,8 @@ impl CoordinatorWork {
                 recovery_drain_state: 0,
                 retired,
                 coordinator_work,
+                quality_parent: None,
+                query_tenant: Some(tenant.into()),
             },
         })
     }
@@ -81,11 +84,12 @@ impl CoordinatorWork {
             exited: true,
             ..active.clone()
         };
+        let tenant = "t".repeat(128);
         [
-            Self::maximum_receipt(&anchor, 1, false, None),
-            Self::maximum_receipt(&anchor, 2, false, Some(active)),
-            Self::maximum_receipt(&anchor, 3, false, Some(exited.clone())),
-            Self::maximum_receipt(&anchor, 4, true, Some(exited)),
+            Self::maximum_receipt(&anchor, 1, false, None, &tenant),
+            Self::maximum_receipt(&anchor, 2, false, Some(active), &tenant),
+            Self::maximum_receipt(&anchor, 3, false, Some(exited.clone()), &tenant),
+            Self::maximum_receipt(&anchor, 4, true, Some(exited), &tenant),
         ]
         .into_iter()
         .try_fold(0u64, |total, receipt| {
@@ -114,7 +118,16 @@ impl CoordinatorWork {
             return Ok(None);
         };
         work.exited = true;
-        let receipt = Self::maximum_receipt(&anchor.anchor, version, false, Some(work));
+        let receipt = Self::maximum_receipt(
+            &anchor.anchor,
+            version,
+            false,
+            Some(work),
+            anchor
+                .query_tenant
+                .as_deref()
+                .ok_or(CodecError::Inconsistent)?,
+        );
         Ok(budget
             .prepare_receipt(EXECUTION_OWNER_SCOPE, &receipt)?
             .map(|(bytes, _)| bytes))

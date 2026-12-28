@@ -129,6 +129,13 @@ receipt without resubmitting. The fixture also checks that an expired
 original cannot displace a successor and that unrelated lease keys fail
 before any mutation.
 
+An accepted ordinary query can hold one quality read while its Coordinator
+work is active. The check rejects a stale parent token, a different tenant,
+a second child and nested borrowing. Even after a terminal event and work
+exit, the parent must wait for the child to retire. The child returns no
+tenant capacity on its own. Fresh clients check the original grant, work
+and retirement receipts after restarting Rust.
+
 The same run checks the first journal event for a scheduled quality read
 using the actual issuer, journal provider and execution group. One read
 passes QUEUED under a renewed term, reaches a verified terminal event and

@@ -46,6 +46,7 @@ use openraft::storage::RaftStateMachine;
 use std::{fs, path::PathBuf, sync::Arc};
 mod ddl;
 mod maintenance;
+mod parent;
 mod quality;
 mod quality_recovery;
 mod rules;
@@ -2272,6 +2273,7 @@ async fn check_delayed_exit(
 
 #[derive(Debug)]
 enum JournalScenario {
+    Parent,
     Quality(quality::Case),
     Maintenance,
     Semantic,
@@ -2556,6 +2558,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         match scenario {
             JournalScenario::RetirementHistory => MIN_EXECUTION_RECEIPTS + 3,
             JournalScenario::Quality(_)
+            | JournalScenario::Parent
             | JournalScenario::Rules(_)
             | JournalScenario::Semantic
             | JournalScenario::Maintenance => MIN_EXECUTION_RECEIPTS + 80,
@@ -2594,7 +2597,10 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         Box::pin(maintenance::after_restart(&db, &sm, &mut owner, term)).await;
         return;
     }
-    let standby = if matches!(scenario, JournalScenario::Quality(quality::Case::Expired)) {
+    let standby = if matches!(
+        scenario,
+        JournalScenario::Quality(quality::Case::Expired) | JournalScenario::Parent
+    ) {
         let (original, peer) = quality_recovery::standby(&db, &sm, f, apply_limits).await;
         f = original;
         Some(peer)
@@ -2710,7 +2716,9 @@ async fn run_original_query_journal(scenario: JournalScenario) {
     } else {
         None
     };
-    let query = if matches!(scenario, JournalScenario::Rules(_)) {
+    let query = if matches!(scenario, JournalScenario::Parent) {
+        "actual-quality-parent"
+    } else if matches!(scenario, JournalScenario::Rules(_)) {
         "actual-create-quality"
     } else if quality.is_some() {
         "actual-scheduled-quality"
@@ -2823,8 +2831,10 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         sql_admission_sha256: admission.commitment().unwrap(),
         assignment_statement_sha256: if semantic_provider.is_some()
             || quality.is_some()
-            || matches!(scenario, JournalScenario::Rules(_))
-        {
+            || matches!(
+                scenario,
+                JournalScenario::Rules(_) | JournalScenario::Parent
+            ) {
             None
         } else {
             Some(journal::session_assignment_statement_sha256(&admission, &property).unwrap())
@@ -3162,6 +3172,30 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         assert_eq!(accepted.original_owner, owner);
         assert_eq!(accepted.subject, subject);
         record.require_original_admission(&admission).unwrap();
+        return;
+    }
+    if matches!(scenario, JournalScenario::Parent) {
+        let proof = parent::exercise(&db, &mut sm, &mut f, &owner, &subject.tenant).await;
+        let selected = sm.applied_state().await.unwrap();
+        drop(sm);
+        drop(db);
+        let identity = crate::replica::physical_identity(&place).unwrap();
+        let db = GroupDb::open_existing(&directory, &identity, batch).unwrap();
+        let mut sm = RaftReplica::claim(
+            db.clone(),
+            batch,
+            entry,
+            apply_limits,
+            snapshot,
+            runtime,
+            Arc::new(tokio::sync::Semaphore::new(2)),
+            &place,
+            provider,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sm.applied_state().await.unwrap(), selected);
+        parent::recover(&db, &mut sm, &mut f, standby.unwrap(), proof).await;
         return;
     }
     if let JournalScenario::Rules(named) = scenario {

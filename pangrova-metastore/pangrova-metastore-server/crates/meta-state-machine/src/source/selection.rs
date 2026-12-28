@@ -538,6 +538,11 @@ impl<'a, 'b> Selected<'a, 'b> {
                     && selected.owner_incarnation == incarnation
                     && selected.fencing_token == fence
             })?
+            // A borrowed slot and a recovery fence cannot authorize a new
+            // journal, statement, write preparation or worker dispatch.
+            .filter(|(_, a)| {
+                a.quality_parent.is_none() && a.recovery_drain_state == 0 && !a.retired
+            })
             .map(|(_, anchor)| anchor))
     }
 

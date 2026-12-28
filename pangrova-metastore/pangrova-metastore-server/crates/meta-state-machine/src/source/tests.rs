@@ -294,7 +294,26 @@ fn actual_source_global_execution_anchor_requires_exact_owner_index_never_target
     )
     .unwrap();
     assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
-    assert_eq!(check("query", "owner", "inc", 3).unwrap(), Some(anchor));
+    assert_eq!(
+        check("query", "owner", "inc", 3).unwrap(),
+        Some(anchor.clone())
+    );
+    let mut child = anchor.clone();
+    child.quality_parent = Some(("parent".into(), 2));
+    child.query_tenant = Some("tenant".into());
+    let mut recovery = anchor.clone();
+    recovery.recovery_drain_state = 1;
+    for excluded in [child, recovery] {
+        let mut b = AtomicBatch::new(limits);
+        b.put(Family::State, &key, &excluded.encode(5).unwrap())
+            .unwrap();
+        assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
+        assert!(check("query", "owner", "inc", 3).unwrap().is_none());
+    }
+    let mut b = AtomicBatch::new(limits);
+    b.put(Family::State, &key, &anchor.encode(5).unwrap())
+        .unwrap();
+    assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
     assert!(check("query", "owner", "inc", 2).unwrap().is_none());
     assert!(check("query", "other", "inc", 3).unwrap().is_none());
     assert!(check(

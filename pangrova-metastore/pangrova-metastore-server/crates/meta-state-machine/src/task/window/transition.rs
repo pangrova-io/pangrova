@@ -67,6 +67,18 @@ pub(super) fn plan_action(
     if command.observed_at < anchor.anchor.acquired_at {
         return Ok(Err(TaskWindowRejection::ClockRegression));
     }
+    // A borrowed query slot has no generic task authority. An expired
+    // execution's successor can settle evidence, never open or dispatch work.
+    if (anchor.quality_parent.is_some() || anchor.recovery_drain_state != 0 || anchor.retired)
+        && !matches!(
+            intent.action,
+            TaskWindowAction::Complete { .. }
+                | TaskWindowAction::Cancel { .. }
+                | TaskWindowAction::CloseEmpty { .. }
+        )
+    {
+        return Ok(Err(TaskWindowRejection::PermissionDenied));
+    }
     let anchor_live = command.observed_at < anchor.anchor.expires_at;
     let current_scope = TaskWindowScopeFence::from_route(&command.route).map_err(err)?;
     let update_slot = match &intent.action {

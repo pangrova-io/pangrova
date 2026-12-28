@@ -25,6 +25,8 @@ import org.pangrova.protocol.meta.v1.CurrentAnchorAbsent;
 import org.pangrova.protocol.meta.v1.CurrentAnchorUnavailable;
 import org.pangrova.protocol.meta.v1.CurrentExecutionAnchor;
 import org.pangrova.protocol.meta.v1.ExecutionAcquireFresh;
+import org.pangrova.protocol.meta.v1.ExecutionAcquireQualityRead;
+import org.pangrova.protocol.meta.v1.ExecutionQualityParent;
 import org.pangrova.protocol.meta.v1.ClosedScheduledQuality;
 import org.pangrova.protocol.meta.v1.ExecutionCloseExpiredScheduledQuality;
 import org.pangrova.protocol.meta.v1.ScheduledQualityCursor;
@@ -130,6 +132,112 @@ final class ExecutionOwnerClientTlsTest {
         assertThrows(IllegalArgumentException.class, () -> ExecutionOwnerIntentCodec.digest(request.clone()
                 .clearExecutionId().setClaimExpired(
                         ExecutionClaimExpired.newBuilder().setLeaseMillis(5000).setMaxBatch(0)).build()));
+    }
+
+    private static ExecutionAcquireQualityRead.Builder qualityRead() {
+        return ExecutionAcquireQualityRead.newBuilder().setParentExecutionId("parent").setParentFencingToken(7)
+                .setTenantId("租户a").setLeaseMillis(5000);
+    }
+
+    @Test
+    void exactQualityIntentBindsOriginalParentTokenTenantAndDuration() {
+        var request = action("execution").toBuilder().setOwner(OWNER)
+                .setAbsoluteDeadline(at(Instant.ofEpochSecond(30)));
+        assertDigest("7a6c053de17175425aeec9b0aab9d0165db0dc002d912f4800c4445a24a3481d",
+                request.clone().setAcquireQualityRead(qualityRead()).build());
+        for (var malformed : List.of(qualityRead().clearParentExecutionId(),
+                qualityRead().setParentExecutionId("execution"),
+                qualityRead().setParentExecutionId(AnchorIdentity.ROOT_RECOVERY_EXECUTION),
+                qualityRead().clearParentFencingToken(), qualityRead().setParentFencingToken(-1),
+                qualityRead().setParentFencingToken(0), qualityRead().clearTenantId(),
+                qualityRead().setTenantId("租".repeat(43)), qualityRead().clearLeaseMillis(),
+                qualityRead().setLeaseMillis(0), qualityRead().setLeaseMillis(-1))) {
+            assertThrows(IllegalArgumentException.class, () -> ExecutionOwnerIntentCodec.digest(
+                    request.clone().setAcquireQualityRead(malformed).build()));
+        }
+    }
+
+    @Test
+    void lostQualityGrantRequiresTheExactChildAndCannotAcquireCoordinatorWork() throws Exception {
+        try (var fixture = new Fixture()) {
+            var client = fixture.client.executionOwner(ROUTE, OWNER, 8);
+            var service = fixture.service;
+            var op = client.begin(action("execution").toBuilder().setAcquireQualityRead(qualityRead()).build(),
+                    deadline());
+            var parent = ExecutionQualityParent.newBuilder().setExecutionId("parent").setFencingToken(7);
+            Instant start = now().minusSeconds(12);
+            var anchor = Service.anchor("execution", start, start.plusSeconds(5));
+            var row = PersistedExecutionOwnership.newBuilder().setVersion(1).setRecoveryDrainState(0)
+                    .setRetired(false).setAnchor(anchor).setQueryTenant("租户a").setQualityParent(parent).build();
+            service.workReceipt = row;
+            service.lose = true;
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class, op::submit)
+                    .getStatus().getCode());
+            var exact = service.receipt;
+            service.delayed = true;
+            for (var changed : List.of(row.toBuilder().clearQueryTenant(), row.toBuilder().setQueryTenant("other"),
+                    row.toBuilder().clearQualityParent(), row.toBuilder().setVersion(2),
+                    row.toBuilder().setRecoveryDrainState(1), row.toBuilder().setRetired(true),
+                    row.toBuilder().setQualityParent(parent.clone().setExecutionId("other")),
+                    row.toBuilder().setQualityParent(parent.clone().setFencingToken(6)),
+                    row.toBuilder().setAnchor(anchor.toBuilder().setFencingToken(7)),
+                    row.toBuilder().setAnchor(anchor.toBuilder().setExpiresAt(at(start.plusMillis(5001)))))) {
+                service.receipt = exact.toBuilder().setAnchor(changed).build();
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> op.resolve(deadline())).getStatus().getCode());
+                assertTrue(op.unresolved());
+            }
+            service.receipt = exact;
+            assertEquals(row, op.resolve(deadline()).getReceipt().getAnchor());
+            assertEquals(1, service.mutations);
+            assertThrows(IllegalStateException.class, op::submit);
+            var marker = workRow(start, start.plusSeconds(5), false).getCoordinatorWork();
+            for (var malformed : List.of(row.toBuilder().setQualityParent(parent.clone().clearFencingToken()),
+                    row.toBuilder().setQualityParent(parent.clone().setExecutionId("execution")),
+                    row.toBuilder().setQualityParent(parent.clone()
+                            .setExecutionId(AnchorIdentity.ROOT_RECOVERY_EXECUTION)),
+                    row.toBuilder().setQualityParent(parent.clone().setFencingToken(10)),
+                    row.toBuilder().clearQueryTenant(), row.toBuilder().setQueryTenant(" tenant"),
+                    row.toBuilder().setVersion(2).setCoordinatorWork(marker.toBuilder().setToken(9)))) {
+                service.workObservation = malformed.build();
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> client.read("execution", deadline())).getStatus().getCode());
+            }
+            var retired = row.toBuilder().setVersion(3).setRetired(true).build();
+            service.workObservation = retired;
+            assertEquals(retired, client.read("execution", deadline()).getObservation().getOwner());
+        }
+    }
+
+    @Test
+    void chargedReceiptCannotDropOrChangeTheTenantOrBecomeAChild() throws Exception {
+        try (var fixture = new Fixture()) {
+            var client = fixture.client.executionOwner(ROUTE, OWNER, 8);
+            var service = fixture.service;
+            var permit = ExecutionTenantPermit.newBuilder().setTenantId("tenant").setMaxConcurrentQueries(1);
+            var request = action("execution").toBuilder().setAcquireFresh(ExecutionAcquireFresh.newBuilder()
+                    .setLeaseMillis(5000).setTenantPermit(permit)).build();
+            var op = client.begin(request, deadline());
+            service.lose = true;
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class, op::submit)
+                    .getStatus().getCode());
+            var exact = service.receipt;
+            var row = exact.getAnchor();
+            service.delayed = true;
+            for (var changed : List.of(row.toBuilder().clearQueryTenant(), row.toBuilder().setQueryTenant("other"),
+                    row.toBuilder().setQualityParent(ExecutionQualityParent.newBuilder().setExecutionId("parent")
+                            .setFencingToken(7)))) {
+                service.receipt = exact.toBuilder().setAnchor(changed).build();
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> op.resolve(deadline())).getStatus().getCode());
+            }
+            service.receipt = exact;
+            assertEquals("tenant", op.resolve(deadline()).getReceipt().getAnchor().getQueryTenant());
+            service.workReceipt = row;
+            var plain = client.begin(action("execution"), deadline());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, plain::submit)
+                    .getStatus().getCode());
+        }
     }
 
     @Test
@@ -378,7 +486,7 @@ final class ExecutionOwnerClientTlsTest {
     private static PersistedExecutionOwnership workRow(Instant acquired, Instant expires, boolean exited) {
         var work = ExecutionCoordinatorWork.newBuilder().setDomainId(WORK_DOMAIN).setIncarnationId("one")
                 .setToken(7).setExited(exited);
-        return PersistedExecutionOwnership.newBuilder().setVersion(exited ? 5 : 4)
+        return PersistedExecutionOwnership.newBuilder().setVersion(exited ? 5 : 4).setQueryTenant("tenant")
                 .setRecoveryDrainState(0).setRetired(false).setCoordinatorWork(work)
                 .setAnchor(Service.anchor("execution", acquired, expires).toBuilder().setFencingToken(7)).build();
     }
@@ -399,7 +507,8 @@ final class ExecutionOwnerClientTlsTest {
             assertThrows(IllegalStateException.class, op::submit);
             var exact = service.receipt;
             service.delayed = true;
-            for (var changed : List.of(row.toBuilder().clearCoordinatorWork(), row.toBuilder().setVersion(5),
+            for (var changed : List.of(row.toBuilder().clearQueryTenant(),
+                    row.toBuilder().clearCoordinatorWork(), row.toBuilder().setVersion(5),
                     row.toBuilder().setRetired(true), row.toBuilder().setRecoveryDrainState(1),
                     row.toBuilder().setCoordinatorWork(work.toBuilder().setExited(true)),
                     row.toBuilder().setCoordinatorWork(work.toBuilder().setDomainId(OTHER_DOMAIN)),
@@ -454,8 +563,8 @@ final class ExecutionOwnerClientTlsTest {
             assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
                     () -> client.read("execution", deadline())).getStatus().getCode());
             service.ready = false;
-            for (var changed : List.of(row.toBuilder().setVersion(1), row.toBuilder().setRecoveryDrainState(1),
-                    row.toBuilder().setRecoveryDrainState(2))) {
+            for (var changed : List.of(row.toBuilder().clearQueryTenant(), row.toBuilder().setVersion(1),
+                    row.toBuilder().setRecoveryDrainState(1), row.toBuilder().setRecoveryDrainState(2))) {
                 service.workObservation = changed.build();
                 assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
                         () -> client.read("execution", deadline())).getStatus().getCode());
@@ -476,6 +585,9 @@ final class ExecutionOwnerClientTlsTest {
                     work.toBuilder().setToken(6).setIncarnationId("previous").setExited(true)).build();
             service.workObservation = transferred;
             assertEquals(transferred, client.read("execution", deadline()).getObservation().getOwner());
+            // A completed predecessor marker can be retained when the original charge no longer exists.
+            service.workObservation = transferred.toBuilder().clearQueryTenant().build();
+            assertEquals(service.workObservation, client.read("execution", deadline()).getObservation().getOwner());
         }
     }
 
@@ -1069,6 +1181,9 @@ final class ExecutionOwnerClientTlsTest {
                         .setRetired(fault == Fault.INVERT_RETIRED ? !retired : retired);
                 if (fault == Fault.OMIT_RETIRED) persisted.clearRetired();
                 if (request.hasAcquireFresh()) {
+                    if (request.getAcquireFresh().hasTenantPermit()) {
+                        persisted.setQueryTenant(request.getAcquireFresh().getTenantPermit().getTenantId());
+                    }
                     long lease = request.getAcquireFresh().getLeaseMillis();
                     persisted.setVersion(1).setRecoveryDrainState(0).setAnchor(anchor(request.getExecutionId(),
                             acquired, acquired.plusMillis(badDuration ? lease + 1 : lease)));

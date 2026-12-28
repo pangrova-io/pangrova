@@ -41,6 +41,7 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -130,7 +131,7 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
     }
 
     /** Hold the exact same registration across renewal and re-election. Only the epoch changes. */
-    static LiveScheduledQualityRecovery.Closed verifyQuality(Path work, RootQueryJournalProviderPolicy policy,
+    static QualityHistory verifyQuality(Path work, RootQueryJournalProviderPolicy policy,
             MetaRoute source, MetaRoute execution,
             MetaClient coordinator, CoordinatorMembershipSession membership, MetaClient issuer, MetaClient provider)
             throws IOException, InterruptedException {
@@ -157,6 +158,11 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
                 ordinary, ExitOrder.AFTER_TERMINAL), 0, Delivery.DIRECT);
         System.out.println("PASS scheduled quality QUEUED under renewed maintenance epoch " + renewed.getEpoch()
                 + ", verified terminal and retirement for " + completed.accepted().owner().anchor().executionId());
+
+        var parentObjects = new LocalJournalObjects(Files.createDirectory(work.resolve("quality-parent")), policy);
+        var parentPublisher = new Publisher(source, sessions, reader, membership, owners,
+                new LiveJournalTransfer(execution, coordinator, provider, parentObjects), Optional.empty(), work);
+        var parent = parentPublisher.qualityParent(origin);
 
         var stale = publisher.begin("quality-stale");
         var actor = sessions.requireIssuerActor(SUBJECT, stale.actor(), stale.workflow());
@@ -197,7 +203,20 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
                 .submit().getReceipt().getMaintenance().getReleased());
         System.out.println("PASS scheduled quality stale QUEUED rejected after verification at "
                 + renewed.getEpoch() + " -> " + replacement.getEpoch() + ", original retained and slot still charged");
-        return recovery.verifyAfterExpiry(replacement);
+        return new QualityHistory(recovery.verifyAfterExpiry(replacement), parent.work(), parent.child().orElseThrow());
+    }
+
+    record QualityHistory(LiveScheduledQualityRecovery.Closed scheduled, LiveCoordinatorWork.History parent,
+            LiveQualityRead child) {
+        void verifyRestart(MetaRoute source, MetaRoute execution, MetaClient coordinator, MetaClient issuer,
+                MetaClient provider) throws IOException {
+            scheduled.verifyRestart(source, execution, coordinator, issuer, provider);
+            var owners = coordinator.executionOwner(execution, child.grant().original().getOwner(), 8);
+            var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
+            parent.requirePersisted(owners, deadline);
+            child.requirePersisted(owners, deadline);
+            System.out.println("PASS restarted Rust recovered exact parent Work, child grant and both retirements");
+        }
     }
 
     private record Request(FreezeQuery query, String key, Instant expiresAt, FreezeQuery otherOrigin,
@@ -226,6 +245,16 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
             var anchor = acquireTenant(owners, id, deadline);
             var owner = membership.requireNewQueryOwner(owners, anchor, workflow).owner();
             return new Attempt(deadline, workflow, owner, issuer.currentIssuerActor(deadline, workflow));
+        }
+
+        Completed qualityParent(ScheduledQuality wrongOrigin) throws IOException {
+            var attempt = begin(LiveQualityRead.PARENT);
+            var actor = issuer.requireIssuerActor(SUBJECT, attempt.actor(), attempt.workflow());
+            var ordinary = new FreezeQuery(actor, LiveQualityRead.PARENT, new SourceIssuerIntentCodec.Ordinary(),
+                    RAW, List.of());
+            var other = new FreezeQuery(actor, LiveQualityRead.PARENT, wrongOrigin, RAW, List.of());
+            return publish(attempt, new Request(ordinary, hash("quality-parent-key"), attempt.deadline(), other,
+                    ExitOrder.AFTER_TERMINAL), 0, Delivery.DIRECT);
         }
 
         Completed publish(Attempt attempt, Request request, int previousObjects, Delivery delivery)
@@ -290,7 +319,13 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
                 current.requireDenied();
                 active = Optional.of(current);
             }
+            boolean parent = LiveQualityRead.PARENT.equals(query.query());
+            if (parent) LiveQualityRead.requireDenied(work, grant, "no-work");
             var reservation = work.reserve(grant, initial.revision());
+            if (query.origin() instanceof ScheduledQuality) {
+                LiveQualityRead.requireDenied(work, reservation.state(), "scheduled");
+            }
+            var child = parent ? Optional.of(LiveQualityRead.acquire(work, reservation)) : Optional.<Step>empty();
             active.ifPresent(LiveReadTask.Active::requireDenied);
             assertEquals(owner, membership.requireExistingExecutionOwner(owners, owner.anchor(), workflow).owner());
             request.assignment().ifPresent(assignment -> assignment.apply(issuer, owner, deadline, workflow));
@@ -333,12 +368,18 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
             finished.commit().requireKnown(transfer.coordinator(), deadline, workflow);
             workflow.requireLive();
             objects.requireObjectCount(previousObjects + 2);
+            var retired = child.map(acquired -> LiveQualityRead.retire(work, exit, acquired));
             // Even after both proofs are present, only the fenced retirement may release the tenant slot.
             var blocked = owners.begin(tenantRequest(query.query() + "-contender"), deadline).submit();
             assertEquals(ExecutionOwnerRejected.Reason.TENANT_CAPACITY, blocked.getRejected().getReason(),
                     blocked::toString);
             var history = work.retire(reservation, exit, finished.revision());
-            return new Completed(fields, initial, terminal, finished, history);
+            if (parent) {
+                assertTrue(history.retirement().revision() > retired.orElseThrow().retirement().revision());
+                System.out.println("PASS child retirement did not release tenant slot before parent retirement at "
+                        + history.retirement().revision());
+            }
+            return new Completed(fields, initial, terminal, finished, history, retired);
         }
     }
 
@@ -414,7 +455,7 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
     }
 
     private record Completed(EventFields accepted, Published initial, TerminalFields terminal, Published finished,
-            LiveCoordinatorWork.History work) {
+            LiveCoordinatorWork.History work, Optional<LiveQualityRead> child) {
         AcceptedRecord expected() {
             var owner = accepted.owner();
             var anchor = owner.anchor();

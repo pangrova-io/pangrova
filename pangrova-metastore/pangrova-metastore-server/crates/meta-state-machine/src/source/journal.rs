@@ -1822,6 +1822,7 @@ fn execution_journal(
 pub(crate) struct WorkReservation<'a> {
     pub anchor: &'a AnchorState,
     pub command: &'a owner::ExecutionOwnerCommand,
+    pub action: &'a owner::ExecutionAction,
     pub deadline: meta_protocol::command::InstantValue,
     pub max_event_bytes: u64,
 }
@@ -1838,6 +1839,7 @@ pub(crate) fn permits_coordinator_work(
 ) -> io::Result<bool> {
     let WorkReservation {
         anchor,
+        action,
         command,
         deadline,
         max_event_bytes,
@@ -1897,6 +1899,15 @@ pub(crate) fn permits_coordinator_work(
     else {
         return Ok(false);
     };
+    if matches!(action, owner::ExecutionAction::AcquireQualityRead { .. })
+        && (accepted.assignment_statement_sha256.is_some()
+            || matches!(
+                admission.origin,
+                meta_protocol::source::query::QueryOrigin::ScheduledQuality { .. }
+            ))
+    {
+        return Ok(false);
+    }
     let horizon = admission.expires_at.min(grant.expires_at);
     if selected.exhausted
         || record.require_original_admission(&admission).is_err()

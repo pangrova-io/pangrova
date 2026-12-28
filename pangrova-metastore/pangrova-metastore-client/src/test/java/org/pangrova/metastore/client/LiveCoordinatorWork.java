@@ -100,7 +100,7 @@ record LiveCoordinatorWork(ExecutionOwnerClient owners, Instant deadline) {
         return new History(reservation, exit, retired);
     }
 
-    private Step submit(ExecutionOwnerMutationRequest.Builder request, long previous) {
+    Step submit(ExecutionOwnerMutationRequest.Builder request, long previous) {
         var operation = owners.begin(request.build(), deadline);
         var result = operation.submit();
         assertTrue(result.hasReceipt(), result::toString);
@@ -109,7 +109,7 @@ record LiveCoordinatorWork(ExecutionOwnerClient owners, Instant deadline) {
         return step;
     }
 
-    private void reject(ExecutionOwnerMutationRequest.Builder request, Reason reason) {
+    void reject(ExecutionOwnerMutationRequest.Builder request, Reason reason) {
         var result = owners.begin(request.build(), deadline).submit();
         assertEquals(reason, result.getRejected().getReason(), result::toString);
     }
