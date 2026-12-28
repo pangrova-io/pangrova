@@ -11,21 +11,27 @@ pub mod original_v2 {
     include!(concat!(env!("OUT_DIR"), "/original_v2.rs"));
 }
 
-/// Exact crate-local original v2 FileDescriptorSet bytes.
-pub const CANONICAL_V2_DESCRIPTOR: &[u8] = include_bytes!("../contracts/canonical-v2.descriptor");
-
 pub use capability::{
     OriginalInventoryValidator, ValidatedCapabilityInventory, MAX_INVENTORY_BYTES,
 };
 
-/// Validate one exact original v2 capability inventory against the pinned local
-/// carrier contract. The validator is cached behind a process-local lock.
-pub fn validate_capability(bytes: &[u8]) -> Result<ValidatedCapabilityInventory, &'static str> {
+fn local_validator() -> Result<&'static OriginalInventoryValidator, &'static str> {
     use std::sync::OnceLock;
     static VALIDATOR: OnceLock<Result<OriginalInventoryValidator, &'static str>> = OnceLock::new();
     VALIDATOR
         .get_or_init(OriginalInventoryValidator::from_pinned_source)
         .as_ref()
-        .map_err(|reason| *reason)?
-        .validate(bytes)
+        .map_err(|reason| *reason)
+}
+
+/// Runtime protocol identity uses the normalized runtime.proto dependency
+/// closure shared with the JVM, not the raw build input's provenance digest.
+pub fn runtime_descriptor_sha256() -> Result<[u8; 32], &'static str> {
+    Ok(local_validator()?.local_identities().0)
+}
+
+/// Validate one exact original v2 capability inventory against the pinned local
+/// carrier contract. The validator is cached behind a process-local lock.
+pub fn validate_capability(bytes: &[u8]) -> Result<ValidatedCapabilityInventory, &'static str> {
+    local_validator()?.validate(bytes)
 }

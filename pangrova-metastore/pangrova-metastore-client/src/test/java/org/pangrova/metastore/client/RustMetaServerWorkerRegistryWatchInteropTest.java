@@ -160,7 +160,12 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         qualify(temporary, Optional.empty(), Scenario.WATCH);
     }
 
-    private enum Scenario { REGISTRY, READ_TASK, WATCH }
+    @Test
+    void lanceAppendRequiresOriginalAcceptedSourceAndMatchingLiveWorker() throws Exception {
+        qualify(temporary, Optional.empty(), Scenario.LANCE_APPEND);
+    }
+
+    private enum Scenario { REGISTRY, READ_TASK, WATCH, LANCE_APPEND }
 
     /** Each qualification uses identical signed genesis, scope provisioning and real Rust process transitions. */
     static <T> void qualify(Path temporary, Optional<LiveQueryHostScenario<T>> host) throws Exception {
@@ -383,7 +388,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
 
             // 3. Provision and activate the source scope with real signed bootstrap/catalog qualification flows.
             // Keep all ACL rows. Only the registry scenario signs the synthetic Iceberg descriptor.
-            var sourceRows = host.isPresent()
+            var sourceRows = workload == Scenario.LANCE_APPEND ? LiveLanceTaskRegistration.history()
+                    : host.isPresent()
                     ? LiveManagedIcebergCatalog.emptyCatalogRows() : LiveManagedIcebergCatalog.rows();
             byte[] frameScope = host.map(scenario -> HexFormat.of().parseHex(scenario.frameScope()))
                     .orElseGet(() -> fill(11));
@@ -399,7 +405,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                             new SourceBootstrapCodec.ManifestRef(1, fill(17),
                                     "private/import/fixture/source.pb", "fixture-v1", 1, summary.hash()),
                             summary.hash(), fill(18), summary.records(), summary.bytes(), 1, summary.maxKeyBytes(),
-                            summary.maxValueBytes(), 16, 65_536, 1));
+                            summary.maxValueBytes(), workload == Scenario.LANCE_APPEND ? 128 : 16, 65_536, 1));
             var sourceProvision = provisionScope(rootAdmin, rootRoute, "provision-source-registry",
                     sourcePolicyProto(sourcePolicy), fill(21), "archive/source");
             MetaRoute sourceRoute = sourceProvision.provisionedRoute();
@@ -441,9 +447,10 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             byte[] signedPage = SourceBootstrapCodec.encodePage(pendingState, sourcePolicy,
                     sourcePolicy.initialAuthority(), 0, sourceRows, sourcePub, sign(sourceKeys.getPrivate(), pageBody));
             Instant pageDeadline = deadline(10);
-            var importedPage = assertInstanceOf(SourceBootstrapAuthorityClient.Receipt.class,
-                    bootstrap.importPage(sourceRoute, pendingState, sourcePolicy, 0, signedPage,
-                            pageDeadline, call(pageDeadline)));
+            var pageResult = bootstrap.importPage(sourceRoute, pendingState, sourcePolicy, 0, signedPage,
+                    pageDeadline, call(pageDeadline));
+            var importedPage = assertInstanceOf(SourceBootstrapAuthorityClient.Receipt.class, pageResult,
+                    pageResult::toString);
             Instant pageStatus = deadline(10);
             var savedPage = assertInstanceOf(SourceBootstrapAuthorityClient.Receipt.class,
                     bootstrap.resolveImportPage(sourceRoute, pendingState, sourcePolicy, 0, signedPage,
@@ -682,12 +689,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             enroll(rootAdmin, actor(catalogLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_CATALOG_CONFIG_PROVIDER,
                     "config", "inc-config", null, List.of(SOURCE_SCOPE)), "enroll-config", deadline(10));
             var configClient = client(clients, authority, catalogId, userPort, userLeafHex);
-            var coordSessionA = readyCoordinator(coordAClient, coordRoute, "coordinator-a", "inc-one");
-            var coordSessionB = readyCoordinator(coordBClient, coordRoute, "coordinator-b", "inc-two");
-            LiveCoordinatorAuthority.verifyReady(alphaClient, coordRoute, coordSessionA);
-            LiveCoordinatorAuthority.verifyForeignInstallation(coordBClient, coordRoute,
-                    coordSessionB.expectedPrivatePeerFence(), coordSessionA);
-            var tenantMembership = LiveTenantMembership.verify(coordAClient.sourceCatalogAuthority(sourceRoute));
+            var coordSessionA = readyCoordinator(coordAClient, coordRoute, workload, "coordinator-a", "inc-one");
             var coordinatorTls = new MetaClientConfig("localhost", userPort, "localhost",
                     CLUSTER, GROUP, authority.root(),
                     coordAId.certificateChain(), coordAId.privateKey(), userLeafHex);
@@ -695,6 +697,29 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             var journalClient = client(clients, authority, journalId, userPort, userLeafHex);
             LiveJournalQualification.requireReleasedProvider(execution, journalClient, journalLeaf, adminFinal);
             Duration hardLease = Duration.ofSeconds(180);
+            if (workload == Scenario.LANCE_APPEND) {
+                // Original writes require a Ready worker advertising the TLS copy endpoint.
+                var writer = workerRegistration("worker-alpha", DOMAIN, alphaInc, inventory)
+                        .setCopyTlsPort(8093).build();
+                var alpha = alphaClient.workerMembership(workerRoute, writer, hardLease);
+                alpha.register(Optional.empty(), deadline(10));
+                assertEquals(WorkerLifecycle.WORKER_READY, alpha.markReady(deadline(10)).getLifecycle());
+                LiveLanceSourceQualification.install(adminFinal, sourceRoute, sourcePolicy, sourceKeys, adminLeaf,
+                        adminRev, Sha256Digests.sha256().digest(inventory));
+                LiveLanceTaskRegistration.verify(work, sourceRoute, execution, coordAClient, coordSessionA,
+                        issuerClient, alphaClient, alpha.current().orElseThrow());
+                checkpointWorkerRoles(rootAdmin, workerRoute, rootTarget, workerRoles);
+                for (var active : clients) {
+                    active.close();
+                }
+                server.stopGracefully();
+                return;
+            }
+            var coordSessionB = readyCoordinator(coordBClient, coordRoute, workload, "coordinator-b", "inc-two");
+            LiveCoordinatorAuthority.verifyReady(alphaClient, coordRoute, coordSessionA);
+            LiveCoordinatorAuthority.verifyForeignInstallation(coordBClient, coordRoute,
+                    coordSessionB.expectedPrivatePeerFence(), coordSessionA);
+            var tenantMembership = LiveTenantMembership.verify(coordAClient.sourceCatalogAuthority(sourceRoute));
             if (workload == Scenario.READ_TASK) {
                 var alpha = workerSession(alphaClient, workerRoute, "worker-alpha", DOMAIN, alphaInc, hardLease,
                         inventory, true);
@@ -1159,7 +1184,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
     }
 
     private static CoordinatorMembershipSession readyCoordinator(MetaClient client, MetaRoute route,
-            String id, String incarnation) {
+            Scenario workload, String id, String incarnation) {
         var registration = coordinatorRegistration(id, incarnation);
         var session = client.coordinatorMembership(route, registration, Duration.ofSeconds(180));
         var registered = session.register(deadline(10));
@@ -1169,7 +1194,11 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         assertEquals(registered.getFence(), self.getEnrollment().getMemberFence());
         var baseline = session.readCatalogBaseline(
                 new CoordinatorCatalogBaselineClient.Limits(128, 65_536, 128, 262_144), deadline(10));
-        LiveManagedIcebergCatalog.requireBaseline(baseline);
+        if (workload == Scenario.LANCE_APPEND) {
+            LiveLanceTaskRegistration.requireBaseline(baseline);
+        } else {
+            LiveManagedIcebergCatalog.requireBaseline(baseline);
+        }
         var ready = session.markReady(baseline, deadline(10));
         assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY, ready.getLifecycle());
         assertTrue(session.readyLeaseLive());
@@ -1824,14 +1853,14 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 + "}";
     }
 
-    private static byte[] sign(PrivateKey key, byte[] body) throws Exception {
+    static byte[] sign(PrivateKey key, byte[] body) throws Exception {
         Signature signer = Signature.getInstance("Ed25519");
         signer.initSign(key);
         signer.update(body);
         return signer.sign();
     }
 
-    private static byte[] rawPublic(KeyPair keys) {
+    static byte[] rawPublic(KeyPair keys) {
         byte[] spki = keys.getPublic().getEncoded();
         return java.util.Arrays.copyOfRange(spki, spki.length - 32, spki.length);
     }

@@ -138,6 +138,17 @@ copied binary from another worktree in place of the approved release artifact.
      checks the signed pending record, policy, initial authority and signer
      key against the request. Page imports also bind the exact ordinal.
      Evidence must cover the creation log ID, including its term and node.
+   - To import an accepted Lance publication, include its complete history in
+     one source page. Include the current and immutable catalog records,
+     tenant ACL and membership, tenant session roster, original ordinary
+     query admission, accepted head and reservation, write journal, task plan,
+     partition records, issued tasks, verified request and winner frames,
+     stage input, transfer, observed stage and seal. Preserve the original
+     physical keys and delivery revision 1. The client checks linked identities,
+     object versions and digests before signing. A missing dependency, pending
+     transfer or mismatched task blocks import. MetaServer independently
+     validates the signed import and native evidence. Importing historical
+     evidence does not qualify a release or enroll a Worker.
    - If a reply is lost, keep the exact original operation ID, administrator
      enrollment, route, action and mutation deadline. Use the corresponding
      read-only method on the same authenticated client. Root operations support

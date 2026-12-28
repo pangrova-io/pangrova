@@ -454,6 +454,7 @@ public final class SourceBootstrapCodec {
         long bytes = 0;
         long maxKey = 0;
         long maxValue = 0;
+        var history = new SourceBootstrapHistory();
         var revisions = new HashMap<ByteString, ByteString>();
         var current = new ArrayList<CatalogCellVerifier.BootstrapCatalog>();
         for (Row row : rows) {
@@ -468,7 +469,11 @@ public final class SourceBootstrapCodec {
                 if (descriptor.current()) current.add(descriptor);
                 else revisions.put(descriptor.revisionKey(), descriptor.commitment());
             } else {
-                checkReadableRow(row);
+                if (row.cellTag == 2 || row.cellTag == 5) {
+                    history.add(relative, raw, row.cellTag, row.currentCatalog);
+                } else {
+                    checkReadableRow(row);
+                }
             }
             appendRosterRow(digest, relative, raw);
             if (relative[0] == ACL_TAG && raw[PAYLOAD_LENGTH_OFFSET + Integer.BYTES] == ACL_TENANT_FIELD_TAG) {
@@ -486,6 +491,7 @@ public final class SourceBootstrapCodec {
                 throw new IllegalArgumentException("Missing or inconsistent immutable catalog revision");
             }
         }
+        history.requireComplete(rows, current, complete);
         digest.update(u64(rows.size()));
         digest.update(u64(bytes));
         // Bind the complete original import and the immutable subset to a single

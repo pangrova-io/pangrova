@@ -1066,6 +1066,19 @@ receipt decoding.
 
 The original task registration RPC checks the canonical three frames, the
 selector and the immutable references before proposing a registration.
+The task protocol and Worker inventory use the same descriptor identity.
+Both hash the normalized dependency closure of `runtime.proto`. The digest
+of the complete descriptor file verifies build provenance only.
+
+A restored Lance head alone cannot authorize a new append. Import its
+accepted reservation, elected journal, original task and frame records,
+and observed stage together with the matching catalog revision and access
+grants. After activation, install both the Native and source-frame provider
+qualifications for that source. The current Worker inventory must match the
+signed release and its Ready registration must advertise the TLS copy endpoint.
+Each new append still requires its own live query admission,
+issuer attestation and execution owner.
+
 Only this RPC can submit a registration. The generic task mutation accepts
 plan freeze, issue, finish and election. The Raft replica derives registration
 from the selected plan and uses the same authorization, receipt and archive

@@ -7,21 +7,7 @@ fn original_reserve_precedes_selected_independent_stage_and_is_exactly_replayabl
     };
     let auth = OriginalSecurity::new();
     let roles = [&auth.writer_grants];
-    let mut original = OriginalSource::new();
-    let mut base = original.reservation.candidate.clone();
-    base.membership_id = [50; 32];
-    base.manifest_relative_path =
-        format!("_pangrova/prepared/{}.manifest", hex(&base.membership_id));
-    base.manifest.object_key = format!("events/{}", base.manifest_relative_path);
-    base.extent_pack.object_key = format!(
-        "events/_pangrova/blob-extents/{}/{}.bin",
-        hex(&base.membership_id),
-        hex(&base.extent_pack.content_sha256)
-    );
-    original.head.version = 1;
-    original.head.rows = base.rows;
-    original.head.accepted = Some(base);
-    original.head.head_revision = 2;
+    let original = prior_lance_head();
     let mut candidate = original.reservation.candidate.clone();
     candidate.version = 2;
     candidate.rows = 4;
@@ -167,4 +153,155 @@ fn original_reserve_precedes_selected_independent_stage_and_is_exactly_replayabl
         ..committed
     };
     assert!(plan_prepare(&seal_cmd, &revoked, Some(&seal_receipt), 13, 1).is_err());
+}
+
+/// The prior head is a test input. The V2 head below must be produced by the normal acceptance decision.
+fn prior_lance_head() -> OriginalSource {
+    let mut original = OriginalSource::new();
+    let mut base = original.reservation.candidate.clone();
+    base.membership_id = [50; 32];
+    base.manifest_relative_path =
+        format!("_pangrova/prepared/{}.manifest", hex(&base.membership_id));
+    base.manifest.object_key = format!("events/{}", base.manifest_relative_path);
+    base.extent_pack.object_key = format!(
+        "events/_pangrova/blob-extents/{}/{}.bin",
+        hex(&base.membership_id),
+        hex(&base.extent_pack.content_sha256)
+    );
+    original.head.version = 1;
+    original.head.rows = base.rows;
+    original.head.accepted = Some(base);
+    original.head.head_revision = 2;
+    original
+}
+
+#[test]
+fn signed_bootstrap_lance_history_replays_the_original_accepted_append() {
+    use meta_common::hex::encode_lower;
+    use meta_protocol::source::{
+        bootstrap::import::SourceBootstrapCell,
+        prepare::OriginalPublicationAllocation,
+        task::{elect_original_cohort, TaskFrameRole},
+    };
+
+    let history = include_str!("../../../../../../../pangrova-metastore-client/src/test/resources/bootstrap/lance-accepted-v2.hex");
+    let mut rows = Vec::new();
+    for line in history
+        .lines()
+        .filter_map(|line| line.strip_prefix("2 false "))
+    {
+        let (relative, value) = line.split_once(' ').unwrap();
+        let raw: Vec<u8> = value
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap())
+            .collect();
+        let (revision, cell) = SourceCell::decode(&raw).unwrap();
+        assert_eq!(revision, 1);
+        let (key, canonical) = SourceBootstrapCell::Source(cell.clone())
+            .encode_selected(1, 1)
+            .unwrap();
+        assert_eq!(encode_lower(&key[9..]), relative);
+        assert_eq!(encode_lower(&canonical), value);
+        rows.push(cell);
+    }
+
+    use SourceCell::*;
+    let [Head(head), Journal(journal), Reservation(reservation), task_cells @ ..] = rows.as_slice()
+    else {
+        panic!("incomplete original Lance history")
+    };
+    let [TaskPlan(plan), Task(task), TaskPartition(index), frames @ ..] = task_cells else {
+        panic!("incomplete elected task")
+    };
+    let [TaskFrame(logical), TaskFrame(request), TaskFrame(winner), stages @ ..] = frames else {
+        panic!("incomplete verified task frames")
+    };
+    let [StageInputFrame(frame), FrameTransfer(transfer), Stage(stage), ObservedStage(seal)] =
+        stages
+    else {
+        panic!("incomplete observed stage")
+    };
+    logical
+        .require_verified(
+            &plan.authority,
+            &TaskFrameRole::Logical,
+            &plan.original_write_binding,
+        )
+        .unwrap();
+    request
+        .require_verified(
+            &plan.authority,
+            &TaskFrameRole::Request {
+                stage: task.stage,
+                partition: task.partition,
+                task: task.task_id.clone(),
+            },
+            &task.exact_request,
+        )
+        .unwrap();
+    winner
+        .require_verified(
+            &plan.authority,
+            &TaskFrameRole::Winner {
+                stage: task.stage,
+                partition: task.partition,
+                task: task.task_id.clone(),
+            },
+            &task.terminal.as_ref().unwrap().winner,
+        )
+        .unwrap();
+    index.require_task(task).unwrap();
+    let elected = elect_original_cohort(plan, std::slice::from_ref(task)).unwrap();
+    let mut original = prior_lance_head();
+    original.journal.elected_cohort_sha256 = elected.commitment().unwrap();
+    original.journal.elected_fragments_sha256 = elected.fragments_sha256().unwrap();
+    original.journal.elected_rows = elected.rows().unwrap();
+    let allocation = OriginalPublicationAllocation::new(&original.head, &original.journal).unwrap();
+    transfer.require_allocation(&allocation).unwrap();
+    assert_eq!(transfer.stage_issue, stage.issue);
+    assert!(matches!(
+        &transfer.phase,
+        meta_protocol::source::input::FrameTransferPhase::Verified {revision, ..}
+            if revision == &frame.exact_frame
+    ));
+    assert_eq!(frame.cohort_sha256, allocation.elected_cohort_sha256);
+    assert_eq!(frame.allocation_sha256, allocation.commitment().unwrap());
+    assert_eq!(frame.exact_frame.content_sha256, stage.issue.request_sha256);
+    assert_eq!(stage.phase(), 6);
+    assert_eq!(stage.observed_seal_sha256, Some(seal.commitment().unwrap()));
+    assert_eq!(
+        stage.issue.producer.fence.identity.worker_id,
+        seal.producer_worker_id
+    );
+    assert_eq!(
+        stage
+            .observer
+            .as_ref()
+            .unwrap()
+            .observer
+            .fence
+            .identity
+            .worker_id,
+        seal.observer_worker_id
+    );
+    assert_eq!(
+        stage.retirement.as_ref().unwrap().response_sha256,
+        seal.original_verified_retirement_sha256
+    );
+    original.reservation = seal.prepare(&allocation).unwrap();
+    let security = OriginalSecurity::new();
+    let roles = [&security.writer_grants];
+    let accept = command(SourceIntent::Accept(original.intent()), b"publish");
+    let authorized = plan_accept(
+        &accept,
+        &original.current(&accept, &security, &roles),
+        None,
+        21,
+    )
+    .unwrap();
+    original.commit(authorized);
+    assert_eq!(&original.head, head);
+    assert_eq!(&original.journal, journal);
+    assert_eq!(&original.reservation, reservation);
 }

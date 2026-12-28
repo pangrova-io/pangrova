@@ -29,6 +29,27 @@ final class SourceBootstrapCodecTest {
     private static byte[] bytes(String value) { return value.getBytes(StandardCharsets.UTF_8); }
 
     @Test
+    void importedLanceHistoryRequiresExactDependenciesAndPhysicalKeys() throws Exception {
+        var history = LiveLanceTaskRegistration.history();
+        var roster = SourceBootstrapCodec.rosterSummary(history);
+        assertEquals(27, roster.records());
+        for (Row row : history) {
+            if (row.cellTag() != 2 && row.cellTag() != 5) continue;
+            var changed = new java.util.ArrayList<>(history);
+            changed.remove(row);
+            assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.rosterSummary(changed));
+            var key = row.relativeKey();
+            key[key.length - 1] ^= 1;
+            changed.add(new Row(key, row.value(), row.cellTag(), false));
+            assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.rosterSummary(changed));
+            changed.set(changed.size() - 1, changed(row, 10, 8));
+            assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.rosterSummary(changed));
+            changed.set(changed.size() - 1, changed(row, 19, 3));
+            assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.rosterSummary(changed));
+        }
+    }
+
+    @Test
     void rustManagedCatalogMatchesCompleteRosterAndRequiresTheQualifiedProvider() throws IOException {
         var rows = LiveManagedIcebergCatalog.rows();
         var summary = SourceBootstrapCodec.rosterSummary(rows);
@@ -96,6 +117,19 @@ final class SourceBootstrapCodecTest {
         byte[] corrupted = revision.value();
         corrupted[corrupted.length - 1] ^= 1;
         reject(new Row(revision.relativeKey(), corrupted, 6, false));
+    }
+
+    @Test
+    void acceptedHistoryRejectsChecksummedIdentityDriftAndForeignOwners() throws Exception {
+        var history = LiveLanceTaskRegistration.history();
+        for (Row row : history) {
+            if (row.cellTag() != 2 && row.cellTag() != 5) continue;
+            var corrupted = new java.util.ArrayList<>(history);
+            corrupted.set(corrupted.indexOf(row), changed(row, row.value().length - 33, 1));
+            assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.rosterSummary(corrupted));
+        }
+        var missingActor = history.stream().filter(row -> row.cellTag() != 1 || row.value()[24] != 2).toList();
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.rosterSummary(missingActor));
     }
 
     private static void reject(Row... rows) {

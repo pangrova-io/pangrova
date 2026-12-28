@@ -1209,6 +1209,8 @@ mod tests {
             )))
         );
         assert_ne!(descriptor, [0; 32]);
+        assert_eq!(crate::runtime_descriptor_sha256().unwrap(), descriptor);
+        assert_ne!(descriptor, local_generated::RAW_DESCRIPTOR_SHA256);
         assert_eq!(binding, local_generated::BINDING_SHA256);
         assert_eq!(selection, local_generated::SELECTION_SHA256);
         assert_eq!(refs.len(), 2);

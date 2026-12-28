@@ -714,7 +714,8 @@ pub fn verify_original_task_issue(
     let lance = plan.source.lance()?;
     frames.require_exact_inputs(&exact_request, &plan.original_write_binding)?;
     let (request, seal, binding) = frames.messages();
-    let canonical_descriptor = sha(meta_capability::CANONICAL_V2_DESCRIPTOR);
+    let canonical_descriptor =
+        meta_capability::runtime_descriptor_sha256().map_err(|_| CodecError::Inconsistent)?;
     let protocol = request.protocol.as_ref().ok_or(CodecError::Inconsistent)?;
     let attempt = request.attempt.as_ref().ok_or(CodecError::Inconsistent)?;
     let owner = attempt
