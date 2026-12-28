@@ -340,7 +340,8 @@ final class QueryExecutionBootstrap {
             metadataFactory = new MetadataExecutionFactory(tasks);
             if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
                 MetaQualityRules.register(metadataFactory, authority, metaCatalogProjection,
-                        sourceObjects, manualReads);
+                        sourceObjects, manualReads, config.role().isMaintenance() && moduleBootstrap != null
+                                ? Optional.of(moduleBootstrap::validateQualitySchedule) : Optional.empty());
             }
             registerSemanticViewTasks(metadataFactory);
             return statementDispatcher(resultSvc, reserveStatement, List.of(metadataFactory), List.of());

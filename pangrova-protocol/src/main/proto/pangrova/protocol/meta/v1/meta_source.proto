@@ -507,6 +507,7 @@ enum SourceQueryOrigin {
   SOURCE_QUERY_ORIGIN_SESSION = 1;
   SOURCE_QUERY_ORIGIN_ORDINARY = 2;
   SOURCE_QUERY_ORIGIN_SCHEDULED_QUALITY = 3;
+  SOURCE_QUERY_ORIGIN_SCHEDULED_RUN = 4;
 }
 
 message SourceQueryAdmissionObservation {
@@ -527,11 +528,20 @@ message SourceQueryAdmissionObservation {
   bytes admission_sha256 = 15;
   // Session requires both fields 8 and 9. Ordinary has neither.
   SourceQueryOrigin origin = 16;
-  // Scheduled quality alone carries all three positive original fence fields
+  // Scheduled quality and scheduled RUN carry the original fence fields
   // and no session. The journal binds the holder process through its owner.
   optional int64 maintenance_epoch = 17;
   optional uint64 holder_generation = 18;
   optional int64 holder_token = 19;
+  // Only a scheduled RUN binds an immutable rule, ACL and exact UTC occurrence.
+  ScheduledRunSelection scheduled_run = 20;
+}
+
+message ScheduledRunSelection {
+  uint64 rule_id = 1;
+  uint64 rule_revision = 2;
+  uint64 authorization_revision = 3;
+  int64 scheduled_epoch_second = 4;
 }
 
 message ReadSourceQueryAdmissionResponse {

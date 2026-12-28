@@ -171,7 +171,14 @@ public final class SourceIssuerAuthorityClient {
             MetaCallDeadline workflow) {
         var request = request(SourceIssuerIntentCodec.session(issuer, action, deadline));
         var response = mutate(request, deadline, workflow);
-        if (response.hasUnavailable()) return rejected(response.getUnavailable());
+        if (response.hasUnavailable()) {
+            var reason = response.getUnavailable().getReason();
+            if (action instanceof SourceIssuerIntentCodec.OpenSession
+                    && reason == SourceAuthorityUnavailable.Reason.SQL_SESSION_ACTIVE_QUOTA) {
+                return new Rejected(reason);
+            }
+            return rejected(response.getUnavailable());
+        }
         var receipt = receipt(request, response);
         if (!receipt.hasSqlSession()) throw invalid("Wrong original session receipt");
         var value = receipt.getSqlSession();
@@ -552,6 +559,18 @@ public final class SourceIssuerAuthorityClient {
     }
 
     private static boolean matchesOrigin(FreezeQuery query, SourceQueryAdmissionObservation value) {
+        if (query.origin() instanceof SourceIssuerIntentCodec.ScheduledRun run) {
+            var row = value.getScheduledRun();
+            return value.getOrigin() == SourceQueryOrigin.SOURCE_QUERY_ORIGIN_SCHEDULED_RUN
+                    && value.getSessionId().isEmpty() && !value.hasSessionRevision()
+                    && value.hasMaintenanceEpoch() && value.getMaintenanceEpoch() == run.term().epoch()
+                    && value.hasHolderGeneration() && value.getHolderGeneration() == run.term().holderGeneration()
+                    && value.hasHolderToken() && value.getHolderToken() == run.term().holderToken()
+                    && row.getRuleId() == run.ruleId() && row.getRuleRevision() == run.ruleRevision()
+                    && row.getAuthorizationRevision() == run.authorizationRevision()
+                    && row.getScheduledEpochSecond() == run.scheduledAt().getEpochSecond();
+        }
+        if (value.hasScheduledRun()) return false;
         if (query.origin() instanceof ScheduledQuality read) {
             return value.getOrigin() == SourceQueryOrigin.SOURCE_QUERY_ORIGIN_SCHEDULED_QUALITY
                     && value.getSessionId().isEmpty() && !value.hasSessionRevision()

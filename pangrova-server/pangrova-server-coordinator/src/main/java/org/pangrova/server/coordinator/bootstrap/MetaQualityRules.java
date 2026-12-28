@@ -34,6 +34,7 @@ import org.pangrova.server.coordinator.governance.QualityRuleStatements;
 
 import java.io.IOException;
 import java.time.Instant;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.ArrayList;
 import java.util.List;
@@ -47,10 +48,13 @@ final class MetaQualityRules {
     private final MetaCatalogDeploymentProjection projection;
 
     private final Optional<MetaSourceObjects> storage;
+    private final Optional<Consumer<String>> scheduleValidator;
     private final Supplier<CoordinatorQualityQueryRunner.Manual> reads;
 
     private MetaQualityRules(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
-            Optional<MetaSourceObjects> storage, Supplier<CoordinatorQualityQueryRunner.Manual> reads) {
+            Optional<MetaSourceObjects> storage, Supplier<CoordinatorQualityQueryRunner.Manual> reads,
+            Optional<Consumer<String>> scheduleValidator) {
+        this.scheduleValidator = scheduleValidator;
         this.storage = storage;
         this.reads = reads;
         this.catalogs = catalogs;
@@ -59,8 +63,9 @@ final class MetaQualityRules {
 
     static void register(MetadataExecutionFactory factory, CoordinatorMetaCatalogAuthority catalogs,
             MetaCatalogDeploymentProjection projection, Optional<MetaSourceObjects> storage,
-            Supplier<CoordinatorQualityQueryRunner.Manual> reads) {
-        var tasks = new MetaQualityRules(catalogs, projection, storage, reads);
+            Supplier<CoordinatorQualityQueryRunner.Manual> reads,
+            Optional<Consumer<String>> scheduleValidator) {
+        var tasks = new MetaQualityRules(catalogs, projection, storage, reads, scheduleValidator);
         factory.registerTask(DataQualityStatement.Run.class, tasks::run);
         factory.registerTask(DataQualityStatement.Create.class, tasks::create);
         factory.registerTask(DataQualityStatement.Drop.class, tasks::drop);
@@ -96,9 +101,9 @@ final class MetaQualityRules {
     private StatementResult create(DataQualityStatement.Create statement, StatementExecutionContext context) {
         var selected = select(statement, context, true);
         var scope = selected.scope();
-        if (statement.schedule().isPresent()) {
-            throw new IllegalArgumentException("A scheduled rule requires an active quality execution service");
-        }
+        statement.schedule().ifPresent(cron -> scheduleValidator.orElseThrow(
+                () -> new IllegalArgumentException("A scheduled rule requires an active quality execution service"))
+                .accept(cron));
         var expression = QualityRuleStatements.expression(statement, scope.catalog(), scope.schema(),
                 scope.table(), scope.tableUuid());
         var definition = new Create(statement.ruleName(), expression,
@@ -122,21 +127,30 @@ final class MetaQualityRules {
     }
 
     private StatementResult run(DataQualityStatement.Run statement, StatementExecutionContext context) {
-        var binding = CoordinatorMetaSqlSessionAdmission.requireDdl(context);
+        var binding = MetaScheduledQualityRun.binding(context);
         var objects = storage.orElseThrow(() -> rejected(Reason.UNAVAILABLE));
         var runner = Optional.ofNullable(reads.get()).orElseThrow(() -> rejected(Reason.UNAVAILABLE));
         var initial = select(statement, context, false);
         initial.access().runtime().qualityResultProvider().orElseThrow(() -> rejected(Reason.UNAVAILABLE));
-        var page = initial.page(Optional.empty());
+        var scheduled = MetaScheduledQualityRun.from(context);
+        var page = scheduled.map(r -> initial.lookup(r.selected().rule().ruleName()))
+                .orElseGet(() -> initial.page(Optional.empty()));
         if (page.next().isPresent()) {
-            throw new IllegalArgumentException("Manual quality checks support at most "
+            throw new IllegalArgumentException("Quality checks support at most "
                     + QualityMeasurementPayload.MAX_RULES + " rules");
         }
         var rules = page.rows().stream().map(initial::row)
                 .sorted(java.util.Comparator.comparingLong(DataQualityRule::ruleId)).toList();
+        long revision = page.ruleRevision();
+        scheduled.ifPresent(run -> {
+            var pinned = run.selected();
+            if (!rules.equals(List.of(pinned.rule())) || !pinned.scope().equals(initial.scope())
+                    || pinned.catalogRevision() != initial.revision() || pinned.ruleRevision() != revision) {
+                throw rejected(Reason.PERMISSION_DENIED);
+            }
+        });
         if (rules.isEmpty()) return CoordinatorQualityStatements.runResult(List.of());
         var subject = rules.get(0).executionIdentity();
-        long revision = page.ruleRevision();
         var payload = ManualQualityMeasurement.execute(context.queryId(), subject, revision, rules, rule ->
                 runner.forRule(binding.owner().anchor(), context.session(), rule, revision, request -> {
                     var live = current(statement, context, binding, initial, rule);
@@ -149,7 +163,9 @@ final class MetaQualityRules {
         try {
             var store = new MetaQualityResults(objects, authority.access(), authority.scope(),
                     authority.revision(), authority.deadline());
-            return CoordinatorQualityStatements.runResult(store.publish(context, binding, rules, payload).results());
+            var rows = store.publish(context, binding, rules, payload).results();
+            scheduled.ifPresent(run -> run.measured(rows.get(0)));
+            return CoordinatorQualityStatements.runResult(rows);
         } catch (IOException failure) {
             throw new PangrovaException(PangrovaErrorCode.METADATA_METASTORE_ERROR,
                     "Quality result was not confirmed", failure);
@@ -160,7 +176,7 @@ final class MetaQualityRules {
 
     private Current current(DataQualityStatement.Run statement, StatementExecutionContext context,
             MetaQueryJournalPublisher.InitialQueryEvent binding, Selection initial, DataQualityRule expected) {
-        if (!binding.equals(CoordinatorMetaSqlSessionAdmission.requireDdl(context))) {
+        if (!binding.equals(MetaScheduledQualityRun.binding(context))) {
             throw rejected(Reason.PERMISSION_DENIED);
         }
         var fresh = select(statement, context, false);
@@ -172,15 +188,19 @@ final class MetaQualityRules {
         return new Current(fresh, page.ruleRevision());
     }
 
+    static DataQualityRule row(Scope scope, Rule rule) {
+        var definition = rule.definition();
+        return new DataQualityRule(rule.ruleId(), definition.name(), scope.catalog(), scope.schema(), scope.table(),
+                definition.expression(), Severity.valueOf(definition.severity().name()),
+                definition.message().orElse(null), true, definition.schedule().orElse(null),
+                rule.createdAt(), rule.createdAt(), new QualityExecutionIdentity(scope.principal(), scope.tenant()),
+                scope.tableUuid());
+    }
+
     private record Selection(Scope scope, long revision, CoordinatorMetaCatalogAuthority.Access access,
                              QualityRuleAuthorityClient client, Instant deadline) {
         DataQualityRule row(Rule rule) {
-            var definition = rule.definition();
-            return new DataQualityRule(rule.ruleId(), definition.name(), scope.catalog(), scope.schema(), scope.table(),
-                    definition.expression(), Severity.valueOf(definition.severity().name()),
-                    definition.message().orElse(null), true, definition.schedule().orElse(null),
-                    rule.createdAt(), rule.createdAt(), new QualityExecutionIdentity(scope.principal(), scope.tenant()),
-                    scope.tableUuid());
+            return MetaQualityRules.row(scope, rule);
         }
 
         DataQualityRule find(String name) {
@@ -230,7 +250,7 @@ final class MetaQualityRules {
                     context.session().sqlSessionAdmission().orElseThrow(), access.runtime().sourceIssuerAuthority(),
                     intent, until, workflow);
             access.requireLive();
-            if (!binding.equals(CoordinatorMetaSqlSessionAdmission.requireDdl(context))) {
+            if (!binding.equals(MetaScheduledQualityRun.binding(context))) {
                 throw new AccessDeniedException("Quality rule admission changed");
             }
             var result = submitOnce(client, intent, until, workflow);

@@ -39,7 +39,7 @@ class QualityResultIntentCodecTest {
         var key = "root/governance/quality/" + EVENT + "/" + digest + ".bin";
         return new Intent(owner, "02".repeat(32), scope, 7, List.of(4L, 7L),
                 new ExactObjectRevision.Target(StorageType.S3, "04".repeat(32), key, 2048),
-                digest, source, new ProviderActor("07".repeat(32), 4));
+                digest, source, new ProviderActor("07".repeat(32), 4), java.util.Optional.empty());
     }
 
     @Test
@@ -59,17 +59,17 @@ class QualityResultIntentCodecTest {
     void matchesRustManualOriginalAndKeepsTheEventBoundAcrossPhases() {
         assertEquals(EVENT, QualityResultAuthorityClient.eventSha256("tenant", "run", 7, List.of(4L, 7L)));
         var intent = intent("06".repeat(32));
-        assertEquals("a9616842cd97cfedcdac0d601503a9156e71d1dac9dff1bd107af6e836c5bedf",
+        assertEquals("5bac6aac4c9d12ac449a6a26e0ac2d00df326f1ad69c7de49a4a41df0b64e8aa",
                 QualityResultAuthorityClient.statementSha256(intent));
         var reserve = QualityResultIntentCodec.request(ROUTE, intent, new Reserve(), DEADLINE);
         var start = QualityResultIntentCodec.request(ROUTE, intent, new Start(), DEADLINE);
         assertEquals("dd6ec30fa0fa8dc928ddcf3ae48746655cae45f25a6be9214d4d8847929fcc87",
                 HexFormat.of().formatHex(reserve.getOperationId().toByteArray()));
-        assertEquals("b2780525881e2b74635d820d975f5670d27802ca89442e3cc35d156a27c72fc9",
+        assertEquals("615c6e1dc76da3caf5a3a481235cb221a1fc065516c8965e97dfbdd34d01b8ee",
                 HexFormat.of().formatHex(reserve.getIntentSha256().toByteArray()));
         assertEquals("93e2f3ae5852bdc34ad6f3f02fb98145306665980ad316e87bee4121707a74a8",
                 HexFormat.of().formatHex(start.getOperationId().toByteArray()));
-        assertEquals("32702eaa9267cae8b748916a4cb8f4276058f90758094dac7c0b78c7bedf9f80",
+        assertEquals("72b1aaaea0763b7243a731a65014ca0c520de8185e9ea53e7696ce82c321d178",
                 HexFormat.of().formatHex(start.getIntentSha256().toByteArray()));
         var changed = QualityResultIntentCodec.request(ROUTE, intent("08".repeat(32)), new Start(), DEADLINE);
         assertEquals(start.getOperationId(), changed.getOperationId());

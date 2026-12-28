@@ -447,6 +447,10 @@ class PangrovaCoordinatorMainTest {
                 conflict.put(key, other.privateKey().toString());
                 assertThatThrownBy(() -> configured(conflict)).hasMessageContaining("private key is shared");
             }
+            var combined = new HashMap<>(settings);
+            combined.put("coordinator.role", "COMBINED");
+            assertThatThrownBy(() -> configured(combined))
+                    .hasMessageContaining("CatalogConfigProvider requires a dedicated Meta QUERY");
             settings.keySet().removeIf(name -> name.startsWith("meta.client.catalog-config-provider."));
             configured(settings).shutdown();
             for (String missing : List.of(chain, key)) {
@@ -455,8 +459,21 @@ class PangrovaCoordinatorMainTest {
                 assertThatThrownBy(() -> configured(incomplete)).hasMessageContaining(missing);
             }
             settings.put("coordinator.role", "COMBINED");
-            assertThatThrownBy(() -> configured(settings)).hasMessageContaining(
-                    (quality ? "QualityResult" : "SemanticDefinition") + "Provider requires a dedicated Meta QUERY");
+            if (quality) {
+                configured(settings).shutdown();
+                var missingReadRoute = new HashMap<>(settings);
+                missingReadRoute.keySet().removeIf(name -> name.startsWith("meta.catalog-config-provider.storage."));
+                assertThatThrownBy(() -> configured(missingReadRoute))
+                        .hasMessageContaining("meta.catalog-config-provider.storage.");
+                settings.put("coordinator.role", "MAINTENANCE");
+                assertThatThrownBy(() -> configured(settings))
+                        .hasMessageContaining("QualityResultProvider requires a Meta query");
+                settings.remove("coordinator.role");
+                assertThatThrownBy(() -> configured(settings)).hasMessageContaining("explicit coordinator.role");
+            } else {
+                assertThatThrownBy(() -> configured(settings))
+                        .hasMessageContaining("SemanticDefinitionProvider requires a dedicated Meta QUERY");
+            }
         }
     }
 

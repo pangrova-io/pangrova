@@ -487,7 +487,18 @@ pub fn qualify_source_transport(
             if !live_query_issuer(&mut selected, i, target, now)? {
                 no!()
             }
-            SourceAuthorization { expires_at: None }
+            let expires_at = if let meta_protocol::source::query::QueryOrigin::ScheduledRun(run) =
+                i.origin
+            {
+                let Some(until) = selected.scheduled_run_until(run, &i.actor.owner, None, now)?
+                else {
+                    no!()
+                };
+                Some(until)
+            } else {
+                None
+            };
+            SourceAuthorization { expires_at }
         }
         SourceIntent::Qualify(i) => {
             let Some(SourceCell::Head(h)) =

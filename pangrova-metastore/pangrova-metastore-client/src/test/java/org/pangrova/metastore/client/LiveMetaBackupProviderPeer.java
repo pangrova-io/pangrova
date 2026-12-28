@@ -62,6 +62,8 @@ final class LiveMetaBackupProviderPeer implements AutoCloseable {
 
     private record Stored(byte[] bytes, byte[] sha256) {}
 
+    private final AtomicInteger initialReads = new AtomicInteger();
+    private final AtomicInteger fragmentedInitialReads = new AtomicInteger();
     private final InitialRecoveryTrace trace = new InitialRecoveryTrace();
     private final Server server;
     private final MetaClient metaClient;
@@ -218,6 +220,10 @@ final class LiveMetaBackupProviderPeer implements AutoCloseable {
                     if (offset < 0 || length <= 0 || offset + length > stored.bytes().length) {
                         throw Status.INVALID_ARGUMENT.withDescription("range outside object").asRuntimeException();
                     }
+                    if (initialReads.getAndIncrement() < 2
+                            && (offset != 0 || length != Math.min(MAX_CHUNK, stored.bytes().length))) {
+                        fragmentedInitialReads.incrementAndGet();
+                    }
                     byte[] range = Arrays.copyOfRange(stored.bytes(), (int) offset, (int) (offset + length));
                     int sent = 0;
                     while (sent < range.length) {
@@ -295,6 +301,7 @@ final class LiveMetaBackupProviderPeer implements AutoCloseable {
                 new Dispatch(preflight, first), new Dispatch(put, first),
                 new Dispatch(verify, second), new Dispatch(preflight, second), new Dispatch(put, second),
                 new Dispatch(verify, third), new Dispatch(read, reader), new Dispatch(read, reader));
+        assertEquals(0, fragmentedInitialReads.get(), "Manifest and first content range must use bounded reads");
         assertEquals(expected.size(), trace.first.length());
         for (int i = 0; i < expected.size(); i++) {
             assertEquals(expected.get(i), trace.first.get(i), "initial recovery RPC " + (i + 1));

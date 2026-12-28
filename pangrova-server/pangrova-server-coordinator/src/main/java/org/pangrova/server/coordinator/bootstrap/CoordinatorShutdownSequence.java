@@ -69,6 +69,15 @@ final class CoordinatorShutdownSequence {
             CoordinatorLifecycleAdmission lifecycle, ShutdownOwners owners) {
         if (owners.query() != null) owners.query().sealAdmission();
         if (owners.ha() != null) owners.ha().stopQueryScheduling();
+        lifecycle.step("meta-quality-schedules",
+                present(owners.moduleBootstrap(), ModuleIntegrationBootstrap::stopMetaQualitySchedules));
+        // Releasing the maintenance term requires the current Ready process fence.
+        // Stop the elected work and settle its lease before publishing Draining.
+        ResourceCloser.closeAll(null,
+                () -> lifecycle.step("maintenance",
+                        present(owners.maintenanceLeadership(), MaintenanceLeadershipBootstrap::close)),
+                () -> lifecycle.step("table-maintenance-drain",
+                        present(owners.moduleBootstrap(), ModuleIntegrationBootstrap::drainTableMaintenance)));
         if (owners.metaRuntime() != null) {
             try {
                 owners.metaRuntime().beginDrain();
@@ -77,11 +86,6 @@ final class CoordinatorShutdownSequence {
                 LOG.error("event=meta_membership_early_drain_failed error={}", failure.getMessage(), failure);
             }
         }
-        ResourceCloser.closeAll(null,
-                () -> lifecycle.step("maintenance",
-                        present(owners.maintenanceLeadership(), MaintenanceLeadershipBootstrap::close)),
-                () -> lifecycle.step("table-maintenance-drain",
-                        present(owners.moduleBootstrap(), ModuleIntegrationBootstrap::drainTableMaintenance)));
         // The table visitor can still own a Worker compaction run, connector or HA grant.
         // Its unconfirmed local exit blocks draining those shared owners.
         ResourceCloser.closeAll(null,

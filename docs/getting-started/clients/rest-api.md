@@ -413,9 +413,12 @@ After accepting SET, consume the normal Arrow Flight result containing
 `session_id` and `revision`; recover the immutable assignment receipt by its
 accepted query ID if necessary. Subsequent submissions explicitly select
 the new revision. An expired original open replay horizon returns HTTP 410,
-and exceeding eight active sessions per principal or 128 per tenant returns
-HTTP 429. Closing releases active capacity. These are logical retention and
-quota rules, not physical receipt garbage collection.
+and a new open above eight active sessions per principal or 128 per tenant
+returns HTTP 429 (`SESSION_ACTIVE_QUOTA`). Closing releases an active slot.
+When Meta runs out of storage, receipt capacity or concurrent RPC slots,
+the Coordinator returns HTTP 503 (`COORDINATOR-0002`). Keep the original key
+and payload for receipt recovery. Closing a session does not reclaim its
+retained receipts.
 
 Without durable Session prerequisites, the lifecycle route is absent and
 ordinary stateless requests remain unchanged. See [SQL Session](../../sql-reference/session.md)

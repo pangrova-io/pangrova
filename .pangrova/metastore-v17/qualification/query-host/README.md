@@ -193,4 +193,16 @@ skips the ordinary definition. After a change of term the previous holder
 loses access. The new holder reads the same rule by ID and confirms its
 absence after DROP. The four additional immutable journal versions are
 checked separately against the accepted requests and terminal events.
-SQL scheduling and manual RUN remain unavailable on this endpoint.
+The definition-only fixture has no Worker or quality result provider.
+
+Use `--quality-worker` for a manual RUN on a signed Iceberg snapshot with a
+Native Worker and a separate result provider. The five input rows produce two
+rule measurements with two and three failing rows. After restarting Meta,
+both reads must point to the same immutable result. Dropping one member
+invalidates access to the original group.
+
+Use `--scheduled-quality` to start the combined Coordinator without JDBC.
+It must discover the SQL rule, run it on its UTC timer and drain the original
+execution before shutdown. Check the accepted occurrence, Worker output and
+immutable result across restart before deleting the rule. Allow time for a
+discovery pass and the next minute boundary.

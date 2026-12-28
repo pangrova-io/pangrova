@@ -426,8 +426,14 @@ impl Transition<'_> {
                 tenant_roster: &roster,
                 accepted_assignment: accepted_assignment.as_ref(),
             };
-            let Ok(plan) = publication::plan_sql_session(cmd, &current, old, revision) else {
-                return Err(PlanError::Denied);
+            let plan = match publication::plan_sql_session(cmd, &current, old, revision) {
+                Ok(plan) => plan,
+                Err(sql::SqlSessionPlanError::ActiveQuota) if !selected.exhausted => {
+                    return Err(PlanError::Rejected(
+                        SourceAuthorityRejection::SqlSessionActiveQuota,
+                    ));
+                }
+                Err(_) => return Err(PlanError::Denied),
             };
             // New revision/open index must be absent prior, not merely omitted from
             // selected inputs. Compare exact original cell currently present/absent.
@@ -491,6 +497,15 @@ impl Transition<'_> {
             }
             use meta_protocol::source::query::QueryOrigin;
             let session = match i.origin {
+                QueryOrigin::ScheduledRun(run) => {
+                    if selected
+                        .scheduled_run_until(run, &i.actor.owner, None, clock)?
+                        .is_none()
+                    {
+                        return Err(PlanError::Denied);
+                    }
+                    None
+                }
                 QueryOrigin::Ordinary | QueryOrigin::ScheduledQuality { .. } => None,
                 QueryOrigin::Session { id, revision } => {
                     let Some(SqlSessionCell::Head(head)) =

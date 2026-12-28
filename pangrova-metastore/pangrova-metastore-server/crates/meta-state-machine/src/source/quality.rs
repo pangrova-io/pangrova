@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A quality rule follows the native table UUID. Its SQL authority always names the
 //! current binding, never a historical table or a caller-provided control UUID.
+mod scheduled;
 use super::*;
 use meta_protocol::{
     command::InstantValue,
     managed::iceberg::{table_uuid_key, IcebergIdentity},
     source::quality::{QualityIntent, QualityTarget},
 };
+pub(super) use scheduled::scheduled_origin;
 
 pub(super) struct VerifiedTableRoot {
     pub catalog_revision: u64,
@@ -151,17 +153,6 @@ pub(super) fn authorize_result(
     {
         return Ok(None);
     }
-    let query = request.owner.execution_id.as_bytes();
-    let Some(subject) = selected.subject(query)? else {
-        return Ok(None);
-    };
-    if subject.principal != request.principal
-        || subject.tenant != request.target.tenant
-        || subject.query_operation_id != query
-        || intent.statement_sha256().ok() != Some(subject.statement_sha256)
-    {
-        return Ok(None);
-    }
     if let QualityResultAction::Ack(proof) = &intent.action {
         let Some(event) = selected.quality_event(request)? else {
             return Ok(None);
@@ -180,6 +171,20 @@ pub(super) fn authorize_result(
         };
         return Ok((matches && event.matches(intent) && !selected.exhausted)
             .then_some(SourceAuthorization { expires_at: None }));
+    }
+    if request.scheduled_issuer.is_some() {
+        return scheduled::authorize(selected, request, route, now, provider);
+    }
+    let query = request.owner.execution_id.as_bytes();
+    let Some(subject) = selected.subject(query)? else {
+        return Ok(None);
+    };
+    if subject.principal != request.principal
+        || subject.tenant != request.target.tenant
+        || subject.query_operation_id != query
+        || intent.statement_sha256().ok() != Some(subject.statement_sha256)
+    {
+        return Ok(None);
     }
     let Some(auth) = statement::authorize(
         selected,

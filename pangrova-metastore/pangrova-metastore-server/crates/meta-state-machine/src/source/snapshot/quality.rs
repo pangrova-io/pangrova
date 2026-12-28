@@ -156,24 +156,48 @@ impl SourceSnapshotContext<'_, '_> {
         draft
             .require_policy(request, &policy.frame_provider)
             .map_err(err)?;
-        let key = source_subject_key(g, owner.execution_id.as_bytes()).map_err(err)?;
-        let row = self
-            .optional_record(key)?
-            .ok_or_else(|| err("missing attested result subject"))?;
-        let SourceRelativeValue::Subject(subject) = row.value else {
-            return Err(err("unexpected result subject"));
-        };
-        if at >= event.reserved_at.index
-            || row.revision >= event.reserved_at.index
-            || subject.principal != request.principal
-            || subject.tenant != request.target.tenant
-            || subject.statement_sha256
-                != event
-                    .intent(QualityResultAction::Reserve)
-                    .statement_sha256()
-                    .map_err(err)?
-        {
-            return Err(err("quality result does not match its original statement"));
+        if at >= event.reserved_at.index {
+            return Err(err("quality result predates policy"));
+        }
+        if let Some((cert, rev)) = request.scheduled_issuer {
+            self.historical_actor(
+                RootActorRole::AuthenticationIssuer,
+                cert,
+                rev,
+                event.reserved_at,
+            )?;
+            let key = meta_protocol::source::query::admission_key(g, owner.execution_id.as_bytes())
+                .map_err(err)?;
+            let row = self
+                .optional_record(key)?
+                .ok_or_else(|| err("missing scheduled RUN admission"))?;
+            let SourceRelativeValue::Admission(admission) = row.value else {
+                return Err(err("unexpected scheduled quality result origin"));
+            };
+            if row.revision >= event.reserved_at.index
+                || crate::source::quality::scheduled_origin(request, &admission).is_none()
+            {
+                return Err(err("quality result does not match its scheduled admission"));
+            }
+        } else {
+            let key = source_subject_key(g, owner.execution_id.as_bytes()).map_err(err)?;
+            let row = self
+                .optional_record(key)?
+                .ok_or_else(|| err("missing attested result subject"))?;
+            let SourceRelativeValue::Subject(subject) = row.value else {
+                return Err(err("unexpected result subject"));
+            };
+            if row.revision >= event.reserved_at.index
+                || subject.principal != request.principal
+                || subject.tenant != request.target.tenant
+                || subject.statement_sha256
+                    != event
+                        .intent(QualityResultAction::Reserve)
+                        .statement_sha256()
+                        .map_err(err)?
+            {
+                return Err(err("quality result does not match its original statement"));
+            }
         }
         // A late ACK records custody only, even after the coordinator or rule retired.
         let effect = event

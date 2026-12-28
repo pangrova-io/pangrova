@@ -200,10 +200,10 @@ public final class CoordinatorBootstrap {
             throw new IllegalArgumentException(
                     "SemanticDefinitionProvider requires a dedicated Meta QUERY process without JDBC metadata");
         }
-        if (selected.qualityResultProvider().isPresent() && (config.role() != CoordinatorDeploymentRole.QUERY
+        if (selected.qualityResultProvider().isPresent() && (!config.role().isQuery()
                 || config.metadataEnabled() || config.metadataJdbcConfig() != null)) {
             throw new IllegalArgumentException(
-                    "QualityResultProvider requires a dedicated Meta QUERY process without JDBC metadata");
+                    "QualityResultProvider requires a Meta query process without JDBC metadata");
         }
         metaDeployment = selected;
         metaCatalogProjection = new MetaCatalogDeploymentProjection();
@@ -228,6 +228,10 @@ public final class CoordinatorBootstrap {
         }
         java.util.Objects.requireNonNull(catalog, "catalog");
         java.util.Objects.requireNonNull(frames, "frames");
+        if (metaDeployment.qualityResultProvider().isPresent() && config.role().isMaintenance() && catalog.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Scheduled Meta queries require the meta.catalog-config-provider.storage.* read route");
+        }
         metaQueryJournalLocation = java.util.Objects.requireNonNull(journal, "journal");
         metaCatalogConfigLocation = catalog.orElse(null);
         metaSourceFrameLocation = frames.orElse(null);
@@ -493,11 +497,14 @@ public final class CoordinatorBootstrap {
         if (System.getProperty("pangrova.coordination.lease.backend") != null) {
             throw new IllegalStateException("A dedicated Meta query process cannot select a control lease backend");
         }
-        if (!config.role().isQuery() || config.role().isMaintenance() || config.metadataJdbcConfig() != null
+        if (config.role() == CoordinatorDeploymentRole.COMBINED && metaDeployment.qualityResultProvider().isEmpty()) {
+            throw new IllegalStateException("A combined Meta query host requires a dedicated QualityResultProvider");
+        }
+        if (!config.role().isQuery() || config.metadataJdbcConfig() != null
                 || config.governanceEnabled() || config.indexingEnabled() || config.streamingEnabled()
                 || config.ddlLeaderRoutingEnabled() || config.embeddingEnabled()) {
             throw new IllegalStateException(
-                    "Meta query serving without JDBC requires the query role without control or storage jobs");
+                    "Meta query serving without JDBC excludes separate control, governance and storage jobs");
         }
         if (!config.tenantEnabled() || !config.securityEnabled() || config.securityConfig() == null
                 || !config.securityConfig().authenticatesClients() || config.securityConfig().queryPeerKey() == null) {
@@ -620,12 +627,16 @@ public final class CoordinatorBootstrap {
             query.startQualifiedCompaction(installedCompaction, paimonCatalogFactory, icebergCompactionCatalogs,
                     nativeDatasetControl);
         }
-        if (config.role().isMaintenance() && (installedCompaction != null || metaRuntime != null)) {
+        boolean scheduledQuality = dedicatedMetaQuery() && config.role().isMaintenance();
+        if (scheduledQuality) {
+            query.installMetaQualitySchedules(metaRuntime, verifiedQualityTerm(maintenanceLeaderElection));
+        } else if (config.role().isMaintenance() && (installedCompaction != null || metaRuntime != null)) {
             startMaintenanceLeadership();
         }
         startCdcWorkerRuntime();
         http.start();
         ha.startJournalRecovery();
+        if (scheduledQuality) startMaintenanceLeadership();
     }
 
     private LanceRecordedCompactionDeployment.HostedCatalogs lanceCompactionCatalogs() {
@@ -1220,6 +1231,11 @@ public final class CoordinatorBootstrap {
         if (metaDeployment == null) {
             return;
         }
+        if (dedicatedMetaQuery() && config.role().isMaintenance()
+                && metaDeployment.qualityResultProvider().isPresent()
+                && (meta.catalog() == null || meta.sourceFrames() == null)) {
+            throw new IllegalStateException("Scheduled Meta queries require catalog and source frame storage routes");
+        }
         if (meta.credentials() == null) {
             throw new IllegalStateException(
                     "Coordinator Meta mode requires explicit dedicated AuthenticationIssuer and "
@@ -1362,6 +1378,12 @@ public final class CoordinatorBootstrap {
                 || lease instanceof org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease)) {
             return null;
         }
+        return verifiedQualityTerm(election);
+    }
+
+    private static java.util.function.Supplier<java.util.Optional<ScheduledQualityTerm>> verifiedQualityTerm(
+            org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection election) {
+        java.util.Objects.requireNonNull(election, "maintenance election");
         return () -> {
             var epoch = election.verifiedHeldEpoch();
             return epoch.isEmpty() ? java.util.Optional.empty()

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Observe a single pinned input for a manual RUN. A successful observation grants
+//! Observe a single pinned input for a RUN. A successful observation grants
 //! neither execution authority nor a read of any object. In particular, a borrowed
 //! anchor never satisfies the independent table-free worker admission contract.
 use super::*;
@@ -18,7 +18,8 @@ pub(in crate::source) fn quality_expiry(
         child_execution_id,
         child_token,
         acceptance_sha256,
-        ..
+        rule_id,
+        rule_revision,
     } = &request.purpose
     else {
         return Ok(None);
@@ -64,7 +65,25 @@ pub(in crate::source) fn quality_expiry(
     else {
         return Ok(None);
     };
-    if !permits_ddl_statement(
+    let until = match admission.origin {
+        QueryOrigin::ScheduledQuality { .. } => return Ok(None),
+        QueryOrigin::ScheduledRun(run) => {
+            if run.rule_id != *rule_id
+                || run.rule_revision != *rule_revision
+                || run.authorization_revision != request.authorization_revision
+            {
+                return Ok(None);
+            }
+            let Some(until) =
+                selected.scheduled_run_until(run, &admission.owner, Some(parent), now)?
+            else {
+                return Ok(None);
+            };
+            until.min(floor)
+        }
+        _ => floor,
+    };
+    if !permits_active_statement(
         selected,
         parent,
         *acceptance_sha256,
@@ -76,7 +95,7 @@ pub(in crate::source) fn quality_expiry(
     }
     let expiry = owner_expiry(&owner, Some(&admission))
         .min(child.anchor.expires_at)
-        .min(floor);
+        .min(until);
     Ok((!selected.exhausted && expiry > now).then_some(expiry))
 }
 

@@ -442,7 +442,7 @@ pub(super) fn plan_sql_session(
     current: &CurrentSqlMutation<'_>,
     existing: Option<&SourceAuthorityReceipt>,
     applied_revision: u64,
-) -> Result<SqlMutationPlan, CodecError> {
+) -> Result<SqlMutationPlan, sessions::SqlSessionPlanError> {
     exact_route_clock(
         cmd,
         current.issuer.route,
@@ -450,7 +450,7 @@ pub(super) fn plan_sql_session(
         current.activation_version,
     )?;
     let SourceIntent::SqlSession(i) = &cmd.intent else {
-        return Err(CodecError::Kind);
+        return Err(CodecError::Kind.into());
     };
     current.issuer.require(
         &cmd.route,
@@ -459,18 +459,18 @@ pub(super) fn plan_sql_session(
         i.actor.enrollment_revision,
     )?;
     if cmd.operation_id != i.shared_operation_id()? {
-        return Err(CodecError::Inconsistent);
+        return Err(CodecError::Inconsistent.into());
     }
     if let Some(existing) = existing {
         receipt_matches(cmd, existing)?;
         let (Some(h), Some(r)) = (current.head, current.selected_revision) else {
-            return Err(CodecError::Inconsistent);
+            return Err(CodecError::Inconsistent.into());
         };
         if h.owner != i.actor.owner
             || current.issuer.effective_at >= h.replay_until()?
             || r.session_id != h.session_id
         {
-            return Err(CodecError::Inconsistent);
+            return Err(CodecError::Inconsistent.into());
         }
         match &existing.outcome {
             SourceOutcome::SqlSession {
@@ -483,7 +483,7 @@ pub(super) fn plan_sql_session(
                 && *revision == r.revision
                 && *expires_at == h.expires_at
                 && properties == &r.properties => {}
-            _ => return Err(CodecError::Inconsistent),
+            _ => return Err(CodecError::Inconsistent.into()),
         }
         match &i.mutation {
             SqlSessionMutation::Open {
@@ -501,7 +501,7 @@ pub(super) fn plan_sql_session(
                     || r.revision != 0
                     || &r.properties != properties
                 {
-                    return Err(CodecError::Inconsistent);
+                    return Err(CodecError::Inconsistent.into());
                 }
             }
             SqlSessionMutation::Set {
@@ -515,12 +515,12 @@ pub(super) fn plan_sql_session(
                     || expected_revision.checked_add(1) != Some(r.revision)
                     || r.assignment()? != (assignment_operation_id.as_slice(), property)
                 {
-                    return Err(CodecError::Inconsistent);
+                    return Err(CodecError::Inconsistent.into());
                 }
             }
             SqlSessionMutation::Close { session_id } => {
                 if *session_id != h.session_id || h.closed_at.is_none() {
-                    return Err(CodecError::Inconsistent);
+                    return Err(CodecError::Inconsistent.into());
                 }
             }
         }
@@ -531,7 +531,7 @@ pub(super) fn plan_sql_session(
     }
     let now = current.issuer.effective_at;
     if now >= cmd.absolute_deadline {
-        return Err(CodecError::Inconsistent);
+        return Err(CodecError::Inconsistent.into());
     }
     let mut changes = Vec::new();
     let (h, r, closed, assigned_property_rank) = match &i.mutation {
@@ -545,7 +545,7 @@ pub(super) fn plan_sql_session(
                 || current.head.is_some()
                 || current.selected_revision.is_some()
             {
-                return Err(CodecError::Inconsistent);
+                return Err(CodecError::Inconsistent.into());
             }
             let (h, r) = sessions::plan_open(
                 &i.actor.owner,
@@ -602,7 +602,7 @@ pub(super) fn plan_sql_session(
             let head = current.head.ok_or(CodecError::Inconsistent)?;
             let r = current.selected_revision.ok_or(CodecError::Inconsistent)?;
             if r.session_id != head.session_id || r.revision != head.current_revision {
-                return Err(CodecError::Inconsistent);
+                return Err(CodecError::Inconsistent.into());
             }
             let roster = current.tenant_roster.close(head, now)?;
             let h = sessions::plan_close(head, &i.actor.owner, *session_id, now)?;

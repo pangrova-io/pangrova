@@ -511,6 +511,7 @@ pub(in crate::replica) enum SourceFixture {
     ImportedAdmission(fn() -> meta_protocol::source::query::OriginalQueryAdmission),
     TenantLimits(meta_protocol::source::acl::TenantQueryLimits),
     ReceiptLimit(u32),
+    SessionDomainLimit(u64),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -544,6 +545,24 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
         }
         if matches!(source, SourceFixture::FullQuota) {
             full_sql_quota_fixture(&mut policy, &mut page);
+        }
+        if let SourceFixture::SessionDomainLimit(limit) = source {
+            use meta_protocol::source::{
+                acl::{AclCell, TenantMembership},
+                bootstrap::import::SourceBootstrapCell,
+            };
+            for i in page.rows.len()..62 {
+                page.rows.push(SourceBootstrapCell::Acl(AclCell::Membership(
+                    TenantMembership {
+                        tenant: "tenant-a".into(),
+                        principal: format!("capacity-{i}"),
+                        role: "writer".into(),
+                    },
+                )));
+            }
+            rebuild_source_roster(&mut policy, &mut page);
+            policy.maximum_records = limit;
+            policy.catalog_baseline_max_records = policy.catalog_baseline_max_records.min(limit);
         }
         if let SourceFixture::ImportedAdmission(row) = source {
             use meta_protocol::source::bootstrap::import::SourceBootstrapCell;
@@ -585,6 +604,7 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
             SourceFixture::Standard
             | SourceFixture::IncompletePage
             | SourceFixture::ImportedAdmission(_)
+            | SourceFixture::SessionDomainLimit(_)
             | SourceFixture::TenantLimits(_) => {}
             SourceFixture::FullQuota | SourceFixture::Semantic | SourceFixture::Rules(_) => {
                 source_spec.receipt_budget.max_count = 160
@@ -1727,6 +1747,9 @@ async fn actual_selected_sql_roster_fills_original_128_at_required_scan_capacity
             )
             .await;
             assert!(!matches!(denied, TypedResponse::SourceAuthority(_)));
+            assert!(matches!(denied, TypedResponse::SourceAuthorityRejected {
+                reason: meta_protocol::source::publication::SourceAuthorityRejection::SqlSessionActiveQuota, ..
+            }), "{denied:?}");
             assert_eq!(used(), n);
         }
     }
@@ -1754,8 +1777,25 @@ async fn actual_selected_sql_roster_fills_original_128_at_required_scan_capacity
     )
     .await;
     assert!(!matches!(denied, TypedResponse::SourceAuthority(_)));
+    assert!(matches!(denied, TypedResponse::SourceAuthorityRejected {
+                reason: meta_protocol::source::publication::SourceAuthorityRejection::SqlSessionActiveQuota, ..
+            }), "{denied:?}");
     assert_eq!(used(), n);
     let first = open_for(quota_fixture_principal(0), 1);
+    let retried = source_fixture_command(
+        &db,
+        &sm,
+        &mut f,
+        &source,
+        issuer_cert,
+        SourceIntent::SqlSession(first.clone()),
+        first.shared_operation_id().unwrap(),
+        4,
+    )
+    .await;
+    assert!(matches!(retried, TypedResponse::SourceAuthority(ref r)
+        if matches!(r.outcome, SourceOutcome::SqlSession { session_id, revision: 0, .. } if session_id == [1; 16])));
+    assert_eq!(used(), n);
     let close = SqlSessionIntent {
         actor: first.actor,
         mutation: SqlSessionMutation::Close {
@@ -1800,6 +1840,14 @@ async fn actual_selected_sql_roster_fills_original_128_at_required_scan_capacity
     )
     .await;
     assert!(!matches!(refused, TypedResponse::SourceAuthority(_)));
+    assert!(!matches!(
+        refused,
+        TypedResponse::SourceAuthorityRejected {
+            reason:
+                meta_protocol::source::publication::SourceAuthorityRejection::SqlSessionActiveQuota,
+            ..
+        }
+    ));
     assert_eq!(used(), n);
     assert_eq!(value(&db, Family::State, &key), bad);
     let mut write = meta_storage::AtomicBatch::new(batch);
@@ -2277,7 +2325,7 @@ enum JournalScenario {
     Quality(quality::Case),
     Maintenance,
     Semantic,
-    Rules(bool),
+    Rules(rules::Case),
     SharedReceiptReserve,
     RetirementHistory,
     DelayedExit,
@@ -2570,7 +2618,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             _ => MIN_EXECUTION_RECEIPTS,
         },
         if let JournalScenario::Rules(named) = scenario {
-            SourceFixture::Rules(named)
+            SourceFixture::Rules(matches!(named, rules::Case::Named))
         } else if matches!(scenario, JournalScenario::Semantic) {
             SourceFixture::Semantic
         } else {
@@ -2640,7 +2688,10 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         "original-test-journal-provider",
     )
     .await;
-    let result_provider = if matches!(scenario, JournalScenario::Rules(false)) {
+    let result_provider = if matches!(
+        scenario,
+        JournalScenario::Rules(rules::Case::Manual | rules::Case::Scheduled)
+    ) {
         Some(
             enroll_fixture_role(
                 &sm,

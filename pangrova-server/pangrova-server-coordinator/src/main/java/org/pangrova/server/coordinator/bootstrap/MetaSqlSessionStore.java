@@ -16,6 +16,7 @@ import org.pangrova.metastore.client.SourceIssuerIntentCodec.SetProperty;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.protocol.meta.v1.SourceSqlSessionRejection;
 import org.pangrova.query.api.enums.SqlSessionFailureReason;
+import org.pangrova.query.api.exception.QueryRejectedException;
 import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.query.api.session.QuerySession;
@@ -153,9 +154,11 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
             if (replay instanceof SourceIssuerAuthorityClient.SessionConditionRejected condition) {
                 throw new SqlSessionException(mapRejection(condition.reason()));
             }
+            requireSourceCapacity(((SourceIssuerAuthorityClient.Rejected) replay).reason());
+            requireSourceCapacity(rejected.reason());
             throw new SqlSessionException(mapOpenUnavailable(rejected.reason()));
         } catch (StatusRuntimeException rpc) {
-            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+            throw sessionRpcFailure(rpc);
         }
     }
 
@@ -178,9 +181,10 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
             if (result instanceof SourceIssuerAuthorityClient.SessionConditionRejected condition) {
                 throw new SqlSessionException(mapRejection(condition.reason()));
             }
+            requireSourceCapacity(((SourceIssuerAuthorityClient.Rejected) result).reason());
             throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         } catch (StatusRuntimeException rpc) {
-            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+            throw sessionRpcFailure(rpc);
         }
     }
 
@@ -215,12 +219,13 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
                 throw new SqlSessionException(mapRejection(condition.reason()));
             }
             var rejected = (SourceIssuerAuthorityClient.Rejected) result;
+            requireSourceCapacity(rejected.reason());
             if (rejected.reason() != SourceAuthorityUnavailable.Reason.UNAVAILABLE) {
                 throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
             }
             return Optional.empty();
         } catch (StatusRuntimeException rpc) {
-            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+            throw sessionRpcFailure(rpc);
         }
     }
 
@@ -285,9 +290,10 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
             if (replay != null) {
                 return replay;
             }
+            requireSourceCapacity(rejected.reason());
             throw new SqlSessionException(mapSetUnavailable(rejected.reason()));
         } catch (StatusRuntimeException rpc) {
-            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+            throw sessionRpcFailure(rpc);
         }
     }
 
@@ -305,11 +311,14 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
         if (replay instanceof SourceIssuerAuthorityClient.SessionConditionRejected condition) {
             return mapRejection(condition.reason());
         }
-        if (((SourceIssuerAuthorityClient.Rejected) replay).reason() != SourceAuthorityUnavailable.Reason.UNAVAILABLE) {
+        var reason = ((SourceIssuerAuthorityClient.Rejected) replay).reason();
+        requireSourceCapacity(reason);
+        if (reason != SourceAuthorityUnavailable.Reason.UNAVAILABLE) {
             return SqlSessionFailureReason.UNAVAILABLE;
         }
         // Only an authorized active head can establish the limit, never an unavailable receipt.
         var head = issuerClient.readActiveHead(owner, expected.sessionId(), actor, deadline, workflow);
+        if (head instanceof SourceIssuerAuthorityClient.Rejected rejected) requireSourceCapacity(rejected.reason());
         if (!(head instanceof SourceIssuerAuthorityClient.VerifiedSessionRead selected)) {
             return SqlSessionFailureReason.UNAVAILABLE;
         }
@@ -331,7 +340,7 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
             }
             throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         } catch (StatusRuntimeException rpc) {
-            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+            throw sessionRpcFailure(rpc);
         }
     }
 
@@ -352,6 +361,7 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
         if (replay instanceof SourceIssuerAuthorityClient.SessionConditionRejected condition) {
             throw new SqlSessionException(mapRejection(condition.reason()));
         }
+        requireSourceCapacity(((SourceIssuerAuthorityClient.Rejected) replay).reason());
         return null;
     }
 
@@ -368,19 +378,24 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
             var issuer = issuerClient.requireIssuerActor(metaOwner, actor, workflow);
             var result = issuerClient.mutateSession(issuer, new CloseSession(sessionId), deadline, workflow);
             if (result instanceof SourceIssuerAuthorityClient.Rejected rejected) {
+                requireSourceCapacity(rejected.reason());
                 // A new HTTP call cannot reuse the original mutation deadline.
                 // Only an independent, authorized observation proves closure.
-                if ((rejected.reason() == SourceAuthorityUnavailable.Reason.PERMISSION_DENIED
-                        || rejected.reason() == SourceAuthorityUnavailable.Reason.CONFLICT)
-                        && issuerClient.readClosedHead(metaOwner, sessionId, actor, deadline, workflow)
-                        instanceof SourceIssuerAuthorityClient.VerifiedSessionRead closed) {
-                    closed.requireClosedHead(workflow);
-                    return;
+                if (rejected.reason() == SourceAuthorityUnavailable.Reason.PERMISSION_DENIED
+                        || rejected.reason() == SourceAuthorityUnavailable.Reason.CONFLICT) {
+                    var head = issuerClient.readClosedHead(metaOwner, sessionId, actor, deadline, workflow);
+                    if (head instanceof SourceIssuerAuthorityClient.VerifiedSessionRead closed) {
+                        closed.requireClosedHead(workflow);
+                        return;
+                    }
+                    if (head instanceof SourceIssuerAuthorityClient.Rejected unavailable) {
+                        requireSourceCapacity(unavailable.reason());
+                    }
                 }
                 throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
             }
         } catch (StatusRuntimeException rpc) {
-            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+            throw sessionRpcFailure(rpc);
         }
     }
 
@@ -439,9 +454,24 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
         };
     }
 
+    /** A saturated RPC admission permit cannot establish that the caller's session is missing. */
+    static RuntimeException sessionRpcFailure(StatusRuntimeException failure) {
+        if (failure.getStatus().getCode() == io.grpc.Status.Code.RESOURCE_EXHAUSTED) {
+            return new QueryRejectedException("Meta request capacity is unavailable");
+        }
+        return new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+    }
+
+    /** The storage budget says nothing about a session's existence, revision or owner quota. */
+    static void requireSourceCapacity(SourceAuthorityUnavailable.Reason reason) {
+        if (reason == SourceAuthorityUnavailable.Reason.CAPACITY) {
+            throw new QueryRejectedException("Meta source capacity is unavailable");
+        }
+    }
+
     private static SqlSessionFailureReason mapOpenUnavailable(SourceAuthorityUnavailable.Reason reason) {
         return switch (reason) {
-            case CAPACITY -> SqlSessionFailureReason.ACTIVE_QUOTA;
+            case SQL_SESSION_ACTIVE_QUOTA -> SqlSessionFailureReason.ACTIVE_QUOTA;
             case CONFLICT -> SqlSessionFailureReason.OPEN_CONFLICT;
             default -> SqlSessionFailureReason.UNAVAILABLE;
         };
@@ -450,7 +480,6 @@ final class MetaSqlSessionStore implements SqlSessionStore, SqlSessionSetAuthori
     private static SqlSessionFailureReason mapSetUnavailable(SourceAuthorityUnavailable.Reason reason) {
         return switch (reason) {
             case CONFLICT -> SqlSessionFailureReason.REVISION_CONFLICT;
-            case CAPACITY -> SqlSessionFailureReason.REVISION_LIMIT;
             default -> SqlSessionFailureReason.UNAVAILABLE;
         };
     }

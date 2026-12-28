@@ -30,6 +30,7 @@ import org.pangrova.metastore.client.SourceIssuerIntentCodec.Owner;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Property;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.PropertyName;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.ScheduledQuality;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec.ScheduledRun;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Session;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
@@ -273,6 +274,41 @@ final class SourceSelectedReadsTlsTest {
                         () -> client.freeze(SCHEDULED, original, workflow(original))).getStatus().getCode());
                 assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
                         () -> client.readAdmission(SCHEDULED, original, status, workflow(status))).getStatus().getCode());
+            }
+        }
+    }
+
+    @Test
+    void scheduledRunCanReadOnlyItsOriginalSelectionUnderTheIssuerChannel() throws Exception {
+        try (var f = new Fixture()) {
+            var at = Instant.ofEpochSecond(9);
+            var run = new ScheduledRun(new ScheduledQuality(13, 7, 9), 5, 6, 8, at);
+            var query = new FreezeQuery(ISSUER, SourceIssuerIntentCodec.scheduledRunId("tenant", 5, at),
+                    run, "02".repeat(32), List.of());
+            f.service.selectedQuery = query;
+            var client = f.client.sourceIssuerAuthority(ROUTE);
+            Instant original = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(30));
+            Instant status = original.plusSeconds(5);
+            var frozen = assertInstanceOf(SourceIssuerAuthorityClient.VerifiedAdmission.class,
+                    client.freeze(query, original, workflow(original)));
+            var read = assertInstanceOf(SourceIssuerAuthorityClient.VerifiedAdmission.class,
+                    client.readAdmission(query, original, status, workflow(status)));
+            assertEquals(frozen.admission(), read.admission());
+            assertThrows(IllegalArgumentException.class, () -> SourceIssuerIntentCodec.subjectCommitment(
+                    ISSUER, read.admission(), read.admission().admittedAt(), original, SUBJECT));
+            rejectChanges(f, query, List.of(
+                    value -> value.setOrigin(SourceQueryOrigin.SOURCE_QUERY_ORIGIN_SCHEDULED_QUALITY),
+                    value -> value.setSessionRevision(0),
+                    value -> value.setMaintenanceEpoch(14),
+                    value -> value.setHolderGeneration(8),
+                    value -> value.setHolderToken(10),
+                    value -> value.clearScheduledRun(),
+                    value -> value.getScheduledRunBuilder().setRuleId(4),
+                    value -> value.getScheduledRunBuilder().setRuleRevision(7),
+                    value -> value.getScheduledRunBuilder().setAuthorizationRevision(9),
+                    value -> value.getScheduledRunBuilder().setScheduledEpochSecond(10)));
+            for (var other : List.of(SCHEDULED, ORDINARY, QUERY)) {
+                rejectChanges(f, other, List.of(value -> value.getScheduledRunBuilder().setRuleId(5)));
             }
         }
     }
@@ -1036,6 +1072,14 @@ final class SourceSelectedReadsTlsTest {
                 value.setOrigin(SourceQueryOrigin.SOURCE_QUERY_ORIGIN_SESSION)
                         .setSessionId(SourceIssuerIntentCodec.sessionId(session.session()))
                         .setSessionRevision(session.revision());
+            } else if (query.origin() instanceof ScheduledRun run) {
+                value.setOrigin(SourceQueryOrigin.SOURCE_QUERY_ORIGIN_SCHEDULED_RUN)
+                        .setMaintenanceEpoch(run.term().epoch())
+                        .setHolderGeneration(run.term().holderGeneration())
+                        .setHolderToken(run.term().holderToken());
+                value.getScheduledRunBuilder().setRuleId(run.ruleId()).setRuleRevision(run.ruleRevision())
+                        .setAuthorizationRevision(run.authorizationRevision())
+                        .setScheduledEpochSecond(run.scheduledAt().getEpochSecond());
             } else if (query.origin() instanceof ScheduledQuality read) {
                 value.setOrigin(SourceQueryOrigin.SOURCE_QUERY_ORIGIN_SCHEDULED_QUALITY)
                         .setMaintenanceEpoch(read.epoch())

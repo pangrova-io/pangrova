@@ -106,7 +106,8 @@ final class SourceAuthorityChecks {
     static SourceAuthorityUnavailable.Reason requireReason(SourceAuthorityUnavailable value) {
         var reason = value.getReason();
         if (reason == SourceAuthorityUnavailable.Reason.REASON_UNSPECIFIED
-                || reason == SourceAuthorityUnavailable.Reason.UNRECOGNIZED) {
+                || reason == SourceAuthorityUnavailable.Reason.UNRECOGNIZED
+                || reason == SourceAuthorityUnavailable.Reason.SQL_SESSION_ACTIVE_QUOTA) {
             throw invalid("Unknown source authority rejection");
         }
         return reason;

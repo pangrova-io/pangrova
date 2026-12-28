@@ -302,6 +302,10 @@ public final class PangrovaCoordinatorMain {
     private static void configureMetaDeployment(PangrovaConfiguration configuration, CoordinatorBootstrap bootstrap) {
         var selected = MetaDeploymentSettings.selectCoordinator(configuration);
         if (selected.isEmpty()) return;
+        if (selected.orElseThrow().qualityResultProvider().isPresent()
+                && !configuration.toMap().containsKey(CoordinatorOptions.COORDINATOR_ROLE.key())) {
+            throw new IllegalArgumentException("QualityResultProvider requires an explicit coordinator.role");
+        }
         bootstrap.configureMetaDeployment(selected.orElseThrow());
         bootstrap.configureMetaSqlSession(org.pangrova.config.MetaSqlSessionSettings.from(configuration));
         var keys = configuration.toMap().keySet();

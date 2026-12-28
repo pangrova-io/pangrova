@@ -61,6 +61,53 @@ does not grant execution rights. A scheduled query must still present its
 original term at admission and journal commit. A successor cannot use a
 previous holder's pending admission to launch a second query.
 
+To execute scheduled rules, use the
+[combined Meta host without JDBC](../configuration/coordinator.md#scheduled-quality-checks-without-jdbc).
+Only this host accepts a schedule on the dedicated Meta path. For example,
+with the same signed snapshot and Worker as a manual check, the owner can
+request one check every five minutes.
+
+```sql
+CREATE DATA QUALITY RULE positive_scheduled ON lake.sales.orders
+CHECK (id > 0) SEVERITY WARNING SCHEDULE '*/5 * * * *';
+```
+
+The elected host reads its first page on election and waits 60 seconds
+between completed discovery passes. Large rule sets take multiple passes.
+The five-field UNIX expression uses UTC. A timer carries the original
+planned UTC second even if dispatch is delayed. Discovery arms the next
+future occurrence. It does not backfill missed checks after an outage.
+
+Each occurrence belongs to one tenant, persisted rule ID and planned
+instant. The host refreshes the rule, its revision and the owner's authority
+before submitting a query for just that rule. A missing or changed binding
+skips the stale timer. Only the current maintenance term may admit work.
+On shutdown the host stops discovery and joins timer callbacks before
+closing the shared query result reader.
+
+Before submitting, the host checks the exact occurrence in the Meta query
+journal. Only an authoritative absence allows a first submission. Pending,
+closed and expired records block another attempt. If the local result owner
+disappears or a Flight connection fails, the host can check the original
+records without resubmitting SQL. Recovery requires the same authorized
+rule and maintenance term, a finished and retired execution, both original
+journal frames and an exact version of the measurement. The host verifies
+the execution, acceptance, rule revision, source versions and content digests.
+
+The tenant observation bounds the initial admission calls. The scheduled
+execution expires at the earlier of its query timeout and original execution
+grant limit. Each child read and the result publication require fresh
+authorization under the original term. A lease renewal cannot extend the
+frozen execution.
+
+An admitted check must return its matching measurement and finish draining
+before the callback can confirm the outcome. A measurement with failing rows
+is distinct from an unknown outcome. If the original owner cannot be
+confirmed or the wait times out, inspect `event=scheduled_check_unconfirmed`
+for the rule ID and planned time. Reconcile the original execution with Meta
+before interpreting the result. A later timer is a separate occurrence.
+Do not resubmit the same check to infer its outcome.
+
 ### Manual measurement records on Meta
 
 One accepted execution measures up to 64 caller-owned rules in ascending
@@ -552,8 +599,9 @@ start an ordinary statement or lend the slot again. The parent retains its
 charge through expiry and recorded work exit until the child has drained and
 retired. A lost reply requires resolution of the original operation before
 the caller can release the child. This reservation alone grants no table
-access. The dedicated QUERY endpoint supports rule management only. It does
-not yet execute checks or scheduled evaluations.
+access. A dedicated `QUERY` host can run manual checks with the signed
+snapshot and independent provider described above. Scheduling also requires
+the elected `COMBINED` host and an active maintenance term.
 
 Count and sample reads carry the positive ID of the persisted rule. Scheduled
 admission includes that ID in the original read fingerprint. Recreating a

@@ -120,6 +120,7 @@ message SourceAuthorityUnavailable {
     ARCHIVE_UNAVAILABLE = 9;
     UNAVAILABLE = 10;
     STALE_PUBLICATION_EPOCH = 11;
+    SQL_SESSION_ACTIVE_QUOTA = 12; // OPEN at the active tenant or principal limit only
   }
   Reason reason = 1;
 }

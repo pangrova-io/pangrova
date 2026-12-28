@@ -188,8 +188,8 @@ class CronSchedulerTest {
                 exited.countDown();
             }
         }) {
-            @Override long computeNextDelayMs(String expression) {
-                return delaysComputed.incrementAndGet() == 1 ? 1L : 60_000L;
+            @Override Occurrence nextOccurrence(String expression, Instant previous) {
+                return new Occurrence(Instant.EPOCH, delaysComputed.incrementAndGet() == 1 ? 1L : 60_000L);
             }
         };
         try {
@@ -204,6 +204,44 @@ class CronSchedulerTest {
         } finally {
             release.countDown();
         }
+    }
+
+    @Test
+    void originalOccurrenceSurvivesDelayedDispatchAndPendingIsNotSuccess() throws Exception {
+        var audit = new org.pangrova.governance.runtime.audit.InMemoryGovernanceAuditTrail();
+        var planned = Instant.parse("2026-01-01T12:00:00Z");
+        var observed = new java.util.concurrent.atomic.AtomicReference<Instant>();
+        var rearmed = new java.util.concurrent.CountDownLatch(1);
+        var calls = new AtomicInteger();
+        scheduler = new CronScheduler((rule, epoch, scheduledAt) -> {
+            assertThat(epoch).isEqualTo(73L);
+            observed.set(scheduledAt);
+            calls.incrementAndGet();
+            throw new CronScheduler.UnconfirmedException("pending", new IllegalStateException("lost reply"));
+        }, () -> true, audit, true) {
+            @Override Occurrence nextOccurrence(String expression, Instant previous) {
+                if (previous == null) return new Occurrence(planned, 1L);
+                assertThat(previous).isEqualTo(planned);
+                rearmed.countDown();
+                return new Occurrence(previous.plusSeconds(3600), 60000L);
+            }
+        };
+        scheduler.reconcileDiscoveredRule(rule(7, "expected"), 73);
+        assertThat(rearmed.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        assertThat(calls).hasValue(1);
+        assertThat(observed.get()).isEqualTo(planned);
+        assertThat(audit.getEntriesForResource("catalog.schema.table")).singleElement()
+                .satisfies(entry -> assertThat(entry.afterState()).containsEntry("outcome", "UNCONFIRMED")
+                        .containsEntry("epoch", "73").containsEntry("scheduledAt", planned.toString()));
+    }
+
+    @Test
+    void discoveryUsesExactUtcMinutesAndCannotReplayAfterClockRollback() {
+        scheduler = CronScheduler.forScheduledHandler((rule, term, at) -> Optional.empty(), () -> true, null);
+        var previous = Instant.now().plusSeconds(172800).truncatedTo(java.time.temporal.ChronoUnit.HOURS);
+        var next = scheduler.nextOccurrence("0 * * * *", previous);
+        assertThat(next.scheduledAt()).isEqualTo(previous.plusSeconds(3600));
+        assertThat(next.delayMs()).isPositive();
     }
 
     @Test

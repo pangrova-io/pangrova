@@ -225,12 +225,17 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
 
     private void bind(QueryStateMachine state, InitialQueryEvent binding,
             QueryAcceptanceRequest request, QueryAcceptance receipt) {
+        bind(state, binding, request, receipt, Optional.empty());
+    }
+
+    private void bind(QueryStateMachine state, InitialQueryEvent binding, QueryAcceptanceRequest request,
+            QueryAcceptance receipt, Optional<MetaScheduledQualityRun> run) {
         var anchor = binding.owner().anchor();
         var event = new JournalEventContext(binding.eventId(), binding.timestampMillis(), anchor.ownerId());
         var admission = new QueryStateEvent(event, anchor.executionId(), state.getSql(), null,
                 QueryState.QUEUED.name(), state.lineageStart(), receipt);
         state.bindJournalPublisher(admission, grant -> reserveStatement.test(grant, binding.admissionExpiry()),
-                new JournalTerminal(binding, request, state), recordExit);
+                new JournalTerminal(binding, request, state, run), recordExit);
     }
 
     /** Per-query publication state lives exactly as long as its state machine.
@@ -243,7 +248,16 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
 
         private final QueryStateMachine owner;
 
-        private JournalTerminal(InitialQueryEvent binding, QueryAcceptanceRequest request, QueryStateMachine owner) {
+        private final Optional<MetaScheduledQualityRun> run;
+
+        @Override
+        public Optional<ScheduledQualityRead> scheduledQualityRead() {
+            return run.map(value -> value);
+        }
+
+        private JournalTerminal(InitialQueryEvent binding, QueryAcceptanceRequest request,
+                QueryStateMachine owner, Optional<MetaScheduledQualityRun> run) {
+            this.run = run;
             this.owner = owner;
             this.binding = binding;
             this.request = request;
@@ -294,11 +308,15 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
         if (!session.tenantId().equals(state.getTenantId())) {
             throw new SecurityException("Scheduled query tenant differs from its execution");
         }
-        String raw = org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner
-                .requireScheduledRead(read, queryId, originalSql, session);
-        var event = accepted.publishScheduled(session, raw, anchor, read.term());
+        var run = Optional.of(read).filter(MetaScheduledQualityRun.class::isInstance)
+                .map(MetaScheduledQualityRun.class::cast);
+        String raw = run.map(r -> r.original(queryId, originalSql, session)).orElseGet(() ->
+                org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner
+                        .requireScheduledRead(read, queryId, originalSql, session));
+        var event = accepted.publishScheduled(session, raw, anchor, read.term(), run);
+        run.ifPresent(r -> r.bind(event));
         bind(state, event.initial(), event.request(),
-                QueryAcceptance.pending(event.request(), queryId, QueryAcceptance.DEFAULT_RETENTION_MS));
+                QueryAcceptance.pending(event.request(), queryId, QueryAcceptance.DEFAULT_RETENTION_MS), run);
     }
 
     @Override public Optional<QueryAcceptance> findAcceptance(String principal, String idempotencyKeyDigest) {

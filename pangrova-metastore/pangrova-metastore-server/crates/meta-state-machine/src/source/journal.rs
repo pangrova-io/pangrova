@@ -1910,7 +1910,29 @@ pub(crate) fn permits_coordinator_work(
     {
         return Ok(false);
     }
-    let horizon = admission.expires_at.min(grant.expires_at);
+    let mut horizon = admission.expires_at.min(grant.expires_at);
+    if let meta_protocol::source::query::QueryOrigin::ScheduledRun(run) = admission.origin {
+        let Some(until) = selected.scheduled_run_until(
+            run,
+            &admission.owner,
+            Some(original),
+            command.observed_at,
+        )?
+        else {
+            return Ok(false);
+        };
+        horizon = horizon.min(until);
+        // The execution owner already compares the current member and advances
+        // its own execution clock atomically with this reservation.
+        selected.raw.remove(&(
+            Family::State,
+            coordinator::member_key(generation, &original.owner_id).map_err(err)?,
+        ));
+        selected.raw.remove(&(
+            Family::State,
+            state::clock_key(generation, EXECUTION_OWNER_SCOPE).map_err(err)?,
+        ));
+    }
     if selected.exhausted
         || record.require_original_admission(&admission).is_err()
         || journal::require_start_deadline(command.observed_at, deadline, horizon).is_err()
@@ -1951,6 +1973,20 @@ pub(super) fn permits_ddl_statement(
     now: meta_protocol::command::InstantValue,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<bool> {
+    if admission.origin.maintenance_term().is_some() {
+        return Ok(false);
+    }
+    permits_active_statement(selected, owner, acceptance_sha256, admission, now, provider)
+}
+
+pub(super) fn permits_active_statement(
+    selected: &mut Selected<'_, '_>,
+    owner: &published::DdlExecutionOwner,
+    acceptance_sha256: [u8; 32],
+    admission: &OriginalQueryAdmission,
+    now: meta_protocol::command::InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<bool> {
     if !current_scope_clock(selected, EXECUTION_OWNER_SCOPE, now)? {
         return Ok(false);
     }
@@ -1964,10 +2000,7 @@ pub(super) fn permits_ddl_statement(
     let Some(accepted) = record.active_accepted() else {
         return Ok(false);
     };
-    if matches!(
-        admission.origin,
-        meta_protocol::source::query::QueryOrigin::ScheduledQuality { .. }
-    ) || accepted.original_owner != *owner
+    if accepted.original_owner != *owner
         || accepted.subject != admission.owner
         || accepted.accepted.acceptance_sha256 != acceptance_sha256
         || accepted.assignment_statement_sha256.is_some()

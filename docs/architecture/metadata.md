@@ -1685,6 +1685,21 @@ still bound delivery. These checks preserve the original expiry and revision.
 An OPEN conflict cannot be returned after the replay horizon. An explicit
 receipt-expired response remains subject to the recovery floor.
 
+A new SQL session OPEN validates the tenant roster against the selected
+session heads and counts live sessions. Only the active-session limits of
+eight per principal and 128 per tenant yield `SQL_SESSION_ACTIVE_QUOTA`.
+The source transaction replaces the tenant roster and inserts the new head,
+revision zero and open-key binding together. Insufficient room for records,
+bytes or receipts yields `CAPACITY` and leaves all four records unchanged.
+An exact replay within the retention window resolves the original identity
+without claiming a new slot. The Coordinator checks the original receipt
+before reporting an OPEN or SET rejection. It maps active-session saturation
+to HTTP 429 and a source capacity rejection to HTTP 503. When the source
+or query journal service has no free RPC permit, it can return gRPC
+`RESOURCE_EXHAUSTED` before dispatch. The Coordinator also reports HTTP
+503 in this case. A transport failure alone cannot establish absence or
+authorize another write.
+
 Each positive SQL session revision stores the assignment operation and the
 property key together. A receipt read returns that key and its value from
 the same immutable revision. This distinguishes two assignments which leave

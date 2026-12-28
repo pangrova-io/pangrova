@@ -10,7 +10,7 @@ use meta_protocol::{
     object::{ImmutableObjectRef, ImmutableObjectTarget},
     source::{
         publication::{DdlExecutionOwner, SourceAuthorityReceipt},
-        query::OriginalQueryAdmission,
+        query::{OriginalQueryAdmission, QueryOrigin},
         session::SessionActor,
         subject::SourceSubjectAttestation,
     },
@@ -21,6 +21,15 @@ pub(super) async fn work(
     sm: &RaftReplica,
     f: &mut QualifiedExecutionFixture,
     owner: &DdlExecutionOwner,
+) {
+    Box::pin(reserve_work(db, sm, f, owner, 20)).await;
+}
+pub(super) async fn reserve_work(
+    db: &GroupDb,
+    sm: &RaftReplica,
+    f: &mut QualifiedExecutionFixture,
+    owner: &DdlExecutionOwner,
+    deadline: i64,
 ) {
     let key = state::authoritative_anchor_key(generation(db), &owner.execution_id).unwrap();
     let grant = AnchorState::decode(&value(db, Family::State, &key))
@@ -43,7 +52,7 @@ pub(super) async fn work(
             &owner.execution_id,
             action,
             5,
-            20,
+            deadline,
         )
         .await;
     assert!(
@@ -111,7 +120,7 @@ pub(super) async fn submit(
     )
     .unwrap();
     assert_eq!(decoded, typed);
-    apply(sm, &mut f.root, decoded).await
+    Box::pin(apply(sm, &mut f.root, decoded)).await
 }
 pub(super) fn receipt(response: TypedResponse) -> SourceAuthorityReceipt {
     let TypedResponse::SourceAuthority(receipt) = response else {
@@ -155,24 +164,46 @@ impl Foreground<'_> {
         serial: u8,
         query: String,
     ) -> (DdlExecutionOwner, OriginalQueryAdmission, [u8; 32]) {
+        Box::pin(self.begin_origin(
+            sm,
+            f,
+            serial,
+            query,
+            QueryOrigin::Session {
+                id: [23; 16],
+                revision: 0,
+            },
+        ))
+        .await
+    }
+
+    pub(super) async fn begin_origin(
+        &self,
+        sm: &RaftReplica,
+        f: &mut QualifiedExecutionFixture,
+        serial: u8,
+        query: String,
+        origin: QueryOrigin,
+    ) -> (DdlExecutionOwner, OriginalQueryAdmission, [u8; 32]) {
         use meta_protocol::source::{
-            query::{FreezeQueryIntent, QueryOrigin},
+            query::FreezeQueryIntent,
             session::{SqlProperties, SqlProperty},
         };
         let db = self.db;
         let freeze = FreezeQueryIntent {
             actor: self.issuer.clone(),
             query_operation_id: query.as_bytes().to_vec(),
-            origin: QueryOrigin::Session {
-                id: [23; 16],
-                revision: 0,
-            },
+            origin,
             raw_request_fingerprint: Sha256::digest(query.as_bytes()).into(),
-            effective_properties: SqlProperties(vec![SqlProperty::Catalog("lake".into())]),
+            effective_properties: if matches!(origin, QueryOrigin::Session { .. }) {
+                SqlProperties(vec![SqlProperty::Catalog("lake".into())])
+            } else {
+                SqlProperties(vec![])
+            },
         };
         let operation = freeze.shared_operation_id().unwrap();
         receipt(
-            source_fixture_command(
+            Box::pin(source_fixture_command(
                 db,
                 sm,
                 f,
@@ -181,7 +212,7 @@ impl Foreground<'_> {
                 SourceIntent::FreezeQuery(freeze),
                 operation,
                 5,
-            )
+            ))
             .await,
         );
         let key =
@@ -259,7 +290,10 @@ impl Foreground<'_> {
         let draft = QueryJournalDraft {
             owner: owner.clone(),
             subject: admission.owner.clone(),
-            idempotency_key_sha256: Sha256::digest(query.as_bytes()).into(),
+            idempotency_key_sha256: match admission.origin {
+                QueryOrigin::ScheduledRun(run) => run.key(&admission.owner.tenant),
+                _ => Sha256::digest(query.as_bytes()).into(),
+            },
             request_fingerprint: admission.scoped_request_fingerprint,
             sql_admission_sha256: admission.commitment().unwrap(),
             assignment_statement_sha256: None,

@@ -24,6 +24,7 @@ import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 import static org.pangrova.metastore.client.SourceAuthorityChecks.digest;
 import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
@@ -42,13 +43,23 @@ public final class QualityResultAuthorityClient
                 SourceAuthorityEntered.Kind.QUALITY_RESULT);
     }
 
-    /** Immutable original for one complete accepted manual check. */
+    /** Immutable original for one complete manual check or one scheduled occurrence. */
     public record Intent(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256, Scope scope,
             long ruleRevision, List<Long> ruleIds,
-            ExactObjectRevision.Target target, String contentSha256, String sourceSha256, ProviderActor provider)
+            ExactObjectRevision.Target target, String contentSha256, String sourceSha256, ProviderActor provider,
+            Optional<SourceIssuerIntentCodec.Issuer> scheduledIssuer)
             implements Original {
         public Intent {
             Objects.requireNonNull(scope);
+            if (scheduledIssuer.isPresent()) {
+                var issuer = scheduledIssuer.orElseThrow();
+                if (ruleIds.size() != 1 || !scope.tenant().equals(issuer.owner().tenant())
+                        || !scope.principal().equals(issuer.owner().principal())
+                        || issuer.certificateSha256().equals(owner.coordinatorCertificate())
+                        || issuer.certificateSha256().equals(provider.certificate())) {
+                    throw new IllegalArgumentException("Invalid scheduled result issuer");
+                }
+            }
             digestBytes(acceptanceSha256);
             digestBytes(contentSha256);
             digestBytes(sourceSha256);

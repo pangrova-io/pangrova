@@ -12,6 +12,7 @@ use crate::{
 
 fn original() -> QualityResultIntent {
     let request = QualityResultRequest {
+        scheduled_issuer: None,
         owner: DdlExecutionOwner {
             execution_id: "run".into(),
             owner_id: "coordinator".into(),
@@ -199,19 +200,19 @@ fn manual_run_has_one_event_and_distinct_phase_operations() {
         (
             QualityResultAction::Reserve,
             "dd6ec30fa0fa8dc928ddcf3ae48746655cae45f25a6be9214d4d8847929fcc87",
-            "b2780525881e2b74635d820d975f5670d27802ca89442e3cc35d156a27c72fc9",
+            "615c6e1dc76da3caf5a3a481235cb221a1fc065516c8965e97dfbdd34d01b8ee",
         ),
         (
             QualityResultAction::Start,
             "93e2f3ae5852bdc34ad6f3f02fb98145306665980ad316e87bee4121707a74a8",
-            "32702eaa9267cae8b748916a4cb8f4276058f90758094dac7c0b78c7bedf9f80",
+            "72b1aaaea0763b7243a731a65014ca0c520de8185e9ea53e7696ce82c321d178",
         ),
     ] {
         i.action = action;
         assert_eq!(hex(&i.operation_id().unwrap().try_into().unwrap()), op);
         assert_eq!(
             hex(&i.statement_sha256().unwrap()),
-            "a9616842cd97cfedcdac0d601503a9156e71d1dac9dff1bd107af6e836c5bedf"
+            "5bac6aac4c9d12ac449a6a26e0ac2d00df326f1ad69c7de49a4a41df0b64e8aa"
         );
         assert_eq!(hex(&digest(&i)), expected);
     }

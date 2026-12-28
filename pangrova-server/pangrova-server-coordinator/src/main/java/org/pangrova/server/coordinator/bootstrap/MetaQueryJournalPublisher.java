@@ -218,7 +218,7 @@ final class MetaQueryJournalPublisher {
         } catch (StatusRuntimeException failure) {
             LOG.warn("event=meta_query_journal_acceptance_unavailable queryId={} code={}",
                     queryId, failure.getStatus().getCode());
-            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+            throw MetaSqlSessionStore.sessionRpcFailure(failure);
         } catch (RuntimeException failure) {
             LOG.warn("event=meta_query_journal_acceptance_failed queryId={} error={}",
                     queryId, failure.getMessage());
@@ -269,13 +269,15 @@ final class MetaQueryJournalPublisher {
         var deadline = boundedDeadline(MetaCallDeadline.absoluteAfter(callTimeout), anchor.expiresAt());
         var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
         return publishSessionless(subject, new SourceIssuerIntentCodec.Ordinary(), rawFingerprint, request, anchor,
-                retentionMs, requireCurrent, deadline, workflow);
+                retentionMs, requireCurrent, deadline, deadline, workflow).initial();
     }
 
-    record ScheduledEvent(InitialQueryEvent initial, QueryAcceptanceRequest request) {}
+    record ScheduledEvent(InitialQueryEvent initial, QueryAcceptanceRequest request,
+            SourceIssuerIntentCodec.Issuer issuer) {}
 
     ScheduledEvent publishScheduled(QuerySession session, String raw, ExecutionAnchor anchor,
-            org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm term) {
+            org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm term,
+            Optional<MetaScheduledQualityRun> run) {
         var fence = authorities.process().currentProcessFence();
         if (!MetaMaintenanceLease.holder(fence).equals(term.holder())) {
             throw new SecurityException("Scheduled quality requires its original maintenance process");
@@ -285,31 +287,48 @@ final class MetaQueryJournalPublisher {
             throw new SecurityException("Scheduled quality tenant changed");
         }
         var subject = new SourceIssuerIntentCodec.Owner(session.tenantId(), session.userIdentity().principal());
-        var origin = new SourceIssuerIntentCodec.ScheduledQuality(
+        var holder = new SourceIssuerIntentCodec.ScheduledQuality(
                 term.epoch(), fence.getGeneration(), fence.getToken());
+        var origin = run.<SourceIssuerIntentCodec.QueryOrigin>map(r -> r.origin(holder)).orElse(holder);
         var scoped = SourceIssuerIntentCodec.scopedRequestCommitment(subject, origin, raw);
-        var key = org.pangrova.common.crypto.Sha256Digests.sha256Hex("scheduled-quality-v1\0" + anchor.executionId());
+        var key = run.map(MetaScheduledQualityRun::key).orElseGet(() ->
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex("scheduled-quality-v1\0" + anchor.executionId()));
         var request = new QueryAcceptanceRequest(subject.principal(), key, scoped, null, false);
-        var deadline = boundedDeadline(selected.active().expiresAt(), anchor.expiresAt());
-        var event = publishSessionless(subject, origin, raw, request, anchor, QueryAcceptance.DEFAULT_RETENTION_MS,
-                selected.requireCurrent(), deadline, selected.workflow());
-        return new ScheduledEvent(event, request);
+        // The membership observation bounds the RPCs that consume it. The durable
+        // occurrence is independently fenced by the original query and execution.
+        var observation = selected.active().expiresAt();
+        var freeze = boundedDeadline(run.map(MetaScheduledQualityRun::executionDeadline).orElse(observation),
+                anchor.expiresAt());
+        var deadline = observation.isBefore(freeze) ? observation : freeze;
+        return publishSessionless(subject, origin, raw, request, anchor, QueryAcceptance.DEFAULT_RETENTION_MS,
+                selected.requireCurrent(), deadline, freeze, selected.workflow());
     }
 
-    private InitialQueryEvent publishSessionless(SourceIssuerIntentCodec.Owner subject,
+    private ScheduledEvent publishSessionless(SourceIssuerIntentCodec.Owner subject,
             SourceIssuerIntentCodec.QueryOrigin origin, String rawFingerprint, QueryAcceptanceRequest request,
             ExecutionAnchor anchor, long retentionMs, Runnable requireCurrent, Instant deadline,
-            MetaCallDeadline workflow) {
+            Instant freezeDeadline, MetaCallDeadline workflow) {
         requireProcess(() -> authorities.requireReady().accept(workflow));
         var owner = authorities.process().requireOwner(
                 anchor, anchor.executionId(), deadline);
         var client = authorities.issuer();
-        var actor = client.currentIssuerActor(deadline, workflow);
-        var issuer = client.requireIssuerActor(subject, actor, workflow);
-        var original = new SourceIssuerIntentCodec.FreezeQuery(issuer, anchor.executionId(),
-                origin, rawFingerprint, List.of());
-        requireCurrent.run();
-        var result = client.freeze(original, deadline, workflow);
+        SourceIssuerIntentCodec.Issuer issuer;
+        SourceIssuerIntentCodec.FreezeQuery original;
+        SourceIssuerAuthorityClient.AdmissionResult result;
+        try {
+            var actor = client.currentIssuerActor(deadline, workflow);
+            issuer = client.requireIssuerActor(subject, actor, workflow);
+            original = new SourceIssuerIntentCodec.FreezeQuery(issuer, anchor.executionId(),
+                    origin, rawFingerprint, List.of());
+            requireCurrent.run();
+            result = client.freeze(original, freezeDeadline, workflow);
+        } catch (StatusRuntimeException failure) {
+            if (failure.getStatus().getCode() == Status.Code.RESOURCE_EXHAUSTED) throw pendingAcceptance();
+            throw failure;
+        }
+        if (result instanceof SourceIssuerAuthorityClient.Rejected rejected) {
+            MetaSqlSessionStore.requireSourceCapacity(rejected.reason());
+        }
         if (!(result instanceof SourceIssuerAuthorityClient.VerifiedAdmission frozen)) {
             throw new IllegalStateException("No current Meta admission for the submitted query");
         }
@@ -318,10 +337,12 @@ final class MetaQueryJournalPublisher {
             throw new IllegalStateException("Meta issued a different query admission");
         }
         try {
-            return publishInitial(owner, frozen.admission(), request, retentionMs,
+            var initial = publishInitial(owner, frozen.admission(), request, retentionMs,
                     Optional.empty(), deadline, workflow, requireCurrent);
+            return new ScheduledEvent(initial, request, issuer);
         } catch (StatusRuntimeException failure) {
             switch (failure.getStatus().getCode()) {
+                case RESOURCE_EXHAUSTED -> throw pendingAcceptance();
                 case UNAVAILABLE, DEADLINE_EXCEEDED -> throw unavailable("publish_transport",
                         SourceAuthorityUnavailable.Reason.UNAVAILABLE,
                         origin instanceof SourceIssuerIntentCodec.Ordinary);
@@ -422,6 +443,55 @@ final class MetaQueryJournalPublisher {
         });
     }
 
+    /** Only an authoritative ABSENT permits a first attempt. Pending, closed and expired
+     * occurrences cannot be distinguished by an empty public history response. */
+    Optional<AcceptedRecord> completedScheduled(String queryId, SourceIssuerIntentCodec.Owner subject,
+            QueryAcceptanceRequest request, Optional<ScheduledEvent> original) {
+        return readHistory(queryId, subject.principal(), subject.tenant(), true, (accepted, actor, selected) -> {
+            var record = accepted.record();
+            var workflow = selected.workflow();
+            requireScheduled(record, queryId, subject, request, original,
+                    accepted.executionRetired(workflow).orElse(false));
+            var frames = redeem(accepted, actor, selected);
+            Runnable current = () -> {
+                selected.requireCurrent().run();
+                authorities.providerJournal().requireProviderActor(actor, workflow);
+            };
+            var initial = transfer.readFrame(frames, false, workflow, current);
+            MetaQueryReceiptFrame.requireUnticketed(initial, QueryJournalIntentCodec.acceptedBytes(record));
+            var terminal = transfer.readFrame(frames, true, workflow, current);
+            var outcome = MetaQueryReceiptFrame.outcome(terminal, QueryJournalIntentCodec.terminalBytes(record));
+            if (outcome.error() != null || outcome.branchSelection() != null
+                    || outcome.resultDisposition() != ResultDisposition.UNAVAILABLE) {
+                throw new IOException("Unexpected scheduled query terminal outcome");
+            }
+            frames.requireLive(workflow);
+            return Optional.of(record);
+        });
+    }
+
+    static void requireScheduled(AcceptedRecord record, String queryId, SourceIssuerIntentCodec.Owner subject,
+            QueryAcceptanceRequest request, Optional<ScheduledEvent> original, boolean retired) {
+        if (!retired || !record.owner().queryId().equals(queryId)
+                || !matchesRequest(record, subject, request) || request.explicitKey() || request.ownerEndpoint() != null
+                || record.assignmentStatementSha256().isPresent() || recordedState(record) != QueryState.FINISHED
+                || !record.accepted().acceptanceSha256().equals(QueryJournalIntentCodec.eventAcceptanceSha256(
+                        record.sqlAdmissionSha256(), record.accepted().eventId()))
+                || original.filter(event -> !request.equals(event.request()) || !event.issuer().owner().equals(subject)
+                        || !matchesInitial(record, event.initial())).isPresent()) {
+            throw new QueryRejectedException("Scheduled query history does not confirm the original execution");
+        }
+    }
+
+    private static boolean matchesInitial(AcceptedRecord record, InitialQueryEvent binding) {
+        var initial = record.accepted();
+        return record.owner().equals(historicalOwner(binding.owner()))
+                && record.subject().equals(binding.subject())
+                && initial.eventId().equals(binding.eventId())
+                && initial.timestampMillis() == binding.timestampMillis()
+                && initial.acceptanceSha256().equals(binding.acceptanceSha256());
+    }
+
     @FunctionalInterface
     private interface HistoryReader<T> {
         Optional<T> read(VerifiedAcceptance accepted, VerifiedCurrentActor actor,
@@ -429,6 +499,11 @@ final class MetaQueryJournalPublisher {
     }
 
     private <T> Optional<T> readHistory(String queryId, String principal, String claim, HistoryReader<T> reader) {
+        return readHistory(queryId, principal, claim, false, reader);
+    }
+
+    private <T> Optional<T> readHistory(String queryId, String principal, String claim,
+            boolean requireAbsence, HistoryReader<T> reader) {
         var selected = authorities.tenants().resolve(principal, claim, callTimeout);
         var workflow = selected.workflow();
         var deadline = selected.active().expiresAt();
@@ -449,15 +524,21 @@ final class MetaQueryJournalPublisher {
                 return value;
             }
             if (result instanceof QueryJournalAuthorityClient.RetainedCondition condition
-                    && (condition.condition() == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_ABSENT
-                    || condition.condition() == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_NOT_ACCEPTED
-                    || condition.condition() == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_RECEIPT_EXPIRED)) {
+                    && missingHistory(condition.condition(), requireAbsence)) {
                 return Optional.empty();
             }
             throw new QueryRejectedException("Meta query history is unavailable");
         } catch (StatusRuntimeException | IOException | IllegalStateException | IllegalArgumentException failure) {
             throw new QueryRejectedException("Meta query history is unavailable");
         }
+    }
+
+    static boolean missingHistory(QueryJournalRetainedCondition condition, boolean requireAbsence) {
+        return switch (condition) {
+            case QUERY_JOURNAL_RETAINED_ABSENT -> true;
+            case QUERY_JOURNAL_RETAINED_NOT_ACCEPTED, QUERY_JOURNAL_RETAINED_RECEIPT_EXPIRED -> !requireAbsence;
+            default -> false;
+        };
     }
 
     private Optional<QueryAcceptanceAdmission> replayAccepted(Optional<String> sessionSql,
@@ -504,6 +585,7 @@ final class MetaQueryJournalPublisher {
             throw unavailable("read_acceptance", unavailable.reason(), sessionSql.isEmpty());
         } catch (StatusRuntimeException failure) {
             var code = failure.getStatus().getCode();
+            if (code == Status.Code.RESOURCE_EXHAUSTED) throw pendingAcceptance();
             if (code == Status.Code.PERMISSION_DENIED || code == Status.Code.UNAUTHENTICATED) {
                 LOG.warn("event=meta_query_journal_replay_denied principal={} code={}", subject.principal(), code);
                 throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
@@ -525,9 +607,10 @@ final class MetaQueryJournalPublisher {
             case UNAVAILABLE, DEADLINE, NO_QUORUM, STALE_ROUTE, CLOCK_REGRESSION, ARCHIVE_UNAVAILABLE -> true;
             default -> false;
         };
-        if (ordinary && dependencyFailure) return pendingAcceptance();
-        return new SqlSessionException(reason == SourceAuthorityUnavailable.Reason.CAPACITY
-                ? SqlSessionFailureReason.ACTIVE_QUOTA : SqlSessionFailureReason.UNAVAILABLE);
+        if (reason == SourceAuthorityUnavailable.Reason.CAPACITY || ordinary && dependencyFailure) {
+            return pendingAcceptance();
+        }
+        return new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
     }
 
     private static QueryRejectedException pendingAcceptance() {
@@ -678,10 +761,7 @@ final class MetaQueryJournalPublisher {
             var record = accepted.record();
             var initial = record.accepted();
             if (!matchesRequest(record, binding.subject(), request)
-                    || !record.owner().equals(historicalOwner(binding.owner()))
-                    || !initial.eventId().equals(binding.eventId())
-                    || initial.timestampMillis() != binding.timestampMillis()
-                    || !initial.acceptanceSha256().equals(binding.acceptanceSha256())
+                    || !matchesInitial(record, binding)
                     || !initial.acceptanceSha256().equals(QueryJournalIntentCodec.eventAcceptanceSha256(
                             record.sqlAdmissionSha256(), binding.eventId()))) {
                 throw new IllegalStateException("Meta query journal original acceptance differs");

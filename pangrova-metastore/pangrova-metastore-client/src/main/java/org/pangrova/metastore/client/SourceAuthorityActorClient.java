@@ -96,7 +96,8 @@ public final class SourceAuthorityActorClient {
                 case UNSUPPORTED -> Status.UNIMPLEMENTED;
                 case CLOCK_REGRESSION, STALE_ROUTE, STALE_PUBLICATION_EPOCH -> Status.FAILED_PRECONDITION;
                 case NO_QUORUM, ARCHIVE_UNAVAILABLE, UNAVAILABLE -> Status.UNAVAILABLE;
-                case REASON_UNSPECIFIED, UNRECOGNIZED -> throw SourceAuthorityChecks.invalid("Unknown actor response");
+                case REASON_UNSPECIFIED, UNRECOGNIZED, SQL_SESSION_ACTIVE_QUOTA ->
+                    throw SourceAuthorityChecks.invalid("Unknown actor response");
             };
             throw status.withDescription("Current actor unavailable: " + reason).asRuntimeException();
         }

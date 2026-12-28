@@ -20,6 +20,7 @@ import org.pangrova.common.client.query.SqlSessionRevisionResponse;
 import org.pangrova.common.client.query.SqlSessionIdempotencyKeys;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.query.api.exception.QueryRejectedException;
 import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.query.api.session.SqlSessionStore;
@@ -197,7 +198,7 @@ public final class SqlSessionResource {
         Response.ResponseBuilder response;
         try {
             response = operation.apply(tenant, request);
-        } catch (SqlSessionException failure) {
+        } catch (SqlSessionException | QueryRejectedException failure) {
             // A lost membership observation is not proof that the session is missing.
             tenant.requireCurrent();
             throw failure;

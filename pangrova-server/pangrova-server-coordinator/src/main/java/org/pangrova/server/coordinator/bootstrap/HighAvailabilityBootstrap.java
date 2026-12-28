@@ -91,7 +91,8 @@ final class HighAvailabilityBootstrap {
                 : null;
         queryOnly = controlLease.isEmpty();
         if (queryOnly && (!durableExecutionAnchors || coordinatorRegistry.isPresent() || dataSource != null
-                || !config.role().isQuery() || config.role().isMaintenance())) {
+                || !config.role().isQuery()
+                || config.role().isMaintenance() && !(anchors instanceof MetaExecutionAnchorStore))) {
             throw new IllegalStateException("External membership requires a dedicated durable query process");
         }
         if (coordinatorRegistry.isEmpty()) {

@@ -8,11 +8,15 @@ import com.cronutils.parser.CronParser;
 import org.pangrova.governance.api.audit.GovernanceAuditTrail;
 import org.pangrova.governance.api.enums.OperationType;
 import org.pangrova.governance.api.quality.DataQualityRule;
+import org.pangrova.governance.api.quality.QualityCheckResult;
 import org.pangrova.common.concurrency.ExecutorDrain;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.Optional;
 import java.time.ZonedDateTime;
 import java.util.Map;
 import java.util.Objects;
@@ -51,8 +55,24 @@ public class CronScheduler implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(CronScheduler.class);
     private static final long SHUTDOWN_TIMEOUT_MS = 5000;
 
-    private final java.util.function.BiFunction<DataQualityRule, Long,
-            java.util.Optional<org.pangrova.governance.api.quality.QualityCheckResult>> scheduledHandler;
+    /** Invoked once with the original planned time, even if dispatch was delayed. */
+    @FunctionalInterface
+    public interface ScheduledHandler {
+        Optional<QualityCheckResult> run(DataQualityRule rule, long epoch, Instant scheduledAt);
+    }
+
+    /** A submitted operation whose outcome could not be confirmed. Never retry the same occurrence. */
+    public static final class UnconfirmedException extends IllegalStateException {
+        private static final long serialVersionUID = 1L;
+
+        public UnconfirmedException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    record Occurrence(Instant scheduledAt, long delayMs) {}
+
+    private final ScheduledHandler scheduledHandler;
     private final boolean discovered;
     private final BooleanSupplier leaderCheck;
     private final GovernanceAuditTrail auditTrail;
@@ -107,21 +127,18 @@ public class CronScheduler implements AutoCloseable {
 
     /** Uses the Coordinator-owned scheduled handler without changing ordinary/manual rule execution. */
     @org.pangrova.common.api.annotation.Internal
-    public static CronScheduler forScheduledHandler(java.util.function.BiFunction<DataQualityRule, Long,
-            java.util.Optional<org.pangrova.governance.api.quality.QualityCheckResult>> scheduledHandler,
+    public static CronScheduler forScheduledHandler(ScheduledHandler scheduledHandler,
             BooleanSupplier leaderCheck, GovernanceAuditTrail auditTrail) {
         return new CronScheduler(scheduledHandler, leaderCheck, auditTrail, true);
     }
 
-    private static java.util.function.BiFunction<DataQualityRule, Long,
-            java.util.Optional<org.pangrova.governance.api.quality.QualityCheckResult>> ordinaryHandler(
+    private static ScheduledHandler ordinaryHandler(
             GovernanceStatementHandler handler) {
         Objects.requireNonNull(handler, "handler must not be null");
-        return (rule, term) -> handler.handleScheduledRule(rule);
+        return (rule, term, scheduledAt) -> handler.handleScheduledRule(rule);
     }
 
-    CronScheduler(java.util.function.BiFunction<DataQualityRule, Long,
-            java.util.Optional<org.pangrova.governance.api.quality.QualityCheckResult>> scheduledHandler,
+    CronScheduler(ScheduledHandler scheduledHandler,
             BooleanSupplier leaderCheck, GovernanceAuditTrail auditTrail, boolean discovered) {
         this.discovered = discovered;
         this.scheduledHandler = Objects.requireNonNull(scheduledHandler, "scheduledHandler");
@@ -179,20 +196,20 @@ public class CronScheduler implements AutoCloseable {
                 && GovernanceStatementHandler.sameScheduledBinding(previous.rule, rule)) {
             return;
         }
-        long delay;
+        Occurrence occurrence;
         try {
-            delay = computeNextDelayMs(rule.schedule());
+            occurrence = nextOccurrence(rule.schedule(), null);
         } catch (IllegalArgumentException invalidSchedule) {
             if (!discovered) throw invalidSchedule;
             LOG.warn("event=quality_schedule_invalid ruleId={}", rule.ruleId(), invalidSchedule);
             return;
         }
         var entry = new ScheduledRule(rule, term);
-        arm(entry, delay);
+        arm(entry, occurrence);
         scheduledRules.put(rule.ruleId(), entry);
         if (previous != null) previous.future.cancel(false);
         LOG.info("action=schedule_rule, ruleName={}, cronExpression={}, initialDelayMs={}",
-                rule.ruleName(), rule.schedule(), delay);
+                rule.ruleName(), rule.schedule(), occurrence.delayMs());
     }
 
     /** Cancels future occurrences. An already admitted call may finish. */
@@ -211,24 +228,25 @@ public class CronScheduler implements AutoCloseable {
         ExecutorDrain.shutdownAndAwait(executor, SHUTDOWN_TIMEOUT_MS);
     }
 
-    private void arm(ScheduledRule entry, long delayMs) {
-        entry.future = executor.schedule(() -> ExecutorDrain.runOwned(executor, () -> runOccurrence(entry)),
-                delayMs, TimeUnit.MILLISECONDS);
+    private void arm(ScheduledRule entry, Occurrence occurrence) {
+        entry.future = executor.schedule(
+                () -> ExecutorDrain.runOwned(executor, () -> runOccurrence(entry, occurrence.scheduledAt())),
+                occurrence.delayMs(), TimeUnit.MILLISECONDS);
     }
 
-    private void runOccurrence(ScheduledRule entry) {
+    private void runOccurrence(ScheduledRule entry, Instant scheduledAt) {
         long id = entry.rule.ruleId();
         synchronized (this) {
             if (scheduledRules.get(id) != entry) return;
         }
         boolean rearm = true;
         try {
-            rearm = executeCheck(entry.rule, entry.term);
+            rearm = executeCheck(entry.rule, entry.term, scheduledAt);
         } finally {
             synchronized (this) {
                 if (scheduledRules.get(id) == entry) {
                     if (rearm) {
-                        arm(entry, computeNextDelayMs(entry.rule.schedule()));
+                        arm(entry, nextOccurrence(entry.rule.schedule(), scheduledAt));
                     } else {
                         scheduledRules.remove(id);
                     }
@@ -237,30 +255,35 @@ public class CronScheduler implements AutoCloseable {
         }
     }
 
-    private boolean executeCheck(DataQualityRule rule, long term) {
+    private boolean executeCheck(DataQualityRule rule, long term, Instant scheduledAt) {
         try {
             if (!leaderCheck.getAsBoolean()) {
                 LOG.debug("event=scheduled_check_skip reason=not_leader ruleName={}", rule.ruleName());
                 return !discovered;
             }
-            var result = scheduledHandler.apply(rule, term);
+            var result = scheduledHandler.run(rule, term, scheduledAt);
             if (result.isEmpty()) {
-                recordExecution(rule, "SKIPPED", "Rule is disabled, missing, or its timer binding changed");
+                recordExecution(rule, term, scheduledAt, "SKIPPED",
+                        "Rule is disabled, missing, or its timer binding changed");
                 return !discovered;
             } else if (result.orElseThrow().passed()) {
-                recordExecution(rule, "SUCCESS", null);
+                recordExecution(rule, term, scheduledAt, "SUCCESS", null);
             } else {
-                recordExecution(rule, "FAILED", result.orElseThrow().errorMessage());
+                recordExecution(rule, term, scheduledAt, "FAILED", result.orElseThrow().errorMessage());
             }
+        } catch (UnconfirmedException pending) {
+            LOG.warn("event=scheduled_check_unconfirmed ruleId={} scheduledAt={}", rule.ruleId(), scheduledAt);
+            recordExecution(rule, term, scheduledAt, "UNCONFIRMED", "Scheduled execution has no confirmed outcome");
         } catch (Exception e) {
             LOG.warn("action=scheduled_check_failed, ruleName={}, error={}",
                 rule.ruleName(), e.getMessage());
-            recordExecution(rule, "FAILED", e.getMessage());
+            recordExecution(rule, term, scheduledAt, "FAILED", e.getMessage());
         }
         return true;
     }
 
-    private void recordExecution(DataQualityRule rule, String outcome, String errorMessage) {
+    private void recordExecution(DataQualityRule rule, long term, Instant scheduledAt, String outcome,
+            String errorMessage) {
         if (auditTrail == null) {
             return;
         }
@@ -269,10 +292,11 @@ public class CronScheduler implements AutoCloseable {
             Map<String, String> afterState = Map.of(
                     "ruleName", rule.ruleName(),
                     "schedule", rule.schedule() != null ? rule.schedule() : "",
+                    "scheduledAt", scheduledAt.toString(),
+                    "epoch", Long.toString(term),
                     "outcome", outcome);
-            String details = errorMessage != null
-                    ? "Scheduled quality check failed: " + errorMessage
-                    : "Scheduled quality check completed successfully";
+            String details = "Scheduled quality check " + outcome
+                    + (errorMessage == null ? "" : " (" + errorMessage + ")");
             auditTrail.record(
                     "cron-scheduler",
                     OperationType.QUALITY_CHECK_EXECUTION,
@@ -292,16 +316,14 @@ public class CronScheduler implements AutoCloseable {
      * for the scheduled executor timer.
      */
     void runCheck(DataQualityRule rule) {
-        executeCheck(rule, 0L);
+        if (discovered) throw new IllegalStateException("A discovered rule needs its scheduled occurrence");
+        executeCheck(rule, 0L, Instant.now());
     }
 
     /**
-     * Computes the delay in milliseconds until the next execution time for the given
-     * cron expression. Uses cron-utils to parse the expression and calculate the next
-     * execution time from now.
+     * Validates a five-field UNIX expression against the same UTC clock as the timer.
      *
-     * @param cronExpression a UNIX cron expression (5 fields)
-     * @return a positive delay to the next requested occurrence
+     * @param expression the schedule supplied by the rule owner
      * @throws IllegalArgumentException if the schedule is invalid or has no next occurrence
      */
     public void validateSchedule(String expression) {
@@ -309,10 +331,19 @@ public class CronScheduler implements AutoCloseable {
     }
 
     long computeNextDelayMs(String cronExpression) {
+        return nextOccurrence(cronExpression, null).delayMs();
+    }
+
+    Occurrence nextOccurrence(String cronExpression, Instant previous) {
         Cron cron = cronParser.parse(cronExpression.trim());
         cron.validate();
-        Duration delay = ExecutionTime.forCron(cron).timeToNextExecution(ZonedDateTime.now())
+        var now = discovered ? ZonedDateTime.now(ZoneOffset.UTC) : ZonedDateTime.now();
+        // A wall-clock correction must not rearm an occurrence with an unresolved outcome.
+        var after = previous != null && previous.isAfter(now.toInstant()) ? previous.atZone(now.getZone()) : now;
+        var next = ExecutionTime.forCron(cron).nextExecution(after)
                 .orElseThrow(() -> new IllegalArgumentException("Quality schedule has no next occurrence"));
-        return Math.max(1L, delay.toMillis());
+        // Round the wait up so admission cannot run a fraction of a millisecond before the occurrence.
+        long delay = Duration.between(now, next).plusNanos(TimeUnit.MILLISECONDS.toNanos(1) - 1).toMillis();
+        return new Occurrence(next.toInstant(), Math.max(1L, delay));
     }
 }

@@ -610,6 +610,7 @@ file {
       value { name: "ARCHIVE_UNAVAILABLE" number: 9 }
       value { name: "UNAVAILABLE" number: 10 }
       value { name: "STALE_PUBLICATION_EPOCH" number: 11 }
+      value { name: "SQL_SESSION_ACTIVE_QUOTA" number: 12 }
     }
   }
   message_type {
@@ -3242,11 +3243,19 @@ file {
     field { name: "maintenance_epoch" number: 17 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 2 json_name: "maintenanceEpoch" proto3_optional: true }
     field { name: "holder_generation" number: 18 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "holderGeneration" proto3_optional: true }
     field { name: "holder_token" number: 19 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 4 json_name: "holderToken" proto3_optional: true }
+    field { name: "scheduled_run" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ScheduledRunSelection" json_name: "scheduledRun" }
     oneof_decl { name: "_cell_revision" }
     oneof_decl { name: "_session_revision" }
     oneof_decl { name: "_maintenance_epoch" }
     oneof_decl { name: "_holder_generation" }
     oneof_decl { name: "_holder_token" }
+  }
+  message_type {
+    name: "ScheduledRunSelection"
+    field { name: "rule_id" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "ruleId" }
+    field { name: "rule_revision" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "ruleRevision" }
+    field { name: "authorization_revision" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "authorizationRevision" }
+    field { name: "scheduled_epoch_second" number: 4 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "scheduledEpochSecond" }
   }
   message_type {
     name: "ReadSourceQueryAdmissionResponse"
@@ -4029,6 +4038,7 @@ file {
     value { name: "SOURCE_QUERY_ORIGIN_SESSION" number: 1 }
     value { name: "SOURCE_QUERY_ORIGIN_ORDINARY" number: 2 }
     value { name: "SOURCE_QUERY_ORIGIN_SCHEDULED_QUALITY" number: 3 }
+    value { name: "SOURCE_QUERY_ORIGIN_SCHEDULED_RUN" number: 4 }
   }
   enum_type {
     name: "SourceSqlSessionRejection"

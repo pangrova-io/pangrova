@@ -124,14 +124,14 @@ class QualityScheduleDiscoveryTest {
         private int arms;
 
         Timers() {
-            super((rule, epoch) -> { throw new AssertionError("Paging must never execute a rule"); },
+            super((rule, epoch, scheduledAt) -> { throw new AssertionError("Paging must never execute a rule"); },
                     () -> true, null, true);
         }
 
-        @Override long computeNextDelayMs(String expression) {
-            if ("not-a-cron".equals(expression)) return super.computeNextDelayMs(expression);
+        @Override Occurrence nextOccurrence(String expression, Instant previous) {
+            if ("not-a-cron".equals(expression)) return super.nextOccurrence(expression, previous);
             arms++;
-            return 60_000;
+            return new Occurrence(Instant.EPOCH, 60_000);
         }
     }
 

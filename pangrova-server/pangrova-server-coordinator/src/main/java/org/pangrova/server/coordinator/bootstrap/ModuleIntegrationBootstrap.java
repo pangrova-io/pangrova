@@ -60,6 +60,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     private boolean closed;
 
     private volatile boolean maintenanceLeader;
+    private volatile CronScheduler metaSchedules;
 
     // Streaming
     private CdcRegistrationHandler cdcRegistrationHandler;
@@ -291,7 +292,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         var audit = new JdbcGovernanceAuditTrail(dataSource);
         CronScheduler cronScheduler = scheduledTerm == null
                 ? new CronScheduler(handler, this::isMaintenanceLeader, audit)
-                : CronScheduler.forScheduledHandler((rule, observedEpoch) -> scheduledTerm.get()
+                : CronScheduler.forScheduledHandler((rule, observedEpoch, scheduledAt) -> scheduledTerm.get()
                         .filter(term -> term.epoch() == observedEpoch).flatMap(term -> {
                             var runner = qualityRunner.get();
                             if (runner == null) return Optional.empty();
@@ -342,6 +343,43 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
             return new org.pangrova.governance.runtime.quality.UnconfiguredQualityRuleExecutor();
         }
         return new org.pangrova.governance.quality.executor.sql.SqlQualityRuleExecutor(runner.forParent(parent));
+    }
+
+    /** The standalone Meta schedule does not install the JDBC governance module or a write gate. */
+    synchronized void installMetaQualitySchedules(CoordinatorMetaRuntime runtime,
+            Supplier<Optional<ScheduledQualityTerm>> term, org.pangrova.query.runtime.QueryManager queries,
+            org.pangrova.transport.client.FlightResultFetcher results, java.time.Duration timeout,
+            MetaScheduledQualityHistory history) {
+        if (closing || closed || metaSchedules != null || governanceModule != null || maintenanceLeader) {
+            throw new IllegalStateException("Quality schedule ownership is already established");
+        }
+        Supplier<Optional<ScheduledQualityTerm>> current = () ->
+                maintenanceLeader && metaSchedules != null ? term.get() : Optional.empty();
+        var schedules = new MetaQualitySchedules(() -> runtime, current);
+        var traces = new OtelExecutionTraceContextFactory();
+        metaSchedules = CronScheduler.forScheduledHandler((rule, epoch, at) ->
+                current.get().filter(held -> held.epoch() == epoch).flatMap(held ->
+                        MetaScheduledQualityRun.execute(schedules, held, rule, at, queries, traces, results,
+                                timeout, history)),
+                this::isMaintenanceLeader, null);
+        catalogMaintenance.setQualityDiscovery(schedules.discovery(metaSchedules));
+    }
+
+    /** Join timer callbacks before the Query owner closes its Flight result reader. */
+    synchronized void stopMetaQualitySchedules() {
+        if (metaSchedules == null) return;
+        closing = true;
+        maintenanceLeader = false;
+        catalogMaintenance.setQualityDiscovery(null);
+        ResourceCloser.closeAll(null, catalogMaintenance::close, metaSchedules::close);
+        metaSchedules = null;
+    }
+
+    /** Installs the authorized query runner after the query runtime and tenant authority exist. */
+    void validateQualitySchedule(String expression) {
+        var scheduler = metaSchedules;
+        if (scheduler == null) throw new IllegalStateException("Quality scheduling is not running");
+        scheduler.validateSchedule(expression);
     }
 
     /** Installs the authorized query runner after the query runtime and tenant authority exist. */
@@ -505,7 +543,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         closing = true;
         maintenanceLeader = false;
         ResourceCloser.closeAll(null,
-                catalogMaintenance::close, this::closeOperations, this::closeTenant,
+                this::stopMetaQualitySchedules, catalogMaintenance::close, this::closeOperations, this::closeTenant,
                 this::closeResilience, this::closeGovernance, this::closeStreaming,
                 this::closeIndexing, this::closeIndexQuery);
         closed = true;

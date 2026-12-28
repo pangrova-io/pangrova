@@ -2,7 +2,9 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.governance.api.quality.DataQualityRule;
 import org.pangrova.governance.api.quality.QualityMeasurementPayload;
+import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.QualityResultAuthorityClient;
+import org.pangrova.metastore.client.QualityResultAuthorityClient.ReadResult.Committed;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Scope;
 import org.pangrova.metastore.client.SourceObjectTransfer;
 import org.pangrova.query.dispatch.StatementExecutionContext;
@@ -24,7 +26,7 @@ record MetaQualityResults(MetaSourceObjects objects, CoordinatorMetaCatalogAutho
         workflow.limit(deadline);
         Runnable current = () -> {
             access.requireLive();
-            if (!binding.equals(CoordinatorMetaSqlSessionAdmission.requireDdl(context))) {
+            if (!binding.equals(MetaScheduledQualityRun.binding(context))) {
                 throw new AccessDeniedException("Quality execution admission changed");
             }
         };
@@ -41,32 +43,63 @@ record MetaQualityResults(MetaSourceObjects objects, CoordinatorMetaCatalogAutho
         var path = "governance/quality/" + event + "/" + verified.contentSha256() + ".bin";
         var prepared = objects.prepare(path, verified.bytes(), verified.contentSha256(),
                 QualityMeasurementPayload.MAX_BYTES);
+        var scheduled = MetaScheduledQualityRun.from(context);
         var intent = new QualityResultAuthorityClient.Intent(binding.owner(), binding.acceptanceSha256(), scope,
                 verified.ruleRevision(), verified.ruleIds(), prepared.target(), verified.contentSha256(),
-                verified.sourceSha256(), actor);
-        CoordinatorMetaSqlSessionAdmission.attestQualityResult(
-                context.session().sqlSessionAdmission().orElseThrow(), runtime.sourceIssuerAuthority(),
-                intent, deadline, workflow);
+                verified.sourceSha256(), actor, scheduled.map(MetaScheduledQualityRun::issuer));
+        var writer = coordinator;
+        if (scheduled.isPresent()) {
+            writer = runtime.qualityResultIssuer();
+        } else {
+            CoordinatorMetaSqlSessionAdmission.attestQualityResult(
+                    context.session().sqlSessionAdmission().orElseThrow(), runtime.sourceIssuerAuthority(),
+                    intent, deadline, workflow);
+        }
         current.run();
-        MetaSourceObjects.committed(coordinator.mutateOrResolve(intent, new SourceObjectTransfer.Reserve(),
+        MetaSourceObjects.committed(writer.mutateOrResolve(intent, new SourceObjectTransfer.Reserve(),
                 deadline, workflow));
         var commit = objects.transfer(prepared, intent, provider, coordinator, deadline, workflow, current);
         var observation = coordinator.read(scope, catalogRevision, context.queryId(), verified.ruleIds().get(0),
                 deadline, workflow);
-        if (!(observation instanceof QualityResultAuthorityClient.ReadResult.Committed stored)
-                || verified.ruleRevision() != stored.ruleRevision() || !verified.ruleIds().equals(stored.ruleIds())
-                || !commit.equals(stored.receipt()) || !stored.acceptanceSha256().equals(binding.acceptanceSha256())
+        if (!(observation instanceof Committed stored) || !commit.equals(stored.receipt())
                 || !verified.contentSha256().equals(stored.contentSha256())
-                || !verified.sourceSha256().equals(stored.sourceSha256())
+                || !verified.sourceSha256().equals(stored.sourceSha256())) {
+            throw new IOException("Quality commit was not confirmed on the original rule");
+        }
+        return read(objects, context.queryId(), rules, verified.ruleRevision(), binding.acceptanceSha256(),
+                stored, workflow, current);
+    }
+
+    static QualityMeasurementPayload read(MetaSourceObjects objects, String execution, List<DataQualityRule> rules,
+            long revision, String acceptance, Committed stored, MetaCallDeadline workflow, Runnable current)
+            throws IOException {
+        var ids = rules.stream().map(DataQualityRule::ruleId).toList();
+        var subject = rules.get(0).executionIdentity();
+        var event = QualityResultAuthorityClient.eventSha256(subject.tenantId(), execution, revision, ids);
+        var path = "governance/quality/" + event + "/" + stored.contentSha256() + ".bin";
+        if (stored.ruleRevision() != revision || !stored.ruleIds().equals(ids)
+                || !stored.acceptanceSha256().equals(acceptance)
                 || !path.equals(objects.location().requireRevisionPath(
                         objects.provider().storageType(), stored.original()))) {
-            throw new IOException("Quality commit was not confirmed on the original rule");
+            throw new IOException("Quality result does not match the original execution");
         }
         workflow.limit(stored.expiresAt());
         var bytes = objects.read(stored.original(), stored.contentSha256(), QualityMeasurementPayload.MAX_BYTES,
                 workflow, current);
+        var verified = verify(execution, rules, revision, stored, bytes);
         current.run();
-        return QualityMeasurementPayload.verify(bytes, context.queryId(), rules.get(0).executionIdentity(),
-                payload.ruleRevision(), rules);
+        workflow.requireLive();
+        return verified;
+    }
+
+    static QualityMeasurementPayload verify(String execution, List<DataQualityRule> rules, long revision,
+            Committed stored, byte[] bytes) throws IOException {
+        var verified = QualityMeasurementPayload.verify(bytes, execution, rules.get(0).executionIdentity(),
+                revision, rules);
+        if (!verified.contentSha256().equals(stored.contentSha256())
+                || !verified.sourceSha256().equals(stored.sourceSha256())) {
+            throw new IOException("Quality result commitments differ from the original");
+        }
+        return verified;
     }
 }

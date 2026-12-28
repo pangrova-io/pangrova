@@ -157,9 +157,12 @@ public final class LiveMetaQueryHost {
             assertThat(versions).hasSize((remote && !setup.routes().quality() ? 6 : 4) + (alter ? 2 : 0)).containsAll(beforeDispatch);
             assertThat(versions).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             if (semantic) verifySemantic(issuer, port, storage, host, setup.directory());
-            if (setup.routes().quality()) LiveQualityRuleSql.verify(issuer, port, setup.directory(), false, remote);
+            boolean scheduled = remote && setup.routes().quality() && setup.identity().catalogConfigProvider().isEmpty();
+            if (setup.routes().quality()) {
+                LiveQualityRuleSql.verify(issuer, port, setup.directory(), false, remote, scheduled ? host : null);
+            }
             var witnessed = storage.versions();
-            assertThat(witnessed).hasSize(versions.size() + (semantic ? 12 : setup.routes().quality() ? (remote ? 20 : 14) : 0)).containsAll(versions);
+            assertThat(witnessed).hasSize(versions.size() + (semantic ? 12 : setup.routes().quality() ? (scheduled ? 18 : remote ? 20 : 14) : 0)).containsAll(versions);
             assertThat(witnessed).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             var inventory = new LiveQueryJournalReadback(journal.grant(), journal.initial(), journal.terminal(),
                     journal.originalEndpoint(), journal.outcome(), witnessed, journal.selection(), journal.audit(),
@@ -278,7 +281,7 @@ public final class LiveMetaQueryHost {
 
             removeVersion.run();
             if (setup.routes().quality()) {
-                LiveQualityRuleSql.verify(issuer, host.getHttpPort(), setup.directory(), true, false);
+                LiveQualityRuleSql.verify(issuer, host.getHttpPort(), setup.directory(), true, false, null);
             }
             if (setup.routes().semantic()) {
                 var after = bearer(HttpRequest.newBuilder(URI.create(base + "submit")), member)
@@ -309,7 +312,8 @@ public final class LiveMetaQueryHost {
         var storage = setup.routes();
         try (var issuer = new SignedOidcIssuer()) {
             var ledger = setup.directory().resolve(id);
-            var config = dedicatedQueryConfig(issuer, id, receipts.peerKey(), httpPort, internalKey);
+            var config = dedicatedQueryConfig(issuer, id, receipts.peerKey(), httpPort, internalKey,
+                    selected.qualityResultProvider().isPresent() && selected.catalogConfigProvider().isEmpty());
             var host = new CoordinatorBootstrap(config, ledger);
             host.configureMetaDeployment(selected);
             host.configureMetaSqlSession(setup.sessions());
@@ -736,7 +740,7 @@ public final class LiveMetaQueryHost {
     }
 
     private static CoordinatorBootstrapConfig dedicatedQueryConfig(
-            SignedOidcIssuer issuer, String id, String peerKey, int httpPort, String internalKey) {
+            SignedOidcIssuer issuer, String id, String peerKey, int httpPort, String internalKey, boolean combined) {
         var security = SecurityConfigurationLoader.load(PangrovaConfiguration.fromYaml(Map.of(
                 "security.enabled", "true",
                 "security.auth.type", "OAUTH2",
@@ -745,7 +749,8 @@ public final class LiveMetaQueryHost {
                 "coordinator.internal-auth-secret", internalKey,
                 "coordinator.query-peer-key", peerKey)));
         return new CoordinatorBootstrapConfig(new CoordinatorBootstrapConfig.CoreConfig(id, httpPort,
-                CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, CoordinatorDeploymentRole.QUERY, "127.0.0.1"),
+                CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS,
+                combined ? CoordinatorDeploymentRole.COMBINED : CoordinatorDeploymentRole.QUERY, "127.0.0.1"),
                 new CoordinatorBootstrapConfig.FeatureFlags(false, true, false, false, false, false, true, false),
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),

@@ -344,17 +344,15 @@ struct PrefixWitness {
 }
 impl PrefixWitness {
     fn reader(&self) -> Box<dyn Read + Send> {
-        Box::new(CheckedProofReader {
-            reader: Box::new(
-                std::io::Cursor::new(self.header.clone()).chain(WitnessRead {
-                    file: self.file.clone(),
-                    _reservation: self.reservation.clone(),
-                    position: 0,
-                    len: self.body_len,
-                }),
-            ),
-            check: self.check.clone(),
-        })
+        Box::new(checked_proof_reader(
+            std::io::Cursor::new(self.header.clone()).chain(WitnessRead {
+                file: self.file.clone(),
+                _reservation: self.reservation.clone(),
+                position: 0,
+                len: self.body_len,
+            }),
+            self.check.clone(),
+        ))
     }
 }
 impl WitnessProofSource for PrefixWitness {
@@ -368,11 +366,14 @@ impl WitnessProofSource for PrefixWitness {
         Ok(self.reader())
     }
 }
-struct CheckedProofReader {
-    reader: Box<dyn Read + Send>,
+pub(super) fn checked_proof_reader(reader: impl Read, check: LocalProofCheck) -> impl Read {
+    CheckedProofReader { reader, check }
+}
+struct CheckedProofReader<R> {
+    reader: R,
     check: LocalProofCheck,
 }
-impl Read for CheckedProofReader {
+impl<R: Read> Read for CheckedProofReader<R> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         (self.check)()?;
         let n = self.reader.read(bytes)?;

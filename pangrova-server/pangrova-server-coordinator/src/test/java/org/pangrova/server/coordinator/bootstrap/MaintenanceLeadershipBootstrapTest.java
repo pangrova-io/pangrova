@@ -10,12 +10,46 @@ import org.pangrova.coordination.api.lease.LeaseEntry;
 import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class MaintenanceLeadershipBootstrapTest {
+
+    @Test
+    void electedHostDiscoversSchedulesWithoutJdbcOrCatalogReconciliation() throws Exception {
+        var lease = new InMemoryDistributedLease();
+        var owner = MaintenanceLeaderElection.afterRegistration(lease, () -> "registered-owner");
+        var standby = MaintenanceLeaderElection.afterRegistration(lease, () -> "registered-standby");
+        var observations = new LinkedBlockingQueue<Long>();
+        try (var primary = new ModuleIntegrationBootstrap();
+             var secondary = new ModuleIntegrationBootstrap();
+             var first = new MaintenanceLeadershipBootstrap(owner, primary);
+             var second = new MaintenanceLeadershipBootstrap(standby, secondary)) {
+            primary.catalogMaintenance().setQualityDiscovery(() ->
+                    observations.add(owner.verifiedHeldEpoch().orElseThrow()));
+            secondary.catalogMaintenance().setQualityDiscovery(() ->
+                    observations.add(standby.verifiedHeldEpoch().orElseThrow()));
+            assertThat(observations).isEmpty();
+            first.poll();
+            second.poll();
+            long epoch = owner.verifiedHeldEpoch().orElseThrow();
+            assertThat(standby.verifiedHeldEpoch()).isEmpty();
+            assertThat(observations.poll(5, TimeUnit.SECONDS)).isEqualTo(epoch);
+            assertThat(primary.getGovernanceContext()).isNull();
+            assertThat(primary.getWriteQualityGate()).isNull();
+
+            first.close();
+            second.poll();
+            long next = standby.verifiedHeldEpoch().orElseThrow();
+            assertThat(next).isGreaterThan(epoch);
+            assertThat(observations.poll(5, TimeUnit.SECONDS)).isEqualTo(next);
+            assertThat(observations).isEmpty();
+        }
+    }
 
     @Test
     void electionPinsExactlyOneRegisteredProcessAfterAdmission() {

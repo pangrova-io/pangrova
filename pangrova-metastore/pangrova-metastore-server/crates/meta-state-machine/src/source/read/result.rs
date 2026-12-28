@@ -96,13 +96,37 @@ pub fn read_quality_result(
                     });
                 }
             }
-            let Some(subject) = selected.subject(query.execution_id.as_bytes())? else {
-                return Ok(if selected.exhausted {
-                    unavailable()
-                } else {
-                    None
-                });
-            };
+            if request.scheduled_issuer.is_some() {
+                let Some(admission) = selected.admission(query.execution_id.as_bytes())? else {
+                    return Ok(if selected.exhausted {
+                        unavailable()
+                    } else {
+                        None
+                    });
+                };
+                if crate::source::quality::scheduled_origin(request, &admission).is_none() {
+                    return Ok(None);
+                }
+            } else {
+                let Some(subject) = selected.subject(query.execution_id.as_bytes())? else {
+                    return Ok(if selected.exhausted {
+                        unavailable()
+                    } else {
+                        None
+                    });
+                };
+                if subject.principal != request.principal
+                    || subject.tenant != request.target.tenant
+                    || subject.query_operation_id != query.execution_id.as_bytes()
+                    || event
+                        .intent(QualityResultAction::Reserve)
+                        .statement_sha256()
+                        .map_err(err)?
+                        != subject.statement_sha256
+                {
+                    return Ok(None);
+                }
+            }
             let Some(policy) = selected.source_policy()? else {
                 return Ok(if selected.exhausted {
                     unavailable()
@@ -110,18 +134,10 @@ pub fn read_quality_result(
                     None
                 });
             };
-            if subject.principal != request.principal
-                || subject.tenant != request.target.tenant
-                || subject.query_operation_id != query.execution_id.as_bytes()
-                || event
-                    .intent(QualityResultAction::Reserve)
-                    .statement_sha256()
-                    .map_err(err)?
-                    != subject.statement_sha256
-                || event
-                    .draft
-                    .require_policy(request, &policy.frame_provider)
-                    .is_err()
+            if event
+                .draft
+                .require_policy(request, &policy.frame_provider)
+                .is_err()
             {
                 return Ok(None);
             }

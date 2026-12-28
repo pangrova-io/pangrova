@@ -195,3 +195,83 @@ fn candidate(selected: &mut Selected<'_, '_>, rule: Box<QualityRule>) -> io::Res
         rule: *rule,
     })))
 }
+
+// Same view as timer discovery. A timer, or even a prior successful freeze,
+// never authorizes a new query, input, dispatch or result after a takeover.
+impl Selected<'_, '_> {
+    pub(in crate::source) fn scheduled_run_until(
+        &mut self,
+        run: meta_protocol::source::query::ScheduledRun,
+        owner: &sql::SqlOwner,
+        process: Option<&published::DdlExecutionOwner>,
+        now: InstantValue,
+    ) -> io::Result<Option<InstantValue>> {
+        Ok(self
+            .scheduled_run_selection(run, owner, process, now)?
+            .map(|(until, _)| until))
+    }
+
+    pub(in crate::source) fn scheduled_run_selection(
+        &mut self,
+        run: meta_protocol::source::query::ScheduledRun,
+        owner: &sql::SqlOwner,
+        process: Option<&published::DdlExecutionOwner>,
+        now: InstantValue,
+    ) -> io::Result<Option<(InstantValue, QualityTarget)>> {
+        use meta_protocol::execution::owner;
+        let g = self.generation;
+        let Some(raw) = self.get(owner::maintenance_key(g).map_err(err)?)? else {
+            return Ok(None);
+        };
+        let (revision, term) = owner::MaintenanceTerm::decode_slot(&raw).map_err(err)?;
+        prior(revision, self.previous)?;
+        let Some(term) = term else {
+            return Ok(None);
+        };
+        let holder = &term.holder;
+        let id = &holder.identity;
+        if run.occurrence() > now
+            || !term.held_by(holder, run.epoch, now)
+            || holder.generation != run.holder_generation
+            || holder.token != run.holder_token
+            || process.is_some_and(|p| {
+                p.owner_id != id.coordinator_id || p.owner_incarnation != id.incarnation
+            })
+        {
+            return Ok(None);
+        }
+        let Some(raw) = self.get(coordinator::member_key(g, &id.coordinator_id).map_err(err)?)?
+        else {
+            return Ok(None);
+        };
+        let (revision, current) = CoordinatorMembershipCell::decode(&raw).map_err(err)?;
+        prior(revision, self.previous)?;
+        if current.member.fence != *holder
+            || current.member.lifecycle != coordinator::CoordinatorLifecycle::Ready
+            || current.member.expires_at <= now
+            || self.acl(AclIdentity::AuthorizationRevision)?
+                != Some(AclCell::AuthorizationRevision(run.authorization_revision))
+        {
+            return Ok(None);
+        }
+        let Some(until) = journal::maintenance_until(self, holder, run.epoch, now)? else {
+            return Ok(None);
+        };
+        let Some(rule) = self.quality_rule(run.rule_id)? else {
+            return Ok(None);
+        };
+        if rule.owner.tenant != owner.tenant
+            || rule.principal != owner.principal
+            || rule.created_at > run.occurrence()
+        {
+            return Ok(None);
+        }
+        let Candidate::Current(row) = candidate(self, rule)? else {
+            return Ok(None);
+        };
+        Ok(
+            (self.quality_revision(&row.target)? == run.rule_revision && !self.exhausted)
+                .then_some((until.min(current.member.expires_at), row.target)),
+        )
+    }
+}

@@ -51,6 +51,19 @@ pub(super) struct Committed {
 }
 
 impl Committed {
+    pub(super) async fn after_takeover(
+        &self,
+        input: &input::Discovery<'_>,
+        sm: &RaftReplica,
+        f: &mut QualifiedExecutionFixture,
+    ) {
+        assert!(matches!(
+            observe(input, f, &self.query),
+            Some(QualityResultState::Committed { .. })
+        ));
+        denied(submit(sm, f, &self.cmd).await);
+        self.check(input.db);
+    }
     pub(super) async fn after_drop(
         &self,
         input: &input::Discovery<'_>,
@@ -95,6 +108,7 @@ pub(super) async fn exercise(
     provider_enrollment_revision: u64,
     input: &input::Discovery<'_>,
     selection: Option<meta_protocol::managed::iceberg::IcebergInputRequest>,
+    scheduled: Option<meta_protocol::source::query::ScheduledRun>,
 ) -> Committed {
     let db = session.db;
     let route = session.route;
@@ -110,9 +124,25 @@ pub(super) async fn exercise(
     } else {
         (90, "quality-batch")
     };
-    let (owner, admission, acceptance_sha256) =
-        session.begin(sm, f, serial, execution.into()).await;
+    let (owner, admission, acceptance_sha256) = if let Some(run) = scheduled {
+        Box::pin(session.begin_origin(
+            sm,
+            f,
+            92,
+            run.query_id(&scope.target.tenant),
+            meta_protocol::source::query::QueryOrigin::ScheduledRun(run),
+        ))
+        .await
+    } else {
+        session.begin(sm, f, serial, execution.into()).await
+    };
     let request = QualityResultRequest {
+        scheduled_issuer: scheduled.map(|_| {
+            (
+                session.issuer.issuer_certificate_sha256,
+                session.issuer.enrollment_revision,
+            )
+        }),
         owner,
         acceptance_sha256,
         principal: scope.principal.clone(),
@@ -157,18 +187,37 @@ pub(super) async fn exercise(
     let original = intent(QualityResultAction::Reserve);
     let reserve = build(f, original.clone());
     denied(submit(sm, f, &reserve).await);
-    attest(
-        db,
-        sm,
-        f,
-        route,
-        &admission,
-        session.issuer,
-        original.statement_sha256().unwrap(),
-    )
-    .await;
-    denied(submit(sm, f, &reserve).await);
-    work(db, sm, f, &request.owner).await;
+    if scheduled.is_some() {
+        Box::pin(reserve_work(db, sm, f, &request.owner, 15)).await;
+        // A rename preserves UUID ownership but must invalidate the previous request target.
+        for axis in 0..2 {
+            let mut changed = original.clone();
+            let target = &mut changed.request.target;
+            if axis == 0 {
+                target.schema.push('x');
+            } else {
+                target.table.push('x');
+            }
+            denied(submit(sm, f, &build(f, changed)).await);
+        }
+        let mut wrong = reserve.clone();
+        wrong.transport_actor =
+            transport_for_fixture(db, f, RootActorRole::Coordinator, route, f.certificate);
+        assert!(wrong.validate().is_err());
+    } else {
+        attest(
+            db,
+            sm,
+            f,
+            route,
+            &admission,
+            session.issuer,
+            original.statement_sha256().unwrap(),
+        )
+        .await;
+        denied(submit(sm, f, &reserve).await);
+        work(db, sm, f, &request.owner).await;
+    }
     if let Some(selection) = selection {
         Box::pin(input.borrow(sm, f, &request, selection)).await;
     }
@@ -209,9 +258,13 @@ pub(super) async fn exercise(
     };
     altered.draft.provider_certificate_sha256 = issuer.issuer_certificate_sha256;
     altered.draft.provider_enrollment_revision = issuer.enrollment_revision;
-    wrong.intent_sha256 = wrong.digest().unwrap();
-    wrong.validate().unwrap();
-    denied(submit(sm, f, &wrong).await);
+    if scheduled.is_some() {
+        assert!(wrong.digest().is_err());
+    } else {
+        wrong.intent_sha256 = wrong.digest().unwrap();
+        wrong.validate().unwrap();
+        denied(submit(sm, f, &wrong).await);
+    }
     let first = submit(sm, f, &start).await;
     let TypedResponse::QualityResultEntered { receipt: started } = first else {
         panic!("expected unique provider START, got {first:?}");
@@ -345,6 +398,7 @@ pub(super) async fn batch(
         provider,
         input,
         None,
+        None,
     ))
     .await;
     Box::pin(sibling(
@@ -402,4 +456,52 @@ async fn sibling(
         op,
     );
     receipt(submit(sm, f, &cmd).await).applied_revision
+}
+
+pub(super) async fn refuse_altered(
+    sm: &RaftReplica,
+    f: &mut QualifiedExecutionFixture,
+    session: &Foreground<'_>,
+    run: meta_protocol::source::query::ScheduledRun,
+    next: Option<i64>,
+) {
+    use meta_protocol::source::{
+        query::{FreezeQueryIntent, QueryOrigin},
+        session::SqlProperties,
+    };
+    for axis in 0..if next.is_some() { 2 } else { 6 } {
+        let mut other = run;
+        match (next, axis) {
+            (Some(epoch), 0) => other.epoch = epoch,
+            (Some(_), _) => (),
+            (_, 0) => other.epoch += 1,
+            (_, 1) => other.holder_token += 1,
+            (_, 2) => other.holder_generation += 1,
+            (_, 3) => other.authorization_revision += 1,
+            (_, 4) => other.rule_revision += 1,
+            _ => other.scheduled_epoch_second -= 1,
+        }
+        let query = other.query_id(&session.issuer.owner.tenant);
+        let freeze = FreezeQueryIntent {
+            actor: session.issuer.clone(),
+            query_operation_id: query.as_bytes().to_vec(),
+            origin: QueryOrigin::ScheduledRun(other),
+            raw_request_fingerprint: Sha256::digest(query.as_bytes()).into(),
+            effective_properties: SqlProperties(vec![]),
+        };
+        let operation = freeze.shared_operation_id().unwrap();
+        denied(
+            Box::pin(source_fixture_command(
+                session.db,
+                sm,
+                f,
+                session.route,
+                session.issuer.issuer_certificate_sha256,
+                SourceIntent::FreezeQuery(freeze),
+                operation,
+                5,
+            ))
+            .await,
+        );
+    }
 }

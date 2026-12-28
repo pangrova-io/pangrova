@@ -102,8 +102,11 @@ process serves queries under its registered Meta identity and cannot
 elect itself as control leader. It resolves tenant membership and catalog
 privileges through Meta. `SHOW CATALOGS` requires a published baseline even
 for an empty result. The deployment does not install table connectors,
-a maintenance scheduler or the PostgreSQL journal reclaimer. Table access,
-data writes and operations requiring a row filter or column mask are unavailable.
+a maintenance scheduler or the PostgreSQL journal reclaimer. A signed
+managed Iceberg snapshot permits the limited reads described under
+[data quality](../architecture/data-governance.md#dedicated-meta-query).
+This configuration cannot perform data writes or apply row filters or
+column masks to these reads.
 
 An authenticated Meta SQL session can use `ALTER CATALOG` to update
 properties on an installed catalog. It requires a current catalog-level
@@ -116,6 +119,33 @@ This path does not create or drop catalogs.
 Use the existing JDBC-backed deployment for workloads that require these
 services. Setting `metadata.enabled=true` still requires the configured
 metadata store. An unavailable store never selects this mode.
+
+### Scheduled quality checks without JDBC
+
+Use the dedicated query settings above and explicitly set
+`coordinator.role: COMBINED`. Keep `metadata.enabled`, `governance.enabled`
+and the other background services disabled. Supply the following in
+addition to the query credentials and journal route.
+
+- Grant the Coordinator read access to the selected versions of the catalog
+  configuration objects through `meta.catalog-config-provider.storage.*`.
+  Omit both the CatalogConfigProvider and SemanticDefinitionProvider
+  client identities. This role rejects either write identity.
+- Enroll a separate QualityResultProvider and grant purpose bit `64` on
+  `meta.source-frame-provider.storage.*`. The host checks its enrollment
+  before starting maintenance. A missing provider or object route blocks
+  startup.
+- Provide a Ready Worker with a matching Native runtime and a signed
+  managed Iceberg snapshot for the rule owner. Discovery alone grants no
+  access to the table or its files.
+
+The Ready Coordinator competes for the Meta `maintenance-control` term
+after query admission is available. The holder runs scheduled quality
+checks and reconciles pending admissions. This mode does not elect a
+control leader, open the JDBC governance store, run its outbox or install
+a write gate. Use `QUERY` for manual checks without timers. A standalone
+`MAINTENANCE` role cannot execute these queries. See
+[schedule discovery and outcomes](../architecture/data-governance.md#maintenance-discovery-on-meta).
 
 ### Meta enrollment and readiness
 
@@ -246,9 +276,9 @@ only Meta. Reading a definition for publication requires the exact stored
 provider version and a matching content digest. A missing route, mismatched
 namespace or missing original version blocks the operation.
 
-For immutable manual quality results, enroll a dedicated
+For immutable quality results, enroll a dedicated
 `QualityResultProvider` (role 10). Configure the certificate chain and
-private key together on a dedicated Meta QUERY host with
+private key together on an explicitly selected Meta `QUERY` or `COMBINED` host with
 `metadata.enabled=false` and an explicit versioned
 `meta.source-frame-provider.storage.*` route. Use a separate identity from
 the other clients and providers, including the SemanticDefinitionProvider.
@@ -493,8 +523,8 @@ cancellation before RPC dispatch leaves the reservation available for the
 next cleanup attempt. After dispatch, cleanup can only confirm the
 retained terminal pair without repeating the upload. A pending or unconfirmed terminal
 event holds its slot. A lost process with unfinished work still requires
-recovery. Quality reads that require a parent execution grant remain
-unavailable in Meta mode.
+recovery. A quality check borrows its parent grant for one fenced child
+read at a time. The parent cannot retire while that child still holds its slot.
 
 Meta Worker task dispatch uses the production original SourceAuthority task
 selection registrar on the same selected mTLS channel. Before any HTTP task
@@ -1099,8 +1129,8 @@ must have current enrollment and live Ready leases. If either process
 starts draining, the observation expires, or Meta cannot confirm the
 endpoint, the statement remains rejected without an address. There is no
 second registration or address lookup through the SQL coordination provider.
-A dedicated Meta QUERY process has no control lease and rejects this option
-at startup.
+A Meta query host without JDBC has no control lease and rejects this option
+at startup, including when it holds the separate maintenance term.
 
 ### Distributed lease backend (JVM system properties)
 

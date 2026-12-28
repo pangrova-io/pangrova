@@ -134,6 +134,7 @@ fn caller_page_checks_name_order_cursor_ownership_revision_and_complete_final_pr
         let pinned = db.read_view().unwrap();
         let mut selected = cut(&pinned, 10, records);
         let request = QualityResultRequest {
+            scheduled_issuer: None,
             owner: meta_protocol::source::publication::DdlExecutionOwner {
                 execution_id: "run".into(),
                 owner_id: "coordinator".into(),

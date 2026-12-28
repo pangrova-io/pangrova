@@ -53,7 +53,7 @@ impl Drop for CancelWitness {
         self.0.store(true, Ordering::Release)
     }
 }
-/// Every physical spool reader, including a stream producer that outlives
+/// Every physical proof reader, including a stream producer that outlives
 /// cancellation, owns its permit and observes the original bounded turn.
 fn witness_guard(
     permit: Arc<OwnedSemaphorePermit>,
@@ -443,20 +443,28 @@ impl RootBackupSupervisor {
         // Both slots are now actual exact current durable VERIFIED. Read again
         // from the original immutable provider, not captured local bytes, to
         // construct the sole canonical VerifiedBackupCoverage prior to Finish.
-        let permit = self.permit(deadline).await?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _guard = CancelWitness(cancel.clone());
+        let check = witness_guard(
+            Arc::new(self.permit(deadline).await?),
+            cancel,
+            self.clock.clone(),
+            deadline,
+        );
         let read = self.read.clone();
         let p = plan.clone();
         let clock = self.clock.clone();
         let limits = self.limits;
         let rt = tokio::runtime::Handle::current();
         let proof = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            // A detached blocking task must not initiate another range after its owner exits.
+            check()?;
             let horizon = manifest
                 .retention
                 .retained_through
                 .min(content.retention.retained_through);
             let bytes = read_object(&read, &rt, &p, &manifest.original, horizon, deadline)?;
-            let mut reader = OriginalReader {
+            let original = OriginalReader {
                 client: read,
                 rt,
                 plan: p.clone(),
@@ -465,6 +473,7 @@ impl RootBackupSupervisor {
                 horizon,
                 deadline,
             };
+            let mut reader = original_ranges(original, check);
             let now = clock.now()?;
             deadline
                 .check(now, None)
@@ -780,6 +789,15 @@ fn read_object(
         .block_on(client.read_range(read_claim(p, object, 0, size, horizon, deadline), deadline))?
         .0)
 }
+// Check each physical range, not the header, key and value reads served
+// from the same authenticated range by the snapshot decoder.
+fn original_ranges(
+    original: impl Read,
+    check: Arc<dyn Fn() -> io::Result<()> + Send + Sync>,
+) -> impl Read {
+    io::BufReader::with_capacity(CHUNK, super::spool::checked_proof_reader(original, check))
+}
+
 struct OriginalReader {
     client: BackupProviderClient,
     rt: tokio::runtime::Handle,
@@ -822,6 +840,8 @@ impl Read for OriginalReader {
 mod coverage;
 mod recovery;
 mod retirement;
+#[cfg(test)]
+mod tests;
 
 mod admission;
 use admission::RootMaintenanceAdmission;

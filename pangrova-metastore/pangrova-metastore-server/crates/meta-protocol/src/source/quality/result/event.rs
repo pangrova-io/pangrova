@@ -157,6 +157,10 @@ impl QualityEvent {
         let initial = self.reserved_at.index;
         if self.request.event_sha256()? != self.event_sha256
             || self.request.rule_revision >= initial
+            || self
+                .request
+                .scheduled_issuer
+                .is_some_and(|(_, r)| r >= initial)
             || self.draft.provider_enrollment_revision >= initial
             || self.request.owner.coordinator_enrollment_revision >= initial
             || self.current().index != revision

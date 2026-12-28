@@ -367,6 +367,13 @@ The Java provider uses its existing Meta
 channel for fresh reverse authorization. Connection reuse does not cache
 those decisions.
 
+When verifying a root backup, the host reads up to 1 MiB at a time from
+the selected immutable content version. The snapshot decoder consumes
+record headers, keys and values from those ranges. Each range requires
+fresh authorization. The host checks the physical byte count, digest
+and complete snapshot before committing coverage. Shutdown allows an
+in-flight verification to drain within the original deadline.
+
 A failed or cancelled call discards its checked-out connection. A PUT or
 retention extension also releases the connection after its single attempt.
 The root records a valid original acknowledgement without another network

@@ -208,8 +208,13 @@ impl Discovery<'_> {
             tenant_id: request.tenant.clone(),
             lease_millis: 10_000,
         };
+        let (op, child) = if run.scheduled_issuer.is_some() {
+            ("scheduled-metadata", "scheduled-child")
+        } else {
+            ("read-metadata", "read-child")
+        };
         let response = f
-            .operation(self.db, sm, b"read-metadata", "read-child", action, 5, 12)
+            .operation(self.db, sm, op.as_bytes(), child, action, 5, 12)
             .await;
         let TypedResponse::ExecutionOwner(receipt) = response else {
             panic!("{response:?}")

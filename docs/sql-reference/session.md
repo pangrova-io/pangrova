@@ -56,8 +56,12 @@ behavior and does not install the SQL session lifecycle endpoint.
 
 The session authority serializes admission for each tenant. It allows up to
 eight active sessions per principal and 128 per tenant. Closing or
-expiration releases capacity; retrying an exact keyed open does not allocate
-capacity. Exhausted capacity returns `SESSION_ACTIVE_QUOTA` (HTTP 429).
+expiration releases a slot. A new open above either limit returns
+`SESSION_ACTIVE_QUOTA` (HTTP 429). Replaying a retained open with the
+same owner, key, properties and lifetime returns the original receipt
+without consuming a slot. If Meta lacks space for durable records or
+receipts, the Coordinator returns HTTP 503. Check the original receipt
+before submitting another operation.
 The original accepted expiry fixes a seven-day receipt replay horizon.
 In Meta mode OPEN, SET and close use the same exclusive deadline, 168 hours
 after the original session expiry. A second close can succeed within that

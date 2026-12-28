@@ -878,6 +878,18 @@ impl SqlActiveMember {
         Ok(())
     }
 }
+/// Only the verified active roster can reject a new OPEN for quota.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SqlSessionPlanError {
+    Invalid(CodecError),
+    ActiveQuota,
+}
+impl From<CodecError> for SqlSessionPlanError {
+    fn from(error: CodecError) -> Self {
+        Self::Invalid(error)
+    }
+}
+
 /// Exact original bounded tenant active-session index (128 tenant/8 owner).
 /// Expired entries may be removed from this admission index, NEVER from the
 /// underlying immutable session/replay history. A commitment is not an identity grant.
@@ -944,17 +956,26 @@ impl SqlTenantRoster {
         v.append(&mut Vec::new())?;
         Ok(v)
     }
-    pub fn admit(&self, head: &SqlSessionHead, now: InstantValue) -> Result<Self, CodecError> {
+    pub fn admit(
+        &self,
+        head: &SqlSessionHead,
+        now: InstantValue,
+    ) -> Result<Self, SqlSessionPlanError> {
         self.append(&mut Vec::new())?;
         self.require_tenant(&head.owner.tenant)?;
         head.append(&mut Vec::new())?;
         now.validate()?;
         if head.opened_at != now || head.closed_at.is_some() {
-            return Err(CodecError::Inconsistent);
+            return Err(CodecError::Inconsistent.into());
         }
         let member = SqlActiveMember::from_head(head)?;
         let mut next = self.clone();
         next.active.retain(|m| m.expires_at > now);
+        let idx = next
+            .active
+            .binary_search_by_key(&head.session_id, |m| m.session_id)
+            .err()
+            .ok_or(CodecError::Inconsistent)?;
         if next.active.len() >= 128
             || next
                 .active
@@ -963,13 +984,8 @@ impl SqlTenantRoster {
                 .count()
                 >= 8
         {
-            return Err(CodecError::Bounds);
+            return Err(SqlSessionPlanError::ActiveQuota);
         }
-        let idx = next
-            .active
-            .binary_search_by_key(&head.session_id, |m| m.session_id)
-            .err()
-            .ok_or(CodecError::Inconsistent)?;
         next.active.insert(idx, member);
         next.append(&mut Vec::new())?;
         Ok(next)
@@ -1439,7 +1455,14 @@ mod selected_session_read_tests {
                 let mut ninth = heads[0].clone();
                 ninth.session_id = [129; 16];
                 ninth.open_key_sha256 = [129; 32];
-                assert!(roster.admit(&ninth, when(10)).is_err());
+                assert_eq!(
+                    roster.admit(&ninth, when(10)),
+                    Err(SqlSessionPlanError::ActiveQuota)
+                );
+                assert_eq!(
+                    roster.admit(&heads[0], when(10)),
+                    Err(SqlSessionPlanError::Invalid(CodecError::Inconsistent))
+                );
             }
         }
         assert_eq!(roster.active.len(), 128);
@@ -1463,7 +1486,10 @@ mod selected_session_read_tests {
         extra.session_id = [129; 16];
         extra.open_key_sha256 = [129; 32];
         extra.owner.principal = "additional".into();
-        assert!(roster.admit(&extra, when(10)).is_err());
+        assert_eq!(
+            roster.admit(&extra, when(10)),
+            Err(SqlSessionPlanError::ActiveQuota)
+        );
         for (m, h) in roster.active.iter().zip(&heads) {
             m.require_head(h).unwrap();
         }

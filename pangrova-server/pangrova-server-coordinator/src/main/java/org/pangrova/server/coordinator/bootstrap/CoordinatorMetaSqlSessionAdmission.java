@@ -16,6 +16,7 @@ import org.pangrova.metastore.client.SourceIssuerIntentCodec.Property;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.PropertyName;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.query.api.enums.SqlSessionFailureReason;
+import org.pangrova.query.api.exception.QueryRejectedException;
 import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.api.session.SqlSessionAdmission;
@@ -218,9 +219,7 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
             if (rejected.reason() == SourceAuthorityUnavailable.Reason.CONFLICT) {
                 throw new SqlSessionException(SqlSessionFailureReason.REVISION_CONFLICT);
             }
-            if (rejected.reason() == SourceAuthorityUnavailable.Reason.CAPACITY) {
-                throw new SqlSessionException(SqlSessionFailureReason.ACTIVE_QUOTA);
-            }
+            MetaSqlSessionStore.requireSourceCapacity(rejected.reason());
         }
         throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
     }
@@ -273,8 +272,10 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         FrozenAdmission selected;
         try {
             selected = reader.read(request, original.deadline, deadline);
-        } catch (SqlSessionException failure) {
+        } catch (SqlSessionException | QueryRejectedException failure) {
             throw failure;
+        } catch (StatusRuntimeException failure) {
+            throw MetaSqlSessionStore.sessionRpcFailure(failure);
         } catch (RuntimeException failure) {
             throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         }
@@ -300,7 +301,9 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
             query = new FreezeQuery(issuer, admitted.queryId(),
                     new SourceIssuerIntentCodec.Session(selection.sessionId(), selection.revision()),
                     admitted.rawRequestFingerprint(), properties(admitted.effectiveProperties()));
-        } catch (StatusRuntimeException | IllegalStateException | IllegalArgumentException failure) {
+        } catch (StatusRuntimeException failure) {
+            throw MetaSqlSessionStore.sessionRpcFailure(failure);
+        } catch (IllegalStateException | IllegalArgumentException failure) {
             throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         }
         requireCurrent.run();
@@ -311,8 +314,10 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
                 throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
             }
             return new Admitted(ddlOwner, frozen, deadline, admitted, foreground);
-        } catch (SqlSessionException failure) {
+        } catch (SqlSessionException | QueryRejectedException failure) {
             throw failure;
+        } catch (StatusRuntimeException failure) {
+            throw MetaSqlSessionStore.sessionRpcFailure(failure);
         } catch (RuntimeException failure) {
             throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         }

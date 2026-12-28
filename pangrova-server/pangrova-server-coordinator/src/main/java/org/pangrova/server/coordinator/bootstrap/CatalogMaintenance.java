@@ -79,8 +79,8 @@ final class CatalogMaintenance implements AutoCloseable {
     }
 
     private void startMetadataSyncSchedule() {
-        if (catalogRegistry == null
-                || (metadataSyncService == null && versionObserver == null && qualityDiscovery == null)) {
+        if (qualityDiscovery == null && (catalogRegistry == null
+                || metadataSyncService == null && versionObserver == null)) {
             return;
         }
         if (metadataSyncScheduler == null) {
@@ -88,7 +88,8 @@ final class CatalogMaintenance implements AutoCloseable {
         }
         metadataSyncTask = metadataSyncScheduler.scheduleWithFixedDelay(
                 () -> ExecutorDrain.runOwned(metadataSyncScheduler, this::runMetadataSync),
-                METADATA_SYNC_INTERVAL_SECONDS, METADATA_SYNC_INTERVAL_SECONDS, TimeUnit.SECONDS);
+                catalogRegistry == null ? 0 : METADATA_SYNC_INTERVAL_SECONDS,
+                METADATA_SYNC_INTERVAL_SECONDS, TimeUnit.SECONDS);
         LOG.info("event=metadata_sync_started intervalSeconds={}", METADATA_SYNC_INTERVAL_SECONDS);
     }
 
@@ -101,6 +102,10 @@ final class CatalogMaintenance implements AutoCloseable {
     }
 
     private void runMetadataSync() {
+        if (catalogRegistry == null) {
+            discoverQualitySchedules();
+            return;
+        }
         try {
             CatalogRegistry.DivergenceReport report =
                     catalogRegistry.reconcileFromStore();
@@ -112,14 +117,7 @@ final class CatalogMaintenance implements AutoCloseable {
             LOG.warn("event=periodic_catalog_reconcile_failed error={}", e.getMessage(), e);
         }
 
-        var discovery = qualityDiscovery;
-        if (discovery != null) {
-            try {
-                discovery.run();
-            } catch (RuntimeException failure) {
-                LOG.warn("event=quality_schedule_discovery_failed", failure);
-            }
-        }
+        discoverQualitySchedules();
 
         if (metadataSyncService != null) {
             try {
@@ -133,6 +131,17 @@ final class CatalogMaintenance implements AutoCloseable {
                 observeTableVersions();
             } catch (RuntimeException failure) {
                 LOG.warn("event=table_version_observation_failed", failure);
+            }
+        }
+    }
+
+    private void discoverQualitySchedules() {
+        var discovery = qualityDiscovery;
+        if (discovery != null) {
+            try {
+                discovery.run();
+            } catch (RuntimeException failure) {
+                LOG.warn("event=quality_schedule_discovery_failed", failure);
             }
         }
     }

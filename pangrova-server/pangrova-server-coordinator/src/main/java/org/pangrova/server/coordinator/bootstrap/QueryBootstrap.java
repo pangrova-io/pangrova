@@ -7,6 +7,11 @@ import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.coordinator.indexing.ddl.OfficialIndexPublicationExecutor;
 import org.pangrova.protocol.task.admission.GeneratedInputWitnessTaskRole;
 import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm;
+import java.time.Duration;
+import java.util.Optional;
+import java.util.function.Supplier;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource;
 import org.pangrova.query.lifecycle.QueryDispatchOutcome;
@@ -776,6 +781,24 @@ final class QueryBootstrap {
         LOG.info("event=query_bootstrap_complete speculation={} embedding={}",
                 config.speculationEnabled(),
                 config.embeddingEnabled());
+    }
+
+    void installMetaQualitySchedules(CoordinatorMetaRuntime runtime, Supplier<Optional<ScheduledQualityTerm>> term) {
+        if (metadataDataSource != null || metadataBootstrap != null || qualityReads == null || qualityResults == null
+                || moduleBootstrap == null || queryManager == null || !config.role().isMaintenance()) {
+            throw new IllegalStateException("Scheduled Meta queries require an initialized dedicated query host");
+        }
+        var provider = runtime.qualityResultProvider().orElseThrow(
+                () -> new IllegalStateException("Scheduled Meta queries require QualityResultProvider"));
+        var cap = Duration.ofSeconds(2);
+        var deadline = MetaCallDeadline.absoluteAfter(cap);
+        var workflow = MetaCallDeadline.start(deadline, cap);
+        runtime.requireConfirmedReady(workflow);
+        provider.requireProviderActor(provider.currentProviderActor(deadline, workflow), workflow);
+        var history = new MetaScheduledQualityHistory(runtime, metaQueryJournal.publisher(),
+                sourceObjects.orElseThrow(() -> new IllegalStateException("Missing quality storage")));
+        moduleBootstrap.installMetaQualitySchedules(runtime, term, queryManager, qualityResults,
+                Duration.ofSeconds(config.queryTimeoutSeconds()), history);
     }
 
     private void initializeQueryAuthorities(QueryRuntimeFactory runtimeFactory,

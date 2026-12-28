@@ -112,6 +112,12 @@ final class MetaQueryReceiptFrame {
         });
     }
 
+    static void requireUnticketed(byte[] content, byte[] event) throws IOException {
+        var in = open(content, event, INITIAL);
+        if (flag(in)) throw new IOException("Unexpected ticket on internal query");
+        requireEnd(in);
+    }
+
     static boolean matches(byte[] content, byte[] event, String ticket) throws IOException {
         var in = open(content, event, INITIAL);
         byte[] digest = flag(in) ? new byte[32] : null;

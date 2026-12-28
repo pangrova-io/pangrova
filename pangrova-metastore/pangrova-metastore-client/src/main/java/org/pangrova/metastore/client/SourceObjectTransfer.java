@@ -162,6 +162,10 @@ public abstract sealed class SourceObjectTransfer<I extends SourceObjectTransfer
         boolean provider = action instanceof Start || action instanceof Ack || action instanceof Verify;
         String expected = provider ? intent.provider().certificate()
                 : intent.owner().coordinatorCertificate();
+        if (action instanceof Reserve && intent instanceof QualityResultAuthorityClient.Intent result
+                && result.scheduledIssuer().isPresent()) {
+            expected = result.scheduledIssuer().orElseThrow().certificateSha256();
+        }
         if (!localCertificate.equals(expected)) throw Status.PERMISSION_DENIED.asRuntimeException();
     }
 

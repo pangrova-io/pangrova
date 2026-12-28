@@ -14,6 +14,7 @@ import org.pangrova.metastore.client.SourceIssuerIntentCodec.Owner;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Property;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.PropertyName;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.ScheduledQuality;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec.ScheduledRun;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Session;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.SetProperty;
 
@@ -114,6 +115,41 @@ final class SourceIssuerIntentCodecTest {
                 STATEMENT, EXPIRED)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> SourceIssuerIntentCodec.subjectCommitment(ISSUER, selected, ADMITTED,
                 EXPIRED, STATEMENT)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void scheduledRunBindsOneRuleWithoutMintingAnotherOccurrenceOnTakeover() {
+        var actor = new Issuer(new Owner("tenant", "writer"), "13".repeat(32), 1);
+        var at = Instant.ofEpochSecond(9);
+        var term = new ScheduledQuality(13, 7, 9);
+        var run = new ScheduledRun(term, 5, 6, 8, at);
+        var id = SourceIssuerIntentCodec.scheduledRunId("tenant", 5, at);
+        assertThat(id).isEqualTo("14701296-999c-8c1d-b257-a0e56e36c054");
+        assertThat(SourceIssuerIntentCodec.scheduledRunKey("tenant", 5, at))
+                .isEqualTo("14701296999cac1d3257a0e56e36c054782cc8a8d6e65159f57fc24de8ebd6d0");
+        var raw = "02".repeat(32);
+        var query = new FreezeQuery(actor, id, run, raw, List.of());
+        assertThat(SourceIssuerIntentCodec.scopedRequestCommitment(query))
+                .isEqualTo("f8b5e1c79c52f65b69a067c26b05e1dd93eac395042910009c0fac3184a56c23");
+        assertThat(SourceIssuerIntentCodec.admissionCommitment(query,
+                Instant.ofEpochSecond(10), Instant.ofEpochSecond(100)))
+                .isEqualTo("3315f45d8ef6e126795d15e63ea8e3dc4acf421bed4e6785463752926b5a2524");
+        var changed = new ScheduledRun(new ScheduledQuality(14, 7, 9), 5, 6, 8, at);
+        var replacement = new FreezeQuery(actor, id, changed, raw, List.of());
+        var first = SourceIssuerIntentCodec.freeze(query, DEADLINE);
+        var next = SourceIssuerIntentCodec.freeze(replacement, DEADLINE);
+        assertThat(next.operationId()).isEqualTo(first.operationId());
+        assertThat(next.intentSha256()).isNotEqualTo(first.intentSha256());
+        assertThatThrownBy(() -> new ScheduledRun(term, 5, 6, 8, at.plusNanos(1)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new ScheduledRun(term, 7, 6, 8, at))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new FreezeQuery(actor, "other", run, raw, List.of()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new FreezeQuery(actor, id, run, raw, PROPERTIES))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> SourceIssuerIntentCodec.admissionCommitment(query, at.minusSeconds(1), at))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

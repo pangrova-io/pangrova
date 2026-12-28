@@ -1757,6 +1757,138 @@ async fn imported_admission_without_freeze_receipt_cannot_reserve_journal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_open_charges_three_new_records_or_rejects_without_a_partial_write() {
+    use meta_protocol::source::{
+        budget::{source_domain_budget_key, SourceDomainBudget},
+        publication::SourceAuthorityRejection,
+    };
+    for limit in [64, 65] {
+        let fixture = Fixture::new();
+        let (db, sm, mut execution) = fixture
+            .qualified(SourceFixture::SessionDomainLimit(limit))
+            .await;
+        let g = generation(&db);
+        let (scope, activation) = source_route(&db);
+        let cert = [61; 32];
+        let issuer = enroll_fixture_role(
+            &sm,
+            &mut execution,
+            &scope,
+            RootActorRole::AuthenticationIssuer,
+            cert,
+            "session-capacity-issuer",
+        )
+        .await;
+        let owner = SqlOwner {
+            tenant: "tenant-a".into(),
+            principal: "alice".into(),
+        };
+        let session = [31; 16];
+        let key = [32; 32];
+        let op = sql::open_receipt_operation_id(&owner, key).unwrap();
+        let command = |e: &QualifiedExecutionFixture, candidate: [u8; 16]| {
+            source_command(
+                &db,
+                e,
+                &scope,
+                activation,
+                cert,
+                SourceIntent::SqlSession(session_open(&owner, cert, issuer, candidate, key, 1000)),
+                op.clone(),
+                4,
+                20,
+                Some(empty_evidence(&db, SECURITY_SOURCE_PUBLICATION_SCOPE)),
+            )
+        };
+        let domain_key = source_domain_budget_key(g).unwrap();
+        let domain = || {
+            SourceDomainBudget::decode(&value(&db, Family::State, &domain_key))
+                .unwrap()
+                .1
+        };
+        let tracked = [
+            (Family::State, state::clock_key(g, &scope.scope_id).unwrap()),
+            (Family::State, domain_key.clone()),
+            (
+                Family::State,
+                state::receipt_budget_key(g, &scope.scope_id).unwrap(),
+            ),
+            (Family::State, sql::sql_head_key(g, session).unwrap()),
+            (Family::State, sql::sql_revision_key(g, session, 0).unwrap()),
+            (
+                Family::State,
+                sql::sql_open_index_key(g, &owner, &key).unwrap(),
+            ),
+            (
+                Family::State,
+                sql::sql_tenant_roster_key(g, &owner.tenant).unwrap(),
+            ),
+            (
+                Family::Auxiliary,
+                state::receipt_key(g, &scope.scope_id, &op).unwrap(),
+            ),
+        ];
+        let rows = || {
+            let view = db.read_view().unwrap();
+            tracked
+                .iter()
+                .map(|(family, key)| view.read(*family, key).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let before = rows();
+        assert_eq!((domain().used_records, domain().max_records), (62, limit));
+        assert!(budget(&db).used_count < budget(&db).max_count);
+        let attempt = command(&execution, session);
+        let reply = apply_cmd(&sm, &mut execution, attempt).await;
+        if limit == 64 {
+            assert!(
+                matches!(
+                    reply,
+                    TypedResponse::SourceAuthorityRejected {
+                        reason: SourceAuthorityRejection::Capacity,
+                        ..
+                    }
+                ),
+                "{reply:?}"
+            );
+            assert_eq!(rows(), before);
+        } else {
+            assert!(
+                matches!(reply,TypedResponse::SourceAuthority(ref original)
+                if matches!(original.outcome,SourceOutcome::SqlSession{session_id,revision:0,..} if session_id==session)),
+                "{reply:?}"
+            );
+            assert_eq!(domain().used_records, 65);
+            assert!(rows().iter().all(Option::is_some));
+        }
+        let committed = rows();
+        let replay = command(&execution, [33; 16]);
+        let again = apply_cmd(&sm, &mut execution, replay).await;
+        if limit == 64 {
+            assert!(
+                matches!(
+                    again,
+                    TypedResponse::SourceAuthorityRejected {
+                        reason: SourceAuthorityRejection::Capacity,
+                        ..
+                    }
+                ),
+                "{again:?}"
+            );
+        } else {
+            assert_eq!(again, reply);
+        }
+        assert_eq!(rows(), committed);
+        assert!(db
+            .read_view()
+            .unwrap()
+            .read(Family::State, &sql::sql_head_key(g, [33; 16]).unwrap())
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_receipt_limit_rejects_atomically_and_allows_next_entry() {
     use meta_protocol::source::{
         budget::source_domain_budget_key, publication::SourceAuthorityRejection,

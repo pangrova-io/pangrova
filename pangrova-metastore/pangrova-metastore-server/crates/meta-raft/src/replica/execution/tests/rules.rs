@@ -3,6 +3,21 @@
 mod input;
 mod result;
 mod schedule;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Case {
+    Named,
+    Manual,
+    Scheduled,
+}
+
+#[tokio::test]
+async fn quality_scheduled_occurrence_rechecks_original_holder_and_never_reuses_a_session() {
+    Box::pin(run_original_query_journal(JournalScenario::Rules(
+        Case::Scheduled,
+    )))
+    .await;
+}
 pub(super) const RESULT_CERT: [u8; 32] = [75; 32];
 use super::{ddl::*, *};
 use meta_protocol::{
@@ -97,12 +112,18 @@ pub(super) fn configure(
 
 #[tokio::test]
 async fn quality_requires_the_live_table_and_retains_the_definition_owner_after_drop() {
-    Box::pin(run_original_query_journal(JournalScenario::Rules(false))).await;
+    Box::pin(run_original_query_journal(JournalScenario::Rules(
+        Case::Manual,
+    )))
+    .await;
 }
 
 #[tokio::test]
 async fn quality_rejects_grants_on_a_name_without_a_stable_uuid() {
-    Box::pin(run_original_query_journal(JournalScenario::Rules(true))).await;
+    Box::pin(run_original_query_journal(JournalScenario::Rules(
+        Case::Named,
+    )))
+    .await;
 }
 
 fn command(
@@ -180,9 +201,10 @@ pub(super) async fn exercise(
     journal_actor: JournalProviderActor,
     member: MembershipLimits,
     limits: ApplyLimits,
-    named: bool,
+    case: Case,
     result_provider: Option<u64>,
 ) {
+    let named = matches!(case, Case::Named);
     let (_, AclCell::AuthorizationRevision(authorization_revision)) = AclCell::decode(&value(
         db,
         Family::State,
@@ -311,22 +333,6 @@ pub(super) async fn exercise(
         }
     )
     .is_none());
-    let check = Box::pin(result::exercise(
-        sm,
-        f,
-        &Foreground {
-            db,
-            route,
-            issuer: &issuer,
-            journal_actor: journal_actor.clone(),
-        },
-        &scope,
-        &[rule_id],
-        result_provider.unwrap(),
-        &input,
-        Some(selection.unwrap()),
-    ))
-    .await;
     let discovery = schedule::Discovery {
         db,
         route,
@@ -336,13 +342,61 @@ pub(super) async fn exercise(
     let page = Box::pin(discovery.acquire(sm, f, &scope, &rows.rows[0])).await;
     snapshot(sm, f).await;
     assert_eq!(observed(f, &scope).unwrap(), rows);
-    let page = Box::pin(discovery.takeover(sm, f, page)).await;
     let session = Foreground {
         db,
         route,
         issuer: &issuer,
         journal_actor,
     };
+    if matches!(case, Case::Scheduled) {
+        let run = meta_protocol::source::query::ScheduledRun {
+            epoch: page.epoch,
+            holder_generation: page.holder.generation,
+            holder_token: page.holder.token,
+            rule_id,
+            rule_revision: rule_id,
+            authorization_revision,
+            scheduled_epoch_second: time(&f.root, 5).epoch_second,
+        };
+        Box::pin(result::refuse_altered(sm, f, &session, run, None)).await;
+        let scheduled = Box::pin(result::exercise(
+            sm,
+            f,
+            &session,
+            &scope,
+            &[rule_id],
+            result_provider.unwrap(),
+            &input,
+            selection,
+            Some(run),
+        ))
+        .await;
+        let page = Box::pin(discovery.takeover(sm, f, page)).await;
+        snapshot(sm, f).await;
+        Box::pin(scheduled.after_takeover(&input, sm, f)).await;
+        Box::pin(result::refuse_altered(
+            sm,
+            f,
+            &session,
+            run,
+            Some(page.epoch),
+        ))
+        .await;
+        return;
+    }
+    let page = Box::pin(discovery.takeover(sm, f, page)).await;
+    let check = Box::pin(result::exercise(
+        sm,
+        f,
+        &session,
+        &scope,
+        &[rule_id],
+        result_provider.unwrap(),
+        &input,
+        Some(selection.unwrap()),
+        None,
+    ))
+    .await;
     let batch = Box::pin(result::batch(
         sm,
         f,

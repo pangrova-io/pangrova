@@ -35,6 +35,7 @@ import org.pangrova.protocol.meta.v1.SourceSqlSessionOutcome;
 import org.pangrova.protocol.meta.v1.SourceSqlSessionRejected;
 import org.pangrova.protocol.meta.v1.SourceSqlSessionRejection;
 import org.pangrova.query.api.enums.SqlSessionFailureReason;
+import org.pangrova.query.api.exception.QueryRejectedException;
 import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.api.session.SqlSessionAdmission;
@@ -162,6 +163,71 @@ final class MetaSqlSessionStoreTest {
     }
 
     @Test
+    void onlyActiveRosterSaturationIsQuotaAndAnOriginalReceiptWinsAtEitherLimit() throws Exception {
+        try (var fixture = new Fixture()) {
+            String opId = UUID.randomUUID().toString();
+            var ddlOwner = new SourceCatalogIntentCodec.DdlOwner(
+                    new ExecutionAnchor(opId, "coord-1", "inc-1", 7L,
+                            Instant.now().minusSeconds(1), Instant.now().plusSeconds(60)),
+                    "33".repeat(32), 1L);
+            var store = new MetaSqlSessionStore(
+                    SelectedMetaScope.bind(fixture.client, ROUTE).sourceIssuerAuthority(),
+                    id -> opId.equals(id) ? Optional.of(ddlOwner) : Optional.empty());
+            var key = new SqlSessionState.Open(Sha256Digests.sha256Hex("capacity"), Map.of(), 60_000L);
+            fixture.service.actorAdmissionFull = true;
+            assertThrows(QueryRejectedException.class, () -> store.openOrReplay(OWNER, key));
+            fixture.service.actorAdmissionFull = false;
+            fixture.service.rejection = SourceAuthorityUnavailable.Reason.SQL_SESSION_ACTIVE_QUOTA;
+            var quota = assertThrows(SqlSessionException.class, () -> store.openOrReplay(OWNER, key));
+            assertEquals(SqlSessionFailureReason.ACTIVE_QUOTA, quota.reason());
+            var mapper = new org.pangrova.server.coordinator.http.endpoint.CoordinatorExceptionMapper();
+            try (var response = mapper.toResponse(quota)) {
+                assertEquals(429, response.getStatus());
+            }
+            fixture.service.rejection = SourceAuthorityUnavailable.Reason.CAPACITY;
+            var full = assertThrows(QueryRejectedException.class, () -> store.openOrReplay(OWNER, key));
+            try (var response = mapper.toResponse(full)) {
+                assertEquals(503, response.getStatus());
+            }
+            assertTrue(fixture.service.sessions.isEmpty());
+            assertTrue(fixture.service.openReceipts.isEmpty());
+
+            fixture.service.rejection = null;
+            var opened = store.openOrReplay(OWNER, key);
+            fixture.service.rejection = SourceAuthorityUnavailable.Reason.SQL_SESSION_ACTIVE_QUOTA;
+            assertEquals(opened, store.openOrReplay(OWNER, key));
+            fixture.service.rejection = SourceAuthorityUnavailable.Reason.CAPACITY;
+            assertEquals(opened, store.openOrReplay(OWNER, key));
+            assertEquals(1, fixture.service.sessions.size());
+            assertEquals(1, fixture.service.openReceipts.size());
+
+            var mutation = new SqlSessionState.Mutation(opId, opened.selection(), "schema", "analytics");
+            assertThrows(QueryRejectedException.class, () -> store.set(OWNER, mutation));
+            assertThrows(QueryRejectedException.class, () -> store.close(OWNER, opened.selection().sessionId()));
+            assertTrue(fixture.service.assignmentReceipts.isEmpty());
+            assertEquals(opened, store.activeHead(OWNER, opened.selection().sessionId()));
+            fixture.service.rejection = null;
+            var committed = store.set(OWNER, mutation);
+            fixture.service.rejection = SourceAuthorityUnavailable.Reason.CAPACITY;
+            assertEquals(committed, store.set(OWNER, mutation));
+            assertEquals(1, fixture.service.assignmentReceipts.size());
+
+            UUID sessionId = opened.selection().sessionId();
+            fixture.service.rejection = SourceAuthorityUnavailable.Reason.SQL_SESSION_ACTIVE_QUOTA;
+            var invalid = assertThrows(SqlSessionException.class, () -> store.close(OWNER, sessionId));
+            assertEquals(SqlSessionFailureReason.UNAVAILABLE, invalid.reason());
+            fixture.service.rejection = SourceAuthorityUnavailable.Reason.CONFLICT;
+            fixture.service.readCapacity = true;
+            assertThrows(QueryRejectedException.class, () -> store.activeHead(OWNER, sessionId));
+            assertThrows(QueryRejectedException.class, () -> store.mutationReceipt(OWNER,
+                    new SqlSessionState.ReceiptKey(sessionId, opId)));
+            assertThrows(QueryRejectedException.class, () -> store.close(OWNER, sessionId));
+            fixture.service.readCapacity = false;
+            assertEquals(committed, store.activeHead(OWNER, sessionId));
+        }
+    }
+
+    @Test
     void authorizedQuerySessionSetUsesExactAdmittedRevisionAndExecutionOwner() throws Exception {
         try (var fixture = new Fixture()) {
             String queryId = UUID.randomUUID().toString();
@@ -270,6 +336,9 @@ final class MetaSqlSessionStoreTest {
         private final Map<String, SessionRecord> openReceipts = new ConcurrentHashMap<>();
         private final Map<String, Assignment> assignmentReceipts = new ConcurrentHashMap<>();
         volatile boolean forceExpiredReceipt;
+        volatile boolean readCapacity;
+        volatile boolean actorAdmissionFull;
+        volatile SourceAuthorityUnavailable.Reason rejection;
 
         InProcessSourceService(String clientLeafHex) {
             this.clientLeafBytes = HexFormat.of().parseHex(clientLeafHex);
@@ -278,6 +347,10 @@ final class MetaSqlSessionStoreTest {
         @Override
         public void readCurrentSourceActor(ReadCurrentSourceActorRequest req,
                 StreamObserver<ReadCurrentSourceActorResponse> out) {
+            if (actorAdmissionFull) {
+                out.onError(io.grpc.Status.RESOURCE_EXHAUSTED.asRuntimeException());
+                return;
+            }
             Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
             long idx = logIndex.get();
             ReadRoute rootRoute = req.getRoute().toBuilder()
@@ -313,6 +386,13 @@ final class MetaSqlSessionStoreTest {
             skipFrame(buf); // principal
             buf.position(buf.position() + 32 + 8); // issuer cert + rev
             int actionTag = buf.get() & 0xFF;
+            var reason = rejection;
+            if (reason != null) {
+                out.onNext(SourceAuthorityMutationResponse.newBuilder().setUnavailable(
+                        SourceAuthorityUnavailable.newBuilder().setReason(reason)).build());
+                out.onCompleted();
+                return;
+            }
             long rev = logIndex.incrementAndGet();
             Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
 
@@ -384,6 +464,13 @@ final class MetaSqlSessionStoreTest {
         @Override
         public void readSourceSqlSession(ReadSourceSqlSessionRequest req,
                 StreamObserver<ReadSourceSqlSessionResponse> out) {
+            if (readCapacity) {
+                out.onNext(ReadSourceSqlSessionResponse.newBuilder()
+                        .setUnavailable(SourceAuthorityUnavailable.newBuilder()
+                                .setReason(SourceAuthorityUnavailable.Reason.CAPACITY)).build());
+                out.onCompleted();
+                return;
+            }
             Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
             long idx = logIndex.get();
             switch (req.getPurposeCase()) {

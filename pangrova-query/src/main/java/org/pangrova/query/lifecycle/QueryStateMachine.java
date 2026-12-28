@@ -346,9 +346,19 @@ public class QueryStateMachine {
     public interface TerminalPublisher extends java.util.function.Consumer<QueryStateEvent> {
         default void requireBranchCapacity(BranchSelection selection) {}
 
+        default java.util.Optional<QueryJournalLifecyclePort.ScheduledQualityRead> scheduledQualityRead() {
+            return java.util.Optional.empty();
+        }
+
         default String acceptanceSha256() {
             throw new IllegalStateException("Journal has no original admission commitment");
         }
+    }
+
+    /** Only the original authority-bound publisher can identify a scheduled parent. */
+    public java.util.Optional<QueryJournalLifecyclePort.ScheduledQualityRead> scheduledQualityRead() {
+        var writer = journalPublisher;
+        return writer == null ? java.util.Optional.empty() : writer.terminal().scheduledQualityRead();
     }
 
     private record JournalPublisher(ExecutionAnchor grant, java.util.function.Predicate<ExecutionAnchor> reserve,

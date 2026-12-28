@@ -491,6 +491,11 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                 .map(writer -> sourceRoute.on(writer).semanticDefinitionAuthority());
     }
 
+    synchronized QualityResultAuthorityClient qualityResultIssuer() {
+        if (closed || retired) throw new IllegalStateException("Coordinator Meta runtime is closed");
+        return sourceRoute.on(issuerClient).qualityResultAuthority();
+    }
+
     synchronized QualityResultAuthorityClient qualityResultAuthority() {
         requireLive();
         return sourceRoute.on(client).qualityResultAuthority();

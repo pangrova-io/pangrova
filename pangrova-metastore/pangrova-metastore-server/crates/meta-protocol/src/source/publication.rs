@@ -2631,6 +2631,7 @@ pub enum SourceAuthorityRejection {
     Unsupported = 5,
     ClockRegression = 6,
     StalePublicationEpoch = 7,
+    SqlSessionActiveQuota = 8,
 }
 impl SourceAuthorityRejection {
     pub fn read_tag(tag: u8) -> Result<Self, CodecError> {
@@ -2642,6 +2643,7 @@ impl SourceAuthorityRejection {
             5 => Ok(Self::Unsupported),
             6 => Ok(Self::ClockRegression),
             7 => Ok(Self::StalePublicationEpoch),
+            8 => Ok(Self::SqlSessionActiveQuota),
             _ => Err(CodecError::Kind),
         }
     }

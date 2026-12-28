@@ -30,6 +30,10 @@ import static org.pangrova.metastore.client.SourceCatalogIntentCodec.utf8;
  */
 @Internal
 public final class SourceIssuerIntentCodec {
+    private static final long LAST_UTC_SECOND = 253_402_300_799L;
+    private static final long UUID_VERSION_MASK = 0xf000L;
+    private static final long UUID_VERSION_8 = 0x8000L;
+    private static final long UUID_VARIANT_PAYLOAD = 0x3fff_ffff_ffff_ffffL;
     private static final int MAX_ID_BYTES = 128;
     private static final int MAX_TEXT_BYTES = 2048;
     private static final long MAX_REVISION = 4096;
@@ -107,7 +111,7 @@ public final class SourceIssuerIntentCodec {
     }
 
     /** The origin describes one authenticated request. It does not grant authority to issue it. */
-    public sealed interface QueryOrigin permits Session, Ordinary, ScheduledQuality {}
+    public sealed interface QueryOrigin permits Session, Ordinary, ScheduledQuality, ScheduledRun {}
 
     public record Session(UUID session, long revision) implements QueryOrigin {
         public Session {
@@ -126,6 +130,39 @@ public final class SourceIssuerIntentCodec {
         }
     }
 
+    /** One UTC occurrence under an exact maintenance registration, rule revision and ACL cut. */
+    public record ScheduledRun(ScheduledQuality term, long ruleId, long ruleRevision,
+            long authorizationRevision, Instant scheduledAt) implements QueryOrigin {
+        public ScheduledRun {
+            Objects.requireNonNull(term);
+            if (ruleId <= 0 || ruleRevision < ruleId || authorizationRevision <= 0) throw invalid();
+            requireOccurrence(scheduledAt);
+        }
+    }
+
+    private static void requireOccurrence(Instant at) {
+        if (at == null || at.getNano() != 0 || at.getEpochSecond() <= 0 || at.getEpochSecond() > LAST_UTC_SECOND) {
+            throw invalid();
+        }
+    }
+
+    /** The timer identity survives loss of the original process and any change of term. */
+    public static String scheduledRunKey(String tenant, long ruleId, Instant scheduledAt) {
+        requireOccurrence(scheduledAt);
+        QualityRuleIntentCodec.identifier(tenant, 256);
+        if (ruleId <= 0) throw invalid();
+        return Sha256Digests.sha256Hex("pangrova-quality-run-v1\0" + tenant + "\0" + ruleId + "\0"
+                + scheduledAt.getEpochSecond());
+    }
+
+    /** UUIDv8 projected from the same occurrence digest as the immutable journal key. */
+    public static String scheduledRunId(String tenant, long ruleId, Instant scheduledAt) {
+        var bytes = java.nio.ByteBuffer.wrap(digestBytes(scheduledRunKey(tenant, ruleId, scheduledAt)));
+        long high = bytes.getLong() & ~UUID_VERSION_MASK | UUID_VERSION_8;
+        long low = bytes.getLong() & UUID_VARIANT_PAYLOAD | Long.MIN_VALUE;
+        return new UUID(high, low).toString();
+    }
+
     public record FreezeQuery(Issuer issuer, String query, QueryOrigin origin,
             String rawRequestSha256, List<Property> effectiveProperties) {
         public FreezeQuery {
@@ -133,6 +170,10 @@ public final class SourceIssuerIntentCodec {
             digestBytes(rawRequestSha256);
             effectiveProperties = List.copyOf(effectiveProperties);
             requireProperties(origin, effectiveProperties);
+            if (origin instanceof ScheduledRun run
+                    && !scheduledRunId(issuer.owner().tenant(), run.ruleId(), run.scheduledAt()).equals(query)) {
+                throw invalid();
+            }
         }
     }
 
@@ -147,6 +188,15 @@ public final class SourceIssuerIntentCodec {
             out.writeLong(selected.revision());
         } else if (origin instanceof Ordinary) {
             out.writeByte(2);
+        } else if (origin instanceof ScheduledRun run) {
+            out.writeByte(4);
+            out.writeLong(run.term().epoch());
+            out.writeLong(run.term().holderGeneration());
+            out.writeLong(run.term().holderToken());
+            out.writeLong(run.ruleId());
+            out.writeLong(run.ruleRevision());
+            out.writeLong(run.authorizationRevision());
+            out.writeLong(run.scheduledAt().getEpochSecond());
         } else if (origin instanceof ScheduledQuality read) {
             out.writeByte(3);
             out.writeLong(read.epoch());
@@ -296,6 +346,10 @@ public final class SourceIssuerIntentCodec {
             String rawRequestSha256, List<Property> effectiveProperties, Instant admittedAt, Instant expiresAt) {
         requireProperties(origin, effectiveProperties);
         if (!admittedAt.isBefore(expiresAt)) throw invalid();
+        if (origin instanceof ScheduledRun run && (run.scheduledAt().isAfter(admittedAt)
+                || !scheduledRunId(owner.tenant(), run.ruleId(), run.scheduledAt()).equals(query))) {
+            throw invalid();
+        }
         String scoped = scopedRequestCommitment(owner, origin, rawRequestSha256);
         return hex(hash(ADMISSION_DOMAIN, encode(out -> {
             writeOwner(out, owner);
@@ -321,6 +375,12 @@ public final class SourceIssuerIntentCodec {
         if (origin instanceof Session selected) {
             prefix = "pangrova-sql-session-v1\0" + owner.tenant() + "\0"
                     + selected.session() + "\0" + selected.revision() + "\0";
+        } else if (origin instanceof ScheduledRun run) {
+            var term = run.term();
+            prefix = "pangrova-scheduled-run-v1\0" + owner.tenant() + "\0" + owner.principal() + "\0"
+                    + term.epoch() + "\0" + term.holderGeneration() + "\0" + term.holderToken() + "\0"
+                    + run.ruleId() + "\0" + run.ruleRevision() + "\0" + run.authorizationRevision() + "\0"
+                    + run.scheduledAt().getEpochSecond() + "\0";
         } else if (origin instanceof ScheduledQuality read) {
             prefix = "pangrova-scheduled-quality-v1\0" + owner.tenant() + "\0" + owner.principal() + "\0"
                     + read.epoch() + "\0" + read.holderGeneration() + "\0" + read.holderToken() + "\0";

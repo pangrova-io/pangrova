@@ -31,7 +31,8 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
     private static final String SHOW = "SHOW DATA QUALITY RULES ON lake.sales.orders";
     private static final String DROP = "DROP DATA QUALITY RULE positive ON lake.sales.orders";
 
-    static void verify(SignedOidcIssuer issuer, int port, Path directory, boolean restart, boolean remote) throws Exception {
+    static void verify(SignedOidcIssuer issuer, int port, Path directory, boolean restart, boolean remote,
+            CoordinatorBootstrap scheduled) throws Exception {
         var sql = new LiveQualityRuleSql(HttpClient.newHttpClient(), "http://127.0.0.1:" + port + "/v1/",
                 issuer.token("pangrova", true, "lake-owner"), issuer.token("pangrova", true, "lake-owne"), directory);
         var state = directory.resolve("quality-owner-binding");
@@ -46,14 +47,15 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
         var session = JsonMapperFactory.shared().readValue(execute(sql.client,
                 bearer(post(uri, "quality-session"), sql.member), 200), SqlSessionRevisionResponse.class);
         if (remote) assertEquals("5", sql.executeRule("count", "SELECT COUNT(*) FROM lake.sales.orders", session));
-        var rule = sql.executeRule("create", CREATE, session);
+        var rule = sql.executeRule("create", scheduled == null ? CREATE : CREATE + " SCHEDULE '* * * * *'", session);
+        if (scheduled != null) verifyScheduled(scheduled, directory, rule);
         sql.executeRule("duplicate", CREATE, session);
         assertEquals(rule, sql.executeRule("show", SHOW, null));
         assertEquals(rule, sql.executeRule("drop", DROP, session));
         var replacement = sql.executeRule("replace", CREATE, session);
         assertEquals(rule.split("/")[0], replacement.split("/")[0]);
         assertTrue(Long.parseLong(replacement.split("/")[1]) > Long.parseLong(rule.split("/")[1]));
-        if (remote) {
+        if (remote && scheduled == null) {
             var second = sql.executeRule("second", CREATE.replace("positive", "above_two").replace("> 0", "> 2"),
                     session);
             assertEquals(replacement.split("/")[0], second.split("/")[0]);
@@ -65,6 +67,29 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
         Files.writeString(state, replacement);
         execute(sql.client, bearer(HttpRequest.newBuilder(URI.create(uri + "/" + session.sessionId()))
                 .DELETE(), sql.member), 204);
+    }
+
+    private static void verifyScheduled(CoordinatorBootstrap host, Path directory, String rule) throws Exception {
+        var manager = host.getQueryManager();
+        long id = Long.parseLong(rule.split("/")[1]);
+        var first = java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MINUTES);
+        var candidates = java.util.stream.LongStream.rangeClosed(0, 3).mapToObj(minute ->
+                org.pangrova.metastore.client.SourceIssuerIntentCodec.scheduledRunId(
+                        "tenant-a", id, first.plusSeconds(60 * minute))).toList();
+        var execution = await().pollInterval(Duration.ofMillis(250)).atMost(Duration.ofSeconds(155))
+                .until(() -> candidates.stream().filter(q -> manager.getStateMachine(q) != null)
+                        .findFirst().orElse(null), java.util.Objects::nonNull);
+        var state = manager.getStateMachine(execution);
+        await().atMost(Duration.ofSeconds(30)).until(() -> state.status().drained());
+        assertEquals("FINISHED", state.status().state().name(), () -> state.status().toString());
+        var run = (MetaScheduledQualityRun) state.scheduledQualityRead().orElseThrow();
+        var original = run.acceptance().orElseThrow().initial();
+        var anchorLimit = original.owner().anchor().expiresAt().minusNanos(1_000)
+                .truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        assertEquals(java.util.Collections.min(java.util.List.of(run.executionDeadline(), anchorLimit)),
+                original.admissionExpiry(), "Scheduled execution must preserve its original query and anchor limits");
+        Files.writeString(directory.resolve("quality-measurement"), execution + "/" + id + "/" + rule.split("/")[0]);
+        System.out.println("PASS scheduled quality parent finished under the original elected occurrence");
     }
 
     private String executeRule(String key, String statement, SqlSessionRevisionResponse session) throws Exception {

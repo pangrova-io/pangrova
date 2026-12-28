@@ -323,15 +323,37 @@ pub fn read_accepted_task_authority(
     else {
         return Ok(None);
     };
-    let expires_at = owner_expiry(&owner, Some(&admission))
+    let mut expires_at = owner_expiry(&owner, Some(&admission))
         .min(task_anchor.anchor.expires_at)
         .min(dispatch.expiry)
         .min(worker.expires_at)
         .min(approval.expires_at)
         .min(floor);
+    if let QueryOrigin::ScheduledRun(run) = admission.origin {
+        let (Some(q), Some(input)) = (&approval.quality, &approval.iceberg) else {
+            return Ok(None);
+        };
+        if q.rule_id != run.rule_id
+            || q.rule_revision != run.rule_revision
+            || input.authorization_revision != run.authorization_revision
+        {
+            return Ok(None);
+        }
+        let Some(until) = selected.scheduled_run_until(
+            run,
+            &admission.owner,
+            Some(&accepted.original_owner),
+            now,
+        )?
+        else {
+            return Ok(None);
+        };
+        expires_at = expires_at.min(until);
+    } else if !foreground_origin(admission.origin, approval.iceberg.is_some()) {
+        return Ok(None);
+    }
     if selected.exhausted
         || expires_at <= now
-        || !foreground_origin(admission.origin, approval.iceberg.is_some())
         || record.require_original_admission(&admission).is_err()
     {
         return Ok(None);
@@ -365,7 +387,7 @@ fn foreground_origin(origin: QueryOrigin, managed: bool) -> bool {
     match origin {
         QueryOrigin::Ordinary => true,
         QueryOrigin::Session { .. } => managed,
-        QueryOrigin::ScheduledQuality { .. } => false,
+        QueryOrigin::ScheduledQuality { .. } | QueryOrigin::ScheduledRun(_) => false,
     }
 }
 

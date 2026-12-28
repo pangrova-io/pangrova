@@ -98,6 +98,12 @@ final class QualityResultIntentCodec {
             out.writeByte(phase.tag());
             QualityRuleIntentCodec.writeScope(out, intent.owner(), intent.acceptanceSha256(), intent.scope());
             selection(out, intent.ruleRevision(), intent.ruleIds());
+            out.writeBoolean(intent.scheduledIssuer().isPresent());
+            if (intent.scheduledIssuer().isPresent()) {
+                var issuer = intent.scheduledIssuer().orElseThrow();
+                out.write(digestBytes(issuer.certificateSha256()));
+                out.writeLong(issuer.enrollmentRevision());
+            }
             var target = new ObjectTarget(intent.target(), intent.contentSha256());
             out.write(ImmutableRootRefCodec.encodeTarget(target, MAX_BYTES));
             out.write(digestBytes(intent.sourceSha256()));

@@ -491,7 +491,6 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
     static MetaDeploymentSettings.CoordinatorIdentity selectWriter(LiveQueryHostScenario.Deployment deployment) {
         var tls = deployment.coordinator();
         var root = deployment.root();
-        var provider = deployment.catalogProvider().orElseThrow();
         var settings = new java.util.HashMap<>(Map.ofEntries(
                 Map.entry("meta.client.host", tls.hostname()),
                 Map.entry("meta.client.tls-server-name", tls.tlsServerName()),
@@ -513,10 +512,11 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
                 Map.entry("meta.client.query-journal-provider.certificate-chain",
                         deployment.provider().certificateChain().toString()),
                 Map.entry("meta.client.query-journal-provider.private-key",
-                        deployment.provider().privateKey().toString()),
-                Map.entry("meta.client.catalog-config-provider.certificate-chain",
-                        provider.certificateChain().toString()),
-                Map.entry("meta.client.catalog-config-provider.private-key", provider.privateKey().toString())));
+                        deployment.provider().privateKey().toString())));
+        deployment.catalogProvider().ifPresent(provider -> {
+            settings.put("meta.client.catalog-config-provider.certificate-chain", provider.certificateChain().toString());
+            settings.put("meta.client.catalog-config-provider.private-key", provider.privateKey().toString());
+        });
         deployment.semanticProvider().ifPresent(definition -> {
             settings.put("meta.client.semantic-definition-provider.certificate-chain",
                     definition.certificateChain().toString());

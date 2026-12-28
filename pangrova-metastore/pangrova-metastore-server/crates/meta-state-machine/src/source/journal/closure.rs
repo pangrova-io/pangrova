@@ -4,10 +4,7 @@ use super::*;
 use crate::preimage::need;
 use meta_protocol::{
     execution::owner::ClosedScheduledQuality,
-    source::{
-        input::FrameTransferPhase,
-        query::{self, QueryOrigin},
-    },
+    source::{input::FrameTransferPhase, query},
     state::AnchorState,
 };
 
@@ -67,7 +64,7 @@ pub(crate) fn verified_scheduled(
     let (ar, admission) = OriginalQueryAdmission::decode(&av).map_err(err)?;
     prior(ar, before.index)?;
     record.require_original_admission(&admission).map_err(err)?;
-    let QueryOrigin::ScheduledQuality { epoch, .. } = admission.origin else {
+    let Some((epoch, _, _)) = admission.origin.maintenance_term() else {
         return Ok(None);
     };
     if epoch >= successor

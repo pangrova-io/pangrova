@@ -770,8 +770,26 @@ final class MetaSqlSessionEndToEndTlsTest {
             fixture.state.acceptanceOutage = SourceAuthorityUnavailable.Reason.PERMISSION_DENIED;
             assertSqlSessionFailure(ordinary::retained, SqlSessionFailureReason.UNAVAILABLE);
             fixture.state.acceptanceOutage = SourceAuthorityUnavailable.Reason.CAPACITY;
-            assertSqlSessionFailure(ordinary::retained, SqlSessionFailureReason.ACTIVE_QUOTA);
-            assertThat(fixture.state.acceptanceReads).hasValue(4);
+            assertJournalUnavailable(ordinary::retained);
+            assertJournalUnavailable(() -> lifecycle.findSessionAcceptance(selected, selected.query(), session, sql));
+            assertThat(fixture.state.acceptanceReads).hasValue(5);
+            fixture.state.acceptanceOutage = null;
+            fixture.state.admissionFull = true;
+            assertJournalUnavailable(ordinary::retained);
+            assertJournalUnavailable(() -> lifecycle.findSessionAcceptance(selected, selected.query(), session, sql));
+            assertThat(fixture.state.acceptanceReads).hasValue(7);
+
+            fixture.state.admissionFull = false;
+            fixture.state.freezeFull = true;
+            var state = fixture.admissionOwner(queryId);
+            state.bindSql(sql);
+            var anchor = fixture.registerAnchor(queryId);
+            state.bindJournalGrant(anchor);
+            var tenant = fixture.tenant(proof.identity());
+            assertJournalUnavailable(() -> ordinary.accept(state, anchor, QueryAcceptance.DEFAULT_RETENTION_MS,
+                    Optional.of(tenant)));
+            assertThat(state.hasJournalOwnership()).isFalse();
+            assertThat(fixture.state.rejectedFreezes).hasValue(1);
             assertThat(fixture.state.initialReservations).hasValue(0);
             assertThat(fixture.state.freezeWrites).hasValue(0);
             assertThat(fixture.objects.puts).hasValue(0);
@@ -1487,6 +1505,31 @@ final class MetaSqlSessionEndToEndTlsTest {
     }
 
     @Test
+    void sourceCapacityStopsSetAdmissionBeforeMutation() throws Exception {
+        try (var fixture = new Fixture()) {
+            var opened = fixture.openSession();
+            var queryId = UUID.randomUUID().toString();
+            var anchor = fixture.registerAnchor(queryId);
+            String sql = "SET 'schema' = 'analytics'";
+            var session = fixture.session(queryId, opened, opened.properties(), sql);
+            var mutation = new SqlSessionState.Mutation(queryId, opened.selection(), "schema", "analytics");
+            fixture.provider.accept(queryId, sql, session,
+                    fixture.acceptanceRequest(session, "capacity-freeze"), 600_000L, anchor,
+                    fixture::requireReady);
+            fixture.state.admissionCapacity = true;
+            assertJournalUnavailable(() -> fixture.store.set(session, mutation));
+            assertThat(fixture.state.freezeWrites).hasValue(1);
+            assertThat(fixture.state.admissionReads).hasValue(1);
+            fixture.state.admissionCapacity = false;
+            fixture.state.admissionFull = true;
+            assertJournalUnavailable(() -> fixture.store.set(session, mutation));
+            assertThat(fixture.state.freezeWrites).hasValue(1);
+            assertThat(fixture.state.admissionReads).hasValue(2);
+            assertThat(fixture.state.assignmentReceipts).isEmpty();
+        }
+    }
+
+    @Test
     void setChecksTheExactFrozenOriginalWithoutIssuingAnotherAdmission() throws Exception {
         try (var fixture = new Fixture()) {
             var opened = fixture.openSession();
@@ -2183,6 +2226,10 @@ final class MetaSqlSessionEndToEndTlsTest {
         volatile long providerEnrollmentRevision = 9L;
         volatile CoordinatorMemberLifecycle membership = CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY;
         volatile SourceAuthorityUnavailable.Reason acceptanceOutage;
+        volatile boolean admissionCapacity;
+        volatile boolean admissionFull;
+        volatile boolean freezeFull;
+        final AtomicLong rejectedFreezes = new AtomicLong();
         volatile boolean loseInitialReservationReceipt;
         volatile boolean budgetProvisioned = true;
         volatile boolean journalPolicyQualified = true;
@@ -2523,6 +2570,11 @@ final class MetaSqlSessionEndToEndTlsTest {
                 StreamObserver<SourceAuthorityMutationResponse> out) {
             try {
                 if (!issuerCall()) { unavailable(out, SourceAuthorityUnavailable.Reason.PERMISSION_DENIED); return; }
+                if (state.freezeFull && request.hasFreezeQuery()) {
+                    state.rejectedFreezes.incrementAndGet();
+                    out.onError(Status.RESOURCE_EXHAUSTED.asRuntimeException());
+                    return;
+                }
                 var result = switch (request.getActionCase()) {
                     case SESSION -> sessionMutation(request);
                     case FREEZE_QUERY -> freezeMutation(request);
@@ -2760,6 +2812,17 @@ final class MetaSqlSessionEndToEndTlsTest {
         @Override public void readSourceQueryAdmission(ReadSourceQueryAdmissionRequest request,
                 StreamObserver<ReadSourceQueryAdmissionResponse> out) {
             state.admissionReads.incrementAndGet();
+            if (state.admissionFull) {
+                out.onError(Status.RESOURCE_EXHAUSTED.asRuntimeException());
+                return;
+            }
+            if (state.admissionCapacity) {
+                out.onNext(ReadSourceQueryAdmissionResponse.newBuilder().setUnavailable(
+                        SourceAuthorityUnavailable.newBuilder()
+                                .setReason(SourceAuthorityUnavailable.Reason.CAPACITY)).build());
+                out.onCompleted();
+                return;
+            }
             var selected = state.admissions.values().stream()
                     .filter(value -> value.original().equals(request.getOriginal())).findFirst();
             Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
@@ -3457,6 +3520,10 @@ final class MetaSqlSessionEndToEndTlsTest {
                     return;
                 }
                 state.acceptanceReads.incrementAndGet();
+                if (state.admissionFull) {
+                    out.onError(Status.RESOURCE_EXHAUSTED.asRuntimeException());
+                    return;
+                }
                 var outage = state.acceptanceOutage;
                 if (outage != null) {
                     out.onNext(ReadQueryJournalAcceptanceResponse.newBuilder().setUnavailable(

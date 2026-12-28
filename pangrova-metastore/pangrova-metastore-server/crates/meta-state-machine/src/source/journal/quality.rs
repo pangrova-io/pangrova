@@ -10,12 +10,15 @@ pub(super) fn initial_expiry(
     now: InstantValue,
 ) -> io::Result<Option<InstantValue>> {
     let until = owner_expiry(current, Some(admission));
-    let QueryOrigin::ScheduledQuality {
-        epoch,
-        holder_generation,
-        holder_token,
-    } = admission.origin
-    else {
+    if let QueryOrigin::ScheduledRun(run) = admission.origin {
+        if current.anchor.recovery_drain_state != 0 {
+            return Ok(None);
+        }
+        return Ok(selected
+            .scheduled_run_until(run, &admission.owner, Some(&current.owner), now)?
+            .map(|v| until.min(v)));
+    }
+    let Some((epoch, holder_generation, holder_token)) = admission.origin.maintenance_term() else {
         return Ok(Some(until));
     };
     // The exact member was already selected by ddl_owner_purpose. Read it

@@ -57,6 +57,14 @@ pub(super) async fn read_admission(
                 None,
                 None,
             ),
+            QueryOrigin::ScheduledRun(run) => (
+                wire::SourceQueryOrigin::ScheduledRun,
+                Vec::new(),
+                None,
+                Some(run.epoch),
+                Some(run.holder_generation),
+                Some(run.holder_token),
+            ),
             QueryOrigin::ScheduledQuality {
                 epoch,
                 holder_generation,
@@ -72,6 +80,15 @@ pub(super) async fn read_admission(
         };
         let result = R::Observation(wire::SourceQueryAdmissionObservation {
             origin: origin as i32,
+            scheduled_run: match a.origin {
+                QueryOrigin::ScheduledRun(r) => Some(wire::ScheduledRunSelection {
+                    rule_id: r.rule_id,
+                    rule_revision: r.rule_revision,
+                    authorization_revision: r.authorization_revision,
+                    scheduled_epoch_second: r.scheduled_epoch_second,
+                }),
+                _ => None,
+            },
             maintenance_epoch,
             holder_generation,
             holder_token,

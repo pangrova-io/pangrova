@@ -15,6 +15,9 @@ use crate::{
 };
 use meta_common::{digest::sha256 as digest, hex::encode_lower};
 
+mod scheduled;
+pub use scheduled::ScheduledRun;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QueryOrigin {
     Session {
@@ -22,6 +25,7 @@ pub enum QueryOrigin {
         revision: u64,
     },
     Ordinary,
+    ScheduledRun(ScheduledRun),
     ScheduledQuality {
         epoch: i64,
         holder_generation: u64,
@@ -29,6 +33,25 @@ pub enum QueryOrigin {
     },
 }
 impl QueryOrigin {
+    pub fn maintenance_term(self) -> Option<(i64, u64, i64)> {
+        match self {
+            Self::ScheduledQuality {
+                epoch,
+                holder_generation,
+                holder_token,
+            } => Some((epoch, holder_generation, holder_token)),
+            Self::ScheduledRun(run) => Some((run.epoch, run.holder_generation, run.holder_token)),
+            _ => None,
+        }
+    }
+    fn require_query(self, owner: &SqlOwner, query: &[u8]) -> Result<(), CodecError> {
+        if matches!(self, Self::ScheduledRun(run) if run.query_id(&owner.tenant).as_bytes()!=query)
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        Ok(())
+    }
+
     fn append(self, out: &mut Vec<u8>) -> Result<(), CodecError> {
         match self {
             Self::Session { id, revision } => {
@@ -40,6 +63,10 @@ impl QueryOrigin {
                 out.extend(revision.to_be_bytes());
             }
             Self::Ordinary => out.push(2),
+            Self::ScheduledRun(run) => {
+                out.push(4);
+                run.append(out)?;
+            }
             Self::ScheduledQuality {
                 epoch,
                 holder_generation,
@@ -67,6 +94,7 @@ impl QueryOrigin {
                 revision: input.u64()?,
             }),
             2 => Ok(Self::Ordinary),
+            4 => Ok(Self::ScheduledRun(ScheduledRun::read(input)?)),
             3 => Ok(Self::ScheduledQuality {
                 epoch: input.u64()? as i64,
                 holder_generation: input.u64()?,
@@ -92,6 +120,19 @@ impl QueryOrigin {
             } => format!(
                 "pangrova-scheduled-quality-v1\0{}\0{}\0{}\0{}\0{}\0{}",
                 owner.tenant, owner.principal, epoch, holder_generation, holder_token, request
+            ),
+            Self::ScheduledRun(r) => format!(
+                "pangrova-scheduled-run-v1\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
+                owner.tenant,
+                owner.principal,
+                r.epoch,
+                r.holder_generation,
+                r.holder_token,
+                r.rule_id,
+                r.rule_revision,
+                r.authorization_revision,
+                r.scheduled_epoch_second,
+                request
             ),
             Self::Ordinary => format!("pangrova-ordinary-query-v1\0{}\0{}", owner.tenant, request),
         };
@@ -137,6 +178,12 @@ pub struct OriginalQueryAdmission {
 impl OriginalQueryAdmission {
     fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         self.owner.append(p)?;
+        self.origin
+            .require_query(&self.owner, &self.query_operation_id)?;
+        if matches!(self.origin,QueryOrigin::ScheduledRun(run) if run.occurrence()>self.admitted_at)
+        {
+            return Err(CodecError::Inconsistent);
+        }
         opaque(&self.query_operation_id)?;
         self.admitted_at.validate()?;
         self.expires_at.validate()?;
@@ -259,6 +306,8 @@ pub struct FreezeQueryIntent {
 impl FreezeQueryIntent {
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         self.actor.append(p)?;
+        self.origin
+            .require_query(&self.actor.owner, &self.query_operation_id)?;
         opaque(&self.query_operation_id)?;
         require_hash(&self.raw_request_fingerprint)?;
         if !matches!(self.origin, QueryOrigin::Session { .. })
@@ -298,7 +347,12 @@ pub fn plan_freeze(
     intent.append(&mut Vec::new())?;
     let owner = &intent.actor.owner;
     let expires_at = match (intent.origin, selected) {
-        (QueryOrigin::Ordinary | QueryOrigin::ScheduledQuality { .. }, None) => deadline,
+        (
+            QueryOrigin::Ordinary
+            | QueryOrigin::ScheduledQuality { .. }
+            | QueryOrigin::ScheduledRun(_),
+            None,
+        ) => deadline,
         (QueryOrigin::Session { id, revision }, Some((head, cell))) => {
             head.require_active(owner, id, revision, now)?;
             cell.append(&mut Vec::new())?;

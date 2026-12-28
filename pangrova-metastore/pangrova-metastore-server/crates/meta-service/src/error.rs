@@ -167,6 +167,7 @@ pub fn source_authority_rejection(
         SourceAuthorityRejection::Conflict => Reason::Conflict,
         SourceAuthorityRejection::StalePublicationEpoch => Reason::StalePublicationEpoch,
         SourceAuthorityRejection::Capacity => Reason::Capacity,
+        SourceAuthorityRejection::SqlSessionActiveQuota => Reason::SqlSessionActiveQuota,
         SourceAuthorityRejection::Unsupported => Reason::Unsupported,
         SourceAuthorityRejection::ClockRegression => Reason::ClockRegression,
     })
@@ -331,6 +332,13 @@ mod tests {
 
     #[test]
     fn generated_reason_values_preserve_the_wire_numbers() {
+        assert_eq!(
+            source_authority_rejection(SourceAuthorityRejection::Capacity).reason,
+            4
+        );
+        let quota = SourceAuthorityRejection::read_tag(8).unwrap();
+        assert_eq!(quota, SourceAuthorityRejection::SqlSessionActiveQuota);
+        assert_eq!(source_authority_rejection(quota).reason, 12);
         assert_eq!(
             source_authority_rejection(SourceAuthorityRejection::Unsupported).reason,
             wire::source_authority_unavailable::Reason::Unsupported as i32

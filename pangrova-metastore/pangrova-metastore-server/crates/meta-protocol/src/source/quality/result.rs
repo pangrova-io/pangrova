@@ -68,6 +68,7 @@ pub struct QualityResultRequest {
     pub target: QualityTarget,
     pub rule_revision: u64,
     pub rule_ids: Vec<u64>,
+    pub scheduled_issuer: Option<(Hash, u64)>,
 }
 
 impl QualityResultRequest {
@@ -110,7 +111,20 @@ impl QualityResultRequest {
         positive(self.authorization_revision)?;
         p.extend(self.authorization_revision.to_be_bytes());
         self.target.append(p)?;
-        self.append_selection(p)
+        self.append_selection(p)?;
+        if let Some((cert, revision)) = self.scheduled_issuer {
+            if self.rule_ids.len() != 1 || cert == self.owner.coordinator_certificate_sha256 {
+                return Err(CodecError::Inconsistent);
+            }
+            require_hash(&cert)?;
+            positive(revision)?;
+            p.push(1);
+            p.extend(cert);
+            p.extend(revision.to_be_bytes());
+        } else {
+            p.push(0);
+        }
+        Ok(())
     }
 
     fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
@@ -127,6 +141,11 @@ impl QualityResultRequest {
                     return Err(CodecError::Inconsistent);
                 }
                 (0..count).map(|_| r.u64()).collect::<Result<_, _>>()?
+            },
+            scheduled_issuer: match r.u8()? {
+                0 => None,
+                1 => Some((hash(r)?, r.u64()?)),
+                _ => return Err(CodecError::NonCanonical),
             },
         })
     }
@@ -148,7 +167,11 @@ impl QualityResultDraft {
         require_hash(&self.source_sha256)?;
         p.extend(self.source_sha256);
         require_hash(&self.provider_certificate_sha256)?;
-        if self.provider_certificate_sha256 == request.owner.coordinator_certificate_sha256 {
+        if self.provider_certificate_sha256 == request.owner.coordinator_certificate_sha256
+            || request
+                .scheduled_issuer
+                .is_some_and(|(cert, _)| cert == self.provider_certificate_sha256)
+        {
             return Err(CodecError::Inconsistent);
         }
         p.extend(self.provider_certificate_sha256);
@@ -215,6 +238,11 @@ impl QualityResultIntent {
         Ok(Sha256::digest(bytes).into())
     }
     pub fn transport_subject(&self) -> (RootActorRole, Hash, Option<u64>) {
+        if let (QualityResultAction::Reserve, Some((cert, revision))) =
+            (&self.action, self.request.scheduled_issuer)
+        {
+            return (RootActorRole::AuthenticationIssuer, cert, Some(revision));
+        }
         match self.action {
             QualityResultAction::Reserve | QualityResultAction::Commit(_) => (
                 RootActorRole::Coordinator,
