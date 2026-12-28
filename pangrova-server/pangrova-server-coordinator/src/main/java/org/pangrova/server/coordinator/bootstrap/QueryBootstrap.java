@@ -804,7 +804,7 @@ final class QueryBootstrap {
     private void initializeQueryAuthorities(QueryRuntimeFactory runtimeFactory,
             org.pangrova.common.lifecycle.ProcessIncarnationStore.Identity processIdentity) {
         stateJournal = runtimeFactory.createStateJournal(processIdentity);
-        sqlSessions = runtimeFactory.createSqlSessionStore(stateJournal,
+        sqlSessions = runtimeFactory.createSqlSessionStore(
                 processIdentity != null && coordinationService != null && accessControl != null
                         && (metadataBootstrap != null || metaCatalogProjection != null && metaCatalogAuthority != null
                                 && metaQueryJournal != null && metaSqlSessionMembership != null));
@@ -1416,18 +1416,14 @@ final class QueryBootstrap {
 
     SqlSessionResource sqlSessionResource(org.pangrova.security.authentication.AuthenticationManager authentication) {
         if (sqlSessions == null) return null;
-        var tenants = sessionMembership(metaWorkerRegistry != null || metaQueryJournal != null,
-                metaSqlSessionMembership, () -> SqlSessionResource.TenantMembership.from(
-                        sqlSessions, moduleBootstrap.getTenantResolver()::resolve));
-        return new SqlSessionResource(tenants, authentication);
+        return new SqlSessionResource(sessionMembership(metaSqlSessionMembership, sqlSessions), authentication);
     }
 
-    static SqlSessionResource.TenantMembership sessionMembership(boolean metaRequired,
-            MetaSqlSessionMembership membership,
-            java.util.function.Supplier<SqlSessionResource.TenantMembership> tenants) {
-        if (membership != null) return membership;
-        if (metaRequired) throw new IllegalStateException("Meta SQL session membership is required");
-        return tenants.get();
+    static MetaSqlSessionMembership sessionMembership(MetaSqlSessionMembership membership, SqlSessionStore store) {
+        if (membership == null || membership.store() != store) {
+            throw new IllegalStateException("Meta SQL session membership must own the selected SQL session store");
+        }
+        return membership;
     }
 
     AccessControl accessControl() { return accessControl; }

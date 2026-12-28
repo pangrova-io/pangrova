@@ -308,3 +308,45 @@ fn missing_wrong_or_stale_reverse_index_cannot_authorize_a_rename() {
         }
     })
 }
+
+#[test]
+fn unproven_pointer_change_cannot_race_a_rule_on_the_same_tenant_and_uuid() {
+    use meta_protocol::source::quality::{QualityCell, QualityName};
+    with_db("quality-cas", |db, limits| {
+        put(db, limits, namespace(1, Vec::new()));
+        put(db, limits, table(1));
+        let action = CommitTable {
+            namespace: "raw".into(),
+            table: "events".into(),
+            table_uuid: [7; 16],
+            expected_head_revision: 1,
+            expected_metadata_location: LOCATION.into(),
+            format_version: 2,
+            next_metadata_location: "/warehouse/events/metadata/b.json".into(),
+        };
+        for (tenant, uuid, blocked) in [
+            ("elsewhere", [7; 16], false),
+            ("tenant", [8; 16], false),
+            ("tenant", [7; 16], true),
+        ] {
+            let index = QualityCell::Name(QualityName {
+                rule_id: 9,
+                tenant: tenant.into(),
+                table_uuid: uuid,
+                name: "valid".into(),
+                principal: None,
+            });
+            let mut batch = AtomicBatch::new(limits);
+            batch
+                .put(
+                    Family::State,
+                    &index.key(1).unwrap(),
+                    &index.encode(9).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+            let plan = decide(db, action.clone()).unwrap();
+            assert_eq!(matches!(plan, PlanDecision::Conflict), blocked);
+        }
+    });
+}

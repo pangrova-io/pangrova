@@ -1,15 +1,20 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import io.grpc.StatusRuntimeException;
 import org.pangrova.governance.api.quality.DataQualityRule;
+import org.pangrova.governance.api.quality.QualityCheckResult;
 import org.pangrova.governance.api.quality.QualityRuleStore.SchedulePage;
 import org.pangrova.governance.runtime.quality.CronScheduler;
 import org.pangrova.governance.runtime.quality.QualityScheduleDiscovery;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Scope;
+import org.pangrova.metastore.client.QualityScheduleAudit.Report;
 import org.pangrova.metastore.client.QualityScheduleReader;
 import org.pangrova.metastore.client.QualityScheduleReader.Page;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
+import org.pangrova.query.api.exception.QueryRejectedException;
+import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm;
 
 import java.time.Duration;
@@ -27,6 +32,58 @@ final class MetaQualitySchedules implements QualityScheduleDiscovery.Source {
     MetaQualitySchedules(Supplier<CoordinatorMetaRuntime> runtime, Supplier<Optional<ScheduledQualityTerm>> term) {
         this.runtime = Objects.requireNonNull(runtime);
         this.term = Objects.requireNonNull(term);
+    }
+
+    @FunctionalInterface
+    interface Interruption {
+        void record(DataQualityRule rule, long epoch, Instant at, Report report);
+    }
+
+    void observe(DataQualityRule rule, long epoch, Instant at, Report report) {
+        var cut = open(epoch);
+        var enrollment = cut.runtime().readCoordinatorEnrollment(cut.deadline());
+        confirm(cut);
+        cut.client().observeSchedule(cut.holder(), epoch, enrollment, rule.executionIdentity().tenantId(),
+                rule.tableId(), rule.ruleId(), at, report, cut.deadline(), cut.budget());
+        confirm(cut);
+    }
+
+    /** Completed checks already have a journal and an immutable measured result, including failed checks. */
+    static CronScheduler.ScheduledHandler audited(CronScheduler.ScheduledHandler handler, Interruption audit) {
+        return (rule, epoch, at) -> {
+            Optional<QualityCheckResult> result;
+            try {
+                result = handler.run(rule, epoch, at);
+            } catch (QueryRejectedException | SecurityException | IllegalArgumentException rejected) {
+                throw recordFailure(audit, rule, epoch, at, Report.REJECTED, rejected);
+            } catch (IllegalStateException | SqlSessionException | StatusRuntimeException pending) {
+                throw recordFailure(audit, rule, epoch, at, Report.UNCONFIRMED, pending);
+            }
+            if (result.isEmpty()) {
+                try {
+                    audit.record(rule, epoch, at, Report.SKIPPED);
+                } catch (IllegalArgumentException | IllegalStateException | SecurityException
+                        | SqlSessionException | StatusRuntimeException failed) {
+                    throw new CronScheduler.UnconfirmedException("Skipped timer audit unavailable", failed);
+                }
+            }
+            return result;
+        };
+    }
+
+    private static RuntimeException recordFailure(Interruption audit, DataQualityRule rule, long epoch, Instant at,
+            Report report, RuntimeException original) {
+        try {
+            audit.record(rule, epoch, at, report);
+        } catch (IllegalArgumentException | IllegalStateException | SecurityException
+                | SqlSessionException | StatusRuntimeException failed) {
+            original.addSuppressed(failed);
+            return new CronScheduler.UnconfirmedException("Interrupted timer audit unavailable", original);
+        }
+        if (report == Report.UNCONFIRMED && !(original instanceof CronScheduler.UnconfirmedException)) {
+            return new CronScheduler.UnconfirmedException("Timer outcome unavailable", original);
+        }
+        return original;
     }
 
     Runnable discovery(CronScheduler scheduler) {

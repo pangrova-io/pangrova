@@ -263,6 +263,16 @@ pub(super) fn receipt(
             exclusive_namespace_sha256: exclusive_namespace_sha256.to_vec(),
             custody_root_sha256: custody_root_sha256.to_vec(),
         }),
+        SourceOutcome::QualityAudit(o) => O::QualityAudit(wire::SourceQualityAuditOutcome {
+            occurrence_sha256: o.occurrence_sha256.to_vec(),
+            epoch: o.epoch,
+            rule_id: o.rule_id,
+            scheduled_epoch_second: o.scheduled_epoch_second,
+            report: o.report.into(),
+            observed: o.observed as u32,
+            evidence_revision: o.evidence_revision,
+            observed_at: Some(wire_time(o.observed_at)),
+        }),
         SourceOutcome::QualityResult(outcome) => {
             O::QualityResult(wire::SourceQualityResultOutcome {
                 action: outcome.action.into(),

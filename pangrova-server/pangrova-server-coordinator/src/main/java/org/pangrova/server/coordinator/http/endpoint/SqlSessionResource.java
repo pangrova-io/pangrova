@@ -29,7 +29,6 @@ import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.api.authentication.ForegroundAuthenticationProof;
 import org.pangrova.security.authentication.AuthenticationManager;
-import org.pangrova.security.api.tenant.ResolvedTenantContext;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -64,23 +63,6 @@ public final class SqlSessionResource {
     @FunctionalInterface
     public interface TenantMembership {
         ActiveTenant resolve(UserIdentity authenticated);
-
-        /** Bind the configured session store to the deployment's local tenant resolver. */
-        static TenantMembership from(SqlSessionStore store,
-                Function<UserIdentity, Optional<ResolvedTenantContext>> resolve) {
-            Objects.requireNonNull(store, "SQL session store");
-            Objects.requireNonNull(resolve, "tenant resolver");
-            return user -> {
-                var tenant = resolve.apply(user)
-                        .orElseThrow(() -> new AuthorizationDeniedException("Active tenant membership is required"));
-                return new ActiveTenant(new SqlSessionState.Owner(tenant.tenantId(), user.principal()),
-                        store, () -> {
-                            if (!tenant.isActive()) {
-                                throw new AuthorizationDeniedException("Active tenant membership is required");
-                            }
-                        });
-            };
-        }
     }
 
     /** The same selected tenant must remain publishable throughout the operation. */

@@ -102,7 +102,11 @@ public final class RegistryDiscovery implements AutoCloseable {
             boolean first = true;
             while (true) {
                 var response = session.nextPage();
-                if (!response.hasPage()) throw new IllegalStateException("Registry List requires fresh qualified read");
+                if (!response.hasPage()) {
+                    String reason = response.hasUnavailable() ? response.getUnavailable().getReason().name()
+                            : response.getResultCase().name();
+                    throw new IllegalStateException("Registry List requires fresh qualified read: " + reason);
+                }
                 var page = response.getPage();
                 Cut cut = cut(page.getCut());
                 List<Member> members = new ArrayList<>(page.getMembersCount());

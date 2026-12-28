@@ -54,29 +54,28 @@ impl ScheduledRun {
     }
 
     pub fn key(self, tenant: &str) -> Hash {
-        digest(
-            format!(
-                "pangrova-quality-run-v1\0{tenant}\0{}\0{}",
-                self.rule_id, self.scheduled_epoch_second
-            )
-            .as_bytes(),
-        )
+        scheduled_run_key(tenant, self.rule_id, self.scheduled_epoch_second)
     }
-
     pub fn query_id(self, tenant: &str) -> String {
-        let mut bytes = [0; 16];
-        bytes.copy_from_slice(&self.key(tenant)[..16]);
-        bytes[6] = bytes[6] & 0x0f | 0x80;
-        bytes[8] = bytes[8] & 0x3f | 0x80;
-        uuid_text(bytes)
+        scheduled_query_id(&self.key(tenant))
     }
-
     pub fn occurrence(self) -> InstantValue {
         InstantValue {
             epoch_second: self.scheduled_epoch_second,
             nano: 0,
         }
     }
+}
+pub fn scheduled_run_key(tenant: &str, rule_id: u64, second: i64) -> Hash {
+    digest(format!("pangrova-quality-run-v1\0{tenant}\0{}\0{}", rule_id, second).as_bytes())
+}
+
+pub fn scheduled_query_id(key: &Hash) -> String {
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&key[..16]);
+    bytes[6] = bytes[6] & 0x0f | 0x80;
+    bytes[8] = bytes[8] & 0x3f | 0x80;
+    uuid_text(bytes)
 }
 
 #[test]

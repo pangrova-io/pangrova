@@ -34,6 +34,7 @@ import org.pangrova.protocol.meta.v1.ReadQualityResultResponse;
 import org.pangrova.protocol.meta.v1.SourceQualityResultOutcome;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
+import org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment;
 import org.pangrova.protocol.meta.v1.ReadScheduledQualityRulesRequest;
 import org.pangrova.protocol.meta.v1.ReadScheduledQualityRulesResponse;
 import org.pangrova.protocol.meta.v1.ScheduledQualityRule;
@@ -50,6 +51,7 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
 import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
+import org.pangrova.protocol.meta.v1.SourceQualityAuditOutcome;
 import org.pangrova.protocol.meta.v1.SourceQualityRuleOutcome;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
@@ -338,6 +340,30 @@ final class QualityRuleAuthorityClientTlsTest {
         return MetaCallDeadline.start(deadline, Duration.ofSeconds(20));
     }
 
+    @Test
+    void lostTimerAuditAcknowledgementResolvesOneIdenticalOriginalOverMutualTls() throws Exception {
+        try (var fixture = new Fixture()) {
+            var client = fixture.api();
+            var source = fixture.service;
+            var deadline = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(15));
+            var enrollment = CurrentCoordinatorEnrollment.newBuilder().setIdentity(HOLDER.getIdentity())
+                    .setCertificateSha256(ByteString.copyFrom(SourceCatalogIntentCodec.digestBytes(fixture.local)))
+                    .setEnrollmentRevision(7).build();
+            var report = QualityScheduleAudit.Report.UNCONFIRMED;
+            var when = CREATED.truncatedTo(ChronoUnit.SECONDS);
+            assertThrows(StatusRuntimeException.class, () -> client.observeSchedule(HOLDER, 3,
+                    enrollment.toBuilder().clearCertificateSha256().build(), "tenant", SCOPE.tableUuid(),
+                    5, when, report, deadline, workflow(deadline)));
+            assertEquals(0, source.mutations.get());
+            var receipt = client.observeSchedule(HOLDER, 3, enrollment, "tenant", SCOPE.tableUuid(),
+                    5, when, report, deadline, workflow(deadline));
+            assertEquals(QualityScheduleAudit.Observation.PENDING, receipt.observation());
+            assertEquals(1, source.mutations.get());
+            assertEquals(source.original, source.lookup.getOriginal());
+            assertEquals(46, source.original.getQualityAudit().getKind());
+        }
+    }
+
     private static final class FixtureService extends SourceAuthorityServiceGrpc.SourceAuthorityServiceImplBase {
         volatile ReadQualityRulesRequest last;
         volatile Consumer<QualityRulesObservation.Builder> value;
@@ -432,7 +458,17 @@ final class QualityRuleAuthorityClientTlsTest {
         public void resolveSourceAuthority(ResolveSourceAuthorityRequest request,
                 StreamObserver<ResolveSourceAuthorityResponse> out) {
             lookup = request;
-            out.onNext(ResolveSourceAuthorityResponse.newBuilder().setReceipt(receipt(original, 1, 9)).build());
+            var resolved = receipt(original, 1, 9);
+            if (original.hasQualityAudit()) {
+                var at = CREATED.truncatedTo(ChronoUnit.SECONDS);
+                var key = SourceIssuerIntentCodec.scheduledRunKey("tenant", 5, at);
+                resolved = resolved.toBuilder().setQualityAudit(SourceQualityAuditOutcome.newBuilder()
+                        .setOccurrenceSha256(ByteString.copyFrom(SourceCatalogIntentCodec.digestBytes(key)))
+                        .setEpoch(3).setRuleId(5).setScheduledEpochSecond(at.getEpochSecond())
+                        .setReport(2).setObserved(5).setEvidenceRevision(8)
+                        .setObservedAt(MetaWireCodec.encodeInstant(CREATED))).build();
+            }
+            out.onNext(ResolveSourceAuthorityResponse.newBuilder().setReceipt(resolved).build());
             out.onCompleted();
         }
 

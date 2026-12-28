@@ -120,6 +120,17 @@ Use the existing JDBC-backed deployment for workloads that require these
 services. Setting `metadata.enabled=true` still requires the configured
 metadata store. An unavailable store never selects this mode.
 
+### Scheduling rules stored in the governance database
+
+With `governance.enabled=true`, scheduled checks require a `COMBINED`
+Coordinator using Meta for membership, maintenance and query admission.
+Keep the same governance database when enabling this mode. A maintenance
+host without scheduled admission rejects startup if that database contains
+an enabled schedule. A query host without scheduled admission rejects new
+`SCHEDULE` clauses. Manual rules and write gates remain available.
+The dedicated mode below uses a separate rule authority and does not
+import existing database rules.
+
 ### Scheduled quality checks without JDBC
 
 Use the dedicated query settings above and explicitly set
@@ -393,8 +404,8 @@ send HTTP registration or heartbeat traffic.
 
 Meta mode requires a durable `coordinator.admission.state-directory` and the
 operator-provisioned enrolled Coordinator identity and catalog baseline on the
-selected MetaServer. The legacy JDBC SQL session store is not used in Meta mode:
-the Coordinator installs `MetaSqlSessionStore` as the sole SQL session authority
+selected MetaServer. A metadata database alone cannot serve durable SQL sessions.
+The Coordinator installs `MetaSqlSessionStore` as the sole SQL session authority
 for `/v1/sql-sessions` and requires authenticated tenancy, an active tenant
 membership in Meta, durable statement ownership and a durable query journal
 owner. Explicit Meta mode also always requires the dedicated AuthenticationIssuer

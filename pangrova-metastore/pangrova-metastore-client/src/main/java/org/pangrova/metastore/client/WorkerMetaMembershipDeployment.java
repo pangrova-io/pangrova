@@ -18,6 +18,7 @@ import org.pangrova.protocol.meta.v1.WorkerRegistration;
 import org.pangrova.protocol.meta.v1.WorkerShuffleDeployment;
 import org.pangrova.protocol.meta.v1.WorkerStagePreparation;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -196,6 +197,13 @@ public final class WorkerMetaMembershipDeployment implements AutoCloseable {
         var value = hard;
         return value != null && value.admissionOpen();
     }
+
+    /** Select a task once under the original process membership and a single caller budget. */
+    public WorkerExecutionAuthorityClient.SelectedTask readSelection(WorkerExecutionAuthorityClient authority,
+            TaskAdmissionSealRequest seal, ByteString approval) {
+        return requireHard().readSelection(authority, seal, approval);
+    }
+
     /** Latest actual committed Ready lease after renewal. */
     public WorkerLease currentReadyLease() { return requireHard().currentReadyLease(); }
 

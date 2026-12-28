@@ -584,6 +584,7 @@ final class RegistryClientTlsTest {
     private static final class ExecutionProofFixture extends ExecutionOwnerServiceGrpc.ExecutionOwnerServiceImplBase {
         final AtomicInteger reads = new AtomicInteger();
         volatile WorkerLease ready;
+        volatile Runnable beforeReply = () -> {};
         volatile int malformed;
 
         @Override public void readWorkerExecutionAuthority(ReadWorkerExecutionAuthorityRequest request,
@@ -631,6 +632,7 @@ final class RegistryClientTlsTest {
                 case 9 -> observation.setTableFreeApprovalSha256(observation.getQualityReadApprovalSha256());
                 default -> { }
             }
+            beforeReply.run();
             out.onNext(ReadWorkerExecutionAuthorityResponse.newBuilder().setObservation(observation).build());
             out.onCompleted();
         }
@@ -1435,6 +1437,92 @@ final class RegistryClientTlsTest {
         }
     }
 
+    private static TaskAdmissionSealRequest taskSeal(WorkerLease ready) {
+        var local = ready.getFence().getIdentity();
+        var attempt = TaskAttemptId.newBuilder().setQueryOrJobId("execution").setTaskId("task")
+                .setControlEpoch(1).setPlanEpoch(1).setFencingToken(1).setAttemptId(1)
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("coordinator")
+                        .setOwnerIncarnation("original").setFencingToken(1))
+                .setWorkerExecutionIdentity(WorkerExecutionIdentity.newBuilder().setAdmissionDomainId(local.getAdmissionDomainId())
+                        .setIncarnationId(local.getIncarnationId()));
+        return TaskAdmissionSealRequest.newBuilder().setAttempt(attempt).setDeadlineEpochMs(Instant.now().plusSeconds(20).toEpochMilli())
+                .setCanonicalRequestChecksum(Checksum.newBuilder().setAlgorithmValue(1).setDigest(ByteString.copyFromUtf8("12345678901234567890123456789012"))).build();
+    }
+
+    @Test void originalSelectionJoinsOnlyTheOverlappingRenewalWithinItsDeadline() throws Exception {
+        overlapSelectionAndRenewal(false);
+    }
+
+    @Test void anUnknownOverlappingRenewalNeverAuthorizesTheReturnedTaskProof() throws Exception {
+        overlapSelectionAndRenewal(true);
+    }
+
+    private void overlapSelectionAndRenewal(boolean loseRenewal) throws Exception {
+        try (var f = new Fixture()) {
+            var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofSeconds(30));
+            var scheduler = Executors.newSingleThreadScheduledExecutor();
+            var requests = Executors.newSingleThreadExecutor();
+            var host = new WorkerHardMembership(session, Duration.ofSeconds(30), Duration.ofSeconds(3),
+                    Duration.ofMillis(100), scheduler);
+            try {
+                var ready = host.registerReady(java.util.Optional.empty());
+                var root = new MetaRoute(new byte[]{1}, new byte[]{2},
+                        "system/root-directory/v1".getBytes(java.nio.charset.StandardCharsets.US_ASCII), 1, 1, 1);
+                var client = f.client.workerExecutionAuthority(root, ROUTE);
+                var seal = taskSeal(ready);
+                f.taskProof.ready = ready;
+                f.service.blockRenew = true;
+                var replying = new CountDownLatch(1);
+                f.taskProof.beforeReply = () -> {
+                    host.startRenewal(() -> {});
+                    try {
+                        if (!f.service.renewEntered.await(2, TimeUnit.SECONDS)) {
+                            throw new IllegalStateException("Renewal did not overlap the task observation");
+                        }
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException(interrupted);
+                    }
+                    replying.countDown();
+                };
+                var result = requests.submit(() -> host.readSelection(client, seal, ByteString.EMPTY));
+                assertTrue(replying.await(3, TimeUnit.SECONDS));
+                assertThrows(java.util.concurrent.TimeoutException.class, () -> result.get(100, TimeUnit.MILLISECONDS));
+                assertFalse(host.admissionOpen());
+                var expired = seal.toBuilder().setDeadlineEpochMs(Instant.now().plusMillis(35).toEpochMilli()).build();
+                var timeout = assertThrows(io.grpc.StatusRuntimeException.class,
+                        () -> host.readSelection(client, expired, ByteString.EMPTY));
+                assertEquals(Status.Code.DEADLINE_EXCEEDED, timeout.getStatus().getCode());
+                scheduler.shutdown();
+                f.service.blockRenew = false;
+                f.service.loseAck = loseRenewal;
+                f.service.releaseRenew.countDown();
+                if (loseRenewal) {
+                    var failure = assertThrows(java.util.concurrent.ExecutionException.class,
+                            () -> result.get(2, TimeUnit.SECONDS));
+                    assertTrue(failure.getCause() instanceof IllegalStateException);
+                    assertTrue(session.unresolved());
+                    assertFalse(host.admissionOpen());
+                    assertThrows(IllegalStateException.class, () -> host.readSelection(client, seal, ByteString.EMPTY));
+                    assertEquals(0, f.service.resolutions.get());
+                    f.service.loseAck = false;
+                } else {
+                    assertEquals(1, result.get(2, TimeUnit.SECONDS).originalControlEpoch());
+                }
+                assertEquals(1, f.taskProof.reads.get());
+                host.beginDrain();
+                assertThrows(IllegalStateException.class, () -> host.readSelection(client, seal, ByteString.EMPTY));
+                assertEquals(1, f.taskProof.reads.get());
+                host.unregisterAfterDrain();
+                host.close();
+            } finally {
+                f.service.releaseRenew.countDown();
+                requests.shutdownNow();
+                scheduler.shutdownNow();
+            }
+        }
+    }
+
     @Test void originalSelectedWorkerTaskUsesCurrentReadyAndStrictPrivateProof() throws Exception {
         try (var f = new Fixture()) {
             var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofSeconds(30));
@@ -1446,15 +1534,7 @@ final class RegistryClientTlsTest {
                 var root = new MetaRoute(new byte[]{1}, new byte[]{2},
                         "system/root-directory/v1".getBytes(java.nio.charset.StandardCharsets.US_ASCII), 1, 1, 1);
                 var client = f.client.workerExecutionAuthority(root, ROUTE);
-                var local = ready.getFence().getIdentity();
-                var attempt = TaskAttemptId.newBuilder().setQueryOrJobId("execution").setTaskId("task")
-                        .setControlEpoch(1).setPlanEpoch(1).setFencingToken(1).setAttemptId(1)
-                        .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("coordinator")
-                                .setOwnerIncarnation("original").setFencingToken(1))
-                        .setWorkerExecutionIdentity(WorkerExecutionIdentity.newBuilder().setAdmissionDomainId(local.getAdmissionDomainId())
-                                .setIncarnationId(local.getIncarnationId()));
-                var seal = TaskAdmissionSealRequest.newBuilder().setAttempt(attempt).setDeadlineEpochMs(Instant.now().plusSeconds(20).toEpochMilli())
-                        .setCanonicalRequestChecksum(Checksum.newBuilder().setAlgorithmValue(1).setDigest(ByteString.copyFromUtf8("12345678901234567890123456789012"))).build();
+                var seal = taskSeal(ready);
                 f.taskProof.ready = host.currentReadyLease();
                 assertEquals(1, client.read(seal, f.taskProof.ready, Duration.ofSeconds(3)).originalControlEpoch());
                 var renewed = session.renew(Instant.now().plusSeconds(3));

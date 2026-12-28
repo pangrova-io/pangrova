@@ -23,7 +23,7 @@ final class GovernanceBootstrapTestAuthority {
         return new ColumnTagAuthority(registry.tableGovernance()).events();
     }
 
-    private static CatalogRegistry registry(DataSource source) {
+    static CatalogRegistry registry(DataSource source) {
         var metadata = new PostgresCatalogDeploymentRepository(source);
         var stores = CoordinatorBootstrap.loadTableStores(GovernanceBootstrapTestAuthority.class.getClassLoader(), source);
         var registry = new CatalogRegistry(stores, metadata);

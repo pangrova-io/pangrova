@@ -94,6 +94,40 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
     }
 
     @Test
+    void maintenanceWithoutMetaRejectsPersistedSchedulesBeforeOpeningGovernance() throws Exception {
+        var source = org.pangrova.coordinator.testinfra.SharedPostgresContainer
+                .migratedDataSource("governance_schedule");
+        var catalogs = GovernanceBootstrapTestAuthority.registry(source);
+        try (var wiring = new ModuleIntegrationBootstrap()) {
+            var tags = GovernanceBootstrapTestAuthority.bind(wiring, catalogs);
+            wiring.startGovernance(buildAllModulesEnabled(), source, tags);
+            GovernanceBootstrapTestAuthority.assertMissingRunnerBlocks(
+                    wiring.getWriteQualityGate().apply(null, java.util.List::of), source);
+        }
+        var rules = org.pangrova.persistence.governance.postgresql.QualityRuleStores.jdbc(source);
+        var first = rules.getRule(1L).orElseThrow();
+        int boundary = org.pangrova.governance.api.quality.QualityRuleStore.MAX_SCHEDULE_PAGE;
+        for (long id = 2; id <= boundary + 1; id++) {
+            rules.createRule(new org.pangrova.governance.api.quality.DataQualityRule(
+                    id, "quality_" + id, first.catalogName(), first.schemaName(), first.tableName(),
+                    first.checkExpression(), first.severity(), first.message(), true,
+                    id <= boundary ? null : "*/5 * * * *", first.createdAt(), first.updatedAt(),
+                    first.executionIdentity(), first.tableId()));
+        }
+        try (var wiring = new ModuleIntegrationBootstrap()) {
+            var tags = GovernanceBootstrapTestAuthority.bind(wiring, catalogs);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    wiring.startGovernance(buildAllModulesEnabled(), source, tags))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("COMBINED Coordinator with Meta");
+            assertThat(wiring.getLineageEmitter()).isNull();
+            assertThat(wiring.getGovernanceContext()).isNull();
+            assertThat(wiring.getWriteQualityGate()).isNull();
+            assertThat(rules.getRule(boundary + 1L)).isPresent();
+        }
+    }
+
+    @Test
     void startGovernanceSkippedWhenDisabled() {
         try (ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap()) {
             wiring.startGovernance(CoordinatorBootstrapConfig.withDefaults("coord-test", 0), null, null);

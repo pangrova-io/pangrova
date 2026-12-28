@@ -463,6 +463,11 @@ pub(super) fn plan(
             {
                 return Ok(PlanDecision::Conflict);
             }
+            // Recheck after receipt replay, in the same snapshot as the head CAS.
+            // Neither an earlier empty SQL listing nor ALTER conveys a gate proof.
+            if !selected.has_no_quality_rules(&intent.tenant, *table_uuid)? {
+                return Ok(PlanDecision::Conflict);
+            }
             let Some(next_revision) = next_revision(existing.head_revision).map_err(err)? else {
                 return Ok(PlanDecision::Conflict);
             };

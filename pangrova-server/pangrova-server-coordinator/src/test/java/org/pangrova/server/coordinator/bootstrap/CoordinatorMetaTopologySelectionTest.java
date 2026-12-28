@@ -61,19 +61,19 @@ final class CoordinatorMetaTopologySelectionTest {
         assertThat(factory.createWorkerRegistry()).isSameAs(metaRegistry);
         org.assertj.core.api.Assertions.assertThatThrownBy(factory::tenantAdmission)
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("Meta SQL session membership");
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> factory.createSqlSessionStore(null, true))
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> factory.createSqlSessionStore(true))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("QueryJournal");
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> factory.configureTenantAdmission(null, null))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("Meta SQL session membership");
 
-        SqlSessionStore metaStore = new StubSqlSessionStore();
+        var configuredDatabase = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
+                config, null, null, null, new org.postgresql.ds.PGSimpleDataSource(), null, null,
+                Optional.empty(), Optional.of(metaRegistry), Optional.empty()));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> configuredDatabase.createSqlSessionStore(true))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("Meta SQL session membership");
         org.assertj.core.api.Assertions.assertThatThrownBy(() ->
-                QueryRuntimeFactory.selectSqlSessionStore(Optional.empty(), Optional.of(metaRegistry),
-                        new org.postgresql.ds.PGSimpleDataSource()))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("MetaSqlSessionStore");
-        assertThat(QueryRuntimeFactory.selectSqlSessionStore(Optional.of(metaStore), Optional.of(metaRegistry),
-                null)).isSameAs(metaStore);
+                QueryBootstrap.sessionMembership(null, new StubSqlSessionStore()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("Meta SQL session membership");
     }
 
     private static final class CountingRegistry implements WorkerRegistry {

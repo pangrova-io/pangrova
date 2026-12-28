@@ -9,7 +9,7 @@ This is the opt-in P1 acceptance procedure, separate from the Python SDK and
 Dataset range contract-fixture tests in the source repository. It requires a real
 Pangrova Coordinator, at least two independent Worker processes, native
 execution, durable Training Dataset lifecycle storage and the prerequisites
-for [durable SQL sessions](../../sql-reference/session.md) (PostgreSQL metadata,
+for [durable SQL sessions](../../sql-reference/session.md) (MetaServer,
 authenticated tenancy, signed query peers and persistent admission ownership).
 It does not create or start infrastructure or substitute a loopback Flight server for Pangrova.
 

@@ -505,3 +505,67 @@ pub(super) async fn refuse_altered(
         );
     }
 }
+
+pub(super) async fn audit(
+    sm: &RaftReplica,
+    f: &mut QualifiedExecutionFixture,
+    session: &Foreground<'_>,
+    scope: &QualityScope,
+    run: meta_protocol::source::query::ScheduledRun,
+) -> SourceAuthorityCommand {
+    let transport = transport_for_fixture(
+        session.db,
+        f,
+        RootActorRole::Coordinator,
+        session.route,
+        f.certificate,
+    );
+    let intent = QualityAuditIntent {
+        certificate_sha256: f.certificate,
+        enrollment_revision: transport.enrollment_revision,
+        holder: f.coordinator.clone(),
+        epoch: run.epoch,
+        tenant: scope.target.tenant.clone(),
+        table_uuid: scope.target.table_uuid,
+        rule_id: run.rule_id,
+        scheduled_epoch_second: run.scheduled_epoch_second,
+        report: 2,
+    };
+    fn build(
+        session: &Foreground<'_>,
+        f: &QualifiedExecutionFixture,
+        i: QualityAuditIntent,
+    ) -> SourceAuthorityCommand {
+        let op = i.operation_id();
+        command(
+            session.db,
+            f,
+            session.route,
+            SourceIntent::QualityAudit(Box::new(i)),
+            op,
+        )
+    }
+    for axis in 0..6 {
+        let mut other = intent.clone();
+        match axis {
+            0 => other.tenant.push('x'),
+            1 => other.table_uuid[0] ^= 1,
+            2 => other.holder.token += 1,
+            3 => other.epoch += 1,
+            4 => other.scheduled_epoch_second += 1,
+            _ => other.holder.identity.coordinator_id.push('x'),
+        }
+        let cmd = build(session, f, other);
+        denied(submit(sm, f, &cmd).await);
+    }
+    let cmd = build(session, f, intent.clone());
+    let observed = receipt(submit(sm, f, &cmd).await);
+    let SourceOutcome::QualityAudit(ref fact) = observed.outcome else {
+        panic!("expected audit")
+    };
+    assert!(intent.matches_outcome(fact));
+    assert_eq!(fact.observed, QualityObservation::Accepted);
+    assert!(fact.evidence_revision < observed.applied_revision);
+    assert_eq!(receipt(submit(sm, f, &cmd).await), observed);
+    cmd
+}

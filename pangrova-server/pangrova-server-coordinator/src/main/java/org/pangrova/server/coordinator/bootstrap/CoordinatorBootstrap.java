@@ -1374,8 +1374,7 @@ public final class CoordinatorBootstrap {
             CoordinatorDeploymentRole role, org.pangrova.persistence.coordination.api.lease.DistributedLease lease,
             org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection election) {
         if (role != CoordinatorDeploymentRole.COMBINED || election == null
-                || !(lease instanceof MetaMaintenanceLease
-                || lease instanceof org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease)) {
+                || !(lease instanceof MetaMaintenanceLease)) {
             return null;
         }
         return verifiedQualityTerm(election);

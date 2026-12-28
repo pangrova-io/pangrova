@@ -80,6 +80,8 @@ class CoordinatorQualityStatementsTest extends ContainerTestBase {
     private String schema;
     private UUID tableId;
     private JdbcTenantStore tenants;
+    private TestCatalogRegistry catalogs;
+    private DynamicRbacAccessControl access;
 
     @BeforeEach
     void setup() throws Exception {
@@ -96,7 +98,7 @@ class CoordinatorQualityStatementsTest extends ContainerTestBase {
         deployments.saveCatalogDescriptor(descriptor);
         descriptor = deployments.getCatalogDescriptor(catalog).orElseThrow();
         var deployed = descriptor;
-        var catalogs = new TestCatalogRegistry(memoryTableStores(), deployments);
+        catalogs = new TestCatalogRegistry(memoryTableStores(), deployments);
         var control = new TableControlService(new JdbcTableControlStore(source), name ->
                 new CatalogDeploymentIdentity(deployed.incarnationId(), deployed.revision()));
         catalogs.setTableControlService(control);
@@ -114,9 +116,14 @@ class CoordinatorQualityStatementsTest extends ContainerTestBase {
         for (String user : List.of("alice", "bob")) roles.grantRoleToUser(UserRoleAssignment.of(user, "owners"));
         var grants = new JdbcGrantStore(source);
         grants.addGrant(PrivilegeGrant.of("owners", Privilege.OWNER, "CATALOG", catalog, null, null, null));
-        var access = new DynamicRbacAccessControl(grants, roles,
+        access = new DynamicRbacAccessControl(grants, roles,
                 new RowLevelSecurityFilter(new JdbcRowPolicyStore(source)),
                 new ColumnMaskingProcessor(new JdbcColumnMaskStore(source)));
+        installStatements(false);
+    }
+
+    private void installStatements(boolean scheduled) {
+        if (governance != null) governance.close();
         var store = new TableControlQualityRuleStore(catalogs.tableGovernance(), new JdbcQualityRuleStore(source));
         var executor = new SqlQualityRuleExecutor((request, owner) -> read(request));
         var handler = new GovernanceStatementHandler(store, executor,
@@ -124,7 +131,10 @@ class CoordinatorQualityStatementsTest extends ContainerTestBase {
         governance = new GovernanceContext(new GovernanceDeps(new LineageEventEmitter(new LineageBackend() {
             @Override public void send(LineageEvent event) { }
             @Override public void close() { }
-        }), handler, null, new CronScheduler(handler),
+        }), handler, null, scheduled
+                ? CronScheduler.forScheduledHandler(
+                        (rule, epoch, at) -> handler.handleScheduledRule(rule, executor), () -> true, null)
+                : new CronScheduler(handler),
                 new ColumnTagService(table -> tableId)));
         var factory = new MetadataExecutionFactory(Map.of());
         CoordinatorQualityStatements.register(factory, governance, catalogs, new TenantResolver(tenants), access,
@@ -212,6 +222,7 @@ class CoordinatorQualityStatementsTest extends ContainerTestBase {
 
     @Test
     void onlyTheAuthorizedCreatorCanDropAndReplaceAScheduledRule() {
+        installStatements(true);
         String create = "CREATE DATA QUALITY RULE positive ON " + target()
                 + " CHECK (amount > 0) SEVERITY ERROR SCHEDULE '*/5 * * * *'";
         String drop = "DROP DATA QUALITY RULE positive ON " + target();
@@ -247,6 +258,13 @@ class CoordinatorQualityStatementsTest extends ContainerTestBase {
         assertThatThrownBy(() -> execute("CREATE DATA QUALITY RULE denied ON " + target()
                 + " CHECK (amount > 0) SEVERITY ERROR", "mallory"))
                 .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
+        assertThatThrownBy(() -> execute("CREATE DATA QUALITY RULE unavailable ON " + target()
+                + " CHECK (amount > 0) SEVERITY ERROR SCHEDULE '*/5 * * * *'", "alice"))
+                .hasMessageContaining("COMBINED Coordinator with Meta");
+        execute("SHOW DATA QUALITY RULES ON " + target(), "alice");
+        assertThat(result.rows()).isEmpty();
+
+        installStatements(true);
         for (String suffix : List.of("CHECK (amount > ?) SEVERITY ERROR",
                 "CHECK (COUNT(*) > 0) SEVERITY ERROR", "CHECK (amount > 0) SEVERITY ERROR SCHEDULE 'invalid'")) {
             assertThatThrownBy(() -> execute("CREATE DATA QUALITY RULE invalid ON " + target() + " " + suffix, "alice"))

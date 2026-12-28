@@ -159,8 +159,25 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
             long epoch = owner.acquireOrRenewEpoch().orElseThrow();
             var session = session(parent);
             var scheduled = new ScheduledQualityTerm(owner.holderId(), epoch);
+            long started = System.nanoTime();
+            var state = new org.pangrova.query.lifecycle.QueryStateMachine();
+            state.setTenantId(TENANT);
+            state.bindJournalGrant(anchor);
+            var local = new org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal();
+            try (var auth = new org.pangrova.security.authentication.AuthenticationManager(List.of())) {
+                var journal = new MetaQueryJournalLifecycle.Authority(publisher, anchors::current, auth,
+                        anchors::reserveCoordinatorStatement, anchors::recordCoordinatorExit)
+                        .open(org.pangrova.coordinator.query.QueryManagerCollaborators.journal(local, null), null);
+                var mismatch = assertThrows(IllegalStateException.class, () -> journal.queuedScheduledQuality(
+                        "other", "SELECT 1", session, state, anchor, () -> scheduled));
+                assertTrue(mismatch.getMessage().contains("original execution grant"));
+                assertThrows(IllegalArgumentException.class, () -> journal.queuedScheduledQuality(
+                        parent, "SELECT 1", session, state, anchor, () -> scheduled));
+                assertFalse(state.hasJournalOwnership());
+                assertTrue(local.latestQueryEvent(parent).isEmpty());
+            }
             var accepted = publisher.publishScheduled(session, LiveScheduledRequest.fingerprint(scheduled, session),
-                    anchor, scheduled);
+                    anchor, scheduled, Optional.empty());
             assertTrue(anchors.reserveCoordinatorStatement(anchor, accepted.initial().admissionExpiry()));
             var before = current(owners, parent);
             assertTrue(before.hasCoordinatorWork() && !before.getCoordinatorWork().getExited());
@@ -177,8 +194,11 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
             assertEquals(1, bucket.versions().size());
             System.out.println("PASS scheduled parent with live Work cannot lend a child after takeover, "
                     + "no new owner, parent unchanged");
+            var scheduledEnd = Instant.now();
             publisher.terminal(accepted.initial(), anchor, TerminalState.CANCELLED, UUID.randomUUID(),
-                    Instant.now().toEpochMilli(), new QueryTerminalOutcome(ResultDisposition.NONE, null, null),
+                    scheduledEnd.toEpochMilli(), new QueryTerminalOutcome(ResultDisposition.NONE, null, null),
+                    new MetaQueryAudit(null, 0, null, null, null, null,
+                            Duration.ofNanos(System.nanoTime() - started).toMillis(), scheduledEnd, null),
                     new QueryJournalAuthorityClient.ReservationAttempt());
             anchors.recordCoordinatorExit(anchor);
             assertTrue(anchors.releaseLocallyDrainedQuery(anchor));
@@ -187,6 +207,7 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
             assertEquals(2, bucket.versions().size());
 
             String ordinary = "quality-ordinary-parent";
+            started = System.nanoTime();
             var active = anchors.tryAcquireLimitedQuery(ordinary, identity.getCoordinatorId(), identity.getIncarnation(),
                     Duration.ofSeconds(60), TENANT, 1).orElseThrow().anchor();
             var subject = new SourceIssuerIntentCodec.Owner(TENANT, USER);
@@ -201,8 +222,11 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
             var child = anchors.tryAcquireQualityRead("quality-ordinary-child", active, Duration.ofSeconds(30),
                     TENANT).orElseThrow().anchor();
             assertEquals(active.fencingToken(), current(owners, child.executionId()).getQualityParent().getFencingToken());
+            var ordinaryEnd = Instant.now();
             publisher.terminal(receipt, active, TerminalState.CANCELLED, UUID.randomUUID(),
-                    Instant.now().toEpochMilli(), new QueryTerminalOutcome(ResultDisposition.NONE, null, null),
+                    ordinaryEnd.toEpochMilli(), new QueryTerminalOutcome(ResultDisposition.NONE, null, null),
+                    new MetaQueryAudit(null, 0, null, null, null, null,
+                            Duration.ofNanos(System.nanoTime() - started).toMillis(), ordinaryEnd, null),
                     new QueryJournalAuthorityClient.ReservationAttempt());
             anchors.recordCoordinatorExit(active);
             assertFalse(anchors.releaseLocallyDrainedQuery(active));
@@ -226,7 +250,8 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
             var term = pause(owner, standby);
             var delayed = session(query);
             var raw = LiveScheduledRequest.fingerprint(term, delayed);
-            assertThrows(SqlSessionException.class, () -> publisher.publishScheduled(delayed, raw, pending, term));
+            assertThrows(SqlSessionException.class, () -> publisher.publishScheduled(
+                    delayed, raw, pending, term, Optional.empty()));
             assertEquals(2, rejected.size());
             var failure = assertInstanceOf(QueryJournalMutationResponse.class, rejected.get(1));
             assertEquals(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED, failure.getUnavailable().getReason());

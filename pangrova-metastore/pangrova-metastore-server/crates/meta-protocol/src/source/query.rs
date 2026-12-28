@@ -16,7 +16,7 @@ use crate::{
 use meta_common::{digest::sha256 as digest, hex::encode_lower};
 
 mod scheduled;
-pub use scheduled::ScheduledRun;
+pub use scheduled::{scheduled_query_id, scheduled_run_key, ScheduledRun};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QueryOrigin {

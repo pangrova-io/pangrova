@@ -35,13 +35,9 @@ final class QueryJournalLifecycle
     private volatile String coordinatorId;
     private final org.pangrova.query.lifecycle.QueryAuditPort audit;
 
-    private final ScheduledQualityVerifier scheduledVerifier;
+    QueryJournalLifecycle(QueryStateJournal journal) { this(journal, null); }
 
-    QueryJournalLifecycle(QueryStateJournal journal) { this(journal, null, null); }
-
-    QueryJournalLifecycle(QueryStateJournal journal, org.pangrova.query.lifecycle.QueryAuditPort audit,
-            ScheduledQualityVerifier scheduledVerifier) {
-        this.scheduledVerifier = scheduledVerifier;
+    QueryJournalLifecycle(QueryStateJournal journal, org.pangrova.query.lifecycle.QueryAuditPort audit) {
         this.journal = journal;
         this.audit = audit;
     }
@@ -78,34 +74,13 @@ final class QueryJournalLifecycle
     @Override
     public void queued(String queryId, String sql, QuerySession session, QueryStateMachine state,
             ExecutionAnchor anchor) {
-        queued(queryId, sql, session, state, anchor, null);
-    }
-
-    @Override
-    public void queuedScheduledQuality(String queryId, String originalSql, QuerySession session,
-            QueryStateMachine state, ExecutionAnchor anchor, ScheduledQualityRead read) {
-        if (scheduledVerifier == null) {
-            throw new UnsupportedOperationException("Scheduled quality admission is not configured");
-        }
-        if (anchor == null || !anchor.executionId().equals(queryId)) {
-            throw new IllegalArgumentException("Scheduled quality requires its original execution anchor");
-        }
-        scheduledVerifier.requireOriginal(read, queryId, originalSql, session);
-        queued(queryId, state.getSql(), session, state, anchor, java.util.Objects.requireNonNull(read.term()));
-    }
-
-    private void queued(String queryId, String sql, QuerySession session, QueryStateMachine state,
-            ExecutionAnchor anchor, ScheduledQualityTerm term) {
         QueryStateEvent fact = state.journalEvent(QueryState.QUEUED,
                 () -> new QueryStateEvent(org.pangrova.query.api.journal.JournalEventContext.create(
                         System.currentTimeMillis(), coordinatorId), queryId, sql,
                         org.pangrova.query.api.session.JournalSessionPayload.encode(session),
                         QueryState.QUEUED.name(), state.lineageStart()));
         record(state, () -> {
-            if (term != null) {
-                journal.appendMaintenanceFencedAdmissionSync(fact, anchor,
-                        new QueryStateJournal.MaintenanceAdmissionTerm(term.holder(), term.epoch()));
-            } else if (anchor == null) {
+            if (anchor == null) {
                 journal.appendQueryEventSync(fact);
             } else {
                 journal.appendFencedAdmissionSync(fact, anchor);

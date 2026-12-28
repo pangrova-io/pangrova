@@ -65,6 +65,17 @@ fn active_holder(
     else {
         return Ok(None);
     };
+    maintenance_deadline(selected, target, holder, query.epoch, ready, now)
+}
+
+fn maintenance_deadline(
+    selected: &mut Selected<'_, '_>,
+    target: &MetaScopeRoute,
+    holder: &coordinator::CoordinatorFence,
+    epoch: i64,
+    ready: InstantValue,
+    now: InstantValue,
+) -> io::Result<Option<InstantValue>> {
     let Some((execution, _)) = selected.active_route(EXECUTION_OWNER_SCOPE)? else {
         return Ok(None);
     };
@@ -83,10 +94,7 @@ fn active_holder(
     if &current.member.fence != holder {
         return Ok(None);
     }
-    Ok(
-        journal::maintenance_until(selected, holder, query.epoch, now)?
-            .map(|until| ready.min(until)),
-    )
+    Ok(journal::maintenance_until(selected, holder, epoch, now)?.map(|until| ready.min(until)))
 }
 
 pub(super) fn page(
@@ -273,5 +281,111 @@ impl Selected<'_, '_> {
             (self.quality_revision(&row.target)? == run.rule_revision && !self.exhausted)
                 .then_some((until.min(current.member.expires_at), row.target)),
         )
+    }
+}
+
+// Only the process currently authorized to discover this schedule can report.
+// A tombstone or an inactive binding never selects or discloses a journal row.
+impl Selected<'_, '_> {
+    pub(in crate::source) fn quality_audit(
+        &mut self,
+        target: &MetaScopeRoute,
+        transport: &SourceTransportActor,
+        intent: &QualityAuditIntent,
+        now: InstantValue,
+        provider: &rustls::crypto::CryptoProvider,
+    ) -> io::Result<Option<(InstantValue, QualityAuditOutcome)>> {
+        if now.validate_micros().is_err()
+            || intent.scheduled_epoch_second > now.epoch_second
+            || intent.certificate_sha256 != transport.certificate_sha256
+            || intent.enrollment_revision != transport.enrollment_revision
+        {
+            return Ok(None);
+        }
+        // The mutation gate owns source clock and recovery floor comparisons.
+        // Share the same process lease and maintenance checks with discovery.
+        let identity = &intent.holder.identity;
+        let Some(ready) = self.coordinator_lease(
+            intent.certificate_sha256,
+            Some((
+                intent.enrollment_revision,
+                identity.coordinator_id.as_str(),
+                identity.incarnation.as_str(),
+            )),
+            target,
+            now,
+            CoordinatorPurpose::NewQuery,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(mut until) =
+            maintenance_deadline(self, target, &intent.holder, intent.epoch, ready, now)?
+        else {
+            return Ok(None);
+        };
+        let id = intent.rule_id;
+        let occurrence = InstantValue {
+            epoch_second: intent.scheduled_epoch_second,
+            nano: 0,
+        };
+        let evidence = if let Some(rule) = self.quality_rule(id)? {
+            if rule.owner.tenant != intent.tenant
+                || rule.owner.table_uuid != intent.table_uuid
+                || rule.definition.schedule.is_none()
+                || rule.created_at > occurrence
+            {
+                return Ok(None);
+            }
+            match candidate(self, rule)? {
+                Candidate::Incomplete => return Ok(None),
+                Candidate::Inactive => (QualityObservation::Inactive, id),
+                Candidate::Current(row) => {
+                    let Some((observed, revision, end)) = journal::quality_observation(
+                        self,
+                        intent,
+                        &row.rule.principal,
+                        now,
+                        provider,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    if let Some(expiry) = end {
+                        until = until.min(expiry);
+                    }
+                    (observed, revision)
+                }
+            }
+        } else {
+            let Some((revision, QualityCell::Retired(owner))) =
+                self.table_cell(quality_retired_key(self.generation, id).map_err(err)?)?
+            else {
+                return Ok(None);
+            };
+            if owner.tenant != intent.tenant
+                || owner.table_uuid != intent.table_uuid
+                || owner.rule_id != id
+            {
+                return Ok(None);
+            }
+            (QualityObservation::Retired, revision)
+        };
+        if self.exhausted || until <= now || evidence.1 < id {
+            return Ok(None);
+        }
+        Ok(Some((
+            until,
+            QualityAuditOutcome {
+                occurrence_sha256: intent.occurrence(),
+                epoch: intent.epoch,
+                rule_id: id,
+                scheduled_epoch_second: intent.scheduled_epoch_second,
+                report: intent.report,
+                observed: evidence.0,
+                evidence_revision: evidence.1,
+                observed_at: now,
+            },
+        )))
     }
 }

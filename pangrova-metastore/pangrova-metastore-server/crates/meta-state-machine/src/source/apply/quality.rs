@@ -4,6 +4,38 @@ use super::*;
 use meta_protocol::source::quality::*;
 
 impl Transition<'_> {
+    pub(super) fn quality_audit(
+        &mut self,
+        selected: &mut Selected<'_, '_>,
+        intent: &QualityAuditIntent,
+    ) -> Result<Mutation, PlanError> {
+        let cmd = self.cmd;
+        let Some((_, observation)) = selected.quality_audit(
+            &cmd.route,
+            &cmd.transport_actor,
+            intent,
+            cmd.observed_at,
+            self.provider,
+        )?
+        else {
+            return Err(PlanError::Denied);
+        };
+        if let Some(replay) = self.admit_ddl(selected)? {
+            return Ok(replay);
+        }
+        Ok(Mutation {
+            changes: Vec::new(),
+            entered_now: false,
+            receipt: SourceAuthorityReceipt {
+                operation_id: cmd.operation_id.clone(),
+                intent_sha256: cmd.intent_sha256,
+                applied_revision: self.applied.index,
+                absolute_deadline: cmd.absolute_deadline,
+                outcome: SourceOutcome::QualityAudit(observation),
+            },
+        })
+    }
+
     pub(super) fn quality_mutation(
         &mut self,
         selected: &mut Selected<'_, '_>,

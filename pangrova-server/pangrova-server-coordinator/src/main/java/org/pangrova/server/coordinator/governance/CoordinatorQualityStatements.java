@@ -75,14 +75,18 @@ public final class CoordinatorQualityStatements {
         var target = authorize(statement, context.session());
         String expression = QualityRuleStatements.expression(statement, target.catalog(), target.schema(),
                 target.table(), target.tableId());
-        statement.schedule().ifPresent(governance.cronScheduler()::validateSchedule);
+        statement.schedule().ifPresent(expressionToSchedule -> {
+            if (!governance.cronScheduler().usesDiscovery()) {
+                throw new IllegalStateException("Quality scheduling requires a COMBINED Coordinator with Meta");
+            }
+            governance.cronScheduler().validateSchedule(expressionToSchedule);
+        });
         Instant now = Instant.now();
         var rule = new DataQualityRule(RULE_IDS.nextLong(1L, Long.MAX_VALUE),
                 statement.ruleName(), target.catalog(), target.schema(), target.table(), expression,
                 Severity.valueOf(statement.severity()), statement.message().orElse(null), true,
                 statement.schedule().orElse(null), now, now, target.owner(), target.tableId());
         governance.statementHandler().handleCreateRule(rule);
-        governance.cronScheduler().scheduleRule(rule);
         return QualityRuleStatements.rules(List.of(rule), StatementCategory.DDL);
     }
 

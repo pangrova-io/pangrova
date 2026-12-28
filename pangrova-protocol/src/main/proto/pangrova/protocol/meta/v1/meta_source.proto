@@ -179,6 +179,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_SEMANTIC = 43;
   SOURCE_INTENT_KIND_QUALITY_RULE = 44;
   SOURCE_INTENT_KIND_QUALITY_RESULT = 45;
+  SOURCE_INTENT_KIND_QUALITY_AUDIT = 46;
 }
 
 message SourceAuthorityMutationRequest {
@@ -205,6 +206,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope semantic = 24;
     IntentEnvelope quality_rule = 25;
     IntentEnvelope quality_result = 26;
+    IntentEnvelope quality_audit = 27;
   }
 }
 
@@ -368,6 +370,20 @@ message SourceQualityRuleOutcome {
 }
 
 // Only a new START grants an upload. Replayed receipts never authorize a PUT.
+message SourceQualityAuditOutcome {
+  bytes occurrence_sha256 = 1;
+  int64 epoch = 2;
+  uint64 rule_id = 3;
+  int64 scheduled_epoch_second = 4;
+  // Scheduler report (1 skipped, 2 unconfirmed, 3 rejected), never authority evidence.
+  uint32 report = 5;
+  // 1 retired, 2 inactive, 3 absent, 4 frozen, 5 pending, 6 closed,
+  // 7 accepted, 8 failed, 9 cancelled, 10 finished. No state implies a measurement.
+  uint32 observed = 6;
+  uint64 evidence_revision = 7;
+  AnchorInstant observed_at = 8;
+}
+
 message SourceQualityResultOutcome {
   uint32 action = 1; // Reserve, Start, Ack, Verify, Commit (1 through 5).
   bytes event_sha256 = 2;
@@ -413,6 +429,7 @@ message SourceAuthorityMutationReceipt {
     SourceSemanticOutcome semantic = 27;
     SourceQualityRuleOutcome quality_rule = 28;
     SourceQualityResultOutcome quality_result = 29;
+    SourceQualityAuditOutcome quality_audit = 30;
   }
 }
 

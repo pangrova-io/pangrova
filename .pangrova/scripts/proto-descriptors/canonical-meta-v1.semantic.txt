@@ -2906,6 +2906,7 @@ file {
     field { name: "semantic" number: 24 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "semantic" }
     field { name: "quality_rule" number: 25 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "qualityRule" }
     field { name: "quality_result" number: 26 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "qualityResult" }
+    field { name: "quality_audit" number: 27 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "qualityAudit" }
     oneof_decl { name: "action" }
     reserved_range { start: 5 end: 10 }
   }
@@ -3089,6 +3090,17 @@ file {
     field { name: "committed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "committedAt" }
   }
   message_type {
+    name: "SourceQualityAuditOutcome"
+    field { name: "occurrence_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "occurrenceSha256" }
+    field { name: "epoch" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "epoch" }
+    field { name: "rule_id" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "ruleId" }
+    field { name: "scheduled_epoch_second" number: 4 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "scheduledEpochSecond" }
+    field { name: "report" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "report" }
+    field { name: "observed" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "observed" }
+    field { name: "evidence_revision" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "evidenceRevision" }
+    field { name: "observed_at" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+  }
+  message_type {
     name: "SourceQualityResultOutcome"
     field { name: "action" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "action" }
     field { name: "event_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "eventSha256" }
@@ -3135,6 +3147,7 @@ file {
     field { name: "semantic" number: 27 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSemanticOutcome" oneof_index: 0 json_name: "semantic" }
     field { name: "quality_rule" number: 28 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceQualityRuleOutcome" oneof_index: 0 json_name: "qualityRule" }
     field { name: "quality_result" number: 29 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceQualityResultOutcome" oneof_index: 0 json_name: "qualityResult" }
+    field { name: "quality_audit" number: 30 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceQualityAuditOutcome" oneof_index: 0 json_name: "qualityAudit" }
     oneof_decl { name: "outcome" }
     oneof_decl { name: "_applied_revision" }
     reserved_range { start: 5 end: 10 }
@@ -4025,6 +4038,7 @@ file {
     value { name: "SOURCE_INTENT_KIND_SEMANTIC" number: 43 }
     value { name: "SOURCE_INTENT_KIND_QUALITY_RULE" number: 44 }
     value { name: "SOURCE_INTENT_KIND_QUALITY_RESULT" number: 45 }
+    value { name: "SOURCE_INTENT_KIND_QUALITY_AUDIT" number: 46 }
   }
   enum_type {
     name: "CatalogConfigTransferReadPurpose"

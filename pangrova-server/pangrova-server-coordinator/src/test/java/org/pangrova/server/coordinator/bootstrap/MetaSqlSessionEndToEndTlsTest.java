@@ -375,10 +375,16 @@ final class MetaSqlSessionEndToEndTlsTest {
         try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)))) {
             var factory = fixture.queryRuntime(issuer, UUID.randomUUID().toString());
             var journal = new InMemoryQueryStateJournal();
-            assertThat(factory.createSqlSessionStore(journal, true)).isSameAs(fixture.store);
-            assertThatThrownBy(() -> factory.createSqlSessionStore(journal, false))
+            assertThat(factory.createSqlSessionStore(true)).isSameAs(fixture.store);
+            var config = fixture.queryConfig(issuer, UUID.randomUUID().toString());
+            var databaseOnly = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(config, null,
+                    null, null, new org.postgresql.ds.PGSimpleDataSource(), null, null, Optional.empty(),
+                    Optional.empty(), Optional.empty()));
+            assertThatThrownBy(() -> databaseOnly.createSqlSessionStore(true))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("Meta SQL session membership");
+            assertThatThrownBy(() -> factory.createSqlSessionStore(false))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("durable statement");
-            assertThatThrownBy(() -> fixture.queryRuntime(issuer, null).createSqlSessionStore(journal, true))
+            assertThatThrownBy(() -> fixture.queryRuntime(issuer, null).createSqlSessionStore(true))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("peer key");
             assertThatThrownBy(() -> factory.buildQueryManager(null, journal, null, Optional.empty(), null))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("selected Meta SQL session");
@@ -489,9 +495,10 @@ final class MetaSqlSessionEndToEndTlsTest {
     void sessionMembershipSeparatesDenialFromUnavailableAndFencesPublication() throws Exception {
         try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture();
                 var http = fixture.http(issuer)) {
-            assertThatThrownBy(() -> QueryBootstrap.sessionMembership(true, null, () -> {
-                throw new AssertionError("Meta mode selected the JDBC tenant resolver");
-            })).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> QueryBootstrap.sessionMembership(null, fixture.store))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> QueryBootstrap.sessionMembership(fixture.sessionMembership(), null))
+                    .isInstanceOf(IllegalStateException.class);
             var state = fixture.state;
             var opened = fixture.openSession();
             String path = "/v1/sql-sessions/" + opened.selection().sessionId();
@@ -2062,7 +2069,7 @@ final class MetaSqlSessionEndToEndTlsTest {
             return new MetaSqlSessionMembership(store, new MetaTenantMembership(source, ignored -> requireReady()));
         }
 
-        QueryRuntimeFactory queryRuntime(SignedOidcIssuer issuer, String peerKey) {
+        CoordinatorBootstrapConfig queryConfig(SignedOidcIssuer issuer, String peerKey) {
             var core = new CoordinatorBootstrapConfig.CoreConfig(COORDINATOR_ID, 0,
                     CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, CoordinatorDeploymentRole.QUERY,
                     "127.0.0.1");
@@ -2074,9 +2081,13 @@ final class MetaSqlSessionEndToEndTlsTest {
                     Optional.of(CoordinatorAuthenticatorFactories.select("OAUTH2")),
                     "query-admission-test-internal-secret", Map.of("issuerUri", issuer.uri(), "audience", "pangrova"),
                     peerKey);
-            var config = new CoordinatorBootstrapConfig(core, flags, CoordinatorBootstrapConfig.QueryConfig.defaults(),
+            return new CoordinatorBootstrapConfig(core, flags, CoordinatorBootstrapConfig.QueryConfig.defaults(),
                     CoordinatorBootstrapConfig.TransportConfig.defaults(),
                     CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, security, null);
+        }
+
+        QueryRuntimeFactory queryRuntime(SignedOidcIssuer issuer, String peerKey) {
+            var config = queryConfig(issuer, peerKey);
             return new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
                     config, null, null, null, null, null, null, Optional.of(sessionMembership()),
                     Optional.of(new InMemoryWorkerRegistry()), Optional.of(journalAuthority())));
@@ -2095,9 +2106,7 @@ final class MetaSqlSessionEndToEndTlsTest {
 
         SqlSessionHttp http(SignedOidcIssuer issuer, QueryManager queries, String id, QueryPeerRouting peers)
                 throws Exception {
-            var membership = QueryBootstrap.sessionMembership(true, sessionMembership(), () -> {
-                throw new AssertionError("SQL session touched the JDBC tenant resolver in Meta mode");
-            });
+            var membership = QueryBootstrap.sessionMembership(sessionMembership(), store);
             // An authenticator may assert tenant_id only after the actual signed token has been verified.
             var authenticator = new OAuth2Authenticator() {
                 @Override public AuthenticationResult authenticate(AuthenticationRequest request) {

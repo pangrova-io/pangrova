@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Control facts for immutable quality rules. SQL parsing and cron evaluation belong to
 //! the authenticated issuer. Measurements and diagnostic history are not state cells.
+mod audit;
+pub use audit::*;
 mod result;
 pub use result::*;
 mod cell;

@@ -1,8 +1,10 @@
 package org.pangrova.metastore.client;
 
+import com.google.protobuf.ByteString;
 import org.pangrova.protocol.meta.v1.WorkerLease;
 import org.pangrova.protocol.meta.v1.WorkerLifecycle;
 import org.pangrova.protocol.meta.v1.WorkerProcessFence;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -13,6 +15,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
 /** One actual Worker process's authoritative Meta registration and hard lease renewal. */
@@ -23,6 +26,9 @@ public final class WorkerHardMembership implements AutoCloseable {
     private final ScheduledExecutorService executor;
     private final AtomicBoolean draining = new AtomicBoolean();
     private final AtomicBoolean permanentlyFenced = new AtomicBoolean();
+    // Serializes only the two local task checks with a single in-flight renewal.
+    // The authority RPC and the nonblocking health gate never hold this lock.
+    private final ReentrantLock renewalGate = new ReentrantLock();
     private ScheduledFuture<?> task;
 
     /** Bind the original hard session and its bounded renewal cadence. */
@@ -69,7 +75,12 @@ public final class WorkerHardMembership implements AutoCloseable {
             if (session.unresolved()) {
                 if (session.resolvePending(deadline()).isEmpty()) return;
             } else {
-                session.renew(deadline());
+                renewalGate.lock();
+                try {
+                    session.renew(deadline());
+                } finally {
+                    renewalGate.unlock();
+                }
             }
         } catch (RuntimeException unavailable) {
             // A local rejection keeps the existing lease deadline. After dispatch,
@@ -91,10 +102,42 @@ public final class WorkerHardMembership implements AutoCloseable {
         return session.admissionReadyLease();
     }
 
+    WorkerExecutionAuthorityClient.SelectedTask readSelection(WorkerExecutionAuthorityClient authority,
+            TaskAdmissionSealRequest seal, ByteString approval) {
+        var budget = WorkerExecutionAuthorityClient.SelectionBudget.start(seal, callCap);
+        var lease = selectedReady(budget, null);
+        var selected = authority.read(seal, lease, budget, approval);
+        selectedReady(budget, lease);
+        selected.requireFresh();
+        return selected;
+    }
+
+    private WorkerLease selectedReady(WorkerExecutionAuthorityClient.SelectionBudget budget, WorkerLease original) {
+        if (draining.get() || permanentlyFenced.get()) {
+            throw new IllegalStateException("Original Worker is draining or fenced");
+        }
+        try {
+            if (!renewalGate.tryLock(budget.workflow().remainingNanos(), TimeUnit.NANOSECONDS)) {
+                throw io.grpc.Status.DEADLINE_EXCEEDED.asRuntimeException();
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw io.grpc.Status.CANCELLED.withCause(interrupted).asRuntimeException();
+        }
+        try {
+            budget.workflow().requireLive();
+            if (original != null) requireSameMembership(original);
+            return currentReadyLease();
+        } finally {
+            renewalGate.unlock();
+        }
+    }
+
     /** The exact currently committed Ready lease, never a startup-only copy. */
     public WorkerLease currentReadyLease() {
         requireLive();
-        var current = session.admissionReadyLease().orElseThrow();
+        var current = session.admissionReadyLease().orElseThrow(
+                () -> new IllegalStateException("Original Worker hard Meta lease not ready"));
         requireLive();
         return current;
     }
@@ -113,8 +156,12 @@ public final class WorkerHardMembership implements AutoCloseable {
     }
 
     /** Stop new work before physical owner drain. Unknown membership cannot become a positive receipt. */
-    public synchronized void beginDrain() {
+    public void beginDrain() {
         draining.set(true);
+        drainMembership();
+    }
+
+    private synchronized void drainMembership() {
         // Keep the same hard lease alive through the real physical drain.
         if (session.current().isEmpty() && !session.unresolved()) return;
         resolveKnown();

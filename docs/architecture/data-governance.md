@@ -108,6 +108,28 @@ for the rule ID and planned time. Reconcile the original execution with Meta
 before interpreting the result. A later timer is a separate occurrence.
 Do not resubmit the same check to infer its outcome.
 
+### Interrupted timers on the combined Meta host
+
+The elected Coordinator reports a skipped, rejected or unconfirmed timer
+once. Meta checks the live process fence and maintenance term, the tenant,
+the immutable rule ID, the table UUID and the planned second. The receipt
+separates that report from what Meta observed in one Raft transition.
+An inactive or retired rule discloses no query history. With a current
+authorized rule, Meta distinguishes no admission, a frozen request, a
+pending or closed transfer, an accepted query and its terminal state.
+
+A pending transfer may still complete. A finished query alone cannot prove
+the counts. Use the original journal frames and the versioned measurement
+to verify both passing checks and checks with failing rows. A lost audit
+reply permits one status lookup for the original request within the
+remaining deadline. An absent or unavailable receipt leaves the audit
+unconfirmed. A successor cannot write under the previous holder's term.
+
+These observations share the bounded source receipt budget and its archive
+policy. The revision and retention cut must both cover a receipt before
+retirement. Keep the corresponding archives for investigations. This path
+does not provide an unbounded actor or time-range history query.
+
 ### Manual measurement records on Meta
 
 One accepted execution measures up to 64 caller-owned rules in ascending
@@ -427,7 +449,13 @@ SELECT * FROM system.lineage.path(
 > Measured WARNING/INFO violations remain non-blocking. Actual Worker/client acceptance must be recorded
 > separately from parser or dispatch tests.
 >
-> `CronScheduler` invokes the governance handler from a leader-gated callback. The handler reloads the rule by ID before evaluating it. Persisted rule schedules are armed only after the query-owned runner is installed, so a restart never dispatches a scheduled check through the fail-closed placeholder; scheduled checks use the same configured executor as the write gate.
+> A `COMBINED` Coordinator with Meta discovers the persisted schedules
+> after its query runner is installed. The handler reloads each rule by ID and
+> submits each read under the original maintenance term. Meta checks the
+> holder, epoch and expiry when committing `QUEUED`. A stale timer cannot
+> switch to an ordinary JDBC admission. A host without this scheduler rejects
+> `SCHEDULE` before saving the rule. Manual checks and write gates keep their
+> parent execution grants.
 
 ```sql
 -- Create a quality rule
@@ -580,6 +608,12 @@ results with their captured table UUIDs; a measured `ERROR` violation blocks the
 write before durable commit intent or connector publication. An executor failure
 rejects evaluation without manufacturing row counts, even for `WARNING`/`INFO`.
 Tables with no enabled rules continue through the gate.
+
+For a Meta-managed Iceberg table, a catalog pointer change without a verified
+gate result requires an empty active rule set. Meta checks the tenant and
+table UUID in the same state-machine view as the expected table head. A rule
+added after planning blocks that change, even for a caller with ALTER access.
+An exact replay of an already accepted operation returns the original receipt.
 
 The pre-commit callback receives the tenant, catalog, schema and table name.
 The connector has yet to publish the attempt's files. The installed runner

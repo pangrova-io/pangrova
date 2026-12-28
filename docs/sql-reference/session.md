@@ -34,8 +34,8 @@ allows session management while preventing new execution grants.
 The service also records an accepted query and its
 terminal event under the selected tenant's execution grant. A terminal
 status can precede physical cleanup. The grant continues to count against
-concurrency until cleanup and retirement succeed. Deployments using the PostgreSQL session store record
-the session and its receipts in that database.
+concurrency until cleanup and retirement succeed. MetaServer owns session revisions
+and receipts even when other services still use a metadata database.
 Query admission selects an exact active revision and freezes those defaults
 for that query. A SET atomically advances the active head and records its
 assignment receipt under the accepted query UUID. A later SET does not alter

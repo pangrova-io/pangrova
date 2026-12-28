@@ -371,8 +371,10 @@ pub(super) async fn exercise(
             Some(run),
         ))
         .await;
+        let audit = Box::pin(result::audit(sm, f, &session, &scope, run)).await;
         let page = Box::pin(discovery.takeover(sm, f, page)).await;
         snapshot(sm, f).await;
+        denied(submit(sm, f, &audit).await);
         Box::pin(scheduled.after_takeover(&input, sm, f)).await;
         Box::pin(result::refuse_altered(
             sm,

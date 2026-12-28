@@ -33,6 +33,22 @@ impl LogicalRow for QualityRule {
 }
 
 impl Selected<'_, '_> {
+    /// An empty roster can still have a revision after the last rule is dropped.
+    /// Charge at most one active name to the same view as the head change.
+    pub(in crate::source) fn has_no_quality_rules(
+        &mut self,
+        tenant: &str,
+        uuid: [u8; 16],
+    ) -> io::Result<bool> {
+        let prefix = quality_table_prefix(self.generation, tenant, uuid).map_err(err)?;
+        let mut empty = false;
+        let complete = self.table_range_after::<QualityCell>(&prefix, None, 1, |_, page| {
+            empty = page.rows.is_empty();
+            Ok(())
+        })?;
+        Ok(complete && empty && !self.exhausted)
+    }
+
     pub(in crate::source) fn quality_revision(&mut self, t: &QualityTarget) -> io::Result<u64> {
         let key = quality_table_key(self.generation, &t.tenant, t.table_uuid).map_err(err)?;
         match self.table_cell(key)? {

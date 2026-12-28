@@ -75,20 +75,7 @@ final class JournalEventSql {
             )
             """ + FENCED_INSERT_OUTCOME;
     private static final String FENCED_QUERY_INSERT = LOCK_ACTIVE_GRANT + QUERY_FROM_AUTHORIZED;
-    private static final String MAINTENANCE_FENCED_QUERY_INSERT = LOCK_GRANTED_ANCHOR + """
-            , maintenance_locked AS MATERIALIZED (
-                SELECT d.expires_at FROM distributed_lease d CROSS JOIN locked
-                WHERE d.lease_key = 'maintenance-control' AND d.holder_id = ? AND d.epoch = ?
-                FOR SHARE OF d
-            ), authorized AS MATERIALIZED (
-                SELECT 1 FROM maintenance_locked m CROSS JOIN locked a
-                WHERE m.expires_at > clock_timestamp() AND a.expires_at > clock_timestamp()
-                  AND a.recovery_drain_state <> 2
-            )
-            """ + QUERY_FROM_AUTHORIZED;
     private static final int FENCE_PARAMETERS = 4;
-    private static final int MAINTENANCE_HOLDER_PARAMETER = 5;
-    private static final int MAINTENANCE_EPOCH_PARAMETER = 6;
     private static final String TASK_INSERT = "INSERT INTO task_state_journal (" + TASK_COLUMNS
             + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb, ?::jsonb)"
             + " ON CONFLICT (event_id) DO NOTHING";
@@ -233,15 +220,9 @@ final class JournalEventSql {
                 return statement.executeUpdate();
             }
         }
-        var term = event.maintenance;
-        try (var statement = connection.prepareStatement(term == null
-                ? FENCED_QUERY_INSERT : MAINTENANCE_FENCED_QUERY_INSERT)) {
+        try (var statement = connection.prepareStatement(FENCED_QUERY_INSERT)) {
             bindGrant(statement, grant.executionId(), grant.ownerId(), grant.ownerIncarnation(), grant.fencingToken());
-            if (term != null) {
-                statement.setString(MAINTENANCE_HOLDER_PARAMETER, term.holderId());
-                statement.setLong(MAINTENANCE_EPOCH_PARAMETER, term.epoch());
-            }
-            bindQuery(statement, event.query, term == null ? FENCE_PARAMETERS : MAINTENANCE_EPOCH_PARAMETER);
+            bindQuery(statement, event.query, FENCE_PARAMETERS);
             return fencedOutcome(statement);
         }
     }

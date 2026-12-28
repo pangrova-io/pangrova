@@ -54,6 +54,7 @@ impl TryFrom<source_authority_mutation_request::Action> for SourceIntent {
             Action::StorageProfile(v) => (Kind::StorageProfile, v),
             Action::ManagedIceberg(v) => (Kind::ManagedIceberg, v),
             Action::QualityResult(v) => (Kind::QualityResult, v),
+            Action::QualityAudit(v) => (Kind::QualityAudit, v),
             Action::QualityRule(v) => (Kind::QualityRule, v),
             Action::Semantic(v) => (Kind::Semantic, v),
         };

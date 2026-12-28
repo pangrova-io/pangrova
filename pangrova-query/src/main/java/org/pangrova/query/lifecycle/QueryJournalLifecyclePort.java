@@ -50,12 +50,6 @@ public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
         ScheduledQualityTerm term();
     }
 
-    /** Validate against the server-rendered read before writing any scheduled admission. */
-    @FunctionalInterface
-    interface ScheduledQualityVerifier {
-        String requireOriginal(ScheduledQualityRead read, String queryId, String originalSql, QuerySession session);
-    }
-
     /** Compare the original SQL only in memory. Persist the reporting form from state. */
     default void queuedScheduledQuality(String queryId, String originalSql, QuerySession session,
             QueryStateMachine state, ExecutionAnchor anchor, ScheduledQualityRead read) {

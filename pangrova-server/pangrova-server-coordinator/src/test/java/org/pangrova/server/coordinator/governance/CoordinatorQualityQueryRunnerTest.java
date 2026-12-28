@@ -247,19 +247,16 @@ class CoordinatorQualityQueryRunnerTest {
                 new QualityExecutionIdentity("quality-user", TENANT));
         var journal = new org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal();
         var local = org.pangrova.coordinator.query.QueryManagerCollaborators.journal(journal, null);
-        var scheduled = org.pangrova.coordinator.query.QueryManagerCollaborators.scheduledQualityJournal(
-                journal, null, CoordinatorQualityQueryRunner::requireScheduledRead);
         String id = gateway.queryId;
         var state = new org.pangrova.query.lifecycle.QueryStateMachine();
         var anchor = new org.pangrova.execution.api.ownership.ExecutionAnchor(
                 id, "owner", "boot", 1, Instant.EPOCH, Instant.ofEpochSecond(30));
         assertThatThrownBy(() -> local.queuedScheduledQuality(id, gateway.sql, gateway.session,
                 state, anchor, gateway.read)).isInstanceOf(UnsupportedOperationException.class);
-        assertThatThrownBy(() -> scheduled.queuedScheduledQuality(id, gateway.sql, gateway.session,
-                state, anchor, () -> term)).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> scheduled.queuedScheduledQuality("other", gateway.sql, gateway.session,
-                state, anchor, gateway.read)).isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("anchor");
+        assertThatThrownBy(() -> CoordinatorQualityQueryRunner.requireScheduledRead(
+                () -> term, id, gateway.sql, gateway.session)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> CoordinatorQualityQueryRunner.requireScheduledRead(
+                gateway.read, "other", gateway.sql, gateway.session)).isInstanceOf(IllegalArgumentException.class);
         assertThat(journal.latestQueryEvent(id)).isEmpty();
         assertThat(state.hasJournalOwnership()).isFalse();
     }

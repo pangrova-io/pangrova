@@ -23,7 +23,6 @@ import java.util.concurrent.ScheduledExecutorService;
  * The caller owns the renewal scheduler, process ledger and physical task drain.
  */
 public final class WorkerMetaSession implements AutoCloseable {
-    private final Duration callCap;
     private final MetaClientDeployment deployment;
     private final WorkerMetaMembershipDeployment membership;
     private final WorkerExecutionAuthorityClient executionAuthority;
@@ -31,7 +30,7 @@ public final class WorkerMetaSession implements AutoCloseable {
     /** Pin the enrolled leaf before the first Worker registry route read. */
     public WorkerMetaSession(MetaDeploymentSettings.WorkerIdentity selected, ProcessIncarnationStore process,
             Duration lease, Duration callCap, Duration renewal, ScheduledExecutorService scheduler) {
-        this.callCap = Objects.requireNonNull(callCap, "callCap");
+        Objects.requireNonNull(callCap, "callCap");
         Objects.requireNonNull(selected, "selected");
         Objects.requireNonNull(process, "process");
         Objects.requireNonNull(scheduler, "scheduler");
@@ -99,11 +98,7 @@ public final class WorkerMetaSession implements AutoCloseable {
 
     /** Require the same Ready membership around the exact original task selection. */
     public TaskSelection readSelection(TaskAdmissionSealRequest seal, ByteString approval) {
-        var lease = membership.currentReadyLease();
-        var selected = executionAuthority.read(seal, lease, callCap, approval);
-        selected.requireFresh();
-        membership.requireSameMembership(lease);
-        membership.currentReadyLease();
+        var selected = membership.readSelection(executionAuthority, seal, approval);
         return new TaskSelection(selected.originalControlEpoch(), selected.expiresAt());
     }
 

@@ -103,6 +103,21 @@ public final class WorkerExecutionAuthorityClient {
     /** Bind the exact detached approval to the Worker read and verify its digest in the response. */
     public SelectedTask read(TaskAdmissionSealRequest seal, WorkerLease localLease, Duration cap,
             ByteString approval) {
+        return read(seal, localLease, SelectionBudget.start(seal, cap), approval);
+    }
+
+    /** Start before joining a renewal. Both membership checks share the same clock samples as the RPC. */
+    record SelectionBudget(Instant deadline, MetaCallDeadline workflow) {
+        static SelectionBudget start(TaskAdmissionSealRequest seal, Duration cap) {
+            var task = Instant.ofEpochMilli(seal.getDeadlineEpochMs());
+            var call = MetaCallDeadline.absoluteAfter(cap);
+            var end = task.isBefore(call) ? task : call;
+            return new SelectionBudget(end, MetaCallDeadline.start(end, cap));
+        }
+    }
+
+    SelectedTask read(TaskAdmissionSealRequest seal, WorkerLease localLease, SelectionBudget budget,
+            ByteString approval) {
         if (approval.size() > SubmitTaskRequest.MAX_READ_APPROVAL_BYTES) throw denied();
         approval = MetaWireCodec.snapshot(approval);
         boolean iceberg = approval.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX);
@@ -140,15 +155,11 @@ public final class WorkerExecutionAuthorityClient {
         ByteString attemptSha =
                 ByteString.copyFrom(Sha256Digests.sha256().digest(attempt.toByteArray()));
         ByteString sealSha = ByteString.copyFrom(Sha256Digests.sha256().digest(seal.toByteArray()));
-        Instant absolute = Instant.ofEpochMilli(seal.getDeadlineEpochMs());
-        var localExpiry = MetaWireCodec.decodeInstant(localLease.getCommittedExpiresAt());
-        if (localExpiry.isBefore(absolute)) {
-            absolute = localExpiry;
-        }
         var startWall = Instant.now();
-        var statusDeadline =
-                startWall.plus(cap).isBefore(absolute) ? startWall.plus(cap) : absolute;
-        var workflow = MetaCallDeadline.start(statusDeadline, cap);
+        var localExpiry = MetaWireCodec.decodeInstant(localLease.getCommittedExpiresAt());
+        var statusDeadline = localExpiry.isBefore(budget.deadline()) ? localExpiry : budget.deadline();
+        var workflow = budget.workflow();
+        workflow.limit(statusDeadline);
         var original =
                 ReadWorkerExecutionAuthorityRequest.newBuilder()
                         .setRootRoute(MetaWireCodec.encodeRoute(root))

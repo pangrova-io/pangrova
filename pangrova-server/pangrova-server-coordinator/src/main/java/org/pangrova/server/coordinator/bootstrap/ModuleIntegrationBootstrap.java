@@ -271,9 +271,12 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         if (dataSource == null) {
             throw new IllegalStateException("Enabled governance requires the durable metadata datasource");
         }
+        var storage = org.pangrova.persistence.governance.postgresql.QualityRuleStores.jdbc(dataSource);
+        if (scheduledTerm == null && config.role().isMaintenance()) {
+            requireManualRules(storage);
+        }
         QualityRuleStore ruleStore = new org.pangrova.metadata.governance.TableControlQualityRuleStore(
-                java.util.Objects.requireNonNull(getCatalogRegistry(), "catalogRegistry").tableGovernance(),
-                org.pangrova.persistence.governance.postgresql.QualityRuleStores.jdbc(dataSource));
+                java.util.Objects.requireNonNull(getCatalogRegistry(), "catalogRegistry").tableGovernance(), storage);
         lineageEmitter = LineageBackendConfiguration.createEmitter(
                 new org.pangrova.persistence.query.postgresql.lineage.JdbcQueryLineageOutbox(dataSource));
         String lineageNamespace = System.getProperty("pangrova.lineage.namespace", "pangrova");
@@ -290,7 +293,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
                 ruleStore, qualityRuleExecutor, alerter);
         var audit = new JdbcGovernanceAuditTrail(dataSource);
         CronScheduler cronScheduler = scheduledTerm == null
-                ? new CronScheduler(handler, this::isMaintenanceLeader, audit)
+                ? new CronScheduler(handler, () -> false, audit)
                 : CronScheduler.forScheduledHandler((rule, observedEpoch, scheduledAt) -> scheduledTerm.get()
                         .filter(term -> term.epoch() == observedEpoch).flatMap(term -> {
                             var runner = qualityRunner.get();
@@ -320,6 +323,25 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
                 : null;
         LOG.info("event=governance_initialized ruleStore={} stableTagAuthority=true writeQualityGate={}",
                 ruleStore.getClass().getSimpleName(), writeQualityGate != null);
+    }
+
+    /** Inspect durable bindings before table filtering so a missing table cannot hide a live schedule. */
+    static void requireManualRules(QualityRuleStore storage) {
+        long through = storage.schedulingHorizon();
+        long after = 0;
+        while (after < through) {
+            var page = storage.schedulingPage(after, through, QualityRuleStore.MAX_SCHEDULE_PAGE);
+            if (page.lastVisited() <= after || page.lastVisited() > through) {
+                throw new IllegalStateException("Invalid quality scheduling cursor");
+            }
+            for (var rule : page.rules()) {
+                if (rule.enabled() && rule.schedule() != null && !rule.schedule().isBlank()) {
+                    throw new IllegalStateException(
+                            "Persisted quality schedules require a COMBINED Coordinator with Meta");
+                }
+            }
+            after = page.lastVisited();
+        }
     }
 
     GovernanceContext getGovernanceContext() {
@@ -356,10 +378,10 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
                 maintenanceLeader && metaSchedules != null ? term.get() : Optional.empty();
         var schedules = new MetaQualitySchedules(() -> runtime, current);
         var traces = new OtelExecutionTraceContextFactory();
-        metaSchedules = CronScheduler.forScheduledHandler((rule, epoch, at) ->
+        metaSchedules = CronScheduler.forScheduledHandler(MetaQualitySchedules.audited((rule, epoch, at) ->
                 current.get().filter(held -> held.epoch() == epoch).flatMap(held ->
                         MetaScheduledQualityRun.execute(schedules, held, rule, at, queries, traces, results,
-                                timeout, history)),
+                                timeout, history)), schedules::observe),
                 this::isMaintenanceLeader, null);
         catalogMaintenance.setQualityDiscovery(schedules.discovery(metaSchedules));
     }
@@ -405,7 +427,6 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
                     new org.pangrova.governance.quality.executor.sql.SqlQualityRuleExecutor(runner));
             qualityResultFetcher = fetcher;
             qualityRunner.set(runner);
-            governanceModule.schedulePersistedRules();
             LOG.info("event=quality_runner_installed");
         } catch (RuntimeException | Error failure) {
             qualityRunner.set(null);

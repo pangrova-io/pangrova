@@ -14,6 +14,7 @@ import org.pangrova.security.api.authentication.Authenticator;
 import org.pangrova.security.api.enums.TenantRole;
 import org.pangrova.security.api.enums.TenantStatus;
 import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.tenant.ResourceQuota;
 import org.pangrova.security.api.tenant.Tenant;
 import org.pangrova.security.authentication.AuthenticationManager;
@@ -256,9 +257,23 @@ class SqlSessionResourceIntegrationTest extends ContainerTestBase {
         private HttpFixture(AuthenticationManager authentication, DataSource source,
                 org.pangrova.query.runtime.QueryManager queries, String coordinatorId,
                 String incarnation, QueryPeerRouting peers) throws Exception {
-            super(authentication, new SqlSessionResource(SqlSessionResource.TenantMembership.from(
-                    new JdbcSqlSessionStore(source), new TenantResolver(new JdbcTenantStore(source))::resolve),
-                    authentication), TOKEN, queries, coordinatorId, incarnation, peers);
+            super(authentication, new SqlSessionResource(testMembership(source), authentication),
+                    TOKEN, queries, coordinatorId, incarnation, peers);
+        }
+
+        private static SqlSessionResource.TenantMembership testMembership(DataSource source) {
+            var store = new JdbcSqlSessionStore(source);
+            var resolver = new TenantResolver(new JdbcTenantStore(source));
+            return user -> {
+                var tenant = resolver.resolve(user)
+                        .orElseThrow(() -> new AuthorizationDeniedException("Active tenant membership is required"));
+                return new SqlSessionResource.ActiveTenant(
+                        new SqlSessionState.Owner(tenant.tenantId(), user.principal()), store, () -> {
+                            if (!tenant.isActive()) {
+                                throw new AuthorizationDeniedException("Active tenant membership is required");
+                            }
+                        });
+            };
         }
     }
 

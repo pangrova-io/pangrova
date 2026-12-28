@@ -307,6 +307,13 @@ admission, keeps the hard lease alive while physical tasks drain, then
 unregisters the exact incarnation. If enrollment or TLS verification fails,
 the Worker fails startup without attempting HTTP registration.
 
+A task selection that overlaps a hard lease renewal waits for that renewal
+before taking or confirming its Ready lease. Both checks and the single
+authority read share the original task deadline and five-second call budget.
+The returned authority expiry can further shorten the wait. An unresolved
+renewal, lost lease or local drain prevents admission. Health checks remain
+nonblocking during renewal.
+
 If a membership receipt is missing or contradicts the previous grant, the
 Worker stops admitting tasks and checks the original operation on the same
 channel. Renewal preserves the current lifecycle and cannot shorten the

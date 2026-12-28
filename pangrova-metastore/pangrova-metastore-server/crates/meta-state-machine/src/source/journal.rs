@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 pub(crate) mod closure;
 mod quality;
 pub(super) use quality::maintenance_until;
+pub(super) use quality::quality_observation;
 mod read_task;
 pub(super) use read_task::quality_expiry;
 pub use read_task::{read_accepted_task_authority, ReadTaskApproval};

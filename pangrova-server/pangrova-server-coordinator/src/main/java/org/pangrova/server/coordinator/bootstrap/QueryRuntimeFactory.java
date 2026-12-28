@@ -10,9 +10,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.query.api.submission.AsyncSubmitConfig;
 import org.pangrova.query.api.session.SqlSessionStore;
-import org.pangrova.persistence.query.postgresql.session.JdbcSqlSessionStore;
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort;
-import org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner;
 import org.pangrova.query.lifecycle.TenantAdmissionPort;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.query.runtime.QueryManagerContext;
@@ -86,45 +84,20 @@ final class QueryRuntimeFactory {
                 config, dependencies.metadataDataSource(), processIdentity);
     }
 
-    SqlSessionStore createSqlSessionStore(QueryStateJournal journal, boolean durableStatementOwner) {
+    MetaSqlSessionStore createSqlSessionStore(boolean durableStatementOwner) {
         var config = dependencies.config();
         var meta = dependencies.selectedMetaMembership();
         boolean eligible = durableStatementOwner
                 && config.securityEnabled() && config.tenantEnabled() && config.securityConfig() != null
                 && config.securityConfig().authenticatesClients() && config.securityConfig().queryPeerKey() != null;
-        if (meta.isPresent()) {
-            if (!eligible) {
-                throw new IllegalStateException(
-                        "Meta SQL session endpoint requires durable statement ownership, authenticated "
-                                + "tenancy and a configured query peer key");
-            }
-            return selectSqlSessionStore(meta.map(MetaSqlSessionMembership::store),
-                    dependencies.metaWorkerRegistry(), dependencies.metadataDataSource());
-        }
-        var modules = dependencies.moduleBootstrap();
-        if (!eligible || modules == null || modules.getTenantResolver() == null || modules.getQuotaChecker() == null
-                || journal.durableRetirement().isEmpty()) {
-            return null;
-        }
-        return selectSqlSessionStore(java.util.Optional.empty(), dependencies.metaWorkerRegistry(),
-                dependencies.metadataDataSource());
-    }
-
-    /** Selects one SQL session authority; Meta mode never falls back to the legacy JDBC authority. */
-    static SqlSessionStore selectSqlSessionStore(java.util.Optional<SqlSessionStore> metaStore,
-            java.util.Optional<WorkerRegistry> metaRegistry, DataSource metadataDataSource) {
-        if (metaStore.isPresent()) {
-            LOG.info("event=sql_session_store_selected type=MetaServer");
-            return metaStore.orElseThrow();
-        }
-        if (metaRegistry.isPresent()) {
+        if (meta.isEmpty() && !eligible) return null;
+        if (!eligible) {
             throw new IllegalStateException(
-                    "Meta mode requires MetaSqlSessionStore; no SQL session authority may be silently disabled");
+                    "Meta SQL session endpoint requires durable statement ownership, authenticated "
+                            + "tenancy and a configured query peer key");
         }
-        if (metadataDataSource == null) {
-            return null;
-        }
-        return new JdbcSqlSessionStore(metadataDataSource);
+        return meta.orElseThrow(() -> new IllegalStateException(
+                "Durable SQL sessions require Meta SQL session membership and QueryJournal")).store();
     }
 
     org.pangrova.ai.control.embedding.EmbeddingModelRegistry createEmbeddingModelRegistry() {
@@ -175,7 +148,7 @@ final class QueryRuntimeFactory {
                     queryDispatcher, queryEvents, stateJournal.commitsLineageFacts(),
                     dependencies.operatorStats());
             QueryJournalLifecyclePort journal = org.pangrova.coordinator.query.QueryManagerCollaborators
-                    .scheduledQualityJournal(stateJournal, audit, CoordinatorQualityQueryRunner::requireScheduledRead);
+                    .journal(stateJournal, audit);
             if (dependencies.metaQueryJournal().isPresent()) {
                 journal = dependencies.metaQueryJournal().orElseThrow().open(journal, dependencies.operatorStats());
             }

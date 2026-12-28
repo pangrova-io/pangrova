@@ -1308,6 +1308,7 @@ pub enum SourceIntent {
     ManagedFormat(crate::managed::format::ManagedFormatIntent),
     Quality(Box<crate::source::quality::QualityIntent>),
     QualityResult(Box<crate::source::quality::QualityResultIntent>),
+    QualityAudit(Box<crate::source::quality::QualityAuditIntent>),
     Semantic(Box<crate::source::semantic::SemanticIntent>),
     ManagedIcebergCatalog(crate::managed::iceberg::ManagedIcebergCatalogIntent),
     FileSpace(Box<crate::source::file::FileSpaceIntent>),
@@ -1350,6 +1351,7 @@ impl SourceIntent {
             | Self::FileSpace(_)
             | Self::Quality(_)
             | Self::QualityResult(_)
+            | Self::QualityAudit(_)
             | Self::Semantic(_)
             | Self::StorageProfile(_) => Ok(()),
         }
@@ -1372,6 +1374,7 @@ impl SourceIntent {
             SourceIntent::ManagedFormat(_) => 37,
             SourceIntent::Quality(_) => 44,
             SourceIntent::QualityResult(_) => 45,
+            SourceIntent::QualityAudit(_) => 46,
             SourceIntent::Semantic(_) => 43,
             SourceIntent::ManagedIcebergCatalog(_) => {
                 crate::managed::iceberg::MANAGED_ICEBERG_INTENT_TAG
@@ -1429,6 +1432,7 @@ impl SourceIntent {
             SourceIntent::ManagedFormat(i) => i.append(p)?,
             SourceIntent::Quality(i) => i.append(p)?,
             SourceIntent::QualityResult(i) => i.append(p)?,
+            SourceIntent::QualityAudit(i) => i.append(p)?,
             SourceIntent::Semantic(i) => i.append(p)?,
             SourceIntent::ManagedIcebergCatalog(i) => i.append(p)?,
             SourceIntent::FileSpace(i) => {
@@ -1460,6 +1464,9 @@ impl SourceIntent {
             }
             41 => SourceIntent::FileSpace(Box::new(crate::source::file::FileSpaceIntent::read(r)?)),
             44 => SourceIntent::Quality(Box::new(crate::source::quality::QualityIntent::read(r)?)),
+            46 => SourceIntent::QualityAudit(Box::new(
+                crate::source::quality::QualityAuditIntent::read(r)?,
+            )),
             45 => SourceIntent::QualityResult(Box::new(
                 crate::source::quality::QualityResultIntent::read(r)?,
             )),
@@ -1634,6 +1641,7 @@ impl SourceIntent {
             .is_ok(),
             (Self::Quality(i), SourceOutcome::Quality(o)) => i.matches_outcome(o),
             (Self::QualityResult(i), SourceOutcome::QualityResult(o)) => i.matches_outcome(o),
+            (Self::QualityAudit(i), SourceOutcome::QualityAudit(o)) => i.matches_outcome(o),
             (Self::Semantic(i), SourceOutcome::Semantic(o)) => i.matches_outcome(o),
             (Self::ManagedIcebergCatalog(i), SourceOutcome::ManagedIcebergCatalog(o)) => {
                 i.matches_outcome(o)
@@ -1766,6 +1774,7 @@ impl SourceIntent {
             ),
             Self::Quality(i) => i.transport_subject(),
             Self::QualityResult(i) => i.transport_subject(),
+            Self::QualityAudit(i) => i.transport_subject(),
             Self::Semantic(i) => i.transport_subject(),
             Self::ManagedIcebergCatalog(i) => {
                 (Role::Coordinator, i.coordinator_certificate_sha256, None)
@@ -1873,6 +1882,7 @@ impl SourceAuthorityCommand {
             SourceIntent::Semantic(i) => Some(i.operation_id()?),
             SourceIntent::Quality(i) => Some(i.operation_id()?),
             SourceIntent::QualityResult(i) => Some(i.operation_id()?),
+            SourceIntent::QualityAudit(i) => Some(i.operation_id()),
             _ => None,
         };
         if required_operation.is_some_and(|id| operation_id != id) {
@@ -2085,6 +2095,7 @@ pub enum SourceOutcome {
     },
     Quality(crate::source::quality::QualityOutcome),
     QualityResult(crate::source::quality::QualityResultOutcome),
+    QualityAudit(crate::source::quality::QualityAuditOutcome),
     Semantic(crate::source::semantic::SemanticOutcome),
     ManagedIcebergCatalog(crate::managed::iceberg::ManagedIcebergCatalogOutcome),
     FileSpace {
@@ -2333,6 +2344,10 @@ impl SourceAuthorityReceipt {
                 p.extend([10, action]);
                 p.extend(state_sha256);
             }
+            SourceOutcome::QualityAudit(ref outcome) => {
+                p.push(23);
+                outcome.append(&mut p, self.applied_revision, self.absolute_deadline)?;
+            }
             SourceOutcome::QualityResult(ref outcome) => {
                 p.push(22);
                 outcome.append(&mut p)?;
@@ -2580,6 +2595,9 @@ impl SourceAuthorityReceipt {
                 }
             }
             21 => SourceOutcome::Quality(crate::source::quality::QualityOutcome::read(&mut r)?),
+            23 => SourceOutcome::QualityAudit(crate::source::quality::QualityAuditOutcome::read(
+                &mut r,
+            )?),
             22 => SourceOutcome::QualityResult(crate::source::quality::QualityResultOutcome::read(
                 &mut r,
             )?),

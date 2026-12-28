@@ -8,6 +8,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
+import org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment;
 import org.pangrova.protocol.meta.v1.QualityRuleObservation;
 import org.pangrova.protocol.meta.v1.QualityRulesObservation;
 import org.pangrova.protocol.meta.v1.ReadQualityRulesRequest;
@@ -265,6 +266,18 @@ public final class QualityRuleAuthorityClient {
     /** Bind internal discovery to the original registered process and elected maintenance term. */
     public QualityScheduleReader schedules(CoordinatorProcessFence holder, long epoch) {
         return new QualityScheduleReader(channel, route, holder, epoch);
+    }
+
+    /** Write a single audit receipt. On a lost acknowledgement only a status read is allowed. */
+    public QualityScheduleAudit.Receipt observeSchedule(CoordinatorProcessFence holder, long epoch,
+            CurrentCoordinatorEnrollment enrollment, String tenant, UUID table, long ruleId, Instant scheduledAt,
+            QualityScheduleAudit.Report report, Instant deadline, MetaCallDeadline budget) {
+        if (!SourceAuthorityChecks.digestMatches(localCertificate, enrollment.getCertificateSha256())) {
+            throw Status.PERMISSION_DENIED.asRuntimeException();
+        }
+        var original = new QualityScheduleAudit.Original(epoch, tenant, table, ruleId, scheduledAt, report);
+        var request = original.request(route, holder, enrollment, deadline);
+        return QualityScheduleAudit.submit(channel, original, request, deadline, budget);
     }
 
     private void requireChannel(Intent intent) {

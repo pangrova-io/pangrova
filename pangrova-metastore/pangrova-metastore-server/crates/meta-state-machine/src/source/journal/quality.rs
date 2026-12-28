@@ -61,3 +61,82 @@ pub(in crate::source) fn maintenance_until(
         .filter(|term| term.held_by(fence, epoch, now))
         .map(|term| term.expires_at))
 }
+
+// The immutable query ID and its scoped idempotency index must agree, including
+// on absence. A timeout is never proof of non-acceptance or of a result.
+pub(in crate::source) fn quality_observation(
+    selected: &mut Selected<'_, '_>,
+    intent: &meta_protocol::source::quality::QualityAuditIntent,
+    principal: &str,
+    now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<
+    Option<(
+        meta_protocol::source::quality::QualityObservation,
+        u64,
+        Option<InstantValue>,
+    )>,
+> {
+    use journal::TerminalQueryState as T;
+    use meta_protocol::source::{quality::QualityObservation as O, query::scheduled_query_id};
+    let Some((authority, _)) = selected_journal_policy(selected, provider)? else {
+        return Ok(None);
+    };
+    let max = authority.policy.maximum_event_bytes;
+    let key = intent.occurrence();
+    let query = scheduled_query_id(&key);
+    let index = selected_index(selected, principal, key)?;
+    let primary = selected_record(selected, &query, max)?;
+    let admission = selected.admission_record(query.as_bytes())?;
+    if selected.exhausted {
+        return Ok(None);
+    }
+    let Some((rev, admission)) = admission else {
+        return Ok((index.is_none() && primary.is_none()).then_some((
+            O::Absent,
+            intent.rule_id,
+            None,
+        )));
+    };
+    let QueryOrigin::ScheduledRun(run) = admission.origin else {
+        return Ok(None);
+    };
+    if run.epoch != intent.epoch
+        || run.holder_generation != intent.holder.generation
+        || run.holder_token != intent.holder.token
+        || run.rule_id != intent.rule_id
+        || run.scheduled_epoch_second != intent.scheduled_epoch_second
+        || admission.owner.tenant != intent.tenant
+        || admission.owner.principal != principal
+    {
+        return Ok(None);
+    }
+    let Some((revision, record)) = primary else {
+        return Ok(index.is_none().then_some((O::Frozen, rev, None)));
+    };
+    let expected = QueryJournalIdempotency::for_record(&record, max).map_err(err)?;
+    if index != Some((revision, expected))
+        || revision <= rev
+        || record.require_original_admission(&admission).is_err()
+        || !record.require_retained_at(now).map_err(err)?
+    {
+        return Ok(None);
+    }
+    let expiry = record
+        .accepted()
+        .map(|v| v.replay_valid_through())
+        .transpose()
+        .map_err(err)?
+        .flatten();
+    let observed = match record {
+        QueryJournalRecord::Closed { .. } => O::Closed,
+        QueryJournalRecord::Pending(_) => O::Pending,
+        QueryJournalRecord::Accepted { value, .. } => match value.terminal.map(|v| v.state) {
+            None => O::Accepted,
+            Some(T::Failed) => O::Failed,
+            Some(T::Cancelled) => O::Cancelled,
+            Some(T::Finished) => O::Finished,
+        },
+    };
+    Ok(Some((observed, revision, expiry)))
+}

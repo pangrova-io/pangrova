@@ -125,7 +125,7 @@ macro_rules! typed_tag_pattern {
         $lit
     };
     (dynamic) => {
-        22..=31 | 37 | 40..=45
+        22..=31 | 37 | 40..=46
     };
 }
 
@@ -872,7 +872,7 @@ mod tests {
                 );
             }
         }
-        let dynamic_range = |tag: u16| matches!(tag, 22..=31 | 37 | 40..=45);
+        let dynamic_range = |tag: u16| matches!(tag, 22..=31 | 37 | 40..=46);
         for tag in &fixed {
             assert!(
                 !dynamic_range(*tag),
