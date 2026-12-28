@@ -20,7 +20,7 @@ public final class MetadataGrants {
     }
 
     private static final List<String> CHECKS = List.of("SELECT", "SHOW_SCHEMAS", "SHOW_TABLES", "SHOW_COLUMNS",
-            "CREATE_TABLE", "ALTER");
+            "CREATE_TABLE", "ALTER", "INSERT");
     private final List<RoleGrants> roles;
     private final Map<Scope, Integer> index;
 

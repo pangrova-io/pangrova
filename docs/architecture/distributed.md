@@ -15,7 +15,11 @@ artifact. PostgreSQL and process-local Memory implementations are separate
 artifacts. Core receives these contracts explicitly; it cannot select a Memory backend.
 
 `CoordinatorLeaseBootstrap` in Server discovers CoordinationProviderFactory registrations and selects the configured ID or alias.
-JDBC is the default. Each factory returns the lease and registry for a single authority.
+JDBC is the default control lease backend. With Meta enabled, Coordinator registration and endpoint
+discovery belong exclusively to Meta. A mixed deployment opens only the control leases still needed
+for SQL-fenced operations. A standalone Meta maintenance process without table scheduling opens no
+external lease provider. Deployments without Meta continue to use the selected backend for both
+the control leases and Coordinator registration.
 The Server rejects duplicate names and incompatible factory versions before opening a provider. The optional ZooKeeper provider consumes the narrow
 persistence API and Coordination values alongside its quorum SDK. The shared
 DataSource belongs to Server; PostgreSQL operations close borrowed connections,

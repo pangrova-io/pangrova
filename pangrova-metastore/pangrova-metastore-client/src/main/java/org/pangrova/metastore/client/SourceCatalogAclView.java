@@ -323,6 +323,11 @@ public final class SourceCatalogAclView {
             return schema != null && table != null && authorizedScope("CREATE_TABLE", catalog, schema, table);
         }
 
+        /** A name-only grant cannot follow replacement of an Iceberg table UUID. */
+        public boolean canInsertAllTables(String catalog, String schema) {
+            return schema != null && authorizedScope("INSERT", catalog, schema, null);
+        }
+
         /** A grant bound only to an old table name cannot authorize a replacement UUID. */
         public boolean canAlterAllTables(String catalog, String schema) {
             return schema != null && authorizedScope("ALTER", catalog, schema, null);

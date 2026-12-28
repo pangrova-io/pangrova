@@ -31,7 +31,25 @@ import java.util.Set;
  * Resolves the configured SDK catalog type without substituting another backend.
  * Delegates catalog construction to Iceberg CatalogUtil or RESTCatalog directly.
  */
-public class IcebergConnectorFactory implements ConnectorFactory {
+public class IcebergConnectorFactory implements ConnectorFactory,
+        org.pangrova.connector.api.plugin.ManagedInsertFactory {
+    @Override
+    public org.pangrova.connector.api.metadata.ConnectorOutputHandleCodec managedOutputCodec() {
+        return new org.pangrova.connector.iceberg.handle.IcebergOutputHandleCodec();
+    }
+
+    @Override
+    public Sink bindManagedInsert(Map<String, String> resolved, Metadata metadata,
+            org.pangrova.connector.api.session.ConnectorSession session,
+            org.pangrova.connector.api.metadata.ConnectorOutputTableHandle handle, long deadlineEpochMs) {
+        var properties = normalizeCatalogProperties(resolved);
+        if (!"meta".equals(properties.get("type")) || !IcebergScopedFileIO.isS3(properties)) {
+            throw new IllegalArgumentException("Managed INSERT requires the selected Meta S3 deployment");
+        }
+        IcebergScopedFileIO.validate(properties);
+        return new IcebergManagedInsert(properties, metadata, session,
+                (org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle) handle, deadlineEpochMs);
+    }
 
     private static final String CATALOG_TYPE_KEY = "catalog-type";
     private static final String CATALOG_TYPE_REST = "rest";
@@ -100,7 +118,7 @@ public class IcebergConnectorFactory implements ConnectorFactory {
             properties.forEach(hadoopConf::set);
             FileIO selected;
             if (IcebergScopedFileIO.isScoped(properties)) {
-                selected = IcebergScopedFileIO.create(properties);
+                selected = IcebergScopedFileIO.managedS3(properties);
             } else {
                 selected = new HadoopFileIO(hadoopConf);
             }

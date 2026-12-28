@@ -143,6 +143,34 @@ final class TaskWindowRecoveryTest {
     }
 
     @Test
+    void insertReservesAnExternalWriteAndCannotBorrowAReadWindow() throws Exception {
+        try (var f = new Fixture()) {
+            var deadline = now().plusSeconds(5);
+            var seal = originalSeal(deadline);
+            var window = f.recovery.readOutput(ReadTaskWindow.Source.icebergInsert(), seal,
+                    object("roster", seal.getSerializedSize()), Sha256Digests.sha256Hex(seal.toByteArray()),
+                    Instant.ofEpochMilli(seal.getDeadlineEpochMs()));
+            var write = window.reserve(OP, deadline).original();
+            var report = finished(seal).toBuilder()
+                    .setNativeTaskStats(org.pangrova.protocol.v2.NativeTaskStats.getDefaultInstance())
+                    .setOutputManifestChecksum(ProtocolChecksums.sha256(ByteString.copyFromUtf8("manifest"))).build();
+            window.validateTerminal(seal, report);
+            assertThrows(IllegalArgumentException.class, () -> output(f, seal).validateTerminal(seal, report));
+            assertThrows(IllegalArgumentException.class, () -> window.validateTerminal(seal, finished(seal)));
+            assertThrows(IllegalArgumentException.class, () -> window.validateTerminal(seal,
+                    report.toBuilder().clearOutputManifestChecksum().build()));
+            assertThrows(IllegalArgumentException.class, () -> window.validateTerminal(seal,
+                    report.toBuilder().setOutputManifestChecksum(report.getOutputManifestChecksum().toBuilder()
+                            .setDigest(ByteString.copyFrom(new byte[32]))).build()));
+            assertEquals("iceberg-insert-output/v1", write.getWindowId().toStringUtf8());
+            assertEquals(TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_EXTERNAL_WRITES,
+                    write.getReserve().getSink());
+            assertEquals(TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_PURE_IDEMPOTENT,
+                    output(f, seal).reserve(OP, deadline).original().getReserve().getSink());
+        }
+    }
+
+    @Test
     void qualityWindowIsExclusiveToTheSignedReadPurpose() {
         var split = physicalRead();
         var counts = ReadTaskWindow.Source.quality(split, 1);

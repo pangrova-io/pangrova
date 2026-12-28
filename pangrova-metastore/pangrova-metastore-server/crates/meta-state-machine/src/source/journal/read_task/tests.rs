@@ -104,6 +104,7 @@ fn accepted_event_never_authorizes_another_principal_owner_assignment_or_termina
     let intent = intent();
     let approval = ReadTaskApproval {
         iceberg: None,
+        insert: None,
         quality: None,
         tenant: "tenant".into(),
         principal: "reader".into(),
@@ -259,18 +260,19 @@ fn one_pin_excludes_local_work_writes_windows_and_exhaustion() {
     let (window_root, slot) = dispatched(&anchor, &route, &task, participant);
     let identity = window_root.identity.clone();
     let install = |root: &TaskWindowRoot, slot: &TaskWindowSlot| {
+        let identity = &root.identity;
         root.validate_with_slots(std::slice::from_ref(slot))
             .unwrap();
         let mut put = AtomicBatch::new(limits);
         put.put(
             Family::State,
-            &task_window_root_key(1, &identity).unwrap(),
+            &task_window_root_key(1, identity).unwrap(),
             &root.encode(9).unwrap(),
         )
         .unwrap();
         put.put(
             Family::State,
-            &task_window_slot_key(1, &identity, 0).unwrap(),
+            &task_window_slot_key(1, identity, 0).unwrap(),
             &slot.encode(9).unwrap(),
         )
         .unwrap();
@@ -338,6 +340,27 @@ fn one_pin_excludes_local_work_writes_windows_and_exhaustion() {
         assert!(check(&pinned, &anchor, 64));
     };
     reject_nonmatching_dispatches(deny);
+    let insert = |view: &ReadView<'_>| check_issued(view, &anchor, 64, window::Issued::Insert(3));
+    assert!(!insert(&pinned));
+    let mut remove = AtomicBatch::new(limits);
+    for key in [
+        task_window_root_key(1, &identity).unwrap(),
+        task_window_slot_key(1, &identity, 0).unwrap(),
+    ] {
+        remove.delete(Family::State, &key).unwrap();
+    }
+    assert_eq!(db.commit(remove).unwrap(), CommitOutcome::Applied);
+    let mut output = window_root.clone();
+    let mut write = slot.clone();
+    output.identity.window_id = b"iceberg-insert-output/v1".to_vec();
+    write.identity = output.identity.clone();
+    install(&output, &write);
+    assert!(!insert(&db.read_view().unwrap()));
+    write.sink = TaskWindowSinkContract::ExternalWrites;
+    install(&output, &write);
+    assert!(insert(&db.read_view().unwrap()));
+    assert!(!check(&db.read_view().unwrap(), &anchor, 64));
+    assert!(check(&pinned, &anchor, 64));
     drop(pinned);
     drop(db);
     std::fs::remove_dir_all(root).unwrap();

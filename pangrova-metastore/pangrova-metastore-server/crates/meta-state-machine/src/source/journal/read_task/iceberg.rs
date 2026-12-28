@@ -2,6 +2,7 @@
 //! Read the signed roster and ACL at the same apply cut as the journal,
 //! execution owner, Worker, window and participant. No cached authority.
 use super::*;
+use crate::source::worker::IcebergWriteHead;
 use meta_protocol::managed::iceberg::IcebergTaskSelection;
 
 pub(super) fn authorized(
@@ -14,7 +15,7 @@ pub(super) fn authorized(
     mut expires_at: InstantValue,
     route: &MetaScopeRoute,
     provider: &rustls::crypto::CryptoProvider,
-) -> io::Result<Option<InstantValue>> {
+) -> io::Result<Option<(InstantValue, Option<Box<IcebergWriteHead>>)>> {
     let Some(mut request) = input.request(&approval.tenant, &approval.principal) else {
         return Ok(None);
     };
@@ -49,9 +50,27 @@ pub(super) fn authorized(
             return Ok(None);
         }
     }
-    let actual = crate::source::read::select_iceberg_input(selected, &request, now, expires_at)?;
-    Ok(
-        (!selected.exhausted && actual.as_ref().is_some_and(|v| input.admits(v)))
-            .then_some(expires_at),
-    )
+    let insert = approval.insert.is_some();
+    let Some(actual) =
+        crate::source::read::select_iceberg_input(selected, &request, now, expires_at, insert)?
+    else {
+        return Ok(None);
+    };
+    if selected.exhausted {
+        return Ok(None);
+    }
+    let expires = expires_at.min(actual.valid_through);
+    if !insert {
+        return Ok(input.admits(&actual).then_some((expires, None)));
+    }
+    if !input.matches_unfiltered_target(&actual) {
+        return Ok(None);
+    }
+    let head = IcebergWriteHead {
+        canonical_metadata_ref: actual.metadata_reference().map_err(err)?,
+        table_location: actual.table.location,
+        metadata_location: actual.table.metadata_location,
+        format_version: actual.table.format_version,
+    };
+    Ok(Some((expires, Some(Box::new(head)))))
 }

@@ -114,14 +114,24 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
     }
 
     static SourceIssuerIntentCodec.Issuer attestWriteQuality(SqlSessionAdmission selection,
-            SourceIssuerAuthorityClient client, org.pangrova.metastore.client.WriteQualityRules.Original gate,
+            CoordinatorMetaRuntime runtime, org.pangrova.metastore.client.WriteQualityRules.Original gate,
             Instant expires, MetaCallDeadline workflow) {
         var original = original(selection);
         if (!original.binding.acceptanceSha256().equals(gate.acceptanceSha256())) {
             throw new SecurityException("Write quality admission changed");
         }
-        attestDdl(selection, client, gate.owner(), gate.scope().tenant(), gate.scope().principal(), selection.queryId(),
-                gate.statementSha256(), expires, workflow);
+        var scope = gate.scope();
+        if (original.foreground == null || !(original.foreground.requireCurrent()
+                instanceof MetaQueryJournalLifecycle.AdmissionGuard admission)) {
+            throw new SecurityException("Write requires the authenticated foreground admission");
+        }
+        admission.identity().run();
+        var membership = new MetaTenantMembership(runtime.sourceCatalogAuthority(), runtime::requireTenantReady)
+                .resolve(scope.principal(), scope.tenant(), java.util.OptionalLong.of(scope.authorizationRevision()),
+                        expires, workflow);
+        var current = new Foreground(original.foreground.verifiedAt(), admission.forPublication(membership));
+        attest(selection, runtime.sourceIssuerAuthority(), gate.owner(), scope.tenant(), scope.principal(),
+                selection.queryId(), gate.statementSha256(), expires, workflow, current);
         return original.request.issuer();
     }
 
@@ -150,8 +160,14 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
     private static String attestDdl(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
             SourceCatalogIntentCodec.DdlOwner owner, String tenant, String principal, String queryId,
             String statement, Instant expires, MetaCallDeadline workflow) {
+        return attest(selection, client, owner, tenant, principal, queryId, statement, expires, workflow,
+                original(selection).foreground);
+    }
+
+    private static String attest(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
+            SourceCatalogIntentCodec.DdlOwner owner, String tenant, String principal, String queryId,
+            String statement, Instant expires, MetaCallDeadline workflow, Foreground guard) {
         var original = original(selection);
-        var guard = original.foreground;
         var issuer = original.request.issuer();
         if (guard == null || !original.binding.owner().equals(owner)
                 || !issuer.owner().equals(new Owner(tenant, principal))

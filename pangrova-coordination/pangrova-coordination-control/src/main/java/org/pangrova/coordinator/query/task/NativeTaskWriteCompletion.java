@@ -149,7 +149,7 @@ final class NativeTaskWriteCompletion {
         if (writeCommitTracker == null) {
             return WriteCommitOutcome.proceed(null);
         }
-        if (catalogRegistry == null) {
+        if (catalogRegistry == null && writeCommitTracker.managedInserts().isEmpty()) {
             return withoutWrite(queryId);
         }
 
@@ -291,7 +291,11 @@ final class NativeTaskWriteCompletion {
     private CatalogCommit commitCatalog(NativeWriteCommitTracker.WriteCommitState writeState,
             WriteCommitEntry intent, ExecutionAnchor owner,
             org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Publication publication) {
-        CatalogHandle catalogHandle = catalogRegistry.getCatalog(writeState.catalogName());
+        var approval = writeCommitTracker.managedInserts().isPresent()
+                ? writeCommitTracker.managedApproval(intent.queryId(), writeState) : null;
+        CatalogHandle catalogHandle = approval == null
+                ? catalogRegistry.getCatalog(writeState.catalogName()) : approval.catalog();
+        if (approval != null && publication == null) throw new SecurityException("Missing managed INSERT permit");
         if (!(catalogHandle instanceof ConnectorCatalogHandle connectorCatalog)) {
             throw new IllegalStateException(
                     "Distributed write catalog is no longer a connector catalog");
@@ -310,7 +314,8 @@ final class NativeTaskWriteCompletion {
             }
             return new CatalogCommit(runtime.commit(owner, catalogHandle.getDescriptor(), boundHandle, intent), null);
         }
-        ConnectorMetadata metadata = catalogHandle.getMetadata(writeState.session());
+        ConnectorMetadata metadata = approval == null
+                ? catalogHandle.getMetadata(writeState.session()) : approval.metadata();
         boolean required = DynamicTableRewriter.isInternalExecution(writeState.session())
                 && writeCommitJournal.requiresPublication(intent);
         var committed = RequiredWritePublication.commit(writeCommitJournal, metadata, writeState.session(),
@@ -350,7 +355,9 @@ final class NativeTaskWriteCompletion {
         boolean allowed;
         try {
             if (managed != null) {
-                var catalog = catalogRegistry.getCatalog(intent.catalogName());
+                var catalog = writeCommitTracker.managedInserts().isPresent()
+                        ? writeCommitTracker.managedApproval(queryId, writeState).catalog()
+                        : catalogRegistry.getCatalog(intent.catalogName());
                 if (catalog == null) throw new IllegalStateException("Missing write catalog");
                 if (managed.managed(catalog.getDescriptor())) {
                     var admission = writeCommitTracker.requireAdmission(queryId, writeState);

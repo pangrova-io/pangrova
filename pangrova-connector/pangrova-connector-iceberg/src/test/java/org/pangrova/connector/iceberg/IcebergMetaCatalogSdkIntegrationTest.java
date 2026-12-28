@@ -95,6 +95,42 @@ class IcebergMetaCatalogSdkIntegrationTest {
     }
 
     @Test
+    void scopedS3RequiresTheExplicitMetaAuthorityAndRejectsAnotherBackend() {
+        var config = new java.util.HashMap<>(Map.of("type", "meta", "warehouse", "s3://bucket/warehouse",
+                "native.storage.s3.endpoint", "https://storage.example.com", "native.storage.s3.region", "us-east-1",
+                "native.storage.s3.path-style-access", "true", "native.storage.s3.tls-enabled", "true",
+                "native.storage.s3.access-key", "fixture", "native.storage.s3.secret-key", "fixture-secret"));
+        var factory = new IcebergConnectorFactory();
+        factory.validateConfiguration(config);
+        assertThatThrownBy(() -> factory.create(CATALOG, config, () -> Optional.empty()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("verified internal Meta");
+        assertThatThrownBy(() -> IcebergScopedFileIO.create(config))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("JDBC");
+        var authority = new FixtureAuthority();
+        var connector = factory.create(CATALOG, config, context(authority));
+        try {
+            var metadata = (IcebergMetadata) connector.getMetadata(SESSION);
+            metadata.createSchema(SESSION, NAMESPACE, Map.of());
+            assertThat(authority.namespace(NAMESPACE)).isPresent();
+        } finally {
+            connector.shutdown();
+        }
+        for (String key : List.of("uri", "native.storage.oss.endpoint", "io-impl", "jdbc.user")) {
+            var mixed = new java.util.HashMap<>(config);
+            mixed.put(key, "other");
+            assertThatThrownBy(() -> factory.create(CATALOG, mixed, context(authority)))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        config.remove("type");
+        assertThatThrownBy(() -> factory.create(CATALOG, config, context(authority)))
+                .isInstanceOf(IllegalArgumentException.class);
+        config.put("type", "meta");
+        config.put("warehouse", "oss://bucket/warehouse");
+        assertThatThrownBy(() -> factory.create(CATALOG, config, context(authority)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void namespacePatchCannotUseAnotherNamespacesRevision() throws Exception {
         var authority = new FixtureAuthority();
         var connector = createConnector(authority);
@@ -777,7 +813,12 @@ class IcebergMetaCatalogSdkIntegrationTest {
     }
 
     private Connector createConnector(FixtureAuthority authority) {
-        ConnectorContext context = new ConnectorContext() {
+        return new IcebergConnectorFactory().create(CATALOG,
+                Map.of("type", "meta", "warehouse", warehouse.toUri().toString()), context(authority));
+    }
+
+    private static ConnectorContext context(FixtureAuthority authority) {
+        return new ConnectorContext() {
             @Override public Optional<NativeDatasetControlPlane> nativeDatasetControlPlane() {
                 return Optional.empty();
             }
@@ -785,8 +826,6 @@ class IcebergMetaCatalogSdkIntegrationTest {
                 return Optional.of(authority);
             }
         };
-        return new IcebergConnectorFactory().create(CATALOG,
-                Map.of("type", "meta", "warehouse", warehouse.toUri().toString()), context);
     }
 
     private static List<Long> readIds(Table table, OptionalLong snapshot) {

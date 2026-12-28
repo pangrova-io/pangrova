@@ -33,11 +33,15 @@ record MetaTenantMembership(SourceCatalogAuthorityClient client, Consumer<MetaCa
         if (principal == null || principal.isBlank()) {
             throw new AuthorizationDeniedException("Tenant membership requires an authenticated principal");
         }
+        var deadline = MetaCallDeadline.absoluteAfter(timeout);
+        return resolve(principal, claim, OptionalLong.empty(), deadline, MetaCallDeadline.start(deadline, timeout));
+    }
+
+    Selection resolve(String principal, String claim, OptionalLong revision,
+            java.time.Instant deadline, MetaCallDeadline workflow) {
         try {
-            var deadline = MetaCallDeadline.absoluteAfter(timeout);
-            var workflow = MetaCallDeadline.start(deadline, timeout);
             requireReady.accept(workflow);
-            var result = client.readTenantMembership(principal, OptionalLong.empty(), deadline, workflow);
+            var result = client.readTenantMembership(principal, revision, deadline, workflow);
             if (!(result instanceof VerifiedTenantMembership observed)) throw unavailable();
             requireCurrent(observed, principal, claim, workflow);
             if (!(observed instanceof ActiveTenantMembership active)) {

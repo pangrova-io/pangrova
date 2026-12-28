@@ -75,12 +75,18 @@ final class IcebergScopedFileIO implements DelegateFileIO {
             if (properties.keySet().stream().anyMatch(key -> key.startsWith("s3.") || key.startsWith("fs.s3")
                     || key.startsWith(S3_PREFIX))
                     || properties.getOrDefault("io-impl", "").contains("S3FileIO")) {
-                throw new IllegalArgumentException("Iceberg S3 requires an explicit scoped JDBC warehouse");
+                throw new IllegalArgumentException("Iceberg S3 requires an explicit scoped warehouse");
             }
             return;
         }
-        if (!"jdbc".equals(properties.get("type")) || properties.containsKey("catalog-impl")) {
-            throw new IllegalArgumentException("Scoped Iceberg S3 currently requires the JDBC catalog");
+        boolean managed = "meta".equals(properties.get("type"));
+        if (!managed && !"jdbc".equals(properties.get("type")) || properties.containsKey("catalog-impl")) {
+            throw new IllegalArgumentException("Scoped Iceberg S3 requires an explicit JDBC or managed Meta catalog");
+        }
+        if (managed && (properties.containsKey("uri") || properties.keySet().stream().anyMatch(
+                key -> key.startsWith("jdbc.") || key.startsWith(OSS_PREFIX) || key.startsWith("fs.oss")
+                        || key.startsWith("oss.") || key.startsWith("aliyun.")))) {
+            throw new IllegalArgumentException("Managed Iceberg S3 cannot mix catalog or storage authorities");
         }
         if (properties.keySet().stream().anyMatch(IcebergScopedFileIO::alternateS3Storage)) {
             throw new IllegalArgumentException("Scoped Iceberg S3 accepts only native.storage.s3 configuration");
@@ -117,6 +123,21 @@ final class IcebergScopedFileIO implements DelegateFileIO {
     }
 
     static IcebergScopedFileIO create(Map<String, String> properties) {
+        if (!"jdbc".equals(properties.get("type"))) {
+            throw new IllegalArgumentException("Ordinary scoped Iceberg requires JDBC");
+        }
+        return open(properties);
+    }
+
+    /** Only the authority-bearing catalog and the exact Worker append owner may select this route. */
+    static IcebergScopedFileIO managedS3(Map<String, String> properties) {
+        if (!"meta".equals(properties.get("type")) || !isS3(properties)) {
+            throw new IllegalArgumentException("Managed Iceberg requires explicit Meta S3");
+        }
+        return open(properties);
+    }
+
+    private static IcebergScopedFileIO open(Map<String, String> properties) {
         validate(properties);
         if (!isScoped(properties)) {
             throw new IllegalArgumentException("Expected a scoped Iceberg object store");

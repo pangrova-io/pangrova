@@ -180,10 +180,26 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
         if (!tenant.tenantId().equals(binding.tenant())) {
             throw new SecurityException("Foreground tenant differs from the original admission");
         }
-        return () -> {
-            requireForeground(session, proof, binding);
+        return new AdmissionGuard(() -> requireForeground(session, proof, binding), tenant);
+    }
+
+    /** Keep the immutable request proof distinct from the short-lived membership observation. */
+    record AdmissionGuard(Runnable identity, VerifiedTenant tenant) implements Runnable {
+        @Override
+        public void run() {
+            identity.run();
             tenant.requireCurrent();
-        };
+        }
+
+        Runnable forPublication(MetaTenantMembership.Selection current) {
+            if (!tenant.tenantId().equals(current.active().tenant())) {
+                throw new SecurityException("Write membership differs from the original tenant");
+            }
+            return () -> {
+                identity.run();
+                current.requireCurrent().run();
+            };
+        }
     }
 
     private void requireForeground(QuerySession session, ForegroundAuthenticationProof proof,

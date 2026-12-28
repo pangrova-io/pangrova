@@ -15,7 +15,7 @@ public interface CoordinationProviderFactory {
         return Set.of();
     }
 
-    int API_VERSION = 1;
+    int API_VERSION = 2;
 
     /** The contract version this implementation was compiled against. */
     int apiVersion();
@@ -24,5 +24,8 @@ public interface CoordinationProviderFactory {
      * Borrows the process metadata pool. The lookup exposes only settings under this provider's
      * canonical configuration prefix. An absent setting returns null. Failed opens release their resources.
      */
-    CoordinationProvider open(DataSource metadata, Function<String, String> setting);
+    CoordinationProvider openLeases(DataSource metadata, Function<String, String> setting);
+
+    /** Open only when the backend owns membership as well as control leases. */
+    CoordinationProvider.WithRegistry open(DataSource metadata, Function<String, String> setting);
 }

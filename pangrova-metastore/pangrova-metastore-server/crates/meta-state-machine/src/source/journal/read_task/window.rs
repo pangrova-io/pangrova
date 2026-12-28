@@ -10,10 +10,14 @@ use meta_protocol::task::window::{
 pub(super) enum Issued {
     TableFree(u64),
     Iceberg(u64),
+    Insert(u64),
     Quality(u64, meta_protocol::task::window::QualityReadStage),
 }
 impl Issued {
     pub(super) fn new(revision: u64, approval: &ReadTaskApproval) -> Self {
+        if approval.insert.is_some() {
+            return Self::Insert(revision);
+        }
         if let Some(q) = &approval.quality {
             return Self::Quality(revision, q.stage);
         }
@@ -25,6 +29,7 @@ impl Issued {
     fn binding(self) -> (u64, &'static [u8]) {
         match self {
             Self::TableFree(r) => (r, b"table-free-output/v1"),
+            Self::Insert(r) => (r, b"iceberg-insert-output/v1"),
             Self::Iceberg(r) => (r, b"iceberg-read-output/v1"),
             Self::Quality(r, stage) => (r, stage.window()),
         }
@@ -71,6 +76,11 @@ pub(super) fn select(
     issued: Issued,
     now: InstantValue,
 ) -> io::Result<Option<Dispatch>> {
+    let sink = if matches!(issued, Issued::Insert(_)) {
+        TaskWindowSinkContract::ExternalWrites
+    } else {
+        TaskWindowSinkContract::PureIdempotent
+    };
     let (accepted_revision, window_id) = issued.binding();
     let identity = TaskWindowIdentity {
         execution_id: intent.execution.clone(),
@@ -130,7 +140,7 @@ pub(super) fn select(
     };
     // The typed slot and root validators enforce attempt #1 with no terminal,
     // no released credit and matching dispatch task and plan-roster digests.
-    if slot.sink != TaskWindowSinkContract::PureIdempotent
+    if slot.sink != sink
         || slot.task_id != intent.task_id
         || slot.roster_entry_sha256 != intent.attempt_sha256
         || attempt.state != TaskWindowAttemptState::Dispatched

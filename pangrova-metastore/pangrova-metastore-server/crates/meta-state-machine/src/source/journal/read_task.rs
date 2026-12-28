@@ -1,4 +1,4 @@
-//! Network reads reuse an open query admission, never an INSERT or local work grant.
+//! Network tasks require a live admission and a purpose-specific signed selection.
 //! The transport verifies the Coordinator signature over the complete task and approval.
 //! A Worker independently checks its exact request before executing the allowed plan.
 use super::*;
@@ -29,6 +29,8 @@ pub struct ReadTaskApproval {
     pub worker_id: String,
     pub expires_at: InstantValue,
     pub iceberg: Option<Box<meta_protocol::managed::iceberg::IcebergTaskSelection>>,
+    /// Digest of the exact output binding and of the original INSERT authorization.
+    pub insert: Option<[[u8; 32]; 2]>,
     pub quality: Option<meta_protocol::managed::iceberg::QualityTaskApproval>,
 }
 
@@ -39,6 +41,11 @@ impl ReadTaskApproval {
         accepted: &journal::QueryJournalAcceptance,
     ) -> bool {
         let owner = &accepted.original_owner;
+        if let Some(digests) = self.insert {
+            if self.iceberg.is_none() || self.quality.is_some() || digests.contains(&[0; 32]) {
+                return false;
+            }
+        }
         let valid_execution = match &self.quality {
             None => owner.execution_id == intent.execution && owner.fence == intent.fencing_token,
             Some(q) => {
@@ -362,8 +369,9 @@ pub fn read_accepted_task_authority(
     {
         return Ok(None);
     }
+    let mut write_head = None;
     if let Some(input) = &approval.iceberg {
-        let Some(until) = iceberg::authorized(
+        let Some((until, head)) = iceberg::authorized(
             &mut selected,
             approval,
             input,
@@ -378,8 +386,13 @@ pub fn read_accepted_task_authority(
             return Ok(None);
         };
         expires_at = expires_at.min(until);
+        write_head = head;
+    }
+    if write_head.is_some() != approval.insert.is_some() || expires_at <= now {
+        return Ok(None);
     }
     Ok(Some(SelectedWorkerExecutionProof {
+        write_head,
         expires_at,
         task_revision: dispatch.revision,
         worker_enrollment_revision: transport.enrollment_revision,

@@ -47,6 +47,7 @@ import org.pangrova.server.bootstrap.MetaEnrollmentReadiness;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.catalog.postgresql.invalidation.PostgresInvalidationPoller;
+import org.pangrova.persistence.coordination.api.provider.CoordinationProvider;
 import org.pangrova.persistence.jdbc.datasource.PooledDataSourceFactory;
 import org.pangrova.persistence.streaming.postgresql.JdbcRunningStreamFeed;
 import org.pangrova.streaming.api.checkpoint.RunningStreamFeed;
@@ -157,7 +158,7 @@ public final class CoordinatorBootstrap {
     private DataSource metadataDataSource;
     private org.pangrova.persistence.coordination.api.membership.CoordinatorRegistry coordinatorRegistry;
     private org.pangrova.persistence.coordination.api.lease.DistributedLease distributedLease;
-    private org.pangrova.persistence.coordination.api.provider.CoordinationProvider coordinationProvider;
+    private CoordinationProvider coordinationProvider;
     private SecurityBootstrap security;
     private ModuleIntegrationBootstrap moduleBootstrap;
     private StreamingBootstrap streamingBootstrap;
@@ -959,9 +960,8 @@ public final class CoordinatorBootstrap {
                         distributedLease = java.util.Objects.requireNonNull(provider.lease(), "coordination lease");
                     });
             SchemaMigrationRunner.migrate(metadataDataSource);
-            if (metaDeployment == null) {
-                coordinatorRegistry = java.util.Objects.requireNonNull(coordinationProvider.registry(),
-                        "coordinator registry");
+            if (coordinationProvider instanceof CoordinationProvider.WithRegistry local) {
+                coordinatorRegistry = local.registry();
             }
             jdbcStores = new CoordinatorJdbcStores(metadataDataSource);
             dataCatalog.publish(jdbcStores.dataCatalog());
@@ -1223,7 +1223,7 @@ public final class CoordinatorBootstrap {
             Path admission) {
         return new CoordinatorMetaTaskSelectionEmitter(runtime,
                 new CoordinatorMetaOriginalSourceTaskRegistrar(frameLocation, frameAccessor, taskTracker, writeTracker),
-                new CoordinatorReadTaskApproval(taskTracker, states, new CoordinatorReadTaskWindows(
+                new CoordinatorReadTaskApproval(taskTracker, writeTracker, states, new CoordinatorReadTaskWindows(
                         new TaskWindowObjects(frameLocation, frameAccessor), admission, taskTracker)));
     }
 

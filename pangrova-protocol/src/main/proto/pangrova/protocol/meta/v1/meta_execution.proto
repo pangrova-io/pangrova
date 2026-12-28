@@ -67,6 +67,17 @@ message ReadWorkerExecutionAuthorityRequest {
   bytes iceberg_read_approval = 15;
   // Mutually exclusive signed approval for a single borrowed quality read.
   bytes quality_read_approval = 16;
+  // Signed single-task managed INSERT. Exclusive with all read proofs.
+  bytes iceberg_write_approval = 17;
+}
+
+// Canonical reference to the selected metadata object. Only a Worker admitted
+// for this exact write receives the root and version from the pinned view.
+message IcebergWriteHead {
+  bytes canonical_metadata_ref = 1;
+  string table_location = 2;
+  string metadata_location = 3;
+  uint32 format_version = 4;
 }
 
 message WorkerExecutionAuthorityObservation {
@@ -88,6 +99,8 @@ message WorkerExecutionAuthorityObservation {
   bytes table_free_approval_sha256 = 16;
   bytes iceberg_read_approval_sha256 = 17;
   bytes quality_read_approval_sha256 = 18;
+  bytes iceberg_write_approval_sha256 = 19;
+  IcebergWriteHead iceberg_write_head = 20;
 }
 
 message ReadWorkerExecutionAuthorityResponse {

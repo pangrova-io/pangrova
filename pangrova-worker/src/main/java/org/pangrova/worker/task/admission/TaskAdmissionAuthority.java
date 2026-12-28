@@ -19,6 +19,11 @@ public interface TaskAdmissionAuthority {
      */
     TaskAdmissionProof verify(TaskAdmissionSealRequest seal);
 
+    /** Only this separate authority may select an approved managed Iceberg INSERT. */
+    interface IcebergWrite extends TaskAdmissionAuthority {
+        TaskAdmissionProof verifyIcebergWrite(TaskAdmissionSealRequest seal, ByteString approval);
+    }
+
     /** A manual quality child must be joined to its original parent before execution. */
     interface Quality extends TaskAdmissionAuthority {
         TaskAdmissionProof verifyQuality(TaskAdmissionSealRequest seal, ByteString approval);

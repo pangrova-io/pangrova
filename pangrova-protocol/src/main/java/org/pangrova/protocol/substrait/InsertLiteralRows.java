@@ -1,4 +1,4 @@
-package org.pangrova.coordinator.query.task.write;
+package org.pangrova.protocol.substrait;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -7,8 +7,7 @@ import io.substrait.proto.ProjectRel;
 import io.substrait.proto.Rel;
 import io.substrait.proto.SetRel;
 import io.substrait.proto.Type;
-import org.pangrova.protocol.substrait.SubstraitPlanCodec;
-import org.pangrova.protocol.substrait.SubstraitRelationLayout;
+import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.types.primitive.DecimalType;
 import org.pangrova.types.value.ColumnValue;
 import org.pangrova.types.value.TypedRow;
@@ -19,7 +18,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 /** Proves a closed append from typed literals, projections and duplicate-preserving unions. */
-final class InsertLiteralRows {
+@Internal
+public final class InsertLiteralRows {
     private static final int MAX_CELLS = 65_536;
     private static final int MAX_TEXT_UNITS = 1024 * 1024;
     private static final int DECIMAL_BYTES = 16;
@@ -29,7 +29,8 @@ final class InsertLiteralRows {
 
     private InsertLiteralRows() {}
 
-    static List<TypedRow> decode(ByteString bytes, List<String> columns) {
+    /** Returns the bounded literal rows, or an empty result when a closed append cannot be proven. */
+    public static List<TypedRow> decode(ByteString bytes, List<String> columns) {
         try {
             var plan = SubstraitPlanCodec.parse(bytes);
             if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot()
@@ -38,7 +39,7 @@ final class InsertLiteralRows {
             }
             return new InsertLiteralRows().output(plan.getRelations(0).getRoot().getInput(), columns);
         } catch (InvalidProtocolBufferException invalid) {
-            throw new IllegalArgumentException("Quality INSERT plan is malformed", invalid);
+            throw new IllegalArgumentException("INSERT plan is malformed", invalid);
         }
     }
 

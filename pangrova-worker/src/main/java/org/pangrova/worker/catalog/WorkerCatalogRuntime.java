@@ -1,6 +1,8 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.protocol.catalog.IcebergWriteTaskContract.Head;
 import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
+import org.pangrova.connector.api.plugin.ManagedInsertFactory;
 
 import org.pangrova.protocol.catalog.enums.OriginalSdkWriter;
 import org.pangrova.protocol.catalog.ConnectorServiceContracts;
@@ -477,6 +479,53 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         var task = taskBindings.get(original.getAttempt().getTaskId());
         if (task == null || task.ordinaryFile() == null) throw new IllegalStateException("No bound original CREATE");
         return task.ordinaryFile().prepare(original);
+    }
+
+    @Override
+    public void bindManagedInsert(String taskId, TaskRequest request, Head head) {
+        var output = request.getExecutionOptions().getWrite().getOutputBinding().getConnector();
+        var catalog = output.getCatalog();
+        var tenant = request.getSecurity().getTenantId();
+        if (!taskId.equals(request.getAttempt().getTaskId())) {
+            throw new IllegalArgumentException("Managed INSERT differs from the admitted task");
+        }
+        var lease = catalogs.acquirePrivateDeclaration(catalog, tenant, declaration -> {
+            var raw = declaration.properties();
+            if (!"iceberg".equals(declaration.provider()) || !"meta".equals(raw.get("type"))
+                    || raw.containsKey("catalog-impl")) {
+                throw new SecurityException("Managed INSERT requires an explicit Meta Iceberg catalog");
+            }
+            org.pangrova.protocol.catalog.CatalogStorageRoutingContract.requireS3Routing(raw);
+            org.pangrova.common.file.StorageObjectScope.object("s3", raw.get("warehouse"), head.tableLocation());
+        });
+        try {
+            var deployment = lease.declaration();
+            if (!(deployment.factory() instanceof ManagedInsertFactory factory)) {
+                throw new IllegalStateException("Managed INSERT requires the selected connector capability");
+            }
+            var session = TaskConnectorSession.from(request.getSecurity(), request.getAttempt(),
+                    catalog.getCatalogName(), request.getExecutionOptions().getSessionPropertiesMap());
+            var codec = factory.managedOutputCodec();
+            var handle = decodeHandle(codec, output.getOutputHandle());
+            var columns = requireWriteColumns(output.getOutputHandle());
+            if (!codec.writeColumnNames(handle).equals(columns)) {
+                throw new IllegalArgumentException("Managed INSERT changed its output columns");
+            }
+            var metadata = new ManagedInsertFactory.Metadata(head.tableLocation(), head.metadataLocation(),
+                    head.formatVersion(), head.metadata(), head.metadataSha256());
+            var sink = factory.bindManagedInsert(deployment.resolved(), metadata, session,
+                    handle, request.getDeadlineEpochMs());
+            try {
+                publish(taskId, new CatalogResources(sink, session, handle, columns),
+                        () -> org.pangrova.common.lifecycle.ResourceCloser.closeAll(null, sink::close, lease::close));
+            } catch (RuntimeException | Error failure) {
+                org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(failure, sink);
+                throw failure;
+            }
+        } catch (RuntimeException | Error failure) {
+            org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(failure, lease);
+            throw failure;
+        }
     }
 
     private void bindIssuedIceberg(String taskId, TaskRequest request, CatalogExecutionBinding catalog, String tenant) {

@@ -43,9 +43,13 @@ public record FileListing(List<FileStat> files, String nextPageToken) {
             throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
                     "Truncated object listing returned no continuation token");
         }
-        if (next.equals(previous) || next.length() > MAX_TOKEN_CHARS) {
+        if (next.equals(previous)) {
             throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
-                    "Object listing returned a repeated or oversized continuation token");
+                    "Object listing continuation made no progress");
+        }
+        if (next.length() > MAX_TOKEN_CHARS) {
+            throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
+                    "Object listing returned an oversized continuation token");
         }
         return new FileListing(files, next);
     }

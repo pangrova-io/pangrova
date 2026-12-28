@@ -7,6 +7,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.catalog.IcebergReadTaskContract;
+import org.pangrova.protocol.catalog.IcebergWriteTaskContract;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -24,7 +25,7 @@ import java.security.spec.PSSParameterSpec;
 import java.time.Instant;
 import java.util.HexFormat;
 
-/** Detached approval for one sealed network read. Only the live Meta observation permits admission. */
+/** Detached approval for one sealed network task. Only the live Meta observation permits admission. */
 @Internal
 public final class ReadTaskApproval {
     private static final int RSA_PSS_SHA256 = 0x0804;
@@ -75,23 +76,53 @@ public final class ReadTaskApproval {
         var snapshot = input.snapshot();
         var files = input.members().stream().filter(m -> m.kind() == SourceBootstrapCodec.ReadMemberKind.DATA
                 || m.kind() == SourceBootstrapCodec.ReadMemberKind.DELETE).toList();
+        if (files.size() != 1
+                || files.get(0).kind() != SourceBootstrapCodec.ReadMemberKind.DATA
+                || !files.get(0).object().revision().equals(ExactSourceReadContract.require(split))
+                || !table.location().equals(split.getIcebergExactTableRoot())
+                || !split.getSourceId().equals(String.join(".", target.catalog(), target.schema(), target.table()))
+                || snapshot.snapshotId() != split.getFileDetail().getIceberg().getSnapshotId()) {
+            throw new IllegalArgumentException("Missing the exact admitted Iceberg source");
+        }
+        return binding(target, input, task, deployment, prefix);
+    }
+
+    /** Sign an INSERT only for the original unfiltered target and the exact physical write binding. */
+    public static ByteString insert(IcebergInputReader.Target target, IcebergInputReader.Input input,
+            TaskRequest task, String writeOutputSha256, String authorizationSha256) {
+        var prefix = IcebergWriteTaskContract.prefix(task);
+        var output = task.getExecutionOptions().getWrite().getOutputBinding();
+        if (!Sha256Digests.sha256Hex(output.toByteArray()).equals(writeOutputSha256)
+                || !Sha256Digests.isSha256Hex(authorizationSha256) || "0".repeat(64).equals(authorizationSha256)
+                || input.snapshot().snapshotId() <= 0
+                || !String.join(".", target.catalog(), target.schema(), target.table())
+                        .equals(task.getExecutionOptions().getWrite().getTargetTable())) {
+            throw new IllegalArgumentException("Changed managed INSERT target or authorization");
+        }
+        var framed = prefix.concat(ByteString.copyFrom(SourceCatalogIntentCodec.encode(
+                out -> out.writeLong(input.snapshot().snapshotId()))));
+        return binding(target, input, task, output.getConnector().getCatalog(), framed)
+                .concat(ByteString.copyFrom(HexFormat.of().parseHex(writeOutputSha256)))
+                .concat(ByteString.copyFrom(HexFormat.of().parseHex(authorizationSha256)));
+    }
+
+    private static ByteString binding(IcebergInputReader.Target target, IcebergInputReader.Input input,
+            TaskRequest task, org.pangrova.protocol.v2.CatalogExecutionBinding deployment, ByteString prefix) {
+        var table = input.table();
+        var snapshot = input.snapshot();
         if (input.signedRosterSha256().isEmpty() || input.membershipSha256().isPresent()
                 || !Instant.now().isBefore(input.expiresAt()) || input.columns().isEmpty()
                 || input.rowFilter().isPresent() || input.columns().stream().anyMatch(c -> !c.readable()
-                        || c.mask().isPresent()) || files.size() != 1
-                || files.get(0).kind() != SourceBootstrapCodec.ReadMemberKind.DATA
-                || !files.get(0).object().revision().equals(ExactSourceReadContract.require(split))
+                        || c.mask().isPresent())
                 || !task.getSecurity().getPrincipal().equals(target.principal())
                 || !task.getSecurity().getTenantId().equals(target.tenant())
                 || !deployment.getCatalogName().equals(target.catalog())
                 || !deployment.getCatalogIncarnationId().equals(target.incarnation())
                 || deployment.getCatalogRevision() != target.catalogRevision()
                 || !table.namespace().equals(target.schema()) || !table.table().equals(target.table())
-                || !input.uuid().toString().equals(table.tableUuid()) || table.headRevision() != snapshot.headRevision()
-                || !table.location().equals(split.getIcebergExactTableRoot())
-                || !split.getSourceId().equals(String.join(".", target.catalog(), target.schema(), target.table()))
-                || snapshot.snapshotId() != split.getFileDetail().getIceberg().getSnapshotId()) {
-            throw new IllegalArgumentException("Missing the exact admitted Iceberg source");
+                || !input.uuid().toString().equals(table.tableUuid())
+                || table.headRevision() != snapshot.headRevision()) {
+            throw new IllegalArgumentException("Changed Iceberg authority or projection");
         }
         return ByteString.copyFrom(SourceCatalogIntentCodec.encode(out -> {
             prefix.writeTo(out);
@@ -130,9 +161,10 @@ public final class ReadTaskApproval {
             var fields = new DataOutputStream(envelope);
             if (!selection.isEmpty()) {
                 if ((!selection.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX)
-                        && !selection.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX))
+                        && !selection.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)
+                        && !selection.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX))
                         || selection.size() > SubmitTaskRequest.MAX_READ_APPROVAL_BYTES) {
-                    throw new IllegalArgumentException("Invalid managed Iceberg read selection");
+                    throw new IllegalArgumentException("Invalid managed Iceberg selection");
                 }
                 selection.writeTo(fields);
             }
@@ -192,6 +224,7 @@ public final class ReadTaskApproval {
 
     private static String domain(ByteString selection) {
         if (selection.isEmpty()) return "pangrova.table-free-task.v1";
+        if (selection.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)) return "pangrova.iceberg-write-task.v1";
         return selection.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)
                 ? "pangrova.quality-read-task.v1" : "pangrova.iceberg-read-task.v1";
     }

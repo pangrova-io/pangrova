@@ -1251,6 +1251,7 @@ artifacts:
       pangrova-metastore-coordination-api: compile
     imports:
       main:
+        - pangrova-common
         - pangrova-coordination-api
         - pangrova-metastore-coordination-api
       test:

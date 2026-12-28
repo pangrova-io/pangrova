@@ -80,7 +80,7 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
                 catalog.incarnationId(), table.schema(), table.table(), UUID.fromString(head.tableUuid()));
         var original = new Original(binding.owner(), binding.acceptanceSha256(), scope, catalog.revision(),
                 head.headRevision(), intent.commitFingerprint());
-        var issuer = CoordinatorMetaSqlSessionAdmission.attestWriteQuality(session, runtime.sourceIssuerAuthority(),
+        var issuer = CoordinatorMetaSqlSessionAdmission.attestWriteQuality(session, runtime,
                 original, access.deadline(), access.workflow());
         var roster = read(original, access);
         Supplier<CoordinatorMetaCatalogAuthority.Access> current = () -> {

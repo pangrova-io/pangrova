@@ -1,6 +1,7 @@
 package org.pangrova.worker.catalog;
 
 import org.apache.arrow.memory.BufferAllocator;
+import org.pangrova.protocol.catalog.IcebergWriteTaskContract.Head;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.data.RealtimeCdcEventStage;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -37,6 +38,11 @@ public interface CatalogResourceResolver {
 
     /** Validates and binds all connector resources required by a task. */
     void bindTask(String taskId, TaskRequest request);
+
+    /** The selected head belongs only to this managed task and cannot enter a shared catalog cache. */
+    default void bindManagedInsert(String taskId, TaskRequest request, Head head) {
+        throw new UnsupportedOperationException("Managed INSERT is not installed");
+    }
 
     /** Releases the task's catalog revision lease and decoded handle. */
     void releaseTask(String taskId);

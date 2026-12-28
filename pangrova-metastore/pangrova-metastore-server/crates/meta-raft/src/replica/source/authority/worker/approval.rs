@@ -1,4 +1,4 @@
-//! Only the currently enrolled original Coordinator may approve a read task.
+//! Only the currently enrolled original Coordinator may approve a task.
 //! The verified leaf hash is checked against the selected journal and enrollment.
 use super::{InstantValue, WorkerExecutionProofIntent};
 use meta_state_machine::source::ReadTaskApproval;
@@ -22,6 +22,12 @@ impl SignedReadTaskApproval {
 
     const QUALITY: &[u8] = b"\xffQUA";
 
+    const INSERT: &[u8] = b"\xffIWR";
+
+    pub fn is_insert(&self) -> bool {
+        self.raw.starts_with(Self::INSERT)
+    }
+
     pub fn is_quality(&self) -> bool {
         self.raw.starts_with(Self::QUALITY)
     }
@@ -43,7 +49,13 @@ impl SignedReadTaskApproval {
             return None;
         }
         let mut input = self.raw.as_slice();
-        let (iceberg, quality) = if self.is_quality() {
+        let mut insert = None;
+        let (iceberg, quality) = if self.is_insert() {
+            input = input.strip_prefix(Self::INSERT)?;
+            let target = iceberg_selection(&mut input)?;
+            insert = Some([digest(&mut input)?, digest(&mut input)?]);
+            (Some(Box::new(target)), None)
+        } else if self.is_quality() {
             input = input.strip_prefix(Self::QUALITY)?;
             let iceberg = iceberg_selection(&mut input)?;
             let purpose = quality_selection(&mut input, intent)?;
@@ -75,7 +87,9 @@ impl SignedReadTaskApproval {
             return None;
         }
         let prefix = self.raw.get(..self.raw.len().checked_sub(input.len())?)?;
-        let mut message = if quality.is_some() {
+        let mut message = if insert.is_some() {
+            b"pangrova.iceberg-write-task.v1\0".to_vec()
+        } else if quality.is_some() {
             b"pangrova.quality-read-task.v1\0".to_vec()
         } else if iceberg.is_some() {
             b"pangrova.iceberg-read-task.v1\0".to_vec()
@@ -107,6 +121,7 @@ impl SignedReadTaskApproval {
         .ok()?;
         Some(ReadTaskApproval {
             iceberg,
+            insert,
             quality,
             tenant,
             principal,

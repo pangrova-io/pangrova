@@ -3547,6 +3547,41 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     @Test
+    void writePublicationRechecksTheOriginalSubjectUnderTheCommitBudget() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            var reader = tenantReader(fixture);
+            var verified = org.pangrova.query.lifecycle.TenantAdmissionPort.VerifiedTenant.durable(
+                    "tenant-a", 2, () -> { throw new QueryRejectedException("expired admission"); },
+                    () -> { throw new AssertionError("No second quota charge"); });
+            var authenticated = new java.util.concurrent.atomic.AtomicBoolean(true);
+            var guard = new MetaQueryJournalLifecycle.AdmissionGuard(() -> {
+                if (!authenticated.get()) throw new SecurityException("Lost original authentication");
+            }, verified);
+            assertThatThrownBy(guard::run).isInstanceOf(QueryRejectedException.class);
+            var limit = Duration.ofSeconds(5);
+            var deadline = MetaCallDeadline.absoluteAfter(limit);
+            var revision = java.util.OptionalLong.of(1);
+            var current = reader.resolve("alice", "tenant-a", revision, deadline,
+                    MetaCallDeadline.start(deadline, limit));
+            var publish = guard.forPublication(current);
+            publish.run();
+            assertThat(fixture.sourceAuthority.lastCatalogAcl.getExpectedAuthorizationRevision()).isEqualTo(1);
+            authenticated.set(false);
+            assertThatThrownBy(publish::run).isInstanceOf(SecurityException.class);
+            assertThat(fixture.sourceAuthority.aclReads).hasValue(1);
+            fixture.sourceAuthority.catalogAclRevision = 2;
+            assertThatThrownBy(() -> reader.resolve("alice", "tenant-a", revision, deadline,
+                    MetaCallDeadline.start(deadline, limit))).isInstanceOf(QueryRejectedException.class);
+            fixture.sourceAuthority.catalogAclRevision = 1;
+            fixture.sourceAuthority.catalogAclTenant = "tenant-b";
+            assertThatThrownBy(() -> reader.resolve("alice", "tenant-a", revision, deadline,
+                    MetaCallDeadline.start(deadline, limit)))
+                    .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+        }
+    }
+
+    @Test
     void tenantReadWaitsOnlyForTheRenewalAlreadyInFlight() throws Exception {
         try (var fixture = new Fixture()) {
             fixture.runtime.start(18080);

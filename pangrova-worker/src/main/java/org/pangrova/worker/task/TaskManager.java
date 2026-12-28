@@ -6,6 +6,7 @@ import org.pangrova.worker.task.admission.TaskAdmissionProof;
 import org.pangrova.worker.task.admission.WorkerAdmissionFences;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.catalog.IcebergReadTaskContract;
+import org.pangrova.protocol.catalog.IcebergWriteTaskContract;
 import org.pangrova.protocol.catalog.TableFreeReadTaskContract;
 import org.pangrova.protocol.enums.ReportedTaskState;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
@@ -357,7 +358,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
     }
 
     private static void requireDirectSubmission(SubmitTaskRequest request) {
-        if (!request.readApproval().isEmpty()) {
+        if (!request.taskApproval().isEmpty()) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Detached task approval requires the selected Meta network admission");
         }
@@ -371,13 +372,23 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
                     "Network admission requires the selected Meta task authority");
         }
         var task = request.taskRequest();
-        var approval = request.readApproval();
+        var approval = request.taskApproval();
         TaskAdmissionProof proof;
         if (approval.isEmpty()) {
             var seal = CanonicalTaskAdmissionSeals.create(task);
             CanonicalTaskAdmissionSeals.validate(seal, seal.getAttempt().getTaskId());
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = authority.verify(seal);
+        } else if (approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.IcebergWrite writes)
+                    || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Iceberg writes require their own Meta task authority");
+            }
+            var seal = IcebergWriteTaskContract.require(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = writes.verifyIcebergWrite(seal, approval);
         } else if (approval.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)) {
             if (!(authority instanceof TaskAdmissionAuthority.Quality reads) || request.copySourceRead() != null) {
                 throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
@@ -407,6 +418,11 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = reads.verifyTableFree(seal, approval);
         }
+        if (proof != null && proof.writeHead().isPresent()
+                != approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Worker metadata evidence differs from the selected task purpose");
+        }
         bindVerifiedTaskAdmission(task.getAttempt().getControlEpoch(), proof);
         return new NetworkAdmission(request, proof);
     }
@@ -428,7 +444,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
                         "Meta admission does not match the verified network submission");
             }
             bindVerifiedTaskAdmission(original.taskRequest().getAttempt().getControlEpoch(), proof);
-            return submissionHandler.submitValidatedTask(request, body);
+            return submissionHandler.submitValidatedTask(request, body, proof);
         }
     }
 

@@ -84,10 +84,10 @@ public final class WorkerNativeStorageTasks {
             throw new IllegalStateException("Missing managed Iceberg read owner");
         }
         var request = submission.taskRequest();
-        if (submission.readApproval().startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)) {
-            IcebergReadTaskContract.requireQuality(request, submission.readApproval());
+        if (submission.taskApproval().startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)) {
+            IcebergReadTaskContract.requireQuality(request, submission.taskApproval());
         } else {
-            IcebergReadTaskContract.require(request, submission.readApproval());
+            IcebergReadTaskContract.require(request, submission.taskApproval());
         }
         requireCurrent(request, owner);
         var split = request.getSplits(0);

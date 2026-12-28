@@ -24,6 +24,8 @@ message TaskSubmission {
   bytes iceberg_read_approval = 4;
   // Only a borrowed quality read with a signed parent, rule and input may use this purpose.
   bytes quality_read_approval = 5;
+  // Only the exact selected managed INSERT. Never accepted for a read, COPY or another write.
+  bytes iceberg_write_approval = 6;
 }
 
 message CopyTaskSubmission {

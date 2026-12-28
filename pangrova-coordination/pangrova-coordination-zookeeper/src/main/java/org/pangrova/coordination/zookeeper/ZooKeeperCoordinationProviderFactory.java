@@ -25,7 +25,18 @@ public final class ZooKeeperCoordinationProviderFactory implements CoordinationP
     }
 
     @Override
-    public CoordinationProvider open(DataSource metadata, Function<String, String> setting) {
+    public CoordinationProvider.WithRegistry open(DataSource metadata, Function<String, String> setting) {
+        var provider = openLeases(metadata, setting);
+        try {
+            return new CoordinationProvider.WithRegistry(provider, provider.registry());
+        } catch (RuntimeException | Error failure) {
+            org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(failure, provider);
+            throw failure;
+        }
+    }
+
+    @Override
+    public ZooKeeperLeaseProvider openLeases(DataSource metadata, Function<String, String> setting) {
         String endpoint = setting.apply("connectString");
         if (endpoint == null || endpoint.isBlank()) {
             throw new IllegalStateException("coordination lease backend=zookeeper requires "

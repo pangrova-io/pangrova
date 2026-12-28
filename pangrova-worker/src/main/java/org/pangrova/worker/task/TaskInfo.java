@@ -1,5 +1,6 @@
 package org.pangrova.worker.task;
 
+import org.pangrova.protocol.catalog.IcebergWriteTaskContract.Head;
 import org.pangrova.protocol.rest.task.TaskReportEvidence;
 
 import org.pangrova.protocol.v2.NativeTaskStats;
@@ -26,6 +27,7 @@ public final class TaskInfo {
     private final String queryId;
     private final SubmitTaskRequest request;
     private final String taskType;
+    private final Head writeHead;
     private final Instant startTime;
 
     // --- Mutable execution state (delegated) ---
@@ -38,8 +40,16 @@ public final class TaskInfo {
     private TaskResultRelease resultRelease;
 
     TaskInfo(String taskId, SubmitTaskRequest request, Instant startTime) {
+        this(taskId, request, startTime, null);
+    }
+
+    TaskInfo(String taskId, SubmitTaskRequest request, Instant startTime, Head writeHead) {
         this(taskId, request.taskRequest().getAttempt().getQueryOrJobId(), request,
-                request.taskType(), startTime);
+                request.taskType(), startTime, writeHead);
+    }
+
+    Head writeHead() {
+        return writeHead;
     }
 
     private TaskInfo(
@@ -47,7 +57,8 @@ public final class TaskInfo {
             String queryId,
             SubmitTaskRequest request,
             String taskType,
-            Instant startTime) {
+            Instant startTime, Head writeHead) {
+        this.writeHead = writeHead;
         this.taskId = taskId;
         this.queryId = queryId;
         this.request = request;

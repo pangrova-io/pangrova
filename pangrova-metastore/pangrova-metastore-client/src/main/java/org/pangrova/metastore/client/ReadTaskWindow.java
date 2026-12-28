@@ -41,15 +41,21 @@ import java.util.function.Function;
 import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.require;
 import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.sha256;
 
-/** Exact single-output window for an already selected read admission. */
+/** Exact single-output window for an already selected task admission. */
 @Internal
 public final class ReadTaskWindow {
     /** Distinct window identities prevent a literal read from authorizing a split. */
     public static final class Source {
         public static final Source TABLE_FREE = new Source(null, "table-free-output/v1");
-        private final DataSplit split;
+        private static final Source INSERT = new Source(null, "iceberg-insert-output/v1");
 
+        private final DataSplit split;
         private final ByteString window;
+
+        /** A write reserves an external effect. An uncertain dispatch must never become a pure retry. */
+        public static Source icebergInsert() {
+            return INSERT;
+        }
 
         private Source(DataSplit split, String id) {
             this.split = split;
@@ -119,7 +125,7 @@ public final class ReadTaskWindow {
                 && owner.getOwnerId().equals(process.getIdentity().getCoordinatorId())
                 && owner.getOwnerIncarnation().equals(process.getIdentity().getIncarnation())
                 && !expiry.isAfter(Instant.ofEpochMilli(seal.getDeadlineEpochMs())),
-                "Foreign read window");
+                "Foreign task window");
         var roster = sha256(seal.toByteString());
         require(revision.sizeBytes() == seal.getSerializedSize()
                 && HexFormat.of().formatHex(roster.toByteArray()).equals(verifiedSha256),
@@ -159,10 +165,11 @@ public final class ReadTaskWindow {
         return prepare.apply(request(operation, deadline).setOpen(open).build());
     }
 
-    /** Reserve exactly one credit for the original idempotent attempt. */
+    /** Reserve exactly one credit for the original attempt and its sink contract. */
     public TaskWindowRecovery.Operation reserve(ByteString operation, Instant deadline) {
         var reserve = TaskWindowReserveAction.newBuilder().setOwnerFence(fence).setSlotIndex(0).setTaskId(task)
-                .setSink(TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_PURE_IDEMPOTENT)
+                .setSink(source == Source.INSERT ? TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_EXTERNAL_WRITES
+                        : TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_PURE_IDEMPOTENT)
                 .setRosterEntrySha256(attempt).setCreditCost(1).setAttemptId(attempt.substring(0, 16));
         return prepare.apply(request(operation, deadline).setReserve(reserve).build());
     }
@@ -179,16 +186,7 @@ public final class ReadTaskWindow {
     /** Commit one finished and drained Native output with the verified exact version of its full report. */
     public TaskWindowRecovery.Operation complete(ByteString operation, Instant deadline, TaskAdmissionSealRequest seal,
             TaskReport report, ExactObjectRevision outputManifest, String verifiedSha256) {
-        var actual = requireDrained(seal, report);
-        require(actual.getState() == TaskState.TASK_STATE_FINISHED
-                && actual.getReportOrigin() == TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE
-                && actual.getExecutionDrainState() == ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED,
-                "Expected a finished Native output");
-        var coverage = actual.getCoverage();
-        require(coverage.getCompletionState() == CompletionState.COMPLETION_STATE_COMPLETE
-                && coverage.getExpectedWorkUnits() == 1 && coverage.getCompletedWorkUnits() == 1
-                && coverage.getCoverageRatio() == 1.0 && coverage.getFailedWorkUnitIdsCount() == 0
-                && !coverage.getAllWorkUnitsFailed(), "Incomplete read coverage");
+        var actual = requireFinished(seal, report);
         var exact = new ObjectRef(outputManifest, verifiedSha256);
         require(outputManifest.sizeBytes() == actual.getSerializedSize()
                 && HexFormat.of().formatHex(sha256(actual.toByteString()).toByteArray()).equals(verifiedSha256),
@@ -207,6 +205,38 @@ public final class ReadTaskWindow {
     /** Close a failed or cancelled dispatch only after the selected attempt has independently drained. */
     public TaskWindowRecovery.Operation cancel(ByteString operation, Instant deadline, TaskAdmissionSealRequest seal,
             TaskReport report) {
+        var actual = requireCancelled(seal, report);
+        var cancellation = TaskWindowCancelAction.newBuilder().setOwnerFence(fence)
+                .setSlotIndex(0).setAttemptNumber(1).setAttemptId(attempt.substring(0, 16))
+                .setRequestChecksum(checksum).setCancelWindow(true).setProvenDrain(true)
+                .setDrainProofSha256(sha256(actual.toByteString()));
+        return prepare.apply(request(operation, deadline).setCancel(cancellation).build());
+    }
+
+    /** Validate before persisting a single-use output. No object can be reserved for a foreign report. */
+    public void validateTerminal(TaskAdmissionSealRequest seal, TaskReport report) {
+        if (report.getState() == TaskState.TASK_STATE_FINISHED) {
+            requireFinished(seal, report);
+        } else {
+            requireCancelled(seal, report);
+        }
+    }
+
+    private TaskReport requireFinished(TaskAdmissionSealRequest seal, TaskReport report) {
+        var actual = requireDrained(seal, report);
+        require(actual.getState() == TaskState.TASK_STATE_FINISHED
+                && actual.getReportOrigin() == TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE
+                && actual.getExecutionDrainState() == ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED,
+                "Expected a finished Native output");
+        var coverage = actual.getCoverage();
+        require(coverage.getCompletionState() == CompletionState.COMPLETION_STATE_COMPLETE
+                && coverage.getExpectedWorkUnits() == 1 && coverage.getCompletedWorkUnits() == 1
+                && coverage.getCoverageRatio() == 1.0 && coverage.getFailedWorkUnitIdsCount() == 0
+                && !coverage.getAllWorkUnitsFailed(), "Incomplete task coverage");
+        return actual;
+    }
+
+    private TaskReport requireCancelled(TaskAdmissionSealRequest seal, TaskReport report) {
         var actual = requireDrained(seal, report);
         require(actual.getState() == TaskState.TASK_STATE_CANCELLED || actual.getState() == TaskState.TASK_STATE_FAILED,
                 "Only a failed or cancelled dispatch can be withdrawn");
@@ -221,11 +251,19 @@ public final class ReadTaskWindow {
                                             .equals(coverage.getFailedWorkUnitIds(0))),
                     "Inconsistent read failure evidence");
         }
-        var cancellation = TaskWindowCancelAction.newBuilder().setOwnerFence(fence)
-                .setSlotIndex(0).setAttemptNumber(1).setAttemptId(attempt.substring(0, 16))
-                .setRequestChecksum(checksum).setCancelWindow(true).setProvenDrain(true)
-                .setDrainProofSha256(sha256(actual.toByteString()));
-        return prepare.apply(request(operation, deadline).setCancel(cancellation).build());
+        return actual;
+    }
+
+    private boolean matchesOutput(TaskReport report) {
+        if (source != Source.INSERT || report.getState() != TaskState.TASK_STATE_FINISHED) {
+            return !report.hasOutputManifestChecksum();
+        }
+        // PhysicalWriteTaskReportValidator independently binds the digest to the returned SDK bytes.
+        var manifest = report.getOutputManifestChecksum();
+        return report.hasNativeTaskStats() && !report.hasError()
+                && manifest.getAlgorithm() == org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256
+                && manifest.getDigest().size() == 32 && !manifest.getDigest().equals(ByteString.copyFrom(new byte[32]))
+                && manifest.getUnknownFields().asMap().isEmpty();
     }
 
     private TaskReport requireDrained(TaskAdmissionSealRequest selected, TaskReport report) {
@@ -235,7 +273,7 @@ public final class ReadTaskWindow {
         var actual = MetaWireCodec.snapshot(report, TaskReport.parser());
         require(actual.getAttempt().equals(originalSeal.getAttempt()) && !actual.hasCdcEventTime()
                 && !actual.hasCompactionStageReceipt() && !actual.hasArtifactWork()
-                && !actual.hasOutputManifestChecksum() && actual.getWinningAttemptId().isEmpty()
+                && matchesOutput(actual) && actual.getWinningAttemptId().isEmpty()
                 && actual.getCoverage().getUnknownFields().asMap().isEmpty()
                 && source.matches(actual)
                 && actual.getCoverage().getArtifactsCount() == 0

@@ -15,17 +15,17 @@ import java.util.function.Supplier;
  * canonical admission seal from the original fully bound network request,
  * requires the Meta execution-route authority epoch and exact Worker
  * incarnation, then selects either the original source write registration
- * or a sealed table-free approval. Missing prerequisites fail closed before any HTTP
+ * or a sealed single-window approval. Missing prerequisites fail closed before any HTTP
  * task submission; no legacy epoch or synthetic proof is substituted.
  */
 final class CoordinatorMetaTaskSelectionEmitter implements MetaTaskSelectionEmitter {
     private final Supplier<CoordinatorMetaRuntime> runtime;
     private final CoordinatorMetaTaskSelectionRegistrar registrar;
-    private final CoordinatorReadTaskApproval readApproval;
+    private final CoordinatorReadTaskApproval approvalIssuer;
 
     CoordinatorMetaTaskSelectionEmitter(Supplier<CoordinatorMetaRuntime> runtime,
-            CoordinatorMetaTaskSelectionRegistrar registrar, CoordinatorReadTaskApproval readApproval) {
-        this.readApproval = readApproval;
+            CoordinatorMetaTaskSelectionRegistrar registrar, CoordinatorReadTaskApproval approvalIssuer) {
+        this.approvalIssuer = approvalIssuer;
         this.runtime = Objects.requireNonNull(runtime, "runtime");
         this.registrar = registrar;
     }
@@ -71,9 +71,10 @@ final class CoordinatorMetaTaskSelectionEmitter implements MetaTaskSelectionEmit
             throw new IllegalStateException("Meta task selection requires a positive execution fencing token");
         }
         com.google.protobuf.ByteString approval;
-        if (task.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ) {
-            if (readApproval == null) throw new IllegalStateException("Missing table-free read authority");
-            approval = readApproval.issue(selected, exactRequest, canonicalSeal, worker);
+        if (task.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ
+                || approvalIssuer != null && approvalIssuer.managedInsert(task)) {
+            if (approvalIssuer == null) throw new IllegalStateException("Missing table-free read authority");
+            approval = approvalIssuer.issue(selected, exactRequest, canonicalSeal, worker);
         } else {
             registerWrite(selected, exactRequest, canonicalSeal, worker);
             approval = com.google.protobuf.ByteString.EMPTY;

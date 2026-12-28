@@ -1544,6 +1544,31 @@ approval and the live Meta authority before Native execution. A table-free
 approval cannot authorize this read. A quality child read additionally
 requires its own live execution, accepted parent and matching rule revision.
 
+### Managed Iceberg INSERT admission
+
+A literal `INSERT INTO catalog.schema.table VALUES (...)` uses a single
+external-write window. The Coordinator binds the original SQL session and
+execution owner to the physical plan, output handle, target UUID, base
+snapshot, head revision and authorization digest. It checks the same
+selection again before dispatch. An approval for a read or a quality
+measurement cannot authorize an append. The issuer requires an unfiltered,
+unmasked table projection and the applicable SELECT, INSERT and ALTER
+permissions. This path does not accept source splits or INSERT SELECT.
+
+The Worker asks Meta for the exact current metadata version. Meta verifies
+the signature, enrollment, live assignment, policy and outstanding dispatch
+in one applied view. For the selected S3 location the Worker verifies the
+object version, size and digest, reconstructs the Iceberg handle and opens
+one append sink. It cannot use the approval to resolve another table.
+
+The successful Native report must carry the SHA-256 checksum of the closed
+SDK output. The Coordinator compares it with the actual returned bytes.
+A read report carrying that checksum is invalid. The window retains the
+verified report independently of catalog publication. An unknown upload
+cannot be resent as a new output. Visibility still requires a successful
+catalog head comparison and the applicable quality checks. A staged file
+or a drained task alone does not establish visibility.
+
 ### Quality rules on managed Iceberg tables
 
 The source group owns the definition, its tenant and principal, the catalog

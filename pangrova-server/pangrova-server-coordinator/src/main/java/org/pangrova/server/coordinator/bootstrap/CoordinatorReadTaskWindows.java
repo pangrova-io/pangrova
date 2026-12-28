@@ -88,6 +88,7 @@ final class CoordinatorReadTaskWindows {
         private boolean dispatched;
         private TaskWindowMutationRequest terminal;
         private String terminalDigest;
+        private org.pangrova.filesystem.api.object.ReservedObjectTransfer.Verified verifiedReport;
         private volatile boolean released;
 
         private Pending(CoordinatorMetaRuntime runtime, TaskWindowRecovery windows, ReadTaskWindow window,
@@ -153,10 +154,17 @@ final class CoordinatorReadTaskWindows {
             if (terminal != null) {
                 receipt = resolve(terminal, deadline, workflow);
             } else {
-                terminalDigest = digest;
-                var output = objects.put(custody, tenant, seal.getAttempt().getQueryOrJobId(),
-                        TaskWindowObjects.Purpose.REPORT, bytes, workflow,
-                        () -> runtime.requireConfirmedReady(workflow));
+                if (terminalDigest == null) {
+                    window.validateTerminal(seal, report);
+                    terminalDigest = digest;
+                    verifiedReport = objects.put(custody, tenant, seal.getAttempt().getQueryOrJobId(),
+                            TaskWindowObjects.Purpose.REPORT, bytes, workflow,
+                            () -> runtime.requireConfirmedReady(workflow));
+                }
+                if (verifiedReport == null) {
+                    throw new IllegalStateException("Unconfirmed window report cannot be submitted again");
+                }
+                var output = verifiedReport;
                 var prepared = report.getState() == TaskState.TASK_STATE_FINISHED
                         ? window.complete(operation(), deadline, seal, report,
                                 output.revision(), output.sha256())

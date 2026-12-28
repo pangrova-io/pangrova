@@ -57,7 +57,7 @@ pub fn read_iceberg_input(
     if through <= context.now || selected.exhausted {
         return Ok(None);
     }
-    select(&mut selected, request, context.now, through)
+    select(&mut selected, request, context.now, through, false)
 }
 
 pub(in crate::source) fn select(
@@ -65,11 +65,29 @@ pub(in crate::source) fn select(
     request: &IcebergInputRequest,
     now: InstantValue,
     valid_through: InstantValue,
+    insert: bool,
 ) -> io::Result<Option<IcebergInput>> {
     let g = selected.generation;
     let Some(owned) = load_acl(selected, &request.tenant, &request.principal)? else {
         return Ok(None);
     };
+    if insert {
+        let refs = owned.refs();
+        let Ok(acl) = owned
+            .view(&refs)
+            .scope_privileges(&request.principal, &request.tenant)
+        else {
+            return Ok(None);
+        };
+        // Name-only grants cannot follow a table recreated under the same name.
+        if !matches!(request.purpose, IcebergReadPurpose::Select)
+            || !["INSERT", "ALTER", "SELECT"].iter().all(|privilege| {
+                iceberg::covers_tables(&acl, &request.catalog, Some(&request.schema), privilege)
+            })
+        {
+            return Ok(None);
+        }
+    }
     let key = catalog::catalog_current_key(g, &request.catalog).map_err(err)?;
     let Some(CatalogCell::Current(catalog)) = selected.catalog(key)? else {
         return Ok(None);

@@ -13,6 +13,7 @@
  */
 package org.pangrova.worker.task;
 
+import org.pangrova.protocol.catalog.IcebergWriteTaskContract.Head;
 import org.pangrova.worker.enums.TaskAdmissionReason;
 import org.pangrova.worker.exception.TaskAdmissionException;
 import org.pangrova.worker.enums.TaskState;
@@ -46,12 +47,17 @@ final class TaskSubmissionHandler {
         var admission = new ValidatedTaskSubmission(request);
         var reservation = reserveSubmission(request);
         if (!reservation.first()) return reservation.awaitAdmission();
-        submitReserved(admission, reservation.workerTaskId(), reservation, null);
+        submitReserved(admission, reservation.workerTaskId(), reservation, null, null);
         return reservation.workerTaskId();
     }
 
     TaskManager.TaskAdmission submitValidatedTask(
             ValidatedTaskSubmission admission, TaskManager.TaskBodyAdmission body) {
+        return submitValidatedTask(admission, body, null);
+    }
+
+    TaskManager.TaskAdmission submitValidatedTask(ValidatedTaskSubmission admission, TaskManager.TaskBodyAdmission body,
+            org.pangrova.worker.task.admission.TaskAdmissionProof proof) {
         var request = admission.submission();
         requireSubmissionAuthority(request);
         var reservation = reserveSubmission(request);
@@ -59,7 +65,7 @@ final class TaskSubmissionHandler {
 
         var result = new java.util.concurrent.CompletableFuture<String>();
         try {
-            owner.scheduleTaskSetup(body, () -> runTaskSetup(admission, reservation, result));
+            owner.scheduleTaskSetup(body, () -> runTaskSetup(admission, reservation, result, proof));
         } catch (RuntimeException | Error rejected) {
             reservation.rejectedBeforeOwnership(rejected);
             throw rejected;
@@ -68,7 +74,8 @@ final class TaskSubmissionHandler {
     }
 
     private void runTaskSetup(ValidatedTaskSubmission admission,
-            TaskAdmissionRegistry.Reservation reservation, java.util.concurrent.CompletableFuture<String> result) {
+            TaskAdmissionRegistry.Reservation reservation, java.util.concurrent.CompletableFuture<String> result,
+            org.pangrova.worker.task.admission.TaskAdmissionProof proof) {
         boolean entered = false;
         try {
             var request = admission.submission().taskRequest();
@@ -77,10 +84,12 @@ final class TaskSubmissionHandler {
             // A queued owner rechecks the local fences immediately before preparation.
             owner.verifyControlEpochForAdmission(request.getAttempt().getControlEpoch());
             owner.verifyExecutionOwnerForAdmission(admission.submission());
+            var head = proof == null ? null : proof.writeHead().orElse(null);
+            if (head != null) proof.requireFresh();
             entered = true;
             var outputReady = request.getExecutionOptions().getDirectResultOutput() && owner.lifecycleManager != null
                     ? new CompletableFuture<Void>() : null;
-            var failure = submitReserved(admission, reservation.workerTaskId(), reservation, outputReady);
+            var failure = submitReserved(admission, reservation.workerTaskId(), reservation, outputReady, head);
             if (failure != null) {
                 result.completeExceptionally(failure);
             } else if (outputReady == null) {
@@ -169,7 +178,7 @@ final class TaskSubmissionHandler {
     private RuntimeException submitReserved(
             ValidatedTaskSubmission admission,
             String taskId,
-            TaskAdmissionRegistry.Reservation reservation, CompletableFuture<Void> outputReady) {
+            TaskAdmissionRegistry.Reservation reservation, CompletableFuture<Void> outputReady, Head head) {
         var request = admission.submission();
         String queryId = request.taskRequest().getAttempt().getQueryOrJobId();
         TaskInfo info = null;
@@ -177,7 +186,7 @@ final class TaskSubmissionHandler {
             // The queued setup cannot outlive its admission deadline or an exact seal.
             reservation.checkCanPublish();
             owner.tasks.requireCapacity();
-            info = new TaskInfo(taskId, request, Instant.now());
+            info = new TaskInfo(taskId, request, Instant.now(), head);
             reserveTenantQuota(info);
             if (owner.lifecycleManager != null) {
                 owner.lifecycleManager.reserveAdmissionResources(info);

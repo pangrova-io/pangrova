@@ -79,14 +79,21 @@ class ZooKeeperCoordinatorRegistryTest {
     void controlLeaseDoesNotInstallAnUnselectedMembershipAuthority() throws Exception {
         var endpoint = "127.0.0.1:" + cnxnFactory.getLocalPort();
         var factory = new ZooKeeperCoordinationProviderFactory();
-        try (var provider = factory.open(null, setting -> switch (setting) {
+        java.util.function.Function<String, String> settings = setting -> switch (setting) {
             case "connectString" -> endpoint;
             case "basePath" -> "/control/leases";
             default -> throw new AssertionError("Unexpected setting " + setting);
-        })) {
+        };
+        try (var provider = factory.openLeases(null, settings)) {
             var lease = provider.lease();
             var term = lease.tryAcquire("coordinator_leader", "control", Duration.ofSeconds(30)).orElseThrow();
             assertThat(client.checkExists().forPath("/control/coordinators")).isNull();
+            assertThat(lease.release(term.leaseKey(), term.holderId(), term.epoch())).isTrue();
+        }
+        assertThat(client.checkExists().forPath("/control/coordinators")).isNull();
+        try (var provider = factory.open(null, settings)) {
+            var lease = provider.lease();
+            var term = lease.tryAcquire("coordinator_leader", "control", Duration.ofSeconds(30)).orElseThrow();
             var selected = provider.registry();
             var member = snap("control", "LEADER", System.currentTimeMillis());
             selected.register(member);

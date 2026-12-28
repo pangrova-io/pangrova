@@ -676,8 +676,14 @@ final class QueryBootstrap {
         initSpeculation();
         CatalogRegistry catalog = metadataBootstrap != null
                 ? metadataBootstrap.catalogRegistry() : null;
-        this.writeCommitTracker = catalog != null || metaTaskEmitterFactory != null
-                ? new NativeWriteCommitTracker() : null;
+        if (catalog == null && metaTaskEmitterFactory != null
+                && metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority source) {
+            this.writeCommitTracker = new NativeWriteCommitTracker(new MetaManagedInsert(
+                    source, metaCatalogProjection, secretResolver, config.core().pluginDirectory()));
+        } else {
+            this.writeCommitTracker = catalog != null || metaTaskEmitterFactory != null
+                    ? new NativeWriteCommitTracker() : null;
+        }
         org.pangrova.materialization.usecase.ReaderPinLeases readerPinLeases =
                 createReaderPinLeases();
         var skipRatios = new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator();

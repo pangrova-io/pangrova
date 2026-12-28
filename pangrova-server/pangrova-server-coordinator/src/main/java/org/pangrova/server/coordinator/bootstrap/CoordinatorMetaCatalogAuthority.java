@@ -91,6 +91,24 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
     }
 
     /** Resolve just the selected catalog. Unversioned grants must cover the schema. */
+    void requireInsert(UserIdentity user, String catalog, String schema) {
+        if (user == null || user.principal() == null || user.principal().isBlank()) {
+            throw new AuthorizationDeniedException("Authenticated INSERT principal required");
+        }
+        var access = load(Optional.empty(), user.principal(), user.attributes().get("tenant_id"));
+        if (!access.evaluate(acl -> acl.canInsertAllTables(catalog, schema))) {
+            throw new AuthorizationDeniedException("Missing managed INSERT permission");
+        }
+    }
+
+    Access insertAccess(UserIdentity user, String tenant, String catalog, String schema) {
+        var access = qualityAccess(user, tenant, catalog, schema, true);
+        if (!access.evaluate(acl -> acl.canInsertAllTables(catalog, schema))) {
+            throw new AuthorizationDeniedException("Missing managed INSERT permission");
+        }
+        return access;
+    }
+
     Access qualityAccess(UserIdentity user, String tenant, String catalog, String schema, boolean mutation) {
         if (user == null || user.principal() == null || user.principal().isBlank()
                 || tenant == null || tenant.isBlank()) {

@@ -1,0 +1,60 @@
+package org.pangrova.coordinator.query.task.write;
+
+import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
+import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.coordinator.query.execution.WritePolicyObservation;
+import org.pangrova.metadata.connector.ConnectorCatalogHandle;
+import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.security.api.enums.AuthorizedReadMode;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
+
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+
+/** Borrow a query-owned serving connector only after selecting the exact managed INSERT authority. */
+public interface ManagedInsertAuthority {
+    ConnectorMetadata metadata(QuerySession session, ConnectorSession connector, QualifiedTableName target);
+
+    Approval select(QuerySession session, ConnectorSession connector,
+            QualifiedTableName target, WritePolicyObservation observation);
+
+    /** Issue the ordinary authorization format only for the protected literal INSERT observation. */
+    static WriteAuthorizationReceipt authorize(QualifiedTableName target, WritePolicyObservation observation) {
+        var declaration = observation.declaration();
+        if (!observation.reads().isEmpty() || !observation.writePrivileges().equals(Set.of(Privilege.INSERT))
+                || !target.equals(declaration.table()) || declaration.hasGeneratedColumns()
+                || observation.synchronousInsert().isPresent()) {
+            throw new SecurityException("Managed INSERT requires one plain target and no source reads");
+        }
+        var grant = new DeferredAuthorizationScope.TablePermission(target, Set.of(), Privilege.INSERT,
+                AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty());
+        var scope = new DeferredAuthorizationScope(List.of(grant),
+                Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, List.of())));
+        return DeferredAuthorizationScopeCodec.encodeWriteReceipt(scope);
+    }
+
+    /** Use the canonical receipt digest that the execution and commit authorities both retain. */
+    static String authorizationSha256(WriteAuthorizationReceipt receipt) {
+        var policy = DeferredAuthorizationScopeCodec.decode(receipt.authorizationScope());
+        if (!receipt.equals(DeferredAuthorizationScopeCodec.encodeWriteReceipt(policy))) {
+            throw new SecurityException("Changed managed INSERT receipt");
+        }
+        return DeferredAuthorizationScopeCodec.sha256(policy);
+    }
+
+    /** A live binding to the exact table, catalog, writer, declaration and source revision. */
+    interface Approval {
+        ConnectorCatalogHandle catalog();
+        ConnectorMetadata metadata();
+        WriteAuthorizationReceipt receipt();
+        long snapshotId();
+        String tableUuid();
+        /** Fresh proof for the same immutable target, SQL admission and output owner. */
+        Approval requireCurrent();
+    }
+}

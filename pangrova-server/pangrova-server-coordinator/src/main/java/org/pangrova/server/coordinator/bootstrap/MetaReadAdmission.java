@@ -39,7 +39,7 @@ final class MetaReadAdmission {
         var security = task.getSecurity();
         if (state == null || !state.hasJournalOwnership()
                 || !state.isOwnedBy(security.getPrincipal()) || !security.getTenantId().equals(state.getTenantId())
-                || request.copySourceRead() != null || !request.readApproval().isEmpty()
+                || request.copySourceRead() != null || !request.taskApproval().isEmpty()
                 || !request.equals(tracker.getTaskRequest(attempt.getTaskId()))) {
             throw denied();
         }

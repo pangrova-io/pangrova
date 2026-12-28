@@ -2,15 +2,20 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.metastore.client.IcebergInputReader;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.ReadTaskApproval;
 import org.pangrova.metastore.client.ReadTaskWindow;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.query.api.journal.QueryStateEvent;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.transport.http.tls.PemMutualTls;
 
@@ -25,12 +30,16 @@ import java.util.HexFormat;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 
-/** Issue a short-lived selection only for a retained read on the original Coordinator. */
-record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, Function<String, QueryStateMachine> states,
-        CoordinatorReadTaskWindows windows) {
+/** Issue a short-lived selection for one retained read or managed INSERT on its original Coordinator. */
+record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteCommitTracker writes,
+        Function<String, QueryStateMachine> states, CoordinatorReadTaskWindows windows) {
     private static final Pattern COUNT = Pattern.compile(
             "SELECT +COUNT *\\( *\\* *\\) +FROM +([a-z_][a-z_0-9]*\\.[a-z_][a-z_0-9]*\\.[a-z_][a-z_0-9]*)",
             Pattern.CASE_INSENSITIVE);
+
+    boolean managedInsert(TaskRequest task) {
+        return task.getTaskKind() == TaskKind.TASK_KIND_WRITE && writes.managedInserts().isPresent();
+    }
 
     ByteString issue(CoordinatorMetaRuntime runtime, SubmitTaskRequest request, TaskAdmissionSealRequest seal,
             WorkerInfo worker) {
@@ -39,9 +48,9 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, Function<String
         var workflow = MetaCallDeadline.start(limit, Duration.ofSeconds(5));
         runtime.requireConfirmedReady(workflow);
         var state = states.apply(seal.getAttempt().getQueryOrJobId());
-        var read = select(state, request, seal);
-        var source = read.source();
-        String commitment = read.commitment();
+        var chosen = select(state, request, seal);
+        var source = chosen.source();
+        String commitment = chosen.commitment();
         var original = state.journalGrant();
         var current = runtime.currentReadOwner(original.executionId(), limit, workflow);
         var expires = approvalExpiry(original, current, limit);
@@ -56,40 +65,41 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, Function<String
             var leaf = (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(input);
             var digest = ByteString.copyFrom(Sha256Digests.sha256().digest(leaf.getEncoded()));
             if (!digest.equals(enrollment.getCertificateSha256())) {
-                throw new IllegalStateException("Read approval requires the enrolled Coordinator certificate");
+                throw new IllegalStateException("Task approval requires the enrolled Coordinator certificate");
             }
-            var approval = ReadTaskApproval.sign(read.selection(), runtime.rootRoute(), seal,
+            var approval = ReadTaskApproval.sign(chosen.selection(), runtime.rootRoute(), seal,
                     subject.getTenantId(),
                     subject.getPrincipal(), commitment, worker.workerId(), enrollment.getEnrollmentRevision(),
                     expires, leaf, PemMutualTls.privateKey(settings.privateKey()));
             runtime.requireConfirmedReady(workflow);
-            if (!Instant.now().isBefore(expires) || !read.same(select(state, request, seal))) {
-                throw new IllegalStateException("Original read admission expired during selection");
+            if (!Instant.now().isBefore(expires) || !chosen.same(select(state, request, seal))) {
+                throw new IllegalStateException("Original task admission expired during selection");
             }
             var expiry = approvalExpiry(original, current, Instant.ofEpochMilli(seal.getDeadlineEpochMs()));
             windows.issue(runtime, recovery, source, seal, subject.getTenantId(), expiry, expires, workflow);
             runtime.requireConfirmedReady(workflow);
-            if (!read.same(select(state, request, seal))) {
-                throw new IllegalStateException("Lost original read acceptance before send");
+            if (!chosen.same(select(state, request, seal))) {
+                throw new IllegalStateException("Lost original task acceptance before send");
             }
             return approval;
         } catch (IOException | GeneralSecurityException failure) {
-            throw new IllegalStateException("Cannot prepare original Coordinator read approval", failure);
+            throw new IllegalStateException("Cannot prepare original Coordinator task approval", failure);
         }
     }
 
-    private record Read(String commitment, ByteString selection, ReadTaskWindow.Source source) {
-        boolean same(Read other) {
+    private record Selection(String commitment, ByteString selection, ReadTaskWindow.Source source) {
+        boolean same(Selection other) {
             return commitment.equals(other.commitment) && selection.equals(other.selection)
                     && source.id().equals(other.source.id());
         }
     }
 
-    private Read select(QueryStateMachine state, SubmitTaskRequest request, TaskAdmissionSealRequest seal) {
+    private Selection select(QueryStateMachine state, SubmitTaskRequest request, TaskAdmissionSealRequest seal) {
         var task = request.taskRequest();
+        if (managedInsert(task)) return insert(state, request, seal);
         if (task.getSplitsCount() == 0) {
             var admission = MetaTableFreeReadTask.requireOriginal(state, tasks, request, seal);
-            return new Read(state.journalAcceptanceSha256(admission), ByteString.EMPTY,
+            return new Selection(state.journalAcceptanceSha256(admission), ByteString.EMPTY,
                     ReadTaskWindow.Source.TABLE_FREE);
         }
         var evidence = MetaIcebergReadEvidence.require(state);
@@ -106,7 +116,7 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, Function<String
             if (!MetaQualityRead.current(state, states).orElseThrow().equals(quality.selection())) {
                 throw new SecurityException("Changed manual quality owner");
             }
-            return new Read(quality.child().acceptanceSha256(),
+            return new Selection(quality.child().acceptanceSha256(),
                     ReadTaskApproval.quality(target, evidence.input(), task, quality.child(),
                             quality.purpose(), quality.expressionSha256()),
                     ReadTaskWindow.Source.quality(evidence.split(), quality.purpose()));
@@ -116,9 +126,40 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, Function<String
         if (!count.matches() || !count.group(1).equalsIgnoreCase(evidence.split().getSourceId())) {
             throw new IllegalStateException("Lost the original Iceberg COUNT");
         }
-        return new Read(state.journalAcceptanceSha256(admission),
+        return new Selection(state.journalAcceptanceSha256(admission),
                 ReadTaskApproval.iceberg(target, evidence.input(), task),
                 ReadTaskWindow.Source.iceberg(evidence.split()));
+    }
+
+    private Selection insert(QueryStateMachine state, SubmitTaskRequest request, TaskAdmissionSealRequest seal) {
+        var event = MetaReadAdmission.requireIssued(state, tasks, request);
+        var task = request.taskRequest();
+        if (!CanonicalTaskAdmissionSeals.create(task).equals(seal)) {
+            throw new SecurityException("Changed managed INSERT task");
+        }
+        var selected = MetaManagedInsert.requireOriginal(writes, event.queryId());
+        var admission = selected.admission();
+        var binding = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admission);
+        var commitment = state.journalAcceptanceSha256(event);
+        requireInsertAcceptance(event, state.journalGrant(), binding, selected.target(),
+                admission.scopedRequestFingerprint(), commitment);
+        return new Selection(commitment, ReadTaskApproval.insert(selected.target(), selected.input(), task,
+                selected.writeOutputSha256(), selected.authorizationSha256()), ReadTaskWindow.Source.icebergInsert());
+    }
+
+    static void requireInsertAcceptance(QueryStateEvent event, ExecutionAnchor grant,
+            MetaQueryJournalPublisher.InitialQueryEvent binding, IcebergInputReader.Target target,
+            String scopedFingerprint, String commitment) {
+        if (event.acceptance() == null || !event.acceptance().requestFingerprint().equals(scopedFingerprint)
+                || !event.acceptance().principal().equals(target.principal())
+                || !binding.subject().tenant().equals(target.tenant())
+                || !binding.subject().principal().equals(target.principal())
+                || !binding.owner().anchor().equals(grant) || !grant.executionId().equals(event.queryId())
+                || !binding.eventId().equals(event.context().eventId())
+                || binding.timestampMillis() != event.context().timestampMs()
+                || !binding.acceptanceSha256().equals(commitment)) {
+            throw new SecurityException("Managed INSERT differs from the accepted SQL session and execution owner");
+        }
     }
 
     static Instant approvalExpiry(ExecutionAnchor original, ExecutionAnchor current, Instant limit) {

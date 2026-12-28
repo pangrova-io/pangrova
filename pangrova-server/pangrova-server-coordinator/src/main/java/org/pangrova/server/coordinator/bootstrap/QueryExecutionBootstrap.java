@@ -344,6 +344,11 @@ final class QueryExecutionBootstrap {
                                 ? Optional.of(moduleBootstrap::validateQualitySchedule) : Optional.empty());
             }
             registerSemanticViewTasks(metadataFactory);
+            if (writeCommitTracker != null && writeCommitTracker.managedInserts().isPresent()) {
+                var inserts = org.pangrova.coordinator.query.execution.dispatch.PlanExecutionFactory.managedInsert(
+                        nativeDmlDispatch(queryDispatcherRef), writeCommitTracker.managedInserts().orElseThrow());
+                return statementDispatcher(resultSvc, reserveStatement, List.of(metadataFactory, inserts), List.of());
+            }
             return statementDispatcher(resultSvc, reserveStatement, List.of(metadataFactory), List.of());
         }
         CatalogRegistry catalog = metadataBootstrap.catalogRegistry();

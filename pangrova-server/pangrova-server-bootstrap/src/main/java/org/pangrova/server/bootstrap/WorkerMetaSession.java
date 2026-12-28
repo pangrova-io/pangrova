@@ -1,6 +1,7 @@
 package org.pangrova.server.bootstrap;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.protocol.catalog.IcebergWriteTaskContract.Head;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.config.MetaDeploymentSettings;
 import org.pangrova.metastore.client.WorkerExecutionAuthorityClient;
@@ -81,12 +82,15 @@ public final class WorkerMetaSession implements AutoCloseable {
         return membership.reportSoftTelemetry(expected, sample);
     }
 
-    /** Only the originally admitted epoch and its actual expiration cross the host boundary. */
+    /** An exact metadata head accompanies only the independently authorized write task. */
     public static final class TaskSelection {
         private final long originalControlEpoch;
         private final Instant expiresAt;
 
-        private TaskSelection(long originalControlEpoch, Instant expiresAt) {
+        private final java.util.Optional<Head> writeHead;
+
+        private TaskSelection(long originalControlEpoch, Instant expiresAt, java.util.Optional<Head> writeHead) {
+            this.writeHead = writeHead;
             this.originalControlEpoch = originalControlEpoch;
             this.expiresAt = expiresAt;
         }
@@ -94,12 +98,14 @@ public final class WorkerMetaSession implements AutoCloseable {
         public long originalControlEpoch() { return originalControlEpoch; }
 
         public Instant expiresAt() { return expiresAt; }
+
+        public java.util.Optional<Head> writeHead() { return writeHead; }
     }
 
     /** Require the same Ready membership around the exact original task selection. */
     public TaskSelection readSelection(TaskAdmissionSealRequest seal, ByteString approval) {
         var selected = membership.readSelection(executionAuthority, seal, approval);
-        return new TaskSelection(selected.originalControlEpoch(), selected.expiresAt());
+        return new TaskSelection(selected.originalControlEpoch(), selected.expiresAt(), selected.writeHead());
     }
 
     /** Require the original hard membership to remain live. */

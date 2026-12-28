@@ -111,8 +111,7 @@ public final class ZooKeeperLeaseProvider implements CoordinationProvider {
     }
 
     /** Only open the membership namespace when this backend owns Coordinator registration. */
-    @Override
-    public CoordinatorRegistry registry() {
+    CoordinatorRegistry registry() {
         return new ZooKeeperCoordinatorRegistry(client, registryPath);
     }
 

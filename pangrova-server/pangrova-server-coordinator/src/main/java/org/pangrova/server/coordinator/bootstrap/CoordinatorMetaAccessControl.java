@@ -174,7 +174,8 @@ final class CoordinatorMetaAccessControl implements AccessControl {
 
     @Override
     public void checkCanInsertIntoTable(UserIdentity user, String catalog, String schema, String table) {
-        throw unsupported("INSERT");
+        requireTarget(catalog, schema, table);
+        catalogs.requireInsert(user, catalog, schema);
     }
 
     @Override

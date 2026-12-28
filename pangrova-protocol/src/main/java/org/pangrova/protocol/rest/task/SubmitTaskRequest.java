@@ -32,13 +32,15 @@ public final class SubmitTaskRequest {
     /** A reserved prefix outside the length range of a framed table-free tenant. */
     public static final ByteString ICEBERG_READ_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'I', 'C', 'E'});
     public static final ByteString QUALITY_READ_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'Q', 'U', 'A'});
+    public static final ByteString ICEBERG_WRITE_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'I', 'W', 'R'});
     private static final int SHA256_BYTES = 32;
     public static final int MAX_READ_APPROVAL_BYTES = 3072;
+    public static final int MAX_WRITE_APPROVAL_BYTES = 3072;
 
     private final TaskRequest taskRequest;
     private final CopySourceReadHttp.RedeemRequest copySourceRead;
     private final ByteString copyTaskBytes;
-    private final ByteString readApproval;
+    private final ByteString taskApproval;
 
     private SubmitTaskRequest(TaskRequest taskRequest, ByteString copyTaskBytes,
                               CopySourceReadHttp.RedeemRequest copySourceRead) {
@@ -47,7 +49,7 @@ public final class SubmitTaskRequest {
 
     private SubmitTaskRequest(TaskRequest taskRequest, ByteString copyTaskBytes,
             CopySourceReadHttp.RedeemRequest copySourceRead, ByteString approval) {
-        this.readApproval = approval;
+        this.taskApproval = approval;
         this.taskRequest = Objects.requireNonNull(taskRequest, "taskRequest must not be null");
         if (taskRequest.getSerializedSize() == 0) {
             throw new IllegalArgumentException("Canonical TaskRequest must not be empty");
@@ -74,17 +76,22 @@ public final class SubmitTaskRequest {
         var approval = envelope.getTableFreeApproval();
         var iceberg = envelope.getIcebergReadApproval();
         var quality = envelope.getQualityReadApproval();
+        var write = envelope.getIcebergWriteApproval();
         if (approval.startsWith(ICEBERG_READ_PREFIX) || approval.startsWith(QUALITY_READ_PREFIX)
+                || approval.startsWith(ICEBERG_WRITE_PREFIX)
+                || !write.isEmpty() && (!approval.isEmpty() || !iceberg.isEmpty() || !quality.isEmpty()
+                        || !write.startsWith(ICEBERG_WRITE_PREFIX))
                 || !quality.isEmpty() && (!approval.isEmpty() || !iceberg.isEmpty()
                         || !quality.startsWith(QUALITY_READ_PREFIX))
                 || !iceberg.isEmpty() && (!approval.isEmpty() || !iceberg.startsWith(ICEBERG_READ_PREFIX))) {
-            throw new IllegalArgumentException("Conflicting task read purposes");
+            throw new IllegalArgumentException("Conflicting task admission purposes");
         }
         if (!iceberg.isEmpty()) approval = iceberg;
         if (!quality.isEmpty()) approval = quality;
+        if (!write.isEmpty()) approval = write;
         if (!approval.isEmpty()) {
             if (!envelope.hasTask()) throw new IllegalArgumentException("Approval requires an ordinary task");
-            requireReadTask(envelope.getTask(), approval);
+            requireApprovalPurpose(envelope.getTask(), approval);
         }
         return switch (envelope.getPayloadCase()) {
             case TASK -> new SubmitTaskRequest(envelope.getTask(), null, null, approval);
@@ -130,7 +137,7 @@ public final class SubmitTaskRequest {
         if (taskRequest == bound) {
             return this;
         }
-        if (!readApproval.isEmpty()) {
+        if (!taskApproval.isEmpty()) {
             throw new IllegalArgumentException("Cannot rebind a task after approval");
         }
         if (copySourceRead == null) {
@@ -145,14 +152,21 @@ public final class SubmitTaskRequest {
 
     /** Serializes the task once into the HTTP body. */
     public byte[] encode() {
-        return encode(readApproval);
+        return encode(taskApproval);
     }
 
-    public ByteString readApproval() {
-        return readApproval;
+    public ByteString taskApproval() {
+        return taskApproval;
     }
 
-    private static void requireReadTask(TaskRequest task, ByteString approval) {
+    private static void requireApprovalPurpose(TaskRequest task, ByteString approval) {
+        if (approval.startsWith(ICEBERG_WRITE_PREFIX)) {
+            if (approval.size() > MAX_WRITE_APPROVAL_BYTES
+                    || task.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE) {
+                throw new IllegalArgumentException("Invalid Iceberg write approval");
+            }
+            return;
+        }
         if (approval.size() > MAX_READ_APPROVAL_BYTES
                 || task.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ) {
             throw new IllegalArgumentException("Invalid task read approval");
@@ -161,14 +175,16 @@ public final class SubmitTaskRequest {
 
     /** Attach a detached approval after final binding, leaving the Native request unchanged. */
     public byte[] encode(ByteString approval) {
-        if (!readApproval.isEmpty() && !readApproval.equals(approval)) {
+        if (!taskApproval.isEmpty() && !taskApproval.equals(approval)) {
             throw new IllegalArgumentException("Cannot replace task approval");
         }
         var envelope = TaskSubmission.newBuilder();
         if (!approval.isEmpty()) {
-            if (copySourceRead != null) throw new IllegalArgumentException("COPY cannot carry a read approval");
-            requireReadTask(taskRequest, approval);
-            if (approval.startsWith(ICEBERG_READ_PREFIX)) {
+            if (copySourceRead != null) throw new IllegalArgumentException("COPY cannot carry a task approval");
+            requireApprovalPurpose(taskRequest, approval);
+            if (approval.startsWith(ICEBERG_WRITE_PREFIX)) {
+                envelope.setIcebergWriteApproval(approval);
+            } else if (approval.startsWith(ICEBERG_READ_PREFIX)) {
                 envelope.setIcebergReadApproval(approval);
             } else if (approval.startsWith(QUALITY_READ_PREFIX)) {
                 envelope.setQualityReadApproval(approval);
@@ -242,14 +258,14 @@ public final class SubmitTaskRequest {
         return this == other
                 || other instanceof SubmitTaskRequest that
                 && taskRequest.equals(that.taskRequest)
-                && readApproval.equals(that.readApproval)
+                && taskApproval.equals(that.taskApproval)
                 && Objects.equals(copySourceRead, that.copySourceRead)
                 && Objects.equals(copyTaskBytes, that.copyTaskBytes);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(taskRequest, copySourceRead, copyTaskBytes, readApproval);
+        return Objects.hash(taskRequest, copySourceRead, copyTaskBytes, taskApproval);
     }
 
     @Override

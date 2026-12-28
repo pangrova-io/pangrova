@@ -1759,8 +1759,16 @@ file {
     field { name: "table_free_approval" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tableFreeApproval" }
     field { name: "iceberg_read_approval" number: 15 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "icebergReadApproval" }
     field { name: "quality_read_approval" number: 16 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "qualityReadApproval" }
+    field { name: "iceberg_write_approval" number: 17 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "icebergWriteApproval" }
     oneof_decl { name: "_fencing_token" }
     oneof_decl { name: "_original_control_epoch" }
+  }
+  message_type {
+    name: "IcebergWriteHead"
+    field { name: "canonical_metadata_ref" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalMetadataRef" }
+    field { name: "table_location" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tableLocation" }
+    field { name: "metadata_location" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "metadataLocation" }
+    field { name: "format_version" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "formatVersion" }
   }
   message_type {
     name: "WorkerExecutionAuthorityObservation"
@@ -1782,6 +1790,8 @@ file {
     field { name: "table_free_approval_sha256" number: 16 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tableFreeApprovalSha256" }
     field { name: "iceberg_read_approval_sha256" number: 17 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "icebergReadApprovalSha256" }
     field { name: "quality_read_approval_sha256" number: 18 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "qualityReadApprovalSha256" }
+    field { name: "iceberg_write_approval_sha256" number: 19 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "icebergWriteApprovalSha256" }
+    field { name: "iceberg_write_head" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IcebergWriteHead" json_name: "icebergWriteHead" }
     oneof_decl { name: "_task_revision" }
     oneof_decl { name: "_worker_enrollment_revision" }
     oneof_decl { name: "_worker_registration_revision" }

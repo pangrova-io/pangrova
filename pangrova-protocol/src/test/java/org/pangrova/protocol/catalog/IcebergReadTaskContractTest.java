@@ -198,7 +198,7 @@ class IcebergReadTaskContractTest {
         var task = task("count:");
         var selection = IcebergReadTaskContract.prefix(task);
         var managed = TaskSubmission.newBuilder().setTask(task).setIcebergReadApproval(selection);
-        assertThat(SubmitTaskRequest.decode(managed.build().toByteArray()).readApproval()).isEqualTo(selection);
+        assertThat(SubmitTaskRequest.decode(managed.build().toByteArray()).taskApproval()).isEqualTo(selection);
         var plain = ByteString.copyFromUtf8("literal");
         for (var invalid : List.of(managed.clone().setTableFreeApproval(plain),
                 managed.clone().setIcebergReadApproval(plain),

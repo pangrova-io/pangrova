@@ -1,7 +1,6 @@
 package org.pangrova.persistence.coordination.postgresql.provider;
 
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
-import org.pangrova.persistence.coordination.api.membership.CoordinatorRegistry;
 import org.pangrova.persistence.coordination.api.provider.CoordinationProvider;
 import org.pangrova.persistence.coordination.api.provider.CoordinationProviderFactory;
 import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
@@ -25,37 +24,22 @@ public final class JdbcCoordinationProviderFactory implements CoordinationProvid
     }
 
     @Override
-    public CoordinationProvider open(DataSource metadata, Function<String, String> setting) {
+    public CoordinationProvider openLeases(DataSource metadata, Function<String, String> setting) {
         LOG.warn("event=coordination_spof_posture backend=jdbc "
                 + "message=\"multi-coordinator lease requires a highly available database\"");
-        return new Provider(metadata);
+        return new Provider(new JdbcDistributedLease(metadata));
     }
 
-    private static final class Provider implements CoordinationProvider {
-        private final DataSource metadata;
-        private final DistributedLease lease;
-        private CoordinatorRegistry registry;
+    @Override
+    public CoordinationProvider.WithRegistry open(DataSource metadata, Function<String, String> setting) {
+        return new CoordinationProvider.WithRegistry(openLeases(metadata, setting),
+                new JdbcCoordinatorRegistry(metadata));
+    }
 
-        Provider(DataSource metadata) {
-            this.metadata = metadata;
-            this.lease = new JdbcDistributedLease(metadata);
-        }
-
-        @Override
-        public DistributedLease lease() {
-            return lease;
-        }
-
-        // A control lease may be selected independently of the membership authority.
-        @Override
-        public synchronized CoordinatorRegistry registry() {
-            if (registry == null) registry = new JdbcCoordinatorRegistry(metadata);
-            return registry;
-        }
-
+    private record Provider(DistributedLease lease) implements CoordinationProvider {
         @Override
         public void close() {
-            // Both repositories borrow the pool owned by the server.
+            // The server owns the borrowed metadata pool.
         }
     }
 }

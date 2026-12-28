@@ -232,7 +232,7 @@ public final class TaskResource implements Closeable {
         // authority before any admission side effect. Otherwise classify a missing or
         // stale control epoch through the legacy fail-closed fencing path first.
         TaskManager.NetworkAdmission verified = null;
-        if (taskAdmissionAuthority != null || !request.readApproval().isEmpty()) {
+        if (taskAdmissionAuthority != null || !request.taskApproval().isEmpty()) {
             try {
                 verified = taskManager.verifyNetworkAdmission(request, taskAdmissionAuthority);
             } catch (IllegalArgumentException invalidRequest) {

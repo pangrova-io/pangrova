@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch;
 import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.coordinator.query.task.write.ManagedInsertAuthority;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.query.dispatch.StatementResult;
 
@@ -53,6 +54,7 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
     private static final org.slf4j.Logger LOG =
             org.slf4j.LoggerFactory.getLogger(PlanExecutionFactory.class);
 
+    private final ManagedInsertAuthority managed;
     private final NativeDmlCompileFunction dmlDispatch;
     private final Consumer<String> writeCompleteCallback;
     private final BiFunction<String, QuerySession, String> explainCompiler;
@@ -68,6 +70,7 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
      * @param ctx bundled dependencies for plan execution
      */
     public PlanExecutionFactory(PlanExecutionFactoryContext ctx) {
+        this.managed = null;
         this.dmlDispatch = checkNotNull(ctx.dmlDispatch(), "dmlDispatch");
         this.writeCompleteCallback = ctx.writeCompleteCallback();
         this.explainCompiler = checkNotNull(ctx.explainCompiler(), "explainCompiler");
@@ -76,8 +79,25 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
         this.stageWrites = ctx.stageWrites();
     }
 
+    /** A dedicated Meta host has exactly one write shape. Other statements remain unregistered. */
+    public static PlanExecutionFactory managedInsert(
+            NativeDmlCompileFunction compile, ManagedInsertAuthority authority) {
+        return new PlanExecutionFactory(compile, authority);
+    }
+
+    private PlanExecutionFactory(NativeDmlCompileFunction compile, ManagedInsertAuthority authority) {
+        this.managed = checkNotNull(authority, "managed INSERT authority");
+        this.dmlDispatch = checkNotNull(compile, "dmlDispatch");
+        this.writeCompleteCallback = null;
+        this.explainCompiler = null;
+        this.catalogRegistry = null;
+        this.generatedValueMaterialization = null;
+        this.stageWrites = null;
+    }
+
     @Override
     public Set<Class<? extends Statement>> supportedTypes() {
+        if (managed != null) return Set.of(InsertStatement.class);
         return Set.of(DeleteStatement.class, UpdateStatement.class,
                 MergeStatement.class, InsertStatement.class,
                 InsertOverwriteStatement.class, InsertSelectStatement.class,
@@ -97,6 +117,9 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
 
     @Override
     public CompletionStage<StatementResult> start(Statement statement, StatementExecutionContext ctx) {
+        if (managed != null && !(statement instanceof InsertStatement)) {
+            throw new SecurityException("Only literal managed INSERT is admitted");
+        }
         if (statement instanceof ExplainStatement s) {
             return CompletableFuture.completedFuture(executeExplain(s, ctx));
         }
@@ -174,13 +197,19 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
                         PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
                         "INSERT VALUES requires at least one row");
             }
-            checkNotNull(catalogRegistry, "INSERT VALUES requires catalog metadata");
+            if (managed == null) checkNotNull(catalogRegistry, "INSERT VALUES requires catalog metadata");
         }
-        if (catalogRegistry == null) return;
+        if (catalogRegistry == null && managed == null) return;
         var ref = StatementTableTargets.resolve(statement, querySession);
-        if (ref == null) return;
+        if (ref == null) {
+            if (managed != null) throw new SecurityException("Missing managed INSERT target");
+            return;
+        }
         var connectorSession = SessionContextConverter.toConnectorSession(querySession, ref.catalog(), ref.schema());
-        var metadata = catalogRegistry.getCatalog(ref.catalog()).getMetadata(connectorSession);
+        var metadata = managed == null ? catalogRegistry.getCatalog(ref.catalog()).getMetadata(connectorSession)
+                : managed.metadata(querySession, connectorSession,
+                        new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                                ref.catalog(), ref.schema(), ref.table()));
         // The write allocation independently revalidates its authority before opening the output handle.
         var table = metadata.describeNamedTable(connectorSession, new SchemaTableName(ref.schema(), ref.table()))
                 .orElseThrow(() -> new PangrovaException(

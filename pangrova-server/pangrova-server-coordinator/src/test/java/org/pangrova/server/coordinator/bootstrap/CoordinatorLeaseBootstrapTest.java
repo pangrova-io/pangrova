@@ -5,6 +5,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
+import org.pangrova.persistence.coordination.api.provider.CoordinationProvider;
 import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.utility.DockerImageName;
@@ -45,7 +46,10 @@ class CoordinatorLeaseBootstrapTest {
             System.setProperty(BACKEND, "zookeeper");
             System.setProperty(CONNECT, quorum.getHost() + ":" + quorum.getMappedPort(2181));
             try (var first = CoordinatorLeaseBootstrap.resolve(null);
-                    var second = CoordinatorLeaseBootstrap.resolve(null)) {
+                    var second = CoordinatorLeaseBootstrap.resolve(null);
+                    var mixed = CoordinatorLeaseBootstrap.forMetadata(null, CoordinatorDeploymentRole.COMBINED,
+                            true, false).orElseThrow()) {
+                assertThat(mixed).isNotInstanceOf(CoordinationProvider.WithRegistry.class);
                 String key = "coordinator_leader";
                 var ttl = Duration.ofSeconds(30);
                 var original = first.lease().tryAcquire(key, "one", ttl).orElseThrow();
@@ -140,8 +144,24 @@ class CoordinatorLeaseBootstrapTest {
         System.setProperty(BACKEND, " JDBC ");
         var second = CoordinatorLeaseBootstrap.forMetadata(dataSource, CoordinatorDeploymentRole.MAINTENANCE,
                 true, true).orElseThrow();
-        assertThat(first.registry()).isNotNull();
-        assertThat(second.registry()).isNotNull();
+        assertThat(first).isInstanceOf(CoordinationProvider.WithRegistry.class);
+        var registration = ((CoordinationProvider.WithRegistry) first).registry();
+        assertThat(registration).isNotNull();
+        assertThat(second).isNotInstanceOf(CoordinationProvider.WithRegistry.class);
+        for (var role : CoordinatorDeploymentRole.values()) {
+            if (role.isQuery()) {
+                try (var mixed = CoordinatorLeaseBootstrap.forMetadata(dataSource, role, true, false).orElseThrow()) {
+                    assertThat(mixed).isNotInstanceOf(CoordinationProvider.WithRegistry.class);
+                }
+            }
+        }
+        long now = System.currentTimeMillis();
+        registration.register(new org.pangrova.coordination.api.membership.CoordinatorSnapshot(
+                "one", "host", 8080, "LEADER", 3, now, now, -1, "process"));
+        assertThat(registration.liveLeaderRegistration("one", 3)).isPresent();
+        assertThat(registration.liveLeaderRegistration("one", 2)).isEmpty();
+        assertThat(registration.unregister("one", "previous-process")).isFalse();
+        assertThat(registration.unregister("one", "process")).isTrue();
         var acquired = first.lease().tryAcquire("actual-lease", "owner-one", Duration.ofSeconds(30)).orElseThrow();
         assertThat(second.lease().tryAcquire("actual-lease", "owner-two", Duration.ofSeconds(30))).isEmpty();
         assertThat(first.lease().release(acquired.leaseKey(), acquired.holderId(), acquired.epoch())).isTrue();

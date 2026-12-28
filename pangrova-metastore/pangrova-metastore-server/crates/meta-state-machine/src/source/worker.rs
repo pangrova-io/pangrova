@@ -41,7 +41,16 @@ impl WorkerExecutionProofIntent {
     }
 }
 #[derive(Clone, Debug)]
+pub struct IcebergWriteHead {
+    pub canonical_metadata_ref: Vec<u8>,
+    pub table_location: String,
+    pub metadata_location: String,
+    pub format_version: u8,
+}
+
+#[derive(Clone, Debug)]
 pub struct SelectedWorkerExecutionProof {
+    pub write_head: Option<Box<IcebergWriteHead>>,
     pub expires_at: InstantValue,
     pub task_revision: u64,
     pub worker_enrollment_revision: u64,
@@ -238,6 +247,7 @@ pub fn read_worker_execution_authority(
         return Ok(None);
     };
     Ok(Some(SelectedWorkerExecutionProof {
+        write_head: None,
         expires_at,
         task_revision,
         worker_enrollment_revision: worker.enrollment_revision,

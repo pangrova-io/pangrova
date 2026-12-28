@@ -59,6 +59,7 @@ import org.pangrova.coordinator.scheduler.placement.DefaultWorkerSelector;
 import org.pangrova.coordinator.query.stage.Stage;
 import org.pangrova.coordinator.query.stage.StageDAG;
 import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
+import org.pangrova.coordinator.query.task.write.ManagedInsertAuthority;
 import org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime;
 import org.pangrova.execution.authority.OriginalSdkWritePlan;
 import org.pangrova.coordinator.query.task.write.WriteAllocationIntent;
@@ -306,9 +307,16 @@ final class QuerySchedulingEngine {
         requireWritePrerequisites(session);
         var observation = dmlCtx.policyObservation().orElseThrow(() ->
                 new IllegalStateException("Distributed write requires actual compiled policy observations"));
-        if (deps.catalogRegistry() == null) {
+        var managed = writeCommitTracker.managedInserts();
+        if (managed.isEmpty() && deps.catalogRegistry() == null) {
             throw new IllegalStateException(
                     "Distributed write requires a catalog registry to create its commit context");
+        }
+        if (managed.isPresent() && (deps.catalogRegistry() != null || !"INSERT".equals(dmlCtx.writeMode())
+                || session.internalMaterializationExecution() || session.stageImportWrite().isPresent()
+                || materialization.isPresent() || originalInput.isPresent() || dmlCtx.realtimeCreate().isPresent()
+                || !dmlCtx.partitionSpec().isEmpty())) {
+            throw new SecurityException("Expected one managed INSERT without alternate publication paths");
         }
         var targetTable = dmlCtx.targetTable();
         String catalog = targetTable.catalog();
@@ -317,19 +325,20 @@ final class QuerySchedulingEngine {
         try {
             var allocationIntent = new WriteAllocationIntent(dmlCtx.writeMode(),
                     staticPartitionBindings(dmlCtx.partitionSpec()));
-            var tableControl = deps.catalogRegistry().tableControl();
-            var catalogHandle = deps.catalogRegistry().getCatalog(catalog);
+            var connectorSession = org.pangrova.coordinator.query.session.SessionContextConverter
+                    .toConnectorSession(session, catalog, schema);
+            var qualifiedName = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                    catalog, schema, table);
+            var approval = managed.map(a -> a.select(session, connectorSession, qualifiedName, observation))
+                    .orElse(null);
+            var catalogHandle = approval == null ? deps.catalogRegistry().getCatalog(catalog) : approval.catalog();
             if (catalogHandle == null) {
                 throw new IllegalStateException(
                         "Distributed write catalog not found: " + catalog);
             }
             dmlCtx.realtimeCreate().ifPresent(admission -> admission.requireTarget(session, targetTable,
                     dmlCtx.writeMode(), dmlCtx.partitionSpec(), catalogHandle.getDescriptor().identity()));
-            var connectorSession = org.pangrova.coordinator.query.session.SessionContextConverter
-                    .toConnectorSession(session, catalog, schema);
-            var metadata = catalogHandle.getMetadata(connectorSession);
-            var qualifiedName = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
-                    catalog, schema, table);
+            var metadata = approval == null ? catalogHandle.getMetadata(connectorSession) : approval.metadata();
             var tableHandle = org.pangrova.metadata.resolution.ConnectorTableLookup
                     .requireTableHandle(metadata, connectorSession, qualifiedName);
             var stableUpdate = mutation.filter(PlannedQuery::usesStableRowUpdate)
@@ -338,10 +347,16 @@ final class QuerySchedulingEngine {
             if (stableUpdate.isEmpty()) {
                 mutation.ifPresent(compiled -> compiled.requireCurrentMergeTarget(tableHandle));
             }
-            tableControl.requireManagedForWrite(catalog, schema, table, dmlCtx.writeMode(),
-                    tableControl.enforcing()
-                            ? resolveTableIdentity(metadata, connectorSession, tableHandle)
-                            : java.util.Optional.empty());
+            if (approval == null) {
+                var control = deps.catalogRegistry().tableControl();
+                control.requireManagedForWrite(catalog, schema, table, dmlCtx.writeMode(), control.enforcing()
+                        ? resolveTableIdentity(metadata, connectorSession, tableHandle) : Optional.empty());
+            } else {
+                var actual = metadata.getTableIdentity(connectorSession, tableHandle).orElseThrow();
+                if (!approval.tableUuid().equals(actual.formatTableUuid())) {
+                    throw new SecurityException("Managed table identity changed before allocation");
+                }
+            }
             session.stageImportWrite().ifPresent(permit -> requireStageTarget(permit, dmlCtx, catalogHandle,
                     metadata, connectorSession, tableHandle));
             var admittedInput = originalInput.or(() -> metadata.sqlOriginalInputLimits(connectorSession, tableHandle)
@@ -367,8 +382,9 @@ final class QuerySchedulingEngine {
                     sdkWrite, stableUpdate.isPresent());
             var deferredAuthority = resolveGeneratedWriteAuthority(
                     qualifiedName, metadata, tableHandle, connectorSession, dmlCtx.writeMode(), observation,
-                    session.internalMaterializationExecution(), queryId, admittedInput);
-            var reservation = writeCommitTracker.reserveWriteContext(queryId, session.sqlSessionAdmission());
+                    session.internalMaterializationExecution(), queryId, admittedInput, approval);
+            var reservation = writeCommitTracker.reserveWriteContext(queryId, session.sqlSessionAdmission(),
+                    approval);
             if (!reservation.owner()) {
                 if (materialization.isPresent()) {
                     throw new IllegalStateException(
@@ -392,7 +408,7 @@ final class QuerySchedulingEngine {
             }
             var admitted = allocateReservedWrite(reservation, new WriteAdmission(queryId, catalog, connectorSession,
                     metadata, tableHandle, dmlCtx, catalogHandle, deferredAuthority, allocationIntent,
-                    session.stageImportWrite(), materialization, admittedInput, sdkWrite, stableUpdate));
+                    session.stageImportWrite(), materialization, admittedInput, sdkWrite, stableUpdate, approval));
             LOG.info("event=write_context_auto_registered queryId={} table={} writeMode={}",
                     queryId, targetTable, dmlCtx.writeMode());
             return admitted;
@@ -445,7 +461,7 @@ final class QuerySchedulingEngine {
         control.requireManagedForWrite(target.catalog(), target.schema(), target.table(), write.writeMode(),
                 control.enforcing() ? resolveTableIdentity(metadata, connector, handle) : Optional.empty());
         var receipt = resolveGeneratedWriteAuthority(target, metadata, handle, connector, write.writeMode(),
-                observation, false, session.queryId(), Optional.empty());
+                observation, false, session.queryId(), Optional.empty(), null);
         if (!sm.tryTransition(QueryState.RUNNING)) {
             throw new IllegalStateException("Stable DELETE lost its admitted execution");
         }
@@ -496,7 +512,7 @@ final class QuerySchedulingEngine {
             java.util.Optional<org.pangrova.query.api.session.StageImportWritePermit> stagePermit,
             Optional<MaterializationInsertAdmission.Prepared> materialization,
             Optional<OriginalInputInsertAdmission> originalInput, boolean sdkWrite,
-            Optional<StableRowUpdateAdmission> stableUpdate) {}
+            Optional<StableRowUpdateAdmission> stableUpdate, ManagedInsertAuthority.Approval approval) {}
 
     private Optional<MaterializationScanScope> allocateReservedWrite(
             NativeWriteCommitTracker.WriteReservation reservation, WriteAdmission admission) {
@@ -518,6 +534,16 @@ final class QuerySchedulingEngine {
             }
             StableRowUpdateAdmission.requireAllocation(admission.stableUpdate(), outputHandle);
             var allocated = outputHandle;
+            if (admission.approval() != null) {
+                var approval = admission.approval();
+                approval.requireCurrent();
+                if (allocated.requiresOriginalSdkPublication() || allocated.nativeWriteAllocation().isPresent()
+                        || allocated.nativePhysicalWriteAllocation().isPresent()
+                        || allocated.writeBaseSnapshotId().orElseThrow() != approval.snapshotId()
+                        || !allocated.tableIdentity().orElseThrow().formatTableUuid().equals(approval.tableUuid())) {
+                    throw new SecurityException("Managed INSERT output moved off its original table snapshot");
+                }
+            }
             admission.context().realtimeCreate().ifPresent(exact -> {
                 exact.requireAllocation(admission.session(), allocated);
                 exact.requireLiveDeployment(
@@ -632,7 +658,8 @@ final class QuerySchedulingEngine {
             org.pangrova.connector.api.metadata.table.QualifiedTableName table,
             ConnectorMetadata metadata, ConnectorTableHandle handle,
             ConnectorSession session, String writeMode, WritePolicyObservation observation,
-            boolean internalMaterializationExecution, String queryId, Optional<OriginalInputInsertAdmission> input) {
+            boolean internalMaterializationExecution, String queryId, Optional<OriginalInputInsertAdmission> input,
+            ManagedInsertAuthority.Approval approval) {
         var file = input.flatMap(OriginalInputInsertAdmission::resolvedFile);
         var retainedMediaColumn = input.flatMap(OriginalInputInsertAdmission::resolvedMedia)
                 .map(media -> media.getSelection().getFieldName())
@@ -652,7 +679,7 @@ final class QuerySchedulingEngine {
                         internalMaterializationExecution,
                         observation.synchronousInsert().map(proof -> proof.forExecution(queryId)), retainedMediaColumn,
                         file.map(org.pangrova.protocol.catalog.OriginalRetainedFile::source)),
-                definitions, writeAuthorityResolver);
+                definitions, approval == null ? writeAuthorityResolver : request -> approval.receipt());
     }
 
     /**
@@ -883,7 +910,8 @@ final class QuerySchedulingEngine {
     }
 
     private String connectorWriteBinding(String queryId) {
-        if (writeCommitTracker == null || deps.catalogRegistry() == null) {
+        if (writeCommitTracker == null || deps.catalogRegistry() == null
+                && writeCommitTracker.managedInserts().isEmpty()) {
             throw new IllegalStateException(
                     "Distributed write binding requires commit tracker and catalog registry");
         }

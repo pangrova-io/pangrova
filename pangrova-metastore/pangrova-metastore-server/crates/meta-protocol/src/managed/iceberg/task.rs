@@ -40,9 +40,9 @@ impl IcebergTaskSelection {
         Some(request)
     }
 
-    /// The Worker can compare the exact revision in its physical split. The
-    /// separately signed roster pins the content digest and all SDK members.
-    pub fn admits(&self, input: &IcebergInput) -> bool {
+    /// Reuse the snapshot and policy checks for a write without treating an
+    /// output-handle digest as a source file.
+    pub fn matches_unfiltered_target(&self, input: &IcebergInput) -> bool {
         let p = &input.policy;
         if input.provenance != IcebergInputProvenance::SignedMetadata
             || input.snapshot != self.snapshot
@@ -55,6 +55,16 @@ impl IcebergTaskSelection {
         {
             return false;
         }
+        true
+    }
+
+    /// The Worker can compare the exact revision in its physical split. The
+    /// separately signed roster pins the content digest and all SDK members.
+    pub fn admits(&self, input: &IcebergInput) -> bool {
+        if !self.matches_unfiltered_target(input) {
+            return false;
+        }
+        let p = &input.policy;
         let mut files = p
             .members
             .iter()

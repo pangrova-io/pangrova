@@ -31,17 +31,36 @@ final class CoordinatorLeaseBootstrap {
             }
             return Optional.empty();
         }
-        return Optional.of(resolve(dataSource));
+        if (!meta) return Optional.of(resolve(dataSource));
+        var factory = select(System.getProperty(PREFIX + "backend", "jdbc"), installed());
+        var provider = Objects.requireNonNull(factory.openLeases(dataSource, settings(factory)), "control leases");
+        if (provider instanceof CoordinationProvider.WithRegistry) {
+            var failure = new IllegalStateException("Meta owns Coordinator membership");
+            org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(failure, provider);
+            throw failure;
+        }
+        return Optional.of(provider);
     }
 
-    static CoordinationProvider resolve(DataSource dataSource) {
-        return open(dataSource, System.getProperty(PREFIX + "backend", "jdbc"),
-                ServiceLoader.load(CoordinationProviderFactory.class,
-                        CoordinatorLeaseBootstrap.class.getClassLoader()));
+    private static Iterable<CoordinationProviderFactory> installed() {
+        return ServiceLoader.load(CoordinationProviderFactory.class, CoordinatorLeaseBootstrap.class.getClassLoader());
     }
 
-    static CoordinationProvider open(DataSource source, String backend,
+    static CoordinationProvider.WithRegistry resolve(DataSource dataSource) {
+        return open(dataSource, System.getProperty(PREFIX + "backend", "jdbc"), installed());
+    }
+
+    static CoordinationProvider.WithRegistry open(DataSource source, String backend,
             Iterable<CoordinationProviderFactory> factories) {
+        var factory = select(backend, factories);
+        return Objects.requireNonNull(factory.open(source, settings(factory)), "coordination provider");
+    }
+
+    private static java.util.function.Function<String, String> settings(CoordinationProviderFactory factory) {
+        return key -> System.getProperty(PREFIX + factory.id() + "." + key);
+    }
+
+    private static CoordinationProviderFactory select(String backend, Iterable<CoordinationProviderFactory> factories) {
         Map<String, CoordinationProviderFactory> names = new HashMap<>();
         for (var factory : factories) {
             if (factory.apiVersion() != CoordinationProviderFactory.API_VERSION) {
@@ -57,10 +76,8 @@ final class CoordinatorLeaseBootstrap {
             throw new IllegalArgumentException("Unknown coordination lease backend: " + backend
                     + ". Installed provider IDs and aliases: " + new java.util.TreeSet<>(names.keySet()));
         }
-        var provider = Objects.requireNonNull(chosen.open(source,
-                key -> System.getProperty(PREFIX + chosen.id() + "." + key)), "coordination provider");
-        LOG.info("event=distributed_lease_configured backend={}", chosen.id());
-        return provider;
+        LOG.info("event=distributed_lease_selected backend={}", chosen.id());
+        return chosen;
     }
 
     private static void register(Map<String, CoordinationProviderFactory> names, String id,

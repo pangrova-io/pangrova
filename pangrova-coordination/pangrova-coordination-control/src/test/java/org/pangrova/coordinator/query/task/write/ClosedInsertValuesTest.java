@@ -18,6 +18,7 @@ import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.planner.metadata.catalog.MetadataResolvedTable;
 import org.pangrova.planner.substrait.SubstraitConverter;
 import org.pangrova.planner.substrait.SubstraitPlanSerializer;
+import org.pangrova.protocol.substrait.InsertLiteralRows;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.rest.task.TaskReportEvidence;
 import org.pangrova.protocol.rest.task.TaskStatusReport;

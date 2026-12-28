@@ -1,6 +1,7 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.protocol.catalog.IcebergWriteTaskContract;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 
 import io.grpc.CallOptions;
@@ -57,18 +58,25 @@ public final class WorkerExecutionAuthorityClient {
         private final long originalControlEpoch;
         private final Instant expiresAt;
         private final MetaCallDeadline originalProof;
+        private final IcebergWriteTaskContract.Head writeHead;
 
         private SelectedTask(
                 MetaRoute sourceRoute,
                 MetaRoute executionRoute,
                 long originalControlEpoch,
                 Instant expiresAt,
-                MetaCallDeadline originalProof) {
+                MetaCallDeadline originalProof,
+                IcebergWriteTaskContract.Head writeHead) {
             this.sourceRoute = sourceRoute;
             this.executionRoute = executionRoute;
             this.originalControlEpoch = originalControlEpoch;
             this.expiresAt = expiresAt;
             this.originalProof = originalProof;
+            this.writeHead = writeHead;
+        }
+
+        public java.util.Optional<IcebergWriteTaskContract.Head> writeHead() {
+            return java.util.Optional.ofNullable(writeHead);
         }
 
         public MetaRoute sourceRoute() {
@@ -118,9 +126,15 @@ public final class WorkerExecutionAuthorityClient {
 
     SelectedTask read(TaskAdmissionSealRequest seal, WorkerLease localLease, SelectionBudget budget,
             ByteString approval) {
-        if (approval.size() > SubmitTaskRequest.MAX_READ_APPROVAL_BYTES) throw denied();
+        if (approval.size() > Math.max(SubmitTaskRequest.MAX_READ_APPROVAL_BYTES,
+                SubmitTaskRequest.MAX_WRITE_APPROVAL_BYTES)) {
+            throw denied();
+        }
         approval = MetaWireCodec.snapshot(approval);
         boolean iceberg = approval.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX);
+        boolean write = approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX);
+        int limit = write ? SubmitTaskRequest.MAX_WRITE_APPROVAL_BYTES : SubmitTaskRequest.MAX_READ_APPROVAL_BYTES;
+        if (approval.size() > limit) throw denied();
         boolean quality = approval.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX);
         var approvalDigest = approval.isEmpty() ? ByteString.EMPTY
                 : ByteString.copyFrom(Sha256Digests.sha256().digest(approval.toByteArray()));
@@ -173,8 +187,9 @@ public final class WorkerExecutionAuthorityClient {
                         .setCanonicalAttemptBody(attempt.toByteString())
                         .setOriginalRequestSha256(requestSha)
                         .setAdmissionSealSha256(sealSha)
-                        .setTableFreeApproval(iceberg || quality ? ByteString.EMPTY : approval)
+                        .setTableFreeApproval(iceberg || quality || write ? ByteString.EMPTY : approval)
                         .setIcebergReadApproval(iceberg ? approval : ByteString.EMPTY)
+                        .setIcebergWriteApproval(write ? approval : ByteString.EMPTY)
                         .setQualityReadApproval(quality ? approval : ByteString.EMPTY)
                         .setOriginalControlEpoch(attempt.getControlEpoch())
                         .setStatusDeadline(
@@ -230,9 +245,11 @@ public final class WorkerExecutionAuthorityClient {
                 || !v.getAttemptSha256().equals(attemptSha)
                 || !v.getOriginalRequestSha256().equals(requestSha)
                 || !v.getAdmissionSealSha256().equals(sealSha)
-                || !v.getTableFreeApprovalSha256().equals(iceberg || quality ? ByteString.EMPTY : approvalDigest)
+                || !v.getTableFreeApprovalSha256().equals(
+                        iceberg || quality || write ? ByteString.EMPTY : approvalDigest)
                 || !v.getQualityReadApprovalSha256().equals(quality ? approvalDigest : ByteString.EMPTY)
                 || !v.getIcebergReadApprovalSha256().equals(iceberg ? approvalDigest : ByteString.EMPTY)
+                || !v.getIcebergWriteApprovalSha256().equals(write ? approvalDigest : ByteString.EMPTY)
                 || !v.hasOriginalControlEpoch()
                 || v.getOriginalControlEpoch() != attempt.getControlEpoch()
                 || !v.hasObservedAt()
@@ -249,7 +266,21 @@ public final class WorkerExecutionAuthorityClient {
                 || expiry.isAfter(startWall.plusSeconds(5))) throw denied();
         workflow.limit(expiry);
         workflow.requireLive();
-        return new SelectedTask(source, execution, attempt.getControlEpoch(), expiry, workflow);
+        if (write != v.hasIcebergWriteHead()) throw denied();
+        IcebergWriteTaskContract.Head head = null;
+        if (write) {
+            var selected = v.getIcebergWriteHead();
+            try {
+                var ref = ImmutableRootRefCodec.decodeObject(
+                        selected.getCanonicalMetadataRef().toByteArray(), Long.MAX_VALUE);
+                head = new IcebergWriteTaskContract.Head(selected.getTableLocation(),
+                        selected.getMetadataLocation(), selected.getFormatVersion(), ref.revision(),
+                        ref.contentSha256());
+            } catch (java.io.IOException | IllegalArgumentException invalid) {
+                throw denied();
+            }
+        }
+        return new SelectedTask(source, execution, attempt.getControlEpoch(), expiry, workflow, head);
     }
 
     private MetaRoute selected(ReadRoute actual, ByteString scope) {

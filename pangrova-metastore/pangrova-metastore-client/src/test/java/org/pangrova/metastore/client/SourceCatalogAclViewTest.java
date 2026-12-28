@@ -39,6 +39,22 @@ final class SourceCatalogAclViewTest {
     }
 
     @Test
+    void managedInsertRequiresSchemaCoverageAndCurrentTenantVisibility() {
+        var roster = List.of(catalog("lake", List.of("tenant-a")));
+        var grants = List.of(grant(1, "INSERT", "TABLE", "lake", "raw", "*", null));
+        var named = List.of(grant(1, "INSERT", "TABLE", "lake", "raw", "orders", null),
+                grant(2, "ALTER", "SCHEMA", "lake", "raw", null, null),
+                grant(3, "SELECT", "TABLE", "lake", "raw", "*", null));
+        assertTrue(observation(List.of(), List.of(), grants, roster).canInsertAllTables("lake", "raw"));
+        assertFalse(observation(List.of(), List.of(), named, roster).canInsertAllTables("lake", "raw"));
+        assertFalse(observation(List.of(), List.of(), grants, roster).canInsertAllTables("lake", "*"));
+        assertFalse(observation(List.of(), List.of("sales"), grants, roster).canInsertAllTables("lake", "raw"));
+        assertFalse(observation(List.of("other"), List.of(), grants, roster).canInsertAllTables("lake", "raw"));
+        assertFalse(observation(List.of(), List.of(), grants, List.of(catalog("lake", List.of("tenant-b"))))
+                .canInsertAllTables("lake", "raw"));
+    }
+
+    @Test
     void wildcardGrantStillRequiresAnExactTarget() {
         var acl = observation(List.of(), List.of(), List.of(grant(1, "ALL", "SCHEMA", "lake", "*", "*", null)),
                 List.of(catalog("lake", List.of())));

@@ -1163,6 +1163,11 @@ Query roles with JDBC metadata also require a control leader for writes
 protected inside a database transaction. The dedicated Meta QUERY process
 uses neither of those leases.
 
+When Meta manages membership, the configured provider opens only the
+required control leases. Coordinator registration and endpoint lookup
+stay with Meta even when JDBC metadata or ZooKeeper leases are enabled.
+Without Meta, the configured provider also supplies Coordinator registration.
+
 For deployments selecting a control backend, the distribution includes
 JDBC and ZooKeeper factories. JDBC is the default. To use ZooKeeper for
 leader election, set these JVM properties on each participating Coordinator.
