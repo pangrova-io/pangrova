@@ -487,7 +487,20 @@ ownership. Each operation still requires its own durable publication evidence.
 The optional `coordinator.ha.ddl-leader-routing` policy is disabled by default.
 When enabled, a nonleader rejects a statement that requires leader routing.
 The rejection includes a remote endpoint only after an exact registration
-check. Clients must handle a rejection with no verified destination.
+check. With Meta membership and a separate control lease, HA first reads
+the lease holder and epoch. It uses the endpoint selection in
+`ReadCoordinatorEnrollment` to look up that exact Coordinator ID and process
+incarnation. The self-enrollment request remains separate and does not
+return other members.
+
+Meta checks the caller's mTLS identity and process fence, both active
+enrollments, their scope permissions and both Ready membership records in
+one Raft read. The observation expires at the earliest of the caller's
+deadline and the two hard lease expirations. HA reads the control lease
+again and discards the endpoint if the holder or epoch changed. The caller
+rechecks its own Ready fence and the observation deadline before returning
+an address. This read cannot acquire control leadership or authorize a
+write. Clients must handle a rejection with no verified destination.
 
 #### 3.5.2 Query Ownership Migration Flow
 

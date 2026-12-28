@@ -1,6 +1,7 @@
 //! Actual current Coordinator enrollment and original membership receipt
 //! authority before registration/Ready. Only the same enrolled TLS process
 //! may mutate or resolve its original operation; no caller-assigned role.
+mod endpoint;
 mod point;
 use crate::replica::{
     apply::{Inner, Selected},
@@ -9,6 +10,8 @@ use crate::replica::{
     read::{exact_scope, with_verified_view, ReadFailure, TrustedReadClock},
 };
 use crate::ActualRaft;
+pub(crate) use endpoint::read_endpoint;
+pub use endpoint::CurrentCoordinatorEndpoint;
 use meta_protocol::{
     command::{InstantValue, MetaScopeRoute},
     coordinator::{

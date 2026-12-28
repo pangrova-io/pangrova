@@ -1078,11 +1078,11 @@ QUERY process does not join this control election.
 | `coordinator.ha.enabled` | bool | `false` | Declared in `CoordinatorOptions`; not read by the current production bootstrap |
 | `coordinator.ha.ddl-leader-routing` | bool | `false` | When enabled, a non-leader rejects DDL that requires leader routing. |
 
-A rejected statement can include the leader address only if the registered
-logical ID, process incarnation, leader role and epoch agree with the active
-lease. The Coordinator checks the lease before and after reading the
-registration. A stale entry or a change of term leaves the rejection
-without an address.
+A rejected statement can include the leader address only if the same holder
+and epoch remain active before and after the registration lookup. Where the
+control provider also owns registration, the registered leader role, process
+and epoch must match that lease. A stale entry or a change of term leaves
+the rejection without an address.
 
 The durable execution authority uses both the Coordinator ID and the process
 incarnation as its lease holder. Treat `holder_id` as an opaque process
@@ -1092,10 +1092,15 @@ change of role, invalidation checkpoint or removal must likewise identify
 the registered process. Keep `process:` reserved for encoded holders when
 using standalone election without a bound execution authority.
 
-When Meta owns membership, the Coordinator does not register a second
-endpoint with the SQL coordination provider. A mixed deployment can retain
-its control lease but cannot offer a remote leader address from that provider.
-A dedicated Meta QUERY process rejects this option at startup.
+When Meta owns membership in a mixed deployment, the control lease selects
+the exact leader ID and process incarnation. The Coordinator requests its
+HTTP address from Meta over the registered mTLS channel. Both processes
+must have current enrollment and live Ready leases. If either process
+starts draining, the observation expires, or Meta cannot confirm the
+endpoint, the statement remains rejected without an address. There is no
+second registration or address lookup through the SQL coordination provider.
+A dedicated Meta QUERY process has no control lease and rejects this option
+at startup.
 
 ### Distributed lease backend (JVM system properties)
 

@@ -10,6 +10,10 @@ import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.config.MetaDeploymentSettings;
 import org.pangrova.config.MetaSqlSessionSettings;
 import org.pangrova.coordination.api.membership.WorkerShuffleDeployment;
+import org.pangrova.coordination.api.membership.CoordinatorSnapshot;
+import org.pangrova.coordination.api.enums.CoordinatorRole;
+import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService.LeaderRegistration;
+import org.pangrova.execution.api.ownership.ExecutionProcess;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
@@ -331,6 +335,36 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     QueryOwnerEndpoint readyQueryOwner(MetaCallDeadline workflow) {
         requireConfirmedReady(workflow);
         return registeredQueryOwner;
+    }
+
+    /** The control lease selects the exact peer. Meta supplies only its live HTTP registration. */
+    Optional<LeaderRegistration> readLeaderEndpoint(ExecutionProcess target) {
+        try {
+            var deadline = MetaCallDeadline.absoluteAfter(tuning.callBudget());
+            var workflow = MetaCallDeadline.start(deadline, tuning.callBudget());
+            requireConfirmedReady(workflow);
+            var requester = currentProcessFence();
+            var peer = coordinatorRegistryRoute.coordinatorMembershipClient(requester.getIdentity())
+                    .readEndpoint(requester, target, deadline, workflow);
+            return Optional.of(epoch -> {
+                try {
+                    requireConfirmedReady(workflow);
+                    if (!requester.equals(currentProcessFence())) return Optional.empty();
+                    workflow.requireLive();
+                    var owner = peer.owner();
+                    var peerHost = owner.origin("http").getHost();
+                    return Optional.of(new CoordinatorSnapshot(owner.coordinatorId(), peerHost, owner.port(),
+                            CoordinatorRole.LEADER.name(), epoch, peer.lastHeartbeatMs(), peer.registeredAtMs(),
+                            peer.lastProcessedInvalidationId(), owner.incarnation()));
+                } catch (io.grpc.StatusRuntimeException | IllegalStateException unavailable) {
+                    LOG.warn("event=coordinator_leader_observation_expired error={}", unavailable.getClass().getName());
+                    return Optional.empty();
+                }
+            });
+        } catch (io.grpc.StatusRuntimeException | IllegalStateException unavailable) {
+            LOG.warn("event=coordinator_leader_endpoint_unavailable error={}", unavailable.getClass().getName());
+            return Optional.empty();
+        }
     }
 
     /** Fresh current Coordinator enrollment on the selected channel, never a cached identity. */

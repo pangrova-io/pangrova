@@ -1220,6 +1220,27 @@ file {
     name: "ReadCoordinatorEnrollmentRequest"
     field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
     field { name: "absolute_deadline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "endpoint" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorEndpointSelection" json_name: "endpoint" }
+  }
+  message_type {
+    name: "CoordinatorEndpointSelection"
+    field { name: "requester" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessFence" json_name: "requester" }
+    field { name: "target" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessIdentity" json_name: "target" }
+  }
+  message_type {
+    name: "CurrentCoordinatorEndpoint"
+    field { name: "cut" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerReadCut" json_name: "cut" }
+    field { name: "requester" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessFence" json_name: "requester" }
+    field { name: "target" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessFence" json_name: "target" }
+    field { name: "host" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "host" }
+    field { name: "http_port" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "httpPort" proto3_optional: true }
+    field { name: "last_heartbeat_ms" number: 6 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 1 json_name: "lastHeartbeatMs" proto3_optional: true }
+    field { name: "registered_at_ms" number: 7 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 2 json_name: "registeredAtMs" proto3_optional: true }
+    field { name: "last_processed_invalidation_id" number: 8 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 3 json_name: "lastProcessedInvalidationId" proto3_optional: true }
+    oneof_decl { name: "_http_port" }
+    oneof_decl { name: "_last_heartbeat_ms" }
+    oneof_decl { name: "_registered_at_ms" }
+    oneof_decl { name: "_last_processed_invalidation_id" }
   }
   message_type {
     name: "CurrentCoordinatorEnrollment"
@@ -1239,6 +1260,7 @@ file {
     name: "ReadCoordinatorEnrollmentResponse"
     field { name: "enrollment" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment" oneof_index: 0 json_name: "enrollment" }
     field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerUnavailable" oneof_index: 0 json_name: "unavailable" }
+    field { name: "endpoint" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentCoordinatorEndpoint" oneof_index: 0 json_name: "endpoint" }
     oneof_decl { name: "result" }
   }
   message_type {

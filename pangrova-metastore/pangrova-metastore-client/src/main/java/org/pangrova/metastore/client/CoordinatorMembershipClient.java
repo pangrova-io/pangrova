@@ -5,6 +5,10 @@ import com.google.protobuf.Message;
 import io.grpc.Channel;
 import io.grpc.MethodDescriptor;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.client.query.QueryOwnerEndpoint;
+import org.pangrova.execution.api.ownership.ExecutionProcess;
+import org.pangrova.protocol.meta.v1.CoordinatorEndpointSelection;
+import org.pangrova.protocol.meta.v1.CurrentCoordinatorEndpoint;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
@@ -85,6 +89,69 @@ public final class CoordinatorMembershipClient {
                 default -> throw new IllegalArgumentException("missing Coordinator enrollment result");
             }
         });
+    }
+
+    /** Observed endpoint only. The control election independently determines its leadership. */
+    public record ReadyEndpoint(QueryOwnerEndpoint owner, long lastHeartbeatMs, long registeredAtMs,
+            long lastProcessedInvalidationId, Instant expiresAt) {}
+
+    /** Selects one exact Ready process under the current caller's authenticated Ready fence. */
+    public ReadyEndpoint readEndpoint(CoordinatorProcessFence requester, ExecutionProcess target, Instant deadline,
+            MetaCallDeadline workflow) {
+        workflow.limit(deadline);
+        CoordinatorMembershipIntentCodec.requireFence(requester);
+        require(requester.getIdentity().equals(identity), "foreign Coordinator endpoint requester");
+        var member = CoordinatorProcessIdentity.newBuilder().setCoordinatorId(target.ownerId())
+                .setIncarnation(target.incarnation()).build();
+        CoordinatorMembershipIntentCodec.requireIdentity(member);
+        var selection = CoordinatorEndpointSelection.newBuilder().setRequester(requester).setTarget(member);
+        var request = ReadCoordinatorEnrollmentRequest.newBuilder().setRoute(MetaWireCodec.encodeRoute(route))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).setEndpoint(selection).build();
+        var reply = unary(READ, request, workflow, () -> {}, response -> {
+            if (response.hasUnavailable()) {
+                requireUnavailable(response.getUnavailable());
+                return;
+            }
+            require(response.hasEndpoint(), "missing exact Coordinator endpoint");
+            requireEndpoint(request, response.getEndpoint());
+        });
+        if (reply.hasUnavailable()) {
+            throw io.grpc.Status.UNAVAILABLE.withDescription("Coordinator endpoint not confirmed").asRuntimeException();
+        }
+        var value = reply.getEndpoint();
+        var expiry = MetaWireCodec.decodeInstant(value.getCut().getExpiresAt());
+        workflow.limit(expiry);
+        return new ReadyEndpoint(new QueryOwnerEndpoint(target.ownerId(), target.incarnation(), value.getHost(),
+                value.getHttpPort()), value.getLastHeartbeatMs(), value.getRegisteredAtMs(),
+                value.getLastProcessedInvalidationId(), expiry);
+    }
+
+    private static void requireEndpoint(ReadCoordinatorEnrollmentRequest request, CurrentCoordinatorEndpoint value) {
+        var selected = request.getEndpoint();
+        var cut = value.getCut();
+        RegistryReplyCodec.requireCut(cut, request.getRoute(), request.getAbsoluteDeadline());
+        requireCurrentLog(cut.getApplied());
+        CoordinatorMembershipIntentCodec.requireFence(value.getTarget());
+        require(value.getRequester().equals(selected.getRequester())
+                && value.getTarget().getIdentity().equals(selected.getTarget())
+                && (!selected.getRequester().getIdentity().equals(selected.getTarget())
+                    || value.getTarget().equals(selected.getRequester()))
+                && Long.compareUnsigned(cut.getApplied().getIndex(), cut.getRoute().getDirectoryRevision()) >= 0,
+                "foreign Coordinator endpoint observation");
+        require(value.hasLastHeartbeatMs() && value.hasRegisteredAtMs() && value.hasLastProcessedInvalidationId()
+                && value.getLastProcessedInvalidationId() >= -1
+                && value.getLastHeartbeatMs() >= value.getRegisteredAtMs()
+                && value.getLastHeartbeatMs() <= MetaWireCodec.decodeInstant(cut.getObservedAt()).toEpochMilli()
+                && value.hasHttpPort()
+                && !value.getHost().isBlank() && value.getHost().length() <= 256,
+                "invalid Coordinator endpoint registration");
+        var identity = selected.getTarget();
+        var origin = new QueryOwnerEndpoint(identity.getCoordinatorId(), identity.getIncarnation(),
+                value.getHost(), value.getHttpPort()).origin("http");
+        require(origin.getHost() != null && origin.getPort() == value.getHttpPort()
+                && origin.getRawUserInfo() == null && origin.getRawPath().isEmpty()
+                && origin.getRawQuery() == null && origin.getRawFragment() == null,
+                "invalid Coordinator endpoint host");
     }
 
     /** Freeze one original request after self enrollment was independently reopened over this TLS channel. */

@@ -2,11 +2,15 @@
 use crate::node::RunningGroup;
 use crate::replica::{
     coordinator::membership, read::deadline::ReadDeadline, CoordinatorOperationStatus,
-    CurrentCoordinatorEnrollment, ReadFailure, TrustedReadClock,
+    CurrentCoordinatorEndpoint, CurrentCoordinatorEnrollment, ReadFailure, ReadPublication,
+    TrustedReadClock,
 };
 use meta_protocol::{
     command::{MetaScopeRoute, TypedCommand, TypedResponse},
-    coordinator::{CoordinatorMembershipCommand, CoordinatorMembershipIntent},
+    coordinator::{
+        CoordinatorFence, CoordinatorIdentity, CoordinatorMembershipCommand,
+        CoordinatorMembershipIntent,
+    },
 };
 use std::sync::Arc;
 impl RunningGroup {
@@ -18,6 +22,26 @@ impl RunningGroup {
         clock: Arc<dyn TrustedReadClock>,
     ) -> Result<CurrentCoordinatorEnrollment, ReadFailure> {
         membership::read_enrollment(&self.raft, route, certificate, deadline, clock).await
+    }
+    pub async fn read_coordinator_endpoint(
+        &self,
+        route: MetaScopeRoute,
+        certificate: [u8; 32],
+        requester: CoordinatorFence,
+        target: CoordinatorIdentity,
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<(CurrentCoordinatorEndpoint, ReadPublication), ReadFailure> {
+        membership::read_endpoint(
+            &self.raft,
+            route,
+            certificate,
+            requester,
+            target,
+            deadline,
+            clock,
+        )
+        .await
     }
     pub async fn mutate_coordinator_membership(
         &self,

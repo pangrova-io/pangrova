@@ -1,6 +1,8 @@
 package org.pangrova.coordinator.coordination;
 
 import org.pangrova.coordination.api.enums.CoordinatorRole;
+import org.pangrova.coordination.api.membership.CoordinatorSnapshot;
+import org.pangrova.execution.api.ownership.ExecutionProcess;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -91,6 +93,51 @@ class HighAvailabilityCoordinationServiceTest {
             assertThat(unused.coordinatorCount()).isZero();
         }
         assertThat(lease.currentHolder("coordinator_leader")).isEmpty();
+    }
+
+    @Test
+    void externalEndpointRequiresTheSameProcessAndLeaseEpochAcrossLookup() {
+        var key = "coordinator_leader";
+        var duration = Duration.ofSeconds(30);
+        var lease = new InMemoryDistributedLease();
+        var peer = new ExecutionProcess("peer", "peer-process");
+        var holder = peer.leaseHolderId();
+        var term = lease.tryAcquire(key, holder, duration).orElseThrow();
+        var duringRead = new AtomicReference<Runnable>();
+        var incarnation = new AtomicReference<>(peer.incarnation());
+        try (var authority = new CoordinatorExecutionAuthority(new InMemoryExecutionAnchorStore(),
+                     "local", "local-process", duration);
+                var service = HighAvailabilityCoordinationService.withExternalMembership(
+                        authority, Optional.of(lease), null)) {
+            service.setExternalLeaderLookup(target -> {
+                assertThat(target).isEqualTo(peer);
+                var action = duringRead.getAndSet(null);
+                if (action != null) action.run();
+                return Optional.of(epoch -> Optional.of(new CoordinatorSnapshot(
+                        target.ownerId(), "peer.example", 8080, CoordinatorRole.LEADER.name(),
+                        epoch, 2000, 1000, -1, incarnation.get())));
+            });
+            service.start("local");
+            assertThatThrownBy(() -> service.setExternalLeaderLookup(ignored -> Optional.empty()))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(service.isLeader("local")).isFalse();
+            var endpoint = service.currentLeaderRegistration().orElseThrow();
+            assertThat(endpoint.host()).isEqualTo("peer.example");
+            assertThat(endpoint.epoch()).isEqualTo(term.epoch());
+            incarnation.set("previous");
+            assertThat(service.currentLeaderRegistration()).isEmpty();
+            incarnation.set(peer.incarnation());
+            duringRead.set(() -> {
+                assertThat(lease.release(key, holder, term.epoch())).isTrue();
+                assertThat(lease.tryAcquire(key, holder, duration).orElseThrow().epoch()).isGreaterThan(term.epoch());
+            });
+            assertThat(service.currentLeaderRegistration()).isEmpty();
+            var next = service.currentLeaderRegistration().orElseThrow();
+            assertThat(next.epoch()).isGreaterThan(term.epoch());
+            assertThat(lease.release(key, holder, next.epoch())).isTrue();
+            lease.tryAcquire(key, peer.ownerId(), duration).orElseThrow();
+            assertThat(service.currentLeaderRegistration()).isEmpty();
+        }
     }
 
     @Test

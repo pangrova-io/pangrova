@@ -1,6 +1,9 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import org.pangrova.execution.api.ownership.ExecutionProcess;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.CoordinatorBeginDrain;
@@ -25,6 +28,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /** Exercise membership authority at the original TLS boundary before and after process replacement. */
 final class LiveCoordinatorAuthority {
@@ -37,6 +41,10 @@ final class LiveCoordinatorAuthority {
         var denied = worker.coordinatorMembershipClient(registry, fence.getIdentity()).readEnrollment(deadline());
         assertTrue(denied.hasUnavailable(), denied::toString);
         assertEquals(WorkerUnavailable.Reason.PERMISSION_DENIED, denied.getUnavailable().getReason());
+
+        var identity = fence.getIdentity();
+        denyEndpoint(worker.coordinatorMembershipClient(registry, identity), fence,
+                new ExecutionProcess(identity.getCoordinatorId(), identity.getIncarnation()));
 
         var renewed = session.renew(deadline());
         assertEquals(fence, renewed.getFence());
@@ -58,6 +66,15 @@ final class LiveCoordinatorAuthority {
     static void verifyForeignInstallation(MetaClient peer, MetaRoute registry, CoordinatorProcessFence peerFence,
             CoordinatorMembershipSession owner) {
         var client = peer.coordinatorMembershipClient(registry, peerFence.getIdentity());
+        var target = owner.expectedPrivatePeerFence().getIdentity();
+        var process = new ExecutionProcess(target.getCoordinatorId(), target.getIncarnation());
+        var endpoint = client.readEndpoint(peerFence, process, deadline(), workflow()).owner();
+        assertEquals(process.ownerId(), endpoint.coordinatorId());
+        assertEquals(process.incarnation(), endpoint.incarnation());
+        assertEquals(process.ownerId() + ".coordinator.example", endpoint.host());
+        assertEquals(8080, endpoint.port());
+        denyEndpoint(client, peerFence, new ExecutionProcess(process.ownerId(), "wrong-incarnation"));
+        denyEndpoint(client, peerFence.toBuilder().setToken(peerFence.getToken() + 1).build(), process);
         reject(client, action().setRetire(CoordinatorRetire.newBuilder()
                 .setExpected(peerFence)), Rejection.INVALID_TRANSITION);
         // The other Ready Coordinator has a legitimate enrollment and fence, but did not observe these cuts.
@@ -80,8 +97,21 @@ final class LiveCoordinatorAuthority {
     }
 
     static void verifyDraining(CoordinatorMembershipClient original, CoordinatorProcessFence previous) {
+        var identity = previous.getIdentity();
+        denyEndpoint(original, previous, new ExecutionProcess(identity.getCoordinatorId(), identity.getIncarnation()));
         reject(original, action().setBeginDrain(CoordinatorBeginDrain.newBuilder()
                 .setExpected(previous)), Rejection.INVALID_TRANSITION);
+    }
+
+    private static void denyEndpoint(CoordinatorMembershipClient client, CoordinatorProcessFence requester,
+            ExecutionProcess process) {
+        var failure = assertThrows(StatusRuntimeException.class,
+                () -> client.readEndpoint(requester, process, deadline(), workflow()));
+        assertEquals(Status.Code.UNAVAILABLE, failure.getStatus().getCode());
+    }
+
+    private static MetaCallDeadline workflow() {
+        return MetaCallDeadline.start(deadline(), Duration.ofSeconds(10));
     }
 
     private static CoordinatorMembershipMutationRequest.Builder action() {

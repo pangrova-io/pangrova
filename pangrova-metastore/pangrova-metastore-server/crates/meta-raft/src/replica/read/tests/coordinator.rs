@@ -194,6 +194,7 @@ async fn coordinator_read_case() {
     let (_, member) = membership::CoordinatorMembershipCell::decode(&raw).unwrap();
     let expiry = member.member.expires_at;
     assert!(expiry > caller_limit);
+    Box::pin(qualify_endpoint(&node, &f, registry, &member, caller_limit)).await;
     assert_eq!(selected.expires, caller_limit);
     let at = |start| PublicationClock {
         start,
@@ -1028,4 +1029,79 @@ async fn qualify_queued_expiry(
     let (saved, publication, source) = resolve_task_window().await.unwrap();
     publication.check(source.as_ref()).unwrap();
     assert_eq!(saved, TaskWindowOperationStatus::Receipt(opened));
+}
+
+async fn qualify_endpoint(
+    node: &Node,
+    f: &domain::QualifiedExecutionFixture,
+    registry: &meta_protocol::command::MetaScopeRoute,
+    member: &membership::CoordinatorMembershipCell,
+    caller_limit: InstantValue,
+) {
+    let expiry = member.member.expires_at;
+    let endpoint = |requester, target, cert, deadline, clock| {
+        crate::replica::coordinator::membership::read_endpoint(
+            node,
+            registry.clone(),
+            cert,
+            requester,
+            target,
+            deadline,
+            clock,
+        )
+    };
+    let (live, published) = endpoint(
+        f.coordinator.clone(),
+        f.coordinator.identity.clone(),
+        f.certificate,
+        ReadDeadline::start(now().unwrap(), caller_limit).unwrap(),
+        Arc::new(FixtureClock),
+    )
+    .await
+    .unwrap();
+    assert_eq!(live.target, member.member);
+    assert_eq!(live.requester, f.coordinator);
+    assert_eq!(live.expires, caller_limit);
+    published.check(&FixtureClock).unwrap();
+    let mut stale_actor = f.coordinator.clone();
+    stale_actor.token += 1;
+    let mut stale_target = f.coordinator.identity.clone();
+    stale_target.incarnation.push('x');
+    let mut absent = f.coordinator.identity.clone();
+    absent.coordinator_id.push('x');
+    for (caller, target, cert) in [
+        (stale_actor, f.coordinator.identity.clone(), f.certificate),
+        (f.coordinator.clone(), stale_target, f.certificate),
+        (f.coordinator.clone(), absent, f.certificate),
+        (
+            f.coordinator.clone(),
+            f.coordinator.identity.clone(),
+            [0x56; 32],
+        ),
+    ] {
+        assert_eq!(
+            endpoint(
+                caller,
+                target,
+                cert,
+                ReadDeadline::start(now().unwrap(), caller_limit).unwrap(),
+                Arc::new(FixtureClock),
+            )
+            .await
+            .unwrap_err(),
+            ReadFailure::PermissionDenied
+        );
+    }
+    require_final_lease(expiry, async |deadline, clock| {
+        let (_, publication) = endpoint(
+            f.coordinator.clone(),
+            f.coordinator.identity.clone(),
+            f.certificate,
+            deadline,
+            clock.clone(),
+        )
+        .await?;
+        publication.check(clock.as_ref())
+    })
+    .await;
 }

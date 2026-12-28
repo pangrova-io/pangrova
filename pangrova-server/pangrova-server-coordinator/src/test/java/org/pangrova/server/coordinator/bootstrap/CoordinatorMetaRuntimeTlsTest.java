@@ -201,6 +201,14 @@ import org.pangrova.protocol.meta.v1.ReadCoordinatorCatalogConfigPolicyResponse;
 import org.pangrova.protocol.meta.v1.ReadCoordinatorCatalogInvalidationRequest;
 import org.pangrova.protocol.meta.v1.ReadCoordinatorCatalogInvalidationResponse;
 import org.pangrova.protocol.meta.v1.ReadCoordinatorEnrollmentRequest;
+import org.pangrova.protocol.meta.v1.CurrentCoordinatorEndpoint;
+import org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority;
+import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
+import org.pangrova.coordinator.query.execution.dispatch.DdlLeadershipGuard;
+import org.pangrova.query.exception.DdlNotOnLeaderException;
+import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
+import org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore;
+import org.pangrova.execution.api.ownership.ExecutionProcess;
 import org.pangrova.protocol.meta.v1.ReadCoordinatorEnrollmentResponse;
 import org.pangrova.protocol.meta.v1.ReadRoute;
 import org.pangrova.protocol.meta.v1.ResolveCoordinatorMembershipRequest;
@@ -316,6 +324,45 @@ final class CoordinatorMetaRuntimeTlsTest {
             } finally {
                 fixture.coordinator.foreignEnrollment = false;
             }
+        }
+    }
+
+    @Test
+    void peerLookupConfirmsTheOriginalReadyProcessAgainAfterControlLeaseLookup() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            var peer = new ExecutionProcess("remote", "process-2");
+            assertThat(fixture.runtime.readLeaderEndpoint(peer)).isEmpty();
+            fixture.runtime.start(18080);
+            var observed = fixture.runtime.readLeaderEndpoint(peer).orElseThrow();
+            var registration = observed.confirm(91).orElseThrow();
+            assertThat(registration.coordinatorId()).isEqualTo(peer.ownerId());
+            assertThat(registration.incarnation()).isEqualTo(peer.incarnation());
+            assertThat(registration.host()).isEqualTo("remote.example");
+            assertThat(registration.httpPort()).isEqualTo(8090);
+            assertThat(registration.epoch()).isEqualTo(91);
+            assertThat(registration.role()).isEqualTo("LEADER");
+            assertThat(registration.lastProcessedInvalidationId()).isEqualTo(19);
+            assertThat(fixture.runtime.readLeaderEndpoint(new ExecutionProcess(peer.ownerId(), "old"))).isEmpty();
+            var lease = new InMemoryDistributedLease();
+            lease.tryAcquire("coordinator_leader", peer.leaseHolderId(), Duration.ofSeconds(30)).orElseThrow();
+            try (var authority = new CoordinatorExecutionAuthority(new InMemoryExecutionAnchorStore(),
+                         COORDINATOR_ID, INCARNATION, Duration.ofSeconds(30));
+                    var ha = HighAvailabilityCoordinationService.withExternalMembership(
+                            authority, Optional.of(lease), null)) {
+                ha.setExternalLeaderLookup(fixture.runtime::readLeaderEndpoint);
+                ha.start(COORDINATOR_ID);
+                var guard = new DdlLeadershipGuard(ha, COORDINATOR_ID);
+                var ddl = new org.pangrova.parser.syntax.AntlrSqlParser().parse("DROP CATALOG lake");
+                assertThatThrownBy(() -> guard.requireLeaderForDdl(ddl))
+                        .isInstanceOfSatisfying(DdlNotOnLeaderException.class,
+                                denied -> assertThat(denied.getLeaderEndpoint()).isEqualTo("http://remote.example:8090"));
+                fixture.runtime.beginDrain();
+                assertThatThrownBy(() -> guard.requireLeaderForDdl(ddl))
+                        .isInstanceOfSatisfying(DdlNotOnLeaderException.class,
+                                denied -> assertThat(denied.getLeaderEndpoint()).isNull());
+            }
+            assertThat(observed.confirm(91)).isEmpty();
+            assertThat(fixture.runtime.readLeaderEndpoint(peer)).isEmpty();
         }
     }
 
@@ -4573,6 +4620,30 @@ final class CoordinatorMetaRuntimeTlsTest {
         @Override
         public synchronized void readCoordinatorEnrollment(ReadCoordinatorEnrollmentRequest request,
                 StreamObserver<ReadCoordinatorEnrollmentResponse> out) {
+            if (request.hasEndpoint()) {
+                var lookup = request.getEndpoint();
+                var reply = ReadCoordinatorEnrollmentResponse.newBuilder();
+                if (current != null && current.getFence().equals(lookup.getRequester())
+                        && "remote".equals(lookup.getTarget().getCoordinatorId())
+                        && "process-2".equals(lookup.getTarget().getIncarnation())) {
+                    var now = Instant.now();
+                    var cut = WorkerReadCut.newBuilder().setRoute(request.getRoute()).setGeneration(1)
+                            .setActivationVersion(1).setApplied(log(20))
+                            .setObservedAt(at(now)).setExpiresAt(request.getAbsoluteDeadline());
+                    reply.setEndpoint(CurrentCoordinatorEndpoint.newBuilder().setCut(cut)
+                            .setRequester(current.getFence()).setTarget(CoordinatorProcessFence.newBuilder()
+                                    .setIdentity(lookup.getTarget()).setGeneration(1).setToken(17))
+                            .setHost("remote.example").setHttpPort(8090).setLastProcessedInvalidationId(19)
+                            .setLastHeartbeatMs(now.minusSeconds(2).toEpochMilli())
+                            .setRegisteredAtMs(now.minusSeconds(5).toEpochMilli()));
+                } else {
+                    reply.setUnavailable(WorkerUnavailable.newBuilder()
+                            .setReason(WorkerUnavailable.Reason.PERMISSION_DENIED));
+                }
+                out.onNext(reply.build());
+                out.onCompleted();
+                return;
+            }
             var enrollment = CurrentCoordinatorEnrollment.newBuilder().setRoute(request.getRoute())
                     .setIdentity(CoordinatorProcessIdentity.newBuilder()
                             .setCoordinatorId(COORDINATOR_ID).setIncarnation(enrolledIncarnation))

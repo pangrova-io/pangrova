@@ -16,6 +16,8 @@ import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
 import io.grpc.stub.StreamObserver;
 import org.junit.jupiter.api.Test;
+import org.pangrova.execution.api.ownership.ExecutionProcess;
+import org.pangrova.protocol.meta.v1.CurrentCoordinatorEndpoint;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -107,6 +109,37 @@ final class CoordinatorMembershipClientTlsTest {
             .setIdentity(ID).setHost("host").setHttpPort(8080).build();
     private static final Context.Key<ByteString> TLS_LEAF = Context.key("actual-test-peer-leaf");
     private static final Duration LEASE = Duration.ofSeconds(60);
+
+    @Test
+    void endpointLookupRequiresExactReadyCallerTargetAndLiveRegistryCut() throws Exception {
+        try (var fixture = new Fixture()) {
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            session.register(deadline());
+            var ready = session.markReady(session.readCatalogBaseline(
+                    new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536), deadline()), deadline());
+            var client = fixture.client.coordinatorMembershipClient(ROUTE, ID);
+            var target = new ExecutionProcess("remote", "other");
+            var endpoint = client.readEndpoint(ready.getFence(), target, deadline(), workflow());
+            assertEquals("remote", endpoint.owner().coordinatorId());
+            assertEquals("other", endpoint.owner().incarnation());
+            assertEquals("leader", endpoint.owner().host());
+            assertEquals(8081, endpoint.owner().port());
+            assertEquals(43L, endpoint.lastProcessedInvalidationId());
+            assertThrows(IllegalArgumentException.class, () ->
+                    client.readEndpoint(predecessor(), target, deadline(), workflow()));
+            int mutations = fixture.service.mutations;
+            for (int fault = 1; fault <= 11; fault++) {
+                fixture.service.endpointFault = fault;
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> client.readEndpoint(ready.getFence(), target, deadline(), workflow()))
+                        .getStatus().getCode(), "fault " + fault);
+            }
+            fixture.service.endpointFault = 12;
+            assertEquals("http://[::1]:8081", client.readEndpoint(ready.getFence(), target, deadline(), workflow())
+                    .owner().origin("http").toString());
+            assertEquals(mutations, fixture.service.mutations);
+        }
+    }
 
     private static CoordinatorProcessFence predecessor() {
         return CoordinatorProcessFence.newBuilder().setIdentity(ID.toBuilder().setIncarnation("previous"))
@@ -1472,6 +1505,7 @@ final class CoordinatorMembershipClientTlsTest {
         int status;
         int badEnrollment;
         volatile int enrollmentReads;
+        volatile int endpointFault;
         volatile int registrationFault;
         volatile CoordinatorProcessFence predecessor;
         boolean lostAck;
@@ -1516,6 +1550,34 @@ final class CoordinatorMembershipClientTlsTest {
             requireLeaf();
             enrollmentDeadline = request.getAbsoluteDeadline();
             enrollmentReads++;
+            if (request.hasEndpoint() && endpointFault != 1) {
+                var point = request.getEndpoint();
+                var remote = CoordinatorProcessFence.newBuilder().setIdentity(point.getTarget())
+                        .setGeneration(2).setToken(9);
+                var now = Instant.now();
+                var selected = cut(request.getAbsoluteDeadline()).toBuilder().setRoute(request.getRoute());
+                var result = CurrentCoordinatorEndpoint.newBuilder().setRequester(point.getRequester())
+                        .setTarget(remote).setHost("leader").setHttpPort(8081).setCut(selected)
+                        .setRegisteredAtMs(now.minusSeconds(10).toEpochMilli())
+                        .setLastHeartbeatMs(now.minusSeconds(1).toEpochMilli()).setLastProcessedInvalidationId(43);
+                switch (endpointFault) {
+                    case 2 -> result.setRequester(predecessor());
+                    case 3 -> result.setTarget(remote.setIdentity(ID));
+                    case 4 -> result.setCut(selected.setRoute(catalogRoute()));
+                    case 5 -> result.setCut(selected.setExpiresAt(at(now.minusSeconds(1))));
+                    case 6 -> result.clearHttpPort();
+                    case 7 -> result.clearLastProcessedInvalidationId();
+                    case 8 -> result.setLastHeartbeatMs(now.plusSeconds(3).toEpochMilli());
+                    case 9 -> result.setCut(selected.setExpiresAt(at(now.plusSeconds(60))));
+                    case 10 -> result.setHost("peer@foreign");
+                    case 11 -> result.setHost("peer/path");
+                    case 12 -> result.setHost("::1");
+                    default -> { }
+                }
+                out.onNext(ReadCoordinatorEnrollmentResponse.newBuilder().setEndpoint(result).build());
+                out.onCompleted();
+                return;
+            }
             var member = current == null ? predecessor : current.getFence();
             var enrollment = CurrentCoordinatorEnrollment.newBuilder().setRoute(request.getRoute())
                     .setIdentity(badEnrollment == 1 ? ID.toBuilder().setIncarnation("foreign").build() : ID)

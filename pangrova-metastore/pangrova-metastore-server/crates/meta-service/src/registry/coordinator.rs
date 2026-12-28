@@ -287,12 +287,54 @@ impl wire::coordinator_membership_service_server::CoordinatorMembershipService
         let w = request.into_inner();
         let route = route(required(w.route, "coordinator route")?)?;
         let absolute = time(required(w.absolute_deadline, "coordinator deadline")?)?;
+        let endpoint = w
+            .endpoint
+            .map(|x| -> Result<_, Status> {
+                Ok((
+                    fence(required(x.requester, "Coordinator requester")?)?,
+                    identity(required(x.target, "Coordinator target")?),
+                ))
+            })
+            .transpose()?;
         let result = async {
             let _permit = self
                 .admission
                 .try_acquire()
                 .map_err(|_| ReadFailure::Unavailable)?;
             let d = ReadDeadline::for_request(self.clock.as_ref(), absolute)?;
+            if let Some((requester, target)) = endpoint {
+                let (v, publication) = self
+                    .root
+                    .read_coordinator_endpoint(
+                        route,
+                        certificate,
+                        requester,
+                        target,
+                        d,
+                        self.clock.clone(),
+                    )
+                    .await?;
+                let member = v.target;
+                let endpoint = wire::CurrentCoordinatorEndpoint {
+                    cut: Some(wire::WorkerReadCut {
+                        route: Some(wire_route(v.route)),
+                        generation: Some(v.generation),
+                        activation_version: Some(v.activation),
+                        applied: Some(crate::codec::wire_log(v.applied)),
+                        observed_at: Some(wire_time(v.observed)),
+                        expires_at: Some(wire_time(v.expires)),
+                    }),
+                    requester: Some(wire_coordinator_fence(v.requester)),
+                    last_processed_invalidation_id: member.invalidation_watermark(),
+                    last_heartbeat_ms: Some(member.last_heartbeat_ms),
+                    registered_at_ms: Some(member.registered_at_ms),
+                    target: Some(wire_coordinator_fence(member.fence)),
+                    host: member.registration.host,
+                    http_port: Some(member.registration.http_port.into()),
+                };
+                publication.check(self.clock.as_ref())?;
+                return Ok(R::Endpoint(endpoint));
+            }
             let v = self
                 .root
                 .read_coordinator_enrollment(route, certificate, d, self.clock.clone())

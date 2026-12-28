@@ -487,6 +487,7 @@
         async move {
             let reply = client
                 .read_coordinator_enrollment(wire::ReadCoordinatorEnrollmentRequest {
+                    endpoint: None,
                     route: Some(wire_route(&route)),
                     absolute_deadline: Some(wire_time(deadline)),
                 })

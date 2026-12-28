@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.observability.api.metrics.LongCounter;
@@ -94,6 +95,7 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
     private volatile ElectionScheduler electionScheduler;
     private final boolean externalMembership;
     private volatile CoordinatorRegistryClient registryClient;
+    private volatile Function<ExecutionProcess, Optional<LeaderRegistration>> externalLeaderLookup;
     private volatile CoordinatorExecutionAuthority processAuthority;
     @javax.annotation.concurrent.GuardedBy("this")
     private boolean electionStarted;
@@ -175,10 +177,46 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
         registryClient = new CoordinatorRegistryClient(registry, host, httpPort);
     }
 
+    /** An observed endpoint whose authority must still be live after the control term is re-read. */
+    @FunctionalInterface
+    public interface LeaderRegistration {
+        /** Confirms the registration under the independently validated control epoch. */
+        Optional<CoordinatorSnapshot> confirm(long epoch);
+    }
+
+    /** Selects read-only process lookup for externally registered peers with a control lease. */
+    public synchronized void setExternalLeaderLookup(
+            Function<ExecutionProcess, Optional<LeaderRegistration>> lookup) {
+        if (!externalMembership || processAuthority == null || leaseElection == null
+                || externalLeaderLookup != null || running.get() || electionStarted || localNodeId.get() != null) {
+            throw new IllegalStateException("External leader lookup requires a bound control process before HA starts");
+        }
+        externalLeaderLookup = Objects.requireNonNull(lookup, "lookup");
+    }
+
     /** Returns an observed redirect destination only while the selected term remains current. */
     public Optional<CoordinatorSnapshot> currentLeaderRegistration() {
         var selected = registryClient;
-        return selected == null ? Optional.empty() : selected.currentLeader(leaseElection);
+        var lookup = externalLeaderLookup;
+        var election = leaseElection;
+        if (election == null || (selected == null && lookup == null)) return Optional.empty();
+        var before = election.currentLeaderEntry();
+        if (before.isEmpty()) return Optional.empty();
+        var lease = before.orElseThrow();
+        var process = ExecutionProcess.fromLeaseHolder(lease.holderId());
+        var ownerId = process.map(ExecutionProcess::ownerId).orElse(lease.holderId());
+        Optional<LeaderRegistration> observed = selected == null
+                ? process.flatMap(lookup)
+                : selected.registry().getLeader().map(member -> ignored -> Optional.of(member));
+        if (observed.isEmpty()) return Optional.empty();
+        // A process can release and reacquire the lease while the registration read is in flight.
+        return election.currentLeaderEntry()
+                .filter(current -> current.holderId().equals(lease.holderId()) && current.epoch() == lease.epoch())
+                .flatMap(current -> observed.orElseThrow().confirm(current.epoch()))
+                .filter(member -> CoordinatorRole.LEADER.name().equals(member.role()))
+                .filter(member -> ownerId.equals(member.coordinatorId()) && lease.epoch() == member.epoch())
+                .filter(member -> process.isEmpty()
+                        || process.orElseThrow().incarnation().equals(member.incarnation()));
     }
 
     private synchronized LeaseBackedLeaderElection beginElection() {

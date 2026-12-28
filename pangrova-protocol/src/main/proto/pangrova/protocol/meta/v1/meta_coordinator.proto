@@ -91,9 +91,30 @@ message CoordinatorMembershipMutationResponse {
   }
 }
 
+// The default enrollment read is strictly local. Endpoint selection requires
+// the current Ready caller and the exact target incarnation on the same cut.
 message ReadCoordinatorEnrollmentRequest {
   ReadRoute route = 1;
   AnchorInstant absolute_deadline = 2;
+  CoordinatorEndpointSelection endpoint = 3;
+}
+
+message CoordinatorEndpointSelection {
+  CoordinatorProcessFence requester = 1;
+  CoordinatorProcessIdentity target = 2;
+}
+
+// Address evidence only. Leadership and its epoch belong to the independent
+// control election and must be verified on both sides of this read.
+message CurrentCoordinatorEndpoint {
+  WorkerReadCut cut = 1;
+  CoordinatorProcessFence requester = 2;
+  CoordinatorProcessFence target = 3;
+  string host = 4;
+  optional uint32 http_port = 5;
+  optional int64 last_heartbeat_ms = 6;
+  optional int64 registered_at_ms = 7;
+  optional int64 last_processed_invalidation_id = 8;
 }
 
 message CurrentCoordinatorEnrollment {
@@ -119,6 +140,7 @@ message ReadCoordinatorEnrollmentResponse {
   oneof result {
     CurrentCoordinatorEnrollment enrollment = 1;
     WorkerUnavailable unavailable = 2;
+    CurrentCoordinatorEndpoint endpoint = 3;
   }
 }
 

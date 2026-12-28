@@ -441,6 +441,7 @@
         CoordClient::new(mtls_channel(dir, user_addrs[first_leader], "unlisted").await);
     let denied_enrollment = unlisted_client
         .read_coordinator_enrollment(wire::ReadCoordinatorEnrollmentRequest {
+            endpoint: None,
             route: Some(wire_route(&coord_route)),
             absolute_deadline: Some(wire_time(d30())),
         })
@@ -463,6 +464,7 @@
     ) -> wire::CurrentCoordinatorEnrollment {
         let reply = client
             .read_coordinator_enrollment(wire::ReadCoordinatorEnrollmentRequest {
+                endpoint: None,
                 route: Some(wire_route(route)),
                 absolute_deadline: Some(wire_time(deadline)),
             })

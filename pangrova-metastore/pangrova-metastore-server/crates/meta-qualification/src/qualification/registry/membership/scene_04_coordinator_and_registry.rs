@@ -277,6 +277,7 @@
     let mut denied_coord = CoordClient::new(worker_c_channel.clone());
     let denied_enrollment = denied_coord
         .read_coordinator_enrollment(wire::ReadCoordinatorEnrollmentRequest {
+            endpoint: None,
             route: Some(wire_route(&coord_route)),
             absolute_deadline: Some(wire_time(w_deadline())),
         })

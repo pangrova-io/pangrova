@@ -552,6 +552,9 @@ public final class CoordinatorBootstrap {
                 metadataDataSource, executionAuthority, jdbcStores == null ? null : jdbcStores.models(),
                 metadataBootstrap == null ? null : metadataBootstrap.catalogRegistry(),
                 observability.metricsProvider());
+        if (metaRuntime != null && !externalQueryOwner && config.ddlLeaderRoutingEnabled()) {
+            ha.haService().setExternalLeaderLookup(metaRuntime::readLeaderEndpoint);
+        }
         query = buildQueryBootstrap();
         if (metaRuntime != null) {
             query.configureMetaWorkerRegistry(metaRuntime.workerRegistry());
