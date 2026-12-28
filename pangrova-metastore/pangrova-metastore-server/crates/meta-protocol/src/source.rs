@@ -10,6 +10,7 @@ pub mod prepare;
 pub mod publication;
 pub mod qualification;
 pub mod query;
+pub mod semantic;
 pub mod session;
 pub mod stage;
 pub mod subject;

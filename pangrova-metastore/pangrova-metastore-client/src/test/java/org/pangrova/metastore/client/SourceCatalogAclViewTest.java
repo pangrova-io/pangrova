@@ -37,6 +37,46 @@ final class SourceCatalogAclViewTest {
     }
 
     @Test
+    void wildcardGrantStillRequiresAnExactTarget() {
+        var acl = observation(List.of(), List.of(), List.of(grant(1, "ALL", "SCHEMA", "lake", "*", "*", null)),
+                List.of(catalog("lake", List.of())));
+        assertTrue(acl.canSelectTable("lake", "raw", "events"));
+        assertFalse(acl.canSelectTable("lake", "raw", "*"));
+        assertFalse(acl.canSelectTable("lake", "*", "events"));
+        assertFalse(acl.canSelectTable("lake", "raw", " "));
+        assertFalse(acl.canSelectTable("lake", "raw", "a".repeat(1025)));
+        assertFalse(acl.canSelectTable("lake", "raw", "bad\0target"));
+    }
+
+    @Test
+    void tablePrivilegesUseExactScopesAndTenantAllowlists() {
+        var roster = List.of(catalog("lake", List.of("tenant-a")), catalog("other", List.of()),
+                catalog("private", List.of("tenant-b")));
+        var narrow = observation(List.of("lake"), List.of("raw"), List.of(
+                grant(1, "CREATE_TABLE", "TABLE", "lake", "raw", "events", null),
+                grant(2, "ALTER", "TABLE", "lake", "raw", "counts", null),
+                grant(3, "ALL", "TABLE", "lake", "raw", "*", "restricted"),
+                grant(4, "OWNER", "STAGE", "lake", "raw", "*", null),
+                grant(5, "CREATE_VIEW", "TABLE", "lake", "raw", "counts", null)), roster);
+        assertTrue(narrow.canCreateTable("lake", "raw", "events"));
+        assertFalse(narrow.canCreateTable("lake", "raw", "counts"));
+        assertFalse(narrow.canAlterTable("lake", "raw", "events"));
+        assertTrue(narrow.canAlterTable("lake", "raw", "counts"));
+        for (String privilege : List.of("OWNER", "ALL")) {
+            var acl = observation(List.of("lake", "private"), List.of("raw"), List.of(
+                    grant(1, privilege, "CATALOG", "*", null, null, null)), roster);
+            assertTrue(acl.canCreateTable("lake", "raw", "events"));
+            assertTrue(acl.canAlterTable("lake", "raw", "events"));
+            assertFalse(acl.canCreateTable("other", "raw", "events"));
+            assertFalse(acl.canAlterTable("private", "raw", "events"));
+            assertFalse(acl.canCreateTable("lake", "blocked", "events"));
+            assertFalse(acl.canAlterTable("lake", "raw", "*"));
+            assertFalse(acl.canCreateTable("lake", "raw", null));
+            assertFalse(acl.canAlterTable("lake", null, "events"));
+        }
+    }
+
+    @Test
     void alterationRequiresCatalogGrantAndVisibleOriginal() {
         var roster = List.of(catalog("lake", List.of("tenant-a")));
         for (String privilege : List.of("OWNER", "ALL", "ALTER_CATALOG")) {

@@ -1282,6 +1282,28 @@ abandoned sequence stays consumed so its immutable provider objects can never
 be overwritten or reused.
 
 
+### Semantic View version records
+
+The source group stores the definition's exact object version, SHA-256,
+owner, validation state and ordered source table identities. The canonical
+JSON is bounded at 1 MiB and stays outside the state machine. The encoded
+metadata payload is bounded at 64 KiB. Source identities are distinct and
+sorted by UTF-8 catalog, schema and table within the same tenant.
+
+The version key and the definition digest index must name one another
+at the same committed revision. A publication names a validated earlier
+version of that view and has its own positive epoch. The first publication
+requires an absent pointer. Subsequent changes compare the current epoch
+and increment it even when returning to a previously active version.
+Snapshot validation checks both directions of the digest index and the
+active pointer against one pinned generation. Initial source import cannot
+supply these rows as a substitute for verified object transfer.
+
+The record format alone does not enable SQL writes. The deployment needs
+a version store with authority to verify the protected definition and
+commit the version and index together. A Coordinator without a selected
+version store rejects the operation.
+
 ### Meta catalog/ACL metadata authority
 
 In explicit Meta mode the Coordinator uses the Rust MetaServer SourceAuthority

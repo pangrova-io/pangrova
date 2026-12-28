@@ -49,7 +49,7 @@ PY
 bash .pangrova/metastore-v17/qualification/query-host/run.sh
 ```
 
-`query_classpath.py` selects a dedicated runtime from the reactor classpath. It removes the metastore PostgreSQL providers, JDBC API and support, migrations, PostgreSQL driver, HikariCP, Flyway and JDBC test containers. It then checks the remaining directories and archives for embedded database classes and the migration manifest. Both Coordinator processes use this same restricted classpath. The combined Coordinator build still includes database-backed services.
+`query_classpath.py` selects a dedicated runtime from the reactor classpath. It removes the metastore PostgreSQL providers, JDBC API and support, migrations, PostgreSQL driver, HikariCP, Flyway and JDBC test containers. It then checks the remaining directories and archives for embedded database classes and the migration manifest. Before starting containers, the check verifies that the Semantic JDBC provider is absent and calls the production store selector without a data source. Both Coordinator processes use this same restricted classpath. The combined Coordinator build still includes database-backed services.
 
 The script compiles only the standalone qualification sources, creates a private working directory and exits on any assertion failure. It does not edit reactor outputs. The original registry test keeps its full catalog, scope, watch, lease and recovery checks. The optional host qualification runs separately from that test.
 

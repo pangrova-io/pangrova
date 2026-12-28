@@ -66,6 +66,13 @@ public final class LiveMetaQueryHost {
 
     private LiveMetaQueryHost() {}
 
+    /** Exercise the production selection before starting containers on the dedicated runtime. */
+    public static void verifyDedicatedStoreSelection() {
+        assertThatThrownBy(() -> Class.forName("org.pangrova.persistence.semantic.postgresql.JdbcSemanticViewStore",
+                false, LiveMetaQueryHost.class.getClassLoader())).isInstanceOf(ClassNotFoundException.class);
+        assertThat(QueryBootstrap.semanticViewStore(null)).isEmpty();
+    }
+
     private static ObjectLocation location(String purpose) {
         return ObjectLocation.forRoot(purpose, StorageType.S3, "s3://bucket/private/" + purpose,
                 "https://fixture.invalid", "us-east-1", Map.of(), Map.of());

@@ -788,6 +788,14 @@ final class QueryBootstrap {
         return materializationFactory;
     }
 
+    static java.util.Optional<org.pangrova.semantic.api.version.SemanticViewStore> semanticViewStore(
+            javax.sql.DataSource dataSource) {
+        // A constructor reference resolves the JDBC class even when Optional.map has no value.
+        if (dataSource == null) return java.util.Optional.empty();
+        return java.util.Optional.of(
+                new org.pangrova.persistence.semantic.postgresql.JdbcSemanticViewStore(dataSource));
+    }
+
     /** Builds the execution wiring, dispatcher, and speculative dependencies. */
     private void wireExecutionContext(SqlCompiler compiler,
             IndexAwareSplitFetcher indexedReads, CatalogRegistry catalog) {
@@ -801,10 +809,7 @@ final class QueryBootstrap {
         if (publishedReads != null && generatedAnnRead != null) {
             publishedReads.installGeneratedAnnRead(generatedAnnRead);
         }
-        org.pangrova.semantic.api.version.SemanticViewStore semanticViewStore =
-                metadataDataSource == null ? null
-                        : new org.pangrova.persistence.semantic.postgresql.JdbcSemanticViewStore(
-                                metadataDataSource);
+        var semanticViewStore = semanticViewStore(metadataDataSource);
         var featureViewService =
                 materializationFactory.createFeatureView(catalog, this::validateArtifactSnapshot);
         queryExecutionBootstrap = new QueryExecutionBootstrap(config, tracingProvider, accessControl,

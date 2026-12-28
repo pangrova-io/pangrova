@@ -35,6 +35,10 @@ import org.pangrova.scheduler.placement.TaskScheduler;
 import org.pangrova.scheduler.speculation.SpeculativeStageHandler;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.query.dispatch.StatementCompletionListener;
+import org.pangrova.query.dispatch.StatementExecutionContext;
+import org.pangrova.semantic.api.version.SemanticViewOperations;
+import org.pangrova.semantic.api.version.SemanticViewStore;
+import org.pangrova.semantic.version.SemanticViewService;
 import org.pangrova.query.dispatch.StatementExecutionFactory;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority;
@@ -96,7 +100,7 @@ final class QueryExecutionBootstrap {
     private final org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
             generatedValueMaterialization;
     private final org.pangrova.query.api.write.WriteAuthorityResolver writeAuthoritySupplier;
-    private final org.pangrova.semantic.api.version.SemanticViewStore semanticViewStore;
+    private final java.util.Optional<SemanticViewStore> semanticViewStore;
     private final java.util.function.Function<org.pangrova.coordinator.feature.FeatureSourceCompiler,
             org.pangrova.coordinator.feature.FeatureViewStatementService> featureViewServiceFactory;
     private final java.util.function.Function<org.pangrova.coordinator.feature.FeatureSourceCompiler,
@@ -149,7 +153,7 @@ final class QueryExecutionBootstrap {
                          org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker writeCommitTracker,
                          org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
                                  generatedValueMaterialization,
-                         org.pangrova.semantic.api.version.SemanticViewStore semanticViewStore,
+                         java.util.Optional<SemanticViewStore> semanticViewStore,
                          java.util.function.Function<org.pangrova.coordinator.feature.FeatureSourceCompiler,
                                  org.pangrova.coordinator.feature.FeatureViewStatementService>
                                  featureViewServiceFactory,
@@ -184,7 +188,7 @@ final class QueryExecutionBootstrap {
                                 modelAuthority,
                                 new PostgresDeferredTenantAuthority(),
                                 AuthorizationTransactionGate::lockPublication, CoordinatorTableWriteAuthority.create());
-        this.semanticViewStore = semanticViewStore;
+        this.semanticViewStore = Objects.requireNonNull(semanticViewStore, "semanticViewStore");
         this.featureViewServiceFactory = featureViewServiceFactory;
         this.trainingDatasetServiceFactory = trainingDatasetServiceFactory;
         this.embeddingModelRegistry = embeddingModelRegistry;
@@ -320,6 +324,7 @@ final class QueryExecutionBootstrap {
                         new MetaAlterCatalogTask(authority, metaCatalogProjection));
             }
             metadataFactory = new MetadataExecutionFactory(tasks);
+            registerSemanticViewTasks(metadataFactory);
             return statementDispatcher(resultSvc, reserveStatement, List.of(metadataFactory), List.of());
         }
         CatalogRegistry catalog = metadataBootstrap.catalogRegistry();
@@ -466,8 +471,8 @@ final class QueryExecutionBootstrap {
         if (embeddingModelRegistry != null) {
             EmbeddingModelTaskRegistrar.register(metadataFactory, embeddingModelRegistry, requireWorkerManager());
         }
-        if (semanticViewStore != null) {
-            registerSemanticViewTasks(metadataFactory, semanticViewStore);
+        if (semanticViewStore.isPresent() || metaCatalogAuthority != null) {
+            registerSemanticViewTasks(metadataFactory);
         }
         if (featureViewServiceFactory != null) {
             var featureViewService = featureViewServiceFactory.apply(
@@ -772,23 +777,30 @@ final class QueryExecutionBootstrap {
                 workerManager, "query execution WorkerManager is not initialized");
     }
 
-    /** Registers the metadata-only Semantic View control-plane statements. */
-    private void registerSemanticViewTasks(
-            org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory factory,
-            org.pangrova.semantic.api.version.SemanticViewStore store) {
-        var service = new org.pangrova.semantic.version.SemanticViewService(
-                java.util.Objects.requireNonNull(store, "store must not be null"), accessControl);
+    private SemanticViewOperations semanticViews(StatementExecutionContext context) {
+        if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
+            var session = context.session();
+            return SemanticViewService.forStatement(semanticViewStore,
+                    authority.semanticAccess(session.userIdentity(), session.tenantId()));
+        }
+        if (metaCatalogAuthority != null) {
+            throw new IllegalStateException("Semantic Views require a statement-scoped Meta authority");
+        }
+        return new SemanticViewService(semanticViewStore.orElseThrow(), accessControl);
+    }
+
+    private void registerSemanticViewTasks(MetadataExecutionFactory factory) {
         factory.registerTask(
                 org.pangrova.parser.api.ast.statement.CreateSemanticViewStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.semanticview.CreateSemanticViewTask(
-                        service));
+                        this::semanticViews));
         factory.registerTask(
                 org.pangrova.parser.api.ast.statement.PublishSemanticViewStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.semanticview.PublishSemanticViewTask(
-                        service));
+                        this::semanticViews));
         factory.registerTask(
                 org.pangrova.parser.api.ast.statement.ShowSemanticViewsStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.semanticview.ShowSemanticViewsTask(
-                        service));
+                        this::semanticViews));
     }
 }

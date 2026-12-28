@@ -146,6 +146,7 @@ import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.query.api.exception.QueryRejectedException;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.semantic.api.identity.SemanticViewId;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CurrentSourceActorObservation;
@@ -1824,6 +1825,83 @@ final class CoordinatorMetaRuntimeTlsTest {
         source.catalogAclGrants = List.of(catalogGrant(1, "SELECT", "CATALOG", "lake", null, null,
                 Instant.now().truncatedTo(ChronoUnit.MICROS)));
         return new CoordinatorMetaCatalogAuthority(fixture.runtime);
+    }
+
+    @Test
+    void semanticStatementChecksAllTargetsOnOneRosterWithoutOpeningTableAccess() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var authority = catalogReader(fixture);
+            var meta = fixture.sourceAuthority;
+            var user = new UserIdentity("alice", java.util.Set.of(), Map.of("tenant_id", "tenant-a"), Instant.EPOCH);
+            var view = new SemanticViewId("tenant-a", "lake", "mixed", "metrics");
+            var source = new QualifiedTableName("lake", "raw", "events");
+            Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+            meta.catalogAclGrants = List.of(
+                    catalogGrant(1, "CREATE_TABLE", "TABLE", "lake", "mixed", "metrics", now),
+                    catalogGrant(2, "ALTER", "TABLE", "lake", "mixed", "metrics", now),
+                    catalogGrant(3, "SELECT", "TABLE", "lake", "raw", "events", now),
+                    catalogGrant(4, "SELECT", "SCHEMA", "lake", "mixed", null, now),
+                    catalogGrant(5, "SHOW_TABLES", "SCHEMA", "lake", "mixed", null, now));
+            var access = authority.semanticAccess(user, "tenant-a");
+            access.checkCreate(user, view);
+            access.checkPublish(user, view);
+            access.checkSource(user, "tenant-a", source);
+            access.checkShow(user, "tenant-a", "lake", "mixed");
+            assertThat(meta.lastCatalogAcl.getTenant()).isEqualTo("tenant-a");
+            assertThat(meta.lastCatalogAcl.getPrincipal()).isEqualTo("alice");
+            assertThat(meta.lastCatalogAcl.getMembershipOnly()).isFalse();
+            assertThat(meta.lastCatalogAcl.getResolveTenantFromPrincipal()).isFalse();
+            assertThatThrownBy(() -> access.checkShow(user, "tenant-a", "lake", "raw"))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            assertThatThrownBy(() -> access.checkSource(user, "tenant-a",
+                    new QualifiedTableName("lake", "raw", "other"))).isInstanceOf(AuthorizationDeniedException.class);
+            assertThatThrownBy(() -> access.checkCreate(user,
+                    new SemanticViewId("tenant-b", "lake", "mixed", "metrics")))
+                    .isInstanceOf(AccessDeniedException.class);
+            assertThatThrownBy(() -> access.checkPublish(
+                    new UserIdentity("bob", user.groups(), user.attributes(), Instant.EPOCH), view))
+                    .isInstanceOf(AccessDeniedException.class);
+            assertThatThrownBy(() -> authority.semanticAccess(user, "tenant-b"))
+                    .isInstanceOf(AccessDeniedException.class);
+            var ordinary = new CoordinatorMetaAccessControl(authority);
+            assertThatThrownBy(() -> ordinary.checkCanSelectFromTable(user, "lake", "raw", "events"))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            assertThatThrownBy(() -> ordinary.checkCanCreateTable(user, "lake", "mixed", "metrics"))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            assertThatThrownBy(() -> ordinary.checkCanAlterTable(user, "lake", "mixed", "metrics"))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            assertThat(meta.aclReads).hasValue(1);
+
+            meta.catalogAclGrants = List.of();
+            meta.catalogAclRevision++;
+            var revoked = authority.semanticAccess(user, "tenant-a");
+            assertThatThrownBy(() -> revoked.checkCreate(user, view)).isInstanceOf(AuthorizationDeniedException.class);
+            assertThatThrownBy(() -> revoked.checkPublish(user, view)).isInstanceOf(AuthorizationDeniedException.class);
+            assertThatThrownBy(() -> revoked.checkSource(user, "tenant-a", source))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            assertThat(meta.aclReads).hasValue(2);
+            fixture.runtime.beginDrain();
+            assertThatThrownBy(() -> access.checkPublish(user, view)).isInstanceOf(CatalogBackendException.class);
+        }
+    }
+
+    @Test
+    void semanticStatementCannotRenewItsOwnObservation() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var authority = catalogReader(fixture);
+            fixture.sourceAuthority.aclLifetime = Duration.ofSeconds(1);
+            var user = metadataSession("tenant-a").userIdentity();
+            var access = authority.semanticAccess(user, "tenant-a");
+            var source = new QualifiedTableName("lake", "raw", "events");
+            access.checkSource(user, "tenant-a", source);
+            await().atMost(Duration.ofSeconds(3))
+                    .until(() -> !Instant.now().isBefore(fixture.sourceAuthority.aclExpiresAt));
+            assertThatThrownBy(() -> access.checkSource(user, "tenant-a", source))
+                    .isInstanceOf(CatalogBackendException.class);
+            assertThat(fixture.sourceAuthority.aclReads).hasValue(1);
+        }
     }
 
     @Test

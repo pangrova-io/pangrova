@@ -26,6 +26,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
         boolean remote = args.length == 2 && args[1].equals("--native-worker");
         boolean alter = args.length == 2 && args[1].equals("--catalog-alter");
         if (!remote && !alter && args.length != 1) throw new IllegalArgumentException("Unexpected qualification mode");
+        LiveMetaQueryHost.verifyDedicatedStoreSelection();
         ensureDockerAvailable();
         try (var bucket = VersionedTestBucket.start("query-journal");
              var catalog = alter ? VersionedTestBucket.start("catalog-config") : null) {

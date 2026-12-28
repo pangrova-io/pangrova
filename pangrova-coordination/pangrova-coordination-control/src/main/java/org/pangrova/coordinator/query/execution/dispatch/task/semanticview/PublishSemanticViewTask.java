@@ -27,6 +27,7 @@ import org.pangrova.types.value.TypedRow;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Function;
 
 /** Executes metadata-only ALTER SEMANTIC VIEW ... PUBLISH VERSION. */
 public final class PublishSemanticViewTask implements MetadataTask<PublishSemanticViewStatement> {
@@ -35,18 +36,20 @@ public final class PublishSemanticViewTask implements MetadataTask<PublishSemant
             "catalog_name", "schema_name", "view_name",
             "active_version", "publication_epoch");
 
-    private final SemanticViewOperations service;
+    private final Function<StatementExecutionContext, SemanticViewOperations> serviceForStatement;
 
-    public PublishSemanticViewTask(SemanticViewOperations service) {
-        this.service = Objects.requireNonNull(service, "service must not be null");
+    public PublishSemanticViewTask(Function<StatementExecutionContext, SemanticViewOperations> serviceForStatement) {
+        this.serviceForStatement = Objects.requireNonNull(serviceForStatement, "serviceForStatement");
     }
 
     @Override
     public StatementResult execute(
             PublishSemanticViewStatement statement,
             StatementExecutionContext context) {
-        var scope = SemanticViewSqlScope.from(context.session());
-        var publication = service.publish(scope.user(), scope.resolveView(statement.viewName()), statement.version(),
+        var scope = SemanticViewSqlScope.from(context);
+        var view = scope.resolveView(statement.viewName());
+        var service = serviceForStatement.apply(context);
+        var publication = service.publish(scope.user(), view, statement.version(),
                 statement.expectedPublicationEpoch());
         TypedRow row = TypedRow.builder()
                 .putString("catalog_name", publication.id().catalogName())

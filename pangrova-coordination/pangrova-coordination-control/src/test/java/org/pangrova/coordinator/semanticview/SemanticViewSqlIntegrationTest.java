@@ -21,6 +21,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.query.api.audit.QueryAuditAttribution;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;
@@ -35,6 +36,7 @@ import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.semantic.api.identity.SemanticViewId;
 import org.pangrova.semantic.version.SemanticViewService;
 import org.pangrova.query.dispatch.StatementExecutionContext;
+import org.pangrova.semantic.api.version.SemanticViewOperations;
 import org.pangrova.semantic.api.version.SemanticViewStore;
 import org.pangrova.persistence.semantic.postgresql.JdbcSemanticViewStore;
 import org.pangrova.parser.api.ast.Identifier;
@@ -56,11 +58,13 @@ import org.pangrova.security.api.identity.UserIdentity;
 
 import javax.sql.DataSource;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
 import static org.pangrova.coordinator.testinfra.CoordinatorRoleFixtures.mappedRoles;
 
@@ -216,21 +220,20 @@ class SemanticViewSqlIntegrationTest {
                 .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
         assertThat(store.listVersions(VIEW)).isEmpty();
 
-        var noAccessControl = new SemanticViewService(store, null);
         var statement = new CreateSemanticViewStatement(
                 Identifier.of("revenue"), 1, false, definition("gross_revenue"));
-        assertThatThrownBy(() -> new CreateSemanticViewTask(noAccessControl)
-                .execute(statement, new StatementExecutionContext(null, "q-no-access-control", session)))
+        var matching = session.withQueryId("q-no-access-control");
+        assertThatThrownBy(() -> new CreateSemanticViewTask(context -> new SemanticViewService(store, null))
+                .execute(statement, new StatementExecutionContext(null, matching.queryId(), matching)))
                 .isInstanceOf(PangrovaException.class)
                 .satisfies(failure -> assertThat(((PangrovaException) failure).getErrorCode())
                         .isEqualTo(PangrovaErrorCode.ACCESS_DENIED));
-        var missingTenant = new QuerySession(
-                "q-missing-tenant", session.sessionProperties(), USER, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
-                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
-                java.util.Map.of(), false, java.util.OptionalLong.empty(),
-                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
-        assertThatThrownBy(() -> new CreateSemanticViewTask(new SemanticViewService(store, fullAccess()))
-                .execute(statement, new StatementExecutionContext(null, "q-missing-tenant", missingTenant)))
+        var missingTenant = session.withQueryId("q-missing-tenant").withTenantId(null);
+        var task = new CreateSemanticViewTask(context -> {
+            throw new AssertionError("An unauthenticated statement must not select an authority");
+        });
+        assertThatThrownBy(() -> task.execute(statement,
+                new StatementExecutionContext(null, missingTenant.queryId(), missingTenant)))
                 .isInstanceOf(PangrovaException.class)
                 .satisfies(failure -> assertThat(((PangrovaException) failure).getErrorCode())
                         .isEqualTo(PangrovaErrorCode.ACCESS_DENIED));
@@ -238,7 +241,9 @@ class SemanticViewSqlIntegrationTest {
 
     @Test
     void publicationRechecksCurrentSourceAccessBeforeAdvancingEpoch() {
-        var authorized = dispatcher(fullAccess(), new AtomicReference<>());
+        var policy = new AtomicReference<>(fullAccess());
+        var authorized = dispatcher(policy.get(), new AtomicReference<>(),
+                context -> new SemanticViewService(store, policy.get()));
         dispatch(authorized, createSql(1, false, "gross_revenue"), "q-v1", session);
         dispatch(authorized, "ALTER SEMANTIC VIEW revenue PUBLISH VERSION 1", "q-publish", session);
         dispatch(authorized, createSql(2, false, "net_revenue"), "q-v2", session);
@@ -246,8 +251,9 @@ class SemanticViewSqlIntegrationTest {
         AccessControl alterViewOnly = rbac(List.of(
                 PrivilegeGrant.of("semantic-admin", Privilege.ALTER,
                         "TABLE", "lake", "sales", "revenue", null)));
-        var denied = dispatcher(alterViewOnly, new AtomicReference<>());
-        assertThatThrownBy(() -> dispatch(denied, "ALTER SEMANTIC VIEW revenue PUBLISH VERSION 2 EXPECTING EPOCH 1", "q-denied", session))
+        policy.set(alterViewOnly);
+        assertThatThrownBy(() -> dispatch(authorized,
+                "ALTER SEMANTIC VIEW revenue PUBLISH VERSION 2 EXPECTING EPOCH 1", "q-denied", session))
                 .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
         var unchanged = store.findPublication(VIEW).orElseThrow();
         assertThat(unchanged.activeVersion()).isEqualTo(1);
@@ -256,25 +262,61 @@ class SemanticViewSqlIntegrationTest {
 
     @Test
     void tenantAndSessionNamespaceAreEnforcedForShow() {
-        StatementDispatcher dispatcher = dispatcher(fullAccess(), new AtomicReference<>());
-        dispatch(dispatcher, createSql(1, false, "gross_revenue"),
-                "q-create", session);
+        var completed = new AtomicReference<StatementResult>();
+        var selections = new ArrayList<QueryAuditAttribution>();
+        var policy = fullAccess();
+        var dispatcher = dispatcher(policy, completed, context -> {
+            assertThat(context.queryId()).isEqualTo(context.session().queryId());
+            selections.add(context.auditAttribution());
+            return new SemanticViewService(store, policy);
+        });
+        var other = new UserIdentity("other-owner", USER.groups(), Map.of(), Instant.EPOCH);
+        var otherTenant = session.withTenantId("tenant-b").withUserIdentity(other);
+        dispatch(dispatcher, createSql(1, false, "gross_revenue"), "q-create", session);
+        dispatch(dispatcher, "SHOW SEMANTIC VIEWS", "q-other", session.withTenantId("tenant-b"));
+        assertThat(completed.get().rows()).isEmpty();
+        dispatch(dispatcher, createSql(1, false, "net_revenue"), "q-other-create", otherTenant);
+        dispatch(dispatcher, "ALTER SEMANTIC VIEW revenue PUBLISH VERSION 1", "q-other-publish", otherTenant);
+        dispatch(dispatcher, "SHOW SEMANTIC VIEWS", "q-other-active", otherTenant);
+        assertThat(completed.get().rows()).singleElement().satisfies(row -> {
+            assertThat(row.getString("owner")).isEqualTo(other.principal());
+            assertThat(row.getBoolean("active")).isTrue();
+        });
+        dispatch(dispatcher, "SHOW SEMANTIC VIEWS FROM lake.sales", "q-visible", session);
+        assertThat(completed.get().rows()).singleElement().satisfies(row -> {
+            assertThat(row.getString("owner")).isEqualTo(USER.principal());
+            assertThat(row.getBoolean("active")).isFalse();
+        });
+        assertThat(selections).containsExactly(
+                new QueryAuditAttribution("q-create", USER.principal(), TENANT),
+                new QueryAuditAttribution("q-other", USER.principal(), "tenant-b"),
+                new QueryAuditAttribution("q-other-create", other.principal(), "tenant-b"),
+                new QueryAuditAttribution("q-other-publish", other.principal(), "tenant-b"),
+                new QueryAuditAttribution("q-other-active", other.principal(), "tenant-b"),
+                new QueryAuditAttribution("q-visible", USER.principal(), TENANT));
+    }
 
-        var otherTenant = new QuerySession(
-                "q-other", session.sessionProperties(), USER, "tenant-b", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
-                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
-                java.util.Map.of(), false, java.util.OptionalLong.empty(),
-                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
-        SemanticViewService service = new SemanticViewService(
-                store, fullAccess());
-
-        var show = new ShowSemanticViewsTask(service);
-        assertThat(show.execute(new ShowSemanticViewsStatement(List.of()),
-                new StatementExecutionContext(null, "q-other", otherTenant)).rows())
-                .isEmpty();
-        assertThat(show.execute(new ShowSemanticViewsStatement(List.of("lake", "sales")),
-                new StatementExecutionContext(null, "q-visible", session)).rows())
-                .hasSize(1);
+    @Test
+    void foreignQueryCannotWriteUnderAnUnrelatedSession() {
+        var dispatcher = dispatcher(fullAccess(), new AtomicReference<>());
+        Statement create = new SqlCompiler().parseToAst(createSql(1, false, "gross_revenue"));
+        assertThatThrownBy(() -> dispatcher.tryDispatch(null, create, "q-foreign", session))
+                .isInstanceOfSatisfying(PangrovaException.class, failure ->
+                        assertThat(failure.getErrorCode()).isEqualTo(PangrovaErrorCode.ACCESS_DENIED));
+        var rejecting = dispatcher(fullAccess(), new AtomicReference<>(), context -> {
+            throw new AssertionError("A foreign query must not select an authority");
+        });
+        for (String sql : List.of(createSql(1, false, "gross_revenue"),
+                "ALTER SEMANTIC VIEW revenue PUBLISH VERSION 1", "SHOW SEMANTIC VIEWS")) {
+            var ast = new SqlCompiler().parseToAst(sql);
+            assertThatThrownBy(() -> rejecting.tryDispatch(null, ast, "q-foreign", session))
+                    .isInstanceOfSatisfying(PangrovaException.class, failure ->
+                            assertThat(failure.getErrorCode()).isEqualTo(PangrovaErrorCode.ACCESS_DENIED));
+            assertThatThrownBy(() -> rejecting.tryDispatch(null, ast, " ", session.withQueryId(" ")))
+                    .isInstanceOfSatisfying(PangrovaException.class, failure ->
+                            assertThat(failure.getErrorCode()).isEqualTo(PangrovaErrorCode.ACCESS_DENIED));
+        }
+        assertThat(store.listVersions(VIEW)).isEmpty();
     }
 
     @Test
@@ -295,17 +337,23 @@ class SemanticViewSqlIntegrationTest {
 
     private static void dispatch(
             StatementDispatcher dispatcher, String sql, String queryId, QuerySession session) {
-        dispatcher.tryDispatch(null, new SqlCompiler().parseToAst(sql), queryId, session);
+        dispatcher.tryDispatch(null, new SqlCompiler().parseToAst(sql), queryId, session.withQueryId(queryId));
     }
 
     private StatementDispatcher dispatcher(
             AccessControl accessControl,
             AtomicReference<StatementResult> completed) {
-        var service = new SemanticViewService(store, accessControl);
+        return dispatcher(accessControl, completed, context -> new SemanticViewService(store, accessControl));
+    }
+
+    private static StatementDispatcher dispatcher(
+            AccessControl accessControl,
+            AtomicReference<StatementResult> completed,
+            Function<StatementExecutionContext, SemanticViewOperations> serviceForStatement) {
         var tasks = new HashMap<Class<? extends Statement>, MetadataTask<?>>();
-        tasks.put(CreateSemanticViewStatement.class, new CreateSemanticViewTask(service));
-        tasks.put(PublishSemanticViewStatement.class, new PublishSemanticViewTask(service));
-        tasks.put(ShowSemanticViewsStatement.class, new ShowSemanticViewsTask(service));
+        tasks.put(CreateSemanticViewStatement.class, new CreateSemanticViewTask(serviceForStatement));
+        tasks.put(PublishSemanticViewStatement.class, new PublishSemanticViewTask(serviceForStatement));
+        tasks.put(ShowSemanticViewsStatement.class, new ShowSemanticViewsTask(serviceForStatement));
         var factory = new MetadataExecutionFactory(tasks);
         var context = new StatementDispatcherContext(
                 null, List.of(factory),

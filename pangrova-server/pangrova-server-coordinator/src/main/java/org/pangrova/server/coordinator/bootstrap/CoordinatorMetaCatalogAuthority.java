@@ -3,6 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority;
 import org.pangrova.metadata.api.exception.CatalogBackendException;
 import org.pangrova.metastore.client.MetaCallDeadline;
@@ -10,7 +11,10 @@ import org.pangrova.metastore.client.SourceCatalogAuthorityClient;
 import org.pangrova.metastore.client.SourceCatalogAclView;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason;
 import org.pangrova.security.api.exception.AccessDeniedException;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.semantic.api.identity.SemanticViewId;
+import org.pangrova.semantic.api.version.SemanticViewAccess;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -60,6 +64,59 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
                     "Authenticated tenant and principal are required for catalog metadata");
         }
         return load(Optional.of(tenantId), principal, tenantId);
+    }
+
+    /** One complete grant roster for the target and all source references of this statement. */
+    SemanticViewAccess semanticAccess(UserIdentity user, String tenantId) {
+        if (user == null || user.principal() == null || user.principal().isBlank()
+                || tenantId == null || tenantId.isBlank()) {
+            throw new AccessDeniedException("Semantic Views require an authenticated tenant and principal");
+        }
+        String claim = user.attributes().get("tenant_id");
+        if (claim != null && !claim.equals(tenantId)) {
+            throw new AccessDeniedException("Authenticated tenant differs from the Semantic View tenant");
+        }
+        return new SemanticStatement(user, load(Optional.of(tenantId), user.principal(), tenantId));
+    }
+
+    private record SemanticStatement(UserIdentity actor, Access access) implements SemanticViewAccess {
+        @Override
+        public void requireActor(UserIdentity user, String tenantId) {
+            if (!actor.equals(user) || !access.tenant().equals(tenantId)) {
+                throw new AccessDeniedException("Semantic View identity differs from the selected statement");
+            }
+        }
+
+        @Override
+        public void checkCreate(UserIdentity user, SemanticViewId view) {
+            requireActor(user, view.tenantId());
+            require(access.evaluate(acl -> acl.canCreateTable(
+                    view.catalogName(), view.schemaName(), view.viewName())), "CREATE_TABLE");
+        }
+
+        @Override
+        public void checkPublish(UserIdentity user, SemanticViewId view) {
+            requireActor(user, view.tenantId());
+            require(access.evaluate(acl -> acl.canAlterTable(
+                    view.catalogName(), view.schemaName(), view.viewName())), "ALTER");
+        }
+
+        @Override
+        public void checkSource(UserIdentity user, String tenantId, QualifiedTableName source) {
+            requireActor(user, tenantId);
+            require(access.canSelectTable(source.catalog(), source.schema(), source.table()), "SELECT");
+        }
+
+        @Override
+        public void checkShow(UserIdentity user, String tenantId, String catalog, String schema) {
+            requireActor(user, tenantId);
+            require(access.canAccessSchema(catalog, schema), "schema SELECT");
+            require(access.canShowTables(catalog, schema), "SHOW_TABLES");
+        }
+
+        private static void require(boolean allowed, String privilege) {
+            if (!allowed) throw new AuthorizationDeniedException("Semantic View requires " + privilege);
+        }
     }
 
     Access requireAlter(UserIdentity user, String name) {

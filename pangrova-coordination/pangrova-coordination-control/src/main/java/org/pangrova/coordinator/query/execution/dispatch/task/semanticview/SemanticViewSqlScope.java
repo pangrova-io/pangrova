@@ -20,7 +20,7 @@ package org.pangrova.coordinator.query.execution.dispatch.task.semanticview;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.parser.api.ast.Identifier;
-import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.semantic.api.identity.SemanticViewId;
 
@@ -29,12 +29,17 @@ import java.util.List;
 /** Resolves SQL names against the authenticated session before invoking the semantic domain. */
 record SemanticViewSqlScope(UserIdentity user, String tenantId, String catalog, String schema) {
 
-    static SemanticViewSqlScope from(QuerySession session) {
+    static SemanticViewSqlScope from(StatementExecutionContext context) {
+        var session = context.session();
         if (session == null || session.userIdentity() == null || session.userIdentity().principal() == null
                 || session.userIdentity().principal().isBlank() || session.tenantId() == null
                         || session.tenantId().isBlank()) {
             throw new PangrovaException(PangrovaErrorCode.ACCESS_DENIED,
                     "Semantic View operations require an authenticated tenant context");
+        }
+        if (context.queryId().isBlank() || !context.queryId().equals(session.queryId())) {
+            throw new PangrovaException(PangrovaErrorCode.ACCESS_DENIED,
+                    "Semantic View statement differs from the admitted query");
         }
         String catalog = session.sessionProperties().getOrDefault("catalog", "default");
         String schema = session.sessionProperties().getOrDefault("schema", "default");

@@ -27,6 +27,7 @@ import org.pangrova.types.value.TypedRow;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Function;
 
 /** Lists governed Semantic View versions visible in an authorized tenant schema. */
 public final class ShowSemanticViewsTask implements MetadataTask<ShowSemanticViewsStatement> {
@@ -35,17 +36,18 @@ public final class ShowSemanticViewsTask implements MetadataTask<ShowSemanticVie
             "catalog_name", "schema_name", "view_name", "version", "active",
             "active_version", "publication_epoch", "validation_state", "owner", "created_at");
 
-    private final SemanticViewOperations service;
+    private final Function<StatementExecutionContext, SemanticViewOperations> serviceForStatement;
 
-    public ShowSemanticViewsTask(SemanticViewOperations service) {
-        this.service = Objects.requireNonNull(service, "service must not be null");
+    public ShowSemanticViewsTask(Function<StatementExecutionContext, SemanticViewOperations> serviceForStatement) {
+        this.serviceForStatement = Objects.requireNonNull(serviceForStatement, "serviceForStatement");
     }
 
     @Override
     public StatementResult execute(
             ShowSemanticViewsStatement statement,
             StatementExecutionContext context) {
-        var scope = SemanticViewSqlScope.from(context.session()).resolveSchema(statement.scope());
+        var scope = SemanticViewSqlScope.from(context).resolveSchema(statement.scope());
+        var service = serviceForStatement.apply(context);
         List<TypedRow> rows = service.show(scope.user(), scope.tenantId(), scope.catalog(), scope.schema()).stream()
                 .map(status -> TypedRow.builder()
                         .putString("catalog_name", status.id().catalogName())

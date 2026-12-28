@@ -35,6 +35,62 @@ pub(super) fn execution_anchor(expires_at: InstantValue) -> AnchorState {
     }
 }
 
+pub(super) fn semantic_version() -> meta_protocol::source::semantic::SemanticVersion {
+    use meta_protocol::{
+        object::{transfer::OriginalTransferCuts, ImmutableObjectRef, ObjectProvider},
+        source::{
+            acl::TableIdentity,
+            semantic::{SemanticValidation, SemanticVersion, SemanticViewId},
+            session::SqlOwner,
+        },
+    };
+    let log = |index| PersistedLogId {
+        term: 1,
+        node_id: 1,
+        index,
+    };
+    let body = br#"{"logicalTables":[{"source":"lake.sales.orders"}]}"#;
+    let digest = meta_common::digest::sha256(body);
+    SemanticVersion {
+        id: SemanticViewId {
+            tenant: "tenant".into(),
+            catalog: "lake".into(),
+            schema: "sales".into(),
+            view: "revenue".into(),
+        },
+        version: 7,
+        owner: SqlOwner {
+            tenant: "tenant".into(),
+            principal: "alice".into(),
+        },
+        created_at: t(6),
+        definition: ImmutableObjectRef {
+            provider: ObjectProvider::S3,
+            scope_sha256: [1; 32],
+            object_key: "definitions/revenue".into(),
+            version_id: "v1".into(),
+            size_bytes: body.len() as i64,
+            content_sha256: digest,
+        },
+        definition_sha256: digest,
+        sources: vec![TableIdentity {
+            tenant: "tenant".into(),
+            catalog: "lake".into(),
+            schema: "sales".into(),
+            table: "orders".into(),
+        }],
+        validation: SemanticValidation::Validated,
+        reserved_at: log(2),
+        transfer: OriginalTransferCuts::reserved()
+            .started(log(3))
+            .unwrap()
+            .acknowledged(log(4))
+            .unwrap()
+            .verified(log(5))
+            .unwrap(),
+    }
+}
+
 pub(super) fn source_test_db(name: &str) -> (std::path::PathBuf, GroupDb, BatchLimits) {
     let root = std::env::temp_dir().join(format!("meta-source-{name}-{}", std::process::id()));
     let mut directory = std::fs::DirBuilder::new();

@@ -1057,6 +1057,7 @@ impl PendingSourceImportProof {
         if matches!(
             record.value,
             crate::source::publication::SourceRelativeValue::Subject(_)
+                | crate::source::publication::SourceRelativeValue::Semantic(_)
         ) {
             return Err(CodecError::Inconsistent);
         }

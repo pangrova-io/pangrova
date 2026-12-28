@@ -1,6 +1,8 @@
 //! Original source/security snapshot closure. Each record links to exact
 //! selected canonical records from the same inactive/pinned generation.
 //! No provider IO, current ACL replay override, or compatibility row parser.
+mod semantic;
+
 use meta_protocol::{
     command::InstantValue,
     managed::format::{
@@ -134,7 +136,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
         self.optional_raw(key)?
             .ok_or_else(|| err("source snapshot missing referenced primary"))
     }
-    fn optional_related(&mut self, key: Vec<u8>) -> io::Result<Option<SourceRelativeValue>> {
+    fn optional_record(&mut self, key: Vec<u8>) -> io::Result<Option<SourceRelativeRecord>> {
         let Some(raw) = self.optional_raw(&key)? else {
             return Ok(None);
         };
@@ -150,7 +152,10 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 "source snapshot related record outside selected boundary",
             ));
         }
-        Ok(Some(v.value))
+        Ok(Some(v))
+    }
+    fn optional_related(&mut self, key: Vec<u8>) -> io::Result<Option<SourceRelativeValue>> {
+        Ok(self.optional_record(key)?.map(|record| record.value))
     }
     fn related(&mut self, key: Vec<u8>) -> io::Result<SourceRelativeValue> {
         self.optional_related(key)?
@@ -385,6 +390,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             return Err(err("managed native authority requires qualified original SDK and external recovery proof"));
         }
         match &record.value {
+            SourceRelativeValue::Semantic(cell) => self.check_semantic(record.revision, cell)?,
             SourceRelativeValue::Budget(b) => {
                 let expected = self.require_catalog_configuration(None)?.capacity;
                 if b.max_records != expected.max_records

@@ -408,8 +408,17 @@ SHOW SEMANTIC VIEWS [FROM [catalog.]schema | IN [catalog.]schema];
 ```
 
 `IF NOT EXISTS` succeeds for an existing version only if its canonical definition
-matches. Only a validated version can be published. The Coordinator checks
-`SELECT` access to every source table at creation and again at publication.
+matches. Only a validated version can be published. Creation requires
+`CREATE_TABLE` on the target and publication requires `ALTER`. The Coordinator
+checks `SELECT` on every source at creation and again at publication. Listing
+requires schema access and `SHOW_TABLES`.
+
+In Meta mode each statement selects the grants for the authenticated
+principal and tenant. The target and all references use that selection.
+This check grants no access to table data. The dedicated QUERY host
+recognizes all three statements but cannot persist or serve definitions
+without a selected Semantic View store. It reports an unavailable metadata
+authority after authorization instead of returning an empty list.
 
 `SHOW SEMANTIC VIEWS` returns one row per stored version. Before publication,
 `active` is false, `active_version` is null and `publication_epoch` is 0.

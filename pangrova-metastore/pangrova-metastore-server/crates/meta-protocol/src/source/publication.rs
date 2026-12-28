@@ -2590,6 +2590,7 @@ pub enum SourceRelativeValue {
     Session(crate::source::session::SqlSessionCell),
     Admission(crate::source::query::OriginalQueryAdmission),
     Catalog(crate::source::catalog::CatalogCell),
+    Semantic(crate::source::semantic::SemanticCell),
 }
 #[derive(Debug)]
 pub struct SourceRelativeRecord {
@@ -2640,6 +2641,10 @@ pub fn validate_source_relative_record(
                 admission_key(1, &v.query_operation_id)?,
                 SourceRelativeValue::Admission(v),
             )
+        }
+        Some(63) => {
+            let (r, v) = crate::source::semantic::SemanticCell::decode(raw)?;
+            (r, v.key(1)?, SourceRelativeValue::Semantic(v))
         }
         Some(38) => {
             let (r, v) = CatalogCell::decode(raw)?;

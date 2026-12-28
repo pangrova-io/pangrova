@@ -294,18 +294,34 @@ public final class SourceCatalogAclView {
 
         /** Exact metadata privilege decision using the server-verified grant snapshot. */
         public boolean authorized(Privilege privilege, String catalog, String schema, String table) {
-            if (privilege == null || !tenantActive || !catalogVisibleToTenant(catalog)) return false;
+            if (privilege == null) return false;
             boolean shape = switch (privilege) {
                 case SELECT -> table == null || schema != null;
                 case SHOW_SCHEMAS -> schema == null && table == null;
                 case SHOW_TABLES -> schema != null && table == null;
                 case SHOW_COLUMNS -> schema != null && table != null;
             };
-            if (!shape) return false;
+            return shape && authorizedScope(privilege.wire(), catalog, schema, table);
+        }
+
+        /** Table-scoped grants are evaluated locally on the full verified roster, never as wire read checks. */
+        public boolean canCreateTable(String catalog, String schema, String table) {
+            return schema != null && table != null && authorizedScope("CREATE_TABLE", catalog, schema, table);
+        }
+
+        public boolean canAlterTable(String catalog, String schema, String table) {
+            return schema != null && table != null && authorizedScope("ALTER", catalog, schema, table);
+        }
+
+        private boolean authorizedScope(String privilege, String catalog, String schema, String table) {
+            if (!validTarget(catalog) || schema != null && !validTarget(schema)
+                    || table != null && !validTarget(table) || !tenantActive || !catalogVisibleToTenant(catalog)) {
+                return false;
+            }
             if (schema != null && !allowedSchemas.isEmpty() && !allowedSchemas.contains(schema)) return false;
             for (RoleGrants role : roleGrants) {
                 for (Grant grant : role.grants()) {
-                    if (grant.implies(privilege.wire()) && grant.coversScope(catalog, schema, table)) {
+                    if (grant.implies(privilege) && grant.coversScope(catalog, schema, table)) {
                         return true;
                     }
                 }
@@ -478,15 +494,20 @@ public final class SourceCatalogAclView {
     }
 
     static void requireText(String value, String name, int maxBytes) {
-        if (value == null || value.isEmpty() || value.getBytes(StandardCharsets.UTF_8).length > maxBytes
-                || value.indexOf('\0') >= 0 || value.isBlank()) {
-            throw new IllegalArgumentException("Invalid " + name);
-        }
+        if (!validText(value, maxBytes)) throw new IllegalArgumentException("Invalid " + name);
+    }
+
+    private static boolean validText(String value, int maxBytes) {
+        return value != null && !value.isBlank() && value.indexOf('\0') < 0
+                && value.getBytes(StandardCharsets.UTF_8).length <= maxBytes;
     }
 
     static void requireTarget(String value, String name) {
-        requireText(value, name, MAX_TEXT);
-        if (value.equals("*")) throw new IllegalArgumentException("Wildcard ACL target is not allowed");
+        if (!validTarget(value)) throw new IllegalArgumentException("Invalid ACL target " + name);
+    }
+
+    private static boolean validTarget(String value) {
+        return validText(value, MAX_TEXT) && !value.equals("*");
     }
 
     static void requireOptionalText(String value, int maxBytes) {
