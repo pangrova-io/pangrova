@@ -117,6 +117,7 @@ service SourceAuthorityService {
   // Bounded current namespace/table bindings and metadata-location pointer for
   // one authenticated Coordinator actor. No native metadata or manifest bytes.
   rpc ReadManagedIcebergCatalog(ReadManagedIcebergCatalogRequest) returns (ReadManagedIcebergCatalogResponse);
+  rpc ReadSemanticView(ReadSemanticViewRequest) returns (ReadSemanticViewResponse);
   // Exact original task admission selection for one canonical network TaskRequest
   // and its externally uploaded immutable write/request frames. No new authority.
   rpc RegisterOriginalSourceTask(RegisterOriginalSourceTaskRequest) returns (SourceAuthorityMutationResponse);
@@ -855,3 +856,99 @@ message FileRegistryStorageProfileListObservation {
 }
 
 message FileRegistryMissing { FileRegistryCut cut = 1; }
+
+// One current source cut. The selected grants must still match this statement's ACL revision.
+message ReadSemanticViewRequest {
+  ReadRoute route = 1;
+  string tenant = 2;
+  string principal = 3;
+  string catalog = 4;
+  string schema = 5;
+  uint64 expected_authorization_revision = 6;
+  AnchorInstant absolute_deadline = 7;
+  oneof query {
+    SemanticVersionQuery version = 8;
+    SemanticPublicationQuery publication = 9;
+    SemanticStatusQuery statuses = 10;
+  }
+}
+
+message SemanticVersionQuery {
+  enum Purpose {
+    PURPOSE_UNSPECIFIED = 0;
+    CREATE = 1;
+    PUBLISH = 2;
+  }
+  string view = 1;
+  uint64 version = 2;
+  Purpose purpose = 3;
+}
+
+message SemanticPublicationQuery { string view = 1; }
+message SemanticStatusQuery { uint32 limit = 1; }
+
+message SemanticSourceTable {
+  string catalog = 1;
+  string schema = 2;
+  string table = 3;
+}
+
+message SemanticVersionObservation {
+  string view = 1;
+  uint64 version = 2;
+  string owner_principal = 3;
+  AnchorInstant created_at = 4;
+  bytes canonical_definition_ref = 5;
+  bytes definition_sha256 = 6;
+  repeated SemanticSourceTable sources = 7;
+  optional bool validated = 8;
+  optional string diagnostic = 9;
+}
+
+message SemanticPublicationObservation {
+  string view = 1;
+  uint64 active_version = 2;
+  uint64 epoch = 3;
+  string publisher_principal = 4;
+  AnchorInstant published_at = 5;
+}
+
+message SemanticStatusObservation {
+  string view = 1;
+  uint64 version = 2;
+  string owner_principal = 3;
+  optional bool validated = 4;
+  AnchorInstant created_at = 5;
+  optional uint64 active_version = 6;
+  uint64 publication_epoch = 7;
+}
+
+message SemanticStatuses { repeated SemanticStatusObservation rows = 1; }
+message SemanticAbsent {}
+message SemanticTooMany {}
+
+message SemanticViewObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  string tenant = 5;
+  string principal = 6;
+  string catalog = 7;
+  string schema = 8;
+  uint64 authorization_revision = 9;
+  oneof value {
+    SemanticVersionObservation version = 10;
+    SemanticPublicationObservation publication = 11;
+    SemanticStatuses statuses = 12;
+    SemanticAbsent absent = 13;
+    SemanticTooMany too_many = 14;
+  }
+}
+
+message ReadSemanticViewResponse {
+  oneof result {
+    SemanticViewObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}

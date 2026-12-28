@@ -2,7 +2,9 @@
 //! document and its dependencies. Apply must select the original verified transfer, authorize
 //! the actor and all dependencies, and write both uniqueness keys in one charged state batch.
 mod keys;
+mod read;
 pub use keys::*;
+pub use read::*;
 #[cfg(test)]
 mod tests;
 
@@ -108,6 +110,13 @@ fn source_key(table: &TableIdentity) -> (&str, &str, &str) {
 }
 
 impl SemanticVersion {
+    /// Exact immutable definition reference, encoded with the same bounds as the stored version.
+    pub fn definition_reference(&self) -> Result<Vec<u8>, CodecError> {
+        let mut out = Vec::new();
+        self.definition.append(&mut out, MAX_DEFINITION_BYTES)?;
+        Ok(out)
+    }
+
     pub fn digest_index(&self) -> SemanticDigestIndex {
         SemanticDigestIndex {
             id: self.id.clone(),

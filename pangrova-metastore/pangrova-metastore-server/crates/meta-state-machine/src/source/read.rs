@@ -1,4 +1,6 @@
 use super::*;
+mod semantic;
+pub use semantic::read_semantic_view;
 
 /// The caller pins the active source route and applied cut. Compare even a
 /// missing tenant so a concurrent import cannot race the admission decision.
@@ -687,6 +689,31 @@ fn selected_acl_reader(
     Ok(now >= floor)
 }
 
+fn selected_reader_deadline(
+    selected: &mut Selected<'_, '_>,
+    target: &MetaScopeRoute,
+    transport: &meta_protocol::source::transport::SourceTransportActor,
+    now: meta_protocol::command::InstantValue,
+) -> io::Result<Option<meta_protocol::command::InstantValue>> {
+    if !selected_acl_reader(selected, target, transport, now)? {
+        return Ok(None);
+    }
+    let Some(lease) = selected.coordinator_lease(
+        transport.certificate_sha256,
+        None,
+        target,
+        now,
+        CoordinatorPurpose::NewQuery,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(floor) = selected_floor_deadline(selected, target, now, selected.applied)? else {
+        return Ok(None);
+    };
+    Ok(Some(lease.min(floor)))
+}
+
 /// A proven absence is bound to the same authorization revision and publication
 /// horizon as a positive read. Neither outcome grants a catalog privilege.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -719,20 +746,8 @@ pub fn read_source_active_tenant(
 ) -> io::Result<SourceActiveTenantRead> {
     use SourceActiveTenantRead::{Absent, Active, Unavailable};
     let mut selected = Selected::at_prior(view, g, applied, membership, limits);
-    if !selected_acl_reader(&mut selected, target, transport, now)? {
-        return Ok(Unavailable);
-    }
-    let Some(lease) = selected.coordinator_lease(
-        transport.certificate_sha256,
-        None,
-        target,
-        now,
-        CoordinatorPurpose::NewQuery,
-    )?
+    let Some(valid_through) = selected_reader_deadline(&mut selected, target, transport, now)?
     else {
-        return Ok(Unavailable);
-    };
-    let Some(floor) = selected_floor_deadline(&mut selected, target, now, applied)? else {
         return Ok(Unavailable);
     };
     let Some(AclCell::AuthorizationRevision(authorization_revision)) =
@@ -740,7 +755,6 @@ pub fn read_source_active_tenant(
     else {
         return Ok(Unavailable);
     };
-    let valid_through = lease.min(floor);
     let absent = Absent {
         authorization_revision,
         valid_through,

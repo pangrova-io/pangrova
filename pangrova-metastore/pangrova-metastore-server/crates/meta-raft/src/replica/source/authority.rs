@@ -1375,6 +1375,50 @@ pub(crate) async fn read_catalog_acl(
     )
     .await
 }
+/// Select all data and grants from the same view and retain the shorter recovery floor.
+pub(crate) async fn read_semantic_view(
+    root: &ActualRaft,
+    route: MetaScopeRoute,
+    scope: meta_protocol::source::semantic::SemanticScope,
+    query: meta_protocol::source::semantic::SemanticQuery,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<CoordinatorMetadataRead<meta_protocol::source::semantic::SemanticRead>, ReadFailure> {
+    let mut result = with_coordinator_metadata(
+        root,
+        route,
+        certificate,
+        deadline,
+        clock.clone(),
+        move |inner, view, selected, applied, observed, target, actor| {
+            meta_state_machine::source::read_semantic_view(
+                view,
+                selected.generation,
+                applied,
+                target,
+                &scope.tenant,
+                &scope.principal,
+                &scope.catalog,
+                &scope.schema,
+                scope.authorization_revision,
+                &query,
+                actor,
+                observed,
+                crate::codec::stored_from_library(&selected.applied.1),
+                inner.apply_limits,
+            )
+        },
+    )
+    .await?;
+    let limit = result
+        .publication
+        .continuation_until(clock.as_ref(), result.value.valid_through)?;
+    result.publication = metadata_publication(limit, limit.start_wall, clock.as_ref())?;
+    result.expires_at = limit.absolute;
+    Ok(result)
+}
+
 /// Exact bounded current managed Iceberg namespace/table binding observation
 /// for one authenticated Coordinator actor and selected source cut.
 pub(crate) async fn read_managed_iceberg_catalog(

@@ -78,6 +78,15 @@ impl SourceRpc for Probe {
             result: None,
         }))
     }
+    async fn read_semantic_view(
+        &self,
+        _: Request<wire::ReadSemanticViewRequest>,
+    ) -> Result<Response<wire::ReadSemanticViewResponse>, Status> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        Ok(Response::new(wire::ReadSemanticViewResponse {
+            result: None,
+        }))
+    }
     async fn read_managed_iceberg_catalog(
         &self,
         _: Request<wire::ReadManagedIcebergCatalogRequest>,

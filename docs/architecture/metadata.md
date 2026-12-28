@@ -1345,6 +1345,24 @@ Snapshot validation checks both directions of the digest index and the
 active pointer against one pinned generation. Initial source import cannot
 supply these rows as a substitute for verified object transfer.
 
+`SourceAuthorityService.ReadSemanticView` selects one applied source snapshot for the authenticated
+Coordinator, tenant, principal and exact authorization revision. Point reads
+require `CREATE_TABLE` for a create check or `ALTER` for a publish check.
+Reading the publication pointer also requires `ALTER`. Each returned version
+and the active publication target require `SELECT` on every source table.
+The target and source catalogs must be active, serving and visible to the
+tenant. An absent version or pointer is authoritative only after these
+target checks succeed. The Coordinator lease and the group's recovery
+deadline both bound the observation.
+
+A status listing requires schema `SELECT` and `SHOW_TABLES`. It returns the
+owner, creation time, validation state and current publication coordinates
+for each version, ordered by UTF-8 view name and then descending version.
+Definition references, source names and validation messages remain private
+to point reads. A request accepts a limit from 1 to 10,000. If the list
+exceeds that limit or the selected record or byte budget, the server
+returns `TooMany` without a partial result.
+
 The record format alone does not enable SQL writes. The deployment needs
 a version store with authority to verify the protected definition and
 commit the version and index together. A Coordinator without a selected

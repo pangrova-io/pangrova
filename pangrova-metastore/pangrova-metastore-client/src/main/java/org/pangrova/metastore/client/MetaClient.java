@@ -197,6 +197,12 @@ public final class MetaClient implements AutoCloseable {
                 java.util.HexFormat.of().formatHex(selected.localLeafSha256().toByteArray()));
     }
 
+    /** Bounded Semantic View observations on the selected source channel. */
+    public SemanticViewAuthorityClient semanticViewAuthority(MetaRoute route) {
+        requireRoute(route);
+        return new SemanticViewAuthorityClient(selected.channel(), route);
+    }
+
     /** Sole original source catalog authority through this authenticated channel. */
     public SourceCatalogAuthorityClient sourceCatalogAuthority(MetaRoute route) {
         requireRoute(route);

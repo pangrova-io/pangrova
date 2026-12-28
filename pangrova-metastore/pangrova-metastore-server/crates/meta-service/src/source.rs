@@ -8,6 +8,7 @@ mod catalog;
 mod codec;
 mod command;
 mod file;
+mod semantic;
 mod session;
 mod task;
 mod transport;
@@ -115,6 +116,13 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
     ) -> Result<Response<wire::ReadFileRegistryResponse>, Status> {
         let (certificate, _permit) = self.admit(&request)?;
         file::read(self, certificate, request.into_inner()).await
+    }
+    async fn read_semantic_view(
+        &self,
+        request: Request<wire::ReadSemanticViewRequest>,
+    ) -> Result<Response<wire::ReadSemanticViewResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        semantic::read(self, certificate, request.into_inner()).await
     }
     async fn read_managed_iceberg_catalog(
         &self,

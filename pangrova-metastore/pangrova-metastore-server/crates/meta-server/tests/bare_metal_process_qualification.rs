@@ -2200,6 +2200,13 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
             .await,
     );
 
+    expect_mounted(
+        "SourceAuthorityService/ReadSemanticView",
+        source
+            .read_semantic_view(wire::ReadSemanticViewRequest::default())
+            .await,
+    );
+
     // QueryJournalService (6)
     let mut journal =
         wire::query_journal_service_client::QueryJournalServiceClient::new(channel.clone());
