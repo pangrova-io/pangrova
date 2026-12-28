@@ -201,11 +201,6 @@
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-metastore-semantic-postgresql</artifactId>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
-            <groupId>org.pangrova</groupId>
             <artifactId>pangrova-ai-control</artifactId>
         </dependency>
         <dependency>

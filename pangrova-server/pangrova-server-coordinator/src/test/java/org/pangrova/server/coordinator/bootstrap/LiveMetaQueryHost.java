@@ -81,7 +81,8 @@ public final class LiveMetaQueryHost {
 
     /** Each host owns its own provider. Only the parent process runs the independent inventory and byte checks. */
     public record Routes(ObjectLocation location, Supplier<ObjectStoreAccessorProvider> newProvider,
-            Supplier<ObjectStoreAccessorProvider> unusedProvider, Optional<ObjectLocation> catalog) {}
+            Supplier<ObjectStoreAccessorProvider> unusedProvider,
+            Optional<ObjectLocation> frames, Optional<ObjectLocation> catalog) {}
 
     public record JournalStorage(ObjectLocation location, Supplier<List<ExactObjectRevision>> inventory,
             BiFunction<ExactObjectRevision, Duration, byte[]> readExact) {
@@ -123,8 +124,9 @@ public final class LiveMetaQueryHost {
             checkWorker.accept(worker);
             int port = host.getHttpPort();
             assertThat(storage.versions()).isEmpty();
-            boolean alter = setup.identity().catalogConfigProvider().isPresent();
-            var journal = verifyShowCatalogs(issuer, port, storage, host, alter);
+            boolean semantic = setup.routes().frames().isPresent();
+            boolean alter = setup.identity().catalogConfigProvider().isPresent() && !semantic;
+            var journal = verifyShowCatalogs(issuer, port, storage, host, alter || semantic);
             var session = verifySessions(issuer, port, alter);
             var beforeDispatch = storage.versions();
             assertThat(beforeDispatch).hasSize(alter ? 6 : 4).containsAll(journal.versions());
@@ -134,14 +136,18 @@ public final class LiveMetaQueryHost {
             var versions = storage.versions();
             assertThat(versions).hasSize((remote ? 6 : 4) + (alter ? 2 : 0)).containsAll(beforeDispatch);
             assertThat(versions).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
+            if (semantic) verifySemantic(issuer, port, storage, host, setup.directory());
+            var witnessed = storage.versions();
+            assertThat(witnessed).hasSize(versions.size() + (semantic ? 12 : 0)).containsAll(versions);
+            assertThat(witnessed).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             var inventory = new LiveQueryJournalReadback(journal.grant(), journal.initial(), journal.terminal(),
-                    journal.originalEndpoint(), journal.outcome(), versions, journal.selection());
+                    journal.originalEndpoint(), journal.outcome(), witnessed, journal.selection());
             var alteration = session.alteration().map(receipt -> {
                 var local = host.getQueryManager().getStateMachine(receipt.queryId());
                 assertThat(local).isNotNull();
                 var selection = new SourceIssuerIntentCodec.Session(
                         session.assignment().sessionId(), session.revision());
-                return LiveQueryJournalReadback.capture(local, receipt, versions, Optional.of(selection));
+                return LiveQueryJournalReadback.capture(local, receipt, witnessed, Optional.of(selection));
             });
             return new Published(identity, session.assignment(), inventory, receipts, alteration);
         });
@@ -168,6 +174,48 @@ public final class LiveMetaQueryHost {
             assertEquals(json.valueToTree(Map.of("query_id", id, "state", "FINISHED")), json.readTree(body));
             assertThat(host.getQueryManager().getStateMachine(id)).isNull();
             System.out.println("PASS history 401/403/404 and exact query_id plus FINISHED without local state");
+            if (setup.routes().frames().isPresent()) {
+                String semantic = Files.readString(setup.directory().resolve("semantic-query-id"));
+                assertThat(host.getQueryManager().getStateMachine(semantic)).isNull();
+                var diagnostic = URI.create(base + semantic + "/state?history=true");
+                execute(client, HttpRequest.newBuilder(diagnostic).GET(), 401);
+                execute(client, bearer(HttpRequest.newBuilder(diagnostic).GET(), outsider), 403);
+                String failed = execute(client, bearer(HttpRequest.newBuilder(diagnostic).GET(), member), 200);
+                assertEquals(json.valueToTree(Map.of("query_id", semantic, "state", "FINISHED")), json.readTree(failed));
+                assertThat(host.getQueryManager().getStateMachine(semantic)).isNull();
+                System.out.println("SEMANTIC isolated reader after restart query=" + semantic + " state=FINISHED");
+                var accepted = json.readValue(Files.readString(setup.directory().resolve("semantic-acceptance")),
+                        SubmitQueryResponse.class);
+                var terminal = json.readValue(Files.readString(setup.directory().resolve("semantic-terminal")),
+                        QueryStatusResponse.class);
+                assertEquals(semantic, accepted.queryId());
+                assertEquals(semantic, terminal.queryId());
+                var outcome = URI.create(base + semantic + "/receipt-recovery");
+                var recovery = HttpRequest.newBuilder(outcome).GET()
+                        .header(QueryOwnerEndpoint.ROUTE_HEADER, accepted.ownerEndpoint().routeTicket());
+                execute(client, recovery.copy(), 401);
+                execute(client, bearer(HttpRequest.newBuilder(outcome).GET(), member), 404);
+                execute(client, bearer(recovery.copy(), outsider), 404);
+                var restored = json.readValue(execute(client, bearer(recovery, member), 200), QueryStatusResponse.class);
+                assertEquals(terminal, restored);
+                assertThat(restored.recovered()).isTrue();
+                assertThat(restored.resultEndpoint()).isNull();
+                System.out.println("SEMANTIC original ticket after restart matched FINISHED, drained, original state, no endpoint");
+                var repeat = HttpRequest.newBuilder(URI.create(base + "submit"))
+                        .header("Idempotency-Key", Files.readString(setup.directory().resolve("semantic-key")))
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(Map.of("query",
+                                Files.readString(setup.directory().resolve("semantic-sql"))))));
+                execute(client, repeat.copy(), 401);
+                execute(client, bearer(repeat.copy(), outsider), 403);
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    var replay = json.readTree(execute(client, bearer(repeat.copy(), member), 503));
+                    assertEquals("COORDINATOR-0002", replay.path("error_code").asText());
+                    assertThat(replay.has("query_id") || replay.has("owner_endpoint") || replay.has("result_endpoint")).isFalse();
+                    assertThat(host.getQueryManager().getStateMachine(semantic)).isNull();
+                }
+                System.out.println("SEMANTIC different owner original key anonymous=401 outsider=403 member=503 COORDINATOR-0002 twice no replacement receipt");
+            }
             receipts.verify(host.queryOwnerEndpoint(host.getHttpPort()), original, id, PRINCIPAL, member, outsider);
             assertThat(host.getQueryManager().getStateMachine(id)).isNull();
             var uri = URI.create("http://127.0.0.1:" + host.getHttpPort() + SESSIONS + "/" + assignment.sessionId()
@@ -184,6 +232,19 @@ public final class LiveMetaQueryHost {
             System.out.println("PASS SET assignment and signed receipt recovered after close and restart");
 
             removeVersion.run();
+            if (setup.routes().frames().isPresent()) {
+                var after = bearer(HttpRequest.newBuilder(URI.create(base + "submit")), member)
+                        .header("Idempotency-Key", "semview-after-restart").header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(Map.of("query",
+                                "SHOW SEMANTIC VIEWS FROM lake.sales"))));
+                var receiptAfter = json.readValue(execute(client, after, 200), SubmitQueryResponse.class);
+                var stateAfter = base + receiptAfter.queryId() + "/state";
+                var readyAfter = readState(client, stateAfter + "?afterVersion=0&waitMs=5000&until=RESULT_OR_TERMINAL", member);
+                verifyResult("RESTART", readyAfter);
+                await().pollInterval(Duration.ofMillis(500)).atMost(Duration.ofSeconds(20)).until(() -> Boolean.TRUE.equals(readState(client, stateAfter, member).drained()));
+                assertEquals("FINISHED", readState(client, stateAfter, member).state());
+                System.out.println("SEMANTIC freshly enrolled independent reader SHOW after restart returned active=7 epoch=2");
+            }
             LiveReceiptRecovery.verifyMissingFrame(client, URI.create(base + id + "/receipt-recovery"),
                     member, original.routeTicket());
             var history = execute(client, bearer(HttpRequest.newBuilder(path).GET(), member), 200);
@@ -208,7 +269,9 @@ public final class LiveMetaQueryHost {
             host.configureMetaCatalogConfigProvider(storage.catalog().orElse(CATALOG),
                     storage.catalog().map(route -> ObjectStoreProviders.openExplicit(route.profile()))
                             .orElseGet(storage.unusedProvider()));
-            host.configureMetaSourceFrameProvider(FRAMES, storage.unusedProvider().get());
+            host.configureMetaSourceFrameProvider(storage.frames().orElse(FRAMES),
+                    storage.frames().map(route -> ObjectStoreProviders.openExplicit(route.profile()))
+                            .orElseGet(storage.unusedProvider()));
             ProcessIncarnationStore.Identity process;
             T result;
             var starter = ManagedExecutorFactory.newSingleThreadExecutor("rust-meta-query-host");
@@ -346,6 +409,155 @@ public final class LiveMetaQueryHost {
         assertEquals(versions, storage.versions());
         System.out.println("PASS Worker-dispatched SELECT 1 + 2 returned exactly 3 over the registered Native Flight "
                 + "endpoint, FINISHED/drained, original receipt replay kept all six versions");
+    }
+
+    private static void verifySemantic(SignedOidcIssuer issuer,
+            int port, JournalStorage storage, CoordinatorBootstrap host, Path directory) throws Exception {
+        var client = HttpClient.newHttpClient();
+        var member = issuer.token("pangrova", true, PRINCIPAL);
+        var outsider = issuer.token("pangrova", true, "lake-owne");
+        String root = "http://127.0.0.1:" + port + "/v1/query/";
+        var json = JsonMapperFactory.shared();
+        var definition = json.writeValueAsString(Map.of("logicalTables",
+                List.of(Map.of("name", "orders", "source", "lake.sales.orders"))));
+        var sessionRoot = URI.create("http://127.0.0.1:" + port + SESSIONS);
+        var opened = json.readValue(execute(client, bearer(post(sessionRoot, "semantic-session"), member), 200),
+                SqlSessionRevisionResponse.class);
+        var selectedSession = URI.create(sessionRoot + "/" + opened.sessionId());
+        var names = List.of("CREATE", "PUBLISH", "SHOW");
+        var statements = List.of(
+                "CREATE SEMANTIC VIEW lake.sales.revenue VERSION 7 AS '" + definition + "'",
+                "ALTER SEMANTIC VIEW lake.sales.revenue PUBLISH VERSION 7",
+                "SHOW SEMANTIC VIEWS FROM lake.sales");
+        for (int i = 0; i < names.size(); i++) {
+            var versions = storage.versions();
+            String sql = statements.get(i);
+            String name = names.get(i);
+            var request = HttpRequest.newBuilder(URI.create(root + "submit"))
+                    .header("Idempotency-Key", "semview-" + name.toLowerCase(java.util.Locale.ROOT))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(
+                            name.equals("SHOW") ? Map.of("query", sql)
+                                    : Map.of("query", sql, "sql_session",
+                                            Map.of("session_id", opened.sessionId(), "revision", opened.revision())))));
+            execute(client, request.copy(), 401);
+            execute(client, bearer(request.copy(), outsider), 403);
+            assertEquals(versions, storage.versions());
+            System.out.println("SEMANTIC " + name + " anonymous=401 outsider=403 journalDelta=0");
+            var original = bearer(request, member);
+            var accepted = json.readValue(execute(client, original, 200), SubmitQueryResponse.class);
+            var path = root + accepted.queryId() + "/state";
+            var ready = readState(client, path + "?afterVersion=0&waitMs=5000&until=RESULT_OR_TERMINAL", member);
+            System.out.println("SEMANTIC " + name + " member=200 query=" + ready.queryId() + " state="
+                    + ready.state() + " err=" + ready.error());
+            assertEquals(accepted.queryId(), ready.queryId());
+            verifyResult(name, ready);
+            await().pollInterval(Duration.ofMillis(500)).atMost(Duration.ofSeconds(20)).until(() -> Boolean.TRUE.equals(readState(client, path, member).drained()));
+            var terminal = readState(client, path, member);
+            assertEquals("FINISHED", terminal.state());
+            assertThat(terminal.error()).isNull();
+            var after = storage.versions();
+            assertThat(after).containsAll(versions).hasSize(versions.size() + 2);
+            assertEquals(accepted, json.readValue(execute(client, original, 200), SubmitQueryResponse.class));
+            assertEquals(after, storage.versions());
+            var state = host.getQueryManager().getStateMachine(accepted.queryId());
+            assertThat(state).isNotNull();
+            assertEquals(PRINCIPAL, state.getAuditPrincipal());
+            assertEquals(TENANT, state.getTenantId());
+            assertThat(state.isOwnedBy(PRINCIPAL)).isTrue();
+            assertThat(state.isOwnedBy("lake-owne")).isFalse();
+            var authority = new CoordinatorMetaCatalogAuthority(host.metaRuntime());
+            var acl = authority.read(state.getTenantId(), state.getAuditPrincipal());
+            var schema = acl.canAccessSchema("lake", "sales");
+            var show = acl.canShowTables("lake", "sales");
+            var metadata = acl.canSelectTable("lake", "sales", "orders");
+            acl.requireLive();
+            assertThat(schema && show && metadata).isTrue();
+            System.out.println("SEMANTIC " + name + " owner=original tenant=original schemaAccess=" + schema
+                    + " showTables=" + show + " tableMetadataSelect=" + metadata);
+            if (name.equals("CREATE")) Files.writeString(directory.resolve("semantic-create-query"), accepted.queryId());
+            Files.writeString(directory.resolve("semantic-query-id"), accepted.queryId());
+            Files.writeString(directory.resolve("semantic-sql"), sql);
+            Files.writeString(directory.resolve("semantic-key"), "semview-" + name.toLowerCase(java.util.Locale.ROOT));
+            Files.writeString(directory.resolve("semantic-acceptance"), json.writeValueAsString(accepted));
+            Files.writeString(directory.resolve("semantic-terminal"), json.writeValueAsString(
+                    QueryStatusResponse.recovered(terminal.queryId(), terminal.state(), terminal.error(),
+                            org.pangrova.common.enums.ResultDisposition.UNAVAILABLE, terminal.branchSelection())));
+            System.out.println("SEMANTIC " + name + " drained=" + terminal.drained() + " journalDelta=2 replay=same");
+        }
+        var same = statements.get(0).replace("VIEW lake", "VIEW IF NOT EXISTS lake");
+        var repeated = semanticDdl(client, root, member, opened, "semview-duplicate-key", same);
+        assertThat(repeated).isTrue();
+        var race = statements.get(1) + " EXPECTING EPOCH 1";
+        var first = java.util.concurrent.CompletableFuture.supplyAsync(() ->
+                semanticDdl(client, root, member, opened, "semview-cas-a", race));
+        var second = java.util.concurrent.CompletableFuture.supplyAsync(() ->
+                semanticDdl(client, root, member, opened, "semview-cas-b", race));
+        var results = List.of(first.get(15, java.util.concurrent.TimeUnit.SECONDS),
+                second.get(15, java.util.concurrent.TimeUnit.SECONDS));
+        assertThat(results).containsExactlyInAnyOrder(true, false);
+        System.out.println("SEMANTIC concurrent epoch-1 CAS one success, one METADATA_STALE_EPOCH, no replay");
+        execute(client, bearer(HttpRequest.newBuilder(selectedSession).DELETE(), member), 204);
+    }
+
+    private static boolean semanticDdl(HttpClient client, String root, String member,
+            SqlSessionRevisionResponse opened, String key, String statement) {
+        try {
+            var json = JsonMapperFactory.shared();
+            var request = bearer(HttpRequest.newBuilder(URI.create(root + "submit")), member)
+                    .header("Idempotency-Key", key).header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(Map.of("query", statement,
+                            "sql_session", Map.of("session_id", opened.sessionId(), "revision", opened.revision())))));
+            var accepted = json.readValue(execute(client, request, 200), SubmitQueryResponse.class);
+            var path = root + accepted.queryId() + "/state";
+            var ready = readState(client, path + "?afterVersion=0&waitMs=5000&until=RESULT_OR_TERMINAL", member);
+            System.out.println("SEMANTIC key=" + key + " query=" + accepted.queryId() + " state="
+                    + ready.state() + " error=" + ready.error());
+            boolean success = ready.error() == null;
+            if (!success) {
+                assertThat(key).startsWith("semview-cas-");
+                assertEquals("FAILED", ready.state());
+                assertEquals(org.pangrova.common.enums.PangrovaErrorCode.METADATA_STALE_EPOCH.getCode(),
+                        ready.error().errorCode());
+                assertThat(ready.resultEndpoint()).isNull();
+            } else {
+                verifyResult(statement.startsWith("CREATE") ? "CREATE" : "CAS", ready);
+            }
+            await().pollInterval(Duration.ofMillis(500)).atMost(Duration.ofSeconds(20)).until(() -> Boolean.TRUE.equals(readState(client, path, member).drained()));
+            assertEquals(success ? "FINISHED" : "FAILED", readState(client, path, member).state());
+            assertEquals(accepted, json.readValue(execute(client, request, 200), SubmitQueryResponse.class));
+            return success;
+        } catch (Exception failure) {
+            throw new java.util.concurrent.CompletionException(failure);
+        }
+    }
+
+    private static void verifyResult(String name, QueryStatusResponse ready) throws Exception {
+        assertThat(ready.error()).as("Semantic statement %s: %s", name, ready).isNull();
+        assertThat(ready.resultEndpoint()).isNotNull();
+        try (var fetcher = new FlightResultFetcher();
+            var cursor = fetcher.open(ready.resultEndpoint(), System.currentTimeMillis() + 10_000)) {
+            assertThat(cursor.next()).isTrue();
+            assertEquals("lake", cursor.value(0).toString());
+            assertEquals("sales", cursor.value(1).toString());
+            assertEquals("revenue", cursor.value(2).toString());
+            assertEquals(7L, ((Number)cursor.value(3)).longValue());
+            if (name.equals("CREATE")) {
+                assertEquals("VALIDATED", cursor.value(4).toString());
+            } else if (name.equals("CAS")) {
+                assertEquals(2L, ((Number)cursor.value(4)).longValue());
+            } else if (name.equals("PUBLISH")) {
+                assertEquals(1L, ((Number)cursor.value(4)).longValue());
+            } else {
+                assertThat(name).isIn("SHOW", "RESTART");
+                assertEquals(Boolean.TRUE, cursor.value(4));
+                assertEquals(7L, ((Number)cursor.value(5)).longValue());
+                assertEquals(name.equals("SHOW") ? 1L : 2L, ((Number)cursor.value(6)).longValue());
+                assertEquals("VALIDATED", cursor.value(7).toString());
+                assertEquals(PRINCIPAL, cursor.value(8).toString());
+            }
+            assertThat(cursor.next()).isFalse();
+        }
     }
 
     private static SubmitQueryResponse submitShow(HttpClient client, String base, String token) throws Exception {

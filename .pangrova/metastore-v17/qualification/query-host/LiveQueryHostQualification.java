@@ -25,27 +25,45 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
     public static void main(String[] args) throws Exception {
         boolean remote = args.length == 2 && args[1].equals("--native-worker");
         boolean alter = args.length == 2 && args[1].equals("--catalog-alter");
-        if (!remote && !alter && args.length != 1) throw new IllegalArgumentException("Unexpected qualification mode");
+        boolean semantic = args.length == 2 && args[1].equals("--semantic");
+        if (!remote && !alter && !semantic && args.length != 1) throw new IllegalArgumentException("Unexpected qualification mode");
         LiveMetaQueryHost.verifyDedicatedStoreSelection();
         ensureDockerAvailable();
         try (var bucket = VersionedTestBucket.start("query-journal");
-             var catalog = alter ? VersionedTestBucket.start("catalog-config") : null) {
+             var frames = semantic ? VersionedTestBucket.start("source-frame") : null;
+             var catalog = alter || semantic ? VersionedTestBucket.start("catalog-config") : null) {
             var location = bucket.location();
             var storage = new JournalStorage(location, bucket::versions, bucket::readExact);
             var routes = new Routes(location, bucket::newProvider, VersionedTestBucket::unusedProvider,
+                    Optional.ofNullable(frames).map(VersionedTestBucket::location),
                     Optional.ofNullable(catalog).map(VersionedTestBucket::location));
             Optional<LiveQueryHostScenario.CatalogSeed> seed =
-                    Optional.ofNullable(catalog).map(LiveCatalogSeed::new);
+                    Optional.ofNullable(catalog).map(seedBucket -> new LiveCatalogSeed(seedBucket, alter));
             var worker = new LiveWorkerMembership();
             var process = remote ? new LiveWorkerProcess() : null;
             var scenario = new LiveQueryHostScenario<Journals>(
-                    LiveMetaQueryHost.FRAMES.revisionScopeSha256(),
+                    routes.frames().orElse(LiveMetaQueryHost.FRAMES).revisionScopeSha256(),
                     routes.catalog().orElse(LiveMetaQueryHost.CATALOG).revisionScopeSha256(),
-                    location.revisionScopeSha256(), location.baseKey(), seed,
+                    location.revisionScopeSha256(), location.baseKey(), semantic, seed,
                     remote ? process::start : fixture -> worker.register(fixture.directory(), fixture.root(), fixture.registry(), fixture.worker(),
                             fixture.leafSha256(), fixture.fixtureInventory(), fixture.enroll()),
                     deployment -> start(deployment, routes, storage, bucket, worker, process));
             RustMetaServerWorkerRegistryWatchInteropTest.qualify(Path.of(args[0]), Optional.of(scenario));
+            if (semantic) {
+                var definitions = frames.versions();
+                assertEquals(1, definitions.size());
+                var actual = definitions.get(0);
+                var body = new String(frames.readExact(actual, java.time.Duration.ofSeconds(5)),
+                        java.nio.charset.StandardCharsets.UTF_8);
+                assertEquals("""
+                        {"logicalTables":[{"name":"orders","source":"lake.sales.orders"}]}""", body);
+                assertEquals(frames.location().baseKey() + "/semantic/definitions/"
+                        + org.pangrova.common.crypto.Sha256Digests.sha256Hex("tenant-a") + "/"
+                        + org.pangrova.common.crypto.Sha256Digests.sha256Hex(
+                                java.nio.file.Files.readString(Path.of(args[0]).resolve("semantic-create-query"))) + "/"
+                        + org.pangrova.common.crypto.Sha256Digests.sha256Hex(body) + ".json", actual.objectKey());
+                System.out.println("SEMANTIC exactly one retained original MinIO definition and exact canonical content");
+            }
         }
         System.out.println("PASS original session, owner, journal and MinIO bytes verified before isolated version loss");
         System.out.println("PASS independent Coordinator returned only the authenticated terminal history");
@@ -64,7 +82,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             published.requireClosed(observation.issuer(), observation.source());
             var show = published.journal().verify(observation.source(), observation.execution(),
                     observation.enrollment(), observation.issuer(), observation.provider(), storage);
-            assertEquals(routes.catalog().isPresent(), published.alteration().isPresent());
+            assertEquals(routes.catalog().isPresent() && routes.frames().isEmpty(), published.alteration().isPresent());
             if (published.alteration().isEmpty()) return new Journals(show, Optional.empty());
             var alteration = published.alteration().orElseThrow().verify(observation.source(), observation.execution(),
                     observation.enrollment(), observation.issuer(), observation.provider(), storage);
@@ -76,14 +94,21 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             var missing = terminal.reference().revision();
             var all = published.journal().versions();
             var remaining = all.stream().filter(version -> !version.equals(missing)).toList();
-            assertEquals(process == null && routes.catalog().isEmpty() ? 4 : 6, all.size());
+            boolean semantic = routes.frames().isPresent();
+            int expected = process != null || routes.catalog().isPresent() ? 6 : 4;
+            assertEquals(semantic ? 16 : expected, all.size());
             assertEquals(all.size() - 1, remaining.size());
             LiveHistoryProcess.verify(configuration(reader, routes), published, () -> {
                 assertEquals(all, bucket.versions());
                 bucket.removeExact(missing);
                 assertEquals(remaining, bucket.versions());
             });
-            assertEquals(remaining, bucket.versions());
+            if (semantic) {
+                org.assertj.core.api.Assertions.assertThat(bucket.versions())
+                        .containsAll(remaining).hasSize(remaining.size() + 2);
+            } else {
+                assertEquals(remaining, bucket.versions());
+            }
         });
     }
 

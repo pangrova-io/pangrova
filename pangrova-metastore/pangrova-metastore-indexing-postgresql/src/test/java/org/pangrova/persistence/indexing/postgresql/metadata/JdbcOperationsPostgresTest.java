@@ -165,8 +165,6 @@ class JdbcOperationsPostgresTest {
                 new Column("generated_value_artifacts", "created_at"),
                 new Column("generated_value_artifacts", "updated_at"),
                 new Column("generated_value_generation_manifests", "published_at"),
-                new Column("semantic_view_versions", "created_at"),
-                new Column("semantic_view_active_versions", "published_at"),
                 new Column("evaluation_dataset_versions", "created_at"),
                 new Column("evaluation_runs", "started_at"),
                 new Column("evaluation_runs", "completed_at"),

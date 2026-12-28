@@ -89,3 +89,9 @@ orderly process exit and observes Meta unregistration, Native shutdown
 and Worker shutdown completion in that order. Reacquiring the local
 admission lock alone cannot establish a successful drain. Run the membership
 scenario separately to exercise denial of an unselected task.
+
+Run the same command with `--semantic` to start a dedicated definition provider and a versioned
+FRAMES bucket. This mode checks authenticated CREATE, PUBLISH and SHOW, same-key replay,
+two publishers racing on one epoch, independent restart, and the exact retained definition.
+The catalog seed remains at revision one. The `--catalog-alter` and `--native-worker` modes
+exercise their own deployments independently.

@@ -997,7 +997,6 @@ artifacts:
       pangrova-metastore-security-api: compile
       pangrova-metastore-security-memory: test
       pangrova-metastore-security-postgresql: test
-      pangrova-metastore-semantic-postgresql: test
       pangrova-metastore-streaming-postgresql: test
       pangrova-metastore-table-api: compile
       pangrova-metastore-table-memory: test
@@ -1139,7 +1138,6 @@ artifacts:
         - pangrova-metastore-security-api
         - pangrova-metastore-security-memory
         - pangrova-metastore-security-postgresql
-        - pangrova-metastore-semantic-postgresql
         - pangrova-metastore-streaming-postgresql
         - pangrova-metastore-table-api
         - pangrova-metastore-table-memory
@@ -3173,29 +3171,6 @@ artifacts:
       - org.pangrova.persistence.security.postgresql.transaction
     providers:
       {}
-  pangrova-metastore-semantic-postgresql:
-    path: pangrova-metastore/pangrova-metastore-semantic-postgresql
-    mainPackages:
-      - org.pangrova.persistence.semantic.postgresql
-    pomDependencies:
-      pangrova-common: compile
-      pangrova-metastore-jdbc-support: compile
-      pangrova-metastore-migrations: test
-      pangrova-semantic: compile
-      pangrova-testing-kit: test
-    imports:
-      main:
-        - pangrova-common
-        - pangrova-metastore-jdbc-support
-        - pangrova-semantic
-      test:
-        - pangrova-common
-        - pangrova-semantic
-        - pangrova-testing-kit
-    exportedPackages:
-      - org.pangrova.persistence.semantic.postgresql
-    providers:
-      {}
   pangrova-metastore-streaming-memory:
     path: pangrova-metastore/pangrova-metastore-streaming-memory
     mainPackages:
@@ -4299,7 +4274,6 @@ artifacts:
         - pangrova-common
     exportedPackages:
       - org.pangrova.semantic.api.enums
-      - org.pangrova.semantic.api.exception
       - org.pangrova.semantic.api.identity
       - org.pangrova.semantic.api.publication
       - org.pangrova.semantic.api.version
@@ -4429,7 +4403,6 @@ artifacts:
       pangrova-metastore-security-api: compile
       pangrova-metastore-security-memory: compile
       pangrova-metastore-security-postgresql: compile
-      pangrova-metastore-semantic-postgresql: compile
       pangrova-metastore-streaming-memory: compile
       pangrova-metastore-streaming-postgresql: compile
       pangrova-metastore-table-api: compile

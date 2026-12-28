@@ -269,7 +269,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     + "},"
                     + "\"max_actors\":32,\"max_directory_bytes\":8388608,\"max_scopes\":8,"
                     + "\"max_receipt_count\":64,\"max_receipt_bytes\":262144,"
-                    + "\"max_group_records\":2048,\"max_group_bytes\":67108864,"
+                    + "\"max_group_records\":4096,\"max_group_bytes\":67108864,"
                     + "\"unreleased_max_log_entries\":512,\"unreleased_max_log_bytes\":536870912,"
                     + "\"clock_epoch_second\":" + nowSec + ","
                     + "\"not_before_epoch_second\":" + (nowSec - 5) + ","
@@ -397,7 +397,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     .orElseGet(() -> fill(12));
             var summary = SourceBootstrapCodec.rosterSummary(sourceRows);
             var sourcePolicy = new SourceBootstrapCodec.SourcePolicy(64, 1_048_576, 128, 64, 262_144,
-                    new SourceBootstrapCodec.FramePolicy(1, frameScope, "private/source-frame", 15),
+                    new SourceBootstrapCodec.FramePolicy(1, frameScope, "private/source-frame",
+                            host.filter(LiveQueryHostScenario::semantic).isPresent() ? 31 : 15),
                     new SourceBootstrapCodec.CatalogConfigPolicy(1, configScope, "private/catalog-config"),
                     Sha256Digests.sha256().digest(sourcePub), Sha256Digests.sha256().digest(sourcePub),
                     Sha256Digests.sha256().digest(sourcePub), Sha256Digests.sha256().digest(catalogPub),
@@ -542,7 +543,9 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 var provider = executionPolicy.getJournalProvider().toBuilder()
                         .setProviderScopeSha256(ByteString.copyFrom(HexFormat.of().parseHex(policy.journalScope())))
                         .setExactKeyPrefix(policy.journalPrefix());
-                executionPolicy = executionPolicy.toBuilder().setJournalProvider(provider).build();
+                executionPolicy = executionPolicy.toBuilder().setMaxAnchors(16)
+                        .setMaxJournalRecords(64).setMaxJournalBytes(2 * 1024 * 1024)
+                        .setJournalProvider(provider).build();
             }
             var executionSpec = scopeSpec(executionPolicy, fill(24), "archive/execution");
             var execution = provisionScope(rootAdmin, "provision-execution", executionSpec).provisionedRoute();
@@ -618,6 +621,14 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                             client(clients, authority, config, userPort, userLeafHex));
                     catalogProvider = Optional.of(config);
                 }
+                Optional<TestTlsAuthority.Identity> definition = Optional.empty();
+                if (host.orElseThrow().semantic()) {
+                    var semantic = authority.issueForMappedEndpoint("semantic-definition", "localhost", loopback);
+                    var semanticLeaf = HexFormat.of().parseHex(leafSha256Hex(semantic.certificateChain()));
+                    enroll(rootAdmin, actor(semanticLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_SEMANTIC_DEFINITION_PROVIDER,
+                            "semantic", "inc-semantic", null, List.of(SOURCE_SCOPE)), "enroll-semantic", deadline(10));
+                    definition = Optional.of(semantic);
+                }
                 var workerTls = new MetaClientConfig("localhost", userPort, "localhost",
                         CLUSTER, GROUP, authority.root(),
                         alphaId.certificateChain(), alphaId.privateKey(), userLeafHex);
@@ -635,7 +646,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                             CLUSTER, GROUP, authority.root(),
                             hostId.certificateChain(), hostId.privateKey(), userLeafHex);
                     var deployment = new LiveQueryHostScenario.Deployment(work, rootRoute, coordinator, issuerId, journalId,
-                            catalogProvider, identity -> enroll(enrolled, actor(hostLeaf,
+                            catalogProvider, definition, identity -> enroll(enrolled, actor(hostLeaf,
                                     RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
                                     identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
                                     "enroll-dedicated-host", deadline(10)));
@@ -666,7 +677,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     var admin = client(clients, authority, adminId, userPort, userLeafHex)
                             .rootRecoveryAuthority(rootRoute, adminRev);
                     live.history().verify(new LiveQueryHostScenario.Deployment(work, rootRoute, reader, issuerId, journalId,
-                            Optional.empty(), identity -> enroll(admin, actor(readerLeaf,
+                            Optional.empty(), Optional.empty(), identity -> enroll(admin, actor(readerLeaf,
                                     RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
                                     identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
                                     "enroll-history-reader", deadline(10))), original.journal());
@@ -1694,7 +1705,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             String archivePrefix) {
         var scope = ProvisionRootScope.newBuilder()
                 .setReceipt(RootScopeReceiptPolicy.newBuilder().setMaxRosterAnchors(8).setMaxReceiptPayload(32768)
-                        .setMaxCount(64).setMaxBytes(4 * 1024 * 1024))
+                        .setMaxCount(policy instanceof RootExecutionOwnerScopePolicy ? 384 : 128)
+                        .setMaxBytes(4 * 1024 * 1024))
                 .setArchive(RootScopeArchivePolicy.newBuilder().setProvider(RootScopeArchivePolicy.Provider.S3)
                         .setProviderScopeSha256(ByteString.copyFrom(archiveScope))
                         .setExactKeyPrefix(archivePrefix).setMinHotReplayMillis(1000)
@@ -1839,11 +1851,11 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 + "\"membership\":{\"max_configs\":4,\"max_voters_per_config\":16,\"max_nodes\":32,"
                 + "\"max_endpoint_bytes\":256,\"max_payload_bytes\":4096},"
                 + "\"apply\":{\"max_anchors\":16,\"max_receipt_bytes\":262144,\"scan_records\":512,\"scan_bytes\":8388608},"
-                + "\"snapshot\":{\"max_manifest_bytes\":131072,\"max_records\":2048,\"max_stream_bytes\":67108864,"
+                + "\"snapshot\":{\"max_manifest_bytes\":131072,\"max_records\":4096,\"max_stream_bytes\":67108864,"
                 + "\"max_key_bytes\":16384,\"max_value_bytes\":" + valueCap + "},"
                 + "\"artifact\":{\"stage_records\":64,\"stage_bytes\":16777216,\"artifact_files\":64,"
-                + "\"artifact_bytes\":268435456,\"max_inactive_records\":2048,\"max_inactive_bytes\":134217728,"
-                + "\"gc_records\":64,\"gc_bytes\":16777216,\"uniqueness_records\":2048,\"uniqueness_bytes\":134217728}},"
+                + "\"artifact_bytes\":268435456,\"max_inactive_records\":4096,\"max_inactive_bytes\":134217728,"
+                + "\"gc_records\":64,\"gc_bytes\":16777216,\"uniqueness_records\":4096,\"uniqueness_bytes\":134217728}},"
                 + "\"raft\":{\"election_min_ms\":150,\"election_max_ms\":300,\"heartbeat_ms\":5,"
                 + "\"heartbeat_min_ms\":1,\"install_snapshot_timeout_ms\":10000,\"max_payload_entries\":1,"
                 + "\"max_append_entries\":1,\"replication_lag_threshold\":64,\"snapshot_logs_since_last\":64,"

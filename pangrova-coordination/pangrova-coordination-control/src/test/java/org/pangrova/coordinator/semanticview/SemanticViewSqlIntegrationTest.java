@@ -32,12 +32,14 @@ import org.pangrova.coordinator.query.execution.dispatch.task.semanticview.Creat
 import org.pangrova.coordinator.query.execution.dispatch.task.semanticview.PublishSemanticViewTask;
 import org.pangrova.coordinator.query.execution.dispatch.task.semanticview.ShowSemanticViewsTask;
 import org.pangrova.query.statement.StatementClassifier;
-import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.semantic.api.identity.SemanticViewId;
 import org.pangrova.semantic.version.SemanticViewService;
 import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.semantic.api.version.SemanticViewOperations;
-import org.pangrova.persistence.semantic.postgresql.JdbcSemanticViewStore;
+import org.pangrova.semantic.api.publication.SemanticViewPublication;
+import org.pangrova.semantic.api.version.SemanticViewStore;
+import org.pangrova.semantic.api.version.SemanticViewVersion;
+import org.pangrova.semantic.api.version.SemanticViewVersionStatus;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.Statement;
 import org.pangrova.parser.api.ast.statement.CreateSemanticViewStatement;
@@ -55,13 +57,15 @@ import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.api.identity.UserIdentity;
 
-import javax.sql.DataSource;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
@@ -78,14 +82,11 @@ class SemanticViewSqlIntegrationTest {
     private static final UserIdentity USER = new UserIdentity(
             "semantic-owner", Set.of("semantic-admin"), Map.of(), Instant.EPOCH);
 
-    private DataSource dataSource;
-    private JdbcSemanticViewStore store;
+    private final DispatchStore store = new DispatchStore();
     private QuerySession session;
 
     @BeforeEach
-    void setUp() throws Exception {
-        dataSource = SharedPostgresContainer.migratedDataSource("semantic_sql");
-        store = new JdbcSemanticViewStore(dataSource);
+    void setUp() {
         session = new QuerySession(
                 "semantic-query", Map.of("catalog", "lake", "schema", "sales"),
                 USER, TENANT, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
@@ -112,8 +113,8 @@ class SemanticViewSqlIntegrationTest {
         dispatch(dispatcher, "SHOW SEMANTIC VIEWS FROM lake.sales",
                 "q-show", session);
 
-        assertThat(store.listVersions(VIEW)).hasSize(2);
-        assertThat(store.findPublication(VIEW).orElseThrow())
+        assertThat(store.versions.getOrDefault(VIEW, new TreeMap<>())).hasSize(2);
+        assertThat(store.publications.get(VIEW))
                 .satisfies(publication -> {
                     assertThat(publication.activeVersion()).isEqualTo(2);
                     assertThat(publication.publicationEpoch()).isEqualTo(2);
@@ -186,8 +187,7 @@ class SemanticViewSqlIntegrationTest {
                 .satisfies(failure -> assertThat(((PangrovaException) failure).getErrorCode())
                         .isEqualTo(PangrovaErrorCode.METADATA_STALE_EPOCH));
 
-        // Reopen the same database with a fresh store, service and dispatcher after 1 -> 2 -> 1.
-        store = new JdbcSemanticViewStore(dataSource);
+        // Rebuild the statement service and dispatcher. Real restart coverage runs on the dedicated QUERY host.
         var completed = new AtomicReference<StatementResult>();
         var reopened = dispatcher(fullAccess(), completed);
         dispatch(reopened, "SHOW SEMANTIC VIEWS", "q-reopened", session);
@@ -217,7 +217,7 @@ class SemanticViewSqlIntegrationTest {
 
         assertThatThrownBy(() -> dispatch(deniedDispatcher, createSql(1, false, "gross_revenue"), "q-denied", session))
                 .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
-        assertThat(store.listVersions(VIEW)).isEmpty();
+        assertThat(store.versions.getOrDefault(VIEW, new TreeMap<>())).isEmpty();
 
         var statement = new CreateSemanticViewStatement(
                 Identifier.of("revenue"), 1, false, definition("gross_revenue"));
@@ -254,7 +254,7 @@ class SemanticViewSqlIntegrationTest {
         assertThatThrownBy(() -> dispatch(authorized,
                 "ALTER SEMANTIC VIEW revenue PUBLISH VERSION 2 EXPECTING EPOCH 1", "q-denied", session))
                 .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
-        var unchanged = store.findPublication(VIEW).orElseThrow();
+        var unchanged = store.publications.get(VIEW);
         assertThat(unchanged.activeVersion()).isEqualTo(1);
         assertThat(unchanged.publicationEpoch()).isEqualTo(1);
     }
@@ -315,7 +315,7 @@ class SemanticViewSqlIntegrationTest {
                     .isInstanceOfSatisfying(PangrovaException.class, failure ->
                             assertThat(failure.getErrorCode()).isEqualTo(PangrovaErrorCode.ACCESS_DENIED));
         }
-        assertThat(store.listVersions(VIEW)).isEmpty();
+        assertThat(store.versions.getOrDefault(VIEW, new TreeMap<>())).isEmpty();
     }
 
     @Test
@@ -383,5 +383,52 @@ class SemanticViewSqlIntegrationTest {
         return "{\"logicalTables\":[{\"name\":\"orders\","
                 + "\"source\":\"lake.sales.orders\"}],\"measures\":[{"
                 + "\"name\":\"" + measure + "\",\"expression\":\"SUM(amount)\"}]}";
+    }
+
+    /** Records the dispatcher SPI calls. Durable CAS and restart checks use the real Rust service. */
+    private static final class DispatchStore implements SemanticViewStore {
+        private final Map<SemanticViewId, TreeMap<Long, SemanticViewVersion>> versions = new HashMap<>();
+        private final Map<SemanticViewId, SemanticViewPublication> publications = new HashMap<>();
+
+        @Override
+        public SemanticViewVersion createVersion(SemanticViewVersion version, boolean ifNotExists) {
+            var previous = versions.computeIfAbsent(version.id(), ignored -> new TreeMap<>())
+                    .putIfAbsent(version.version(), version);
+            assertThat(previous).as("Duplicate CREATE must be resolved by the statement service").isNull();
+            return version;
+        }
+
+        @Override
+        public Optional<SemanticViewVersion> findVersion(SemanticViewId id, long version, Purpose purpose) {
+            return Optional.ofNullable(versions.getOrDefault(id, new TreeMap<>()).get(version));
+        }
+
+        @Override
+        public List<SemanticViewVersionStatus> listVersionStatuses(
+                String tenantId, String catalogName, String schemaName, int limit) {
+            var id = new SemanticViewId(tenantId, catalogName, schemaName, VIEW.viewName());
+            var pointer = publications.get(id);
+            return versions.getOrDefault(id, new TreeMap<>()).descendingMap().values().stream()
+                    .limit(limit)
+                    .map(version -> new SemanticViewVersionStatus(id, version.version(), version.ownerPrincipal(),
+                            version.validationState(), version.createdAt(),
+                            pointer == null ? OptionalLong.empty() : OptionalLong.of(pointer.activeVersion()),
+                            pointer == null ? 0 : pointer.publicationEpoch()))
+                    .toList();
+        }
+
+        @Override
+        public Optional<SemanticViewPublication> publishVersion(
+                SemanticViewVersion target, OptionalLong expectedEpoch, String principal, Instant at) {
+            var previous = Optional.ofNullable(publications.get(target.id()));
+            var observed = previous.stream().mapToLong(SemanticViewPublication::publicationEpoch).findFirst();
+            if (!observed.equals(expectedEpoch)) {
+                return Optional.empty();
+            }
+            var published = new SemanticViewPublication(
+                    target.id(), target.version(), observed.orElse(0) + 1, principal, at);
+            publications.put(target.id(), published);
+            return Optional.of(published);
+        }
     }
 }

@@ -20,7 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Inputs to a host qualification on the same authenticated Rust cluster as the registry test. */
 record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String journalScope,
-        String journalPrefix, Optional<CatalogSeed> seed, WorkerStart worker, Start<T> host) {
+        String journalPrefix, boolean semantic, Optional<CatalogSeed> seed, WorkerStart worker, Start<T> host) {
 
     interface CatalogSeed {
         void create(CoordinatorMembershipSession session, MetaRoute source, MetaRoute execution,
@@ -42,6 +42,7 @@ record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String j
     record Deployment(Path directory, MetaRoute root, MetaClientConfig coordinator,
             TestTlsAuthority.Identity issuer, TestTlsAuthority.Identity provider,
             Optional<TestTlsAuthority.Identity> catalogProvider,
+            Optional<TestTlsAuthority.Identity> semanticProvider,
             Consumer<CoordinatorProcessIdentity> enroll) {
         private MetaClient connect(TestTlsAuthority.Identity account) {
             return new MetaClient(new MetaClientConfig(coordinator.hostname(), coordinator.port(),

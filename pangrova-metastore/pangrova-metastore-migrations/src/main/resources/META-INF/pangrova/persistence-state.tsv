@@ -214,8 +214,6 @@ public	scalar_index_object_revisions	table	indexing	object-manifest
 public	schema_metadata	table	catalog	rebuildable
 public	security_grants	table	security	control
 public	security_privilege_mutations	table	security	control
-public	semantic_view_active_versions	table	semantic	logical-catalog
-public	semantic_view_versions	table	semantic	logical-catalog
 public	source_table_names	table	catalog	control
 public	sql_session_revisions	table	query-execution	control
 public	sql_session_tenant_admission	table	query-execution	control

@@ -35,13 +35,13 @@ public final class LiveHistoryProcess {
     private LiveHistoryProcess() {}
 
     private record Input(Path directory, MetaDeploymentSettings deployment, MetaSqlSessionSettings sessions,
-            ObjectLocation journal, ObjectLocation catalog, String peerKey, String queryId, QueryOwnerEndpoint owner,
+            ObjectLocation journal, ObjectLocation catalog, ObjectLocation frames, String peerKey, String queryId, QueryOwnerEndpoint owner,
             LiveMetaQueryHost.Assignment assignment) {}
 
     static void verify(LiveMetaQueryHost.Configuration reader, LiveMetaQueryHost.Published original,
             Runnable removeVersion) throws Exception {
         var request = new Input(reader.directory(), reader.identity().deployment(), reader.sessions(),
-                reader.routes().location(), reader.routes().catalog().orElse(null),
+                reader.routes().location(), reader.routes().catalog().orElse(null), reader.routes().frames().orElse(null),
                 original.receipts().peerKey(), original.journal().grant().executionId(),
                 original.journal().originalEndpoint(), original.assignment());
         Path ledger = request.directory().resolve(LiveMetaQueryHost.READER);
@@ -96,7 +96,8 @@ public final class LiveHistoryProcess {
             var selected = input.deployment().coordinatorIdentity(input.directory());
             var routes = new LiveMetaQueryHost.Routes(input.journal(),
                     () -> ObjectStoreProviders.openExplicit(input.journal().profile()),
-                    VersionedTestBucket::unusedProvider, java.util.Optional.ofNullable(input.catalog()));
+                    VersionedTestBucket::unusedProvider, java.util.Optional.ofNullable(input.frames()),
+                    java.util.Optional.ofNullable(input.catalog()));
             var setup = new LiveMetaQueryHost.Configuration(input.directory(), selected, input.sessions(), routes,
                     identity -> requireEnrollment(pipe, input.directory(), identity));
             LiveMetaQueryHost.verifyHistory(setup, new LiveReceiptRecovery(input.peerKey()),

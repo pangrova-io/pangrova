@@ -37,7 +37,6 @@
         <module>pangrova-metastore-generation-api</module>
         <module>pangrova-metastore-generation-postgresql</module>
         <module>pangrova-metastore-governance-postgresql</module>
-        <module>pangrova-metastore-semantic-postgresql</module>
         <module>pangrova-metastore-streaming-postgresql</module>
         <module>pangrova-metastore-streaming-memory</module>
         <module>pangrova-metastore-materialization-postgresql</module>

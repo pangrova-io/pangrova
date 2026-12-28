@@ -33,7 +33,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Publish a first revision with the real SDK before a separately enrolled SQL process alters it. */
-record LiveCatalogSeed(VersionedTestBucket bucket) implements LiveQueryHostScenario.CatalogSeed {
+record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter) implements LiveQueryHostScenario.CatalogSeed {
     private static final String QUERY = "catalog-create";
     private static final Duration LIMIT = Duration.ofSeconds(10);
     private static final HexFormat HEX = HexFormat.of();
@@ -125,7 +125,8 @@ record LiveCatalogSeed(VersionedTestBucket bucket) implements LiveQueryHostScena
                 new CoordinatorCatalogBaselineClient.Limits(128, 65_536, 128, 262_144), end);
         assertEquals(1, baseline.records().size());
         var current = CatalogCellVerifier.verify(baseline.records().get(0));
-        var expected = descriptor(2);
+        int lastRevision = alter ? 2 : 1;
+        var expected = descriptor(lastRevision);
         assertEquals(expected.name(), current.name());
         assertEquals(expected.incarnationId(), current.incarnation());
         assertEquals(expected.revision(), current.descriptorRevision());
@@ -134,14 +135,14 @@ record LiveCatalogSeed(VersionedTestBucket bucket) implements LiveQueryHostScena
         var policy = reader.readCatalogConfigPolicy(baseline);
         reader.confirmCatalogConfigPolicy(baseline, policy);
         var versions = bucket.versions();
-        assertEquals(2, versions.size());
-        for (long revision : List.of(1L, 2L)) {
+        assertEquals(lastRevision, versions.size());
+        for (long revision = 1; revision <= lastRevision; revision++) {
             var descriptor = descriptor(revision);
             var bytes = CatalogInstallationFixtures.encode(descriptor);
             String key = bucket.location().baseKey() + "/" + path(descriptor, bytes);
             var exact = versions.stream().filter(version -> key.equals(version.objectKey())).findFirst().orElseThrow();
             assertArrayEquals(bytes, bucket.readExact(exact, LIMIT));
-            if (revision == 2) {
+            if (revision == lastRevision) {
                 assertEquals(exact, current.config().revision());
                 assertEquals(Sha256Digests.sha256Hex(bytes), current.config().contentSha256());
             }
@@ -149,14 +150,14 @@ record LiveCatalogSeed(VersionedTestBucket bucket) implements LiveQueryHostScena
         reader.markReady(baseline, end);
         reader.beginDrain(end);
         assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, reader.retire(end).getLifecycle());
-        System.out.println("PASS independent restart observed revision 2 and both exact MinIO versions");
+        System.out.println("PASS independent restart observed revision " + lastRevision + " and every exact MinIO version");
     }
 
     static MetaDeploymentSettings.CoordinatorIdentity selectWriter(LiveQueryHostScenario.Deployment deployment) {
         var tls = deployment.coordinator();
         var root = deployment.root();
         var provider = deployment.catalogProvider().orElseThrow();
-        var configuration = PangrovaConfiguration.fromYaml(Map.ofEntries(
+        var settings = new java.util.HashMap<>(Map.ofEntries(
                 Map.entry("meta.client.host", tls.hostname()),
                 Map.entry("meta.client.tls-server-name", tls.tlsServerName()),
                 Map.entry("meta.client.port", Integer.toString(tls.port())),
@@ -181,6 +182,11 @@ record LiveCatalogSeed(VersionedTestBucket bucket) implements LiveQueryHostScena
                 Map.entry("meta.client.catalog-config-provider.certificate-chain",
                         provider.certificateChain().toString()),
                 Map.entry("meta.client.catalog-config-provider.private-key", provider.privateKey().toString())));
-        return MetaDeploymentSettings.selectCoordinator(configuration).orElseThrow();
+        deployment.semanticProvider().ifPresent(definition -> {
+            settings.put("meta.client.semantic-definition-provider.certificate-chain",
+                    definition.certificateChain().toString());
+            settings.put("meta.client.semantic-definition-provider.private-key", definition.privateKey().toString());
+        });
+        return MetaDeploymentSettings.selectCoordinator(PangrovaConfiguration.fromYaml(settings)).orElseThrow();
     }
 }

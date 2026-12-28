@@ -10,7 +10,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 [[ "$META_SERVER_BIN" = /* && -x "$META_SERVER_BIN" && -s "$META_TEST_CLASSPATH_FILE" ]]
 cp="$("${PYTHON:-python3}" -B "$here/query_classpath.py" "$META_TEST_CLASSPATH_FILE")"
 if [[ "$#" -gt 0 ]]; then
-    [[ "$#" == 1 && ("$1" == "--native-worker" || "$1" == "--catalog-alter") ]]
+    [[ "$#" == 1 && ("$1" == "--native-worker" || "$1" == "--catalog-alter" || "$1" == "--semantic") ]]
 fi
 if [[ "${1:-}" == "--native-worker" ]]; then
     : "${META_WORKER_CLASSPATH_FILE:?independent Worker runtime classpath required}"

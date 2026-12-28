@@ -228,10 +228,6 @@
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-metastore-semantic-postgresql</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>org.pangrova</groupId>
             <artifactId>pangrova-ai-control</artifactId>
         </dependency>
         <dependency>

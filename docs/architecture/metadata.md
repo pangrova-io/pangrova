@@ -1363,6 +1363,12 @@ pass its domain's cross-record checks before it can serve reads.
 
 ### Semantic View version records
 
+The Meta source group is the sole authority for Semantic View definitions,
+versions and publication. The Coordinator has no Semantic PostgreSQL store
+or database fallback. Use a dedicated Meta QUERY host for these statements.
+A PostgreSQL data source for other domains cannot enable Semantic Views.
+The shared evaluation datasets and runs retain their own persistence path.
+
 The source group stores the definition's exact object version, SHA-256,
 owner, validation state and ordered source table identities. The canonical
 JSON is bounded at 1 MiB and stays outside the state machine. The encoded

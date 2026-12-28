@@ -667,11 +667,6 @@
                 <artifactId>pangrova-semantic</artifactId>
                 <version>${project.version}</version>
             </dependency>
-            <dependency>
-                <groupId>org.pangrova</groupId>
-                <artifactId>pangrova-metastore-semantic-postgresql</artifactId>
-                <version>${project.version}</version>
-            </dependency>
 
             <dependency>
                 <groupId>org.pangrova</groupId>
