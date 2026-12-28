@@ -12,7 +12,7 @@ import org.pangrova.config.constants.MetaDeploymentOptions;
 import org.pangrova.config.constants.WorkerOptions;
 import org.pangrova.server.bootstrap.MetaEnrollmentReadiness;
 import org.pangrova.server.bootstrap.ServerConfigurationLoader;
-import org.pangrova.server.bootstrap.ServerProcessShutdown;
+import org.pangrova.common.lifecycle.ProcessShutdown;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.VerifiedRealtimeDeployment;
 import org.pangrova.server.bootstrap.VerifiedSdkWriteDeployment;
@@ -80,7 +80,7 @@ public final class PangrovaWorkerMain {
             org.pangrova.server.bootstrap.GeneratedInputWitnessVersionedDeployment.requireExclusivePrivateMode(
                     generatedInputWitness.isPresent(), generatedInputWitnessVersioned.isPresent());
             WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
-            var shutdown = new ServerProcessShutdown();
+            var shutdown = new ProcessShutdown();
             try {
                 Runtime.getRuntime().addShutdownHook(new Thread(shutdown, "worker-shutdown"));
                 var datasets = WorkerDatasetReleaseDeployment.loadForStartup(args,

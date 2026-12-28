@@ -211,6 +211,14 @@ Note: On the write path, the Worker-side Java write path flushes data files thro
 
 ### 2.4 Worker Startup Sequence
 
+The Worker and Standalone entry points install a shared process shutdown
+protocol before startup. Each process has one owner for startup and rollback.
+A JVM shutdown hook can interrupt that owner while startup is pending. Once
+startup publishes a running server, exactly one caller closes it. Standalone
+closes its Worker before its Coordinator. Other callers wait up to one minute
+for startup or cleanup. A timeout reports an incomplete shutdown and leaves
+the cleanup claim available if startup finishes late.
+
 Symmetric to the Coordinator startup sequence (§1.2 `PangrovaCoordinator.start()`), the Worker startup sequence defines the complete initialization flow from process launch to being ready to accept Tasks.
 
 ```java

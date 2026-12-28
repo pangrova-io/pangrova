@@ -62,6 +62,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     private static final ByteString EXECUTION_SCOPE =
             ByteString.copyFromUtf8("system/execution-owner/v1");
     static final int MAX_EXECUTION_ANCHORS = 4096;
+    private static final String READY_REQUIRED = "Coordinator Meta hard lease is not Ready";
     private static final int MAX_PORT = 65_535;
     private static final int WORKER_PAGE_MEMBERS = 128;
     private static final int WORKER_PAGE_BYTES = 1_048_576;
@@ -514,7 +515,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     /** Fails closed when a live Ready Meta hard lease is required. */
     public void requireLive() {
         if (!readyLeaseLive()) {
-            throw new IllegalStateException("Coordinator Meta hard lease is not Ready");
+            throw new IllegalStateException(READY_REQUIRED);
         }
     }
 
@@ -525,7 +526,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     void requireConfirmedReady(MetaCallDeadline workflow) {
         CoordinatorMembershipSession selected = session;
         if (selected == null || !started || stopping || closed || retired) {
-            throw new IllegalStateException("Coordinator Meta authority is not Ready");
+            throw new IllegalStateException(READY_REQUIRED);
         }
         selected.requireConfirmedReady(workflow);
         if (selected != session || stopping || closed || retired) {

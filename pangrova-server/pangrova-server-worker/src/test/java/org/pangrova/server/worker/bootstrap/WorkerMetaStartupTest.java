@@ -22,7 +22,7 @@ import org.pangrova.protocol.meta.v1.ResolveScopeRouteResponse;
 import org.pangrova.protocol.meta.v1.RootDirectoryReadServiceGrpc;
 import org.pangrova.security.audit.LoggingAuditEventWriter;
 import org.pangrova.server.bootstrap.MetaEnrollmentReadiness;
-import org.pangrova.server.bootstrap.ServerProcessShutdown;
+import org.pangrova.common.lifecycle.ProcessShutdown;
 import org.pangrova.server.worker.embedding.EmbeddedWorker;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
@@ -222,10 +222,10 @@ final class WorkerMetaStartupTest {
     }
 
     private static void verifyWaitingShutdown(PangrovaConfiguration configuration, Path admission) throws Exception {
-        var pending = new AtomicReference<ServerProcessShutdown>();
+        var pending = new AtomicReference<ProcessShutdown>();
         try (var ready = new EnrollmentWait()) {
             var result = ready.startup.submit(() -> {
-                var shutdown = new ServerProcessShutdown();
+                var shutdown = new ProcessShutdown();
                 pending.set(shutdown);
                 try {
                     var worker = EmbeddedWorker.start(configuration, 18080);

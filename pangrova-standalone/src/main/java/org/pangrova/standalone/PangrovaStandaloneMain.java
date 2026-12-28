@@ -2,7 +2,7 @@ package org.pangrova.standalone;
 
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.server.bootstrap.ServerConfigurationLoader;
-import org.pangrova.server.bootstrap.ServerProcessShutdown;
+import org.pangrova.common.lifecycle.ProcessShutdown;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.server.coordinator.embedding.EmbeddedCoordinator;
 import org.pangrova.server.worker.embedding.EmbeddedWorker;
@@ -38,7 +38,7 @@ public final class PangrovaStandaloneMain {
             EmbeddedCoordinator.validator().validate(config);
             EmbeddedWorker.validator().validate(config);
 
-            var shutdown = new ServerProcessShutdown();
+            var shutdown = new ProcessShutdown();
             EmbeddedCoordinator runningCoordinator = null;
             EmbeddedWorker worker;
             try {
