@@ -412,7 +412,7 @@ pub struct FrameProviderPolicy {
 impl FrameProviderPolicy {
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         if self.purpose_mask == 0
-            || self.purpose_mask & !15 != 0
+            || self.purpose_mask & !(15 | super::semantic::DEFINITION_PURPOSE) != 0
             || self.key_prefix.is_empty()
             || self.key_prefix.len() > 800
             || self

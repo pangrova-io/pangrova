@@ -518,6 +518,13 @@ pub fn qualify_source_transport(
             }
             SourceAuthorization { expires_at: None }
         }
+        SourceIntent::Semantic(i) => {
+            let Some(auth) = semantic::authorize(&mut selected, i, target, now, &policy, provider)?
+            else {
+                no!()
+            };
+            auth
+        }
         SourceIntent::ManagedIcebergCatalog(i) => {
             let Some(expires) = iceberg::authorize(&mut selected, i, target, now)? else {
                 no!()

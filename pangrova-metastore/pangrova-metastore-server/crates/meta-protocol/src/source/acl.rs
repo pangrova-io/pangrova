@@ -8,6 +8,9 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
+mod scopes;
+pub use scopes::ScopePrivileges;
+
 pub const FEATURE_SOURCE_PUBLICATION: u64 = 256;
 pub const MAX_ACL_CELL_BYTES: usize = 1024 * 1024;
 const MAX_ROLE_ROSTER: usize = 4096;
@@ -304,6 +307,9 @@ impl OriginalGrant {
     fn column_scoped(&self) -> bool {
         self.column.as_deref().is_some_and(|c| c != "*")
     }
+    fn namespace_grant(&self) -> bool {
+        !self.column_scoped() && matches!(self.object_type.as_str(), "CATALOG" | "SCHEMA" | "TABLE")
+    }
     fn covers_scope(
         &self,
         catalog: Option<&str>,
@@ -312,8 +318,7 @@ impl OriginalGrant {
     ) -> bool {
         // Original PrivilegeGrant.coversTable for known registered catalog,
         // schema or table object types; no storage profile, model, Volume or Stage coverage.
-        !self.column_scoped()
-            && matches!(self.object_type.as_str(), "CATALOG" | "SCHEMA" | "TABLE")
+        self.namespace_grant()
             && matches_scope(&self.catalog, catalog)
             && matches_scope(&self.schema, schema)
             && matches_scope(&self.table, table)
@@ -940,45 +945,11 @@ impl CurrentAcl<'_> {
         table: Option<&str>,
         privilege: &str,
     ) -> Result<(), CodecError> {
-        if !matches!(
-            privilege,
-            "SELECT"
-                | "INSERT"
-                | "ALTER"
-                | "DROP"
-                | "CREATE_TABLE"
-                | "CREATE_SCHEMA"
-                | "DROP_SCHEMA"
-                | "ALTER_SCHEMA"
-                | "RENAME_TABLE"
-                | "SHOW_SCHEMAS"
-                | "SHOW_TABLES"
-                | "SHOW_COLUMNS"
-        ) {
-            return Err(CodecError::Kind);
-        }
-        object_text(catalog)?;
-        if let Some(s) = schema {
-            object_text(s)?;
-        }
-        if let Some(t) = table {
-            object_text(t)?;
-        }
-        if table.is_some() && schema.is_none() {
-            return Err(CodecError::Inconsistent);
-        }
+        scopes::privilege_bit(privilege)?;
+        scopes::target(catalog, schema, table)?;
         self.require_active(principal, tenant)?;
-        if !self.tenant.allowed_catalogs.is_empty()
-            && !self.tenant.allowed_catalogs.contains(&catalog.to_owned())
-        {
+        if !scopes::allowed(self.tenant, catalog, schema) {
             return Err(CodecError::Inconsistent);
-        }
-        if let Some(schema) = schema {
-            if !self.tenant.allowed_schemas.is_empty()
-                && !self.tenant.allowed_schemas.contains(&schema.to_owned())
-            {
-                return Err(CodecError::Inconsistent);
-            }
         }
         if !self
             .role_grants

@@ -1647,6 +1647,7 @@ pub enum RootActorRole {
     Shuffle,
     CatalogConfigProvider,
     QueryJournalProvider,
+    SemanticDefinitionProvider,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RootActorEnrollment {
@@ -1732,8 +1733,10 @@ impl RootActorEnrollment {
         {
             return Err(CodecError::Inconsistent);
         }
-        if self.role == RootActorRole::CatalogConfigProvider
-            && self.allowed_scopes.as_slice() != [SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec()]
+        if matches!(
+            self.role,
+            RootActorRole::CatalogConfigProvider | RootActorRole::SemanticDefinitionProvider
+        ) && self.allowed_scopes.as_slice() != [SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec()]
         {
             return Err(CodecError::Inconsistent);
         }
@@ -1767,6 +1770,7 @@ impl RootActorEnrollment {
             RootActorRole::Shuffle => 6,
             RootActorRole::CatalogConfigProvider => 7,
             RootActorRole::QueryJournalProvider => 8,
+            RootActorRole::SemanticDefinitionProvider => 9,
         });
         framed(&mut p, self.logical_id.as_bytes())?;
         framed(&mut p, self.process_incarnation.as_bytes())?;
@@ -1822,6 +1826,7 @@ impl RootActorEnrollment {
             6 => RootActorRole::Shuffle,
             7 => RootActorRole::CatalogConfigProvider,
             8 => RootActorRole::QueryJournalProvider,
+            9 => RootActorRole::SemanticDefinitionProvider,
             _ => return Err(CodecError::NonCanonical),
         };
         let logical_id = read_text(&mut c)?;
@@ -1950,6 +1955,7 @@ impl RootActorEnrollment {
             RootActorRole::Shuffle => 6,
             RootActorRole::CatalogConfigProvider => 7,
             RootActorRole::QueryJournalProvider => 8,
+            RootActorRole::SemanticDefinitionProvider => 9,
         });
         framed(&mut p, self.logical_id.as_bytes())?;
         framed(&mut p, self.process_incarnation.as_bytes())?;
@@ -2013,7 +2019,7 @@ impl RootActorProcess {
         c.finish()?;
         match (role, admission) {
             (2, Some(id)) if canonical_uuid(&id) && canonical_uuid(&process) => Ok(()),
-            (1 | 3 | 4 | 5 | 6 | 7 | 8, None) => Ok(()),
+            (1 | 3..=9, None) => Ok(()),
             _ => Err(CodecError::Inconsistent),
         }
     }
@@ -2906,6 +2912,10 @@ mod scoped_role_process_tests {
             (RootActorRole::Shuffle, SHUFFLE_CUSTODY_SCOPE),
             (
                 RootActorRole::CatalogConfigProvider,
+                SECURITY_SOURCE_PUBLICATION_SCOPE,
+            ),
+            (
+                RootActorRole::SemanticDefinitionProvider,
                 SECURITY_SOURCE_PUBLICATION_SCOPE,
             ),
             (RootActorRole::QueryJournalProvider, EXECUTION_OWNER_SCOPE),

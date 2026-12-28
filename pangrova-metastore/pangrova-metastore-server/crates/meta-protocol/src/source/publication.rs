@@ -1284,6 +1284,7 @@ pub enum SourceIntent {
     QualifyCatalogConfig(crate::source::qualification::InstallCatalogConfigQualification),
     QualifyNativeProofPolicy(Box<crate::managed::origin::InstallNativeProofPolicy>),
     ManagedFormat(crate::managed::format::ManagedFormatIntent),
+    Semantic(Box<crate::source::semantic::SemanticIntent>),
     ManagedIcebergCatalog(crate::managed::iceberg::ManagedIcebergCatalogIntent),
     FileSpace(Box<crate::source::file::FileSpaceIntent>),
     StorageProfile(Box<crate::source::file::StorageProfileIntent>),
@@ -1323,6 +1324,7 @@ impl SourceIntent {
             | Self::Qualify(_)
             | Self::ManagedIcebergCatalog(_)
             | Self::FileSpace(_)
+            | Self::Semantic(_)
             | Self::StorageProfile(_) => Ok(()),
         }
     }
@@ -1342,6 +1344,7 @@ impl SourceIntent {
             | SourceIntent::QualifyCatalogConfig(_)
             | SourceIntent::QualifyNativeProofPolicy(_) => 31,
             SourceIntent::ManagedFormat(_) => 37,
+            SourceIntent::Semantic(_) => 43,
             SourceIntent::ManagedIcebergCatalog(_) => {
                 crate::managed::iceberg::MANAGED_ICEBERG_INTENT_TAG
             }
@@ -1396,6 +1399,7 @@ impl SourceIntent {
                 i.append(p)?;
             }
             SourceIntent::ManagedFormat(i) => i.append(p)?,
+            SourceIntent::Semantic(i) => i.append(p)?,
             SourceIntent::ManagedIcebergCatalog(i) => i.append(p)?,
             SourceIntent::FileSpace(i) => {
                 i.append(p)?;
@@ -1425,6 +1429,9 @@ impl SourceIntent {
                 SourceIntent::ManagedFormat(crate::managed::format::ManagedFormatIntent::read(r)?)
             }
             41 => SourceIntent::FileSpace(Box::new(crate::source::file::FileSpaceIntent::read(r)?)),
+            43 => {
+                SourceIntent::Semantic(Box::new(crate::source::semantic::SemanticIntent::read(r)?))
+            }
             42 => SourceIntent::StorageProfile(Box::new(
                 crate::source::file::StorageProfileIntent::read(r)?,
             )),
@@ -1591,6 +1598,7 @@ impl SourceIntent {
                 *changed,
             )
             .is_ok(),
+            (Self::Semantic(i), SourceOutcome::Semantic(o)) => i.matches_outcome(o),
             (Self::ManagedIcebergCatalog(i), SourceOutcome::ManagedIcebergCatalog(o)) => {
                 i.matches_outcome(o)
             }
@@ -1720,6 +1728,7 @@ impl SourceIntent {
                 i.coordinator_certificate_sha256,
                 Some(i.coordinator_enrollment_revision),
             ),
+            Self::Semantic(i) => i.transport_subject(),
             Self::ManagedIcebergCatalog(i) => {
                 (Role::Coordinator, i.coordinator_certificate_sha256, None)
             }
@@ -1822,6 +1831,11 @@ impl SourceAuthorityCommand {
         intent: &SourceIntent,
     ) -> Result<Hash, CodecError> {
         opaque(operation_id)?;
+        if let SourceIntent::Semantic(i) = intent {
+            if operation_id != i.operation_id()? {
+                return Err(CodecError::Inconsistent);
+            }
+        }
         absolute_deadline.validate()?;
         let mut p = INTENT_DOMAIN.to_vec();
         framed(&mut p, scope_id)?;
@@ -2027,6 +2041,7 @@ pub enum SourceOutcome {
         exclusive_namespace_sha256: Hash,
         custody_root_sha256: Hash,
     },
+    Semantic(crate::source::semantic::SemanticOutcome),
     ManagedIcebergCatalog(crate::managed::iceberg::ManagedIcebergCatalogOutcome),
     FileSpace {
         action: u8,
@@ -2274,6 +2289,10 @@ impl SourceAuthorityReceipt {
                 p.extend([10, action]);
                 p.extend(state_sha256);
             }
+            SourceOutcome::Semantic(ref outcome) => {
+                p.push(20);
+                outcome.append(&mut p)?;
+            }
             SourceOutcome::ManagedIcebergCatalog(ref outcome) => {
                 p.push(crate::managed::iceberg::MANAGED_ICEBERG_OUTCOME_TAG);
                 outcome.append(&mut p)?;
@@ -2508,6 +2527,7 @@ impl SourceAuthorityReceipt {
                     changed,
                 }
             }
+            20 => SourceOutcome::Semantic(crate::source::semantic::SemanticOutcome::read(&mut r)?),
             19 => SourceOutcome::ManagedIcebergCatalog(
                 crate::managed::iceberg::ManagedIcebergCatalogOutcome::read(&mut r)?,
             ),
@@ -2554,6 +2574,7 @@ pub enum SourceAuthorityRejection {
     Capacity = 4,
     Unsupported = 5,
     ClockRegression = 6,
+    StalePublicationEpoch = 7,
 }
 impl SourceAuthorityRejection {
     pub fn read_tag(tag: u8) -> Result<Self, CodecError> {
@@ -2564,6 +2585,7 @@ impl SourceAuthorityRejection {
             4 => Ok(Self::Capacity),
             5 => Ok(Self::Unsupported),
             6 => Ok(Self::ClockRegression),
+            7 => Ok(Self::StalePublicationEpoch),
             _ => Err(CodecError::Kind),
         }
     }

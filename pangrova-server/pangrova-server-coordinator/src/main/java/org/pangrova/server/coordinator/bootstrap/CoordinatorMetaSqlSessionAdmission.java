@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.server.coordinator.bootstrap.MetaQueryJournalPublisher.InitialQueryEvent;
 import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.metastore.client.SemanticDefinitionAuthorityClient;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec;
 import org.pangrova.metastore.client.SourceIssuerAuthorityClient;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec;
@@ -19,6 +20,8 @@ import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.api.session.SqlSessionAdmission;
 import org.pangrova.query.api.session.SqlSessionState;
+import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.query.dispatch.StatementExecutionContext;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -66,6 +69,27 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         return original(selected).binding;
     }
 
+    /** Bind DDL to the admitted identity, owner and immutable initial event across every mutation. */
+    static InitialQueryEvent requireDdl(StatementExecutionContext context) {
+        var session = context.session();
+        var selection = session.sqlSessionAdmission().orElseThrow(
+                () -> new SecurityException("DDL requires an authenticated SQL session"));
+        var binding = initialQueryEvent(selection);
+        var state = context.stateMachine();
+        var admitted = state.journalEvent(QueryState.QUEUED, () -> {
+            throw new IllegalStateException("Missing initial DDL event");
+        });
+        if (!context.queryId().equals(selection.queryId()) || !context.queryId().equals(session.queryId())
+                || !binding.owner().anchor().executionId().equals(context.queryId())
+                || !binding.owner().anchor().equals(state.journalGrant())
+                || !binding.acceptanceSha256().equals(state.journalAcceptanceSha256(admitted))
+                || !binding.subject().tenant().equals(session.tenantId())
+                || !binding.subject().principal().equals(session.userIdentity().principal())) {
+            throw new SecurityException("DDL differs from its original execution");
+        }
+        return binding;
+    }
+
     private static Original original(SqlSessionAdmission selected) {
         return selected.acceptedQuery().filter(Original.class::isInstance).map(Original.class::cast)
                 .orElseThrow(() -> new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE));
@@ -74,29 +98,46 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
     /** Only the original authenticated SQL session can attest the exact new descriptor. */
     static String attestCatalog(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
             SourceCatalogIntentCodec.DraftIntent draft, Instant expires, MetaCallDeadline workflow) {
+        return attestDdl(selection, client, draft.owner(), draft.tenant(), draft.principal(), draft.queryId(),
+                SourceCatalogIntentCodec.statementSha256(draft), expires, workflow);
+    }
+
+    static void attestSemantic(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
+            SemanticDefinitionAuthorityClient.Intent intent, Instant expires, MetaCallDeadline workflow) {
+        var binding = initialQueryEvent(selection);
+        if (!binding.acceptanceSha256().equals(intent.acceptanceSha256())) {
+            throw new SecurityException("Semantic View admission changed");
+        }
+        attestDdl(selection, client, intent.owner(), intent.scope().tenant(), intent.scope().principal(),
+                intent.queryId(), SemanticDefinitionAuthorityClient.statementSha256(intent), expires, workflow);
+    }
+
+    private static String attestDdl(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
+            SourceCatalogIntentCodec.DdlOwner owner, String tenant, String principal, String queryId,
+            String statement, Instant expires, MetaCallDeadline workflow) {
         var original = original(selection);
         var guard = original.foreground;
         var issuer = original.request.issuer();
-        if (guard == null || !original.binding.owner().equals(draft.owner())
-                || !issuer.owner().equals(new Owner(draft.tenant(), draft.principal()))
-                || !draft.queryId().equals(selection.queryId())) {
-            throw new SecurityException("Missing original catalog DDL admission");
+        if (guard == null || !original.binding.owner().equals(owner)
+                || !issuer.owner().equals(new Owner(tenant, principal))
+                || !queryId.equals(selection.queryId())) {
+            throw new SecurityException("Missing original DDL admission");
         }
         guard.requireCurrent().run();
         var current = client.currentIssuerActor(expires, workflow);
         if (!issuer.equals(client.requireIssuerActor(issuer.owner(), current, workflow))) {
-            throw new SecurityException("Catalog DDL issuer has changed");
+            throw new SecurityException("DDL issuer has changed");
         }
         var response = client.readAdmission(original.request, original.deadline, expires, workflow);
         if (!(response instanceof SourceIssuerAuthorityClient.VerifiedAdmission selected)
                 || !original.commitment.equals(selected.admission().admissionSha256())) {
-            throw new SecurityException("Catalog DDL requires the live original admission");
+            throw new SecurityException("DDL requires the live original admission");
         }
         guard.requireCurrent().run();
         var subject = client.issueSubject(issuer, selected, guard.verifiedAt(), expires,
-                SourceCatalogIntentCodec.statementSha256(draft), expires, workflow);
+                statement, expires, workflow);
         if (!(subject instanceof SourceIssuerAuthorityClient.SubjectCommitted committed)) {
-            throw new SecurityException("Catalog DDL subject was not attested");
+            throw new SecurityException("DDL subject was not attested");
         }
         return committed.attestationSha256();
     }

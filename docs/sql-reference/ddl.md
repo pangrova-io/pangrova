@@ -413,12 +413,20 @@ matches. Only a validated version can be published. Creation requires
 checks `SELECT` on every source at creation and again at publication. Listing
 requires schema access and `SHOW_TABLES`.
 
-In Meta mode each statement selects the grants for the authenticated
-principal and tenant. The target and all references use that selection.
-This check grants no access to table data. The dedicated QUERY host
-recognizes all three statements but cannot persist or serve definitions
-without a selected Semantic View store. It reports an unavailable metadata
-authority after authorization instead of returning an empty list.
+Each Meta statement uses a single grant revision for the authenticated
+principal and tenant. The target and all references use that revision.
+These checks grant no access to table data.
+
+Send `CREATE` and `ALTER ... PUBLISH` through an authenticated SQL session.
+The Coordinator binds the operation to the accepted query, session owner
+and execution lease. Creating a version requires a dedicated
+[SemanticDefinitionProvider](../configuration/coordinator.md) and a
+versioned object storage route. The Coordinator verifies the original
+object version, canonical JSON, checksum and source tables before
+publication. A missing version or a changed definition blocks publication.
+`SHOW` reads only the Meta status projection. An unavailable authority
+returns an error, so an empty listing means there are no stored versions
+in that schema.
 
 `SHOW SEMANTIC VIEWS` returns one row per stored version. Before publication,
 `active` is false, `active_version` is null and `publication_epoch` is 0.

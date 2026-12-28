@@ -195,6 +195,11 @@ public final class CoordinatorBootstrap {
             throw new IllegalArgumentException(
                     "CatalogConfigProvider requires a dedicated Meta QUERY process without JDBC metadata");
         }
+        if (selected.semanticDefinitionProvider().isPresent() && (config.role() != CoordinatorDeploymentRole.QUERY
+                || config.metadataEnabled() || config.metadataJdbcConfig() != null)) {
+            throw new IllegalArgumentException(
+                    "SemanticDefinitionProvider requires a dedicated Meta QUERY process without JDBC metadata");
+        }
         metaDeployment = selected;
         metaCatalogProjection = new MetaCatalogDeploymentProjection();
     }
@@ -544,7 +549,9 @@ public final class CoordinatorBootstrap {
         if (metaRuntime != null) {
             query.configureMetaWorkerRegistry(metaRuntime.workerRegistry());
             query.configureMetaCatalogAuthority(dedicatedMetaQuery() ? security.metaCatalogAuthority()
-                    : new CoordinatorMetaCatalogAuthority(metaRuntime), metaCatalogProjection);
+                    : new CoordinatorMetaCatalogAuthority(metaRuntime), metaCatalogProjection,
+                    java.util.Optional.ofNullable(meta.sourceFrames())
+                            .map(route -> new SemanticDefinitionObjects(route, metaSourceFrameAccessor)));
             var anchors = java.util.Objects.requireNonNull(metaExecutionAnchors, "Meta execution authority");
             query.configureMetaSqlSessionStore(new MetaSqlSessionMembership(
                     metaSqlSessionStore(metaRuntime, anchors::current),
@@ -1219,6 +1226,9 @@ public final class CoordinatorBootstrap {
 
     private void openMetaObjectProviders(MetaStartup meta) {
         if (metaDeployment == null) return;
+        if (metaDeployment.semanticDefinitionProvider().isPresent() && meta.sourceFrames() == null) {
+            throw new IllegalStateException("SemanticDefinitionProvider requires an explicit source route");
+        }
         if (metaQueryJournalAccessor == null) {
             metaQueryJournalAccessor = ObjectStoreProviders.openExplicit(meta.journal().profile());
         }

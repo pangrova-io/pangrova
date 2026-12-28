@@ -34,9 +34,9 @@ import org.pangrova.semantic.api.version.SemanticViewVersionStatus;
 import org.pangrova.semantic.validation.SemanticViewDefinitionValidator;
 
 import java.time.Clock;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.OptionalLong;
 
 /** Governed Semantic View metadata operations; this service never reads table data. */
@@ -44,7 +44,7 @@ public final class SemanticViewService implements SemanticViewOperations {
 
     private static final int MAX_SHOW_ROWS = 10_000;
 
-    private final Optional<SemanticViewStore> selectedStore;
+    private final SemanticViewStore store;
     private final SemanticViewAccess access;
     private final SemanticViewDefinitionValidator definitionValidator;
     private final Clock clock;
@@ -52,30 +52,25 @@ public final class SemanticViewService implements SemanticViewOperations {
     public SemanticViewService(
             SemanticViewStore store,
             AccessControl accessControl) {
-        this(Optional.of(store), new SemanticViewPolicy(accessControl),
+        this(store, new SemanticViewPolicy(accessControl),
                 new SemanticViewDefinitionValidator(), Clock.systemUTC());
     }
 
     /** The caller must bind the store and the selected policy to this statement only. */
-    public static SemanticViewService forStatement(Optional<SemanticViewStore> store, SemanticViewAccess access) {
+    public static SemanticViewService forStatement(SemanticViewStore store, SemanticViewAccess access) {
         return new SemanticViewService(store, access, new SemanticViewDefinitionValidator(), Clock.systemUTC());
     }
 
     private SemanticViewService(
-            Optional<SemanticViewStore> store,
+            SemanticViewStore store,
             SemanticViewAccess access,
             SemanticViewDefinitionValidator definitionValidator,
             Clock clock) {
-        this.selectedStore = Objects.requireNonNull(store, "store");
+        this.store = Objects.requireNonNull(store, "store");
         this.access = Objects.requireNonNull(access, "access");
         this.definitionValidator = Objects.requireNonNull(
                 definitionValidator, "definitionValidator must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
-    }
-
-    private SemanticViewStore store() {
-        return selectedStore.orElseThrow(() -> new PangrovaException(PangrovaErrorCode.METADATA_METASTORE_ERROR,
-                "Semantic View metadata authority is unavailable"));
     }
 
     @Override
@@ -88,7 +83,7 @@ public final class SemanticViewService implements SemanticViewOperations {
         SemanticViewVersion candidate = new SemanticViewVersion(
                 id, version, user.principal(),
                 validated.canonicalJson(), validated.sha256(),
-                SemanticViewValidationState.VALIDATED, null, clock.instant());
+                SemanticViewValidationState.VALIDATED, null, clock.instant().truncatedTo(ChronoUnit.MICROS));
         return createIdempotently(user, candidate, ifNotExists);
     }
 
@@ -97,16 +92,19 @@ public final class SemanticViewService implements SemanticViewOperations {
             UserIdentity user, SemanticViewId id, long version, OptionalLong expectedPublicationEpoch) {
         access.requireActor(user, id.tenantId());
         access.checkPublish(user, id);
-        SemanticViewVersion stored = store().findVersion(id, version)
+        SemanticViewVersion stored = store.findVersion(id, version, SemanticViewStore.Purpose.PUBLISH)
                 .orElseThrow(() -> invalid("Semantic View version does not exist"));
+        if (stored.validationState() != SemanticViewValidationState.VALIDATED) {
+            throw invalid("Semantic View version is not validated");
+        }
         var validated = definitionValidator.validate(stored.definitionJson());
         if (!validated.sha256().equals(stored.definitionSha256())) {
             throw invalid("Semantic View definition checksum is invalid");
         }
         authorizeSources(user, id.tenantId(), validated.sources());
-        return store().publishVersion(
-                id, version, expectedPublicationEpoch,
-                user.principal(), clock.instant())
+        return store.publishVersion(
+                stored, expectedPublicationEpoch,
+                user.principal(), clock.instant().truncatedTo(ChronoUnit.MICROS))
                 .orElseThrow(() -> new PangrovaException(
                         PangrovaErrorCode.METADATA_STALE_EPOCH,
                         "Semantic View publication epoch changed; refresh and retry"));
@@ -117,7 +115,7 @@ public final class SemanticViewService implements SemanticViewOperations {
             UserIdentity user, String tenantId, String catalog, String schema) {
         access.requireActor(user, tenantId);
         access.checkShow(user, tenantId, catalog, schema);
-        List<SemanticViewVersionStatus> statuses = store().listVersionStatuses(
+        List<SemanticViewVersionStatus> statuses = store.listVersionStatuses(
                 tenantId, catalog, schema, MAX_SHOW_ROWS + 1);
         access.requireActor(user, tenantId);
         if (statuses.size() > MAX_SHOW_ROWS) {
@@ -130,18 +128,21 @@ public final class SemanticViewService implements SemanticViewOperations {
 
     private SemanticViewVersion createIdempotently(
             UserIdentity user, SemanticViewVersion candidate, boolean ifNotExists) {
-        var existing = store().findVersion(candidate.id(), candidate.version());
+        var existing = store.findVersion(
+                candidate.id(), candidate.version(), SemanticViewStore.Purpose.CREATE);
         access.requireActor(user, candidate.id().tenantId());
         if (existing.isPresent()) {
             return acceptExisting(existing.orElseThrow(), candidate, ifNotExists);
         }
         try {
-            store().createVersion(candidate);
-            return candidate;
+            var created = store.createVersion(candidate, ifNotExists);
+            access.requireActor(user, candidate.id().tenantId());
+            return created;
         } catch (SemanticStoreException race) {
             if (ifNotExists) {
                 access.requireActor(user, candidate.id().tenantId());
-                var raced = store().findVersion(candidate.id(), candidate.version());
+                var raced = store.findVersion(
+                        candidate.id(), candidate.version(), SemanticViewStore.Purpose.CREATE);
                 access.requireActor(user, candidate.id().tenantId());
                 if (raced.isPresent()) {
                     return acceptExisting(raced.orElseThrow(), candidate, true);

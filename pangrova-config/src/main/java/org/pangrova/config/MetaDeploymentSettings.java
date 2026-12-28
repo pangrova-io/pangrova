@@ -58,18 +58,19 @@ public record MetaDeploymentSettings(String host, int port, String tlsServerName
 
     /** Coordinator identity selected before publishing the process UUID for Root enrollment. */
     public record CoordinatorIdentity(MetaDeploymentSettings deployment, String leafSha256,
-            Path enrollmentReadyDirectory, Optional<CatalogConfigProviderIdentity> catalogConfigProvider) {
+            Path enrollmentReadyDirectory, Optional<SourceProviderIdentity> catalogConfigProvider,
+            Optional<SourceProviderIdentity> semanticDefinitionProvider) {
         public CoordinatorIdentity {
             Objects.requireNonNull(deployment, "deployment");
             Objects.requireNonNull(catalogConfigProvider, "catalogConfigProvider");
+            Objects.requireNonNull(semanticDefinitionProvider, "semanticDefinitionProvider");
             if (leafSha256 == null || !leafSha256.matches("[0-9a-f]{64}")) {
                 throw new IllegalArgumentException("Invalid Coordinator Meta leaf fingerprint");
             }
-            if (catalogConfigProvider.isPresent()
-                    && MessageDigest.isEqual(HexFormat.of().parseHex(leafSha256),
-                            HexFormat.of().parseHex(catalogConfigProvider.orElseThrow().leafSha256()))) {
-                throw new IllegalArgumentException("CatalogConfigProvider cannot use the Coordinator identity");
-            }
+            catalogConfigProvider.ifPresent(role -> role.requireRole(
+                    MetaDeploymentOptions.CATALOG_CONFIG_PROVIDER_CERTIFICATE_CHAIN, leafSha256));
+            semanticDefinitionProvider.ifPresent(role -> role.requireRole(
+                    MetaDeploymentOptions.SEMANTIC_DEFINITION_PROVIDER_CERTIFICATE_CHAIN, leafSha256));
             enrollmentReadyDirectory = enrollmentReadyDirectory.toAbsolutePath();
             if (!Files.isDirectory(enrollmentReadyDirectory, LinkOption.NOFOLLOW_LINKS)) {
                 throw new IllegalArgumentException("Missing Coordinator enrollment directory for "
@@ -79,16 +80,19 @@ public record MetaDeploymentSettings(String host, int port, String tlsServerName
     }
 
     /** Selected only from explicit dedicated material. Pin all participating leaves until channels open. */
-    public static final class CatalogConfigProviderIdentity {
+    public static final class SourceProviderIdentity {
         private final Path certificateChain;
         private final Path privateKey;
         private final String leafSha256;
         private final String issuerLeafSha256;
         private final String journalLeafSha256;
 
-        private CatalogConfigProviderIdentity(PangrovaConfiguration config) {
-            var certificate = MetaDeploymentOptions.CATALOG_CONFIG_PROVIDER_CERTIFICATE_CHAIN;
-            var provider = from(config, certificate, MetaDeploymentOptions.CATALOG_CONFIG_PROVIDER_PRIVATE_KEY);
+        private final ConfigOption<String> role;
+
+        private SourceProviderIdentity(PangrovaConfiguration config,
+                ConfigOption<String> certificate, ConfigOption<String> privateKeyOption) {
+            this.role = certificate;
+            var provider = from(config, certificate, privateKeyOption);
             certificateChain = provider.certificateChain();
             privateKey = provider.privateKey();
             Certificate leaf = readLeaf(certificateChain, certificate);
@@ -106,6 +110,22 @@ public record MetaDeploymentSettings(String host, int port, String tlsServerName
                             new IllegalArgumentException("Missing explicit meta.client.query-journal-provider"));
             provider.requireSeparateRole(config, key, MetaDeploymentOptions.WORKER_CERTIFICATE_CHAIN,
                     MetaDeploymentOptions.WORKER_PRIVATE_KEY);
+            if (certificate == MetaDeploymentOptions.SEMANTIC_DEFINITION_PROVIDER_CERTIFICATE_CHAIN) {
+                provider.requireSeparateRole(config, key,
+                        MetaDeploymentOptions.CATALOG_CONFIG_PROVIDER_CERTIFICATE_CHAIN,
+                        MetaDeploymentOptions.CATALOG_CONFIG_PROVIDER_PRIVATE_KEY);
+            }
+        }
+
+        private void requireRole(ConfigOption<String> expected, String coordinator) {
+            if (role != expected || leafSha256.equals(coordinator)) {
+                throw new IllegalArgumentException("Dedicated Meta provider identity required for " + expected.key());
+            }
+        }
+
+        /** Select the matching actor enrollment proof before exposing the dedicated channel. */
+        public boolean semanticDefinition() {
+            return role == MetaDeploymentOptions.SEMANTIC_DEFINITION_PROVIDER_CERTIFICATE_CHAIN;
         }
 
         public Path certificateChain() { return certificateChain; }
@@ -117,12 +137,13 @@ public record MetaDeploymentSettings(String host, int port, String tlsServerName
 
     /** Pins the configured Coordinator certificate for the operator signal and the actual client channel. */
     public CoordinatorIdentity coordinatorIdentity(Path directory) {
-        return coordinatorIdentity(directory, Optional.empty());
+        return coordinatorIdentity(directory, Optional.empty(), Optional.empty());
     }
 
-    private CoordinatorIdentity coordinatorIdentity(Path directory, Optional<CatalogConfigProviderIdentity> provider) {
+    private CoordinatorIdentity coordinatorIdentity(Path directory, Optional<SourceProviderIdentity> catalog,
+            Optional<SourceProviderIdentity> definitions) {
         var leaf = readLeaf(certificateChain, MetaDeploymentOptions.CERTIFICATE_CHAIN);
-        return new CoordinatorIdentity(this, fingerprint(leaf), directory, provider);
+        return new CoordinatorIdentity(this, fingerprint(leaf), directory, catalog, definitions);
     }
 
     /** Rejects partial Meta configuration before opening any Coordinator resources. */
@@ -139,8 +160,15 @@ public record MetaDeploymentSettings(String host, int port, String tlsServerName
         if (value.isBlank()) throw new IllegalArgumentException("Missing explicit Meta setting: " + option.key());
         boolean writer = config.toMap().keySet().stream()
                 .anyMatch(key -> key.startsWith("meta.client.catalog-config-provider."));
+        boolean definitions = config.toMap().keySet().stream()
+                .anyMatch(key -> key.startsWith("meta.client.semantic-definition-provider."));
         return Optional.of(deployment.coordinatorIdentity(Path.of(value),
-                writer ? Optional.of(new CatalogConfigProviderIdentity(config)) : Optional.empty()));
+                writer ? Optional.of(new SourceProviderIdentity(config,
+                        MetaDeploymentOptions.CATALOG_CONFIG_PROVIDER_CERTIFICATE_CHAIN,
+                        MetaDeploymentOptions.CATALOG_CONFIG_PROVIDER_PRIVATE_KEY)) : Optional.empty(),
+                definitions ? Optional.of(new SourceProviderIdentity(config,
+                        MetaDeploymentOptions.SEMANTIC_DEFINITION_PROVIDER_CERTIFICATE_CHAIN,
+                        MetaDeploymentOptions.SEMANTIC_DEFINITION_PROVIDER_PRIVATE_KEY)) : Optional.empty()));
     }
 
     /** Identity captured at role selection and required for both the enrollment signal and the mTLS channel. */
@@ -163,6 +191,9 @@ public record MetaDeploymentSettings(String host, int port, String tlsServerName
                 MetaDeploymentOptions.QUERY_JOURNAL_PROVIDER_PRIVATE_KEY);
         worker.requireSeparateRole(config, workerKey, MetaDeploymentOptions.CATALOG_CONFIG_PROVIDER_CERTIFICATE_CHAIN,
                 MetaDeploymentOptions.CATALOG_CONFIG_PROVIDER_PRIVATE_KEY);
+        worker.requireSeparateRole(config, workerKey,
+                MetaDeploymentOptions.SEMANTIC_DEFINITION_PROVIDER_CERTIFICATE_CHAIN,
+                MetaDeploymentOptions.SEMANTIC_DEFINITION_PROVIDER_PRIVATE_KEY);
         return Optional.of(new WorkerIdentity(worker, fingerprint(leaf)));
     }
 

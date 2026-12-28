@@ -146,7 +146,19 @@ import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.query.api.exception.QueryRejectedException;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.protocol.meta.v1.ReadSemanticViewRequest;
+import org.pangrova.protocol.meta.v1.ReadSemanticViewResponse;
+import org.pangrova.protocol.meta.v1.SemanticViewObservation;
+import org.pangrova.protocol.meta.v1.SemanticVersionObservation;
+import org.pangrova.protocol.meta.v1.SemanticVersionQuery;
+import org.pangrova.protocol.meta.v1.SemanticSourceTable;
+import org.pangrova.protocol.meta.v1.SemanticStatuses;
+import org.pangrova.protocol.meta.v1.SemanticStatusObservation;
+import org.pangrova.protocol.meta.v1.SemanticTooMany;
+import org.pangrova.protocol.meta.v1.SemanticAbsent;
 import org.pangrova.semantic.api.identity.SemanticViewId;
+import org.pangrova.semantic.api.version.SemanticViewStore;
+import org.pangrova.semantic.version.SemanticViewService;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CurrentSourceActorObservation;
@@ -1337,6 +1349,7 @@ final class CoordinatorMetaRuntimeTlsTest {
         volatile boolean unavailable;
 
         volatile ByteString catalogLeaf = ByteString.EMPTY;
+        volatile ByteString definitionLeaf = ByteString.EMPTY;
 
         @Override
         public void readCurrentSourceActor(ReadCurrentSourceActorRequest request,
@@ -1347,7 +1360,10 @@ final class CoordinatorMetaRuntimeTlsTest {
             boolean issuer = "authentication-issuer".equals(CLIENT_LEAF.get())
                     && request.getExpectedRole() == org.pangrova.protocol.meta.v1.RootEnrollmentRole
                             .ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER;
-            if (!writer && !issuer) {
+            boolean definitions = "semantic-definition-provider".equals(CLIENT_LEAF.get()) && !definitionLeaf.isEmpty()
+                    && request.getExpectedRole() == org.pangrova.protocol.meta.v1.RootEnrollmentRole
+                            .ROOT_ENROLLMENT_ROLE_SEMANTIC_DEFINITION_PROVIDER;
+            if (!writer && !issuer && !definitions) {
                 out.onNext(ReadCurrentSourceActorResponse.getDefaultInstance());
                 out.onCompleted();
                 return;
@@ -1360,15 +1376,44 @@ final class CoordinatorMetaRuntimeTlsTest {
                                     ByteString.copyFromUtf8("system/root-directory/v1")))
                             .setRegistryRoute(request.getRoute()).setApplied(log(100))
                             .setObservedAt(at(now.minusMillis(10)))
-                            .setExpiresAt(writer ? request.getAbsoluteDeadline() : at(now.plusSeconds(2)))
+                            .setExpiresAt(writer || definitions ? at(java.util.Collections.min(List.of(
+                                    org.pangrova.metastore.client.codec.MetaWireCodec.decodeInstant(
+                                            request.getAbsoluteDeadline()), now.plusSeconds(4))))
+                                    : at(now.plusSeconds(2)))
                             .setRole(request.getExpectedRole())
-                            .setCertificateSha256(writer ? catalogLeaf : ByteString.copyFrom(
+                            .setCertificateSha256(definitions ? definitionLeaf : writer ? catalogLeaf : ByteString.copyFrom(
                                     HexFormat.of().parseHex("11".repeat(32))))
                             .setEnrollmentRevision(7)
                             .setEnrollmentSha256(ByteString.copyFrom(
                                     HexFormat.of().parseHex("22".repeat(32))))
                             .setPermanentProcessSha256(ByteString.copyFrom(
                                     HexFormat.of().parseHex("33".repeat(32)))).build()).build());
+            out.onCompleted();
+        }
+
+        volatile ReadSemanticViewRequest lastSemantic;
+        volatile java.util.function.Consumer<SemanticViewObservation.Builder> semanticResult;
+        volatile boolean denySemantic;
+
+        @Override
+        public void readSemanticView(ReadSemanticViewRequest request,
+                StreamObserver<ReadSemanticViewResponse> out) {
+            lastSemantic = request;
+            var response = ReadSemanticViewResponse.newBuilder();
+            if (denySemantic) {
+                response.setUnavailable(SourceAuthorityUnavailable.newBuilder()
+                        .setReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED));
+            } else {
+                var row = SemanticViewObservation.newBuilder().setRoute(request.getRoute()).setApplied(log(101))
+                        .setObservedAt(at(Instant.now().minusMillis(1)))
+                        .setObservationExpiresAt(request.getAbsoluteDeadline())
+                        .setTenant(request.getTenant()).setPrincipal(request.getPrincipal())
+                        .setCatalog(request.getCatalog()).setSchema(request.getSchema())
+                        .setAuthorizationRevision(request.getExpectedAuthorizationRevision());
+                semanticResult.accept(row);
+                response.setObservation(row);
+            }
+            out.onNext(response.build());
             out.onCompleted();
         }
 
@@ -1938,6 +1983,132 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     @Test
+    void semanticStatusUsesSelectedActorCutAndFailsClosedOnDenialAndOverflow() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var authority = catalogReader(fixture);
+            var meta = fixture.sourceAuthority;
+            var now = Instant.now().minusSeconds(1).truncatedTo(ChronoUnit.MICROS);
+            meta.catalogAclRevision = 5;
+            meta.catalogAclGrants = List.of(
+                    catalogGrant(1, "SELECT", "SCHEMA", "lake", "mixed", null, now),
+                    catalogGrant(2, "SHOW_TABLES", "SCHEMA", "lake", "mixed", null, now));
+            var session = metadataSession("tenant-a");
+            var context = new StatementExecutionContext(new QueryStateMachine(), session.queryId(), session);
+            var user = session.userIdentity();
+            var acl = authority.semanticAccess(user, "tenant-a");
+            var selected = new MetaSemanticViewStore(acl, Optional.empty(), context);
+            var service = SemanticViewService.forStatement(selected, acl);
+            meta.semanticResult = row -> row.setStatuses(SemanticStatuses.newBuilder().addRows(
+                    SemanticStatusObservation.newBuilder().setView("metrics").setVersion(2).setActiveVersion(2)
+                            .setValidated(true).setPublicationEpoch(7).setOwnerPrincipal("bob").setCreatedAt(at(now))));
+            var statuses = service.show(user, "tenant-a", "lake", "mixed");
+            assertThat(statuses).singleElement().satisfies(row -> {
+                assertThat(row.active()).isTrue();
+                assertThat(row.publicationEpoch()).isEqualTo(7);
+                assertThat(row.ownerPrincipal()).isEqualTo("bob");
+            });
+            assertThat(meta.lastSemantic.getExpectedAuthorizationRevision()).isEqualTo(5);
+            assertThat(meta.lastSemantic.getTenant()).isEqualTo("tenant-a");
+            assertThat(meta.lastSemantic.getPrincipal()).isEqualTo("alice");
+            assertThat(meta.lastSemantic.getStatuses().getLimit()).isEqualTo(10000);
+            assertThat(meta.aclReads).hasValue(1);
+            meta.semanticResult = row -> row.setTooMany(SemanticTooMany.getDefaultInstance());
+            assertThatThrownBy(() -> service.show(user, "tenant-a", "lake", "mixed"))
+                    .isInstanceOfSatisfying(PangrovaException.class, e -> assertThat(e.getErrorCode())
+                            .isEqualTo(PangrovaErrorCode.COORDINATOR_MEMORY_EXCEEDED));
+            meta.denySemantic = true;
+            assertThatThrownBy(() -> service.show(user, "tenant-a", "lake", "mixed"))
+                    .isInstanceOf(AccessDeniedException.class);
+            meta.lastSemantic = null;
+            assertThatThrownBy(() -> selected.listVersionStatuses("tenant-b", "lake", "mixed", 1))
+                    .isInstanceOf(AccessDeniedException.class);
+            assertThatThrownBy(() -> new MetaSemanticViewStore(acl, Optional.empty(),
+                    new StatementExecutionContext(context.stateMachine(), "wrong-query", session)))
+                    .isInstanceOf(AccessDeniedException.class);
+            meta.catalogAclGrants = List.of();
+            meta.catalogAclRevision++;
+            var revoked = authority.semanticAccess(user, "tenant-a");
+            var next = SemanticViewService.forStatement(
+                    new MetaSemanticViewStore(revoked, Optional.empty(), context), revoked);
+            assertThatThrownBy(() -> next.show(user, "tenant-a", "lake", "mixed"))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            assertThat(meta.lastSemantic).isNull();
+            assertThat(meta.aclReads).hasValue(2);
+        }
+    }
+
+    @Test
+    void semanticDefinitionRequiresOriginalNamespaceDigestAndSources() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var authority = catalogReader(fixture);
+            var meta = fixture.sourceAuthority;
+            Instant now = Instant.now().minusSeconds(1).truncatedTo(ChronoUnit.MICROS);
+            var session = metadataSession("tenant-a");
+            var acl = authority.semanticAccess(session.userIdentity(), "tenant-a");
+            var context = new StatementExecutionContext(new QueryStateMachine(), session.queryId(), session);
+            var location = OriginalTaskHarness.location();
+            var provider = new FrameObjectProvider();
+            var definitions = new SemanticDefinitionObjects(location, provider);
+            var selected = new MetaSemanticViewStore(acl, Optional.of(definitions), context);
+            var view = new SemanticViewId("tenant-a", "lake", "mixed", "metrics");
+            meta.semanticResult = row -> row.setAbsent(SemanticAbsent.getDefaultInstance());
+            assertThat(selected.findVersion(view, 2, SemanticViewStore.Purpose.CREATE)).isEmpty();
+            assertThat(meta.lastSemantic.getVersion().getPurpose()).isEqualTo(SemanticVersionQuery.Purpose.CREATE);
+            String json = """
+                    {"logicalTables":[{"name":"events","source":"lake.raw.events"}]}""";
+            String sha = Sha256Digests.sha256Hex(json);
+            String path = SemanticDefinitionObjects.path("tenant-a", "q-original", sha);
+            byte[] bytes = json.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            var revision = location.exactTarget(path, bytes.length).acknowledged("version-1");
+            provider.contents.put(path, new AtomicReference<>(bytes));
+            var entry = SemanticVersionObservation.newBuilder().setView("metrics").setVersion(2)
+                    .setOwnerPrincipal("bob").setCreatedAt(at(now)).setValidated(true)
+                    .setDefinitionSha256(ByteString.copyFrom(HexFormat.of().parseHex(sha)))
+                    .setCanonicalDefinitionRef(semanticReference(revision, sha))
+                    .addSources(SemanticSourceTable.newBuilder().setCatalog("lake").setSchema("raw").setTable("events"))
+                    .build();
+            meta.semanticResult = row -> row.setVersion(entry);
+            assertThat(selected.findVersion(view, 2, SemanticViewStore.Purpose.PUBLISH).orElseThrow().definitionJson())
+                    .isEqualTo(json);
+            assertThat(meta.lastSemantic.getVersion().getPurpose()).isEqualTo(SemanticVersionQuery.Purpose.PUBLISH);
+            assertThat(provider.reusedHeads).hasValue(0);
+            assertThat(provider.verifiedHeads).hasValue(1);
+            var wrong = location.exactTarget(SemanticDefinitionObjects.path("tenant-b", "q-original", sha),
+                    bytes.length).acknowledged("version-1");
+            var foreign = semanticReference(wrong, sha);
+            meta.semanticResult = row -> row.setVersion(entry.toBuilder().setCanonicalDefinitionRef(foreign));
+            assertThatThrownBy(() -> selected.findVersion(view, 2, SemanticViewStore.Purpose.PUBLISH))
+                    .isInstanceOf(PangrovaException.class).hasMessageContaining("could not be verified");
+            assertThat(provider.verifiedHeads).hasValue(1);
+            meta.semanticResult = row -> row.setVersion(entry.toBuilder().setSources(
+                    0, entry.getSources(0).toBuilder().setTable("foreign")));
+            assertThatThrownBy(() -> selected.findVersion(view, 2, SemanticViewStore.Purpose.PUBLISH))
+                    .isInstanceOf(PangrovaException.class).hasMessageContaining("could not be verified");
+            meta.semanticResult = row -> row.setVersion(entry);
+            provider.contents.get(path).set(new byte[bytes.length]);
+            assertThatThrownBy(() -> selected.findVersion(view, 2, SemanticViewStore.Purpose.PUBLISH))
+                    .isInstanceOf(PangrovaException.class).hasMessageContaining("could not be verified");
+            assertThat(provider.puts).hasValue(0);
+        }
+    }
+
+    private static ByteString semanticReference(ExactObjectRevision revision, String digest)
+            throws java.io.IOException {
+        var bytes = new java.io.ByteArrayOutputStream();
+        try (var out = new java.io.DataOutputStream(bytes)) {
+            out.writeByte(1);
+            out.write(HexFormat.of().parseHex(revision.scopeSha256()));
+            out.writeUTF(revision.objectKey());
+            out.writeUTF(revision.versionId());
+            out.writeLong(revision.sizeBytes());
+            out.write(HexFormat.of().parseHex(digest));
+        }
+        return ByteString.copyFrom(bytes.toByteArray());
+    }
+
+    @Test
     void semanticStatementChecksAllTargetsOnOneRosterWithoutOpeningTableAccess() throws Exception {
         try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
             fixture.runtime.start(18080);
@@ -2182,6 +2353,34 @@ final class CoordinatorMetaRuntimeTlsTest {
                 org.pangrova.connector.api.session.ConnectorSession session,
                 org.pangrova.connector.api.metadata.table.ConnectorTableHandle handle) {
             return org.pangrova.connector.api.metadata.table.TableStatistics.UNKNOWN;
+        }
+    }
+
+    @Test
+    void semanticProviderRequiresItsOwnCurrentEnrollmentAndClosesWithRuntime() throws Exception {
+        try (var fixture = new MetaAuthorityFixture(true, true)) {
+            var runtime = new CoordinatorMetaRuntime(fixture.selected, COORDINATOR_ID, INCARNATION,
+                    "coordinator.example", NATIVE, CoordinatorMetaRuntime.Tuning.defaults(), fixture.sqlSessionSettings);
+            try (runtime) {
+                runtime.start(18080);
+                var selected = runtime.semanticDefinitionProvider().orElseThrow();
+                var deadline = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(3));
+                var workflow = MetaCallDeadline.start(deadline, Duration.ofSeconds(3));
+                var proof = selected.currentProviderActor(deadline, workflow);
+                assertThat(selected.requireProviderActor(proof, workflow).certificate())
+                        .isEqualTo(fixture.selected.semanticDefinitionProvider().orElseThrow().leafSha256());
+                assertThatThrownBy(() -> runtime.semanticDefinitionAuthority().requireProviderActor(proof, workflow))
+                        .isInstanceOf(io.grpc.StatusRuntimeException.class);
+                assertThatThrownBy(() -> runtime.catalogConfigProviderAuthority().requireProviderActor(proof, workflow))
+                        .isInstanceOf(io.grpc.StatusRuntimeException.class);
+                runtime.beginDrain();
+                assertThatThrownBy(runtime::semanticDefinitionProvider).isInstanceOf(IllegalStateException.class);
+            }
+            assertThatThrownBy(runtime::semanticDefinitionProvider).isInstanceOf(IllegalStateException.class);
+            fixture.sourceAuthority.definitionLeaf = fixture.clientLeaf;
+            assertThatThrownBy(() -> new CoordinatorMetaRuntime(fixture.selected, COORDINATOR_ID, INCARNATION,
+                    "coordinator.example", NATIVE, CoordinatorMetaRuntime.Tuning.defaults(), fixture.sqlSessionSettings))
+                    .isInstanceOf(io.grpc.StatusRuntimeException.class);
         }
     }
 
@@ -3813,6 +4012,10 @@ final class CoordinatorMetaRuntimeTlsTest {
         }
 
         MetaAuthorityFixture(boolean catalogWriter) throws Exception {
+            this(catalogWriter, false);
+        }
+
+        MetaAuthorityFixture(boolean catalogWriter, boolean definitions) throws Exception {
             authority = new TestTlsAuthority(temporary);
             serverIdentity = authority.issue("meta", "localhost", false);
             clientIdentity = authority.issue("coordinator", "localhost", false);
@@ -3833,6 +4036,12 @@ final class CoordinatorMetaRuntimeTlsTest {
                     fingerprint(issuerIdentity.certificateChain()), "authentication-issuer",
                     fingerprint(providerIdentity.certificateChain()), "query-journal-provider"));
             var writer = catalogWriter ? authority.issue("catalog-config-provider", "localhost", false) : null;
+            var semantic = definitions ? authority.issue("semantic-definition-provider", "localhost", false) : null;
+            if (semantic != null) {
+                String leaf = fingerprint(semantic.certificateChain());
+                roles.put(leaf, "semantic-definition-provider");
+                sourceAuthority.definitionLeaf = ByteString.copyFrom(HexFormat.of().parseHex(leaf));
+            }
             if (writer != null) {
                 String leaf = fingerprint(writer.certificateChain());
                 roles.put(leaf, "catalog-config-provider");
@@ -3854,6 +4063,11 @@ final class CoordinatorMetaRuntimeTlsTest {
             } else {
                 var values = PangrovaCoordinatorMainTest.catalogWriterConfig(authority.root(), clientIdentity,
                         issuerIdentity, providerIdentity, writer, temporary.toRealPath());
+                if (semantic != null) {
+                    values.put("meta.client.semantic-definition-provider.certificate-chain",
+                            semantic.certificateChain().toString());
+                    values.put("meta.client.semantic-definition-provider.private-key", semantic.privateKey().toString());
+                }
                 values.put("meta.client.port", Integer.toString(port));
                 values.put("meta.client.group-id", HexFormat.of().formatHex(GROUP));
                 values.put("meta.client.peer-certificate-sha256", fingerprint(serverIdentity.certificateChain()));
@@ -3910,7 +4124,8 @@ final class CoordinatorMetaRuntimeTlsTest {
                 case "system/worker-registry/v1" -> "coordinator".equals(CLIENT_LEAF.get()) && member != null
                         && member.getLifecycle() == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY;
                 case "system/security-source-publication/v1" -> "authentication-issuer".equals(CLIENT_LEAF.get())
-                        || "catalog-config-provider".equals(CLIENT_LEAF.get());
+                        || "catalog-config-provider".equals(CLIENT_LEAF.get())
+                        || "semantic-definition-provider".equals(CLIENT_LEAF.get());
                 case "system/execution-owner/v1" -> "query-journal-provider".equals(CLIENT_LEAF.get());
                 default -> false;
             };

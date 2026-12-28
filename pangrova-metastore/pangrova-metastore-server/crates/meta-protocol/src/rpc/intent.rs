@@ -53,6 +53,7 @@ impl TryFrom<source_authority_mutation_request::Action> for SourceIntent {
             Action::FileSpace(v) => (Kind::FileSpace, v),
             Action::StorageProfile(v) => (Kind::StorageProfile, v),
             Action::ManagedIceberg(v) => (Kind::ManagedIceberg, v),
+            Action::Semantic(v) => (Kind::Semantic, v),
         };
         let tag = u16::try_from(tag as i32).map_err(|_| CodecError::Kind)?;
         Self::decode_body(tag, envelope.checked_body(tag)?)

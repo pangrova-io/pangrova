@@ -7,14 +7,18 @@ use meta_protocol::{
     source::{
         semantic::{
             semantic_schema_prefix, SemanticPurpose, SemanticQuery, SemanticRead, SemanticResult,
-            SemanticStatus, SemanticValidation, SemanticVersion, SemanticViewId,
+            SemanticStatus, SemanticValidation, SemanticViewId,
         },
         transport::SourceTransportActor,
     },
     storage::{PersistedLogId, PersistedStoredMembership},
 };
 
-fn visible_catalog(selected: &mut Selected<'_, '_>, tenant: &str, name: &str) -> io::Result<bool> {
+pub(in crate::source) fn visible_catalog(
+    selected: &mut Selected<'_, '_>,
+    tenant: &str,
+    name: &str,
+) -> io::Result<bool> {
     let Some(descriptor) = checked_acl_catalog(selected, Some(name))? else {
         return Ok(false);
     };
@@ -28,22 +32,20 @@ fn visible_catalog(selected: &mut Selected<'_, '_>, tenant: &str, name: &str) ->
                 .any(|allowed| allowed == tenant)))
 }
 
-fn readable_sources(
+pub(in crate::source) fn readable_sources(
     selected: &mut Selected<'_, '_>,
-    acl: &CurrentAcl<'_>,
-    principal: &str,
-    version: &SemanticVersion,
+    acl: &meta_protocol::source::acl::ScopePrivileges<'_>,
+    id: &SemanticViewId,
+    sources: &[meta_protocol::source::acl::TableIdentity],
 ) -> io::Result<bool> {
     // Sources are canonical and sorted by catalog, schema, table. Validate each additional
     // catalog once while retaining a separate exact table privilege check for every source.
-    let tenant = version.id.tenant.as_str();
-    let mut catalog = version.id.catalog.as_str();
-    for table in &version.sources {
+    let tenant = id.tenant.as_str();
+    let mut catalog = id.catalog.as_str();
+    for table in sources {
         if table.tenant != tenant
             || acl
-                .require_scope_privilege(
-                    principal,
-                    tenant,
+                .require(
                     &table.catalog,
                     Some(&table.schema),
                     Some(&table.table),
@@ -72,46 +74,40 @@ fn statuses(
 ) -> io::Result<SemanticResult> {
     let prefix =
         semantic_schema_prefix(selected.generation, tenant, catalog, schema).map_err(err)?;
-    let end = state::prefix_upper_bound(&prefix).map_err(err)?;
-    let mut cursor = selected
-        .view
-        .state_cursor(
-            StateFamily::State,
-            ScanStart::Inclusive(&prefix),
-            Some(&end),
-        )
-        .map_err(err)?;
+    use meta_protocol::source::semantic::{semantic_digest_key, SemanticCell};
     let mut statuses: Vec<SemanticStatus> = Vec::new();
     let mut publication = None;
-    loop {
-        let count = SOURCE_PAGE_RECORDS.min(limit - statuses.len());
-        let page = cursor.next_page(count, SOURCE_PAGE_BYTES).map_err(err)?;
-        if page.has_more && page.records.is_empty() {
-            return Err(err("Semantic View scan made no progress"));
-        }
-        for row in page.records {
-            if !row.key.starts_with(&prefix) {
-                return Err(err("Semantic View scan crossed its schema"));
-            }
-            let key = (Family::State, row.key.clone());
-            if (!selected.raw.contains_key(&key) && !selected.has_record_capacity())
-                || selected.cache_preimage(key, Some(row.value))?.is_none()
-            {
-                return Ok(SemanticResult::TooMany);
-            }
-            let Some((_, version)) = selected.semantic_version_at_key(row.key)? else {
-                if selected.exhausted {
-                    return Ok(SemanticResult::TooMany);
-                }
-                return Err(err("Semantic View version lost from pinned scan"));
+    let complete = selected.table_range::<SemanticCell>(&prefix, limit, |selected, page| {
+        let mut versions = Vec::with_capacity(page.rows.len());
+        let mut keys = Vec::with_capacity(page.rows.len());
+        for (at, cell) in page.rows {
+            let SemanticCell::Version(version) = cell else {
+                return Err(err("expected a Semantic View version in the ordered scan"));
             };
+            keys.push(
+                semantic_digest_key(selected.generation, &version.id, &version.definition_sha256)
+                    .map_err(err)?,
+            );
+            versions.push((at, version));
+        }
+        let Some(indexes) = selected.table_batch::<SemanticCell>(keys)? else {
+            return Ok(());
+        };
+        for ((at, version), index) in versions.into_iter().zip(indexes) {
+            let Some((revision, SemanticCell::Digest(digest))) = index.as_deref() else {
+                return Err(err("Semantic View scan lost a digest index"));
+            };
+            if at != *revision {
+                return Err(err("Semantic View scan found a torn digest index"));
+            }
+            digest.require_version(&version).map_err(err)?;
             if statuses
                 .last()
                 .is_none_or(|previous| previous.view != version.id.view)
             {
                 publication = selected.semantic_publication(&version.id)?;
                 if selected.exhausted {
-                    return Ok(SemanticResult::TooMany);
+                    return Ok(());
                 }
             }
             statuses.push(SemanticStatus {
@@ -124,13 +120,13 @@ fn statuses(
                 publication_epoch: publication.as_ref().map_or(0, |p| p.epoch),
             });
         }
-        if !page.has_more {
-            return Ok(SemanticResult::Statuses(statuses));
-        }
-        if statuses.len() == limit {
-            return Ok(SemanticResult::TooMany);
-        }
-    }
+        Ok(())
+    })?;
+    Ok(if complete {
+        SemanticResult::Statuses(statuses)
+    } else {
+        SemanticResult::TooMany
+    })
 }
 
 /// A missing version or publication is returned only after current target authorization.
@@ -174,10 +170,11 @@ pub fn read_semantic_view(
         return Ok(None);
     };
     let refs = owned.refs();
-    let acl = owned.view(&refs);
+    let Ok(acl) = owned.view(&refs).scope_privileges(principal, tenant) else {
+        return Ok(None);
+    };
     let permitted = |table: Option<&str>, privilege: &str| {
-        acl.require_scope_privilege(principal, tenant, catalog, Some(schema), table, privilege)
-            .is_ok()
+        acl.require(catalog, Some(schema), table, privilege).is_ok()
     };
     let allowed = match query {
         SemanticQuery::Version {
@@ -208,7 +205,7 @@ pub fn read_semantic_view(
         SemanticQuery::Version { view, version, .. } => {
             let value = selected.semantic_version(&id(view), *version)?;
             if let Some(candidate) = &value {
-                if !readable_sources(&mut selected, &acl, principal, candidate)? {
+                if !readable_sources(&mut selected, &acl, &candidate.id, &candidate.sources)? {
                     return Ok(None);
                 }
             }
@@ -217,7 +214,7 @@ pub fn read_semantic_view(
         SemanticQuery::Publication { view } => {
             let value = selected.semantic_publication_record(&id(view))?;
             if let Some((_, candidate)) = &value {
-                if !readable_sources(&mut selected, &acl, principal, candidate)? {
+                if !readable_sources(&mut selected, &acl, &candidate.id, &candidate.sources)? {
                     return Ok(None);
                 }
             }

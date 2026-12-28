@@ -112,15 +112,7 @@ impl<'a, 'b> Selected<'a, 'b> {
         checked_acl(&raw, id, self.previous).map(Some)
     }
     pub(super) fn source(&mut self, key: Vec<u8>) -> io::Result<Option<SourceCell>> {
-        let Some(raw) = self.get(key.clone())? else {
-            return Ok(None);
-        };
-        let (rev, v) = SourceCell::decode(&raw).map_err(err)?;
-        prior(rev, self.previous)?;
-        if v.key(self.generation).map_err(err)? != key {
-            return Err(err("selected source key/body mismatch"));
-        }
-        Ok(Some(v))
+        Ok(self.table_cell(key)?.map(|(_, cell)| cell))
     }
     pub(super) fn catalog(&mut self, key: Vec<u8>) -> io::Result<Option<CatalogCell>> {
         Ok(self.catalog_record(key)?.map(|(_, cell)| cell))
@@ -384,25 +376,37 @@ impl<'a, 'b> Selected<'a, 'b> {
         expected: &catalog::CatalogConfigActor,
         target: &MetaScopeRoute,
     ) -> io::Result<bool> {
+        self.source_provider_actor(
+            RootActorRole::CatalogConfigProvider,
+            expected.certificate_sha256,
+            expected.enrollment_revision,
+            target,
+        )
+    }
+    pub(super) fn source_provider_actor(
+        &mut self,
+        role: RootActorRole,
+        certificate: [u8; 32],
+        enrollment_revision: u64,
+        target: &MetaScopeRoute,
+    ) -> io::Result<bool> {
         let Some((root, _)) = self.active_route(ROOT_DIRECTORY_SCOPE)? else {
             return Ok(false);
         };
         if root.group_id != target.group_id {
             return Ok(false);
         }
-        let Some(raw) = self.get(
-            directory::actor_enrollment_key(self.generation, expected.certificate_sha256)
-                .map_err(err)?,
-        )?
+        let Some(raw) =
+            self.get(directory::actor_enrollment_key(self.generation, certificate).map_err(err)?)?
         else {
             return Ok(false);
         };
         let (rev, actor) = RootActorEnrollment::decode(&raw).map_err(err)?;
         prior(rev, self.previous)?;
         Ok(actor.active
-            && actor.role == RootActorRole::CatalogConfigProvider
-            && actor.certificate_sha256 == expected.certificate_sha256
-            && rev == expected.enrollment_revision
+            && actor.role == role
+            && actor.certificate_sha256 == certificate
+            && rev == enrollment_revision
             && actor.cluster_incarnation == target.cluster_incarnation
             && actor.root_authority_epoch == root.authority_epoch
             && actor.registry_authority_epoch == target.authority_epoch

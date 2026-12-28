@@ -37,7 +37,6 @@ import org.pangrova.semantic.api.identity.SemanticViewId;
 import org.pangrova.semantic.version.SemanticViewService;
 import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.semantic.api.version.SemanticViewOperations;
-import org.pangrova.semantic.api.version.SemanticViewStore;
 import org.pangrova.persistence.semantic.postgresql.JdbcSemanticViewStore;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.Statement;
@@ -80,7 +79,7 @@ class SemanticViewSqlIntegrationTest {
             "semantic-owner", Set.of("semantic-admin"), Map.of(), Instant.EPOCH);
 
     private DataSource dataSource;
-    private SemanticViewStore store;
+    private JdbcSemanticViewStore store;
     private QuerySession session;
 
     @BeforeEach

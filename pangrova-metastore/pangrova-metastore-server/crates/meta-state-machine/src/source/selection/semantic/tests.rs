@@ -60,9 +60,19 @@ fn create(selected: &mut Selected<'_, '_>, candidate: &SemanticVersion, batch: &
     else {
         panic!("expected an insertion")
     };
+    assert_eq!(index, candidate.digest_index());
+    let changes = selected
+        .plan_row(None, Some(candidate), 6)
+        .unwrap()
+        .unwrap();
+    assert_eq!(changes.len(), 2);
     selected.compare(batch).unwrap();
-    write(batch, SemanticCell::Version(Box::new(candidate.clone())), 6);
-    write(batch, SemanticCell::Digest(index), 6);
+    for change in changes {
+        let crate::source::Change::Put(key, value) = change else {
+            panic!("insert produced a delete")
+        };
+        batch.put(Family::State, &key, &value).unwrap();
+    }
 }
 
 fn publish(
@@ -287,6 +297,83 @@ fn selected_read_rejects_foreign_missing_invalid_and_future_rows() {
         assert_eq!(db.commit(seed).unwrap(), CommitOutcome::Applied);
         let pinned = db.read_view().unwrap();
         assert!(selected(&pinned).semantic_publication(&v.id).is_err());
+    }
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn logical_batch_preserves_missing_slots_shares_hits_and_rejects_partial_results() {
+    let (root, db, bounds) = source_test_db("semantic-aligned-batch");
+    let mut batch = AtomicBatch::new(bounds);
+    let v = semantic_version();
+    let digest = SemanticCell::Digest(v.digest_index());
+    let key = digest.key(2).unwrap();
+    let missing = semantic_publication_key(2, &v.id).unwrap();
+    write(&mut batch, digest, 6);
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    {
+        let pinned = db.read_view().unwrap();
+        let mut cut = selected(&pinned);
+        let keys = vec![missing.clone(), key.clone(), key.clone(), missing];
+        let hits = cut
+            .table_batch::<SemanticCell>(keys.clone())
+            .unwrap()
+            .unwrap();
+        assert_eq!(hits.len(), 4);
+        assert!(hits[0].is_none() && hits[3].is_none());
+        assert!(std::rc::Rc::ptr_eq(
+            hits[1].as_ref().unwrap(),
+            hits[2].as_ref().unwrap()
+        ));
+        assert_eq!(cut.raw.len(), 2);
+        let charged = cut.bytes;
+        assert!(cut
+            .table_batch::<SemanticCell>(vec![key; crate::source::SOURCE_PAGE_RECORDS + 1])
+            .is_err());
+        assert_eq!(cut.bytes, charged);
+        let mut constrained = selected(&pinned);
+        constrained.max_bytes = charged - 1;
+        assert!(constrained
+            .table_batch::<SemanticCell>(keys)
+            .unwrap()
+            .is_none());
+        assert!(constrained.exhausted);
+    }
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn logical_plan_checks_whole_preimage_before_returning_index_deletes() {
+    use crate::source::Change;
+    let (root, db, bounds) = source_test_db("semantic-preimage");
+    let v = semantic_version();
+    let mut batch = AtomicBatch::new(bounds);
+    for cell in v.records() {
+        write(&mut batch, cell, 6);
+    }
+    let mut occupied = v.clone();
+    occupied.id.view.push_str("_taken");
+    write(&mut batch, SemanticCell::Digest(occupied.digest_index()), 8);
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    {
+        let pinned = db.read_view().unwrap();
+        let mut cut = selected(&pinned);
+        assert!(cut
+            .plan_row(Some(&v), Some(&occupied), 9)
+            .unwrap()
+            .is_none());
+        assert!(cut.plan_row(Some(&v), None, 6).unwrap().is_none());
+        let deletes = cut.plan_row(Some(&v), None, 9).unwrap().unwrap();
+        assert_eq!(deletes.len(), 2);
+        for expected in v.records() {
+            let key = expected.key(2).unwrap();
+            assert!(deletes
+                .iter()
+                .any(|c| matches!(c, Change::Delete(k) if k == &key)));
+        }
+        assert!(cut.semantic_version(&v.id, v.version).unwrap().is_some());
     }
     drop(db);
     std::fs::remove_dir_all(root).unwrap();

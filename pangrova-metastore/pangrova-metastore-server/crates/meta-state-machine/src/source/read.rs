@@ -1,5 +1,5 @@
 use super::*;
-mod semantic;
+pub(super) mod semantic;
 pub use semantic::read_semantic_view;
 
 /// The caller pins the active source route and applied cut. Compare even a

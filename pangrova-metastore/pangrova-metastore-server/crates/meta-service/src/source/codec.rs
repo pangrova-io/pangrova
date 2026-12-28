@@ -263,6 +263,15 @@ pub(super) fn receipt(
             exclusive_namespace_sha256: exclusive_namespace_sha256.to_vec(),
             custody_root_sha256: custody_root_sha256.to_vec(),
         }),
+        SourceOutcome::Semantic(outcome) => O::Semantic(wire::SourceSemanticOutcome {
+            action: outcome.action.into(),
+            version: outcome.version,
+            definition_sha256: outcome.definition_sha256.to_vec(),
+            start_sha256: outcome.start_sha256.map(|v| v.to_vec()),
+            publication_epoch: outcome.publication_epoch,
+            existing: outcome.existing,
+            committed_at: outcome.committed_at.map(wire_time),
+        }),
         SourceOutcome::ManagedIcebergCatalog(outcome) => {
             O::ManagedIcebergCatalog(wire::ManagedIcebergCatalogOutcome {
                 action: outcome.action.into(),

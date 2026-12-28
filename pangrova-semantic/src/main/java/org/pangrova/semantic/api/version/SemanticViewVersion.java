@@ -19,9 +19,14 @@ package org.pangrova.semantic.api.version;
 
 import org.pangrova.semantic.api.identity.SemanticViewId;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.semantic.api.enums.SemanticViewValidationState;
+import org.pangrova.semantic.validation.SemanticViewDefinitionValidator;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
@@ -36,6 +41,16 @@ public record SemanticViewVersion(
         SemanticViewValidationState validationState,
         String validationMessage,
         Instant createdAt) {
+
+    /** Derive source identities only from the original canonical definition with a matching content digest. */
+    public List<QualifiedTableName> requireCanonicalSources() {
+        var verified = new SemanticViewDefinitionValidator().validate(definitionJson);
+        if (!verified.canonicalJson().equals(definitionJson) || !verified.sha256().equals(definitionSha256)) {
+            throw new PangrovaException(PangrovaErrorCode.SEMANTIC_STORE_ERROR,
+                    "Semantic View does not match its canonical definition and checksum");
+        }
+        return verified.sources();
+    }
 
     public SemanticViewVersion {
         Objects.requireNonNull(id, "id must not be null");

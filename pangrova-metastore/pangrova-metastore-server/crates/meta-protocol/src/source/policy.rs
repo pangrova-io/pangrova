@@ -679,7 +679,7 @@ impl SourceScopePolicy {
         }
         // Every original frame role is explicitly required for the complete
         // source task+stage product. No partial or provider-only activation.
-        if self.frame_provider.purpose_mask != 15
+        if self.frame_provider.purpose_mask & !super::semantic::DEFINITION_PURPOSE != 15
             || (self.frame_provider.provider == self.catalog_config_provider.provider
                 && !private_prefixes_disjoint(
                     &self.frame_provider.key_prefix,

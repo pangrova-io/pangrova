@@ -45,7 +45,7 @@ class JdbcSemanticViewStoreTest {
     private static final SemanticViewId VIEW =
             new SemanticViewId("tenant-a", "lake", "sales", "revenue");
 
-    private SemanticViewStore store;
+    private JdbcSemanticViewStore store;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -55,11 +55,11 @@ class JdbcSemanticViewStoreTest {
 
     @Test
     void storesImmutableVersionsAndPublishesWithCompareAndSet() {
-        store.createVersion(version(1, SemanticViewValidationState.VALIDATED, null));
-        store.createVersion(version(2, SemanticViewValidationState.INVALID, "unknown measure"));
-        store.createVersion(version(3, SemanticViewValidationState.VALIDATED, null));
+        store.createVersion(version(1, SemanticViewValidationState.VALIDATED, null), false);
+        store.createVersion(version(2, SemanticViewValidationState.INVALID, "unknown measure"), false);
+        store.createVersion(version(3, SemanticViewValidationState.VALIDATED, null), false);
 
-        assertThat(store.findVersion(VIEW, 1).orElseThrow())
+        assertThat(store.findVersion(VIEW, 1, SemanticViewStore.Purpose.CREATE).orElseThrow())
                 .satisfies(stored -> {
                     assertThat(stored.id()).isEqualTo(VIEW);
                     assertThat(stored.version()).isEqualTo(1);
@@ -72,25 +72,25 @@ class JdbcSemanticViewStoreTest {
                 .containsExactly(1L, 2L, 3L);
 
         assertThat(store.publishVersion(
-                VIEW, 1, OptionalLong.empty(), "release-owner", NOW.plusSeconds(1)))
+                selected(1), OptionalLong.empty(), "release-owner", NOW.plusSeconds(1)))
                 .hasValueSatisfying(publication -> {
                     assertThat(publication.activeVersion()).isEqualTo(1);
                     assertThat(publication.publicationEpoch()).isEqualTo(1);
                 });
         assertThat(store.publishVersion(
-                VIEW, 3, OptionalLong.empty(), "racing-owner", NOW.plusSeconds(2)))
+                selected(3), OptionalLong.empty(), "racing-owner", NOW.plusSeconds(2)))
                 .isEmpty();
         assertThat(store.publishVersion(
-                VIEW, 3, OptionalLong.of(99), "stale-owner", NOW.plusSeconds(2)))
+                selected(3), OptionalLong.of(99), "stale-owner", NOW.plusSeconds(2)))
                 .isEmpty();
 
         assertThatThrownBy(() -> store.publishVersion(
-                VIEW, 2, OptionalLong.of(1), "release-owner", NOW.plusSeconds(2)))
+                selected(2), OptionalLong.of(1), "release-owner", NOW.plusSeconds(2)))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("invalid Semantic View");
 
         assertThat(store.publishVersion(
-                VIEW, 3, OptionalLong.of(1), "release-owner", NOW.plusSeconds(3)))
+                selected(3), OptionalLong.of(1), "release-owner", NOW.plusSeconds(3)))
                 .hasValueSatisfying(publication ->
                         assertThat(publication.publicationEpoch()).isEqualTo(2));
         assertThat(store.findActiveVersion(VIEW).orElseThrow())
@@ -126,13 +126,14 @@ class JdbcSemanticViewStoreTest {
         var invalid = "{\"definition\":\"" + largeContent + "\",\"version\":3}";
         var second = new SemanticViewId("tenant-a", "lake", "sales", "z-new-view");
         store.createVersion(new SemanticViewVersion(VIEW, 1, "semantic-owner", first,
-                Sha256Digests.sha256Hex(first), SemanticViewValidationState.VALIDATED, null, NOW));
+                Sha256Digests.sha256Hex(first), SemanticViewValidationState.VALIDATED, null, NOW), false);
         store.createVersion(new SemanticViewVersion(VIEW, 2, "next-owner", next,
-                Sha256Digests.sha256Hex(next), SemanticViewValidationState.VALIDATED, null, NOW.plusSeconds(2)));
+                Sha256Digests.sha256Hex(next), SemanticViewValidationState.VALIDATED, null, NOW.plusSeconds(2)), false);
         store.createVersion(new SemanticViewVersion(second, 1, "unpublished-owner", invalid,
                 Sha256Digests.sha256Hex(invalid), SemanticViewValidationState.INVALID,
-                "unknown measure", NOW.plusSeconds(3)));
-        store.publishVersion(VIEW, 2, OptionalLong.empty(), "release-owner", NOW.plusSeconds(4));
+                "unknown measure", NOW.plusSeconds(3)), false);
+        store.publishVersion(
+                selected(2), OptionalLong.empty(), "release-owner", NOW.plusSeconds(4));
 
         var statuses = store.listVersionStatuses("tenant-a", "lake", "sales", 3);
         assertThat(statuses).hasSize(3);
@@ -147,26 +148,26 @@ class JdbcSemanticViewStoreTest {
         assertThat(store.listVersionStatuses("tenant-a", "lake", "sales", 2))
                 .containsExactlyElementsOf(statuses.subList(0, 2));
 
-        assertThat(store.findVersion(VIEW, 1).orElseThrow().definitionJson())
+        assertThat(store.findVersion(VIEW, 1, SemanticViewStore.Purpose.CREATE).orElseThrow().definitionJson())
                 .contains(largeContent);
         assertThat(store.listVersions(VIEW)).hasSize(2);
     }
 
     @Test
     void publicationEpochPreventsAbaAndFencesConcurrentPublishers() throws Exception {
-        store.createVersion(version(1, SemanticViewValidationState.VALIDATED, null));
-        store.createVersion(version(3, SemanticViewValidationState.VALIDATED, null));
-        store.createVersion(version(4, SemanticViewValidationState.VALIDATED, null));
+        store.createVersion(version(1, SemanticViewValidationState.VALIDATED, null), false);
+        store.createVersion(version(3, SemanticViewValidationState.VALIDATED, null), false);
+        store.createVersion(version(4, SemanticViewValidationState.VALIDATED, null), false);
         assertThat(store.publishVersion(
-                VIEW, 1, OptionalLong.empty(), "owner", NOW)).isPresent();
+                selected(1), OptionalLong.empty(), "owner", NOW)).isPresent();
         assertThat(store.publishVersion(
-                VIEW, 3, OptionalLong.of(1), "owner", NOW.plusSeconds(1)))
+                selected(3), OptionalLong.of(1), "owner", NOW.plusSeconds(1)))
                 .get().extracting(SemanticViewPublication::publicationEpoch).isEqualTo(2L);
         assertThat(store.publishVersion(
-                VIEW, 1, OptionalLong.of(2), "owner", NOW.plusSeconds(2)))
+                selected(1), OptionalLong.of(2), "owner", NOW.plusSeconds(2)))
                 .get().extracting(SemanticViewPublication::publicationEpoch).isEqualTo(3L);
         assertThat(store.publishVersion(
-                VIEW, 4, OptionalLong.of(1), "stale", NOW.plusSeconds(3))).isEmpty();
+                selected(4), OptionalLong.of(1), "stale", NOW.plusSeconds(3))).isEmpty();
 
         List<Optional<SemanticViewPublication>> results = racePublications(3);
         assertThat(results).filteredOn(Optional::isPresent).hasSize(1);
@@ -201,7 +202,7 @@ class JdbcSemanticViewStoreTest {
         ready.countDown();
         assertThat(start.await(10, TimeUnit.SECONDS)).isTrue();
         return store.publishVersion(
-                VIEW, version, OptionalLong.of(expectedEpoch),
+                selected(version), OptionalLong.of(expectedEpoch),
                 "publisher-" + version, NOW.plusSeconds(version));
     }
 
@@ -209,13 +210,17 @@ class JdbcSemanticViewStoreTest {
     void duplicateVersionsFailAndTenantIdentityDoesNotLeak() {
         SemanticViewVersion version = version(
                 1, SemanticViewValidationState.VALIDATED, null);
-        store.createVersion(version);
+        store.createVersion(version, false);
 
-        assertThatThrownBy(() -> store.createVersion(version))
+        assertThatThrownBy(() -> store.createVersion(version, false))
                 .isInstanceOf(SemanticStoreException.class);
         assertThat(store.findVersion(
-                new SemanticViewId("tenant-b", "lake", "sales", "revenue"), 1))
+                new SemanticViewId("tenant-b", "lake", "sales", "revenue"), 1, SemanticViewStore.Purpose.PUBLISH))
                 .isEmpty();
+    }
+
+    private SemanticViewVersion selected(long version) {
+        return store.findVersion(VIEW, version, SemanticViewStore.Purpose.PUBLISH).orElseThrow();
     }
 
     private static SemanticViewVersion version(

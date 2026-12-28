@@ -29,6 +29,18 @@ final class SourceBootstrapCodecTest {
     private static byte[] bytes(String value) { return value.getBytes(StandardCharsets.UTF_8); }
 
     @Test
+    void semanticDefinitionPurposeIsExplicitAndBoundToTheFramePolicy() {
+        var ordinary = new SourceBootstrapCodec.FramePolicy(1, fill(11), "private/frame", 15);
+        var semantic = new SourceBootstrapCodec.FramePolicy(1, fill(11), "private/frame", 31);
+        assertEquals(31, semantic.purposeMask());
+        assertEquals(false, java.util.Arrays.equals(ordinary.commitment(), semantic.commitment()));
+        for (int mask : new int[] {0, 14, 16, 30, 32, 47, 63, 287}) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> new SourceBootstrapCodec.FramePolicy(1, fill(11), "private/frame", mask));
+        }
+    }
+
+    @Test
     void importedLanceHistoryRequiresExactDependenciesAndPhysicalKeys() throws Exception {
         var history = LiveLanceTaskRegistration.history();
         var roster = SourceBootstrapCodec.rosterSummary(history);

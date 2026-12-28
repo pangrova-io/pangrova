@@ -229,6 +229,23 @@ baseline contains catalogs, the operator must configure the exact versioned
 catalog config provider route under `meta.catalog-config-provider.storage.*`;
 a missing or unsupported provider fails startup before `MarkReady`.
 
+Creating immutable Semantic View definitions requires a separately enrolled
+`SemanticDefinitionProvider` (role 9) on a dedicated Meta QUERY host with
+`metadata.enabled=false`. Set both
+`meta.client.semantic-definition-provider.certificate-chain` and
+`meta.client.semantic-definition-provider.private-key`. The key pair must
+differ from the Coordinator, Worker, AuthenticationIssuer, QueryJournalProvider
+and CatalogConfigProvider identities. The host verifies the provider leaf,
+enrollment and selected source route before startup completes.
+
+Configure the versioned `meta.source-frame-provider.storage.*` route and
+authorize the semantic definition purpose in its source policy (mask `31`).
+Mask `15` covers only the four original frame purposes. Immutable definitions
+use the `semantic/definitions/` prefix on this route. A status listing reads
+only Meta. Reading a definition for publication requires the exact stored
+provider version and a matching content digest. A missing route, mismatched
+namespace or missing original version blocks the operation.
+
 Catalog configuration writes require a separately enrolled
 `CatalogConfigProvider` (role 7). Configure this write identity only on
 the dedicated Meta QUERY host with `metadata.enabled=false`. Set both
@@ -486,6 +503,8 @@ synthetic record or fallback provider is used.
 | `meta.client.authentication-issuer.private-key` | path | — | Enrolled AuthenticationIssuer PEM private key; required in Meta mode for SQL session admission |
 | `meta.client.query-journal-provider.certificate-chain` | path | — | Enrolled QueryJournalProvider service PEM leaf and chain on the selected Meta endpoint; required in Meta mode for accepted query assignments |
 | `meta.client.query-journal-provider.private-key` | path | — | Enrolled QueryJournalProvider PEM private key; required in Meta mode for accepted query assignments |
+| `meta.client.semantic-definition-provider.certificate-chain` | path | — | Dedicated SemanticDefinitionProvider PEM leaf and chain for immutable definition creation |
+| `meta.client.semantic-definition-provider.private-key` | path | — | Dedicated SemanticDefinitionProvider PEM private key required with its certificate chain |
 | `meta.client.catalog-config-provider.certificate-chain` | path | — | Optional dedicated CatalogConfigProvider PEM leaf and chain for catalog configuration writes |
 | `meta.client.catalog-config-provider.private-key` | path | — | Dedicated CatalogConfigProvider PEM private key required with its certificate chain |
 | `meta.query-journal-provider.storage.*` | — | Exact versioned S3/OSS route (provider, credentials, HTTPS endpoint, region, root URI, scope name, path style, SSE, S3 expected owner) used with the dedicated QueryJournalProvider channel and configured accessor to store and verify immutable accepted query journal events; required in Meta mode |

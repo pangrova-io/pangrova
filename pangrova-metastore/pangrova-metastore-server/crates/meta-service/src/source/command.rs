@@ -45,6 +45,12 @@ pub(super) async fn mutate(
                     receipt: Some(receipt(r)?),
                 }))
             }
+            TypedResponse::SemanticEntered { receipt: r } => {
+                Ok(R::Entered(wire::SourceAuthorityEntered {
+                    kind: wire::source_authority_entered::Kind::Semantic as i32,
+                    receipt: Some(receipt(r)?),
+                }))
+            }
             TypedResponse::SourceAuthorityRejected { reason, .. } => {
                 Ok(R::Unavailable(rejected(reason)))
             }

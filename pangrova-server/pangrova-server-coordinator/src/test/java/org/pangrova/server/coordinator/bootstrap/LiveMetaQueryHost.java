@@ -70,7 +70,8 @@ public final class LiveMetaQueryHost {
     public static void verifyDedicatedStoreSelection() {
         assertThatThrownBy(() -> Class.forName("org.pangrova.persistence.semantic.postgresql.JdbcSemanticViewStore",
                 false, LiveMetaQueryHost.class.getClassLoader())).isInstanceOf(ClassNotFoundException.class);
-        assertThat(QueryBootstrap.semanticViewStore(null)).isEmpty();
+        assertThat(org.pangrova.semantic.api.version.SemanticViewStore.class)
+                .isAssignableFrom(MetaSemanticViewStore.class);
     }
 
     private static ObjectLocation location(String purpose) {

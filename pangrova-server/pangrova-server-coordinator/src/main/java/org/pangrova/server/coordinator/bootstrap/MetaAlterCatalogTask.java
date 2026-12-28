@@ -5,7 +5,6 @@ import org.pangrova.coordinator.query.statement.dml.DmlExpressionEvaluator;
 import org.pangrova.metadata.api.exception.CatalogBackendException;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.parser.api.ast.statement.AlterCatalogStatement;
-import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.enums.StatementCategory;
 import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.query.dispatch.StatementResult;
@@ -25,20 +24,8 @@ record MetaAlterCatalogTask(CoordinatorMetaCatalogAuthority authority, MetaCatal
     @Override
     public StatementResult execute(AlterCatalogStatement statement, StatementExecutionContext context) {
         var session = context.session();
-        var selection = session.sqlSessionAdmission().orElseThrow(
-                () -> new SecurityException("ALTER CATALOG requires an authenticated SQL session"));
-        var binding = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(selection);
-        var state = context.stateMachine();
-        var admitted = state.journalEvent(QueryState.QUEUED, () -> {
-            throw new IllegalStateException("Missing initial catalog DDL event");
-        });
-        if (!context.queryId().equals(selection.queryId()) || !context.queryId().equals(session.queryId())
-                || !binding.owner().anchor().equals(state.journalGrant())
-                || !binding.acceptanceSha256().equals(state.journalAcceptanceSha256(admitted))
-                || !binding.subject().tenant().equals(session.tenantId())
-                || !binding.subject().principal().equals(session.userIdentity().principal())) {
-            throw new SecurityException("Catalog alteration differs from its original execution");
-        }
+        var binding = CoordinatorMetaSqlSessionAdmission.requireDdl(context);
+        var selection = session.sqlSessionAdmission().orElseThrow();
         var access = authority.requireAlter(session.userIdentity(), statement.name());
         if (!session.tenantId().equals(access.tenant())) throw new SecurityException("Catalog tenant changed");
         var snapshot = access.catalog(statement.name()).orElseThrow();
@@ -50,7 +37,7 @@ record MetaAlterCatalogTask(CoordinatorMetaCatalogAuthority authority, MetaCatal
         var request = new CatalogConfigPublication.Request(session.tenantId(), binding.subject().principal(),
                 binding.owner(), deadline, workflow, draft -> {
                     access.requireLive();
-                    state.journalAcceptanceSha256(admitted);
+                    CoordinatorMetaSqlSessionAdmission.requireDdl(context);
                     return CoordinatorMetaSqlSessionAdmission.attestCatalog(selection, runtime.sourceIssuerAuthority(),
                             draft, deadline, workflow);
                 });

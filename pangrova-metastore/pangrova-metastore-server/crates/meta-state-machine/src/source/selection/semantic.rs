@@ -2,7 +2,7 @@
 //! One selected state cut for exact Semantic View point reads. Every positive and absent
 //! preimage participates in Selected::compare. As for other selectors, exhaustion is not
 //! evidence of absence: the caller must reject an exhausted selection before admission.
-use crate::source::{err, prior, Selected};
+use crate::source::{err, table::LogicalRow, Selected};
 use meta_protocol::{
     index::Hash,
     source::semantic::{
@@ -15,23 +15,29 @@ use std::io;
 #[cfg(test)]
 mod tests;
 
+impl LogicalRow for SemanticVersion {
+    type Cell = SemanticCell;
+    fn records(&self) -> Vec<Self::Cell> {
+        vec![
+            SemanticCell::Version(Box::new(self.clone())),
+            SemanticCell::Digest(self.digest_index()),
+        ]
+    }
+}
+
+impl LogicalRow for SemanticPublication {
+    type Cell = SemanticCell;
+    fn records(&self) -> Vec<Self::Cell> {
+        vec![SemanticCell::Publication(self.clone())]
+    }
+}
+
 impl Selected<'_, '_> {
-    fn semantic_row(&mut self, key: Vec<u8>) -> io::Result<Option<(u64, SemanticCell)>> {
-        if self.exhausted {
-            return Ok(None);
-        }
-        let Some(raw) = self.get(key.clone())? else {
-            return Ok(None);
-        };
-        let (revision, cell) = SemanticCell::decode(&raw).map_err(err)?;
-        prior(revision, self.previous)?;
-        if cell.key(self.generation).map_err(err)? != key {
-            return Err(err("selected Semantic View key/body mismatch"));
-        }
-        if let SemanticCell::Version(version) = &cell {
-            version.require_at(self.applied).map_err(err)?;
-        }
-        Ok(Some((revision, cell)))
+    pub(in crate::source) fn semantic_row(
+        &mut self,
+        key: Vec<u8>,
+    ) -> io::Result<Option<(u64, SemanticCell)>> {
+        self.table_cell(key)
     }
 
     fn semantic_version_record(

@@ -151,12 +151,16 @@ final class QueryBootstrap {
 
     private org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection metaCatalogProjection;
 
+    private java.util.Optional<SemanticDefinitionObjects> semanticDefinitions;
+
     void configureMetaCatalogAuthority(
             org.pangrova.metadata.api.catalog.CatalogMetadataAuthority authority,
-            org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection projection) {
+            org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection projection,
+            java.util.Optional<SemanticDefinitionObjects> definitions) {
         if (metaCatalogAuthority != null || queryManager != null) {
             throw new IllegalStateException("Meta catalog metadata authority must be bound before query startup");
         }
+        semanticDefinitions = java.util.Objects.requireNonNull(definitions, "definitions");
         metaCatalogProjection = java.util.Objects.requireNonNull(projection, "projection");
         metaCatalogAuthority = java.util.Objects.requireNonNull(authority, "authority");
     }
@@ -788,14 +792,6 @@ final class QueryBootstrap {
         return materializationFactory;
     }
 
-    static java.util.Optional<org.pangrova.semantic.api.version.SemanticViewStore> semanticViewStore(
-            javax.sql.DataSource dataSource) {
-        // A constructor reference resolves the JDBC class even when Optional.map has no value.
-        if (dataSource == null) return java.util.Optional.empty();
-        return java.util.Optional.of(
-                new org.pangrova.persistence.semantic.postgresql.JdbcSemanticViewStore(dataSource));
-    }
-
     /** Builds the execution wiring, dispatcher, and speculative dependencies. */
     private void wireExecutionContext(SqlCompiler compiler,
             IndexAwareSplitFetcher indexedReads, CatalogRegistry catalog) {
@@ -809,12 +805,11 @@ final class QueryBootstrap {
         if (publishedReads != null && generatedAnnRead != null) {
             publishedReads.installGeneratedAnnRead(generatedAnnRead);
         }
-        var semanticViewStore = semanticViewStore(metadataDataSource);
         var featureViewService =
                 materializationFactory.createFeatureView(catalog, this::validateArtifactSnapshot);
         queryExecutionBootstrap = new QueryExecutionBootstrap(config, tracingProvider, accessControl,
                 metadataBootstrap, moduleBootstrap, streamingBootstrap, coordinationService,
-                writeCommitTracker, generatedValueMaterialization, semanticViewStore,
+                writeCommitTracker, generatedValueMaterialization,
                 featureViewService, materializationFactory.createTrainingDataset(
                         catalog, auditEmitter(), this::validateArtifactSnapshot),
                 embeddingModelRegistry,
@@ -823,7 +818,8 @@ final class QueryBootstrap {
                 fileServices);
         queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (metaCatalogAuthority != null) {
-            queryExecutionBootstrap.configureMetaCatalogAuthority(metaCatalogAuthority, metaCatalogProjection);
+            queryExecutionBootstrap.configureMetaCatalogAuthority(
+                    metaCatalogAuthority, metaCatalogProjection, semanticDefinitions);
         }
         if (metaControlEpoch != null) {
             queryExecutionBootstrap.configureMetaTaskAuthority(metaControlEpoch,

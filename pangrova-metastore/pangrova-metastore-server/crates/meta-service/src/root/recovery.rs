@@ -235,6 +235,7 @@ fn decode(w: wire::RootRecoveryMutationRequest) -> Result<RootRecoveryControlReq
                 6 => RootActorRole::Shuffle,
                 7 => RootActorRole::CatalogConfigProvider,
                 8 => RootActorRole::QueryJournalProvider,
+                9 => RootActorRole::SemanticDefinitionProvider,
                 _ => return Err(invalid("invalid exact enrollment role")),
             };
             RootRecoveryControlAction::Enroll(RootActorEnrollmentRequest {

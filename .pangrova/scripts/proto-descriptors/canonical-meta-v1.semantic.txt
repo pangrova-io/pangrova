@@ -609,6 +609,7 @@ file {
       value { name: "DEADLINE" number: 8 }
       value { name: "ARCHIVE_UNAVAILABLE" number: 9 }
       value { name: "UNAVAILABLE" number: 10 }
+      value { name: "STALE_PUBLICATION_EPOCH" number: 11 }
     }
   }
   message_type {
@@ -2614,6 +2615,7 @@ file {
     value { name: "ROOT_ENROLLMENT_ROLE_SHUFFLE" number: 6 }
     value { name: "ROOT_ENROLLMENT_ROLE_CATALOG_CONFIG_PROVIDER" number: 7 }
     value { name: "ROOT_ENROLLMENT_ROLE_QUERY_JOURNAL_PROVIDER" number: 8 }
+    value { name: "ROOT_ENROLLMENT_ROLE_SEMANTIC_DEFINITION_PROVIDER" number: 9 }
   }
   service {
     name: "RootRecoveryControlService"
@@ -2767,6 +2769,7 @@ file {
     field { name: "file_space" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "fileSpace" }
     field { name: "storage_profile" number: 22 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "storageProfile" }
     field { name: "managed_iceberg" number: 23 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "managedIceberg" }
+    field { name: "semantic" number: 24 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "semantic" }
     oneof_decl { name: "action" }
     reserved_range { start: 5 end: 10 }
   }
@@ -2944,6 +2947,18 @@ file {
     oneof_decl { name: "_profile" }
   }
   message_type {
+    name: "SourceSemanticOutcome"
+    field { name: "action" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "action" }
+    field { name: "version" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "version" }
+    field { name: "definition_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "definitionSha256" }
+    field { name: "start_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "startSha256" proto3_optional: true }
+    field { name: "publication_epoch" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "publicationEpoch" proto3_optional: true }
+    field { name: "existing" number: 6 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "existing" }
+    field { name: "committed_at" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "committedAt" }
+    oneof_decl { name: "_start_sha256" }
+    oneof_decl { name: "_publication_epoch" }
+  }
+  message_type {
     name: "SourceAuthorityMutationReceipt"
     field { name: "operation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
     field { name: "intent_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
@@ -2966,6 +2981,7 @@ file {
     field { name: "file_space" number: 24 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceFileSpaceOutcome" oneof_index: 0 json_name: "fileSpace" }
     field { name: "storage_profile" number: 25 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceStorageProfileOutcome" oneof_index: 0 json_name: "storageProfile" }
     field { name: "managed_iceberg_catalog" number: 26 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergCatalogOutcome" oneof_index: 0 json_name: "managedIcebergCatalog" }
+    field { name: "semantic" number: 27 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSemanticOutcome" oneof_index: 0 json_name: "semantic" }
     oneof_decl { name: "outcome" }
     oneof_decl { name: "_applied_revision" }
     reserved_range { start: 5 end: 10 }
@@ -2981,6 +2997,7 @@ file {
       value { name: "TASK" number: 2 }
       value { name: "CATALOG_CONFIG" number: 3 }
       value { name: "NATIVE_PROVIDER" number: 4 }
+      value { name: "SEMANTIC" number: 5 }
     }
   }
   message_type {
@@ -3547,6 +3564,7 @@ file {
     value { name: "SOURCE_INTENT_KIND_MANAGED_ICEBERG" number: 40 }
     value { name: "SOURCE_INTENT_KIND_FILE_SPACE" number: 41 }
     value { name: "SOURCE_INTENT_KIND_STORAGE_PROFILE" number: 42 }
+    value { name: "SOURCE_INTENT_KIND_SEMANTIC" number: 43 }
   }
   enum_type {
     name: "CatalogConfigTransferReadPurpose"

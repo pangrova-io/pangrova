@@ -2,6 +2,10 @@
 //! document and its dependencies. Apply must select the original verified transfer, authorize
 //! the actor and all dependencies, and write both uniqueness keys in one charged state batch.
 mod keys;
+mod transfer;
+mod write;
+pub use transfer::*;
+pub use write::*;
 mod read;
 pub use keys::*;
 pub use read::*;
@@ -22,6 +26,7 @@ use crate::{
     storage::{self, CodecError, Cursor, Kind, PersistedLogId},
 };
 
+const TRANSFER: u8 = 4;
 const VERSION: u8 = 1;
 const DIGEST: u8 = 2;
 const PUBLICATION: u8 = 3;
@@ -109,6 +114,43 @@ fn source_key(table: &TableIdentity) -> (&str, &str, &str) {
     (&table.catalog, &table.schema, &table.table)
 }
 
+fn append_sources(
+    p: &mut Vec<u8>,
+    id: &SemanticViewId,
+    sources: &[TableIdentity],
+) -> Result<(), CodecError> {
+    if sources.is_empty() || sources.len() > MAX_SOURCES {
+        return Err(CodecError::Bounds);
+    }
+    p.extend((sources.len() as u16).to_be_bytes());
+    let mut previous = None;
+    for source in sources {
+        let key = source_key(source);
+        if source.tenant != id.tenant || previous.is_some_and(|prior| prior >= key) {
+            return Err(CodecError::Inconsistent);
+        }
+        for name in [key.0, key.1, key.2] {
+            identifier(name)?;
+        }
+        source.append(p)?;
+        if p.len() > MAX_CELL {
+            return Err(CodecError::Bounds);
+        }
+        previous = Some(key);
+    }
+    Ok(())
+}
+fn read_sources(r: &mut Cursor<'_>) -> Result<Vec<TableIdentity>, CodecError> {
+    let count = usize::from(r.u16()?);
+    if count == 0 || count > MAX_SOURCES {
+        return Err(CodecError::Bounds);
+    }
+    let mut sources = Vec::new();
+    for _ in 0..count {
+        sources.push(TableIdentity::read(r)?);
+    }
+    Ok(sources)
+}
 impl SemanticVersion {
     /// Exact immutable definition reference, encoded with the same bounds as the stored version.
     pub fn definition_reference(&self) -> Result<Vec<u8>, CodecError> {
@@ -139,25 +181,7 @@ impl SemanticVersion {
         }
         self.definition.append(p, MAX_DEFINITION_BYTES)?;
         p.extend(self.definition_sha256);
-        if self.sources.is_empty() || self.sources.len() > MAX_SOURCES {
-            return Err(CodecError::Bounds);
-        }
-        p.extend((self.sources.len() as u16).to_be_bytes());
-        let mut previous = None;
-        for source in &self.sources {
-            let key = source_key(source);
-            if source.tenant != self.id.tenant || previous.is_some_and(|prior| prior >= key) {
-                return Err(CodecError::Inconsistent);
-            }
-            for name in [key.0, key.1, key.2] {
-                identifier(name)?;
-            }
-            source.append(p)?;
-            if p.len() > MAX_CELL {
-                return Err(CodecError::Bounds);
-            }
-            previous = Some(key);
-        }
+        append_sources(p, &self.id, &self.sources)?;
         match &self.validation {
             SemanticValidation::Validated => p.push(1),
             SemanticValidation::Invalid(message) => {
@@ -192,14 +216,7 @@ impl SemanticVersion {
         let created_at = InstantValue::read(r)?;
         let definition = ImmutableObjectRef::read(r, MAX_DEFINITION_BYTES)?;
         let definition_sha256 = hash(r)?;
-        let count = usize::from(r.u16()?);
-        if count == 0 || count > MAX_SOURCES {
-            return Err(CodecError::Bounds);
-        }
-        let mut sources = Vec::new();
-        for _ in 0..count {
-            sources.push(TableIdentity::read(r)?);
-        }
+        let sources = read_sources(r)?;
         let validation = match r.u8()? {
             1 => SemanticValidation::Validated,
             2 => SemanticValidation::Invalid(string(r, MAX_MESSAGE)?),
@@ -304,6 +321,7 @@ impl SemanticPublication {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SemanticCell {
+    Transfer(Box<SemanticTransfer>),
     Version(Box<SemanticVersion>),
     Digest(SemanticDigestIndex),
     Publication(SemanticPublication),
@@ -316,6 +334,7 @@ impl SemanticCell {
 
     pub fn key(&self, generation: u64) -> Result<Vec<u8>, CodecError> {
         match self {
+            Self::Transfer(t) => semantic_transfer_key(generation, &t.request.owner.execution_id),
             Self::Version(v) => semantic_version_key(generation, &v.id, v.version),
             Self::Digest(v) => semantic_digest_key(generation, &v.id, &v.definition_sha256),
             Self::Publication(v) => semantic_publication_key(generation, &v.id),
@@ -328,6 +347,10 @@ impl SemanticCell {
         }
         let mut p = Vec::new();
         match self {
+            Self::Transfer(t) => {
+                p.push(TRANSFER);
+                t.append(&mut p, revision)?;
+            }
             Self::Version(v) => {
                 v.require_revision(revision)?;
                 p.push(VERSION);
@@ -364,6 +387,7 @@ impl SemanticCell {
         )?;
         let mut r = Cursor::new(payload);
         let value = match r.u8()? {
+            TRANSFER => Self::Transfer(Box::new(SemanticTransfer::read(&mut r)?)),
             VERSION => Self::Version(Box::new(SemanticVersion::read(&mut r)?)),
             DIGEST => Self::Digest(SemanticDigestIndex {
                 id: SemanticViewId::read(&mut r)?,

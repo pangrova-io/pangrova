@@ -37,7 +37,6 @@ import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.query.dispatch.StatementCompletionListener;
 import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.semantic.api.version.SemanticViewOperations;
-import org.pangrova.semantic.api.version.SemanticViewStore;
 import org.pangrova.semantic.version.SemanticViewService;
 import org.pangrova.query.dispatch.StatementExecutionFactory;
 import org.pangrova.query.lifecycle.QueryStateMachine;
@@ -100,7 +99,7 @@ final class QueryExecutionBootstrap {
     private final org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
             generatedValueMaterialization;
     private final org.pangrova.query.api.write.WriteAuthorityResolver writeAuthoritySupplier;
-    private final java.util.Optional<SemanticViewStore> semanticViewStore;
+    private java.util.Optional<SemanticDefinitionObjects> semanticDefinitions;
     private final java.util.function.Function<org.pangrova.coordinator.feature.FeatureSourceCompiler,
             org.pangrova.coordinator.feature.FeatureViewStatementService> featureViewServiceFactory;
     private final java.util.function.Function<org.pangrova.coordinator.feature.FeatureSourceCompiler,
@@ -128,10 +127,12 @@ final class QueryExecutionBootstrap {
     private MetaCatalogDeploymentProjection metaCatalogProjection;
 
     /** Selects the sole Meta catalog/ACL metadata authority before any SHOW execution. */
-    void configureMetaCatalogAuthority(CatalogMetadataAuthority authority, MetaCatalogDeploymentProjection projection) {
+    void configureMetaCatalogAuthority(CatalogMetadataAuthority authority, MetaCatalogDeploymentProjection projection,
+            java.util.Optional<SemanticDefinitionObjects> definitions) {
         if (metaCatalogAuthority != null || metadataFactory != null) {
             throw new IllegalStateException("Meta catalog metadata authority is already configured");
         }
+        semanticDefinitions = Objects.requireNonNull(definitions, "definitions");
         metaCatalogProjection = Objects.requireNonNull(projection, "projection");
         metaCatalogAuthority = Objects.requireNonNull(authority, "authority");
     }
@@ -153,7 +154,6 @@ final class QueryExecutionBootstrap {
                          org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker writeCommitTracker,
                          org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
                                  generatedValueMaterialization,
-                         java.util.Optional<SemanticViewStore> semanticViewStore,
                          java.util.function.Function<org.pangrova.coordinator.feature.FeatureSourceCompiler,
                                  org.pangrova.coordinator.feature.FeatureViewStatementService>
                                  featureViewServiceFactory,
@@ -188,7 +188,6 @@ final class QueryExecutionBootstrap {
                                 modelAuthority,
                                 new PostgresDeferredTenantAuthority(),
                                 AuthorizationTransactionGate::lockPublication, CoordinatorTableWriteAuthority.create());
-        this.semanticViewStore = Objects.requireNonNull(semanticViewStore, "semanticViewStore");
         this.featureViewServiceFactory = featureViewServiceFactory;
         this.trainingDatasetServiceFactory = trainingDatasetServiceFactory;
         this.embeddingModelRegistry = embeddingModelRegistry;
@@ -471,7 +470,7 @@ final class QueryExecutionBootstrap {
         if (embeddingModelRegistry != null) {
             EmbeddingModelTaskRegistrar.register(metadataFactory, embeddingModelRegistry, requireWorkerManager());
         }
-        if (semanticViewStore.isPresent() || metaCatalogAuthority != null) {
+        if (metaCatalogAuthority != null) {
             registerSemanticViewTasks(metadataFactory);
         }
         if (featureViewServiceFactory != null) {
@@ -778,15 +777,13 @@ final class QueryExecutionBootstrap {
     }
 
     private SemanticViewOperations semanticViews(StatementExecutionContext context) {
-        if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
-            var session = context.session();
-            return SemanticViewService.forStatement(semanticViewStore,
-                    authority.semanticAccess(session.userIdentity(), session.tenantId()));
-        }
-        if (metaCatalogAuthority != null) {
+        if (!(metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority)) {
             throw new IllegalStateException("Semantic Views require a statement-scoped Meta authority");
         }
-        return new SemanticViewService(semanticViewStore.orElseThrow(), accessControl);
+        var session = context.session();
+        var selected = authority.semanticAccess(session.userIdentity(), session.tenantId());
+        return SemanticViewService.forStatement(
+                new MetaSemanticViewStore(selected, semanticDefinitions, context), selected);
     }
 
     private void registerSemanticViewTasks(MetadataExecutionFactory factory) {

@@ -44,6 +44,7 @@ use meta_protocol::{
 use meta_storage::{BatchLimits, Family, GroupDb, GroupDirectory};
 use openraft::storage::RaftStateMachine;
 use std::{fs, path::PathBuf, sync::Arc};
+mod semantic;
 #[path = "../../../../testing/source_bootstrap.rs"]
 mod source_vectors;
 use source_vectors::hex;
@@ -497,6 +498,7 @@ fn rebuild_source_roster(policy: &mut SourceScopePolicy, page: &mut SourceBootst
 #[derive(Clone, Copy)]
 pub(in crate::replica) enum SourceFixture {
     Standard,
+    Semantic,
     IncompletePage,
     FullQuota,
     ImportedAdmission(fn() -> meta_protocol::source::query::OriginalQueryAdmission),
@@ -527,6 +529,9 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
         // evidence. Every current pending signature is freshly verified here.
         let (_, mut policy) = SourceScopePolicy::decode(&hex(source_vectors::POLICY)).unwrap();
         let mut page = SourceBootstrapImportPage::decode(&hex(source_vectors::PAGE)).unwrap();
+        if matches!(source, SourceFixture::Semantic) {
+            semantic::configure(&mut policy, &mut page);
+        }
         if matches!(source, SourceFixture::FullQuota) {
             full_sql_quota_fixture(&mut policy, &mut page);
         }
@@ -571,7 +576,9 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
             | SourceFixture::IncompletePage
             | SourceFixture::ImportedAdmission(_)
             | SourceFixture::TenantLimits(_) => {}
-            SourceFixture::FullQuota => source_spec.receipt_budget.max_count = 160,
+            SourceFixture::FullQuota | SourceFixture::Semantic => {
+                source_spec.receipt_budget.max_count = 160
+            }
             SourceFixture::ReceiptLimit(max) => {
                 source_spec.receipt_budget.max_receipt_payload = max
             }
@@ -1455,7 +1462,10 @@ async fn source_fixture_command(
         transport_actor,
         route: scope.clone(),
         operation_id,
-        absolute_deadline: time(&f.root, 200),
+        absolute_deadline: match &intent {
+            SourceIntent::AttestSubject(subject) => subject.expires_at,
+            _ => time(&f.root, 200),
+        },
         intent,
         intent_sha256: [0; 32],
         observed_at: time(&f.root, at),
@@ -2245,6 +2255,7 @@ async fn check_delayed_exit(
 
 #[derive(Debug)]
 enum JournalScenario {
+    Semantic,
     SharedReceiptReserve,
     RetirementHistory,
     DelayedExit,
@@ -2511,7 +2522,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         root::qualify_initial_root(&db, &mut sm, &place, member, apply_limits, snapshot).await;
     // Saturate the signed receipt budget with the real qualification,
     // acquisition, accepted journal, work reserve, renewal and reserved exits.
-    let mut f = qualify_execution_domain_replicated_with_receipts(
+    let mut f = qualify_execution_domain_fixture(
         &db,
         &mut sm,
         &place,
@@ -2522,10 +2533,15 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         snapshot,
         apply_limits,
         &provider,
-        if matches!(scenario, JournalScenario::RetirementHistory) {
-            MIN_EXECUTION_RECEIPTS + 3
+        match scenario {
+            JournalScenario::RetirementHistory => MIN_EXECUTION_RECEIPTS + 3,
+            JournalScenario::Semantic => MIN_EXECUTION_RECEIPTS + 80,
+            _ => MIN_EXECUTION_RECEIPTS,
+        },
+        if matches!(scenario, JournalScenario::Semantic) {
+            SourceFixture::Semantic
         } else {
-            MIN_EXECUTION_RECEIPTS
+            SourceFixture::Standard
         },
     )
     .await;
@@ -2557,6 +2573,21 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         "original-test-journal-provider",
     )
     .await;
+    let semantic_provider = if matches!(scenario, JournalScenario::Semantic) {
+        Some(
+            enroll_fixture_role(
+                &sm,
+                &mut f,
+                &source,
+                RootActorRole::SemanticDefinitionProvider,
+                semantic::CERT,
+                "semantic-provider",
+            )
+            .await,
+        )
+    } else {
+        None
+    };
     let subject = SqlOwner {
         tenant: "tenant-a".into(),
         principal: "alice".into(),
@@ -2618,7 +2649,11 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         panic!("actual original SQL head")
     };
     selected.active[0].require_head(&selected_head).unwrap();
-    let query = "actual-set";
+    let query = if semantic_provider.is_some() {
+        "actual-create-semantic"
+    } else {
+        "actual-set"
+    };
     use meta_protocol::source::query::{FreezeQueryIntent, OriginalQueryAdmission, QueryOrigin};
     let freeze = FreezeQueryIntent {
         actor: issuer.clone(),
@@ -2713,9 +2748,11 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         idempotency_key_sha256: [28; 32],
         request_fingerprint: admission.scoped_request_fingerprint,
         sql_admission_sha256: admission.commitment().unwrap(),
-        assignment_statement_sha256: Some(
-            journal::session_assignment_statement_sha256(&admission, &property).unwrap(),
-        ),
+        assignment_statement_sha256: if semantic_provider.is_some() {
+            None
+        } else {
+            Some(journal::session_assignment_statement_sha256(&admission, &property).unwrap())
+        },
         explicit_key: true,
         retention_ms: 3_000,
         event_id: event,
@@ -2978,6 +3015,21 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         TypedResponse::QueryJournal(_)
     ));
     assert_eq!(selected_budget().reserved_count, initial_reserved + 5);
+    if let Some(provider_revision) = semantic_provider {
+        Box::pin(semantic::exercise(
+            &db,
+            &mut sm,
+            &mut f,
+            &source,
+            owner,
+            admission,
+            issuer,
+            provider_revision,
+            actor,
+        ))
+        .await;
+        return;
+    }
     if matches!(
         scenario,
         JournalScenario::ExpiredAdmission

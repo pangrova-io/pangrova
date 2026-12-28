@@ -8,6 +8,7 @@ use meta_protocol::storage::PersistedLogId;
 mod catalog_mutation;
 mod file_registry;
 mod managed;
+mod semantic;
 mod session;
 mod task;
 mod write;
@@ -100,6 +101,7 @@ impl Transition<'_> {
             SourceIntent::AttestSubject(subject) => self.attest_subject(selected, subject),
             SourceIntent::SqlSession(i) => self.sql_session(selected, i),
             SourceIntent::FreezeQuery(i) => self.freeze_query(selected, i),
+            SourceIntent::Semantic(i) => self.semantic_mutation(selected, i),
             SourceIntent::ManagedIcebergCatalog(i) => self.managed_iceberg_catalog(selected, i),
             SourceIntent::ManagedFormat(_)
             | SourceIntent::QualifyCatalogConfig(_)

@@ -125,7 +125,7 @@ macro_rules! typed_tag_pattern {
         $lit
     };
     (dynamic) => {
-        22..=31 | 37 | 40 | 41 | 42
+        22..=31 | 37 | 40..=43
     };
 }
 
@@ -642,6 +642,9 @@ pub enum TypedResponse {
     CatalogConfigEntered {
         receipt: crate::source::publication::SourceAuthorityReceipt,
     },
+    SemanticEntered {
+        receipt: crate::source::publication::SourceAuthorityReceipt,
+    },
     SourceTaskEntered {
         receipt: crate::source::publication::SourceAuthorityReceipt,
     },
@@ -860,7 +863,7 @@ mod tests {
                 );
             }
         }
-        let dynamic_range = |tag: u16| matches!(tag, 22..=31 | 37 | 40 | 41 | 42);
+        let dynamic_range = |tag: u16| matches!(tag, 22..=31 | 37 | 40..=43);
         for tag in &fixed {
             assert!(
                 !dynamic_range(*tag),

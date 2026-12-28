@@ -60,7 +60,7 @@ public final class JdbcSemanticViewStore implements SemanticViewStore {
     }
 
     @Override
-    public void createVersion(SemanticViewVersion version) {
+    public SemanticViewVersion createVersion(SemanticViewVersion version, boolean ifNotExists) {
         Objects.requireNonNull(version, "version must not be null");
         String sql = "INSERT INTO semantic_view_versions (tenant_id,catalog_name,schema_name,"
                 + "view_name,version,owner_principal,definition_json,definition_sha256,"
@@ -77,13 +77,15 @@ public final class JdbcSemanticViewStore implements SemanticViewStore {
             statement.setString(10, version.validationMessage());
             setInstant(statement, VERSION_CREATED_AT_PARAMETER, version.createdAt());
             statement.executeUpdate();
+            return version;
         } catch (SQLException failure) {
             throw new SemanticStoreException("Failed to create Semantic View version", failure);
         }
     }
 
     @Override
-    public Optional<SemanticViewVersion> findVersion(SemanticViewId id, long version) {
+    public Optional<SemanticViewVersion> findVersion(SemanticViewId id, long version, Purpose purpose) {
+        Objects.requireNonNull(purpose, "purpose");
         requireVersion(version);
         Objects.requireNonNull(id, "id must not be null");
         String sql = "SELECT * FROM semantic_view_versions WHERE tenant_id=? "
@@ -100,7 +102,7 @@ public final class JdbcSemanticViewStore implements SemanticViewStore {
         }
     }
 
-    @Override
+    /** Inspect the durable history during store qualification. */
     public List<SemanticViewVersion> listVersions(SemanticViewId id) {
         Objects.requireNonNull(id, "id must not be null");
         String sql = "SELECT * FROM semantic_view_versions WHERE tenant_id=? "
@@ -166,8 +168,8 @@ public final class JdbcSemanticViewStore implements SemanticViewStore {
         }
     }
 
-    @Override
-    public Optional<SemanticViewVersion> findActiveVersion(SemanticViewId id) {
+    /** Inspect the active definition joined to its current pointer. */
+    Optional<SemanticViewVersion> findActiveVersion(SemanticViewId id) {
         Objects.requireNonNull(id, "id must not be null");
         String sql = "SELECT v.* FROM semantic_view_active_versions a "
                 + "JOIN semantic_view_versions v ON v.tenant_id=a.tenant_id "
@@ -186,7 +188,7 @@ public final class JdbcSemanticViewStore implements SemanticViewStore {
         }
     }
 
-    @Override
+    /** Inspect the exact publication and actor during store qualification. */
     public Optional<SemanticViewPublication> findPublication(SemanticViewId id) {
         Objects.requireNonNull(id, "id must not be null");
         String sql = "SELECT * FROM semantic_view_active_versions WHERE tenant_id=? "
@@ -212,12 +214,12 @@ public final class JdbcSemanticViewStore implements SemanticViewStore {
 
     @Override
     public Optional<SemanticViewPublication> publishVersion(
-            SemanticViewId id,
-            long version,
+            SemanticViewVersion target,
             OptionalLong expectedPublicationEpoch,
             String publishedBy,
             Instant publishedAt) {
-        Objects.requireNonNull(id, "id must not be null");
+        var id = target.id();
+        long version = target.version();
         requireVersion(version);
         Objects.requireNonNull(
                 expectedPublicationEpoch, "expectedPublicationEpoch must not be null");
@@ -232,6 +234,9 @@ public final class JdbcSemanticViewStore implements SemanticViewStore {
                 SemanticViewVersion candidate = findVersion(connection, id, version, true)
                         .orElseThrow(() -> new IllegalStateException(
                                 "Semantic View version does not exist: " + version));
+                if (!candidate.definitionSha256().equals(target.definitionSha256())) {
+                    throw new IllegalStateException("Semantic View definition changed before publication");
+                }
                 if (candidate.validationState() != SemanticViewValidationState.VALIDATED) {
                     throw new IllegalStateException(
                             "Cannot publish an invalid Semantic View version: " + version);

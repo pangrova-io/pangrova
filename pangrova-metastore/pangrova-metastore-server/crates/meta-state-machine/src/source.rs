@@ -10,6 +10,8 @@ pub(crate) mod journal;
 mod publication;
 pub(crate) mod read;
 mod selection;
+mod semantic;
+mod table;
 pub(crate) mod worker;
 
 pub(crate) mod bootstrap;
@@ -762,7 +764,11 @@ pub(crate) fn stage_source_authority(
         )
         .map_err(err)?;
     if mutation.entered_now {
-        if matches!(cmd.intent, SourceIntent::Catalog(_)) {
+        if matches!(cmd.intent, SourceIntent::Semantic(_)) {
+            Ok(TypedResponse::SemanticEntered {
+                receipt: mutation.receipt,
+            })
+        } else if matches!(cmd.intent, SourceIntent::Catalog(_)) {
             Ok(TypedResponse::CatalogConfigEntered {
                 receipt: mutation.receipt,
             })

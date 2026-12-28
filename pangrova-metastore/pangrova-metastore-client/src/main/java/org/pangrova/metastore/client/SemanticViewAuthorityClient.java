@@ -55,7 +55,7 @@ public final class SemanticViewAuthorityClient {
                     ReadSemanticViewResponse.parser(), MAX_RESPONSE);
     private static final Comparator<String> UTF8 = (a, b) -> Arrays.compareUnsigned(
             a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8));
-    private static final Comparator<Source> DEPENDENCIES = Comparator.comparing(Source::catalog, UTF8)
+    public static final Comparator<Source> DEPENDENCIES = Comparator.comparing(Source::catalog, UTF8)
             .thenComparing(Source::schema, UTF8).thenComparing(Source::table, UTF8);
 
     private final Channel channel;
@@ -110,6 +110,9 @@ public final class SemanticViewAuthorityClient {
     public record Source(String catalog, String schema, String table) {
         private Source(SemanticSourceTable source) {
             this(source.getCatalog(), source.getSchema(), source.getTable());
+        }
+
+        public Source {
             identifier(catalog);
             identifier(schema);
             identifier(table);
@@ -313,7 +316,7 @@ public final class SemanticViewAuthorityClient {
         }
     }
 
-    private static void identifier(String value) {
+    static void identifier(String value) {
         text(value, MAX_NAME);
         if ("*".equals(value)) throw invalid("wildcard");
     }

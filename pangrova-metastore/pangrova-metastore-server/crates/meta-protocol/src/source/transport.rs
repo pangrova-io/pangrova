@@ -23,9 +23,9 @@ pub fn registry_scope(role: &RootActorRole) -> Result<&'static [u8], CodecError>
         RootActorRole::Administrator => Ok(ROOT_DIRECTORY_SCOPE),
         RootActorRole::Coordinator => Ok(crate::coordinator::COORDINATOR_REGISTRY_SCOPE),
         RootActorRole::Worker => Ok(crate::worker::WORKER_REGISTRY_SCOPE),
-        RootActorRole::AuthenticationIssuer | RootActorRole::CatalogConfigProvider => {
-            Ok(SECURITY_SOURCE_PUBLICATION_SCOPE)
-        }
+        RootActorRole::AuthenticationIssuer
+        | RootActorRole::CatalogConfigProvider
+        | RootActorRole::SemanticDefinitionProvider => Ok(SECURITY_SOURCE_PUBLICATION_SCOPE),
         RootActorRole::QueryJournalProvider => Ok(crate::root::directory::EXECUTION_OWNER_SCOPE),
         _ => Err(bad()),
     }
@@ -133,7 +133,9 @@ impl SourceTransportActor {
             RootActorRole::Worker => {
                 actor.allowed_scopes.as_slice() == [crate::worker::WORKER_REGISTRY_SCOPE.to_vec()]
             }
-            RootActorRole::AuthenticationIssuer | RootActorRole::CatalogConfigProvider => {
+            RootActorRole::AuthenticationIssuer
+            | RootActorRole::CatalogConfigProvider
+            | RootActorRole::SemanticDefinitionProvider => {
                 actor.allowed_scopes.as_slice() == [SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec()]
             }
             RootActorRole::QueryJournalProvider => {

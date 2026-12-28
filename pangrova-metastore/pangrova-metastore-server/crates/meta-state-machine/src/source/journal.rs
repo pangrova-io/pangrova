@@ -1885,3 +1885,49 @@ pub(crate) fn permits_retirement(
             .is_none_or(|(_, record)| record.terminal()),
     )
 }
+
+/// A parsed foreground DDL cannot be authorized by a session alone. Join its original
+/// admission to the accepted open journal and its exact idempotency index in this view.
+pub(super) fn permits_semantic_statement(
+    selected: &mut Selected<'_, '_>,
+    request: &meta_protocol::source::semantic::SemanticRequest,
+    admission: &OriginalQueryAdmission,
+    now: meta_protocol::command::InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<bool> {
+    if !current_scope_clock(selected, EXECUTION_OWNER_SCOPE, now)? {
+        return Ok(false);
+    }
+    let Some((policy, _)) = selected_journal_policy(selected, provider)? else {
+        return Ok(false);
+    };
+    let max = policy.policy.maximum_event_bytes;
+    let Some((revision, record)) = selected_record(selected, &request.owner.execution_id, max)?
+    else {
+        return Ok(false);
+    };
+    let Some(accepted) = record.active_accepted() else {
+        return Ok(false);
+    };
+    if accepted.original_owner != request.owner
+        || accepted.subject != request.subject()
+        || accepted.accepted.acceptance_sha256 != request.acceptance_sha256
+        || accepted.assignment_statement_sha256.is_some()
+        || record.require_original_admission(admission).is_err()
+    {
+        return Ok(false);
+    }
+    let expected = QueryJournalIdempotency::for_record(&record, max).map_err(err)?;
+    let index = selected_index(
+        selected,
+        &expected.principal,
+        expected.idempotency_key_sha256,
+    )?;
+    if selected.exhausted {
+        return Ok(false);
+    }
+    if index != Some((revision, expected)) {
+        return Err(err("semantic DDL journal primary/index mismatch"));
+    }
+    Ok(true)
+}

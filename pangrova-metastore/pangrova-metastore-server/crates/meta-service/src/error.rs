@@ -165,6 +165,7 @@ pub fn source_authority_rejection(
         SourceAuthorityRejection::StaleRoute => Reason::StaleRoute,
         SourceAuthorityRejection::PermissionDenied => Reason::PermissionDenied,
         SourceAuthorityRejection::Conflict => Reason::Conflict,
+        SourceAuthorityRejection::StalePublicationEpoch => Reason::StalePublicationEpoch,
         SourceAuthorityRejection::Capacity => Reason::Capacity,
         SourceAuthorityRejection::Unsupported => Reason::Unsupported,
         SourceAuthorityRejection::ClockRegression => Reason::ClockRegression,

@@ -4519,7 +4519,6 @@ artifacts:
         - pangrova-metastore-security-api
         - pangrova-metastore-security-memory
         - pangrova-metastore-security-postgresql
-        - pangrova-metastore-semantic-postgresql
         - pangrova-metastore-streaming-memory
         - pangrova-metastore-streaming-postgresql
         - pangrova-metastore-table-api

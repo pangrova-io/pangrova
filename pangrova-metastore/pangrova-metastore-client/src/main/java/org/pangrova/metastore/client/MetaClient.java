@@ -203,6 +203,13 @@ public final class MetaClient implements AutoCloseable {
         return new SemanticViewAuthorityClient(selected.channel(), route);
     }
 
+    /** Single-submission Semantic View mutations through this authenticated channel. */
+    public SemanticDefinitionAuthorityClient semanticDefinitionAuthority(MetaRoute route) {
+        requireRoute(route);
+        return new SemanticDefinitionAuthorityClient(selected.channel(), route,
+                java.util.HexFormat.of().formatHex(selected.localLeafSha256().toByteArray()));
+    }
+
     /** Sole original source catalog authority through this authenticated channel. */
     public SourceCatalogAuthorityClient sourceCatalogAuthority(MetaRoute route) {
         requireRoute(route);

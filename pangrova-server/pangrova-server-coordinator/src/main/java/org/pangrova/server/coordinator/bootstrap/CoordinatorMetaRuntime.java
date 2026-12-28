@@ -19,6 +19,7 @@ import org.pangrova.metastore.client.ExecutionOwnerClient;
 import org.pangrova.metastore.client.MetaClient;
 import org.pangrova.metastore.client.MetaClientConfig;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient;
+import org.pangrova.metastore.client.SemanticDefinitionAuthorityClient;
 import org.pangrova.metastore.client.RegistryDiscovery;
 import org.pangrova.metastore.client.SourceCatalogAuthorityClient;
 import org.pangrova.metastore.client.SourceIssuerAuthorityClient;
@@ -82,6 +83,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     private final MetaClient issuerClient;
     private final MetaClient providerClient;
     private final MetaClient catalogConfigClient;
+    private final MetaClient semanticDefinitionClient;
     private final MetaRoute rootRoute;
     private final MetaRoute coordinatorRegistryRoute;
     private final MetaRoute sourceRoute;
@@ -131,6 +133,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         MetaClient openedIssuer = null;
         MetaClient openedProvider = null;
         MetaClient openedCatalog = null;
+        MetaClient openedDefinitions = null;
         ScheduledExecutorService createdScheduler = null;
         try {
             opened.client().requireLocalLeafSha256(selected.leafSha256());
@@ -148,15 +151,10 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                     selectedRoot, SOURCE_SCOPE, MetaCallDeadline.absoluteAfter(tuning.callBudget()));
             this.executionRoute = openedProvider.resolveScopeRoute(selectedRoot, EXECUTION_SCOPE,
                     MetaCallDeadline.absoluteAfter(tuning.callBudget()));
-            if (selected.catalogConfigProvider().isPresent()) {
-                var role = selected.catalogConfigProvider().orElseThrow();
-                openedIssuer.requireLocalLeafSha256(role.issuerLeafSha256());
-                openedProvider.requireLocalLeafSha256(role.journalLeafSha256());
-                openedCatalog = dedicated(settings, role.certificateChain(), role.privateKey());
-                openedCatalog.requireLocalLeafSha256(role.leafSha256());
-                verifyCatalogProvider(openedCatalog, role.leafSha256());
-            }
+            openedCatalog = selected.catalogConfigProvider().map(this::openProvider).orElse(null);
             this.catalogConfigClient = openedCatalog;
+            openedDefinitions = selected.semanticDefinitionProvider().map(this::openProvider).orElse(null);
+            this.semanticDefinitionClient = openedDefinitions;
             this.deployment = opened;
             this.client = opened.client();
             this.workerRegistry = new MetaWorkerRegistry(shuffleDeployment, () -> {
@@ -168,6 +166,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeAll(failure,
                     ResourceCloser.present(createdScheduler, ScheduledExecutorService::shutdownNow),
+                    ResourceCloser.present(openedDefinitions, MetaClient::close),
                     ResourceCloser.present(openedCatalog, MetaClient::close),
                     ResourceCloser.present(openedProvider, MetaClient::close),
                     ResourceCloser.present(openedIssuer, MetaClient::close),
@@ -176,16 +175,34 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         }
     }
 
-    private void verifyCatalogProvider(MetaClient selected, String leaf) {
-        var deadline = MetaCallDeadline.absoluteAfter(tuning.callBudget());
-        var workflow = MetaCallDeadline.start(deadline, tuning.callBudget());
-        if (!sourceRoute.equals(selected.resolveScopeRoute(rootRoute, SOURCE_SCOPE, deadline))) {
-            throw new IllegalStateException("CatalogConfigProvider resolved a different source route");
-        }
-        var authority = selected.sourceCatalogAuthority(sourceRoute);
-        var proof = authority.currentProviderActor(deadline, workflow);
-        if (!leaf.equals(authority.requireProviderActor(proof, workflow).certificate())) {
-            throw new IllegalStateException("CatalogConfigProvider enrollment differs from the selected leaf");
+    private MetaClient openProvider(MetaDeploymentSettings.SourceProviderIdentity role) {
+        issuerClient.requireLocalLeafSha256(role.issuerLeafSha256());
+        providerClient.requireLocalLeafSha256(role.journalLeafSha256());
+        var selected = dedicated(deploymentSettings, role.certificateChain(), role.privateKey());
+        try {
+            selected.requireLocalLeafSha256(role.leafSha256());
+            var deadline = MetaCallDeadline.absoluteAfter(tuning.callBudget());
+            var workflow = MetaCallDeadline.start(deadline, tuning.callBudget());
+            if (!sourceRoute.equals(selected.resolveScopeRoute(rootRoute, SOURCE_SCOPE, deadline))) {
+                throw new IllegalStateException("Dedicated provider resolved a different source route");
+            }
+            String certificate;
+            if (role.semanticDefinition()) {
+                var api = selected.semanticDefinitionAuthority(sourceRoute);
+                var proof = api.currentProviderActor(deadline, workflow);
+                certificate = api.requireProviderActor(proof, workflow).certificate();
+            } else {
+                var api = selected.sourceCatalogAuthority(sourceRoute);
+                var proof = api.currentProviderActor(deadline, workflow);
+                certificate = api.requireProviderActor(proof, workflow).certificate();
+            }
+            if (!role.leafSha256().equals(certificate)) {
+                throw new IllegalStateException("Provider enrollment differs from the selected leaf");
+            }
+            return selected;
+        } catch (RuntimeException | Error failure) {
+            ResourceCloser.closeAll(failure, selected::close);
+            throw failure;
         }
     }
 
@@ -401,12 +418,25 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         return client.fileRegistryAuthority(sourceRoute);
     }
 
+    synchronized SemanticDefinitionAuthorityClient semanticDefinitionAuthority() {
+        requireLive();
+        return client.semanticDefinitionAuthority(sourceRoute);
+    }
+
+    synchronized Optional<SemanticDefinitionAuthorityClient> semanticDefinitionProvider() {
+        requireLive();
+        return Optional.ofNullable(semanticDefinitionClient)
+                .map(writer -> writer.semanticDefinitionAuthority(sourceRoute));
+    }
+
+    synchronized org.pangrova.metastore.client.SemanticViewAuthorityClient semanticViewAuthority() {
+        requireLive();
+        return client.semanticViewAuthority(sourceRoute);
+    }
+
     /** Original selected source publication/task client on the same authenticated channel. */
     synchronized SourcePublicationAuthorityClient sourcePublicationAuthority() {
-        if (closed || retired) {
-            throw new IllegalStateException("Coordinator Meta runtime is closed");
-        }
-        return client.sourcePublicationAuthority(sourceRoute);
+        return selectedClient().sourcePublicationAuthority(sourceRoute);
     }
 
     /** Managed Iceberg current-pointer CAS authority on the same authenticated channel. */
@@ -438,10 +468,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
 
     /** Selected source catalog/ACL read client on the same authenticated channel. */
     synchronized SourceCatalogAuthorityClient sourceCatalogAuthority() {
-        if (closed || retired) {
-            throw new IllegalStateException("Coordinator Meta runtime is closed");
-        }
-        return client.sourceCatalogAuthority(sourceRoute);
+        return selectedClient().sourceCatalogAuthority(sourceRoute);
     }
 
     /** Exact Meta client for role-specific external credentials on this selected route. */
@@ -722,6 +749,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                         selectedDiscovery.close();
                     }
                 },
+                ResourceCloser.present(semanticDefinitionClient, MetaClient::close),
                 ResourceCloser.present(catalogConfigClient, MetaClient::close),
                 providerClient::close,
                 issuerClient::close,

@@ -171,6 +171,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_MANAGED_ICEBERG = 40;
   SOURCE_INTENT_KIND_FILE_SPACE = 41;
   SOURCE_INTENT_KIND_STORAGE_PROFILE = 42;
+  SOURCE_INTENT_KIND_SEMANTIC = 43;
 }
 
 message SourceAuthorityMutationRequest {
@@ -194,6 +195,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope file_space = 21;
     IntentEnvelope storage_profile = 22;
     IntentEnvelope managed_iceberg = 23;
+    IntentEnvelope semantic = 24;
   }
 }
 
@@ -348,6 +350,16 @@ message SourceStorageProfileOutcome {
   bool changed = 3;
 }
 
+message SourceSemanticOutcome {
+  uint32 action = 1; // Reserve, Start, Ack, Verify, Commit, Publish (1 through 6).
+  uint64 version = 2;
+  bytes definition_sha256 = 3;
+  optional bytes start_sha256 = 4;
+  optional uint64 publication_epoch = 5;
+  bool existing = 6;
+  AnchorInstant committed_at = 7;
+}
+
 message SourceAuthorityMutationReceipt {
   bytes operation_id = 1;
   bytes intent_sha256 = 2;
@@ -372,6 +384,7 @@ message SourceAuthorityMutationReceipt {
     SourceFileSpaceOutcome file_space = 24;
     SourceStorageProfileOutcome storage_profile = 25;
     ManagedIcebergCatalogOutcome managed_iceberg_catalog = 26;
+    SourceSemanticOutcome semantic = 27;
   }
 }
 
@@ -382,6 +395,7 @@ message SourceAuthorityEntered {
     TASK = 2;
     CATALOG_CONFIG = 3;
     NATIVE_PROVIDER = 4;
+    SEMANTIC = 5;
   }
   Kind kind = 1;
   SourceAuthorityMutationReceipt receipt = 2;

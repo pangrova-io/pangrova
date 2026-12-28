@@ -86,6 +86,7 @@ pub(super) async fn read_actor(
     let role = match w.expected_role {
         4 => RootActorRole::AuthenticationIssuer,
         7 => RootActorRole::CatalogConfigProvider,
+        9 => RootActorRole::SemanticDefinitionProvider,
         _ => return Err(invalid("exact source self role")),
     };
     let role_wire = w.expected_role;

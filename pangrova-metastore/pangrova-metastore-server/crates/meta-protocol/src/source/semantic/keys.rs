@@ -70,6 +70,18 @@ pub fn semantic_digest_key(
     Ok(key)
 }
 
+/// A pending declaration belongs to one accepted query. An abandoned upload cannot
+/// take a permanent lock on a view name or on its digest.
+pub fn semantic_transfer_key(generation: u64, query: &str) -> Result<Vec<u8>, CodecError> {
+    crate::command::opaque(query.as_bytes())?;
+    let mut key = generation_prefix(generation)?;
+    key.extend([63, 1]);
+    framed(&mut key, SECURITY_SOURCE_PUBLICATION_SCOPE)?;
+    framed(&mut key, &[super::TRANSFER])?;
+    framed(&mut key, query.as_bytes())?;
+    Ok(key)
+}
+
 pub fn semantic_publication_key(
     generation: u64,
     id: &SemanticViewId,

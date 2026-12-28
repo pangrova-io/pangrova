@@ -1328,6 +1328,39 @@ abandoned sequence stays consumed so its immutable provider objects can never
 be overwritten or reused.
 
 
+### Logical rows in a source generation
+
+The source protocol owns the durable record kind, key order and value
+encoding. A logical row declares its primary record and every index it
+owns. Keys carry the selected generation. Encoded values carry the
+storage format, required features and committed revision. A new format
+must be admitted by the decoder and recovery checks before a writer can
+use it. Unknown formats and mismatched keys fail validation.
+
+| Record | Scope and identity | Lookup and consistency rule |
+|---|---|---|
+| Semantic version | Tenant, catalog, schema, view and positive version | Point read or ordered schema scan. The version owns one unique digest entry. |
+| Definition digest | Same view and SHA-256 | Resolves to one version at the same revision. Both directions must agree. |
+| Publication | Same view | An epoch comparison selects a validated version and fences concurrent publishers. |
+| Definition transfer | Execution identity in the selected generation | The original operation and exact object version bind verification to the subsequent commit. |
+
+A read pins one RocksDB view and applied log position. A batch accepts up
+to 32 keys, shares duplicate results and preserves missing positions.
+Range reads use an exclusive prefix bound and pages of at most 32 records
+or 1 MiB. Point lookups, index joins and the scan share a total selection
+budget. Exhaustion invalidates the result. The authority builds its
+privilege lookup from the complete selected role roster for this
+observation only, including wildcard scopes. Missing role records invalidate
+the observation.
+
+For a change, the state machine checks the complete previous row and its
+indexes, including their common revision. A key newly claimed by the row
+must be absent. The plan removes obsolete keys and writes the replacement
+records together. Selected values and absences become conditions of the
+same atomic apply batch as the receipt and applied position. An external
+object upload has its own recorded outcome. A restored generation must
+pass its domain's cross-record checks before it can serve reads.
+
 ### Semantic View version records
 
 The source group stores the definition's exact object version, SHA-256,
@@ -1363,10 +1396,31 @@ to point reads. A request accepts a limit from 1 to 10,000. If the list
 exceeds that limit or the selected record or byte budget, the server
 returns `TooMany` without a partial result.
 
-The record format alone does not enable SQL writes. The deployment needs
-a version store with authority to verify the protected definition and
-commit the version and index together. A Coordinator without a selected
-version store rejects the operation.
+Semantic writes use the original authenticated SQL session. The issuer
+attests the statement, including its exact tenant, query, owner, admission,
+authorization revision, target and source set. The Coordinator keeps its
+original execution grant through the mutation. The source authority checks
+the live admission, accepted journal record and work fence on the selected
+generation before publishing the result.
+
+A deployment that creates definitions explicitly signs frame purpose mask
+31. Mask 15 excludes definitions. Enroll a separate Semantic definition
+provider (role 9) on the source scope. The Coordinator reserves the exact
+target. Only a newly committed Start on that provider's own mTLS channel
+permits one versioned write. The provider acknowledges the immutable
+revision and verifies the bytes by exact version. An acknowledgement can
+record custody after foreground expiry without extending the right to
+verify or commit. The Coordinator then commits the validated version and
+digest index together and consumes the transfer record. The object key
+under the configured frame prefix is
+`semantic/definitions/<tenant-hash>/<query-hash>/<content-hash>.json`.
+Each hash is lowercase SHA-256 over the original UTF-8 bytes.
+
+A repeated operation resolves to its own receipt. Resolve a lost response
+using the original operation, body and deadline. A recovered Start receipt
+does not permit another upload. A stale publication epoch has its own
+rejection code, distinct from a conflicting operation identity. An exact
+existing version can satisfy `IF NOT EXISTS` without a second upload.
 
 ### Meta catalog/ACL metadata authority
 

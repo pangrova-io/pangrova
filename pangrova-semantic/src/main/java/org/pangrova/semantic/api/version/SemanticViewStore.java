@@ -31,18 +31,17 @@ import java.util.OptionalLong;
 @Experimental
 public interface SemanticViewStore {
 
-    void createVersion(SemanticViewVersion version);
+    /** Return only an acknowledged version, preserving the original author and timestamp on a matched race. */
+    SemanticViewVersion createVersion(SemanticViewVersion version, boolean ifNotExists);
 
-    Optional<SemanticViewVersion> findVersion(SemanticViewId id, long version);
+    /** The operation selects the privilege and the permitted authoritative read. */
+    enum Purpose { CREATE, PUBLISH }
 
-    List<SemanticViewVersion> listVersions(SemanticViewId id);
+    Optional<SemanticViewVersion> findVersion(SemanticViewId id, long version, Purpose purpose);
 
+    /** Return the bounded status projection, or fail if a complete result cannot fit. */
     List<SemanticViewVersionStatus> listVersionStatuses(
             String tenantId, String catalogName, String schemaName, int limit);
-
-    Optional<SemanticViewVersion> findActiveVersion(SemanticViewId id);
-
-    Optional<SemanticViewPublication> findPublication(SemanticViewId id);
 
     /**
      * Publishes a validated version under compare-and-set semantics.
@@ -50,8 +49,7 @@ public interface SemanticViewStore {
      * Returns the exact committed publication, or empty when the fence did not match.
      */
     Optional<SemanticViewPublication> publishVersion(
-            SemanticViewId id,
-            long version,
+            SemanticViewVersion target,
             OptionalLong expectedPublicationEpoch,
             String publishedBy,
             Instant publishedAt);

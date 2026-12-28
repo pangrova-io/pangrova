@@ -67,7 +67,7 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
     }
 
     /** One complete grant roster for the target and all source references of this statement. */
-    SemanticViewAccess semanticAccess(UserIdentity user, String tenantId) {
+    SemanticStatement semanticAccess(UserIdentity user, String tenantId) {
         if (user == null || user.principal() == null || user.principal().isBlank()
                 || tenantId == null || tenantId.isBlank()) {
             throw new AccessDeniedException("Semantic Views require an authenticated tenant and principal");
@@ -79,7 +79,11 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
         return new SemanticStatement(user, load(Optional.of(tenantId), user.principal(), tenantId));
     }
 
-    private record SemanticStatement(UserIdentity actor, Access access) implements SemanticViewAccess {
+    record SemanticStatement(UserIdentity actor, Access access) implements SemanticViewAccess {
+        long revision() { return access.evaluate(SourceCatalogAclView.Observation::authorizationRevision); }
+        Instant deadline() { return access.evaluate(SourceCatalogAclView.Observation::expiresAt); }
+        MetaCallDeadline workflow() { return access.workflow; }
+
         @Override
         public void requireActor(UserIdentity user, String tenantId) {
             if (!actor.equals(user) || !access.tenant().equals(tenantId)) {
@@ -155,7 +159,7 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
                             OptionalLong.empty(), deadline, workflow)
                     : client.readPrincipalCatalogAcl(principal, deadline, workflow);
             if (result instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl verified) {
-                var access = new Access(runtime, verified);
+                var access = new Access(runtime, verified, workflow);
                 if (claim != null && !claim.equals(verified.observation().tenant())) {
                     throw new AccessDeniedException("Authenticated tenant differs from the active membership");
                 }
@@ -191,8 +195,11 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
 
         private final CoordinatorMetaRuntime runtime;
         private final SourceCatalogAuthorityClient.VerifiedCatalogAcl verified;
+        private final MetaCallDeadline workflow;
 
-        Access(CoordinatorMetaRuntime runtime, SourceCatalogAuthorityClient.VerifiedCatalogAcl verified) {
+        Access(CoordinatorMetaRuntime runtime, SourceCatalogAuthorityClient.VerifiedCatalogAcl verified,
+                MetaCallDeadline workflow) {
+            this.workflow = workflow;
             this.runtime = runtime;
             this.verified = verified;
             // Draining can start while the server is answering this read.

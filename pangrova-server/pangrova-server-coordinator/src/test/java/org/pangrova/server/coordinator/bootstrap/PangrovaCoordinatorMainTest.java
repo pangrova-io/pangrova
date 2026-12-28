@@ -391,6 +391,57 @@ class PangrovaCoordinatorMainTest {
         }
     }
 
+    @Test
+    void semanticProviderRequiresDistinctKeysAndExplicitSourceStorage(@TempDir Path directory) throws Exception {
+        String chain = "meta.client.semantic-definition-provider.certificate-chain";
+        String key = "meta.client.semantic-definition-provider.private-key";
+        try (var tls = new TestTlsAuthority(directory)) {
+            var coordinator = tls.issue("coordinator", "localhost", false);
+            var issuer = tls.issue("issuer", "localhost", false);
+            var journal = tls.issue("journal", "localhost", false);
+            var catalog = tls.issue("catalog", "localhost", false);
+            var writer = tls.issue("semantic", "localhost", false);
+            var worker = tls.issue("worker", "localhost", false);
+            var settings = catalogWriterConfig(tls.root(), coordinator, issuer, journal, catalog,
+                    Files.createDirectory(directory.resolve("ready")).toRealPath());
+            settings.put(chain, writer.certificateChain().toString());
+            settings.put(key, writer.privateKey().toString());
+            settings.put("meta.client.worker.certificate-chain", worker.certificateChain().toString());
+            settings.put("meta.client.worker.private-key", worker.privateKey().toString());
+            assertThatThrownBy(() -> configured(settings)).isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("meta.source-frame-provider.storage.");
+            Map.copyOf(settings).forEach((name, value) -> {
+                if (name.startsWith("meta.query-journal-provider.storage.")) {
+                    settings.put(name.replace("query-journal-provider", "source-frame-provider"),
+                            value.replace("query-journal", "source-frame"));
+                }
+            });
+            configured(settings).shutdown();
+            var selection = MetaDeploymentSettings.selectCoordinator(PangrovaConfiguration.fromYaml(settings))
+                    .orElseThrow().semanticDefinitionProvider().orElseThrow();
+            assertThat(selection.certificateChain()).isEqualTo(writer.certificateChain());
+            assertThat(selection.toString()).doesNotContain(writer.privateKey().toString());
+            for (var other : List.of(coordinator, issuer, journal, catalog, worker)) {
+                var conflict = new HashMap<>(settings);
+                conflict.put(chain, other.certificateChain().toString());
+                assertThatThrownBy(() -> configured(conflict)).hasMessageContaining("public key is shared");
+                conflict.put(chain, writer.certificateChain().toString());
+                conflict.put(key, other.privateKey().toString());
+                assertThatThrownBy(() -> configured(conflict)).hasMessageContaining("private key is shared");
+            }
+            settings.keySet().removeIf(name -> name.startsWith("meta.client.catalog-config-provider."));
+            configured(settings).shutdown();
+            for (String missing : List.of(chain, key)) {
+                var incomplete = new HashMap<>(settings);
+                incomplete.remove(missing);
+                assertThatThrownBy(() -> configured(incomplete)).hasMessageContaining(missing);
+            }
+            settings.put("coordinator.role", "COMBINED");
+            assertThatThrownBy(() -> configured(settings)).hasMessageContaining(
+                    "SemanticDefinitionProvider requires a dedicated Meta QUERY");
+        }
+    }
+
     static Map<String, String> catalogWriterConfig(Path ca, TestTlsAuthority.Identity coordinator,
             TestTlsAuthority.Identity issuer, TestTlsAuthority.Identity journal,
             TestTlsAuthority.Identity writer, Path ready) {

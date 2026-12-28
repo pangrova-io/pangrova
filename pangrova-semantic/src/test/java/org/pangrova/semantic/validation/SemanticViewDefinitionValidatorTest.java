@@ -20,6 +20,9 @@ package org.pangrova.semantic.validation;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.semantic.api.enums.SemanticViewValidationState;
+import org.pangrova.semantic.api.identity.SemanticViewId;
+import org.pangrova.semantic.api.version.SemanticViewVersion;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -44,6 +47,26 @@ class SemanticViewDefinitionValidatorTest {
             assertThat(source.schema()).isEqualTo("sales");
             assertThat(source.table()).isEqualTo("orders");
         });
+    }
+
+    @Test
+    void storedSourceProjectionRequiresExactCanonicalBytesAndChecksum() {
+        var original = """
+                {"logicalTables":[{"source":"lake.sales.orders","name":"orders"}]}""";
+        var checked = validator.validate(original);
+        var version = stored(checked.canonicalJson(), checked.sha256());
+        assertThat(version.requireCanonicalSources()).containsExactlyElementsOf(checked.sources());
+        assertThatThrownBy(() -> version.requireCanonicalSources().clear())
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> stored(original, checked.sha256()).requireCanonicalSources())
+                .isInstanceOf(PangrovaException.class).hasMessageContaining("canonical");
+        assertThatThrownBy(() -> stored(checked.canonicalJson(), "ef".repeat(32)).requireCanonicalSources())
+                .isInstanceOf(PangrovaException.class).hasMessageContaining("checksum");
+    }
+
+    private static SemanticViewVersion stored(String json, String digest) {
+        return new SemanticViewVersion(new SemanticViewId("tenant", "lake", "sales", "metrics"), 1,
+                "alice", json, digest, SemanticViewValidationState.VALIDATED, null, java.time.Instant.EPOCH);
     }
 
     @Test

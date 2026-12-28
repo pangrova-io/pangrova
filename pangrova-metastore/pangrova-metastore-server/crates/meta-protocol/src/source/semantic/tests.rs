@@ -366,11 +366,20 @@ fn exact_envelopes_reject_corruption_suffixes_and_unknown_cell_tags() {
         Kind::SourceSemantic,
         12,
         FEATURE_SOURCE_PUBLICATION,
-        &[4],
+        &[u8::MAX],
         MAX_CELL,
     )
     .unwrap();
     assert_eq!(SemanticCell::decode(&bad), Err(CodecError::Kind));
+    let truncated = storage::encode(
+        Kind::SourceSemantic,
+        12,
+        FEATURE_SOURCE_PUBLICATION,
+        &[TRANSFER],
+        MAX_CELL,
+    )
+    .unwrap();
+    assert_eq!(SemanticCell::decode(&truncated), Err(CodecError::Truncated));
 }
 
 #[test]

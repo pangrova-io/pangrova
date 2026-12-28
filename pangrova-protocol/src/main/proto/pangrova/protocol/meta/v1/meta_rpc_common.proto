@@ -119,6 +119,7 @@ message SourceAuthorityUnavailable {
     DEADLINE = 8;
     ARCHIVE_UNAVAILABLE = 9;
     UNAVAILABLE = 10;
+    STALE_PUBLICATION_EPOCH = 11;
   }
   Reason reason = 1;
 }

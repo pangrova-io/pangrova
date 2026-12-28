@@ -177,7 +177,9 @@ pub(crate) fn stage(
                 RootActorRole::Administrator | RootActorRole::BackupProvider => {
                     ROOT_DIRECTORY_SCOPE
                 }
-                RootActorRole::AuthenticationIssuer | RootActorRole::CatalogConfigProvider => {
+                RootActorRole::AuthenticationIssuer
+                | RootActorRole::CatalogConfigProvider
+                | RootActorRole::SemanticDefinitionProvider => {
                     directory::SECURITY_SOURCE_PUBLICATION_SCOPE
                 }
                 RootActorRole::QueryJournalProvider => directory::EXECUTION_OWNER_SCOPE,
@@ -218,6 +220,7 @@ pub(crate) fn stage(
                     | RootActorRole::AuthenticationIssuer
                     | RootActorRole::BackupProvider
                     | RootActorRole::CatalogConfigProvider
+                    | RootActorRole::SemanticDefinitionProvider
                     | RootActorRole::QueryJournalProvider
                     | RootActorRole::Shuffle
                     | RootActorRole::Administrator

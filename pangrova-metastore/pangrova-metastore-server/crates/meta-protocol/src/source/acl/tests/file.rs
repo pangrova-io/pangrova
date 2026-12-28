@@ -914,3 +914,151 @@ fn signed_empty_tenant_subset_cannot_be_replaced_by_a_live_tenant() {
     tenants.observe(&record, &key[9..], &raw).unwrap();
     assert_ne!(tenants.commitment(witness), root);
 }
+
+#[test]
+fn statement_scope_index_matches_exact_grants_and_rejects_incomplete_rosters() {
+    let tenant = TenantAuthority {
+        tenant: "tenant-a".into(),
+        active: true,
+        allowed_catalogs: vec!["lake".into()],
+        allowed_schemas: vec!["raw".into()],
+        query_limits: TenantQueryLimits {
+            max_concurrent_queries: 32,
+            max_queued_queries: 64,
+            max_daily_query_count: 10_000,
+            max_daily_scan_bytes: 1_099_511_627_776,
+        },
+    };
+    let membership = TenantMembership {
+        tenant: "tenant-a".into(),
+        principal: "alice".into(),
+        role: "member".into(),
+    };
+    let roles = DirectRoleAssignments {
+        principal: "alice".into(),
+        roles: vec!["reader".into()],
+    };
+
+    let missing = acl(&tenant, &membership, &roles, &[]);
+    assert!(missing.scope_privileges("alice", "tenant-a").is_err());
+    for (privilege, object, pattern, column) in [
+        ("SELECT", "TABLE", Some("events"), None),
+        ("ALL", "SCHEMA", Some("*"), None),
+        ("OWNER", "CATALOG", None, Some("*")),
+        ("SELECT", "TABLE", Some("*"), Some("restricted")),
+        ("SELECT", "STORAGE_PROFILE", None, None),
+    ] {
+        let grants = RoleGrants {
+            role: "reader".into(),
+            grants: vec![grant(
+                1,
+                privilege,
+                object,
+                Some("lake"),
+                Some("raw"),
+                pattern,
+                column,
+            )],
+        };
+        let roster = [&grants];
+        let selected = acl(&tenant, &membership, &roles, &roster);
+        assert!(selected.scope_privileges("mallory", "tenant-a").is_err());
+        assert!(selected.scope_privileges("alice", "tenant-b").is_err());
+        let index = selected.scope_privileges("alice", "tenant-a").unwrap();
+        for catalog in ["lake", "other", "*"] {
+            for schema in [None, Some("raw"), Some("other")] {
+                for table in [None, Some("events"), Some("other")] {
+                    for name in [
+                        "SELECT",
+                        "ALTER",
+                        "CREATE_TABLE",
+                        "SHOW_TABLES",
+                        "OWNER",
+                        "UNKNOWN",
+                    ] {
+                        assert_eq!(
+                            index.require(catalog, schema, table, name),
+                            selected.require_scope_privilege(
+                                "alice", "tenant-a", catalog, schema, table, name
+                            )
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sparse_scope_index_keeps_one_exact_target_as_unrelated_grants_grow() {
+    let tenant = TenantAuthority {
+        tenant: "tenant-a".into(),
+        active: true,
+        allowed_catalogs: vec!["lake".into()],
+        allowed_schemas: vec!["raw".into()],
+        query_limits: TenantQueryLimits {
+            max_concurrent_queries: 32,
+            max_queued_queries: 64,
+            max_daily_query_count: 10_000,
+            max_daily_scan_bytes: 1_099_511_627_776,
+        },
+    };
+    let membership = TenantMembership {
+        tenant: "tenant-a".into(),
+        principal: "alice".into(),
+        role: "member".into(),
+    };
+    let roles = DirectRoleAssignments {
+        principal: "alice".into(),
+        roles: vec!["reader".into()],
+    };
+
+    for count in [10, 100, 511, 512, 513, 1000] {
+        let mut grants = RoleGrants {
+            role: "reader".into(),
+            grants: (0..count)
+                .map(|i| {
+                    grant(
+                        i + 1,
+                        "SELECT",
+                        "TABLE",
+                        Some("lake"),
+                        Some("raw"),
+                        Some(&format!("table-{i}")),
+                        None,
+                    )
+                })
+                .collect(),
+        };
+        let roster = [&grants];
+        let selected = acl(&tenant, &membership, &roles, &roster);
+        let mut wire = Vec::new();
+        grants.append(&mut wire).unwrap();
+        let start = std::time::Instant::now();
+        let index = selected.scope_privileges("alice", "tenant-a").unwrap();
+        let setup = start.elapsed();
+        let start = std::time::Instant::now();
+        for n in 0..512 {
+            let table = if n == 0 { "table-0" } else { "absent" };
+            assert_eq!(
+                index
+                    .require("lake", Some("raw"), Some(table), "SELECT")
+                    .is_ok(),
+                n == 0
+            );
+        }
+        let lookups = start.elapsed();
+        eprintln!(
+            "grants={count} bytes={} build={setup:?} lookups512={lookups:?}",
+            wire.len()
+        );
+        grants.grants.remove(0);
+        let roster = [&grants];
+        let revoked = acl(&tenant, &membership, &roles, &roster);
+        assert!(revoked
+            .scope_privileges("alice", "tenant-a")
+            .unwrap()
+            .require("lake", Some("raw"), Some("table-0"), "SELECT")
+            .is_err());
+    }
+}
