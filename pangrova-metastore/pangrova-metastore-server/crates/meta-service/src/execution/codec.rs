@@ -11,7 +11,7 @@ use meta_protocol::{
     command::{AnchorReceipt, MetaScopeRoute},
     execution::owner::{
         CoordinatorWork, ExecutionAction, ExecutionOwnerIntent, ExecutionOwnerOutcome,
-        ExecutionOwnerReceipt, ExecutionOwnerRejection, ExpectedExecution,
+        ExecutionOwnerReceipt, ExecutionOwnerRejection, ExpectedExecution, ScheduledQualityCursor,
     },
     rpc as wire,
 };
@@ -48,6 +48,21 @@ pub(super) fn mutation(
         return Err(invalid("execution owner scope"));
     }
     let action = match required(v.action, "exact execution action")? {
+        A::CloseExpiredScheduledQuality(v) => ExecutionAction::CloseExpiredScheduledQuality {
+            maintenance_epoch: required(v.maintenance_epoch, "maintenance epoch")?,
+            after: v
+                .after
+                .map(|cursor| -> Result<_, Status> {
+                    Ok(ScheduledQualityCursor {
+                        eligible_after: time(required(
+                            cursor.eligible_after,
+                            "scheduled quality cursor time",
+                        )?)?,
+                        execution_id: cursor.execution_id,
+                    })
+                })
+                .transpose()?,
+        },
         A::AcquireMaintenance(v) => ExecutionAction::AcquireMaintenance {
             lease_millis: required(v.lease_millis, "maintenance lease")?,
         },
@@ -135,6 +150,13 @@ pub(super) fn anchor(a: AnchorReceipt) -> wire::CurrentExecutionAnchor {
         expires_at: Some(wire_time(a.expires_at)),
     }
 }
+pub(super) fn quality_cursor(cursor: ScheduledQualityCursor) -> wire::ScheduledQualityCursor {
+    wire::ScheduledQualityCursor {
+        eligible_after: Some(wire_time(cursor.eligible_after)),
+        execution_id: cursor.execution_id,
+    }
+}
+
 pub(super) fn receipt(
     v: ExecutionOwnerReceipt,
     check_publication: impl FnOnce() -> Result<(), ReadFailure>,
@@ -151,6 +173,17 @@ pub(super) fn receipt(
     }
     use wire::execution_owner_mutation_receipt::Outcome;
     let outcome = match v.outcome {
+        ExecutionOwnerOutcome::ScheduledQuality { closed, next } => {
+            Outcome::ScheduledQuality(wire::ScheduledQualityPage {
+                closed: closed.map(|event| wire::ClosedScheduledQuality {
+                    execution_id: event.execution_id,
+                    event_id: event.event_id.to_vec(),
+                    draft_sha256: event.draft_sha256.to_vec(),
+                    verified_revision: Some(event.verified_revision),
+                }),
+                next: next.map(quality_cursor),
+            })
+        }
         ExecutionOwnerOutcome::Maintenance { term } => Outcome::Maintenance(maintenance_term(term)),
         ExecutionOwnerOutcome::Anchor {
             anchor: a,
@@ -227,6 +260,9 @@ pub(super) fn unavailable(v: ReadFailure) -> wire::CurrentAnchorUnavailable {
         } as i32,
     }
 }
+
+#[cfg(test)]
+mod quality;
 
 #[cfg(test)]
 mod bulk_wire_tests {

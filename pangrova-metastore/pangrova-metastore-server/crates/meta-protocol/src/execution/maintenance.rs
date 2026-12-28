@@ -142,6 +142,81 @@ impl MaintenanceTerm {
     }
 }
 
+/// The same ordering as expiry_key: microsecond timestamp, then the raw UTF-8 execution id.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct ScheduledQualityCursor {
+    pub eligible_after: InstantValue,
+    pub execution_id: String,
+}
+impl ScheduledQualityCursor {
+    pub(super) fn append(cursor: &Option<Self>, out: &mut Vec<u8>) -> Result<(), CodecError> {
+        out.push(u8::from(cursor.is_some()));
+        if let Some(cursor) = cursor {
+            cursor.eligible_after.validate_micros()?;
+            owner::id(&cursor.execution_id)?;
+            cursor.eligible_after.append(out);
+            crate::command::framed(out, cursor.execution_id.as_bytes())?;
+        }
+        Ok(())
+    }
+    pub(super) fn read(c: &mut Cursor<'_>) -> Result<Option<Self>, CodecError> {
+        match c.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(Self {
+                eligible_after: InstantValue::read(c)?,
+                execution_id: owner::read_id(c)?,
+            })),
+            _ => Err(CodecError::NonCanonical),
+        }
+    }
+}
+
+/// Receipt for a retained, never accepted initial event. The primary journal
+/// continues to own all custody cuts and the exact immutable version.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClosedScheduledQuality {
+    pub execution_id: String,
+    pub event_id: [u8; 16],
+    pub draft_sha256: [u8; 32],
+    pub verified_revision: u64,
+}
+impl ClosedScheduledQuality {
+    pub(super) fn append(
+        closed: &Option<Self>,
+        out: &mut Vec<u8>,
+        applied: u64,
+    ) -> Result<(), CodecError> {
+        out.push(u8::from(closed.is_some()));
+        if let Some(v) = closed {
+            owner::id(&v.execution_id)?;
+            if v.event_id == [0; 16]
+                || v.draft_sha256 == [0; 32]
+                || v.verified_revision == 0
+                || v.verified_revision >= applied
+            {
+                return Err(CodecError::Inconsistent);
+            }
+            crate::command::framed(out, v.execution_id.as_bytes())?;
+            out.extend(v.event_id);
+            out.extend(v.draft_sha256);
+            out.extend(v.verified_revision.to_be_bytes());
+        }
+        Ok(())
+    }
+    pub(super) fn read(c: &mut Cursor<'_>) -> Result<Option<Self>, CodecError> {
+        match c.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(Self {
+                execution_id: owner::read_id(c)?,
+                event_id: c.take(16)?.try_into().map_err(|_| CodecError::Truncated)?,
+                draft_sha256: c.take(32)?.try_into().map_err(|_| CodecError::Truncated)?,
+                verified_revision: c.u64()?,
+            })),
+            _ => Err(CodecError::NonCanonical),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,6 +256,23 @@ mod tests {
     #[test]
     fn maintenance_intent_goldens_bind_the_original_fence_epoch_and_duration() {
         for (action, expected) in [
+            (
+                ExecutionAction::CloseExpiredScheduledQuality {
+                    maintenance_epoch: 7,
+                    after: None,
+                },
+                "3ae59b6fb6198bfa24fb72005a9b96a99d690f12f5cf0ada968a8e614db898b4",
+            ),
+            (
+                ExecutionAction::CloseExpiredScheduledQuality {
+                    maintenance_epoch: 7,
+                    after: Some(ScheduledQualityCursor {
+                        eligible_after: instant(12),
+                        execution_id: "query".into(),
+                    }),
+                },
+                "3ebe8577bbd9a2f2a9f75b0bf133688830c75065b8f62377546a92d6909702bd",
+            ),
             (
                 ExecutionAction::AcquireMaintenance { lease_millis: 5000 },
                 "dce7211b79c9a2b30f36066ae467a3cb511579f8c681eb7ce1e2ca8bf819ee48",

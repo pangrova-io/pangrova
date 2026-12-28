@@ -145,6 +145,31 @@ message ExecutionAcquireMaintenance { optional int64 lease_millis = 1; }
 message ExecutionRenewMaintenance { optional int64 epoch = 1; optional int64 lease_millis = 2; }
 message ExecutionReleaseMaintenance { optional int64 epoch = 1; }
 
+// Resume strictly after the selected expiry key. No authority is conveyed by this cursor.
+message ScheduledQualityCursor {
+  AnchorInstant eligible_after = 1;
+  string execution_id = 2;
+}
+
+// A single bounded page, at most one verified but never accepted initial event.
+// The original term recorded by the query must have ended before the caller's term.
+message ExecutionCloseExpiredScheduledQuality {
+  optional int64 maintenance_epoch = 1;
+  ScheduledQualityCursor after = 2;
+}
+
+message ClosedScheduledQuality {
+  string execution_id = 1;
+  bytes event_id = 2;
+  bytes draft_sha256 = 3;
+  optional uint64 verified_revision = 4;
+}
+
+message ScheduledQualityPage {
+  ClosedScheduledQuality closed = 1;
+  ScheduledQualityCursor next = 2;
+}
+
 message MaintenanceTerm {
   CoordinatorProcessFence holder = 1;
   optional int64 epoch = 2;
@@ -173,6 +198,7 @@ message ExecutionOwnerMutationRequest {
     ExecutionAcquireMaintenance acquire_maintenance = 16;
     ExecutionRenewMaintenance renew_maintenance = 17;
     ExecutionReleaseMaintenance release_maintenance = 18;
+    ExecutionCloseExpiredScheduledQuality close_expired_scheduled_quality = 19;
   }
 }
 
@@ -189,6 +215,7 @@ message ExecutionOwnerMutationReceipt {
     ExecutionYieldedOwned yielded_owned = 9;
     ExecutionClaimedExpired claimed_expired = 10;
     MaintenanceTerm maintenance = 11;
+    ScheduledQualityPage scheduled_quality = 12;
   }
 }
 
@@ -214,11 +241,20 @@ message ExecutionOwnerRejected {
   Reason reason = 1;
 }
 
+// No event was changed on this page. It has no durable operation receipt.
+message ScheduledQualityScan {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  optional uint64 applied_revision = 3;
+  ScheduledQualityCursor next = 4;
+}
+
 message ExecutionOwnerMutationResponse {
   oneof result {
     ExecutionOwnerMutationReceipt receipt = 1;
     ExecutionOwnerRejected rejected = 2;
     CurrentAnchorUnavailable unavailable = 3;
+    ScheduledQualityScan scheduled_quality_scan = 4;
   }
 }
 

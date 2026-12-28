@@ -494,7 +494,8 @@ public final class QueryJournalAuthorityClient {
             case CONDITION -> {
                 var condition = switch (response.getCondition()) {
                     case QUERY_JOURNAL_RETAINED_PENDING_HELD, QUERY_JOURNAL_RETAINED_CONFLICT,
-                            QUERY_JOURNAL_RETAINED_RECEIPT_EXPIRED, QUERY_JOURNAL_RETAINED_ABSENT ->
+                            QUERY_JOURNAL_RETAINED_NOT_ACCEPTED, QUERY_JOURNAL_RETAINED_RECEIPT_EXPIRED,
+                            QUERY_JOURNAL_RETAINED_ABSENT ->
                         response.getCondition();
                     case QUERY_JOURNAL_RETAINED_CONDITION_UNSPECIFIED, UNRECOGNIZED -> throw invalid();
                 };

@@ -31,6 +31,8 @@ public final class ExecutionOwnerOperation {
         return original.hasReserveCoordinatorWork() || original.hasExitCoordinatorWork();
     }
 
+    boolean isQualityRecovery() { return original.hasCloseExpiredScheduledQuality(); }
+
     boolean isMaintenance() { return ExecutionOwnerIntentCodec.maintenance(original); }
 
     boolean isRenewal() { return original.hasRenewOwned(); }
@@ -41,7 +43,7 @@ public final class ExecutionOwnerOperation {
             throw new IllegalStateException("Original execution owner operation already entered");
         }
         var result = client.mutate(original, this::enter);
-        if (result.hasReceipt() || result.hasRejected()) settle();
+        if (result.hasReceipt() || result.hasRejected() || result.hasScheduledQualityScan()) settle();
         return result;
     }
 

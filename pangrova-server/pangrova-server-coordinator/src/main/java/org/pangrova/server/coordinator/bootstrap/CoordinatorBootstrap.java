@@ -1380,7 +1380,8 @@ public final class CoordinatorBootstrap {
         if (!config.role().isQuery() && streamingBootstrap != null) {
             startLocalCdcRuntime();
         }
-        maintenanceLeadership.start();
+        maintenanceLeadership.start(metaRuntime == null ? java.util.Optional.empty()
+                : java.util.Optional.of(new MetaScheduledQualityRecovery(this::metaAuthority)));
     }
 
     org.pangrova.persistence.coordination.api.lease.DistributedLease ensureDistributedLease() {

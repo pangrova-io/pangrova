@@ -184,6 +184,21 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
                         .map_err(post_commit_failure)?;
                     Ok(W::Receipt(receipt))
                 }
+                TypedResponse::ScheduledQualityScan {
+                    operation_id,
+                    intent_sha256,
+                    applied_revision,
+                    next,
+                } => {
+                    let scan = wire::ScheduledQualityScan {
+                        operation_id,
+                        intent_sha256: intent_sha256.to_vec(),
+                        applied_revision: Some(applied_revision),
+                        next: next.map(codec::quality_cursor),
+                    };
+                    publication.check(clock.as_ref())?;
+                    Ok(W::ScheduledQualityScan(scan))
+                }
                 TypedResponse::ExecutionOwnerRejected { reason, .. } => {
                     Ok(W::Rejected(codec::rejection(reason)))
                 }

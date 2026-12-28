@@ -46,6 +46,7 @@ use openraft::storage::RaftStateMachine;
 use std::{fs, path::PathBuf, sync::Arc};
 mod maintenance;
 mod quality;
+mod quality_recovery;
 mod semantic;
 #[path = "../../../../testing/source_bootstrap.rs"]
 mod source_vectors;
@@ -2575,6 +2576,13 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         Box::pin(maintenance::after_restart(&db, &sm, &mut owner, term)).await;
         return;
     }
+    let standby = if matches!(scenario, JournalScenario::Quality(quality::Case::Expired)) {
+        let (original, peer) = quality_recovery::standby(&db, &sm, f, apply_limits).await;
+        f = original;
+        Some(peer)
+    } else {
+        None
+    };
     let g = generation(&db);
     let (_, source, _) = state::decode_route(&value(
         &db,
@@ -2960,6 +2968,11 @@ async fn run_original_query_journal(scenario: JournalScenario) {
     let start_sha = transfer.start_sha256().unwrap();
     assert!(matches!(transfer.phase, FrameTransferPhase::Started { .. }));
     assert_eq!(selected_budget().reserved_count, initial_reserved + 8);
+    if quality == Some(quality::Case::UnknownStart) {
+        quality_recovery::recover(&db, &mut sm, &mut f, query, standby, admission.origin, None)
+            .await;
+        return;
+    }
     let revision = ImmutableObjectRef {
         provider: target.provider,
         scope_sha256: target.scope_sha256,
@@ -2981,6 +2994,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         5,
         50,
     );
+    let original_ack = Box::new(cmd.clone());
     {
         // An ACK preserves the original starter's custody. Its independent
         // status lookup must survive both the owner and original request.
@@ -3087,7 +3101,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         let prior = selected_budget().reserved_count;
         assert!(cmd.observed_at < anchor.expires_at && cmd.observed_at < admission.expires_at);
         assert!(matches!(
-            apply(&sm, &mut f.root, TypedCommand::QueryJournal(cmd)).await,
+            apply(&sm, &mut f.root, TypedCommand::QueryJournal(cmd.clone())).await,
             TypedResponse::ArchiveUnavailable { .. }
         ));
         assert_eq!(value(&db, Family::State, &selected_key), before);
@@ -3101,6 +3115,16 @@ async fn run_original_query_journal(scenario: JournalScenario) {
                 .phase,
             FrameTransferPhase::Verified { .. }
         ));
+        quality_recovery::recover(
+            &db,
+            &mut sm,
+            &mut f,
+            query,
+            standby,
+            admission.origin,
+            Some((original_ack, cmd)),
+        )
+        .await;
         return;
     }
     assert!(matches!(

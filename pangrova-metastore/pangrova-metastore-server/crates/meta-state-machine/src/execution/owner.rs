@@ -506,12 +506,31 @@ pub(crate) fn stage(
         ExecutionAction::AcquireMaintenance { .. }
             | ExecutionAction::RenewMaintenance { .. }
             | ExecutionAction::ReleaseMaintenance { .. }
+            | ExecutionAction::CloseExpiredScheduledQuality { .. }
     ) {
         if !matches!(intent.action, ExecutionAction::ReleaseMaintenance { .. })
             && (!require_current_catalog(view, g, before, &cmd.route, cmd.observed_at, batch)?
                 || !current_invalidation(view, g, before, &authority, batch)?)
         {
             return Ok(reject(Reject::PermissionDenied));
+        }
+        if matches!(
+            intent.action,
+            ExecutionAction::CloseExpiredScheduledQuality { .. }
+        ) {
+            return scheduled::stage(
+                view,
+                g,
+                before,
+                applied,
+                &intent,
+                cmd.observed_at,
+                budget,
+                snapshot,
+                provider,
+                batch,
+                &advance,
+            );
         }
         return maintenance::stage(
             view,
@@ -1754,3 +1773,4 @@ pub fn retirement_ready(
 }
 
 mod maintenance;
+mod scheduled;

@@ -89,6 +89,15 @@ public final class LiveMaintenanceLeader implements ClientInterceptor {
         long epoch = active.verifiedHeldEpoch().orElseThrow();
         var grant = lease.currentHolder(KEY).orElseThrow();
         assertEquals(epoch, grant.epoch());
+        var recovery = new MetaScheduledQualityRecovery(budget -> new MetaExecutionAnchorStore.Authority(
+                first, a.expectedPrivatePeerFence(), Optional.of(a), a::requireConfirmedReady));
+        int previous = sent.size();
+        recovery.advance(epoch);
+        assertEquals(previous + 1, sent.size());
+        var scan = sent.get(previous).getCloseExpiredScheduledQuality();
+        assertEquals(epoch, scan.getMaintenanceEpoch());
+        assertFalse(scan.hasAfter());
+        System.out.println("PASS leadership scheduler polled one initial recovery page at " + epoch);
         assertTrue(standby.acquireOrRenewEpoch().isEmpty());
         lost(() -> active.renewHeldEpoch(epoch), () -> active.renewHeldEpoch(epoch));
         var renewed = lease.currentHolder(KEY).orElseThrow();

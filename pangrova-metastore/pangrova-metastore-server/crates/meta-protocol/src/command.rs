@@ -651,6 +651,12 @@ pub enum TypedResponse {
     RootEmergency(crate::root::emergency::RootEmergencyReceipt),
     RootGroup(crate::group::provision::RootGroupReceipt),
     ExecutionOwner(crate::execution::owner::ExecutionOwnerReceipt),
+    ScheduledQualityScan {
+        operation_id: Vec<u8>,
+        intent_sha256: [u8; 32],
+        applied_revision: u64,
+        next: Option<crate::execution::owner::ScheduledQualityCursor>,
+    },
     ExecutionOwnerRejected {
         operation_id: Vec<u8>,
         intent_sha256: [u8; 32],

@@ -130,9 +130,10 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
     }
 
     /** Hold the exact same registration across renewal and re-election. Only the epoch changes. */
-    static void verifyQuality(Path work, RootQueryJournalProviderPolicy policy, MetaRoute source, MetaRoute execution,
+    static LiveScheduledQualityRecovery.Closed verifyQuality(Path work, RootQueryJournalProviderPolicy policy,
+            MetaRoute source, MetaRoute execution,
             MetaClient coordinator, CoordinatorMembershipSession membership, MetaClient issuer, MetaClient provider)
-            throws IOException {
+            throws IOException, InterruptedException {
         var objects = new LocalJournalObjects(work, policy);
         var fence = membership.expectedPrivatePeerFence();
         var owners = coordinator.executionOwner(execution, fence, 8);
@@ -190,10 +191,13 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
         objects.requireObjectCount(3);
         var blocked = owners.begin(tenantRequest("quality-contender"), stale.deadline()).submit();
         assertEquals(ExecutionOwnerRejected.Reason.TENANT_CAPACITY, blocked.getRejected().getReason());
+        var recovery = new LiveScheduledQualityRecovery(owners, sessions, reader, transfer, objects, fields, prepared);
+        recovery.requireProtected(renewed, replacement, stale.deadline());
         assertTrue(owners.begin(LiveMaintenanceTerm.release("quality-finish", replacement), stale.deadline())
                 .submit().getReceipt().getMaintenance().getReleased());
         System.out.println("PASS scheduled quality stale QUEUED rejected after verification at "
                 + renewed.getEpoch() + " -> " + replacement.getEpoch() + ", original retained and slot still charged");
+        return recovery.verifyAfterExpiry(replacement);
     }
 
     private record Request(FreezeQuery query, String key, Instant expiresAt, FreezeQuery otherOrigin,

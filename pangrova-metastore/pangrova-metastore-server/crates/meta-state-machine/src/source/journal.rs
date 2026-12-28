@@ -16,6 +16,7 @@ use meta_protocol::{
     storage::{PersistedLogId, PersistedStoredMembership},
 };
 use sha2::{Digest, Sha256};
+pub(crate) mod closure;
 mod quality;
 mod read_task;
 pub use read_task::{read_accepted_task_authority, ReadTaskApproval};
@@ -24,7 +25,9 @@ fn owner_and_subject(
     record: &QueryJournalRecord,
 ) -> (&published::DdlExecutionOwner, &sql::SqlOwner) {
     match record {
-        QueryJournalRecord::Pending(v) => (&v.draft.owner, &v.draft.subject),
+        QueryJournalRecord::Pending(v) | QueryJournalRecord::Closed { original: v, .. } => {
+            (&v.draft.owner, &v.draft.subject)
+        }
         QueryJournalRecord::Accepted { value, .. } => (&value.original_owner, &value.subject),
     }
 }
@@ -975,6 +978,7 @@ pub struct QueryJournalAcceptanceObservation {
 pub enum SelectedQueryJournalAcceptance<'view, 'db> {
     Accepted(PinnedJournalAcceptance<'view, 'db>),
     PendingHeld(meta_protocol::command::InstantValue),
+    NotAccepted(meta_protocol::command::InstantValue),
     Conflict(meta_protocol::command::InstantValue),
     ReceiptExpired(meta_protocol::command::InstantValue),
     Unavailable,
@@ -1279,6 +1283,15 @@ pub fn read_query_journal_acceptance<'view, 'db>(
         return Ok(Unavailable);
     }
     let Some(acceptance) = record.accepted() else {
+        if let QueryJournalRecord::Closed { original, .. } = &record {
+            return Ok(
+                if fingerprint.is_none_or(|sha| sha == original.draft.request_fingerprint) {
+                    NotAccepted(floor)
+                } else {
+                    Conflict(floor)
+                },
+            );
+        }
         let QueryJournalRecord::Pending(pending) = &record else {
             return Err(err("unrecognized retained journal phase"));
         };
@@ -1449,6 +1462,9 @@ fn selected_transfer(
             }
         }
         JournalTransferReadPurpose::LiveOriginalOwner => {
+            if matches!(record, QueryJournalRecord::Closed { .. }) {
+                return Ok(None);
+            }
             if matches!(transfer.phase, FrameTransferPhase::Started { .. }) && !exact_starter {
                 return Ok(None);
             }
@@ -1908,7 +1924,7 @@ pub(crate) fn permits_retirement(
 ) -> io::Result<bool> {
     Ok(
         execution_journal(view, generation, applied, query, max_event_bytes, batch)?
-            .is_none_or(|(_, record)| record.terminal()),
+            .is_none_or(|(_, record)| record.permits_retirement()),
     )
 }
 

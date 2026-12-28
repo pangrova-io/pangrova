@@ -1837,6 +1837,30 @@ file {
     oneof_decl { name: "_epoch" }
   }
   message_type {
+    name: "ScheduledQualityCursor"
+    field { name: "eligible_after" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "eligibleAfter" }
+    field { name: "execution_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+  }
+  message_type {
+    name: "ExecutionCloseExpiredScheduledQuality"
+    field { name: "maintenance_epoch" number: 1 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "maintenanceEpoch" proto3_optional: true }
+    field { name: "after" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ScheduledQualityCursor" json_name: "after" }
+    oneof_decl { name: "_maintenance_epoch" }
+  }
+  message_type {
+    name: "ClosedScheduledQuality"
+    field { name: "execution_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "event_id" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "eventId" }
+    field { name: "draft_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "draftSha256" }
+    field { name: "verified_revision" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "verifiedRevision" proto3_optional: true }
+    oneof_decl { name: "_verified_revision" }
+  }
+  message_type {
+    name: "ScheduledQualityPage"
+    field { name: "closed" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ClosedScheduledQuality" json_name: "closed" }
+    field { name: "next" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ScheduledQualityCursor" json_name: "next" }
+  }
+  message_type {
     name: "MaintenanceTerm"
     field { name: "holder" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessFence" json_name: "holder" }
     field { name: "epoch" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "epoch" proto3_optional: true }
@@ -1866,6 +1890,7 @@ file {
     field { name: "acquire_maintenance" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionAcquireMaintenance" oneof_index: 0 json_name: "acquireMaintenance" }
     field { name: "renew_maintenance" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionRenewMaintenance" oneof_index: 0 json_name: "renewMaintenance" }
     field { name: "release_maintenance" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionReleaseMaintenance" oneof_index: 0 json_name: "releaseMaintenance" }
+    field { name: "close_expired_scheduled_quality" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionCloseExpiredScheduledQuality" oneof_index: 0 json_name: "closeExpiredScheduledQuality" }
     oneof_decl { name: "action" }
   }
   message_type {
@@ -1881,6 +1906,7 @@ file {
     field { name: "yielded_owned" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionYieldedOwned" oneof_index: 0 json_name: "yieldedOwned" }
     field { name: "claimed_expired" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionClaimedExpired" oneof_index: 0 json_name: "claimedExpired" }
     field { name: "maintenance" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaintenanceTerm" oneof_index: 0 json_name: "maintenance" }
+    field { name: "scheduled_quality" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ScheduledQualityPage" oneof_index: 0 json_name: "scheduledQuality" }
     oneof_decl { name: "outcome" }
     oneof_decl { name: "_applied_revision" }
   }
@@ -1914,10 +1940,19 @@ file {
     }
   }
   message_type {
+    name: "ScheduledQualityScan"
+    field { name: "operation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
+    field { name: "intent_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "applied_revision" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "appliedRevision" proto3_optional: true }
+    field { name: "next" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ScheduledQualityCursor" json_name: "next" }
+    oneof_decl { name: "_applied_revision" }
+  }
+  message_type {
     name: "ExecutionOwnerMutationResponse"
     field { name: "receipt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionOwnerMutationReceipt" oneof_index: 0 json_name: "receipt" }
     field { name: "rejected" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionOwnerRejected" oneof_index: 0 json_name: "rejected" }
     field { name: "unavailable" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentAnchorUnavailable" oneof_index: 0 json_name: "unavailable" }
+    field { name: "scheduled_quality_scan" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ScheduledQualityScan" oneof_index: 0 json_name: "scheduledQualityScan" }
     oneof_decl { name: "result" }
   }
   message_type {
@@ -3962,6 +3997,7 @@ file {
     value { name: "QUERY_JOURNAL_RETAINED_CONFLICT" number: 2 }
     value { name: "QUERY_JOURNAL_RETAINED_RECEIPT_EXPIRED" number: 3 }
     value { name: "QUERY_JOURNAL_RETAINED_ABSENT" number: 4 }
+    value { name: "QUERY_JOURNAL_RETAINED_NOT_ACCEPTED" number: 5 }
   }
   enum_type {
     name: "QueryJournalTerminalState"

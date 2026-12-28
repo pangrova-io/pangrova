@@ -131,6 +131,8 @@ enum QueryJournalRetainedCondition {
   QUERY_JOURNAL_RETAINED_CONFLICT = 2;
   QUERY_JOURNAL_RETAINED_RECEIPT_EXPIRED = 3;
   QUERY_JOURNAL_RETAINED_ABSENT = 4;
+  // Durable, never accepted. The original key, admission and verified object remain protected.
+  QUERY_JOURNAL_RETAINED_NOT_ACCEPTED = 5;
 }
 
 message QueryJournalAcceptedEvent {

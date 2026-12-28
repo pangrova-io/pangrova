@@ -55,6 +55,7 @@ pub enum JournalAcceptanceRead {
         execution_retired: Option<bool>,
     },
     PendingHeld(ReadPublication),
+    NotAccepted(ReadPublication),
     Conflict(ReadPublication),
     ReceiptExpired(ReadPublication),
     Absent(ReadPublication),
@@ -115,6 +116,11 @@ pub(crate) async fn read_acceptance(
                 crypto,
             )? {
                 SelectedQueryJournalAcceptance::Accepted(v) => v,
+                SelectedQueryJournalAcceptance::NotAccepted(floor) => {
+                    return Ok(Ok(JournalAcceptanceRead::NotAccepted(
+                        ReadPublication::new(deadline, observed, floor),
+                    )))
+                }
                 SelectedQueryJournalAcceptance::PendingHeld(floor) => {
                     return Ok(Ok(JournalAcceptanceRead::PendingHeld(
                         ReadPublication::new(deadline, observed, floor),

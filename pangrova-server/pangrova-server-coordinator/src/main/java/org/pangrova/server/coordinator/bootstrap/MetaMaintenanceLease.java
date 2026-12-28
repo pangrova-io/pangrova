@@ -21,6 +21,7 @@ import java.util.UUID;
 import java.util.function.Function;
 
 /** Only maintenance-control. Table and file leases belong to their own publication authorities. */
+@org.pangrova.common.concurrency.ThreadSafe
 final class MetaMaintenanceLease implements DistributedLease {
     private static final String KEY = "maintenance-control";
     private static final Duration BUDGET = Duration.ofSeconds(5);
@@ -58,7 +59,11 @@ final class MetaMaintenanceLease implements DistributedLease {
             if (!unresolved.original().getOwner().equals(selected.fence())) {
                 throw new IllegalStateException("Unresolved maintenance operation belongs to another process");
             }
-            var status = unresolved.resolve(deadline);
+            var status = unresolved.reconcileOwnership(deadline, selected.membership());
+            if (!unresolved.unresolved() && status.hasMissing()) {
+                unresolved = null;
+                throw new IllegalStateException("Original maintenance deadline passed without a receipt");
+            }
             if (!status.hasReceipt()) {
                 throw new IllegalStateException("Maintenance operation remains unresolved");
             }

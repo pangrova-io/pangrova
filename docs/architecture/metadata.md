@@ -1039,6 +1039,21 @@ lease does not replace table publication fences or the file coordinator
 lease. Never run independent JDBC and Meta elections for the same set of
 maintenance jobs.
 
+The current maintenance leader checks up to 16 expired candidates per
+poll and closes at most one scheduled submission. This requires an expired
+execution grant, a superseded maintenance term and a verified original
+whose queued event was never committed. Outstanding work or dispatch
+windows prevent closure. Elapsed time alone cannot resolve an unknown
+upload. The leader resumes from the expiry and execution ID cursor within
+its term. An empty scan produces no durable receipt.
+
+A closure records the original event, digest and verification revision.
+Looking up that exact submission returns `NOT_ACCEPTED`. A different
+submission under the same key conflicts. Neither result authorizes a
+second upload. After a lost reply, resolve the original operation before
+advancing. The tenant slot stays charged through closure and takeover.
+Only conditional retirement by the new owner releases it.
+
 When the Java Coordinator uses MetaServer for execution ownership, an
 unresolved acquisition must be checked against its original receipt.
 The current owner record alone cannot establish that the caller received

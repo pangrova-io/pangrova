@@ -2,7 +2,9 @@
 //! window ownership. One co-located scope and the same existing AnchorState /
 //! OwnerIndex and OperationReceipt. No caller-supplied absence or drain proof.
 pub use super::coordinator_work::CoordinatorWork;
-pub use super::maintenance::{maintenance_key, MaintenanceTerm};
+pub use super::maintenance::{
+    maintenance_key, ClosedScheduledQuality, MaintenanceTerm, ScheduledQualityCursor,
+};
 use crate::{
     command::{
         framed, opaque, read_frame, AnchorReceipt, InstantValue, MetaScopeRoute,
@@ -1151,6 +1153,10 @@ impl ExpectedExecution {
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ExecutionAction {
+    CloseExpiredScheduledQuality {
+        maintenance_epoch: i64,
+        after: Option<ScheduledQualityCursor>,
+    },
     AcquireMaintenance {
         lease_millis: i64,
     },
@@ -1240,6 +1246,7 @@ impl ExecutionOwnerIntent {
             ExecutionAction::AcquireMaintenance { .. }
                 | ExecutionAction::RenewMaintenance { .. }
                 | ExecutionAction::ReleaseMaintenance { .. }
+                | ExecutionAction::CloseExpiredScheduledQuality { .. }
                 | ExecutionAction::RenewOwned { .. }
                 | ExecutionAction::YieldOwned
                 | ExecutionAction::ClaimExpired { .. }
@@ -1256,6 +1263,21 @@ impl ExecutionOwnerIntent {
         coordinator::append_fence(&self.owner, p)?;
         self.absolute_deadline.append(p);
         match &self.action {
+            ExecutionAction::CloseExpiredScheduledQuality {
+                maintenance_epoch,
+                after,
+            } => {
+                if *maintenance_epoch <= 0
+                    || after
+                        .as_ref()
+                        .is_some_and(|v| v.eligible_after >= self.absolute_deadline)
+                {
+                    return Err(bad());
+                }
+                p.push(14);
+                p.extend(maintenance_epoch.to_be_bytes());
+                ScheduledQualityCursor::append(after, p)?;
+            }
             ExecutionAction::AcquireMaintenance { lease_millis } => {
                 if *lease_millis <= 0 {
                     return Err(bad());
@@ -1364,6 +1386,10 @@ impl ExecutionOwnerIntent {
         let owner = coordinator::read_fence(c)?;
         let absolute_deadline = InstantValue::read(c)?;
         let action = match c.u8()? {
+            14 => ExecutionAction::CloseExpiredScheduledQuality {
+                maintenance_epoch: c.u64()? as i64,
+                after: ScheduledQualityCursor::read(c)?,
+            },
             11 => ExecutionAction::AcquireMaintenance {
                 lease_millis: c.u64()? as i64,
             },
@@ -1538,6 +1564,10 @@ pub enum ExecutionOwnerRejection {
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ExecutionOwnerOutcome {
+    ScheduledQuality {
+        closed: Option<ClosedScheduledQuality>,
+        next: Option<ScheduledQualityCursor>,
+    },
     Maintenance {
         term: MaintenanceTerm,
     },
@@ -1656,6 +1686,21 @@ impl ExecutionOwnerReceipt {
                     }
                 }
             }
+            ExecutionOwnerOutcome::ScheduledQuality { closed, next } => {
+                if closed.is_none()
+                    || next.as_ref().is_some_and(|v| {
+                        v.eligible_after >= self.absolute_deadline
+                            || closed
+                                .as_ref()
+                                .is_some_and(|p| p.execution_id != v.execution_id)
+                    })
+                {
+                    return Err(bad());
+                }
+                p.push(7);
+                ClosedScheduledQuality::append(closed, &mut p, self.applied_revision)?;
+                ScheduledQualityCursor::append(next, &mut p)?;
+            }
             ExecutionOwnerOutcome::Maintenance { term } => {
                 if term.holder != self.owner || term.acquired_at >= self.absolute_deadline {
                     return Err(bad());
@@ -1720,6 +1765,10 @@ impl ExecutionOwnerReceipt {
                     ExecutionOwnerOutcome::ClaimedExpired { anchors }
                 }
             }
+            7 => ExecutionOwnerOutcome::ScheduledQuality {
+                closed: ClosedScheduledQuality::read(&mut c)?,
+                next: ScheduledQualityCursor::read(&mut c)?,
+            },
             6 => ExecutionOwnerOutcome::Maintenance {
                 term: MaintenanceTerm::read_fields(&mut c, owner.clone())?,
             },
@@ -1756,6 +1805,18 @@ impl ExecutionOwnerReceipt {
             return Err(bad());
         }
         match (&self.outcome, &intent.action) {
+            (
+                ExecutionOwnerOutcome::ScheduledQuality { next, .. },
+                ExecutionAction::CloseExpiredScheduledQuality {
+                    maintenance_epoch,
+                    after,
+                },
+            ) if *maintenance_epoch > 0
+                && (*maintenance_epoch as u64) < self.applied_revision
+                && after.as_ref().zip(next.as_ref()).is_none_or(|(a, b)| a < b) =>
+            {
+                Ok(())
+            }
             (ExecutionOwnerOutcome::Maintenance { term }, action)
                 if term.holder == self.owner && term.matches(action, self.applied_revision) =>
             {
@@ -1863,7 +1924,8 @@ impl ExecutionOwnerReceipt {
                 Ok(())
             }
             ExecutionOwnerOutcome::Maintenance { term } => term.validate(self.applied_revision),
-            ExecutionOwnerOutcome::OwnedLeaseCapacity
+            ExecutionOwnerOutcome::ScheduledQuality { .. }
+            | ExecutionOwnerOutcome::OwnedLeaseCapacity
             | ExecutionOwnerOutcome::YieldedOwned { .. } => Ok(()),
         }
     }

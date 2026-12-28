@@ -137,3 +137,13 @@ verified the immutable object when the same process releases and reacquires
 the lease. Its new epoch cannot commit the old draft. The original remains
 pending, the bytes remain intact and the occupied tenant slot blocks a
 contender. These checks use test-local versioned objects and do not run SQL.
+
+Recovery first rejects the old maintenance epoch and checks that an early
+scan leaves no durable close receipt. The test waits for the actual
+60-second execution lease to expire. A new term must close the exact
+verified draft, with matching event ID, digest, revision and status receipt.
+The original key then reports NOT_ACCEPTED, while a different fingerprint
+reports a conflict. Closing alone does not release capacity. Only a fenced
+claim and retirement make the tenant slot available again.
+After a Rust process restart, fresh mTLS clients resolve the original
+closure receipt and confirm both key outcomes and the retired owner.

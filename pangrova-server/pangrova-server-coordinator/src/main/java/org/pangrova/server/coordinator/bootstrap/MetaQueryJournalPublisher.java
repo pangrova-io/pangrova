@@ -416,6 +416,7 @@ final class MetaQueryJournalPublisher {
             }
             if (result instanceof QueryJournalAuthorityClient.RetainedCondition condition
                     && (condition.condition() == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_ABSENT
+                    || condition.condition() == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_NOT_ACCEPTED
                     || condition.condition() == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_RECEIPT_EXPIRED)) {
                 return Optional.empty();
             }
@@ -455,7 +456,8 @@ final class MetaQueryJournalPublisher {
                 if (value == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_ABSENT) {
                     return Optional.empty();
                 }
-                if (value == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_CONFLICT) {
+                if (value == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_CONFLICT
+                        || value == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_NOT_ACCEPTED) {
                     throw new IdempotencyConflictException();
                 }
                 if (sessionSql.isEmpty()

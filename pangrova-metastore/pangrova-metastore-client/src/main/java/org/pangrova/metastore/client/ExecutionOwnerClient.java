@@ -67,6 +67,7 @@ public final class ExecutionOwnerClient {
     private final int maxAnchors;
     // A term has its own singleton key. Lost maintenance replies must never block anchor renewals.
     private ExecutionOwnerOperation pendingTerm;
+    private ExecutionOwnerOperation pendingQuality;
     private final Map<String, ExecutionOwnerOperation> pending = new HashMap<>();
 
     ExecutionOwnerClient(Channel selected, MetaRoute route, CoordinatorProcessFence owner, int maxAnchors) {
@@ -198,6 +199,11 @@ public final class ExecutionOwnerClient {
 
     /** Local bounded suppression only, never an ownership or missing-receipt authority. */
     synchronized void claim(ExecutionOwnerOperation operation, String execution) {
+        if (operation.isQualityRecovery()) {
+            if (pendingQuality != null) throw new IllegalStateException("Original recovery page unresolved");
+            pendingQuality = operation;
+            return;
+        }
         if (operation.isMaintenance()) {
             if (pendingTerm != null) throw new IllegalStateException("Original maintenance term still unresolved");
             pendingTerm = operation;
@@ -223,6 +229,11 @@ public final class ExecutionOwnerClient {
     }
 
     synchronized void releaseClaim(ExecutionOwnerOperation operation, String execution) {
+        if (operation.isQualityRecovery()) {
+            if (pendingQuality != operation) throw new IllegalStateException("Different recovery page");
+            pendingQuality = null;
+            return;
+        }
         if (operation.isMaintenance()) {
             if (pendingTerm != operation) throw new IllegalStateException("Different original maintenance operation");
             pendingTerm = null;
@@ -239,6 +250,8 @@ public final class ExecutionOwnerClient {
         return unary(MUTATE, original, absolute, onDispatch, response -> {
             switch (response.getResultCase()) {
                 case RECEIPT -> requireReceipt(original, response.getReceipt());
+                case SCHEDULED_QUALITY_SCAN -> ScheduledQualityRecoveryCodec.requireScan(
+                        original, response.getScheduledQualityScan());
                 case REJECTED -> MetaReasonChecks.executionOwnerRejection(response.getRejected(), original,
                         "Unknown execution rejection");
                 case UNAVAILABLE -> requireUnavailable(response.getUnavailable());
@@ -296,6 +309,10 @@ public final class ExecutionOwnerClient {
                 && receipt.hasAppliedRevision() && receipt.getAppliedRevision() != 0
                 && Long.compareUnsigned(receipt.getAppliedRevision(), route.directoryRevision()) >= 0
                 && receipt.hasOwner() && receipt.getOwner().equals(owner), "Foreign exact execution receipt");
+        if (original.hasCloseExpiredScheduledQuality()) {
+            ScheduledQualityRecoveryCodec.requirePage(original, receipt);
+            return;
+        }
         if (ExecutionOwnerIntentCodec.maintenance(original)) {
             requireMaintenanceReceipt(original, receipt);
             return;

@@ -9,6 +9,7 @@ pub(super) enum Case {
     Expired,
     ChangedEpoch,
     WrongRegistration,
+    UnknownStart,
 }
 
 #[tokio::test]
@@ -137,7 +138,7 @@ pub(super) async fn before_commit(
             assert!(next.epoch > epoch);
         }
         Case::Expired => (),
-        Case::WrongRegistration => panic!("wrong registration was admitted"),
+        Case::UnknownStart | Case::WrongRegistration => panic!("wrong registration was admitted"),
     }
     // Current succeeds only through its same-epoch renewal. An unrenewed
     // lease expires at exactly this instant while the query anchor stays live.

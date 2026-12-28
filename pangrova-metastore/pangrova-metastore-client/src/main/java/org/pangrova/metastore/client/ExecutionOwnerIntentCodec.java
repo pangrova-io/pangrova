@@ -36,7 +36,7 @@ final class ExecutionOwnerIntentCodec {
         var time = MetaWireCodec.decodeInstant(request.getAbsoluteDeadline());
         requireMicros(time);
         boolean bulk = request.hasRenewOwned() || request.hasYieldOwned() || request.hasClaimExpired()
-                || maintenance(request);
+                || maintenance(request) || request.hasCloseExpiredScheduledQuality();
         if (bulk) require(request.getExecutionId().isEmpty(), "Bulk operation has no individual execution identity");
         else AnchorIdentity.requireOrdinaryExecution(request.getExecutionId());
         var buffer = new ByteArrayOutputStream();
@@ -48,6 +48,7 @@ final class ExecutionOwnerIntentCodec {
             out.writeLong(time.getEpochSecond());
             out.writeInt(time.getNano());
             switch (request.getActionCase()) {
+                case CLOSE_EXPIRED_SCHEDULED_QUALITY -> ScheduledQualityRecoveryCodec.encode(out, request);
                 case ACQUIRE_MAINTENANCE, RENEW_MAINTENANCE, RELEASE_MAINTENANCE -> maintenance(out, request);
                 case ACQUIRE_FRESH -> {
                     var acquire = request.getAcquireFresh();

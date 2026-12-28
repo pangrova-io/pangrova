@@ -2,6 +2,7 @@
 //! Current metadata is bounded; full original event/receipt bytes are external
 //! exact immutable objects. These values never mint original provider VERIFY,
 //! initial accepted event, current execution ownership or terminal evidence.
+mod closure;
 use crate::{
     command::{framed, read_frame, InstantValue, MetaScopeRoute},
     index::Hash,
@@ -16,6 +17,7 @@ use crate::{
     state::generation_prefix,
     storage::{self, CodecError, Cursor, Kind, PersistedLogId},
 };
+pub use closure::ScheduledQualityClosure;
 use sha2::{Digest, Sha256};
 
 pub const FEATURE_QUERY_JOURNAL: u64 = 1024;
@@ -941,6 +943,10 @@ pub struct PendingJournalTerminal {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QueryJournalRecord {
     Pending(PendingJournalAcceptance),
+    Closed {
+        original: PendingJournalAcceptance,
+        proof: ScheduledQualityClosure,
+    },
     Accepted {
         value: QueryJournalAcceptance,
         accepted_transfer: CommittedJournalTransfer,
@@ -956,6 +962,15 @@ impl QueryJournalRecord {
         admission: &OriginalQueryAdmission,
     ) -> Result<(), CodecError> {
         match self {
+            Self::Closed { original, proof } => {
+                if !matches!(admission.origin,QueryOrigin::ScheduledQuality{epoch,..} if epoch==proof.original_epoch)
+                {
+                    return Err(CodecError::Inconsistent);
+                }
+                original
+                    .draft
+                    .require_admission(admission, original.transfer.started_deadline)
+            }
             Self::Pending(v) => v
                 .draft
                 .require_admission(admission, v.transfer.started_deadline),
@@ -970,7 +985,7 @@ impl QueryJournalRecord {
     }
     pub fn query_id(&self) -> &str {
         match self {
-            Self::Pending(v) => &v.draft.owner.execution_id,
+            Self::Pending(v) | Self::Closed { original: v, .. } => &v.draft.owner.execution_id,
             Self::Accepted { value, .. } => &value.original_owner.execution_id,
         }
     }
@@ -980,7 +995,9 @@ impl QueryJournalRecord {
         max: u64,
     ) -> Result<([u8; 16], Hash), CodecError> {
         match self {
-            Self::Pending(v) if !terminal => Ok((v.draft.event_id, v.draft.commitment(max)?)),
+            Self::Pending(v) | Self::Closed { original: v, .. } if !terminal => {
+                Ok((v.draft.event_id, v.draft.commitment(max)?))
+            }
             Self::Accepted {
                 terminal_transfer: Some(t),
                 ..
@@ -1001,6 +1018,7 @@ impl QueryJournalRecord {
         }
         match self {
             Self::Pending(v) => 5 + remaining(&v.transfer.phase),
+            Self::Closed { .. } => 0,
             Self::Accepted {
                 value,
                 terminal_transfer: None,
@@ -1034,7 +1052,7 @@ impl QueryJournalRecord {
     ) -> Result<JournalSelectedTransfer, CodecError> {
         use crate::journal::command::QueryJournalIntent;
         let (intent, target, transfer, original_event_acceptance_sha256) = match self {
-            Self::Pending(v) if !terminal => (
+            Self::Pending(v) | Self::Closed { original: v, .. } if !terminal => (
                 QueryJournalIntent::Reserve(v.draft.clone()),
                 &v.draft.target,
                 &v.transfer,
@@ -1064,12 +1082,16 @@ impl QueryJournalRecord {
             phase: transfer.phase.clone(),
         })
     }
+    /// Closure only unblocks the independent execution drain check.
+    pub fn permits_retirement(&self) -> bool {
+        self.terminal() || matches!(self, Self::Closed { .. })
+    }
     pub fn terminal(&self) -> bool {
         matches!(self,Self::Accepted{value,..} if value.terminal.is_some())
     }
     pub fn accepted(&self) -> Option<&QueryJournalAcceptance> {
         match self {
-            Self::Pending(_) => None,
+            Self::Pending(_) | Self::Closed { .. } => None,
             Self::Accepted { value, .. } => Some(value),
         }
     }
@@ -1086,6 +1108,15 @@ impl QueryJournalRecord {
     /// No future-leader phase witness in an earlier selected physical preimage.
     pub fn require_at(&self, applied: PersistedLogId) -> Result<(), CodecError> {
         match self {
+            Self::Closed { original, proof } => {
+                if !proof.applied.at_or_before(applied) {
+                    return Err(CodecError::Inconsistent);
+                }
+                original
+                    .transfer
+                    .cuts
+                    .require_reservation(original.transfer.reserved_at, proof.applied)?;
+            }
             Self::Pending(v) => v
                 .transfer
                 .cuts
@@ -1122,6 +1153,27 @@ impl QueryJournalRecord {
         }
         let mut p = Vec::new();
         match self {
+            Self::Closed { original: v, proof } => {
+                let verified = v
+                    .transfer
+                    .cuts
+                    .verified_cut()
+                    .ok_or(CodecError::Inconsistent)?;
+                v.transfer.verified()?;
+                v.transfer.require_original(
+                    self.query_id(),
+                    v.draft.event_id,
+                    v.draft.commitment(max)?,
+                    false,
+                    &v.draft.target,
+                    max,
+                    verified.index,
+                )?;
+                p.push(3);
+                v.draft.append(&mut p, max)?;
+                v.transfer.append(&mut p, &v.draft.target, max)?;
+                proof.append(&mut p, verified, revision)?;
+            }
             Self::Pending(v) => {
                 v.transfer.require_original(
                     self.query_id(),
@@ -1234,6 +1286,15 @@ impl QueryJournalRecord {
                 let draft = QueryJournalDraft::read(&mut c, max)?;
                 let transfer = JournalTransfer::read(&mut c, &draft.target, max)?;
                 Self::Pending(PendingJournalAcceptance { draft, transfer })
+            }
+            3 => {
+                let draft = QueryJournalDraft::read(&mut c, max)?;
+                let transfer = JournalTransfer::read(&mut c, &draft.target, max)?;
+                let proof = ScheduledQualityClosure::read(&mut c)?;
+                Self::Closed {
+                    original: PendingJournalAcceptance { draft, transfer },
+                    proof,
+                }
             }
             2 => {
                 let value = QueryJournalAcceptance::read(&mut c, max)?;
@@ -1571,11 +1632,17 @@ impl JournalSelectedTransfer {
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum JournalDisposition {
+    Accepted,
+    Pending,
+    Closed,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QueryJournalIdempotency {
     pub principal: String,
     pub idempotency_key_sha256: Hash,
     pub query_id: String,
-    pub pending: bool,
+    pub disposition: JournalDisposition,
     pub acceptance_sha256: Hash,
 }
 impl QueryJournalIdempotency {
@@ -1587,20 +1654,26 @@ impl QueryJournalIdempotency {
             principal: a.subject.principal.clone(),
             idempotency_key_sha256: a.idempotency_key_sha256,
             query_id: a.original_owner.execution_id.clone(),
-            pending: false,
+            disposition: JournalDisposition::Accepted,
             acceptance_sha256: a.original_commitment(max_event_bytes)?,
         })
     }
     pub fn for_record(a: &QueryJournalRecord, max: u64) -> Result<Self, CodecError> {
         match a {
             QueryJournalRecord::Accepted { value, .. } => Self::for_acceptance(value, max),
-            QueryJournalRecord::Pending(v) => Ok(Self {
-                principal: v.draft.subject.principal.clone(),
-                idempotency_key_sha256: v.draft.idempotency_key_sha256,
-                query_id: v.draft.owner.execution_id.clone(),
-                pending: true,
-                acceptance_sha256: v.draft.commitment(max)?,
-            }),
+            QueryJournalRecord::Pending(v) | QueryJournalRecord::Closed { original: v, .. } => {
+                Ok(Self {
+                    principal: v.draft.subject.principal.clone(),
+                    idempotency_key_sha256: v.draft.idempotency_key_sha256,
+                    query_id: v.draft.owner.execution_id.clone(),
+                    disposition: if matches!(a, QueryJournalRecord::Closed { .. }) {
+                        JournalDisposition::Closed
+                    } else {
+                        JournalDisposition::Pending
+                    },
+                    acceptance_sha256: v.draft.commitment(max)?,
+                })
+            }
         }
     }
     pub fn encode(&self, rev: u64) -> Result<Vec<u8>, CodecError> {
@@ -1614,7 +1687,11 @@ impl QueryJournalIdempotency {
         text(&mut p, &self.principal)?;
         p.extend(self.idempotency_key_sha256);
         text(&mut p, &self.query_id)?;
-        p.push(u8::from(self.pending));
+        p.push(match self.disposition {
+            JournalDisposition::Accepted => 0,
+            JournalDisposition::Pending => 1,
+            JournalDisposition::Closed => 2,
+        });
         p.extend(self.acceptance_sha256);
         storage::encode(
             Kind::QueryJournalIdempotency,
@@ -1639,7 +1716,12 @@ impl QueryJournalIdempotency {
             principal: read_text(&mut r)?,
             idempotency_key_sha256: hash(&mut r)?,
             query_id: read_text(&mut r)?,
-            pending: flag(&mut r)?,
+            disposition: match r.u8()? {
+                0 => JournalDisposition::Accepted,
+                1 => JournalDisposition::Pending,
+                2 => JournalDisposition::Closed,
+                _ => return Err(CodecError::NonCanonical),
+            },
             acceptance_sha256: hash(&mut r)?,
         };
         r.finish()?;
@@ -1699,7 +1781,11 @@ impl JournalPairOccupancy {
             .ok_or(CodecError::Bounds)?;
         Ok(Self {
             bytes,
-            reserved: if primary.terminal() { 0 } else { remaining },
+            reserved: if primary.permits_retirement() {
+                0
+            } else {
+                remaining
+            },
         })
     }
     #[cfg(test)]
@@ -2647,7 +2733,7 @@ mod tests {
         )
         .unwrap();
         let pi = QueryJournalIdempotency::for_record(&pending, 4096).unwrap();
-        assert!(pi.pending);
+        assert_eq!(pi.disposition, JournalDisposition::Pending);
         assert!(pending.accepted().is_none());
         use crate::journal::command::{
             QueryJournalCommand, QueryJournalIntent, QueryJournalReceipt,
@@ -2886,7 +2972,7 @@ mod tests {
             .unwrap();
         assert_eq!(accepted.future_receipt_count(), 5);
         let ai = QueryJournalIdempotency::for_record(&accepted, 4096).unwrap();
-        assert!(!ai.pending);
+        assert_eq!(ai.disposition, JournalDisposition::Accepted);
         assert_ne!(ai.acceptance_sha256, pi.acceptance_sha256);
         assert_eq!(
             QueryJournalRecord::decode(&accepted.encode(5, 4096).unwrap(), 4096).unwrap(),

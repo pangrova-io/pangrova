@@ -136,6 +136,7 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
         request: Request<wire::ReadQueryJournalAcceptanceRequest>,
     ) -> Result<Response<wire::ReadQueryJournalAcceptanceResponse>, Status> {
         use wire::read_query_journal_acceptance_response::Result as R;
+        use wire::QueryJournalRetainedCondition as Condition;
         let cert = certificate(&request)?;
         let _permit = self
             .admission
@@ -162,9 +163,9 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
         };
         let result = async {
             let d = ReadDeadline::for_request(self.clock.as_ref(), absolute)?;
-            let condition = |code, publication: ReadPublication| {
+            let condition = |code: Condition, publication: ReadPublication| {
                 publication.check(self.clock.as_ref())?;
-                Ok(R::Condition(code))
+                Ok(R::Condition(code as i32))
             };
             let (cut, execution_retired) = match self
                 .root
@@ -182,13 +183,20 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
                     execution_retired,
                 } => (cut, execution_retired),
                 JournalAcceptanceRead::PendingHeld(publication) => {
-                    return condition(1, publication)
+                    return condition(Condition::QueryJournalRetainedPendingHeld, publication)
                 }
-                JournalAcceptanceRead::Conflict(publication) => return condition(2, publication),
+                JournalAcceptanceRead::Conflict(publication) => {
+                    return condition(Condition::QueryJournalRetainedConflict, publication)
+                }
                 JournalAcceptanceRead::ReceiptExpired(publication) => {
-                    return condition(3, publication)
+                    return condition(Condition::QueryJournalRetainedReceiptExpired, publication)
                 }
-                JournalAcceptanceRead::Absent(publication) => return condition(4, publication),
+                JournalAcceptanceRead::Absent(publication) => {
+                    return condition(Condition::QueryJournalRetainedAbsent, publication)
+                }
+                JournalAcceptanceRead::NotAccepted(publication) => {
+                    return condition(Condition::QueryJournalRetainedNotAccepted, publication)
+                }
             };
             let mut claim = make_claim(&intent, &cut);
             let now = self.now()?;

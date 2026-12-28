@@ -25,6 +25,11 @@ import org.pangrova.protocol.meta.v1.CurrentAnchorAbsent;
 import org.pangrova.protocol.meta.v1.CurrentAnchorUnavailable;
 import org.pangrova.protocol.meta.v1.CurrentExecutionAnchor;
 import org.pangrova.protocol.meta.v1.ExecutionAcquireFresh;
+import org.pangrova.protocol.meta.v1.ClosedScheduledQuality;
+import org.pangrova.protocol.meta.v1.ExecutionCloseExpiredScheduledQuality;
+import org.pangrova.protocol.meta.v1.ScheduledQualityCursor;
+import org.pangrova.protocol.meta.v1.ScheduledQualityPage;
+import org.pangrova.protocol.meta.v1.ScheduledQualityScan;
 import org.pangrova.protocol.meta.v1.ExecutionAcquireMaintenance;
 import org.pangrova.protocol.meta.v1.ExecutionReleaseMaintenance;
 import org.pangrova.protocol.meta.v1.ExecutionRenewMaintenance;
@@ -752,6 +757,74 @@ final class ExecutionOwnerClientTlsTest {
     }
 
     @Test
+    void scheduledRecoveryMatchesRustAndRequiresStrictExpiryOrder() {
+        var page = ExecutionCloseExpiredScheduledQuality.newBuilder().setMaintenanceEpoch(7);
+        var request = ExecutionOwnerMutationRequest.newBuilder().setOperationId(ByteString.copyFromUtf8("op"))
+                .setOwner(OWNER).setAbsoluteDeadline(at(Instant.ofEpochSecond(30)));
+        assertDigest("3ae59b6fb6198bfa24fb72005a9b96a99d690f12f5cf0ada968a8e614db898b4",
+                request.setCloseExpiredScheduledQuality(page).build());
+        var cursor = ScheduledQualityCursor.newBuilder().setEligibleAfter(at(Instant.ofEpochSecond(12)))
+                .setExecutionId("query");
+        var original = request.setCloseExpiredScheduledQuality(page.setAfter(cursor)).build();
+        assertDigest("3ebe8577bbd9a2f2a9f75b0bf133688830c75065b8f62377546a92d6909702bd", original);
+        var receipt = ExecutionOwnerMutationReceipt.newBuilder().setAppliedRevision(11);
+        var result = ScheduledQualityPage.newBuilder().setNext(cursor);
+        assertThrows(IllegalArgumentException.class, () -> ScheduledQualityRecoveryCodec.requirePage(
+                original, receipt.setScheduledQuality(result).build()));
+        result.setNext(cursor.setExecutionId("query-2"));
+        assertThrows(IllegalArgumentException.class, () -> ScheduledQualityRecoveryCodec.requirePage(
+                original, receipt.setScheduledQuality(result).build()));
+        var closed = ClosedScheduledQuality.newBuilder().setExecutionId("query-2")
+                .setEventId(ByteString.copyFromUtf8("0123456789abcdef"))
+                .setDraftSha256(ByteString.copyFromUtf8("0123456789abcdef".repeat(2))).setVerifiedRevision(10);
+        result.setClosed(closed);
+        ScheduledQualityRecoveryCodec.requirePage(original, receipt.setScheduledQuality(result).build());
+        for (var bad : java.util.List.of(closed.clone().setVerifiedRevision(11), closed.clone().clearVerifiedRevision(),
+                closed.clone().setExecutionId("query-3"), closed.clone().setEventId(ByteString.copyFrom(new byte[16])),
+                closed.clone().setDraftSha256(ByteString.copyFrom(new byte[32])))) {
+            assertThrows(IllegalArgumentException.class, () -> ScheduledQualityRecoveryCodec.requirePage(original,
+                    receipt.setScheduledQuality(result.setClosed(bad)).build()));
+        }
+        assertThrows(IllegalArgumentException.class, () -> ExecutionOwnerIntentCodec.digest(
+                request.setCloseExpiredScheduledQuality(page.setAfter(
+                        cursor.setEligibleAfter(request.getAbsoluteDeadline()))).build()));
+        assertThrows(IllegalArgumentException.class, () -> ExecutionOwnerIntentCodec.digest(
+                request.setCloseExpiredScheduledQuality(page.clearAfter().clearMaintenanceEpoch()).build()));
+    }
+
+    @Test
+    void lostScheduledCleanupResolvesTheOriginalAndCannotBlockLeadershipRenewal() throws Exception {
+        try (var fixture = new Fixture()) {
+            var client = fixture.client.executionOwner(ROUTE, OWNER, 8);
+            var request = ExecutionOwnerMutationRequest.newBuilder()
+                    .setOperationId(ByteString.copyFromUtf8("quality-page"))
+                    .setCloseExpiredScheduledQuality(ExecutionCloseExpiredScheduledQuality.newBuilder()
+                            .setMaintenanceEpoch(7));
+            var op = client.begin(request.build(), deadline());
+            fixture.service.lose = true;
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class, op::submit)
+                    .getStatus().getCode());
+            assertThrows(IllegalStateException.class, client.begin(request.build(), deadline())::submit);
+            assertTrue(op.resolve(deadline()).hasMissing());
+            var renewal = request.setOperationId(ByteString.copyFromUtf8("renew"))
+                    .setRenewMaintenance(ExecutionRenewMaintenance.newBuilder().setEpoch(11).setLeaseMillis(5000));
+            assertTrue(client.begin(renewal.build(), deadline()).submit().hasReceipt());
+            fixture.service.delayed = true;
+            assertTrue(op.resolve(deadline()).getReceipt().hasScheduledQuality());
+            assertFalse(op.unresolved());
+            assertEquals(2, fixture.service.mutations);
+            assertEquals(2, fixture.service.resolutions);
+            fixture.service.noCandidate = true;
+            var next = client.begin(op.original().toBuilder().clearOwner().clearRoute()
+                    .clearAbsoluteDeadline().clearIntentSha256().setOperationId(ByteString.copyFromUtf8("scan"))
+                    .build(), deadline());
+            assertTrue(next.submit().hasScheduledQualityScan());
+            assertFalse(next.unresolved());
+            assertThrows(IllegalStateException.class, next::submit);
+        }
+    }
+
+    @Test
     void maintenanceMutationsMatchRustGoldenDigestsAndRejectUnknownEpochs() {
         var request = ExecutionOwnerMutationRequest.newBuilder().setOperationId(ByteString.copyFromUtf8("op"))
                 .setOwner(OWNER).setAbsoluteDeadline(at(Instant.ofEpochSecond(30)));
@@ -846,6 +919,9 @@ final class ExecutionOwnerClientTlsTest {
     private enum Fault { NONE, OMIT_RETIRED, RETIRED_LIVE, INVERT_RETIRED, TENANT_DENIAL }
 
     private static final class Service extends ExecutionOwnerServiceGrpc.ExecutionOwnerServiceImplBase {
+        private ExecutionOwnerMutationRequest recovery;
+        private ExecutionOwnerMutationReceipt recovered;
+        volatile boolean noCandidate;
         volatile boolean lose;
         volatile boolean delayed;
         volatile int readMode;
@@ -935,7 +1011,23 @@ final class ExecutionOwnerClientTlsTest {
             var result = ExecutionOwnerMutationReceipt.newBuilder().setOperationId(request.getOperationId())
                     .setIntentSha256(request.getIntentSha256()).setOriginalDeadline(request.getAbsoluteDeadline())
                     .setAppliedRevision(11).setOwner(OWNER);
-            if (ExecutionOwnerIntentCodec.maintenance(request)) {
+            if (request.hasCloseExpiredScheduledQuality()) {
+                if (noCandidate) {
+                    out.onNext(ExecutionOwnerMutationResponse.newBuilder()
+                            .setScheduledQualityScan(ScheduledQualityScan.newBuilder().setAppliedRevision(15)
+                                    .setOperationId(request.getOperationId()).setIntentSha256(request.getIntentSha256()))
+                            .build());
+                    out.onCompleted();
+                    return;
+                }
+                result.setScheduledQuality(ScheduledQualityPage.newBuilder().setClosed(
+                        ClosedScheduledQuality.newBuilder().setExecutionId("abandoned")
+                                .setEventId(ByteString.copyFromUtf8("0123456789abcdef"))
+                                .setDraftSha256(ByteString.copyFromUtf8("0123456789abcdef".repeat(2)))
+                                .setVerifiedRevision(9)));
+                recovery = request;
+                recovered = result.build();
+            } else if (ExecutionOwnerIntentCodec.maintenance(request)) {
                 result.setAppliedRevision(request.hasAcquireMaintenance() ? 11 : 13);
                 result.setMaintenance(MaintenanceTerm.newBuilder().setHolder(OWNER).setEpoch(wrongTerm ? 10 : 11)
                         .setReleased(request.hasReleaseMaintenance()).setAcquiredAt(at(acquired))
@@ -1012,10 +1104,11 @@ final class ExecutionOwnerClientTlsTest {
                 StreamObserver<ResolveExecutionOwnerResponse> out) {
             resolutions++;
             boolean roster = request.getOriginal().hasRenewOwned();
-            var expected = roster ? renewal : original;
+            boolean cleanup = request.getOriginal().hasCloseExpiredScheduledQuality();
+            var expected = cleanup ? recovery : roster ? renewal : original;
             assertEquals(expected, request.getOriginal());
             var response = ResolveExecutionOwnerResponse.newBuilder();
-            if (delayed) response.setReceipt(roster ? renewalReceipt : receipt);
+            if (delayed) response.setReceipt(cleanup ? recovered : roster ? renewalReceipt : receipt);
             else response.setMissing(ExecutionOwnerMissing.newBuilder().setOperationId(expected.getOperationId())
                     .setIntentSha256(expected.getIntentSha256()).setApplied(log(10)).setObservedAt(at(now())));
             out.onNext(response.build());

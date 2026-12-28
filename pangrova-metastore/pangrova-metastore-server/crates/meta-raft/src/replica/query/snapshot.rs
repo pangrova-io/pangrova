@@ -442,7 +442,7 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
     }
     fn require_original(&mut self, record: &QueryJournalRecord, revision: u64) -> io::Result<()> {
         let (owner, subject, reserved) = match record {
-            QueryJournalRecord::Pending(v) => {
+            QueryJournalRecord::Pending(v) | QueryJournalRecord::Closed { original: v, .. } => {
                 (&v.draft.owner, &v.draft.subject, v.transfer.reserved_at)
             }
             QueryJournalRecord::Accepted {
@@ -464,10 +464,10 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
             owner,
             &anchor.anchor,
             anchor.coordinator_work.as_ref(),
-            record.terminal(),
+            record.permits_retirement(),
         )?;
         if anchor.query_tenant.as_deref() != Some(subject.tenant.as_str())
-            || (anchor.retired && !record.terminal())
+            || (anchor.retired && !record.permits_retirement())
         {
             return Err(err("journal and tenant execution grant disagree"));
         }
@@ -507,6 +507,16 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
             return Err(err("journal historical original query admission mismatch"));
         }
         record.require_original_admission(&original).map_err(err)?;
+        if let QueryJournalRecord::Closed { proof, .. } = record {
+            if anchor_revision <= revision
+                && (proof.anchor_expiry != anchor.anchor.expires_at || anchor.retired)
+            {
+                return Err(err("closed quality expiry differs from original anchor"));
+            }
+            if proof.observed_at < original.admitted_at || anchor.coordinator_work.is_some() {
+                return Err(err("closed quality must have no execution work"));
+            }
+        }
         let owner_at = |s: &mut Self, cut: Option<PersistedLogId>, revision: u64| {
             s.original_actor(
                 owner.coordinator_certificate_sha256,
@@ -545,7 +555,7 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
                 owner_at(s, Some(p.committed_at), revision)
             };
         match record {
-            QueryJournalRecord::Pending(v) => {
+            QueryJournalRecord::Pending(v) | QueryJournalRecord::Closed { original: v, .. } => {
                 owner_transfer(self, &v.transfer, revision)?;
                 self.require_transfer(record, false, &v.transfer, &v.draft.target, revision)?;
             }

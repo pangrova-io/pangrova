@@ -747,10 +747,15 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 election.get().verify(
                         coordAClient.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8), coordSessionA,
                         coordBClient.executionOwner(execution, coordSessionB.expectedPrivatePeerFence(), 8), coordSessionB);
-                LiveQueryJournal.verifyQuality(work, executionSpec.getExecutionOwner().getJournalProvider(),
-                        sourceRoute, execution, coordAClient, coordSessionA, issuerClient, journalClient);
+                var closed = LiveQueryJournal.verifyQuality(work,
+                        executionSpec.getExecutionOwner().getJournalProvider(), sourceRoute, execution,
+                        coordAClient, coordSessionA, issuerClient, journalClient);
                 for (var active : clients) active.close();
-                server.stopGracefully();
+                var restarted = restartRegistryServer(binary, configPath, processes, server);
+                closed.verifyRestart(sourceRoute, execution, client(clients, authority, coordAId, userPort, userLeafHex),
+                        client(clients, authority, issuerId, userPort, userLeafHex),
+                        client(clients, authority, journalId, userPort, userLeafHex));
+                restarted.stopGracefully();
                 return;
             }
             LiveCoordinatorAuthority.verifyReady(alphaClient, coordRoute, coordSessionA);
