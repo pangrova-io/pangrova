@@ -13,8 +13,6 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.CatalogCellVerifier.CatalogState;
 import org.pangrova.metastore.client.CatalogCellVerifier.CatalogType;
@@ -172,7 +170,7 @@ final class SourceCatalogAuthorityClientTlsTest {
             Instant expired = Instant.now().minusSeconds(1);
             Instant custody = Instant.now().plusSeconds(30);
             var original = original();
-            var exact = new ObjectRef(original.draft().target().target().acknowledged("original-version"),
+            var exact = new TransferObject(original.draft().target().target().acknowledged("original-version"),
                     original.draft().target().contentSha256());
             var action = new Ack(START.actor(), SourceCatalogIntentCodec.startSha256(original, START.actor()), exact);
             var client = f.client.sourceCatalogAuthority(ROUTE);
@@ -287,7 +285,7 @@ final class SourceCatalogAuthorityClientTlsTest {
     private static DraftIntent original() {
         var projection = new CatalogProjection("lake", "lance", "inc", CatalogType.CONNECTOR,
                 CatalogState.ACTIVE, CatalogUse.SERVING, 1, List.of("tenant"), Optional.empty(), Optional.empty());
-        var target = new ObjectTarget(new ExactObjectRevision.Target(StorageType.S3, "44".repeat(32),
+        var target = new TransferTarget(new ExactObjectRevision.Target(StorageType.S3, "44".repeat(32),
                 "private/config", 42), "15".repeat(32));
         var owner = new DdlOwner(new ExecutionAnchor("create-catalog", "coord", "inc", 3,
                 Instant.ofEpochSecond(1), Instant.ofEpochSecond(200)), "19".repeat(32), 1);

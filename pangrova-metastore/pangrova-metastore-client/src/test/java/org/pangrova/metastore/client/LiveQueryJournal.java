@@ -172,7 +172,7 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
             var refused = transfer.coordinator().mutate(denied.reserve(objects.target(denied), deadline), workflow);
             assertEquals(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED,
                     assertInstanceOf(Unavailable.class, refused, refused::toString).reason());
-            var absent = reader.readAcceptance(source, SUBJECT, request.key(), denied.requestFingerprint(),
+            var absent = reader.readAcceptance(issuer, SUBJECT, request.key(), denied.requestFingerprint(),
                     attempt.actor(), transfer.provider(), transfer.provider().currentProviderActor(deadline, workflow),
                     deadline, workflow);
             assertEquals(QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_ABSENT,
@@ -227,7 +227,7 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
             // Keep the issued claim unchanged while the same original record acquires its terminal event.
             var provider = transfer.provider();
             var actor = provider.currentProviderActor(deadline, workflow);
-            var initialRead = reader.readAcceptance(source, SUBJECT, request.key(), fields.requestFingerprint(),
+            var initialRead = reader.readAcceptance(issuer, SUBJECT, request.key(), fields.requestFingerprint(),
                     attempt.actor(), provider, actor, deadline, workflow);
             var before = assertInstanceOf(VerifiedAcceptance.class, initialRead, initialRead::toString);
             assertTrue(before.record().terminal().isEmpty());
@@ -248,7 +248,7 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
             assertEquals(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED,
                     assertInstanceOf(Unavailable.class, stale, stale::toString).reason());
             before.requireLive(workflow);
-            var updated = reader.readAcceptance(source, SUBJECT, request.key(), fields.requestFingerprint(),
+            var updated = reader.readAcceptance(issuer, SUBJECT, request.key(), fields.requestFingerprint(),
                     attempt.actor(), provider, actor, deadline, workflow);
             var after = assertInstanceOf(VerifiedAcceptance.class, updated, updated::toString);
             var readback = provider.redeemAcceptedFrame(after, actor, deadline, workflow);
@@ -287,17 +287,18 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
             var workflow = MetaCallDeadline.start(deadline, LIMIT);
             var accepted = completed.accepted();
             completed.work().requirePersisted(owners, deadline);
-            var issuerActor = issuer.sourceIssuerAuthority(source).currentIssuerActor(deadline, workflow);
+            var sessions = issuer.sourceIssuerAuthority(source);
+            var issuerActor = sessions.currentIssuerActor(deadline, workflow);
             // Custody is historical. Independent status deadlines preserve the original ACK even after restart.
             completed.initial().custody().requireKnown(storage, deadline, workflow);
             completed.finished().custody().requireKnown(storage, deadline, workflow);
             var providerActor = storage.currentProviderActor(deadline, workflow);
             var other = completed == session ? ordinary : session;
-            var mismatch = reader.readAcceptance(source, SUBJECT, accepted.idempotencySha256(),
+            var mismatch = reader.readAcceptance(sessions, SUBJECT, accepted.idempotencySha256(),
                     other.accepted().requestFingerprint(), issuerActor, storage, providerActor, deadline, workflow);
             assertEquals(QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_CONFLICT,
                     assertInstanceOf(RetainedCondition.class, mismatch, mismatch::toString).condition());
-            var result = reader.readAcceptance(source, SUBJECT, accepted.idempotencySha256(),
+            var result = reader.readAcceptance(sessions, SUBJECT, accepted.idempotencySha256(),
                     accepted.requestFingerprint(), issuerActor, storage, providerActor, deadline, workflow);
             var retained = assertInstanceOf(VerifiedAcceptance.class, result, result::toString);
             retained.requireLive(workflow);
@@ -320,14 +321,15 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
             QueryJournalAuthorityClient storage, Completed completed) throws IOException {
         var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
         var workflow = MetaCallDeadline.start(deadline, LIMIT);
-        var issuerActor = issuer.sourceIssuerAuthority(source).currentIssuerActor(deadline, workflow);
+        var sessions = issuer.sourceIssuerAuthority(source);
+        var issuerActor = sessions.currentIssuerActor(deadline, workflow);
         var providerActor = storage.currentProviderActor(deadline, workflow);
         String queryId = completed.expected().owner().queryId();
-        var missing = reader.readQueryHistory(source, SUBJECT, queryId + "-absent", issuerActor,
+        var missing = reader.readQueryHistory(sessions, SUBJECT, queryId + "-absent", issuerActor,
                 storage, providerActor, deadline, workflow);
         assertEquals(QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_ABSENT,
                 assertInstanceOf(RetainedCondition.class, missing, missing::toString).condition());
-        var result = reader.readQueryHistory(source, SUBJECT, queryId, issuerActor,
+        var result = reader.readQueryHistory(sessions, SUBJECT, queryId, issuerActor,
                 storage, providerActor, deadline, workflow);
         var selected = assertInstanceOf(VerifiedAcceptance.class, result, result::toString);
         selected.requireLive(workflow);

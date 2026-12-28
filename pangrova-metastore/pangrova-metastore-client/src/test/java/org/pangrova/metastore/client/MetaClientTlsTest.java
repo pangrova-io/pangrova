@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CurrentAnchorAbsent;
 import org.pangrova.protocol.meta.v1.CurrentAnchorObservation;
@@ -72,15 +73,28 @@ final class MetaClientTlsTest {
                         new byte[] {1}, new byte[] {2},
                         authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(), pin);
                 assertEquals("localhost", config.tlsServerName());
+                SelectedMetaScope selected;
                 try (var client = new MetaClient(config)) {
-                    assertTrue(client.readCurrentExecutionAnchor(route, "query", Instant.now().plusSeconds(5),
+                    var original = MetaWireCodec.encodeRoute(route);
+                    var bytes = original.getScopeId().toByteArray();
+                    var external = original.toBuilder().setScopeId(
+                            com.google.protobuf.UnsafeByteOperations.unsafeWrap(bytes)).build();
+                    selected = SelectedMetaScope.bind(client, external);
+                    bytes[0] = 0;
+                    assertEquals(original, selected.wire());
+                    assertThrows(IllegalArgumentException.class, () -> SelectedMetaScope.bind(client,
+                            original.toBuilder().clearDirectoryRevision().build()));
+                    assertTrue(selected.readCurrentExecutionAnchor("query", Instant.now().plusSeconds(5),
                             OptionalLong.of(1)).isEmpty());
                     assertTrue(client.readCurrentExecutionAnchor(route, "query", Instant.now().plusSeconds(5),
                             OptionalLong.of(2)).isEmpty());
                     var wrongGroup = new MetaRoute(new byte[] {1}, new byte[] {9}, new byte[] {3}, 1, 1, 1);
+                    assertThrows(IllegalStateException.class, () -> SelectedMetaScope.bind(client,
+                            MetaWireCodec.encodeRoute(wrongGroup)));
                     assertThrows(IllegalStateException.class, () -> client.readCurrentExecutionAnchor(wrongGroup,
                             "query", Instant.now().plusSeconds(1), OptionalLong.empty()));
                 }
+                assertThrows(IllegalStateException.class, selected::wire);
                 assertEquals(2, calls.get());
                 for (var wrong : new MetaClientConfig[] {
                         new MetaClientConfig("localhost", server.getPort(), "localhost", new byte[] {1}, new byte[] {2},

@@ -1,10 +1,10 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.protocol.meta.v1.ReadRoute;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 
@@ -31,7 +31,7 @@ public final class TableFreeTaskApproval {
     private TableFreeTaskApproval() {}
 
     /** Sign one approved task with the enrolled Coordinator leaf and original admission commitment. */
-    public static ByteString sign(MetaRoute root, TaskAdmissionSealRequest seal, String tenant,
+    public static ByteString sign(ReadRoute root, TaskAdmissionSealRequest seal, String tenant,
             String principal, String acceptanceSha256, String workerId, long enrollmentRevision,
             Instant expiresAt, X509Certificate leaf, PrivateKey key) {
         var attempt = seal.getAttempt();
@@ -60,7 +60,7 @@ public final class TableFreeTaskApproval {
             var binding = new DataOutputStream(message);
             binding.writeBytes("pangrova.table-free-task.v1");
             binding.writeByte(0);
-            frame(binding, MetaWireCodec.encodeRoute(root).toByteArray());
+            frame(binding, MetaWireCodec.encodeRoute(MetaWireCodec.decodeRoute(root)).toByteArray());
             text(binding, attempt.getQueryOrJobId());
             text(binding, attempt.getTaskId());
             text(binding, owner.getOwnerId());

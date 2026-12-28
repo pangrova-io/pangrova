@@ -12,9 +12,8 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
-import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CurrentSourceActorObservation;
@@ -227,7 +226,7 @@ final class QueryJournalAuthorityClientTlsTest {
             var start = QueryJournalIntentCodec.start(selector, actor, false, expired);
             assertThrows(StatusRuntimeException.class, () -> client.mutate(start, workflow));
             assertEquals(0, f.service.mutations.get());
-            var original = new ObjectRef(target.target().acknowledged("exact-original-version"), CONTENT);
+            var original = new TransferObject(target.target().acknowledged("exact-original-version"), CONTENT);
             var ack = QueryJournalIntentCodec.acknowledge(selector, actor,
                     QueryJournalIntentCodec.startCommitment(selector, actor, target, false, expired),
                     target, original, false, custody);
@@ -246,26 +245,30 @@ final class QueryJournalAuthorityClientTlsTest {
             var workflow = workflow(deadline);
             var journal = f.issuerClient.queryJournalAuthority(ROUTE);
             var provider = f.client.queryJournalAuthority(ROUTE);
-            var issuer = f.issuerClient.sourceIssuerAuthority(SOURCE_ROUTE).currentIssuerActor(deadline, workflow);
+            var sessions = f.issuerClient.sourceIssuerAuthority(SOURCE_ROUTE);
+            var issuer = sessions.currentIssuerActor(deadline, workflow);
             var actor = provider.currentProviderActor(deadline, workflow);
             var draft = f.service.draft;
             String queryId = draft.owner().anchor().executionId();
+            var wrongChannel = f.client.sourceIssuerAuthority(SOURCE_ROUTE);
+            assertThrows(IllegalArgumentException.class, () -> journal.readQueryHistory(wrongChannel,
+                    draft.subject(), queryId, issuer, provider, actor, deadline, workflow));
             var selected = assertInstanceOf(QueryJournalAuthorityClient.VerifiedAcceptance.class,
-                    journal.readQueryHistory(SOURCE_ROUTE, draft.subject(), queryId, issuer, provider, actor,
+                    journal.readQueryHistory(sessions, draft.subject(), queryId, issuer, provider, actor,
                             deadline, workflow));
             assertEquals(draft.idempotencySha256(), selected.record().originalKeySha256());
             assertEquals(draft.requestFingerprint(), selected.record().originalScopedRequestSha256());
             selected.requireLive(workflow);
             assertEquals(Optional.empty(), selected.executionRetired(workflow));
-            assertThrows(IllegalArgumentException.class, () -> journal.readQueryHistory(SOURCE_ROUTE,
+            assertThrows(IllegalArgumentException.class, () -> journal.readQueryHistory(sessions,
                     draft.subject(), AnchorIdentity.ROOT_RECOVERY_EXECUTION, issuer, provider, actor, deadline, workflow));
             assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, () ->
-                    journal.readQueryHistory(SOURCE_ROUTE, draft.subject(), "another-query", issuer, provider,
+                    journal.readQueryHistory(sessions, draft.subject(), "another-query", issuer, provider,
                             actor, deadline, workflow)).getStatus().getCode());
             for (int mode : new int[] {17, 18}) {
                 f.service.mode = mode;
                 assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, () ->
-                        journal.readQueryHistory(SOURCE_ROUTE, draft.subject(), queryId, issuer, provider, actor,
+                        journal.readQueryHistory(sessions, draft.subject(), queryId, issuer, provider, actor,
                                 deadline, workflow)).getStatus().getCode());
             }
         }
@@ -278,22 +281,23 @@ final class QueryJournalAuthorityClientTlsTest {
             var workflow = workflow(deadline);
             var journal = f.issuerClient.queryJournalAuthority(ROUTE);
             var provider = f.client.queryJournalAuthority(ROUTE);
-            var issuer = f.issuerClient.sourceIssuerAuthority(SOURCE_ROUTE).currentIssuerActor(deadline, workflow);
+            var sessions = f.issuerClient.sourceIssuerAuthority(SOURCE_ROUTE);
+            var issuer = sessions.currentIssuerActor(deadline, workflow);
             var actor = provider.currentProviderActor(deadline, workflow);
             var draft = f.service.draft;
             String queryId = draft.owner().anchor().executionId();
             f.service.mode = 19;
             var live = assertInstanceOf(QueryJournalAuthorityClient.VerifiedAcceptance.class,
-                    journal.readQueryHistory(SOURCE_ROUTE, draft.subject(), queryId, issuer, provider, actor,
+                    journal.readQueryHistory(sessions, draft.subject(), queryId, issuer, provider, actor,
                             deadline, workflow));
             assertEquals(Optional.of(false), live.executionRetired(workflow));
             f.service.mode = 20;
             assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, () ->
-                    journal.readQueryHistory(SOURCE_ROUTE, draft.subject(), queryId, issuer, provider, actor,
+                    journal.readQueryHistory(sessions, draft.subject(), queryId, issuer, provider, actor,
                             deadline, workflow)).getStatus().getCode());
             f.service.mode = 21;
             var retired = assertInstanceOf(QueryJournalAuthorityClient.VerifiedAcceptance.class,
-                    journal.readQueryHistory(SOURCE_ROUTE, draft.subject(), queryId, issuer, provider, actor,
+                    journal.readQueryHistory(sessions, draft.subject(), queryId, issuer, provider, actor,
                             deadline, workflow));
             assertEquals(Optional.of(true), retired.executionRetired(workflow));
             assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, () ->
@@ -301,7 +305,7 @@ final class QueryJournalAuthorityClientTlsTest {
             for (int mode : new int[] {19, 21}) {
                 f.service.mode = mode;
                 assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, () ->
-                        journal.readAcceptance(SOURCE_ROUTE, draft.subject(), draft.idempotencySha256(),
+                        journal.readAcceptance(sessions, draft.subject(), draft.idempotencySha256(),
                                 draft.requestFingerprint(), issuer, provider, actor, deadline, workflow))
                         .getStatus().getCode());
             }
@@ -315,11 +319,12 @@ final class QueryJournalAuthorityClientTlsTest {
             var workflow = workflow(deadline);
             var journal = f.issuerClient.queryJournalAuthority(ROUTE);
             var provider = f.client.queryJournalAuthority(ROUTE);
-            var issuer = f.issuerClient.sourceIssuerAuthority(SOURCE_ROUTE).currentIssuerActor(deadline, workflow);
+            var sessions = f.issuerClient.sourceIssuerAuthority(SOURCE_ROUTE);
+            var issuer = sessions.currentIssuerActor(deadline, workflow);
             var actualProvider = provider.currentProviderActor(deadline, workflow);
             var draft = f.service.draft;
             var selected = assertInstanceOf(QueryJournalAuthorityClient.VerifiedAcceptance.class,
-                    journal.readAcceptance(SOURCE_ROUTE, draft.subject(), draft.idempotencySha256(),
+                    journal.readAcceptance(sessions, draft.subject(), draft.idempotencySha256(),
                             draft.requestFingerprint(), issuer, provider, actualProvider, deadline, workflow));
             var verified = assertInstanceOf(QueryJournalAuthorityClient.VerifiedAcceptedFrame.class,
                     provider.redeemAcceptedFrame(selected, actualProvider, deadline, workflow));
@@ -360,7 +365,7 @@ final class QueryJournalAuthorityClientTlsTest {
             var actor = new QueryJournalIntentCodec.ProviderActor(f.service.certificate, 3);
             var deadline = Instant.now().plusSeconds(40);
             var target = draft.target();
-            var exact = new ObjectRef(target.target().acknowledged("exact-original-version"), CONTENT);
+            var exact = new TransferObject(target.target().acknowledged("exact-original-version"), CONTENT);
             for (boolean terminal : new boolean[] {false, true}) {
                 var start = QueryJournalIntentCodec.startCommitment(
                         draft.selector(), actor, target, terminal, deadline);
@@ -463,8 +468,8 @@ final class QueryJournalAuthorityClientTlsTest {
                     .setOriginalDraftSha256(request.getOriginalDraftSha256()).setProviderPolicy(policy)
                     .setCanonicalOriginalReserveBody(mode == 1 ? ByteString.copyFromUtf8("changed")
                             : reserve.canonicalOriginalBody())
-                    .setCanonicalImmutableTarget(ByteString.copyFrom(ImmutableRootRefCodec.encodeTarget(
-                            draft.target(), 65536))).setOriginalEventAcceptanceSha256(bytes(EVENT_ACCEPTANCE))
+                    .setCanonicalImmutableTarget(ByteString.copyFrom(draft.target().canonicalBytes(65536)))
+                    .setOriginalEventAcceptanceSha256(bytes(EVENT_ACCEPTANCE))
                     .setOriginalLiveValidThrough(at(now.plusSeconds(30)));
             if (mode == 13) value.setObservationExpiresAt(at(now).toBuilder().setNano(1_000_000_000));
             if (mode == 14) value.setOriginalLiveValidThrough(at(now).toBuilder().setEpochSecond(Long.MAX_VALUE));
@@ -733,7 +738,7 @@ final class QueryJournalAuthorityClientTlsTest {
     private static QueryJournalIntentCodec.Draft draft() {
         var owner = new SourceCatalogIntentCodec.DdlOwner(new ExecutionAnchor("query", "coord", "inc", 5,
                 Instant.ofEpochSecond(1), Instant.ofEpochSecond(100)), "04".repeat(32), 6);
-        var target = new ObjectTarget(new ExactObjectRevision.Target(StorageType.S3, "05".repeat(32),
+        var target = new TransferTarget(new ExactObjectRevision.Target(StorageType.S3, "05".repeat(32),
                 "journal/" + Sha256Digests.sha256Hex("query") + "/"
                         + EVENT.toString().replace("-", "") + "/" + CONTENT + ".json", 42), CONTENT);
         return new QueryJournalIntentCodec.Draft(owner, new SourceIssuerIntentCodec.Owner("tenant", "writer"),

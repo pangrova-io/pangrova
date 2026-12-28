@@ -6,10 +6,9 @@ import com.google.protobuf.UnsafeByteOperations;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
+import org.pangrova.metastore.client.TransferObject;
+import org.pangrova.metastore.client.TransferTarget;
 import org.pangrova.protocol.meta.v1.RaftLogId;
 
 import java.io.IOException;
@@ -27,6 +26,20 @@ final class SourceStagePositiveAckCustodyTest {
 
     @TempDir Path directory;
     private static final Instant ACK_DEADLINE = Instant.ofEpochSecond(100, 1000);
+
+    @Test
+    void persistedTargetRequiresAnExactPhysicalObjectAndCanonicalDigests() {
+        String scope = "12".repeat(32);
+        String content = "13".repeat(32);
+        assertThatThrownBy(() -> new TransferTarget(StorageType.S3, scope, "frames/../other", 31, content))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new TransferTarget(StorageType.S3, scope, "frames/item", 0, content))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new TransferTarget(StorageType.S3, "ab".repeat(31), "frames/item", 31, content))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new TransferTarget(StorageType.S3, scope, "frames/item", 31, "AB".repeat(32)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
 
     @Test
     void startAndBothAttemptOperationsDetachCallerBuffers() {
@@ -104,7 +117,7 @@ final class SourceStagePositiveAckCustodyTest {
             assertThatThrownBy(() -> journal.releaseCommitted(key, cut(7), start.operation(), null, version))
                     .isInstanceOf(IOException.class);
             assertThatThrownBy(() -> journal.releaseCommitted(key, cut(7), start.operation(), start.digest(),
-                    new ObjectRef(key.target().target().acknowledged("other"), key.target().contentSha256())))
+                    TransferObject.recorded(key.target(), "other")))
                     .isInstanceOf(IOException.class);
             assertThat(journal.known(key, start)).contains(saved);
             journal.releaseCommitted(key, cut(7), start.operation(), start.digest(), version);
@@ -448,8 +461,8 @@ final class SourceStagePositiveAckCustodyTest {
     private static SourceStagePositiveAckCustody.Key original(int id, RaftLogId reserved) {
 
         String fp = "%064x".formatted(id);
-        var target = new ObjectTarget(new ExactObjectRevision.Target(StorageType.S3, "12".repeat(32),
-                "frames/" + fp + "/response/1/" + "13".repeat(32) + ".pb", 31), "13".repeat(32));
+        var target = new TransferTarget(StorageType.S3, "12".repeat(32),
+                "frames/" + fp + "/response/1/" + "13".repeat(32) + ".pb", 31, "13".repeat(32));
         return new SourceStagePositiveAckCustody.Key("query", fp, "ab".repeat(16), "14".repeat(32),
                 1, reserved, "15".repeat(32), 3, "http://worker:8080/v1/native-dataset/control", target);
     }
@@ -460,9 +473,9 @@ final class SourceStagePositiveAckCustodyTest {
                 "16".repeat(32), "17".repeat(32));
     }
 
-    private static ObjectRef version(SourceStagePositiveAckCustody.Key key) {
+    private static TransferObject version(SourceStagePositiveAckCustody.Key key) {
 
-        return new ObjectRef(key.target().target().acknowledged("version-one"), key.target().contentSha256());
+        return TransferObject.recorded(key.target(), "version-one");
     }
 
     private static RaftLogId cut(long index) {

@@ -8,7 +8,6 @@ import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
-import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.QueryJournalAcceptedRecordCodec.AcceptedRecord;
 import org.pangrova.metastore.client.QueryJournalAcceptedRecordCodec.HistoricalOwner;
@@ -76,7 +75,7 @@ final class MetaQueryJournalPublisher {
     /** Exact selected channels/roles; never an inferred or fallback authority. */
     record Authorities(MetaQueryOwner process, Consumer<MetaCallDeadline> requireReady,
             Consumer<MetaCallDeadline> requireExistingExecution,
-            Function<MetaCallDeadline, QueryOwnerEndpoint> readyOwner, MetaRoute sourceRoute,
+            Function<MetaCallDeadline, QueryOwnerEndpoint> readyOwner,
             SourceIssuerAuthorityClient issuer,
             MetaTenantMembership tenants,
             QueryJournalAuthorityClient coordinatorJournal, QueryJournalAuthorityClient issuerJournal,
@@ -86,7 +85,6 @@ final class MetaQueryJournalPublisher {
             Objects.requireNonNull(requireReady, "requireReady");
             Objects.requireNonNull(requireExistingExecution, "requireExistingExecution");
             Objects.requireNonNull(readyOwner, "readyOwner");
-            Objects.requireNonNull(sourceRoute, "sourceRoute");
             Objects.requireNonNull(issuer, "issuer");
             Objects.requireNonNull(tenants, "tenants");
             Objects.requireNonNull(coordinatorJournal, "coordinatorJournal");
@@ -124,7 +122,7 @@ final class MetaQueryJournalPublisher {
         Objects.requireNonNull(accessorProvider, "accessorProvider");
         return new Authorities(MetaQueryOwner.from(runtime),
                 runtime::requireConfirmedReady, runtime::requireExistingExecutionLease, runtime::readyQueryOwner,
-                runtime.sourceRoute(), runtime.sourceIssuerAuthority(),
+                runtime.sourceIssuerAuthority(),
                 new MetaTenantMembership(runtime.sourceCatalogAuthority(), runtime::requireTenantReady),
                 runtime.coordinatorQueryJournalAuthority(), runtime.issuerQueryJournalAuthority(),
                 runtime.queryJournalProviderAuthority());
@@ -373,7 +371,7 @@ final class MetaQueryJournalPublisher {
             var provider = authorities.providerJournal();
             var actor = provider.currentProviderActor(deadline, workflow);
             selected.requireCurrent().run();
-            var result = authorities.issuerJournal().readQueryHistory(authorities.sourceRoute(), subject, queryId,
+            var result = authorities.issuerJournal().readQueryHistory(authorities.issuer(), subject, queryId,
                     issuer, provider, actor, deadline, workflow);
             selected.requireCurrent().run();
             if (result instanceof QueryJournalAuthorityClient.VerifiedAcceptance accepted) {
@@ -517,7 +515,7 @@ final class MetaQueryJournalPublisher {
         var issuer = authorities.issuer().currentIssuerActor(deadline, workflow);
         var provider = authorities.providerJournal();
         var actor = provider.currentProviderActor(deadline, workflow);
-        return authorities.issuerJournal().readAcceptance(authorities.sourceRoute(), subject,
+        return authorities.issuerJournal().readAcceptance(authorities.issuer(), subject,
                 request.idempotencyKeyDigest(), request.requestFingerprint(),
                 issuer, provider, actor, deadline, workflow);
     }

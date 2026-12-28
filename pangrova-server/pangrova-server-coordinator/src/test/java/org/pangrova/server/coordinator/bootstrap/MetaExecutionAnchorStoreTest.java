@@ -20,9 +20,9 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.MetaClient;
 import org.pangrova.metastore.client.MetaClientConfig;
+import org.pangrova.metastore.client.SelectedMetaScope;
 import org.pangrova.persistence.query.api.exception.TenantCapacityExceededException;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
@@ -43,6 +43,7 @@ import org.pangrova.protocol.meta.v1.PersistedExecutionOwnership;
 import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.ReadExecutionOwnershipRequest;
 import org.pangrova.protocol.meta.v1.ReadExecutionOwnershipResponse;
+import org.pangrova.protocol.meta.v1.ReadRoute;
 import org.pangrova.protocol.meta.v1.ResolveExecutionOwnerRequest;
 import org.pangrova.protocol.meta.v1.ResolveExecutionOwnerResponse;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
@@ -80,8 +81,10 @@ final class MetaExecutionAnchorStoreTest {
     private static final Duration LEASE = Duration.ofSeconds(30);
     private static final ProcessIncarnationStore.Identity PROCESS =
             new ProcessIncarnationStore.Identity("12345678-1234-4234-9234-123456789abc", "one");
-    private static final MetaRoute ROUTE = new MetaRoute(new byte[]{1}, new byte[]{2},
-            ByteString.copyFromUtf8("system/execution-owner/v1").toByteArray(), 1, 1, 1);
+    private static final ReadRoute ROUTE = ReadRoute.newBuilder()
+            .setClusterIncarnation(ByteString.copyFrom(new byte[]{1})).setGroupId(ByteString.copyFrom(new byte[]{2}))
+            .setScopeId(ByteString.copyFromUtf8("system/execution-owner/v1"))
+            .setOwnerEpoch(1).setDirectoryRevision(1).setAuthorityEpoch(1).build();
     private static final CoordinatorProcessFence OWNER = CoordinatorProcessFence.newBuilder()
             .setIdentity(CoordinatorProcessIdentity.newBuilder().setCoordinatorId("coord").setIncarnation("one"))
             .setGeneration(1).setToken(1).build();
@@ -119,8 +122,9 @@ final class MetaExecutionAnchorStoreTest {
             String pin = Sha256Digests.sha256Hex(
                     CertificateFactory.getInstance("X.509").generateCertificate(input).getEncoded());
             client = new MetaClient(new MetaClientConfig("localhost", server.getPort(), "localhost",
-                    ROUTE.clusterIncarnation(),
-                    ROUTE.groupId(), ca.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(), pin));
+                    ROUTE.getClusterIncarnation().toByteArray(),
+                    ROUTE.getGroupId().toByteArray(), ca.root(), clientIdentity.certificateChain(),
+                    clientIdentity.privateKey(), pin));
         }
         store = storeWithLimit(8);
     }
@@ -128,7 +132,7 @@ final class MetaExecutionAnchorStoreTest {
     private MetaExecutionAnchorStore storeWithLimit(int maximum) {
         return new MetaExecutionAnchorStore(workflow -> {
             if (!service.registered) throw new IllegalStateException("Coordinator retired");
-            var owner = client.executionOwner(ROUTE, OWNER, maximum);
+            var owner = SelectedMetaScope.bind(client, ROUTE).executionOwner(OWNER, maximum);
             return new MetaExecutionAnchorStore.Authority(owner, service.currentFence, Optional.empty(), budget -> {
                 if (!service.ready) throw new IllegalStateException("Coordinator draining");
             });

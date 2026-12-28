@@ -26,6 +26,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.enums.ResultDisposition;
+import org.pangrova.metastore.client.SelectedMetaScope;
 import org.pangrova.query.api.error.QueryFailure;
 import org.pangrova.query.api.journal.QueryTerminalOutcome;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -39,8 +40,7 @@ import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
-import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.TransferTarget;
 import org.pangrova.metastore.client.MetaClient;
 import org.pangrova.metastore.client.MetaClientConfig;
 import org.pangrova.metastore.client.MetaCallDeadline;
@@ -624,7 +624,8 @@ final class MetaSqlSessionEndToEndTlsTest {
             assertSqlSessionFailure(() -> fixture.store.set(session, next), SqlSessionFailureReason.REVISION_LIMIT);
 
             var execution = fixture.admission.admit(lastSession, last);
-            var withOwner = new MetaSqlSessionStore(fixture.issuerClient.sourceIssuerAuthority(fixture.sourceRoute),
+            var withOwner = new MetaSqlSessionStore(
+                    SelectedMetaScope.bind(fixture.issuerClient, fixture.sourceRoute).sourceIssuerAuthority(),
                     key -> Optional.of(execution).filter(value -> key.equals(value.anchor().executionId())));
             var reused = new SqlSessionState.Mutation(lastQuery, committed.selection(), "schema", "analytics");
             assertSqlSessionFailure(() -> withOwner.set(owner(), reused), SqlSessionFailureReason.MUTATION_CONFLICT);
@@ -823,7 +824,8 @@ final class MetaSqlSessionEndToEndTlsTest {
         try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)))) {
             var process = new ProcessIncarnationStore.Identity(UUID.randomUUID().toString(), INCARNATION);
             var anchors = new MetaExecutionAnchorStore(workflow -> new MetaExecutionAnchorStore.Authority(
-                    fixture.coordinatorClient.executionOwner(fixture.executionRoute, fixture.state.currentFence, 8),
+                    SelectedMetaScope.bind(fixture.coordinatorClient, fixture.executionRoute)
+                            .executionOwner(fixture.state.currentFence, 8),
                     fixture.state.currentFence, Optional.empty(), budget -> fixture.requireReady()), 8, process);
             var local = org.pangrova.coordinator.query.QueryManagerCollaborators.journal(
                     new InMemoryQueryStateJournal(), null);
@@ -985,7 +987,7 @@ final class MetaSqlSessionEndToEndTlsTest {
     }
 
     private static void requireOrdinaryObservation(Fixture fixture, FreezeRecord frozen) {
-        var authority = fixture.issuerClient.sourceIssuerAuthority(fixture.sourceRoute);
+        var authority = SelectedMetaScope.bind(fixture.issuerClient, fixture.sourceRoute).sourceIssuerAuthority();
         var deadline = frozen.expiresAt();
         var workflow = MetaCallDeadline.start(deadline, Duration.ofSeconds(5));
         var actor = authority.currentIssuerActor(deadline, workflow);
@@ -1854,8 +1856,8 @@ final class MetaSqlSessionEndToEndTlsTest {
         final MetaClient providerClient;
         final ObjectLocation location;
         final MemoryObjects objects = new MemoryObjects();
-        final MetaRoute sourceRoute;
-        final MetaRoute executionRoute;
+        final ReadRoute sourceRoute;
+        final ReadRoute executionRoute;
         final CoordinatorMetaSqlSessionAdmission admission;
         final MetaSqlSessionStore store;
         final MetaQueryJournalPublisher provider;
@@ -1877,8 +1879,10 @@ final class MetaSqlSessionEndToEndTlsTest {
             coordinatorId = coordinator;
             issuerId = issuerIdentity;
             providerId = providerIdentity;
-            sourceRoute = new MetaRoute(CLUSTER, GROUP, SOURCE_SCOPE, 1, 1, 1);
-            executionRoute = new MetaRoute(CLUSTER, GROUP, EXECUTION_SCOPE, 1, 1, 1);
+            sourceRoute = ReadRoute.newBuilder().setClusterIncarnation(bytes(CLUSTER)).setGroupId(bytes(GROUP))
+                    .setScopeId(bytes(SOURCE_SCOPE)).setOwnerEpoch(1).setDirectoryRevision(1)
+                    .setAuthorityEpoch(1).build();
+            executionRoute = sourceRoute.toBuilder().setScopeId(bytes(EXECUTION_SCOPE)).build();
             location = ObjectLocation.forRoot("query-journal", StorageType.S3,
                     "s3://bucket/private/query-journal", "https://storage.invalid", "region",
                     Map.of(), Map.of());
@@ -1914,7 +1918,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                         return CurrentCoordinatorEnrollment.getDefaultInstance();
                     }
                     var enrollment = CurrentCoordinatorEnrollment.newBuilder()
-                            .setRoute(state.wire(sourceRoute))
+                            .setRoute(sourceRoute)
                             .setIdentity(state.currentFence.getIdentity()).setMemberFence(state.currentFence)
                             .setCertificateSha256(hexBytes(state.currentEnrollmentLeaf))
                             .setEnrollmentRevision(state.coordinatorEnrollmentRevision)
@@ -1924,7 +1928,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                     return enrollment;
                 }
             };
-            var issuer = issuerClient.sourceIssuerAuthority(sourceRoute);
+            var issuer = SelectedMetaScope.bind(issuerClient, sourceRoute).sourceIssuerAuthority();
             admission = new CoordinatorMetaSqlSessionAdmission(process,
                     id -> Optional.ofNullable(state.anchors.get(id)),
                     CoordinatorMetaSqlSessionAdmission.issuerClient(issuer));
@@ -1935,12 +1939,13 @@ final class MetaSqlSessionEndToEndTlsTest {
                         admissionChecks.add(workflow);
                         requireReady();
                     },
-                            this::requireExistingExecution, ignored -> state.readyQueryOwner(), sourceRoute, issuer,
-                            new MetaTenantMembership(coordinatorClient.sourceCatalogAuthority(sourceRoute),
+                            this::requireExistingExecution, ignored -> state.readyQueryOwner(), issuer,
+                            new MetaTenantMembership(SelectedMetaScope.bind(coordinatorClient, sourceRoute)
+                                    .sourceCatalogAuthority(),
                                     ignored -> requireReady()),
-                            coordinatorClient.queryJournalAuthority(executionRoute),
-                            issuerClient.queryJournalAuthority(executionRoute),
-                            providerClient.queryJournalAuthority(executionRoute)),
+                            SelectedMetaScope.bind(coordinatorClient, executionRoute).queryJournalAuthority(),
+                            SelectedMetaScope.bind(issuerClient, executionRoute).queryJournalAuthority(),
+                            SelectedMetaScope.bind(providerClient, executionRoute).queryJournalAuthority()),
                     location, objects, Duration.ofSeconds(5));
             authentication = new AuthenticationManager(authenticators);
         }
@@ -1956,7 +1961,7 @@ final class MetaSqlSessionEndToEndTlsTest {
         private VerifiedTenant tenantUntil(UserIdentity identity, AtomicLong cutoff) {
             // The first actor proof is used to read the receipt. The second authorizes a fresh write.
             long lastLive = cutoff.get() + (cutoff == state.issuerReads || cutoff == state.providerReads ? 1 : 0);
-            var source = coordinatorClient.sourceCatalogAuthority(sourceRoute);
+            var source = SelectedMetaScope.bind(coordinatorClient, sourceRoute).sourceCatalogAuthority();
             var membership = new MetaTenantMembership(source, ignored -> {
                 requireReady();
                 if (cutoff.get() > lastLive) throw new IllegalStateException("Membership no longer current");
@@ -1971,7 +1976,7 @@ final class MetaSqlSessionEndToEndTlsTest {
         }
 
         private MetaSqlSessionMembership sessionMembership() {
-            var source = coordinatorClient.sourceCatalogAuthority(sourceRoute);
+            var source = SelectedMetaScope.bind(coordinatorClient, sourceRoute).sourceCatalogAuthority();
             return new MetaSqlSessionMembership(store, new MetaTenantMembership(source, ignored -> requireReady()));
         }
 
@@ -2115,8 +2120,8 @@ final class MetaSqlSessionEndToEndTlsTest {
         final String issuerLeaf;
         final String providerLeaf;
         final ObjectLocation location;
-        final MetaRoute sourceRoute;
-        final MetaRoute executionRoute;
+        final ReadRoute sourceRoute;
+        final ReadRoute executionRoute;
         final AtomicLong applied = new AtomicLong(100);
         final AtomicLong revision = new AtomicLong(100);
         final AtomicLong issuerReads = new AtomicLong();
@@ -2194,7 +2199,7 @@ final class MetaSqlSessionEndToEndTlsTest {
         }
 
         State(String coordinatorLeaf, String issuerLeaf, String providerLeaf, ObjectLocation location,
-                MetaRoute sourceRoute, MetaRoute executionRoute) {
+                ReadRoute sourceRoute, ReadRoute executionRoute) {
             this.coordinatorLeaf = coordinatorLeaf;
             this.currentEnrollmentLeaf = coordinatorLeaf;
             this.issuerLeaf = issuerLeaf;
@@ -2208,12 +2213,6 @@ final class MetaSqlSessionEndToEndTlsTest {
         JournalState transfer(String queryId, boolean terminal) {
             var original = journals.get(queryId);
             return terminal && original != null ? original.terminal : original;
-        }
-        ReadRoute wire(MetaRoute route) {
-            return ReadRoute.newBuilder().setClusterIncarnation(bytes(route.clusterIncarnation()))
-                    .setGroupId(bytes(route.groupId())).setScopeId(bytes(route.scopeId()))
-                    .setOwnerEpoch(route.ownerEpoch()).setDirectoryRevision(route.directoryRevision())
-                    .setAuthorityEpoch(route.authorityEpoch()).build();
         }
         ReadRoute rootRoute(ReadRoute route) { return route.toBuilder().setScopeId(bytes(ROOT_SCOPE)).build(); }
         void assertSessionDeadlines(boolean mutation) {
@@ -2292,7 +2291,7 @@ final class MetaSqlSessionEndToEndTlsTest {
     private enum TerminalFault { NONE, MISSING_ACK, REJECT_VERIFY, LOST_COMMIT_RECEIPT }
 
     private record TransferEvent(int terminalState, UUID eventId, long timestampMillis, String draftSha,
-            byte[] reserveBody, byte[] targetBytes, ObjectTarget target) {}
+            byte[] reserveBody, byte[] targetBytes, TransferTarget target) {}
 
     private static final class JournalState {
         final DraftRecord draft;
@@ -2435,7 +2434,7 @@ final class MetaSqlSessionEndToEndTlsTest {
         @Override public void readSourceCatalogAcl(ReadSourceCatalogAclRequest request,
                 StreamObserver<ReadSourceCatalogAclResponse> out) {
             state.membershipReads.incrementAndGet();
-            var expected = ReadSourceCatalogAclRequest.newBuilder().setRoute(state.wire(state.sourceRoute))
+            var expected = ReadSourceCatalogAclRequest.newBuilder().setRoute(state.sourceRoute)
                     .setPrincipal(PRINCIPAL).setAbsoluteDeadline(request.getAbsoluteDeadline())
                     .setResolveTenantFromPrincipal(true).setMembershipOnly(true).build();
             if (!state.coordinatorLeaf.equals(CLIENT_LEAF.get()) || !state.coordinatorEnrolled
@@ -2953,7 +2952,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                     default -> providerCall();
                 };
                 if (!allowed || !state.budgetProvisioned || !state.journalPolicyQualified
-                        || !request.getRoute().equals(state.wire(state.executionRoute))) {
+                        || !request.getRoute().equals(state.executionRoute)) {
                     out.onNext(unavailable(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED));
                     out.onCompleted();
                     return;
@@ -3092,9 +3091,9 @@ final class MetaSqlSessionEndToEndTlsTest {
                     && state.coordinatorEnrollmentRevision == enrollment;
         }
 
-        private ObjectTarget target(DraftRecord draft) {
+        private TransferTarget target(DraftRecord draft) {
             StorageType provider = draft.provider() == 1 ? StorageType.S3 : StorageType.OSS;
-            return new ObjectTarget(
+            return new TransferTarget(
                     new ExactObjectRevision.Target(provider, draft.scopeHex(), draft.objectKey(),
                             draft.size()), draft.contentSha());
         }
@@ -3177,7 +3176,7 @@ final class MetaSqlSessionEndToEndTlsTest {
             String path = ref.objectKey().substring(prefix.length());
             var target = new ExactObjectRevision.Target(StorageType.S3, ref.scopeHex(), ref.objectKey(), ref.size());
             byte[] contents = objects.contents.get(path);
-            return new ObjectTarget(target, ref.contentSha()).equals(event.target())
+            return new TransferTarget(target, ref.contentSha()).equals(event.target())
                     && target.acknowledged(ref.version()).equals(objects.revisions.get(path))
                     && contents != null && contents.length == ref.size()
                     && Sha256Digests.sha256Hex(contents).equals(ref.contentSha());
@@ -3302,7 +3301,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                 StreamObserver<ReadQueryJournalTransferResponse> out) {
             try {
                 if (!providerCall() || !request.hasTerminal()
-                        || !request.getExecutionRoute().equals(state.wire(state.executionRoute))) {
+                        || !request.getExecutionRoute().equals(state.executionRoute)) {
                     out.onNext(ReadQueryJournalTransferResponse.newBuilder().setUnavailable(
                             SourceAuthorityUnavailable.newBuilder()
                                     .setReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED)).build());

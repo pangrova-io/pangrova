@@ -13,9 +13,9 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import com.google.protobuf.CodedOutputStream;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.api.MetaRoute;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.client.SourcePublicationAuthorityClient.OriginalTaskRegistration;
 import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.Partition;
 import org.pangrova.protocol.meta.v1.ManagedFormatOutcome;
@@ -354,7 +354,7 @@ final class SourcePublicationAuthorityClientTlsTest {
                 write, input.authorizationReceiptSha256(), input.writeBindingFrame(), input.requestFrame(),
                 input.partitions(), deadline));
         var revision = input.requestFrame().revision();
-        var larger = new ObjectRef(new ExactObjectRevision(revision.provider(), revision.scopeSha256(),
+        var larger = new TransferObject(new ExactObjectRevision(revision.provider(), revision.scopeSha256(),
                 revision.objectKey(), revision.versionId(), revision.sizeBytes() + 1),
                 input.requestFrame().contentSha256());
         assertThrows(IllegalArgumentException.class, () -> new OriginalTaskRegistration(
@@ -425,10 +425,10 @@ final class SourcePublicationAuthorityClientTlsTest {
         byte[] write = new byte[32];
         String writeHash = Sha256Digests.sha256Hex(write);
         String taskHash = Sha256Digests.sha256Hex(task);
-        var writeRef = new ObjectRef(new ExactObjectRevision(StorageType.S3, "11".repeat(32),
+        var writeRef = new TransferObject(new ExactObjectRevision(StorageType.S3, "11".repeat(32),
                 "private/source-frames/" + "22".repeat(32) + "/1/logical/" + writeHash + ".pb",
                 "write-version", write.length), writeHash);
-        var requestRef = new ObjectRef(new ExactObjectRevision(StorageType.OSS, "44".repeat(32),
+        var requestRef = new TransferObject(new ExactObjectRevision(StorageType.OSS, "44".repeat(32),
                 "private/source-frames/" + "22".repeat(32) + "/2/" + "55".repeat(32) + "/" + taskHash + ".pb",
                 "request-version", task.length), taskHash);
         return new OriginalTaskRegistration("execution", "task-1", "worker-a",

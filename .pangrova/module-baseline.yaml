@@ -4471,7 +4471,6 @@ artifacts:
         - pangrova-metadata-api
         - pangrova-metadata-catalog
         - pangrova-metastore-ai-postgresql
-        - pangrova-metastore-api
         - pangrova-metastore-catalog-postgresql
         - pangrova-metastore-client
         - pangrova-metastore-coordination-api
@@ -4549,7 +4548,6 @@ artifacts:
         - pangrova-metadata-api
         - pangrova-metadata-catalog
         - pangrova-metastore-ai-postgresql
-        - pangrova-metastore-api
         - pangrova-metastore-catalog-postgresql
         - pangrova-metastore-client
         - pangrova-metastore-coordination-api

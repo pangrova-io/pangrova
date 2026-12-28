@@ -1,0 +1,108 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
+import org.pangrova.protocol.meta.v1.CoordinatorRegistration;
+import org.pangrova.protocol.meta.v1.ReadRoute;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Optional;
+import java.util.OptionalLong;
+
+/**
+ * A directory scope on one pinned client. Each authority checks its own role and scope.
+ * Selecting another certificate preserves the exact directory cut and rechecks the peer group.
+ */
+@Internal
+public final class SelectedMetaScope {
+    private final MetaClient client;
+    private final MetaRoute route;
+
+    private SelectedMetaScope(MetaClient client, MetaRoute route) {
+        client.requireRoute(route);
+        this.client = client;
+        this.route = route;
+    }
+
+    public static SelectedMetaScope bind(MetaClient client, ReadRoute selected) {
+        return new SelectedMetaScope(client, MetaWireCodec.decodeRoute(selected));
+    }
+
+    public SelectedMetaScope resolve(ByteString scope, Instant deadline) {
+        return new SelectedMetaScope(client, client.resolveScopeRoute(route, scope, deadline));
+    }
+
+    public SelectedMetaScope on(MetaClient role) {
+        client.requireRoute(route);
+        return role == client ? this : new SelectedMetaScope(role, route);
+    }
+
+    public ReadRoute wire() {
+        client.requireRoute(route);
+        return MetaWireCodec.encodeRoute(route);
+    }
+
+    public long authorityEpoch() {
+        return route.authorityEpoch();
+    }
+
+    public CoordinatorMembershipSession coordinatorMembership(CoordinatorRegistration registration, Duration lease) {
+        return client.coordinatorMembership(route, registration, lease);
+    }
+
+    public CoordinatorMembershipClient coordinatorMembershipClient(CoordinatorProcessIdentity identity) {
+        return client.coordinatorMembershipClient(route, identity);
+    }
+
+    public RegistryDiscovery registryDiscovery(int pageMembers, int pageBytes, int maxRoster,
+            long maxStaticBytes, Duration maxViewLifetime) {
+        return client.registryDiscovery(route, pageMembers, pageBytes, maxRoster, maxStaticBytes, maxViewLifetime);
+    }
+
+    public Optional<ExecutionAnchor> readCurrentExecutionAnchor(String executionId, Instant deadline,
+            OptionalLong minimumRevision) {
+        return client.readCurrentExecutionAnchor(route, executionId, deadline, minimumRevision);
+    }
+
+    public ExecutionOwnerClient executionOwner(CoordinatorProcessFence owner, int maxAnchors) {
+        return client.executionOwner(route, owner, maxAnchors);
+    }
+
+    public QueryJournalAuthorityClient queryJournalAuthority() {
+        return client.queryJournalAuthority(route);
+    }
+
+    public ManagedIcebergCatalogAuthorityClient managedIcebergCatalogAuthority() {
+        return client.managedIcebergCatalogAuthority(route);
+    }
+
+    public SemanticViewAuthorityClient semanticViewAuthority() {
+        return client.semanticViewAuthority(route);
+    }
+
+    public SemanticDefinitionAuthorityClient semanticDefinitionAuthority() {
+        return client.semanticDefinitionAuthority(route);
+    }
+
+    public SourceCatalogAuthorityClient sourceCatalogAuthority() {
+        return client.sourceCatalogAuthority(route);
+    }
+
+    public SourcePublicationAuthorityClient sourcePublicationAuthority() {
+        return client.sourcePublicationAuthority(route);
+    }
+
+    public FileRegistryAuthorityClient fileRegistryAuthority() {
+        return client.fileRegistryAuthority(route);
+    }
+
+    public SourceIssuerAuthorityClient sourceIssuerAuthority() {
+        return client.sourceIssuerAuthority(route);
+    }
+}

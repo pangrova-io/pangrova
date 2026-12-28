@@ -4,8 +4,6 @@ import com.google.protobuf.ByteString;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.meta.v1.TaskWindowCancelAction;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
@@ -47,9 +45,10 @@ record LiveReadWindow(TaskWindowRecovery windows, TableFreeTaskWindow window, Ta
         return new LiveReadWindow(windows, window, prepared.original(), storage, deadline);
     }
 
-    private static ObjectRef retain(LocalVersionedObjects storage, String execution, String purpose, byte[] bytes) throws IOException {
+    private static TransferObject retain(LocalVersionedObjects storage, String execution, String purpose,
+            byte[] bytes) throws IOException {
         var digest = Sha256Digests.sha256Hex(bytes);
-        var target = new ObjectTarget(new ExactObjectRevision.Target(StorageType.S3, SCOPE,
+        var target = new TransferTarget(new ExactObjectRevision.Target(StorageType.S3, SCOPE,
                 "private/source-frame/task-window/" + Sha256Digests.sha256Hex("tenant-a") + "/"
                         + Sha256Digests.sha256Hex(execution) + "/" + purpose + "/" + digest + ".pb", bytes.length), digest);
         var original = storage.putOriginal(target, bytes);

@@ -83,9 +83,7 @@ final class RootDirectoryReadClient {
                 throw Status.UNAVAILABLE.withDescription("Current scope is outside the pinned root group")
                         .asRuntimeException();
             }
-            var result = new MetaRoute(wire.getClusterIncarnation().toByteArray(), wire.getGroupId().toByteArray(),
-                    wire.getScopeId().toByteArray(), wire.getOwnerEpoch(), wire.getDirectoryRevision(),
-                    wire.getAuthorityEpoch());
+            var result = MetaWireCodec.decodeRoute(wire);
             deadline.requireLive();
             require(Instant.now().isBefore(expires), "Root route cut expired before publication");
             return result;

@@ -2,6 +2,7 @@
 //! window ownership. One co-located scope and the same existing AnchorState /
 //! OwnerIndex and OperationReceipt. No caller-supplied absence or drain proof.
 pub use super::coordinator_work::CoordinatorWork;
+pub use super::maintenance::{maintenance_key, MaintenanceTerm};
 use crate::{
     command::{
         framed, opaque, read_frame, AnchorReceipt, InstantValue, MetaScopeRoute,
@@ -1150,6 +1151,16 @@ impl ExpectedExecution {
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ExecutionAction {
+    AcquireMaintenance {
+        lease_millis: i64,
+    },
+    RenewMaintenance {
+        epoch: i64,
+        lease_millis: i64,
+    },
+    ReleaseMaintenance {
+        epoch: i64,
+    },
     AcquireFresh {
         lease_millis: i64,
     },
@@ -1226,7 +1237,10 @@ impl ExecutionOwnerIntent {
         opaque(&self.operation_id)?;
         if matches!(
             self.action,
-            ExecutionAction::RenewOwned { .. }
+            ExecutionAction::AcquireMaintenance { .. }
+                | ExecutionAction::RenewMaintenance { .. }
+                | ExecutionAction::ReleaseMaintenance { .. }
+                | ExecutionAction::RenewOwned { .. }
                 | ExecutionAction::YieldOwned
                 | ExecutionAction::ClaimExpired { .. }
         ) {
@@ -1242,6 +1256,31 @@ impl ExecutionOwnerIntent {
         coordinator::append_fence(&self.owner, p)?;
         self.absolute_deadline.append(p);
         match &self.action {
+            ExecutionAction::AcquireMaintenance { lease_millis } => {
+                if *lease_millis <= 0 {
+                    return Err(bad());
+                }
+                p.push(11);
+                p.extend(lease_millis.to_be_bytes());
+            }
+            ExecutionAction::RenewMaintenance {
+                epoch,
+                lease_millis,
+            } => {
+                if *epoch <= 0 || *lease_millis <= 0 {
+                    return Err(bad());
+                }
+                p.push(12);
+                p.extend(epoch.to_be_bytes());
+                p.extend(lease_millis.to_be_bytes());
+            }
+            ExecutionAction::ReleaseMaintenance { epoch } => {
+                if *epoch <= 0 {
+                    return Err(bad());
+                }
+                p.push(13);
+                p.extend(epoch.to_be_bytes());
+            }
             ExecutionAction::AcquireFresh { lease_millis } => {
                 if *lease_millis <= 0 {
                     return Err(bad());
@@ -1325,6 +1364,16 @@ impl ExecutionOwnerIntent {
         let owner = coordinator::read_fence(c)?;
         let absolute_deadline = InstantValue::read(c)?;
         let action = match c.u8()? {
+            11 => ExecutionAction::AcquireMaintenance {
+                lease_millis: c.u64()? as i64,
+            },
+            12 => ExecutionAction::RenewMaintenance {
+                epoch: c.u64()? as i64,
+                lease_millis: c.u64()? as i64,
+            },
+            13 => ExecutionAction::ReleaseMaintenance {
+                epoch: c.u64()? as i64,
+            },
             1 => ExecutionAction::AcquireFresh {
                 lease_millis: c.u64()? as i64,
             },
@@ -1489,6 +1538,9 @@ pub enum ExecutionOwnerRejection {
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ExecutionOwnerOutcome {
+    Maintenance {
+        term: MaintenanceTerm,
+    },
     Anchor {
         anchor: AnchorReceipt,
         anchor_version: i64,
@@ -1604,6 +1656,13 @@ impl ExecutionOwnerReceipt {
                     }
                 }
             }
+            ExecutionOwnerOutcome::Maintenance { term } => {
+                if term.holder != self.owner || term.acquired_at >= self.absolute_deadline {
+                    return Err(bad());
+                }
+                p.push(6);
+                term.append_fields(&mut p, self.applied_revision)?;
+            }
             ExecutionOwnerOutcome::OwnedLeaseCapacity => p.push(3),
             ExecutionOwnerOutcome::YieldedOwned { count } => {
                 p.push(4);
@@ -1661,6 +1720,9 @@ impl ExecutionOwnerReceipt {
                     ExecutionOwnerOutcome::ClaimedExpired { anchors }
                 }
             }
+            6 => ExecutionOwnerOutcome::Maintenance {
+                term: MaintenanceTerm::read_fields(&mut c, owner.clone())?,
+            },
             3 => ExecutionOwnerOutcome::OwnedLeaseCapacity,
             4 => {
                 let count = c.u32()?;
@@ -1694,6 +1756,11 @@ impl ExecutionOwnerReceipt {
             return Err(bad());
         }
         match (&self.outcome, &intent.action) {
+            (ExecutionOwnerOutcome::Maintenance { term }, action)
+                if term.holder == self.owner && term.matches(action, self.applied_revision) =>
+            {
+                Ok(())
+            }
             (
                 ExecutionOwnerOutcome::Anchor {
                     anchor,
@@ -1795,6 +1862,7 @@ impl ExecutionOwnerReceipt {
                 }
                 Ok(())
             }
+            ExecutionOwnerOutcome::Maintenance { term } => term.validate(self.applied_revision),
             ExecutionOwnerOutcome::OwnedLeaseCapacity
             | ExecutionOwnerOutcome::YieldedOwned { .. } => Ok(()),
         }
@@ -1802,6 +1870,7 @@ impl ExecutionOwnerReceipt {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExecutionRelativeValue {
+    Maintenance(Option<MaintenanceTerm>),
     Token(ExecutionTokenHighwater),
     Budget(ExecutionOwnerBudget),
     Protection(ExecutionProtection),
@@ -1835,6 +1904,14 @@ pub fn validate_relative_record(
         require_scope(&scope)?;
     }
     let (canonical, revision, value) = match (tag, auxiliary) {
+        (64, false) => {
+            let (r, term) = MaintenanceTerm::decode_slot(value)?;
+            (
+                maintenance_key(1)?,
+                r,
+                ExecutionRelativeValue::Maintenance(term),
+            )
+        }
         (45, false) => {
             let (r, v) = ExecutionTokenHighwater::decode(value)?;
             (token_key(1)?, r, ExecutionRelativeValue::Token(v))

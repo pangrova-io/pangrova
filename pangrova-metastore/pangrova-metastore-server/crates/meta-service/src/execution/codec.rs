@@ -18,6 +18,18 @@ use meta_protocol::{
 use meta_raft::replica::ReadFailure;
 use prost::Message;
 use tonic::Status;
+pub(super) fn maintenance_term(
+    term: meta_protocol::execution::owner::MaintenanceTerm,
+) -> wire::MaintenanceTerm {
+    wire::MaintenanceTerm {
+        holder: Some(wire_coordinator_fence(term.holder)),
+        acquired_at: Some(wire_time(term.acquired_at)),
+        epoch: Some(term.epoch),
+        expires_at: Some(wire_time(term.expires_at)),
+        released: Some(term.released),
+    }
+}
+
 fn old(v: Option<wire::ExecutionExpectedOwner>) -> Result<ExpectedExecution, Status> {
     let v = required(v, "expected old execution owner")?;
     Ok(ExpectedExecution {
@@ -36,6 +48,16 @@ pub(super) fn mutation(
         return Err(invalid("execution owner scope"));
     }
     let action = match required(v.action, "exact execution action")? {
+        A::AcquireMaintenance(v) => ExecutionAction::AcquireMaintenance {
+            lease_millis: required(v.lease_millis, "maintenance lease")?,
+        },
+        A::RenewMaintenance(v) => ExecutionAction::RenewMaintenance {
+            epoch: required(v.epoch, "maintenance epoch")?,
+            lease_millis: required(v.lease_millis, "maintenance lease")?,
+        },
+        A::ReleaseMaintenance(v) => ExecutionAction::ReleaseMaintenance {
+            epoch: required(v.epoch, "maintenance epoch")?,
+        },
         A::AcquireFresh(v) => {
             let lease_millis = required(v.lease_millis, "execution lease")?;
             match v.tenant_permit {
@@ -129,6 +151,7 @@ pub(super) fn receipt(
     }
     use wire::execution_owner_mutation_receipt::Outcome;
     let outcome = match v.outcome {
+        ExecutionOwnerOutcome::Maintenance { term } => Outcome::Maintenance(maintenance_term(term)),
         ExecutionOwnerOutcome::Anchor {
             anchor: a,
             anchor_version,

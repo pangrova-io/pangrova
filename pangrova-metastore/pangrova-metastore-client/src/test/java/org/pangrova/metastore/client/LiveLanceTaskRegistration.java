@@ -4,7 +4,6 @@ import com.google.protobuf.ByteString;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.SourceBootstrapCodec.Row;
 import org.pangrova.metastore.client.SourceIssuerAuthorityClient.SessionCommitted;
@@ -213,7 +212,7 @@ final class LiveLanceTaskRegistration {
                 frame(work, task.toByteArray(), 2), List.of(new Partition(0, 0)), end);
     }
 
-    private static ObjectRef frame(Path work, byte[] raw, int role) throws IOException {
+    private static TransferObject frame(Path work, byte[] raw, int role) throws IOException {
         String digest = Sha256Digests.sha256Hex(raw);
         String key = "private/source-frame/" + hash(EXECUTION) + "/" + role + "/"
                 + (role == 1 ? "logical" : hash(TASK)) + "/" + digest + ".pb";
@@ -221,7 +220,7 @@ final class LiveLanceTaskRegistration {
         Files.createDirectories(file.getParent());
         Files.write(file, raw, StandardOpenOption.CREATE_NEW);
         assertArrayEquals(raw, Files.readAllBytes(file));
-        return new ObjectRef(new ExactObjectRevision(StorageType.S3, "0b".repeat(32), key,
+        return new TransferObject(new ExactObjectRevision(StorageType.S3, "0b".repeat(32), key,
                 UUID.randomUUID().toString(), raw.length), digest);
     }
 

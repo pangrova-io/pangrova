@@ -1,6 +1,8 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.metastore.client.SelectedMetaScope;
+import org.pangrova.protocol.meta.v1.ReadRoute;
 import org.pangrova.server.coordinator.bootstrap.catalog.CoordinatorCatalogSynchronizer;
 import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
@@ -11,7 +13,6 @@ import org.pangrova.coordination.api.membership.WorkerShuffleDeployment;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.CoordinatorCatalogBaselineClient;
 import org.pangrova.metastore.client.CoordinatorMembershipSession;
@@ -84,10 +85,10 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     private final MetaClient providerClient;
     private final MetaClient catalogConfigClient;
     private final MetaClient semanticDefinitionClient;
-    private final MetaRoute rootRoute;
-    private final MetaRoute coordinatorRegistryRoute;
-    private final MetaRoute sourceRoute;
-    private final MetaRoute executionRoute;
+    private final SelectedMetaScope rootRoute;
+    private final SelectedMetaScope coordinatorRegistryRoute;
+    private final SelectedMetaScope sourceRoute;
+    private final SelectedMetaScope executionRoute;
     private volatile RegistryDiscovery discovery;
     private final MetaWorkerRegistry workerRegistry;
     private final Object workerRefreshMonitor = new Object();
@@ -137,7 +138,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         ScheduledExecutorService createdScheduler = null;
         try {
             opened.client().requireLocalLeafSha256(selected.leafSha256());
-            MetaRoute selectedRoot = opened.route();
+            SelectedMetaScope selectedRoot = opened.rootScope();
             this.rootRoute = selectedRoot;
             openedIssuer = dedicated(settings, sqlSessionSettings.authenticationIssuerCertificateChain(),
                     sqlSessionSettings.authenticationIssuerPrivateKey());
@@ -145,11 +146,11 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                     sqlSessionSettings.queryJournalProviderPrivateKey());
             this.issuerClient = openedIssuer;
             this.providerClient = openedProvider;
-            this.coordinatorRegistryRoute = opened.client().resolveScopeRoute(selectedRoot,
+            this.coordinatorRegistryRoute = selectedRoot.resolve(
                     COORDINATOR_REGISTRY_SCOPE, MetaCallDeadline.absoluteAfter(tuning.callBudget()));
-            this.sourceRoute = openedIssuer.resolveScopeRoute(
-                    selectedRoot, SOURCE_SCOPE, MetaCallDeadline.absoluteAfter(tuning.callBudget()));
-            this.executionRoute = openedProvider.resolveScopeRoute(selectedRoot, EXECUTION_SCOPE,
+            this.sourceRoute = selectedRoot.on(openedIssuer).resolve(SOURCE_SCOPE,
+                    MetaCallDeadline.absoluteAfter(tuning.callBudget()));
+            this.executionRoute = selectedRoot.on(openedProvider).resolve(EXECUTION_SCOPE,
                     MetaCallDeadline.absoluteAfter(tuning.callBudget()));
             openedCatalog = selected.catalogConfigProvider().map(this::openProvider).orElse(null);
             this.catalogConfigClient = openedCatalog;
@@ -183,16 +184,16 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
             selected.requireLocalLeafSha256(role.leafSha256());
             var deadline = MetaCallDeadline.absoluteAfter(tuning.callBudget());
             var workflow = MetaCallDeadline.start(deadline, tuning.callBudget());
-            if (!sourceRoute.equals(selected.resolveScopeRoute(rootRoute, SOURCE_SCOPE, deadline))) {
+            if (!sourceRoute.wire().equals(rootRoute.on(selected).resolve(SOURCE_SCOPE, deadline).wire())) {
                 throw new IllegalStateException("Dedicated provider resolved a different source route");
             }
             String certificate;
             if (role.semanticDefinition()) {
-                var api = selected.semanticDefinitionAuthority(sourceRoute);
+                var api = sourceRoute.on(selected).semanticDefinitionAuthority();
                 var proof = api.currentProviderActor(deadline, workflow);
                 certificate = api.requireProviderActor(proof, workflow).certificate();
             } else {
-                var api = selected.sourceCatalogAuthority(sourceRoute);
+                var api = sourceRoute.on(selected).sourceCatalogAuthority();
                 var proof = api.currentProviderActor(deadline, workflow);
                 certificate = api.requireProviderActor(proof, workflow).certificate();
             }
@@ -231,7 +232,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                 .setHost(host).setHttpPort(httpPort).build();
         var endpoint = new QueryOwnerEndpoint(registration.getIdentity().getCoordinatorId(),
                 registration.getIdentity().getIncarnation(), registration.getHost(), registration.getHttpPort());
-        session = client.coordinatorMembership(coordinatorRegistryRoute, registration, tuning.lease());
+        session = coordinatorRegistryRoute.coordinatorMembership(registration, tuning.lease());
         CoordinatorMembershipReceipt registeredReceipt = session.register(
                 MetaCallDeadline.absoluteAfter(tuning.callBudget()));
         if (registeredReceipt.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_REGISTERED) {
@@ -272,9 +273,9 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         catalogs = new CoordinatorCatalogSynchronizer(session, catalogBaselineInstaller,
                 tuning.baselineLimits(), tuning.baselineBudget(), tuning.callBudget());
         catalogs.installBaseline();
-        MetaRoute selectedWorkerRoute = client.resolveScopeRoute(rootRoute, WORKER_REGISTRY_SCOPE,
+        SelectedMetaScope selectedWorkerRoute = rootRoute.resolve(WORKER_REGISTRY_SCOPE,
                 MetaCallDeadline.absoluteAfter(tuning.callBudget()));
-        RegistryDiscovery installedDiscovery = client.registryDiscovery(selectedWorkerRoute, WORKER_PAGE_MEMBERS,
+        RegistryDiscovery installedDiscovery = selectedWorkerRoute.registryDiscovery(WORKER_PAGE_MEMBERS,
                 WORKER_PAGE_BYTES, WORKER_MAX_ROSTER, WORKER_MAX_STATIC_BYTES, WORKER_MAX_VIEW_LIFETIME);
         discovery = installedDiscovery;
         workerRegistry.install(installedDiscovery);
@@ -296,13 +297,8 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     }
 
     /** Exact resolved source-authority route on the selected channel. */
-    MetaRoute sourceRoute() {
-        return sourceRoute;
-    }
-
-    /** Exact resolved execution-owner route on the selected channel. */
-    MetaRoute executionRoute() {
-        return executionRoute;
+    ReadRoute sourceRoute() {
+        return sourceRoute.wire();
     }
 
     /** Exact Meta execution-route authority epoch stamped into issued task attempts. */
@@ -311,8 +307,8 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     }
 
     /** Exact selected root route used by the sole Meta channel. */
-    MetaRoute rootRoute() {
-        return rootRoute;
+    ReadRoute rootRoute() {
+        return rootRoute.wire();
     }
 
     /** Current acknowledged own Coordinator process fence; not authorization by itself. */
@@ -336,7 +332,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
             throw new IllegalStateException("Coordinator Meta membership is closed or not initialized");
         }
         var expected = currentProcessFence();
-        var response = selectedClient.coordinatorMembershipClient(coordinatorRegistryRoute, expected.getIdentity())
+        var response = coordinatorRegistryRoute.coordinatorMembershipClient(expected.getIdentity())
                 .readEnrollment(Objects.requireNonNull(deadline, "deadline"));
         if (!response.hasEnrollment() || !expected.equals(response.getEnrollment().getMemberFence())
                 || !expected.equals(currentProcessFence())) {
@@ -348,7 +344,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     /** Re-read the live grant on the execution route before signing a remote read. */
     ExecutionAnchor currentReadOwner(String executionId, Instant deadline, MetaCallDeadline workflow) {
         requireConfirmedReady(workflow);
-        var live = client.readCurrentExecutionAnchor(executionRoute, executionId, deadline,
+        var live = executionRoute.on(client).readCurrentExecutionAnchor(executionId, deadline,
                 java.util.OptionalLong.empty()).orElseThrow(
                         () -> new IllegalStateException("Read execution no longer has a live owner"));
         requireConfirmedReady(workflow);
@@ -363,7 +359,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         if (!registeredLeaseLive()) {
             throw new IllegalStateException("Coordinator Meta execution owner requires a live registered hard lease");
         }
-        return client.executionOwner(executionRoute, session.expectedPrivatePeerFence(), maxAnchors);
+        return executionRoute.on(client).executionOwner(session.expectedPrivatePeerFence(), maxAnchors);
     }
 
     /** Exact execution-owner authority for the single Meta anchor store. */
@@ -385,7 +381,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         if (closed || retired) {
             throw new IllegalStateException("Coordinator Meta runtime is closed");
         }
-        return client.queryJournalAuthority(executionRoute);
+        return executionRoute.on(client).queryJournalAuthority();
     }
 
     /** Coordinator-role query-journal client on the selected channel. */
@@ -398,7 +394,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         if (closed || retired) {
             throw new IllegalStateException("Coordinator Meta runtime is closed");
         }
-        return issuerClient.sourceIssuerAuthority(sourceRoute);
+        return sourceRoute.sourceIssuerAuthority();
     }
 
     /** Dedicated AuthenticationIssuer channel used to reopen retained query-journal acceptance. */
@@ -406,7 +402,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         if (closed || retired) {
             throw new IllegalStateException("Coordinator Meta runtime is closed");
         }
-        return issuerClient.queryJournalAuthority(executionRoute);
+        return executionRoute.on(issuerClient).queryJournalAuthority();
     }
 
     /** Dedicated QueryJournalProvider channel for original event START/ACK/VERIFY. */
@@ -414,7 +410,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         if (closed || retired) {
             throw new IllegalStateException("Coordinator Meta runtime is closed");
         }
-        return providerClient.queryJournalAuthority(executionRoute);
+        return executionRoute.queryJournalAuthority();
     }
 
     /** Authoritative FILE/Stage namespace and immutable storage-profile registry on the source channel. */
@@ -422,28 +418,28 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         if (closed || retired) {
             throw new IllegalStateException("Coordinator Meta runtime is closed");
         }
-        return client.fileRegistryAuthority(sourceRoute);
+        return sourceRoute.on(client).fileRegistryAuthority();
     }
 
     synchronized SemanticDefinitionAuthorityClient semanticDefinitionAuthority() {
         requireLive();
-        return client.semanticDefinitionAuthority(sourceRoute);
+        return sourceRoute.on(client).semanticDefinitionAuthority();
     }
 
     synchronized Optional<SemanticDefinitionAuthorityClient> semanticDefinitionProvider() {
         requireLive();
         return Optional.ofNullable(semanticDefinitionClient)
-                .map(writer -> writer.semanticDefinitionAuthority(sourceRoute));
+                .map(writer -> sourceRoute.on(writer).semanticDefinitionAuthority());
     }
 
     synchronized org.pangrova.metastore.client.SemanticViewAuthorityClient semanticViewAuthority() {
         requireLive();
-        return client.semanticViewAuthority(sourceRoute);
+        return sourceRoute.on(client).semanticViewAuthority();
     }
 
     /** Original selected source publication/task client on the same authenticated channel. */
     synchronized SourcePublicationAuthorityClient sourcePublicationAuthority() {
-        return selectedClient().sourcePublicationAuthority(sourceRoute);
+        return sourceRoute.on(selectedClient()).sourcePublicationAuthority();
     }
 
     /** Managed Iceberg current-pointer CAS authority on the same authenticated channel. */
@@ -452,7 +448,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         if (closed || retired) {
             throw new IllegalStateException("Coordinator Meta runtime is closed");
         }
-        return client.managedIcebergCatalogAuthority(sourceRoute);
+        return sourceRoute.on(client).managedIcebergCatalogAuthority();
     }
 
     org.pangrova.server.coordinator.bootstrap.catalog.CatalogConfigPublication catalogWriter() {
@@ -470,12 +466,12 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         if (!hasCatalogConfigProvider()) {
             throw new IllegalStateException("Dedicated Meta CatalogConfigProvider is unavailable");
         }
-        return catalogConfigClient.sourceCatalogAuthority(sourceRoute);
+        return sourceRoute.on(catalogConfigClient).sourceCatalogAuthority();
     }
 
     /** Selected source catalog/ACL read client on the same authenticated channel. */
     synchronized SourceCatalogAuthorityClient sourceCatalogAuthority() {
-        return selectedClient().sourceCatalogAuthority(sourceRoute);
+        return sourceRoute.on(selectedClient()).sourceCatalogAuthority();
     }
 
     /** Exact Meta client for role-specific external credentials on this selected route. */

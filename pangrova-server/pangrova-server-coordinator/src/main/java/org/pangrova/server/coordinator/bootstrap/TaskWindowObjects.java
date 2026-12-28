@@ -6,7 +6,6 @@ import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
 
@@ -30,8 +29,8 @@ record TaskWindowObjects(ObjectLocation location, ObjectStoreAccessorProvider pr
         }
     }
 
-    ObjectRef put(TaskWindowCustody custody, String tenant, String query, Purpose purpose, byte[] bytes,
-            MetaCallDeadline budget, Runnable requireLive) throws IOException {
+    ReservedObjectTransfer.Verified put(TaskWindowCustody custody, String tenant, String query, Purpose purpose,
+            byte[] bytes, MetaCallDeadline budget, Runnable requireLive) throws IOException {
         if (location == null || provider == null || provider.storageType() != location.profile().type()
                 || bytes.length == 0 || bytes.length > purpose.limit) {
             throw new IOException("Invalid task window original or storage route");
@@ -59,6 +58,6 @@ record TaskWindowObjects(ObjectLocation location, ObjectStoreAccessorProvider pr
         } finally {
             timer.shutdownNow();
         }
-        return new ObjectRef(revision, digest);
+        return new ReservedObjectTransfer.Verified(revision, digest);
     }
 }

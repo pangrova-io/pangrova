@@ -2,7 +2,6 @@ package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Owner;
 import org.pangrova.protocol.meta.v1.QueryJournalAcceptedEvent;
 import org.pangrova.protocol.meta.v1.QueryJournalTerminalEvent;
@@ -31,9 +30,10 @@ public final class QueryJournalAcceptedRecordCodec {
     public record HistoricalOwner(String queryId, String coordinatorId, String coordinatorIncarnation,
             long originalFence, String originalCertificateSha256, long originalEnrollmentRevision) {}
 
-    public record AcceptedEvent(UUID eventId, long timestampMillis, ObjectRef reference, String acceptanceSha256) {}
+    public record AcceptedEvent(UUID eventId, long timestampMillis, TransferObject reference,
+            String acceptanceSha256) {}
 
-    public record TerminalEvent(int state, UUID eventId, long timestampMillis, ObjectRef reference) {}
+    public record TerminalEvent(int state, UUID eventId, long timestampMillis, TransferObject reference) {}
 
     public record AcceptedRecord(HistoricalOwner owner, Owner subject, String originalKeySha256,
             String originalScopedRequestSha256, String sqlAdmissionSha256, Optional<String> assignmentStatementSha256,
@@ -89,7 +89,7 @@ public final class QueryJournalAcceptedRecordCodec {
                 || !eventMatches(accepted.getEventId(), original.eventId())
                 || !SourceAuthorityChecks.digestMatches(original.acceptanceSha256(),
                         accepted.getOriginalEventAcceptanceSha256())
-                || !original.reference().equals(ImmutableRootRefCodec.decodeObject(
+                || !original.reference().equals(TransferObject.decode(
                         accepted.getCanonicalImmutableRef().toByteArray(), max))
                 || terminal.isPresent() != record.terminal().isPresent()) throw invalid();
         if (terminal.isPresent()) {
@@ -98,7 +98,7 @@ public final class QueryJournalAcceptedRecordCodec {
             if (event.getStateValue() != old.state() || !event.hasTimestampMs()
                     || event.getTimestampMs() != old.timestampMillis()
                     || !eventMatches(event.getEventId(), old.eventId())
-                    || !old.reference().equals(ImmutableRootRefCodec.decodeObject(
+                    || !old.reference().equals(TransferObject.decode(
                             event.getCanonicalImmutableRef().toByteArray(), max))) {
                 throw invalid();
             }
@@ -110,8 +110,8 @@ public final class QueryJournalAcceptedRecordCodec {
                 .putLong(id.getLeastSignificantBits()).array()));
     }
 
-    private static ObjectRef reference(DataInputStream in, long max) throws IOException {
-        var reference = ImmutableRootRefCodec.readObject(in);
+    private static TransferObject reference(DataInputStream in, long max) throws IOException {
+        var reference = TransferObject.read(in);
         if (reference.revision().sizeBytes() > max) throw invalid();
         SourceCatalogIntentCodec.digestBytes(reference.revision().scopeSha256());
         SourceCatalogIntentCodec.digestBytes(reference.contentSha256());

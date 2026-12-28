@@ -6,8 +6,6 @@ import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.CatalogAction;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DraftIntent;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
@@ -270,13 +268,13 @@ public final class SourceCatalogAuthorityClient {
     /** Exact selected current original slot. Custody-only proof never gives permission for new SDK I/O. */
     public static final class VerifiedTransfer implements TransferRead {
         private final CatalogConfigTransferObservation observation;
-        private final ObjectTarget target;
-        private final Optional<ObjectRef> acknowledged;
+        private final TransferTarget target;
+        private final Optional<TransferObject> acknowledged;
         private final Optional<SourceCatalogIntentCodec.ProviderActor> originalStarter;
         private final MetaCallDeadline workflow;
 
-        private VerifiedTransfer(CatalogConfigTransferObservation observation, ObjectTarget target,
-                Optional<ObjectRef> acknowledged, Optional<SourceCatalogIntentCodec.ProviderActor> originalStarter,
+        private VerifiedTransfer(CatalogConfigTransferObservation observation, TransferTarget target,
+                Optional<TransferObject> acknowledged, Optional<SourceCatalogIntentCodec.ProviderActor> originalStarter,
                 MetaCallDeadline workflow) {
             this.observation = MetaWireCodec.snapshot(observation, CatalogConfigTransferObservation.parser());
             this.target = target;
@@ -286,8 +284,8 @@ public final class SourceCatalogAuthorityClient {
         }
 
         public CatalogConfigTransferObservation observation() { return observation.toBuilder().build(); }
-        public ObjectTarget target() { return target; }
-        public Optional<ObjectRef> acknowledged() { return acknowledged; }
+        public TransferTarget target() { return target; }
+        public Optional<TransferObject> acknowledged() { return acknowledged; }
         public Optional<SourceCatalogIntentCodec.ProviderActor> originalStarter() { return originalStarter; }
 
         /** New physical verification requires an explicit live original foreground read. */
@@ -541,12 +539,12 @@ public final class SourceCatalogAuthorityClient {
         }
         if (phase == 4) requireDigest(value.getVerifiedDescriptorSha256());
         try {
-            ObjectTarget target = ImmutableRootRefCodec.decodeTarget(value.getCanonicalImmutableTarget().toByteArray(),
+            TransferTarget target = TransferTarget.decode(value.getCanonicalImmutableTarget().toByteArray(),
                     MAX_CONFIG_BYTES);
             if (!target.equals(original.draft().target())) throw invalid("Changed original catalog target");
-            var acknowledged = Optional.<ObjectRef>empty();
+            var acknowledged = Optional.<TransferObject>empty();
             if (phase >= 3) {
-                ObjectRef ref = ImmutableRootRefCodec.decodeObject(value.getCanonicalAcknowledgedRef().toByteArray(),
+                TransferObject ref = TransferObject.decode(value.getCanonicalAcknowledgedRef().toByteArray(),
                         MAX_CONFIG_BYTES);
                 target.requireMatches(ref, MAX_CONFIG_BYTES);
                 acknowledged = Optional.of(ref);

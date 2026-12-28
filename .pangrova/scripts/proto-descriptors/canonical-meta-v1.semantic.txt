@@ -1820,6 +1820,33 @@ file {
     field { name: "domain_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "domainId" }
   }
   message_type {
+    name: "ExecutionAcquireMaintenance"
+    field { name: "lease_millis" number: 1 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "leaseMillis" proto3_optional: true }
+    oneof_decl { name: "_lease_millis" }
+  }
+  message_type {
+    name: "ExecutionRenewMaintenance"
+    field { name: "epoch" number: 1 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "epoch" proto3_optional: true }
+    field { name: "lease_millis" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 1 json_name: "leaseMillis" proto3_optional: true }
+    oneof_decl { name: "_epoch" }
+    oneof_decl { name: "_lease_millis" }
+  }
+  message_type {
+    name: "ExecutionReleaseMaintenance"
+    field { name: "epoch" number: 1 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "epoch" proto3_optional: true }
+    oneof_decl { name: "_epoch" }
+  }
+  message_type {
+    name: "MaintenanceTerm"
+    field { name: "holder" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessFence" json_name: "holder" }
+    field { name: "epoch" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "epoch" proto3_optional: true }
+    field { name: "expires_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "expiresAt" }
+    field { name: "released" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 1 json_name: "released" proto3_optional: true }
+    field { name: "acquired_at" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "acquiredAt" }
+    oneof_decl { name: "_epoch" }
+    oneof_decl { name: "_released" }
+  }
+  message_type {
     name: "ExecutionOwnerMutationRequest"
     field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
     field { name: "operation_id" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
@@ -1836,6 +1863,9 @@ file {
     field { name: "retire_owner" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionRetireOwner" oneof_index: 0 json_name: "retireOwner" }
     field { name: "reserve_coordinator_work" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionCoordinatorWorkAction" oneof_index: 0 json_name: "reserveCoordinatorWork" }
     field { name: "exit_coordinator_work" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionCoordinatorWorkAction" oneof_index: 0 json_name: "exitCoordinatorWork" }
+    field { name: "acquire_maintenance" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionAcquireMaintenance" oneof_index: 0 json_name: "acquireMaintenance" }
+    field { name: "renew_maintenance" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionRenewMaintenance" oneof_index: 0 json_name: "renewMaintenance" }
+    field { name: "release_maintenance" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionReleaseMaintenance" oneof_index: 0 json_name: "releaseMaintenance" }
     oneof_decl { name: "action" }
   }
   message_type {
@@ -1850,6 +1880,7 @@ file {
     field { name: "owned_lease_capacity" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionOwnedLeaseCapacity" oneof_index: 0 json_name: "ownedLeaseCapacity" }
     field { name: "yielded_owned" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionYieldedOwned" oneof_index: 0 json_name: "yieldedOwned" }
     field { name: "claimed_expired" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionClaimedExpired" oneof_index: 0 json_name: "claimedExpired" }
+    field { name: "maintenance" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaintenanceTerm" oneof_index: 0 json_name: "maintenance" }
     oneof_decl { name: "outcome" }
     oneof_decl { name: "_applied_revision" }
   }
@@ -1952,10 +1983,31 @@ file {
     field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentAnchorUnavailable" oneof_index: 0 json_name: "unavailable" }
     oneof_decl { name: "result" }
   }
+  message_type {
+    name: "ReadMaintenanceTermRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "absolute_deadline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+  }
+  message_type {
+    name: "MaintenanceTermObservation"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "term" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaintenanceTerm" oneof_index: 0 json_name: "term" }
+    field { name: "missing" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentAnchorAbsent" oneof_index: 0 json_name: "missing" }
+    oneof_decl { name: "value" }
+  }
+  message_type {
+    name: "ReadMaintenanceTermResponse"
+    field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaintenanceTermObservation" oneof_index: 0 json_name: "observation" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentAnchorUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
   service {
     name: "ExecutionOwnerService"
     method { name: "ReadWorkerExecutionAuthority" input_type: ".pangrova.protocol.meta.v1.ReadWorkerExecutionAuthorityRequest" output_type: ".pangrova.protocol.meta.v1.ReadWorkerExecutionAuthorityResponse" }
     method { name: "ReadCurrentExecutionAnchor" input_type: ".pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorRequest" output_type: ".pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorResponse" }
+    method { name: "ReadMaintenanceTerm" input_type: ".pangrova.protocol.meta.v1.ReadMaintenanceTermRequest" output_type: ".pangrova.protocol.meta.v1.ReadMaintenanceTermResponse" }
     method { name: "ReadExecutionOwnership" input_type: ".pangrova.protocol.meta.v1.ReadExecutionOwnershipRequest" output_type: ".pangrova.protocol.meta.v1.ReadExecutionOwnershipResponse" }
     method { name: "MutateExecutionOwner" input_type: ".pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest" output_type: ".pangrova.protocol.meta.v1.ExecutionOwnerMutationResponse" }
     method { name: "ResolveExecutionOwner" input_type: ".pangrova.protocol.meta.v1.ResolveExecutionOwnerRequest" output_type: ".pangrova.protocol.meta.v1.ResolveExecutionOwnerResponse" }

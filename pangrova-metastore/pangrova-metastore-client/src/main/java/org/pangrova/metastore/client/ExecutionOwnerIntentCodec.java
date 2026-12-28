@@ -23,6 +23,11 @@ final class ExecutionOwnerIntentCodec {
     private static final int MAX_TENANT_BYTES = 128;
     private static final int UUID_TEXT_LENGTH = 36;
 
+    // Canonical intent discriminators, independent of protobuf field numbers.
+    private static final int MAINTENANCE_ACQUIRE = 11;
+    private static final int MAINTENANCE_RENEW = 12;
+    private static final int MAINTENANCE_RELEASE = 13;
+
     private ExecutionOwnerIntentCodec() {}
 
     static ByteString digest(ExecutionOwnerMutationRequest request) {
@@ -30,7 +35,8 @@ final class ExecutionOwnerIntentCodec {
         require(request.hasOwner() && request.hasAbsoluteDeadline(), "Missing exact execution owner intent");
         var time = MetaWireCodec.decodeInstant(request.getAbsoluteDeadline());
         requireMicros(time);
-        boolean bulk = request.hasRenewOwned() || request.hasYieldOwned() || request.hasClaimExpired();
+        boolean bulk = request.hasRenewOwned() || request.hasYieldOwned() || request.hasClaimExpired()
+                || maintenance(request);
         if (bulk) require(request.getExecutionId().isEmpty(), "Bulk operation has no individual execution identity");
         else AnchorIdentity.requireOrdinaryExecution(request.getExecutionId());
         var buffer = new ByteArrayOutputStream();
@@ -42,6 +48,7 @@ final class ExecutionOwnerIntentCodec {
             out.writeLong(time.getEpochSecond());
             out.writeInt(time.getNano());
             switch (request.getActionCase()) {
+                case ACQUIRE_MAINTENANCE, RENEW_MAINTENANCE, RELEASE_MAINTENANCE -> maintenance(out, request);
                 case ACQUIRE_FRESH -> {
                     var acquire = request.getAcquireFresh();
                     require(acquire.hasLeaseMillis() && acquire.getLeaseMillis() > 0, "Invalid execution lease");
@@ -88,6 +95,28 @@ final class ExecutionOwnerIntentCodec {
             return WorkerRegistryIntentCodec.sha256(ByteString.copyFrom(buffer.toByteArray()));
         } catch (IOException impossible) {
             throw new AssertionError(impossible);
+        }
+    }
+
+    static boolean maintenance(ExecutionOwnerMutationRequest request) {
+        return request.hasAcquireMaintenance() || request.hasRenewMaintenance() || request.hasReleaseMaintenance();
+    }
+
+    private static void maintenance(DataOutputStream out, ExecutionOwnerMutationRequest request) throws IOException {
+        boolean acquire = request.hasAcquireMaintenance();
+        boolean release = request.hasReleaseMaintenance();
+        out.writeByte(acquire ? MAINTENANCE_ACQUIRE : release ? MAINTENANCE_RELEASE : MAINTENANCE_RENEW);
+        if (!acquire) {
+            long epoch = release ? request.getReleaseMaintenance().getEpoch()
+                    : request.getRenewMaintenance().getEpoch();
+            require(epoch > 0, "Missing maintenance predecessor");
+            out.writeLong(epoch);
+        }
+        if (!release) {
+            long millis = acquire ? request.getAcquireMaintenance().getLeaseMillis()
+                    : request.getRenewMaintenance().getLeaseMillis();
+            require(millis > 0, "Invalid maintenance lease");
+            out.writeLong(millis);
         }
     }
 

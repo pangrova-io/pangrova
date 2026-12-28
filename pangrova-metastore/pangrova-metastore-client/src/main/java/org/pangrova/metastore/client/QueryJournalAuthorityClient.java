@@ -6,8 +6,6 @@ import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import org.pangrova.common.api.annotation.Internal;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.EncodedJournalIntent;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.ProviderActor;
@@ -263,13 +261,13 @@ public final class QueryJournalAuthorityClient {
         private final Channel channel;
         private final ReadRoute route;
         private final QueryJournalTransferObservation observation;
-        private final ObjectTarget target;
-        private final ObjectRef original;
+        private final TransferTarget target;
+        private final TransferObject original;
         private final MetaCallDeadline workflow;
         private final ReadObservationChecks.ProofExpiry expiry;
 
         private VerifiedTransfer(Channel channel, ReadRoute route, QueryJournalTransferObservation observation,
-                ObjectTarget target, ObjectRef original, MetaCallDeadline workflow,
+                TransferTarget target, TransferObject original, MetaCallDeadline workflow,
                 ReadObservationChecks.ProofExpiry expiry) {
             this.channel = channel;
             this.route = route;
@@ -281,8 +279,8 @@ public final class QueryJournalAuthorityClient {
         }
 
         public QueryJournalTransferObservation observation() { return observation.toBuilder().build(); }
-        public ObjectTarget exactTarget() { return target; }
-        public Optional<ObjectRef> acknowledged() { return Optional.ofNullable(original); }
+        public TransferTarget exactTarget() { return target; }
+        public Optional<TransferObject> acknowledged() { return Optional.ofNullable(original); }
 
         public void requireLive(MetaCallDeadline originalWorkflow) {
             if (workflow != originalWorkflow || !expiry.live(Instant.now(), System.nanoTime())) throw invalid();
@@ -377,7 +375,7 @@ public final class QueryJournalAuthorityClient {
         var policy = value.getProviderPolicy();
         requireProviderPolicy(policy);
         SourceAuthorityChecks.digest(value.getOriginalEventAcceptanceSha256());
-        var target = ImmutableRootRefCodec.decodeTarget(value.getCanonicalImmutableTarget().toByteArray(),
+        var target = TransferTarget.decode(value.getCanonicalImmutableTarget().toByteArray(),
                 policy.getMaximumEventBytes());
         QueryJournalIntentCodec.requireSelectedReserve(selector, terminal, target,
                 value.getCanonicalOriginalReserveBody());
@@ -399,11 +397,11 @@ public final class QueryJournalAuthorityClient {
                 throw invalid();
             }
         }
-        ObjectRef original = phase >= 3 ? ImmutableRootRefCodec.decodeObject(
+        TransferObject original = phase >= 3 ? TransferObject.decode(
                 value.getCanonicalAcknowledgedRef().toByteArray(), policy.getMaximumEventBytes()) : null;
-        if (original != null && (!original.revision().equals(
-                target.target().acknowledged(original.revision().versionId()))
-                || !original.contentSha256().equals(target.contentSha256()))) {
+        try {
+            if (original != null) target.requireMatches(original, policy.getMaximumEventBytes());
+        } catch (IllegalArgumentException changed) {
             throw invalid();
         }
         var cap = ReadObservationChecks.ProofExpiry.from(started, observed, expiry, Instant.now(),
@@ -446,7 +444,8 @@ public final class QueryJournalAuthorityClient {
     }
 
     /** Only private proof from real role4 and independently selected dedicated role8. */
-    public AcceptanceRead readAcceptance(MetaRoute sourceRoute, SourceIssuerIntentCodec.Owner subject,
+    public AcceptanceRead readAcceptance(SourceIssuerAuthorityClient sourceIssuer,
+            SourceIssuerIntentCodec.Owner subject,
             String originalKeySha256, String originalScopedRequestSha256,
             SourceAuthorityActorClient.VerifiedCurrentActor issuer,
             QueryJournalAuthorityClient dedicatedProvider,
@@ -455,29 +454,31 @@ public final class QueryJournalAuthorityClient {
         var selector = ReadQueryJournalAcceptanceRequest.newBuilder()
                 .setOriginalIdempotencyKeySha256(digest(originalKeySha256))
                 .setOriginalScopedRequestSha256(digest(originalScopedRequestSha256));
-        return selectAcceptance(sourceRoute, subject, selector, issuer, dedicatedProvider, intendedProvider,
+        return selectAcceptance(sourceIssuer, subject, selector, issuer, dedicatedProvider, intendedProvider,
                 deadline, workflow);
     }
 
     /** Resolves one retained event pair by its exact ordinary query ID under the current tenant and principal. */
-    public AcceptanceRead readQueryHistory(MetaRoute sourceRoute, SourceIssuerIntentCodec.Owner subject,
+    public AcceptanceRead readQueryHistory(SourceIssuerAuthorityClient sourceIssuer,
+            SourceIssuerIntentCodec.Owner subject,
             String queryId, SourceAuthorityActorClient.VerifiedCurrentActor issuer,
             QueryJournalAuthorityClient dedicatedProvider,
             SourceAuthorityActorClient.VerifiedCurrentActor intendedProvider,
             Instant deadline, MetaCallDeadline workflow) throws IOException {
         AnchorIdentity.requireOrdinaryExecution(queryId);
         var selector = ReadQueryJournalAcceptanceRequest.newBuilder().setQueryId(queryId);
-        return selectAcceptance(sourceRoute, subject, selector, issuer, dedicatedProvider, intendedProvider,
+        return selectAcceptance(sourceIssuer, subject, selector, issuer, dedicatedProvider, intendedProvider,
                 deadline, workflow);
     }
 
-    private AcceptanceRead selectAcceptance(MetaRoute sourceRoute, SourceIssuerIntentCodec.Owner subject,
+    private AcceptanceRead selectAcceptance(SourceIssuerAuthorityClient sourceIssuer,
+            SourceIssuerIntentCodec.Owner subject,
             ReadQueryJournalAcceptanceRequest.Builder selector,
             SourceAuthorityActorClient.VerifiedCurrentActor issuer,
             QueryJournalAuthorityClient dedicatedProvider,
             SourceAuthorityActorClient.VerifiedCurrentActor intendedProvider,
             Instant deadline, MetaCallDeadline workflow) throws IOException {
-        var source = MetaWireCodec.encodeRoute(sourceRoute);
+        var source = sourceIssuer.sourceRoute(channel);
         requireSameGroup(source);
         issuer.require(channel, source, ISSUER, workflow);
         if (!route.equals(dedicatedProvider.route)) throw invalid();

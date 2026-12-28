@@ -10,9 +10,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.MetaClient;
 import org.pangrova.metastore.client.MetaClientConfig;
+import org.pangrova.metastore.client.SelectedMetaScope;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CurrentSourceActorObservation;
@@ -69,8 +69,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 final class MetaSqlSessionStoreTest {
     private static final byte[] CLUSTER = new byte[]{1, 2};
     private static final byte[] GROUP = new byte[]{3, 4};
-    private static final MetaRoute ROUTE = new MetaRoute(CLUSTER, GROUP,
-            ByteString.copyFromUtf8("system/security-source-publication/v1").toByteArray(), 1, 1, 1);
+    private static final ReadRoute ROUTE = ReadRoute.newBuilder()
+            .setClusterIncarnation(ByteString.copyFrom(CLUSTER)).setGroupId(ByteString.copyFrom(GROUP))
+            .setScopeId(ByteString.copyFromUtf8("system/security-source-publication/v1"))
+            .setOwnerEpoch(1).setDirectoryRevision(1).setAuthorityEpoch(1).build();
     private static final SqlSessionState.Owner OWNER = new SqlSessionState.Owner("tenant-a", "alice");
 
     @TempDir Path temporary;
@@ -84,7 +86,7 @@ final class MetaSqlSessionStoreTest {
                             Instant.now().minusSeconds(1), Instant.now().plusSeconds(60)),
                     "33".repeat(32), 1L);
             var store = new MetaSqlSessionStore(
-                    fixture.client.sourceIssuerAuthority(ROUTE),
+                    SelectedMetaScope.bind(fixture.client, ROUTE).sourceIssuerAuthority(),
                     id -> opId.equals(id) ? Optional.of(ddlOwner) : Optional.empty());
 
             // 1. Open + exact idempotent replay returns original server-issued session ID
@@ -117,7 +119,7 @@ final class MetaSqlSessionStoreTest {
 
             // 4b. Exact assignment replay does not depend on a live execution owner
             var replayWithoutOwner = new MetaSqlSessionStore(
-                    fixture.client.sourceIssuerAuthority(ROUTE), id -> Optional.empty());
+                    SelectedMetaScope.bind(fixture.client, ROUTE).sourceIssuerAuthority(), id -> Optional.empty());
             SqlSessionState replayedSet = replayWithoutOwner.set(OWNER, new SqlSessionState.Mutation(
                     opId, opened.selection(), "schema", "analytics"));
             assertEquals(rev1, replayedSet);
@@ -167,7 +169,8 @@ final class MetaSqlSessionStoreTest {
                     new ExecutionAnchor(queryId, "coord-1", "inc-1", 7L,
                             Instant.now().minusSeconds(1), Instant.now().plusSeconds(60)),
                     "33".repeat(32), 1L);
-            var store = new MetaSqlSessionStore(fixture.client.sourceIssuerAuthority(ROUTE),
+            var store = new MetaSqlSessionStore(
+                    SelectedMetaScope.bind(fixture.client, ROUTE).sourceIssuerAuthority(),
                     id -> Optional.empty(), (session, mutation) -> ddlOwner);
             var opened = store.openOrReplay(OWNER,
                     new SqlSessionState.Open(Sha256Digests.sha256Hex("open-key-authorized"),
@@ -192,7 +195,8 @@ final class MetaSqlSessionStoreTest {
                     new SqlSessionState.Mutation(queryId,
                             new SqlSessionState.Selection(opened.selection().sessionId(), 2),
                             "schema", "other")));
-            var noAdmission = new MetaSqlSessionStore(fixture.client.sourceIssuerAuthority(ROUTE),
+            var noAdmission = new MetaSqlSessionStore(
+                    SelectedMetaScope.bind(fixture.client, ROUTE).sourceIssuerAuthority(),
                     id -> Optional.empty());
             SqlSessionException unavailable = assertThrows(SqlSessionException.class,
                     () -> noAdmission.set(session, new SqlSessionState.Mutation(queryId,

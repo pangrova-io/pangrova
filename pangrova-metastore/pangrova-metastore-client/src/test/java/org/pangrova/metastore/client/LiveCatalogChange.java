@@ -4,8 +4,6 @@ import com.google.protobuf.ByteString;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.CatalogCellVerifier.VerifiedCurrentCatalog;
 import org.pangrova.metastore.client.SourceCatalogAuthorityClient.Committed;
@@ -170,7 +168,7 @@ record LiveCatalogChange(CoordinatorMembershipReceipt member, WorkerWatchPositio
         String hash = Sha256Digests.sha256Hex(content);
         var key = policy.getKeyPrefix() + "/" + hash(old.name()) + "/" + hash(old.incarnation())
                 + "/" + update.revision() + "/" + hash + ".json";
-        var target = new ObjectTarget(new ExactObjectRevision.Target(StorageType.S3, hex(policy.getScopeSha256()),
+        var target = new TransferTarget(new ExactObjectRevision.Target(StorageType.S3, hex(policy.getScopeSha256()),
                 key, content.length), hash);
         return new DraftIntent(QUERY, USER.tenant(), USER.principal(), owner, Optional.of(hex(old.commitment())),
                 new CatalogDraft(update, target, hash));
@@ -193,8 +191,8 @@ record LiveCatalogChange(CoordinatorMembershipReceipt member, WorkerWatchPositio
     }
 
     interface Storage {
-        ObjectRef put(ObjectTarget target) throws IOException;
-        void verify(ObjectRef original) throws IOException;
+        TransferObject put(TransferTarget target) throws IOException;
+        void verify(TransferObject original) throws IOException;
     }
 
     record Writer(SourceCatalogAuthorityClient coordinator, SourceCatalogAuthorityClient provider,
@@ -203,16 +201,16 @@ record LiveCatalogChange(CoordinatorMembershipReceipt member, WorkerWatchPositio
         SourceAuthorityMutationReceipt save(Path directory) throws IOException {
             return save(new Storage() {
                 @Override
-                public ObjectRef put(ObjectTarget target) throws IOException {
+                public TransferObject put(TransferTarget target) throws IOException {
                     var version = UUID.randomUUID().toString();
                     Path physical = directory.resolve(target.target().objectKey()).resolve(version);
                     Files.createDirectories(physical.getParent());
                     Files.write(physical, configuration(), StandardOpenOption.CREATE_NEW, StandardOpenOption.SYNC);
-                    return new ObjectRef(target.target().acknowledged(version), target.contentSha256());
+                    return new TransferObject(target.target().acknowledged(version), target.contentSha256());
                 }
 
                 @Override
-                public void verify(ObjectRef original) throws IOException {
+                public void verify(TransferObject original) throws IOException {
                     var revision = original.revision();
                     var physical = directory.resolve(revision.objectKey()).resolve(revision.versionId());
                     assertArrayEquals(configuration(), Files.readAllBytes(physical));

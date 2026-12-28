@@ -3,8 +3,8 @@ package org.pangrova.server.coordinator.bootstrap.catalog;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
+import org.pangrova.metastore.client.TransferObject;
+import org.pangrova.metastore.client.TransferTarget;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.SourceCatalogAuthorityClient;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec;
@@ -39,7 +39,7 @@ final class CatalogTransferReservation implements ReservedObjectTransfer.Origina
         this.authorization = authorization;
         this.workflow = workflow;
         this.intent = intent;
-        if (!authorization.draft().draft().target().equals(new ObjectTarget(intent.target(), intent.sha256()))) {
+        if (!authorization.draft().draft().target().equals(new TransferTarget(intent.target(), intent.sha256()))) {
             throw new IllegalArgumentException("Catalog approval differs from the exact immutable target");
         }
         var actor = provider.currentProviderActor(authorization.deadline(), workflow);
@@ -67,7 +67,8 @@ final class CatalogTransferReservation implements ReservedObjectTransfer.Origina
         if (proof == null || acknowledged != null) throw new IOException("Missing unique original catalog START");
         // The original provider owns the exact PUT result even if the foreground deadline elapsed during I/O.
         var custody = MetaCallDeadline.absoluteAfter(ACK_TIMEOUT);
-        var action = new SourceCatalogIntentCodec.Ack(start.actor(), proof, new ObjectRef(original, intent.sha256()));
+        var action = new SourceCatalogIntentCodec.Ack(start.actor(), proof,
+                new TransferObject(original, intent.sha256()));
         acknowledgement = commit(action, custody, MetaCallDeadline.start(custody, ACK_TIMEOUT));
         acknowledged = original;
     }
@@ -86,7 +87,8 @@ final class CatalogTransferReservation implements ReservedObjectTransfer.Origina
                 || !selected.observation().getTransferSha256().equals(
                         receipt.getCatalogConfigProgress().getTransferSha256())
                 || selected.originalStarter().filter(start.actor()::equals).isEmpty()
-                || selected.acknowledged().filter(new ObjectRef(acknowledged, intent.sha256())::equals).isEmpty()) {
+                || selected.acknowledged().filter(new TransferObject(acknowledged, intent.sha256())::equals)
+                        .isEmpty()) {
             throw new IOException("Catalog readback requires the original provider and exact committed ACK");
         }
         selected.requireLiveVerification(workflow);
@@ -101,7 +103,7 @@ final class CatalogTransferReservation implements ReservedObjectTransfer.Origina
         }
         readbackAuthorized = false;
         var draft = authorization.draft().draft();
-        commit(new SourceCatalogIntentCodec.Verify(start.actor(), proof, new ObjectRef(original, sha256),
+        commit(new SourceCatalogIntentCodec.Verify(start.actor(), proof, new TransferObject(original, sha256),
                 draft.projection(), draft.configurationFingerprint()), authorization.deadline(), workflow);
         return new ReservedObjectTransfer.Verified(original, sha256);
     }

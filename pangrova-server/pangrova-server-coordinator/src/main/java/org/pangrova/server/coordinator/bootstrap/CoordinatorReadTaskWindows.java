@@ -42,7 +42,7 @@ final class CoordinatorReadTaskWindows {
                 execution);
         var roster = objects.put(custody, tenant, execution, TaskWindowObjects.Purpose.ROSTER, seal.toByteArray(),
                 workflow, () -> runtime.requireConfirmedReady(workflow));
-        var window = windows.tableFree(seal, roster.revision(), roster.contentSha256(), expiry);
+        var window = windows.tableFree(seal, roster.revision(), roster.sha256(), expiry);
         var pending = new Pending(runtime, windows, window, seal, tenant, custody);
         synchronized (outstanding) {
             if (outstanding.size() >= CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS
@@ -158,7 +158,7 @@ final class CoordinatorReadTaskWindows {
                         () -> runtime.requireConfirmedReady(workflow));
                 var prepared = report.getState() == TaskState.TASK_STATE_FINISHED
                         ? window.complete(operation(), deadline, seal, report,
-                                output.revision(), output.contentSha256())
+                                output.revision(), output.sha256())
                         : window.cancel(operation(), deadline, seal, report);
                 terminal = prepared.original();
                 receipt = submit(prepared, deadline, workflow);

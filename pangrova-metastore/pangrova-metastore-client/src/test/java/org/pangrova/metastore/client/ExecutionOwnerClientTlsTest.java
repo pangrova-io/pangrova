@@ -25,6 +25,13 @@ import org.pangrova.protocol.meta.v1.CurrentAnchorAbsent;
 import org.pangrova.protocol.meta.v1.CurrentAnchorUnavailable;
 import org.pangrova.protocol.meta.v1.CurrentExecutionAnchor;
 import org.pangrova.protocol.meta.v1.ExecutionAcquireFresh;
+import org.pangrova.protocol.meta.v1.ExecutionAcquireMaintenance;
+import org.pangrova.protocol.meta.v1.ExecutionReleaseMaintenance;
+import org.pangrova.protocol.meta.v1.ExecutionRenewMaintenance;
+import org.pangrova.protocol.meta.v1.MaintenanceTerm;
+import org.pangrova.protocol.meta.v1.MaintenanceTermObservation;
+import org.pangrova.protocol.meta.v1.ReadMaintenanceTermRequest;
+import org.pangrova.protocol.meta.v1.ReadMaintenanceTermResponse;
 import org.pangrova.protocol.meta.v1.ExecutionCoordinatorWork;
 import org.pangrova.protocol.meta.v1.ExecutionCoordinatorWorkAction;
 import org.pangrova.protocol.meta.v1.ExecutionExpectedOwner;
@@ -744,6 +751,84 @@ final class ExecutionOwnerClientTlsTest {
         assertEquals(expected, HexFormat.of().formatHex(ExecutionOwnerIntentCodec.digest(request).toByteArray()));
     }
 
+    @Test
+    void maintenanceMutationsMatchRustGoldenDigestsAndRejectUnknownEpochs() {
+        var request = ExecutionOwnerMutationRequest.newBuilder().setOperationId(ByteString.copyFromUtf8("op"))
+                .setOwner(OWNER).setAbsoluteDeadline(at(Instant.ofEpochSecond(30)));
+        assertDigest("dce7211b79c9a2b30f36066ae467a3cb511579f8c681eb7ce1e2ca8bf819ee48",
+                request.setAcquireMaintenance(ExecutionAcquireMaintenance.newBuilder().setLeaseMillis(5000)).build());
+        assertDigest("e36d88080a8ac294fa6d80c4e2bac4877e260046db25ead7323c9751ef5b595b",
+                request.setRenewMaintenance(ExecutionRenewMaintenance.newBuilder()
+                        .setEpoch(7).setLeaseMillis(5000)).build());
+        assertDigest("bf1002d56f6e01151b2badc5b5bb650d9052f2ba866a43d9843a07a706fd85ef",
+                request.setReleaseMaintenance(ExecutionReleaseMaintenance.newBuilder().setEpoch(7)).build());
+        assertThrows(IllegalArgumentException.class, () -> ExecutionOwnerIntentCodec.digest(
+                request.setReleaseMaintenance(ExecutionReleaseMaintenance.getDefaultInstance()).build()));
+        assertThrows(IllegalArgumentException.class, () -> ExecutionOwnerIntentCodec.digest(
+                request.setRenewMaintenance(ExecutionRenewMaintenance.newBuilder().setEpoch(7)).build()));
+    }
+
+    @Test
+    void unresolvedMaintenanceBlocksOnlyItsOriginalSlot() throws Exception {
+        try (var fixture = new Fixture()) {
+            var client = fixture.client.executionOwner(ROUTE, OWNER, 8);
+            var request = ExecutionOwnerMutationRequest.newBuilder()
+                    .setOperationId(ByteString.copyFromUtf8("maintenance-first"))
+                    .setAcquireMaintenance(ExecutionAcquireMaintenance.newBuilder().setLeaseMillis(5000));
+            var term = client.begin(request.build(), deadline());
+            fixture.service.lose = true;
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class, term::submit)
+                    .getStatus().getCode());
+            var next = client.begin(request.setOperationId(ByteString.copyFromUtf8("next-term")).build(), deadline());
+            assertThrows(IllegalStateException.class, next::submit);
+            fixture.service.lose = false;
+            var renewal = request.setOperationId(ByteString.copyFromUtf8("owned"))
+                    .setRenewOwned(ExecutionRenewOwned.newBuilder().setLeaseMillis(5000)).build();
+            assertTrue(client.begin(renewal, deadline()).submit().hasReceipt());
+            assertTrue(term.unresolved());
+            assertEquals(2, fixture.service.mutations);
+        }
+    }
+
+    @Test
+    void maintenanceRequiresTheOriginalTermAndExactReceiptAcrossReplyLoss() throws Exception {
+        try (var fixture = new Fixture()) {
+            var client = fixture.client.executionOwner(ROUTE, OWNER, 8);
+            var builder = ExecutionOwnerMutationRequest.newBuilder()
+                    .setOperationId(ByteString.copyFromUtf8("acquire-term"))
+                    .setAcquireMaintenance(ExecutionAcquireMaintenance.newBuilder().setLeaseMillis(5000));
+            assertThrows(IllegalArgumentException.class,
+                    () -> client.begin(builder.clone().setExecutionId("query").build(), deadline()));
+            var op = client.begin(builder.build(), deadline());
+            fixture.service.lose = true;
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class, op::submit)
+                    .getStatus().getCode());
+            assertThrows(IllegalStateException.class, op::submit);
+            assertTrue(op.resolve(deadline()).hasMissing());
+            fixture.service.delayed = true;
+            var original = op.resolve(deadline()).getReceipt().getMaintenance();
+            assertEquals(11, original.getEpoch());
+            assertFalse(original.getReleased());
+            assertEquals(1, fixture.service.mutations);
+            assertEquals(original, client.readMaintenanceTerm(deadline()).getObservation().getTerm());
+            fixture.service.lose = false;
+            var renewal = builder.setOperationId(ByteString.copyFromUtf8("renew-term")).setRenewMaintenance(
+                    ExecutionRenewMaintenance.newBuilder().setEpoch(11).setLeaseMillis(5000)).build();
+            assertEquals(11, client.begin(renewal, deadline()).submit().getReceipt().getMaintenance().getEpoch());
+            var release = builder.setOperationId(ByteString.copyFromUtf8("release-term")).setReleaseMaintenance(
+                    ExecutionReleaseMaintenance.newBuilder().setEpoch(11)).build();
+            assertTrue(client.begin(release, deadline()).submit().getReceipt().getMaintenance().getReleased());
+            assertTrue(client.readMaintenanceTerm(deadline()).getObservation().getTerm().getReleased());
+            fixture.service.wrongTerm = true;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.readMaintenanceTerm(deadline())).getStatus().getCode());
+            var changed = client.begin(renewal.toBuilder().setOperationId(ByteString.copyFromUtf8("changed")).build(),
+                    deadline());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, changed::submit)
+                    .getStatus().getCode());
+        }
+    }
+
     private static ExecutionOwnerMutationRequest action(String id) {
         return ExecutionOwnerMutationRequest.newBuilder().setOperationId(ByteString.copyFromUtf8("op"))
                 .setExecutionId(id).setAcquireFresh(ExecutionAcquireFresh.newBuilder().setLeaseMillis(5000)).build();
@@ -777,6 +862,18 @@ final class ExecutionOwnerClientTlsTest {
         volatile PersistedExecutionOwnership workReceipt;
         volatile PersistedExecutionOwnership workObservation;
         volatile boolean ready;
+
+        volatile boolean wrongTerm;
+        private final Instant acquired = now();
+
+        @Override public void readMaintenanceTerm(ReadMaintenanceTermRequest request,
+                StreamObserver<ReadMaintenanceTermResponse> out) {
+            var term = receipt.getMaintenance().toBuilder();
+            if (wrongTerm) term.setEpoch(15);
+            out.onNext(ReadMaintenanceTermResponse.newBuilder().setObservation(MaintenanceTermObservation.newBuilder()
+                    .setRoute(request.getRoute()).setApplied(log(14)).setObservedAt(at(now())).setTerm(term)).build());
+            out.onCompleted();
+        }
 
         @Override public void readExecutionOwnership(ReadExecutionOwnershipRequest request,
                 StreamObserver<ReadExecutionOwnershipResponse> out) {
@@ -838,7 +935,12 @@ final class ExecutionOwnerClientTlsTest {
             var result = ExecutionOwnerMutationReceipt.newBuilder().setOperationId(request.getOperationId())
                     .setIntentSha256(request.getIntentSha256()).setOriginalDeadline(request.getAbsoluteDeadline())
                     .setAppliedRevision(11).setOwner(OWNER);
-            if (workReceipt != null) {
+            if (ExecutionOwnerIntentCodec.maintenance(request)) {
+                result.setAppliedRevision(request.hasAcquireMaintenance() ? 11 : 13);
+                result.setMaintenance(MaintenanceTerm.newBuilder().setHolder(OWNER).setEpoch(wrongTerm ? 10 : 11)
+                        .setReleased(request.hasReleaseMaintenance()).setAcquiredAt(at(acquired))
+                        .setExpiresAt(at(now().plusSeconds(5))));
+            } else if (workReceipt != null) {
                 result.setAnchor(workReceipt);
             } else if (request.hasRenewOwned() && renewedGrant != null) {
                 result.setRenewedOwned(ExecutionRenewedOwned.newBuilder().addAnchors(renewedGrant));

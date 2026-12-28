@@ -8,7 +8,6 @@ import io.grpc.MethodDescriptor;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.Acceptance;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.EncodedIntent;
@@ -316,8 +315,8 @@ public final class SourcePublicationAuthorityClient {
             byte[] admissionSeal,
             byte[] originalWriteBinding,
             byte[] authorizationReceiptSha256,
-            ObjectRef writeBindingFrame,
-            ObjectRef requestFrame,
+            TransferObject writeBindingFrame,
+            TransferObject requestFrame,
             List<Partition> partitions,
             Instant absoluteDeadline) {
         private static final int MAX_SELECTOR_BYTES = 128;
@@ -431,7 +430,7 @@ public final class SourcePublicationAuthorityClient {
         return builder.build();
     }
 
-    private static OriginalTaskFrameReference frame(ObjectRef value) {
+    private static OriginalTaskFrameReference frame(TransferObject value) {
         var revision = value.revision();
         return OriginalTaskFrameReference.newBuilder()
                 .setProvider(ImmutableRootRefCodec.provider(revision.provider()))
@@ -443,7 +442,7 @@ public final class SourcePublicationAuthorityClient {
                 .build();
     }
 
-    private static void requireFrame(ObjectRef value, byte[] bytes) {
+    private static void requireFrame(TransferObject value, byte[] bytes) {
         if (value == null || value.revision().sizeBytes() != bytes.length
                 || !Sha256Digests.matchesSha256(bytes, value.contentSha256())) {
             throw new IllegalArgumentException("Original task frame reference differs from its exact bytes");

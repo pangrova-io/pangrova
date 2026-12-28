@@ -30,6 +30,7 @@ use meta_storage::{AtomicBatch, Family, ReadView, ScanStart, StateFamily};
 use std::io;
 type SelectedResult<T> = io::Result<Result<T, Reject>>;
 pub(crate) struct ExecutionAuthority {
+    pub membership_expiry: InstantValue,
     pub clock_key: Vec<u8>,
     pub clock_raw: Vec<u8>,
     pub invalidation_mark: Option<CoordinatorInvalidationMark>,
@@ -252,6 +253,7 @@ pub(crate) fn authorize(
         return Ok(Err(Reject::ClockRegression));
     }
     Ok(Ok(ExecutionAuthority {
+        membership_expiry: c.member.expires_at,
         clock_key,
         clock_raw,
         invalidation_mark: c.member.invalidation_mark,
@@ -405,7 +407,8 @@ pub(crate) fn stage(
         cmd.observed_at,
         matches!(
             &intent.action,
-            ExecutionAction::Yield { .. }
+            ExecutionAction::ReleaseMaintenance { .. }
+                | ExecutionAction::Yield { .. }
                 | ExecutionAction::Retire { .. }
                 | ExecutionAction::ExitCoordinatorWork { .. }
                 | ExecutionAction::RenewOwned { .. }
@@ -498,6 +501,31 @@ pub(crate) fn stage(
     batch
         .compare(Family::State, &budget_key, Some(&budget_raw))
         .map_err(err)?;
+    if matches!(
+        intent.action,
+        ExecutionAction::AcquireMaintenance { .. }
+            | ExecutionAction::RenewMaintenance { .. }
+            | ExecutionAction::ReleaseMaintenance { .. }
+    ) {
+        if !matches!(intent.action, ExecutionAction::ReleaseMaintenance { .. })
+            && (!require_current_catalog(view, g, before, &cmd.route, cmd.observed_at, batch)?
+                || !current_invalidation(view, g, before, &authority, batch)?)
+        {
+            return Ok(reject(Reject::PermissionDenied));
+        }
+        return maintenance::stage(
+            view,
+            g,
+            prev,
+            revision,
+            &intent,
+            cmd.observed_at,
+            authority.membership_expiry,
+            budget.max_lease_millis,
+            batch,
+            &advance,
+        );
+    }
     if matches!(intent.action, ExecutionAction::ClaimExpired { .. }) {
         return stage_claim(
             view,
@@ -1724,3 +1752,5 @@ pub fn retirement_ready(
     }
     .execution_drained(id, None)
 }
+
+mod maintenance;

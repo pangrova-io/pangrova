@@ -529,6 +529,19 @@ rollback before dispatch stops the proposal. If a submitted change loses
 authorization before its reply can be sent, its outcome remains unknown.
 Resolve the original operation under current authority before retrying.
 
+The Coordinator opens each authority through a selected SDK scope. The
+scope binds a directory cut to a pinned mTLS channel. Selecting a different
+role preserves the complete cut and checks the cluster and group on the
+new channel. A journal history or acceptance read uses the same issuer
+channel as its source actor proof. It checks the dedicated journal
+provider separately.
+
+An upload target includes the provider, storage scope, exact key, length
+and expected content digest. After the provider acknowledges a write,
+the SDK also records the immutable object version. Catalog configuration,
+source frames and query journal events use the same exact-version checks.
+Neither a target nor a version reference authorizes a new upload.
+
 The Java client takes a snapshot of retained operation IDs, encoded intents
 and their protobuf receipts. A caller may reuse its backing buffer once
 the call returns. Reusing that buffer cannot change a pending operation,
@@ -992,6 +1005,22 @@ Each voter checks the execution anchor and window against that time, even
 if the proposal waited while the signed request and Coordinator lease were
 both valid. The operation ID, canonical intent and archive proof stay
 unchanged. Once dispatched, a missing reply still requires resolution.
+
+The execution group also owns one maintenance leadership term. A Ready
+Coordinator can acquire the term with its registered process fence. The
+Raft apply index of the grant becomes the epoch. Renewal preserves the
+epoch and acquisition time and cannot shorten the grant or extend it past
+the membership lease. Release requires the live holder and the exact epoch.
+A later acquisition gets a higher epoch, including after a restart.
+
+The `ExecutionOwnerClient.readMaintenanceTerm` method distinguishes an empty slot from an unavailable
+read. Released and expired terms remain visible. Check the release flag,
+expiry and full process fence before using a term. The term, execution
+clock and mutation receipt commit in one batch. After a lost reply, resolve
+the original operation. Reading the current term cannot prove the outcome
+of a previous request. An unresolved maintenance mutation blocks another
+term mutation on the same client while execution anchors can still renew.
+This API alone does not authorize a maintenance job to publish a result.
 
 When the Java Coordinator uses MetaServer for execution ownership, an
 unresolved acquisition must be checked against its original receipt.

@@ -9,8 +9,8 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
+import org.pangrova.metastore.client.TransferObject;
+import org.pangrova.metastore.client.TransferTarget;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient.VerifiedAcceptedFrame;
@@ -74,12 +74,12 @@ final class MetaQueryJournalTransfer {
     }
 
     /** Recompute identity only. Retained confirmation must not open the provider or start a new transfer. */
-    void requireReference(ProviderEvent event, byte[] content, ObjectRef observed) {
+    void requireReference(ProviderEvent event, byte[] content, TransferObject observed) {
         var target = target(event, content);
-        target.requireMatches(observed, target.target().sizeBytes());
+        target.requireMatches(observed, target.sizeBytes());
     }
 
-    private ObjectTarget target(ProviderEvent event, byte[] content) {
+    private TransferTarget target(ProviderEvent event, byte[] content) {
         return QueryJournalIntentCodec.providerTarget(location.baseKey(), location.revisionScopeSha256(),
                 location.profile().type(), event.owner().anchor().executionId(), event.eventId(), content);
     }
@@ -106,7 +106,7 @@ final class MetaQueryJournalTransfer {
         Runnable requireLive = terminal ? requireReservation : () -> requireReady.accept(workflow);
         var target = target(event, content);
         String prefix = location.baseKey() + "/";
-        String key = target.target().objectKey();
+        String key = target.objectKey();
         if (!key.startsWith(prefix)) {
             throw new IllegalStateException("Meta query journal target is outside the configured root");
         }
@@ -146,7 +146,7 @@ final class MetaQueryJournalTransfer {
         var revision = ReservedObjectTransfer.putOriginal(accessor, location, path, intent.target(),
                 new ByteArrayInputStream(content), CONTENT_TYPE,
                 Duration.ofNanos(transfer.remainingNanos(workflow)));
-        var original = new ObjectRef(revision, target.contentSha256());
+        var original = new TransferObject(revision, target.contentSha256());
         long acknowledged = acknowledge(selector, actor, target, original, startSha, terminal, started);
 
         requireLive.run();
@@ -180,7 +180,7 @@ final class MetaQueryJournalTransfer {
         return Math.toIntExact(observation.getProviderPolicy().getMaximumEventBytes());
     }
 
-    private VerifiedTransfer readTransfer(ProviderEvent event, EncodedJournalIntent reservation, ObjectTarget target,
+    private VerifiedTransfer readTransfer(ProviderEvent event, EncodedJournalIntent reservation, TransferTarget target,
             Instant deadline, MetaCallDeadline workflow) throws IOException {
         var read = provider.readTransfer(reservation.selector(), event.terminal(),
                 QueryJournalTransferPurpose.QUERY_JOURNAL_TRANSFER_LIVE_ORIGINAL_OWNER, deadline, workflow);
@@ -197,11 +197,11 @@ final class MetaQueryJournalTransfer {
                 || !observation.getOriginalEventAcceptanceSha256().equals(digest(event.acceptanceSha256()))) {
             throw new IllegalStateException("Meta query journal transfer differs from original event");
         }
-        validatePolicy(observation.getProviderPolicy(), target.target().sizeBytes());
+        validatePolicy(observation.getProviderPolicy(), target.sizeBytes());
         return verified;
     }
 
-    private long acknowledge(Selector selector, ProviderActor actor, ObjectTarget target, ObjectRef original,
+    private long acknowledge(Selector selector, ProviderActor actor, TransferTarget target, TransferObject original,
             String startSha, boolean terminal, long started) throws StepUnavailable {
         // A joined PUT has already created an immutable version. Its custody-only ACK is mandatory even
         // after foreground expiry. This separate deadline cannot be used for readback or publication.
@@ -281,7 +281,7 @@ final class MetaQueryJournalTransfer {
         }
     }
 
-    private byte[] readOriginal(ObjectStoreAccessor accessor, ObjectRef original, LongSupplier remaining,
+    private byte[] readOriginal(ObjectStoreAccessor accessor, TransferObject original, LongSupplier remaining,
             Runnable checkpoint) throws IOException {
         var cancellation = ManagedExecutorFactory.newSingleThreadScheduledExecutor("coordinator-meta-journal");
         try {

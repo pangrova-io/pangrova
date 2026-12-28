@@ -9,7 +9,6 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.RegistryDiscovery;
 import org.pangrova.metastore.client.RootRecoveryAuthorityClient.ActiveScope;
@@ -760,6 +759,9 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 return;
             }
             if (workload == Scenario.WATCH) {
+                var maintenance = LiveMaintenanceTerm.verify(
+                        coordAClient.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8),
+                        coordBClient.executionOwner(execution, coordSessionB.expectedPrivatePeerFence(), 8));
                 var journal = LiveQueryJournal.verify(work, executionSpec.getExecutionOwner().getJournalProvider(),
                         sourceRoute, execution, coordAClient, coordSessionA, issuerClient, journalClient, Optional.empty());
                 // A successful retirement must release the only tenant-a slot to the next query.
@@ -821,6 +823,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 LiveTenantCapacity.requirePersisted(
                         coordAfter.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8));
                 window.requirePersisted(coordAfter.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8));
+                maintenance.requirePersisted(
+                        coordAfter.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8));
                 restarted.stopGracefully();
                 return;
             }
@@ -1559,9 +1563,9 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         assertEquals(SourceAuthorityUnavailable.Reason.STALE_ROUTE, changed.reason());
     }
 
-    private static ObjectRef registrationFrame(byte[] bytes) {
+    private static TransferObject registrationFrame(byte[] bytes) {
         String digest = Sha256Digests.sha256Hex(bytes);
-        return new ObjectRef(new ExactObjectRevision(StorageType.S3, "11".repeat(32),
+        return new TransferObject(new ExactObjectRevision(StorageType.S3, "11".repeat(32),
                 "private/source-frames/" + digest + ".pb", "original-version", bytes.length), digest);
     }
 

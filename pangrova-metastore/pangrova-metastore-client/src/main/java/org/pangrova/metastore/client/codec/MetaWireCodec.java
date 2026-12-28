@@ -60,6 +60,16 @@ public final class MetaWireCodec {
         return copy;
     }
 
+    /** Restore a complete directory identity, rejecting missing fields or unknown wire extensions. */
+    public static MetaRoute decodeRoute(ReadRoute route) {
+        requireKnown(route);
+        var result = new MetaRoute(route.getClusterIncarnation().toByteArray(), route.getGroupId().toByteArray(),
+                route.getScopeId().toByteArray(), route.getOwnerEpoch(), route.getDirectoryRevision(),
+                route.getAuthorityEpoch());
+        if (!encodeRoute(result).equals(route)) throw new IllegalArgumentException("Incomplete Meta directory route");
+        return result;
+    }
+
     /** Copies the selected cluster, group, scope and authority versions into a read route. */
     public static ReadRoute encodeRoute(MetaRoute route) {
         return ReadRoute.newBuilder()

@@ -1,6 +1,5 @@
 package org.pangrova.server.bootstrap;
 
-import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.config.ConfigOptions;
 import org.pangrova.config.PangrovaConfiguration;
@@ -10,8 +9,7 @@ import java.net.URI;
 import java.util.HashMap;
 import java.util.Objects;
 
-/** One route-only parser for distinct explicitly configured private Meta object owners. Not an authorization. */
-@Internal
+/** Internal server bootstrap parser for explicit private Meta object routes. Parsing grants no permissions. */
 public final class MetaPrivateObjectRouteSettings {
     /** Distinct original private credentials and namespace; no cross-role fallback. */
     public enum Purpose {

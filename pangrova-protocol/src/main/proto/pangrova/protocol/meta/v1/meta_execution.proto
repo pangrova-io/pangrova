@@ -94,6 +94,7 @@ message ReadWorkerExecutionAuthorityResponse {
 service ExecutionOwnerService {
   rpc ReadWorkerExecutionAuthority(ReadWorkerExecutionAuthorityRequest) returns (ReadWorkerExecutionAuthorityResponse);
   rpc ReadCurrentExecutionAnchor(ReadCurrentExecutionAnchorRequest) returns (ReadCurrentExecutionAnchorResponse);
+  rpc ReadMaintenanceTerm(ReadMaintenanceTermRequest) returns (ReadMaintenanceTermResponse);
   rpc ReadExecutionOwnership(ReadExecutionOwnershipRequest) returns (ReadExecutionOwnershipResponse);
   rpc MutateExecutionOwner(ExecutionOwnerMutationRequest) returns (ExecutionOwnerMutationResponse);
   rpc ResolveExecutionOwner(ResolveExecutionOwnerRequest) returns (ResolveExecutionOwnerResponse);
@@ -138,6 +139,20 @@ message ExecutionCoordinatorWorkAction {
   string domain_id = 2;
 }
 
+// One maintenance-control term per execution scope. The authenticated process
+// fence is always the request owner. These actions require an empty execution_id.
+message ExecutionAcquireMaintenance { optional int64 lease_millis = 1; }
+message ExecutionRenewMaintenance { optional int64 epoch = 1; optional int64 lease_millis = 2; }
+message ExecutionReleaseMaintenance { optional int64 epoch = 1; }
+
+message MaintenanceTerm {
+  CoordinatorProcessFence holder = 1;
+  optional int64 epoch = 2;
+  AnchorInstant expires_at = 3;
+  optional bool released = 4;
+  AnchorInstant acquired_at = 5;
+}
+
 message ExecutionOwnerMutationRequest {
   ReadRoute route = 1;
   bytes operation_id = 2;
@@ -155,6 +170,9 @@ message ExecutionOwnerMutationRequest {
     ExecutionRetireOwner retire_owner = 13;
     ExecutionCoordinatorWorkAction reserve_coordinator_work = 14;
     ExecutionCoordinatorWorkAction exit_coordinator_work = 15;
+    ExecutionAcquireMaintenance acquire_maintenance = 16;
+    ExecutionRenewMaintenance renew_maintenance = 17;
+    ExecutionReleaseMaintenance release_maintenance = 18;
   }
 }
 
@@ -170,6 +188,7 @@ message ExecutionOwnerMutationReceipt {
     ExecutionOwnedLeaseCapacity owned_lease_capacity = 8;
     ExecutionYieldedOwned yielded_owned = 9;
     ExecutionClaimedExpired claimed_expired = 10;
+    MaintenanceTerm maintenance = 11;
   }
 }
 
@@ -261,6 +280,30 @@ message ExecutionOwnershipObservation {
 message ReadExecutionOwnershipResponse {
   oneof result {
     ExecutionOwnershipObservation observation = 1;
+    CurrentAnchorUnavailable unavailable = 2;
+  }
+}
+
+// A released or expired term remains visible as a fencing high-water mark.
+// Only a current, unexpired, unreleased term can pass a subsequent apply check.
+message ReadMaintenanceTermRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+}
+
+message MaintenanceTermObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  oneof value {
+    MaintenanceTerm term = 4;
+    CurrentAnchorAbsent missing = 5;
+  }
+}
+
+message ReadMaintenanceTermResponse {
+  oneof result {
+    MaintenanceTermObservation observation = 1;
     CurrentAnchorUnavailable unavailable = 2;
   }
 }

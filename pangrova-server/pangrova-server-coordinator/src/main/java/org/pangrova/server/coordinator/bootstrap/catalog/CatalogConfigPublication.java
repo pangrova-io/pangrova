@@ -6,7 +6,7 @@ import org.pangrova.connector.api.enums.WarehouseRoute;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
+import org.pangrova.metastore.client.TransferTarget;
 import org.pangrova.metastore.client.CatalogCellVerifier;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.SourceCatalogAuthorityClient;
@@ -63,7 +63,7 @@ public final class CatalogConfigPublication {
             throw new IllegalArgumentException("Catalog alteration cannot change the native format owner");
         }
         var prepared = CatalogConfigTransferObjects.prepare(next, accessor, location, policy);
-        var target = new ObjectTarget(prepared.intent().target(), prepared.intent().sha256());
+        var target = new TransferTarget(prepared.intent().target(), prepared.intent().sha256());
         var draft = new CatalogDraft(projection(next, entry), target, CatalogDescriptorMaterializer.fingerprint(next));
         var intent = new DraftIntent(request.owner().anchor().executionId(), request.tenant(), request.principal(),
                 request.owner(), Optional.of(commitment), draft);
@@ -82,7 +82,7 @@ public final class CatalogConfigPublication {
         try {
             CatalogConfigTransferObjects.verify(prepared, accessor, location, transfer, request.workflow(),
                     cancellation, size -> {
-                        if (size != target.target().sizeBytes()) {
+                        if (size != target.sizeBytes()) {
                             throw new IllegalStateException("Catalog read exceeded its original allocation");
                         }
                     });

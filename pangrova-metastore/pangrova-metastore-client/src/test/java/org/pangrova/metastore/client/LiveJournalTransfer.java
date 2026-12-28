@@ -12,7 +12,6 @@ import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient.Committed;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient.Entered;
@@ -49,7 +48,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 record LiveJournalTransfer(MetaRoute execution, MetaClient writer, MetaClient storage, LocalJournalObjects objects) {
     enum Delivery { DIRECT, DROP_RECEIPT }
 
-    record Published(ObjectRef reference, OriginalReceipt custody, OriginalReceipt commit) {
+    record Published(TransferObject reference, OriginalReceipt custody, OriginalReceipt commit) {
         long revision() { return commit.receipt().getAppliedRevision(); }
     }
 
@@ -113,7 +112,7 @@ record LiveJournalTransfer(MetaRoute execution, MetaClient writer, MetaClient st
                 terminal, custodyDeadline);
         var custodyWorkflow = MetaCallDeadline.start(custodyDeadline, timeout);
         var custody = publishReceipt(storage, ack, delivery, started, custodyWorkflow);
-        var otherVersion = new ObjectRef(target.target().acknowledged(UUID.randomUUID().toString()),
+        var otherVersion = new TransferObject(target.target().acknowledged(UUID.randomUUID().toString()),
                 target.contentSha256());
         custody.requireDenied(provider, QueryJournalIntentCodec.acknowledge(selector, actor, startSha,
                 target, otherVersion, terminal, custodyDeadline), custodyWorkflow);

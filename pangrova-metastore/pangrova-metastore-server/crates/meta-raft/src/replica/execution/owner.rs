@@ -517,3 +517,62 @@ pub(crate) async fn read_ownership(
     .await?;
     Ok((cut.value, publication))
 }
+
+/// Exact historical term from one authorized execution cut. Loss of the
+/// current lease does not erase its last fencing epoch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaintenanceObservation {
+    pub applied: PersistedLogId,
+    pub observed: InstantValue,
+    pub term: Option<meta_protocol::execution::owner::MaintenanceTerm>,
+}
+
+pub(crate) async fn read_maintenance(
+    root: &ActualRaft,
+    route: MetaScopeRoute,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<(MaintenanceObservation, ReadPublication), ReadFailure> {
+    use meta_protocol::execution::owner::{maintenance_key, MaintenanceTerm};
+    let before = authorization(root, &route, certificate, deadline, clock.clone()).await?;
+    let ctx = before.clone();
+    let r = route.clone();
+    let cut = with_verified_view(
+        root,
+        deadline,
+        clock.clone(),
+        move |inner, view, selected, cluster, group, applied, observed| {
+            if let Err(failure) = check_selected(
+                inner, view, selected, cluster, group, applied, observed, &r, &ctx,
+            )? {
+                return Ok(Err(failure));
+            }
+            let key = maintenance_key(selected.generation).map_err(err)?;
+            let Some(raw) = view.read(Family::State, &key).map_err(err)? else {
+                return inner.corrupt("maintenance term slot absent");
+            };
+            let (revision, term) = MaintenanceTerm::decode_slot(&raw).map_err(err)?;
+            if revision > applied.index {
+                return inner.corrupt("maintenance term above selected execution cut");
+            }
+            Ok(Ok(MaintenanceObservation {
+                applied,
+                observed,
+                term,
+            }))
+        },
+    )
+    .await?;
+    let publication = finish(
+        root,
+        &route,
+        certificate,
+        &before,
+        cut.observed,
+        deadline,
+        clock,
+    )
+    .await?;
+    Ok((cut.value, publication))
+}

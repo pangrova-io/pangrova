@@ -18,9 +18,7 @@ import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
-import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.MetaCallDeadline;
-import org.pangrova.metastore.client.MetaClient;
 import org.pangrova.metastore.client.SourceIssuerAuthorityClient;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
@@ -100,8 +98,7 @@ public final class LiveMetaQueryHost {
 
     public record Published(CoordinatorProcessIdentity identity, Assignment assignment, LiveQueryJournalReadback journal,
             LiveReceiptRecovery receipts, Optional<LiveQueryJournalReadback> alteration) {
-        public void requireClosed(MetaClient issuer, MetaRoute sourceRoute) {
-            var reader = issuer.sourceIssuerAuthority(sourceRoute);
+        public void requireClosed(SourceIssuerAuthorityClient reader) {
             var deadline = MetaCallDeadline.absoluteAfter(CALL);
             var workflow = MetaCallDeadline.start(deadline, CALL);
             var actor = reader.currentIssuerActor(deadline, workflow);

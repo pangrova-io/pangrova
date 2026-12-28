@@ -27,11 +27,11 @@ import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.metadata.api.exception.CatalogBackendException;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
-import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.TransferObject;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.MetaClient;
 import org.pangrova.metastore.client.MetaClientConfig;
+import org.pangrova.metastore.client.SelectedMetaScope;
 import org.pangrova.metastore.client.SourceCatalogAuthorityClient;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
@@ -46,6 +46,7 @@ import org.pangrova.protocol.meta.v1.ReadCatalogConfigTransferRequest;
 import org.pangrova.protocol.meta.v1.ReadCatalogConfigTransferResponse;
 import org.pangrova.protocol.meta.v1.ReadCurrentSourceActorRequest;
 import org.pangrova.protocol.meta.v1.ReadCurrentSourceActorResponse;
+import org.pangrova.protocol.meta.v1.ReadRoute;
 import org.pangrova.protocol.meta.v1.RootEnrollmentRole;
 import org.pangrova.protocol.meta.v1.SourceAuthorityEntered;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
@@ -81,8 +82,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Production publication and SDK over mTLS with a test authority and create-only local object versions. */
 final class CatalogConfigPublicationTlsTest {
-    private static final MetaRoute SOURCE = new MetaRoute(new byte[]{1}, new byte[]{2},
-            ByteString.copyFromUtf8("system/security-source-publication/v1").toByteArray(), 1, 1, 1);
+    private static final ReadRoute SOURCE = ReadRoute.newBuilder()
+            .setClusterIncarnation(ByteString.copyFrom(new byte[]{1})).setGroupId(ByteString.copyFrom(new byte[]{2}))
+            .setScopeId(ByteString.copyFromUtf8("system/security-source-publication/v1"))
+            .setOwnerEpoch(1).setDirectoryRevision(1).setAuthorityEpoch(1).build();
     private static final ObjectLocation LOCATION = ObjectLocation.forRoot("configs", StorageType.S3,
             "s3://bucket/private/catalog-config", "https://fixture.invalid", "region", Map.of(), Map.of());
     private static final CatalogConfigProviderPolicy POLICY =
@@ -252,10 +255,10 @@ final class CatalogConfigPublicationTlsTest {
                 case 1 -> new SourceCatalogIntentCodec.Reserve();
                 case 2 -> new SourceCatalogIntentCodec.Start(actor);
                 case 3 -> new SourceCatalogIntentCodec.Ack(actor, SourceCatalogIntentCodec.startSha256(original, actor),
-                        new ObjectRef(version, draft.target().contentSha256()));
+                        new TransferObject(version, draft.target().contentSha256()));
                 case 4 -> new SourceCatalogIntentCodec.Verify(actor,
                         SourceCatalogIntentCodec.startSha256(original, actor),
-                        new ObjectRef(version, draft.target().contentSha256()), draft.projection(),
+                        new TransferObject(version, draft.target().contentSha256()), draft.projection(),
                         draft.configurationFingerprint());
                 case 5 -> new SourceCatalogIntentCodec.Save();
                 default -> throw new AssertionError("Unexpected catalog mutation");
@@ -265,7 +268,7 @@ final class CatalogConfigPublicationTlsTest {
         boolean matches(SourceAuthorityMutationRequest request, int tag) {
             var expected = SourceCatalogIntentCodec.encodeIntent(original, SUBJECT, action(tag),
                     MetaWireCodec.decodeInstant(request.getAbsoluteDeadline()));
-            return request.getRoute().equals(MetaWireCodec.encodeRoute(SOURCE)) && request.hasCatalog()
+            return request.getRoute().equals(SOURCE) && request.hasCatalog()
                     && expected.canonicalOriginalBody().equals(request.getCatalog().getCanonicalOriginalBody())
                     && expected.operationId().equals(request.getOperationId())
                     && expected.intentSha256().equals(request.getIntentSha256());
@@ -419,8 +422,8 @@ final class CatalogConfigPublicationTlsTest {
             String pin = fingerprint(serverIdentity.certificateChain());
             ownerChannel = channel(owner, pin);
             providerChannel = channel(writer, pin);
-            coordinator = ownerChannel.sourceCatalogAuthority(SOURCE);
-            provider = providerChannel.sourceCatalogAuthority(SOURCE);
+            coordinator = SelectedMetaScope.bind(ownerChannel, SOURCE).sourceCatalogAuthority();
+            provider = SelectedMetaScope.bind(providerChannel, SOURCE).sourceCatalogAuthority();
         }
 
         private MetaClient channel(TestTlsAuthority.Identity identity, String pin) {

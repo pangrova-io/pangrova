@@ -9,8 +9,6 @@ import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.CatalogDraft;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.CatalogProjection;
@@ -77,7 +75,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter) implements Liv
             var accessor = access.accessor(location.profile());
             var intent = ReservedObjectTransfer.preflight(accessor, location, path, bytes.length,
                     Sha256Digests.sha256Hex(bytes));
-            var target = new ObjectTarget(intent.target(), intent.sha256());
+            var target = new TransferTarget(intent.target(), intent.sha256());
             var draft = new DraftIntent(QUERY, "tenant-a", "lake-owner", owner, Optional.empty(),
                     new CatalogDraft(projection, target, HEX.formatHex(fingerprint.toByteArray())));
             var subject = LiveCatalogChange.attest(issuer.sourceIssuerAuthority(source), draft,
@@ -86,16 +84,16 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter) implements Liv
                     provider.sourceCatalogAuthority(source), draft, subject, observed, end, workflow);
             var saved = writer.save(new LiveCatalogChange.Storage() {
                 @Override
-                public ObjectRef put(ObjectTarget reserved) throws IOException {
+                public TransferObject put(TransferTarget reserved) throws IOException {
                     assertEquals(target, reserved);
                     var actual = ReservedObjectTransfer.putOriginal(accessor, location, path, reserved.target(),
                             new ByteArrayInputStream(bytes), "application/json",
                             Duration.ofNanos(workflow.remainingNanos()));
-                    return new ObjectRef(actual, reserved.contentSha256());
+                    return new TransferObject(actual, reserved.contentSha256());
                 }
 
                 @Override
-                public void verify(ObjectRef acknowledged) {
+                public void verify(TransferObject acknowledged) {
                     assertEquals(List.of(acknowledged.revision()), bucket.versions());
                     assertArrayEquals(bytes, bucket.readExact(acknowledged.revision(),
                             Duration.ofNanos(workflow.remainingNanos())));

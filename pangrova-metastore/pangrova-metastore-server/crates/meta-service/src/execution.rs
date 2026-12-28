@@ -248,6 +248,50 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
             result: Some(result),
         }))
     }
+    async fn read_maintenance_term(
+        &self,
+        request: Request<wire::ReadMaintenanceTermRequest>,
+    ) -> Result<Response<wire::ReadMaintenanceTermResponse>, Status> {
+        use wire::{
+            maintenance_term_observation::Value, read_maintenance_term_response::Result as W,
+        };
+        let certificate = crate::transport::certificate(&request)?;
+        let w = request.into_inner();
+        let r = route(required(w.route, "maintenance route")?)?;
+        let absolute = time(required(w.absolute_deadline, "maintenance deadline")?)?;
+        if r.scope_id != meta_protocol::root::directory::EXECUTION_OWNER_SCOPE {
+            return Err(invalid("exact maintenance execution scope"));
+        }
+        let result = async {
+            let _permit = self
+                .admission
+                .try_acquire()
+                .map_err(|_| ReadFailure::Unavailable)?;
+            let d = ReadDeadline::for_request(self.clock.as_ref(), absolute)?;
+            let (v, publication) = self
+                .root
+                .read_maintenance_term(r.clone(), certificate, d, self.clock.clone())
+                .await?;
+            let value = match v.term {
+                None => Value::Missing(wire::CurrentAnchorAbsent {}),
+                Some(term) => Value::Term(codec::maintenance_term(term)),
+            };
+            let observation = wire::MaintenanceTermObservation {
+                route: Some(wire_route(r)),
+                applied: Some(wire_log(v.applied)),
+                observed_at: Some(wire_time(v.observed)),
+                value: Some(value),
+            };
+            publication.check(self.clock.as_ref())?;
+            Ok(W::Observation(observation))
+        }
+        .await
+        .unwrap_or_else(|e| W::Unavailable(codec::unavailable(e)));
+        Ok(Response::new(wire::ReadMaintenanceTermResponse {
+            result: Some(result),
+        }))
+    }
+
     async fn read_execution_ownership(
         &self,
         request: Request<wire::ReadExecutionOwnershipRequest>,

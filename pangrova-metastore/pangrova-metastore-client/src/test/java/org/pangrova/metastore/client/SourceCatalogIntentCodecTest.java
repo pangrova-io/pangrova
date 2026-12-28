@@ -7,8 +7,6 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
 import org.pangrova.metastore.client.CatalogCellVerifier.CatalogRouting;
 import org.pangrova.metastore.client.CatalogCellVerifier.CatalogState;
 import org.pangrova.metastore.client.CatalogCellVerifier.CatalogStorageContract;
@@ -51,7 +49,7 @@ class SourceCatalogIntentCodecTest {
         var draft = original.draft();
         var actor = new ProviderActor("19".repeat(32), 3);
         assertThat(SourceCatalogIntentCodec.startSha256(original, actor)).isEqualTo(START_SHA);
-        var exact = new ObjectRef(draft.target().target().acknowledged("exact-provider-version"),
+        var exact = new TransferObject(draft.target().target().acknowledged("exact-provider-version"),
                 draft.target().contentSha256());
         List<CatalogAction> actions = List.of(new Reserve(), new Start(actor), new Ack(actor, START_SHA, exact),
                 new Verify(actor, START_SHA, exact, draft.projection(), draft.configurationFingerprint()), new Save());
@@ -105,7 +103,7 @@ class SourceCatalogIntentCodecTest {
         assertThat(changed.intentSha256()).isNotEqualTo(start.intentSha256());
         assertThatThrownBy(() -> new DraftIntent("another-query", original.tenant(), original.principal(),
                 original.owner(), original.expectedPrevious(), draft)).isInstanceOf(IllegalArgumentException.class);
-        var wrong = new ObjectRef(draft.target().target().acknowledged("other"), "77".repeat(32));
+        var wrong = new TransferObject(draft.target().target().acknowledged("other"), "77".repeat(32));
         assertThatThrownBy(() -> SourceCatalogIntentCodec.encodeIntent(original, SUBJECT,
                 new Ack(actor, START_SHA, wrong), DEADLINE)).isInstanceOf(IllegalArgumentException.class);
     }
@@ -168,7 +166,7 @@ class SourceCatalogIntentCodecTest {
         String key = "private/catalog-config/" + Sha256Digests.sha256Hex("lake".getBytes(StandardCharsets.UTF_8))
                 + "/" + Sha256Digests.sha256Hex("catalog-inc".getBytes(StandardCharsets.UTF_8))
                 + "/1/" + "15".repeat(32) + ".json";
-        var target = new ObjectTarget(new ExactObjectRevision.Target(StorageType.S3, "44".repeat(32), key, 42),
+        var target = new TransferTarget(new ExactObjectRevision.Target(StorageType.S3, "44".repeat(32), key, 42),
                 "15".repeat(32));
         var owner = new DdlOwner(new ExecutionAnchor("create-catalog", "coord", "inc", 3,
                 Instant.ofEpochSecond(1), Instant.ofEpochSecond(200)), "19".repeat(32), 1);

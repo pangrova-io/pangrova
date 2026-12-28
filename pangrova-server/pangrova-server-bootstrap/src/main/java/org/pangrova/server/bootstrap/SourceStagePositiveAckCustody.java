@@ -1,13 +1,11 @@
 package org.pangrova.server.bootstrap;
 
 import com.google.protobuf.ByteString;
-import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
+import org.pangrova.metastore.client.TransferObject;
+import org.pangrova.metastore.client.TransferTarget;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.RaftLogId;
 
@@ -35,8 +33,7 @@ import java.util.Set;
 import java.util.regex.Pattern;
 
 /** Local original positive SDK ACK custody under the actual process-exclusive physical owner, never a Meta ledger. */
-@Internal
-public final class SourceStagePositiveAckCustody {
+final class SourceStagePositiveAckCustody {
     private static final int MAGIC = 0x50534131;
     private static final int MAX_RECORD_BYTES = 8192;
     private static final int MAX_RECORDS = 256;
@@ -52,7 +49,7 @@ public final class SourceStagePositiveAckCustody {
     private final Set<String> locallyReserved = new HashSet<>();
 
     /** Opens the sole bounded original positive ACK custody under the same owned process. */
-    public SourceStagePositiveAckCustody(ProcessIncarnationStore process) throws IOException {
+    SourceStagePositiveAckCustody(ProcessIncarnationStore process) throws IOException {
 
         this.process = Objects.requireNonNull(process);
         directory = process.claimOriginalStagePositiveAckDirectory();
@@ -71,7 +68,7 @@ public final class SourceStagePositiveAckCustody {
 
     /** Exact immutable reservation owner; no physical START or current authorization from this local value. */
     record Key(String execution, String fingerprint, String invocation, String requestSha256, int purpose,
-            RaftLogId reserved, String actorCert, long actorRevision, String physicalEndpoint, ObjectTarget target) {
+            RaftLogId reserved, String actorCert, long actorRevision, String physicalEndpoint, TransferTarget target) {
         Key {
             Objects.requireNonNull(target);
             if (execution == null || execution.isBlank()
@@ -106,9 +103,9 @@ public final class SourceStagePositiveAckCustody {
         @Override public ByteString operation() { return MetaWireCodec.snapshot(operation); }
     }
 
-    public record Attempt(ByteString operation, Instant deadline, RaftLogId selectedCut, int ordinal,
+    record Attempt(ByteString operation, Instant deadline, RaftLogId selectedCut, int ordinal,
             Optional<ByteString> previousOperation) {
-        public Attempt {
+        Attempt {
             Objects.requireNonNull(operation);
             Objects.requireNonNull(deadline);
             Objects.requireNonNull(previousOperation);
@@ -128,9 +125,9 @@ public final class SourceStagePositiveAckCustody {
         }
     }
 
-    public record Captured(ObjectRef ref, Attempt attempt) {}
+    record Captured(TransferObject ref, Attempt attempt) {}
 
-    private record Positive(ProcessIncarnationStore.Identity origin, Key key, Start start, ObjectRef ref,
+    private record Positive(ProcessIncarnationStore.Identity origin, Key key, Start start, TransferObject ref,
             Attempt attempt) {}
 
     /** Local capacity is checked before the original physical START, without creating authority. */
@@ -154,7 +151,7 @@ public final class SourceStagePositiveAckCustody {
         return new Reservation(this, key, name);
     }
 
-    public static final class Reservation implements AutoCloseable {
+    static final class Reservation implements AutoCloseable {
 
         private final SourceStagePositiveAckCustody owner;
         private final Key key;
@@ -180,7 +177,7 @@ public final class SourceStagePositiveAckCustody {
     }
 
     /** Persist only the actual returned SDK version before attempting Meta ACK. */
-    synchronized Captured capture(Reservation reservation, Key key, Start start, ObjectRef knownSdkRef,
+    synchronized Captured capture(Reservation reservation, Key key, Start start, TransferObject knownSdkRef,
             RaftLogId selectedCut, Instant ackDeadline) throws IOException {
         if (reservation.owner != this || reservation.closed || !reservation.key.equals(key)
                     || !locallyReserved.contains(reservation.name) || !strictAfter(start.committed(), key.reserved())) {
@@ -285,7 +282,7 @@ public final class SourceStagePositiveAckCustody {
 
     /** Caller passes only an actual selected committed terminal proof, not caller data. */
     synchronized void releaseCommitted(Key key, RaftLogId originalStart, ByteString startOperation, String startDigest,
-            ObjectRef committedRef) throws IOException {
+            TransferObject committedRef) throws IOException {
         var existing = read(key);
         if (existing.isEmpty()) return;
         var actual = existing.orElseThrow();
@@ -424,7 +421,7 @@ public final class SourceStagePositiveAckCustody {
             blob(out, v.start().operation().toByteArray(), 128);
             text(out, v.start().digest());
             text(out, v.start().slotSha256());
-            text(out, v.ref().revision().versionId());
+            text(out, v.ref().versionId());
             var a = v.attempt();
             blob(out, a.operation().toByteArray(), 32);
             out.writeLong(a.deadline().getEpochSecond());
@@ -443,7 +440,7 @@ public final class SourceStagePositiveAckCustody {
             var origin = new ProcessIncarnationStore.Identity(text(in), text(in));
             var key = readKey(in);
             var start = new Start(readCut(in), ByteString.copyFrom(blob(in, 128)), text(in), text(in));
-            var ref = new ObjectRef(key.target().target().acknowledged(text(in)), key.target().contentSha256());
+            var ref = TransferObject.recorded(key.target(), text(in));
             var operation = ByteString.copyFrom(blob(in, 32));
             Instant deadline = Instant.ofEpochSecond(in.readLong(), in.readInt());
             RaftLogId selected = readCut(in);
@@ -471,10 +468,10 @@ public final class SourceStagePositiveAckCustody {
         text(out, key.actorCert());
         out.writeLong(key.actorRevision());
         text(out, key.physicalEndpoint());
-        text(out, key.target().target().provider().name());
-        text(out, key.target().target().scopeSha256());
-        text(out, key.target().target().objectKey());
-        out.writeLong(key.target().target().sizeBytes());
+        text(out, key.target().provider().name());
+        text(out, key.target().scopeSha256());
+        text(out, key.target().objectKey());
+        out.writeLong(key.target().sizeBytes());
         text(out, key.target().contentSha256());
     }
 
@@ -493,7 +490,7 @@ public final class SourceStagePositiveAckCustody {
         String scope = text(in);
         String key = text(in);
         return new Key(execution, fingerprint, invocation, request, purpose, reserved, actor, revision, endpoint,
-                new ObjectTarget(new ExactObjectRevision.Target(provider, scope, key, in.readLong()), text(in)));
+                new TransferTarget(provider, scope, key, in.readLong(), text(in)));
     }
 
     private static RaftLogId custodyCut(RaftLogId cut) {

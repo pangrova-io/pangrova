@@ -57,7 +57,7 @@ public final class MetaClient implements AutoCloseable {
     }
 
     /** Returns only an authoritative live anchor or authoritative no-live observation; failures throw. */
-    public Optional<ExecutionAnchor> readCurrentExecutionAnchor(
+    Optional<ExecutionAnchor> readCurrentExecutionAnchor(
             MetaRoute route, String executionId, Instant deadline, OptionalLong minimumRevision) {
         requireRoute(route);
         return anchorClient.read(route, executionId, deadline, minimumRevision);
@@ -118,7 +118,7 @@ public final class MetaClient implements AutoCloseable {
         return registryClient.watch(route, request);
     }
 
-    public RegistryDiscovery registryDiscovery(MetaRoute route, int pageMembers, int pageBytes, int maxRoster,
+    RegistryDiscovery registryDiscovery(MetaRoute route, int pageMembers, int pageBytes, int maxRoster,
                                                  long maxStaticBytes, java.time.Duration maxViewLifetime) {
         requireRoute(route);
         return new RegistryDiscovery(this, route, pageMembers, pageBytes, maxRoster, maxStaticBytes, maxViewLifetime);
@@ -146,13 +146,13 @@ public final class MetaClient implements AutoCloseable {
     }
 
     /** Resolve an exact current active scope through the selected root, without following any arbitrary endpoint. */
-    public MetaRoute resolveScopeRoute(MetaRoute root, ByteString scope, Instant deadline) {
+    MetaRoute resolveScopeRoute(MetaRoute root, ByteString scope, Instant deadline) {
         requireRoute(root);
         return new RootDirectoryReadClient(selected.channel()).resolve(root, scope, deadline);
     }
 
     /** The local Coordinator uses this same authenticated selected channel, never a second channel. */
-    public CoordinatorMembershipSession coordinatorMembership(MetaRoute route,
+    CoordinatorMembershipSession coordinatorMembership(MetaRoute route,
             org.pangrova.protocol.meta.v1.CoordinatorRegistration registration, java.time.Duration lease) {
         requireRoute(route);
         var membership = new CoordinatorMembershipClient(selected.channel(), route, registration.getIdentity(),
@@ -160,7 +160,7 @@ public final class MetaClient implements AutoCloseable {
         return new CoordinatorMembershipSession(membership, registration, lease);
     }
 
-    public CoordinatorMembershipClient coordinatorMembershipClient(MetaRoute route,
+    CoordinatorMembershipClient coordinatorMembershipClient(MetaRoute route,
             org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity identity) {
         requireRoute(route);
         return new CoordinatorMembershipClient(selected.channel(), route, identity, selected.localLeafSha256());
@@ -173,7 +173,7 @@ public final class MetaClient implements AutoCloseable {
     }
 
     /** Original execution ownership through the sole current authenticated channel. */
-    public synchronized ExecutionOwnerClient executionOwner(MetaRoute route,
+    synchronized ExecutionOwnerClient executionOwner(MetaRoute route,
             org.pangrova.protocol.meta.v1.CoordinatorProcessFence owner, int maxAnchors) {
         requireRoute(route);
         if (executionOwner == null) {
@@ -185,33 +185,33 @@ public final class MetaClient implements AutoCloseable {
     }
 
     /** Original bounded query journal actions on this same authenticated channel. */
-    public QueryJournalAuthorityClient queryJournalAuthority(MetaRoute executionRoute) {
+    QueryJournalAuthorityClient queryJournalAuthority(MetaRoute executionRoute) {
         requireRoute(executionRoute);
         return new QueryJournalAuthorityClient(selected.channel(), executionRoute);
     }
 
     /** Managed Iceberg namespace/table pointer authority on this authenticated channel. */
-    public ManagedIcebergCatalogAuthorityClient managedIcebergCatalogAuthority(MetaRoute route) {
+    ManagedIcebergCatalogAuthorityClient managedIcebergCatalogAuthority(MetaRoute route) {
         requireRoute(route);
         return new ManagedIcebergCatalogAuthorityClient(selected.channel(), route,
                 java.util.HexFormat.of().formatHex(selected.localLeafSha256().toByteArray()));
     }
 
     /** Bounded Semantic View observations on the selected source channel. */
-    public SemanticViewAuthorityClient semanticViewAuthority(MetaRoute route) {
+    SemanticViewAuthorityClient semanticViewAuthority(MetaRoute route) {
         requireRoute(route);
         return new SemanticViewAuthorityClient(selected.channel(), route);
     }
 
     /** Single-submission Semantic View mutations through this authenticated channel. */
-    public SemanticDefinitionAuthorityClient semanticDefinitionAuthority(MetaRoute route) {
+    SemanticDefinitionAuthorityClient semanticDefinitionAuthority(MetaRoute route) {
         requireRoute(route);
         return new SemanticDefinitionAuthorityClient(selected.channel(), route,
                 java.util.HexFormat.of().formatHex(selected.localLeafSha256().toByteArray()));
     }
 
     /** Sole original source catalog authority through this authenticated channel. */
-    public SourceCatalogAuthorityClient sourceCatalogAuthority(MetaRoute route) {
+    SourceCatalogAuthorityClient sourceCatalogAuthority(MetaRoute route) {
         requireRoute(route);
         return new SourceCatalogAuthorityClient(selected.channel(), route);
     }
@@ -224,19 +224,19 @@ public final class MetaClient implements AutoCloseable {
     }
 
     /** Original managed source publication and stage authority on this same authenticated channel. */
-    public SourcePublicationAuthorityClient sourcePublicationAuthority(MetaRoute route) {
+    SourcePublicationAuthorityClient sourcePublicationAuthority(MetaRoute route) {
         requireRoute(route);
         return new SourcePublicationAuthorityClient(selected.channel(), route);
     }
 
     /** Authoritative FILE/Stage namespace and immutable storage-profile registry on the source channel. */
-    public FileRegistryAuthorityClient fileRegistryAuthority(MetaRoute route) {
+    FileRegistryAuthorityClient fileRegistryAuthority(MetaRoute route) {
         requireRoute(route);
         return new FileRegistryAuthorityClient(selected.channel(), route);
     }
 
     /** Sole current AuthenticationIssuer source authority through this authenticated channel. */
-    public SourceIssuerAuthorityClient sourceIssuerAuthority(MetaRoute route) {
+    SourceIssuerAuthorityClient sourceIssuerAuthority(MetaRoute route) {
         requireRoute(route);
         return new SourceIssuerAuthorityClient(selected.channel(), route);
     }
@@ -262,7 +262,7 @@ public final class MetaClient implements AutoCloseable {
         return new RootGroupProvisionClient(selected.channel(), rootRoute, selected.localLeafSha256());
     }
 
-    private void requireRoute(MetaRoute route) {
+    void requireRoute(MetaRoute route) {
         selected.requireRoute(route);
     }
 

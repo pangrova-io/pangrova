@@ -8,7 +8,7 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
+import org.pangrova.metastore.client.TransferObject;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -29,7 +29,7 @@ final class CoordinatorMetaSourceFrameObjects {
 
     private CoordinatorMetaSourceFrameObjects() {}
 
-    static ObjectRef upload(byte[] content, String executionId, String taskId, Role role,
+    static TransferObject upload(byte[] content, String executionId, String taskId, Role role,
             ObjectLocation location, ObjectStoreAccessorProvider provider, Runnable requireLive,
             Duration maxIo) throws IOException {
         Objects.requireNonNull(content, "content");
@@ -98,12 +98,12 @@ final class CoordinatorMetaSourceFrameObjects {
         }
     }
 
-    private static ObjectRef verified(ReservedObjectTransfer.Verified verified, String expectedSha256)
+    private static TransferObject verified(ReservedObjectTransfer.Verified verified, String expectedSha256)
             throws IOException {
         if (!Sha256Digests.equalSha256(expectedSha256, verified.sha256())) {
             throw new IOException("Source frame readback differs from its exact content digest");
         }
-        return new ObjectRef(verified.revision(), verified.sha256());
+        return new TransferObject(verified.revision(), verified.sha256());
     }
 
     enum Role {

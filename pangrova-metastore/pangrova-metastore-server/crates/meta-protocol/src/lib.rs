@@ -7,6 +7,7 @@ pub mod rpc;
 /// Execution ownership, lease fences and protected read windows.
 pub mod execution {
     mod coordinator_work;
+    mod maintenance;
     pub mod owner;
     pub mod tenant;
 }

@@ -4,8 +4,6 @@ import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
 import org.pangrova.metastore.client.CatalogCellVerifier.CatalogRouting;
 import org.pangrova.metastore.client.CatalogCellVerifier.CatalogState;
 import org.pangrova.metastore.client.CatalogCellVerifier.CatalogStorageContract;
@@ -70,7 +68,7 @@ public final class SourceCatalogIntentCodec {
     }
 
     /** Exact pre-provider original target, not an immutable version or receipt. */
-    public record CatalogDraft(CatalogProjection projection, ObjectTarget target, String configurationFingerprint) {
+    public record CatalogDraft(CatalogProjection projection, TransferTarget target, String configurationFingerprint) {
         public CatalogDraft {
             Objects.requireNonNull(projection);
             Objects.requireNonNull(target);
@@ -118,11 +116,11 @@ public final class SourceCatalogIntentCodec {
         @Override public int tag() { return 2; }
     }
 
-    public record Ack(ProviderActor actor, String startSha256, ObjectRef original) implements CatalogAction {
+    public record Ack(ProviderActor actor, String startSha256, TransferObject original) implements CatalogAction {
         @Override public int tag() { return 3; }
     }
 
-    public record Verify(ProviderActor actor, String startSha256, ObjectRef original,
+    public record Verify(ProviderActor actor, String startSha256, TransferObject original,
             CatalogProjection observedProjection, String observedFingerprint) implements CatalogAction {
         @Override public int tag() { return 4; }
     }
@@ -220,7 +218,7 @@ public final class SourceCatalogIntentCodec {
 
     private static void writeDraft(DataOutputStream out, CatalogDraft draft) throws IOException {
         writeProjection(out, draft.projection());
-        out.write(ImmutableRootRefCodec.encodeTarget(draft.target(), MAX_CONFIG_BYTES));
+        out.write(draft.target().canonicalBytes(MAX_CONFIG_BYTES));
         out.write(digestBytes(draft.configurationFingerprint()));
     }
 
@@ -309,11 +307,11 @@ public final class SourceCatalogIntentCodec {
         out.writeLong(actor.enrollmentRevision());
     }
 
-    private static void writeOriginal(DataOutputStream out, ObjectTarget target, String startSha, ObjectRef original)
-            throws IOException {
+    private static void writeOriginal(DataOutputStream out, TransferTarget target, String startSha,
+            TransferObject original) throws IOException {
         target.requireMatches(original, MAX_CONFIG_BYTES);
         out.write(digestBytes(startSha));
-        ImmutableRootRefCodec.writeObject(out, original);
+        original.encodeTo(out);
     }
 
     static byte[] utf8(String value, int max) throws IOException {

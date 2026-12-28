@@ -17,7 +17,10 @@ import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationReceipt;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationResponse;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerServiceGrpc;
+import org.pangrova.protocol.meta.v1.MaintenanceTerm;
 import org.pangrova.protocol.meta.v1.PersistedExecutionOwnership;
+import org.pangrova.protocol.meta.v1.ReadMaintenanceTermRequest;
+import org.pangrova.protocol.meta.v1.ReadMaintenanceTermResponse;
 import org.pangrova.protocol.meta.v1.ReadExecutionOwnershipRequest;
 import org.pangrova.protocol.meta.v1.ReadExecutionOwnershipResponse;
 import org.pangrova.protocol.meta.v1.ResolveExecutionOwnerRequest;
@@ -49,6 +52,9 @@ public final class ExecutionOwnerClient {
     private static final MethodDescriptor<ReadExecutionOwnershipRequest, ReadExecutionOwnershipResponse> READ =
             MetaWireCodec.boundedResponse(ExecutionOwnerServiceGrpc.getReadExecutionOwnershipMethod(),
                     ReadExecutionOwnershipResponse.parser(), MAX_FRAME);
+    private static final MethodDescriptor<ReadMaintenanceTermRequest, ReadMaintenanceTermResponse> READ_TERM =
+            MetaWireCodec.boundedResponse(ExecutionOwnerServiceGrpc.getReadMaintenanceTermMethod(),
+                    ReadMaintenanceTermResponse.parser(), MAX_FRAME);
     private static final MethodDescriptor<ExecutionOwnerMutationRequest, ExecutionOwnerMutationResponse> MUTATE =
             MetaWireCodec.boundedResponse(ExecutionOwnerServiceGrpc.getMutateExecutionOwnerMethod(),
                     ExecutionOwnerMutationResponse.parser(), MAX_FRAME);
@@ -59,6 +65,8 @@ public final class ExecutionOwnerClient {
     private final MetaRoute route;
     private final CoordinatorProcessFence owner;
     private final int maxAnchors;
+    // A term has its own singleton key. Lost maintenance replies must never block anchor renewals.
+    private ExecutionOwnerOperation pendingTerm;
     private final Map<String, ExecutionOwnerOperation> pending = new HashMap<>();
 
     ExecutionOwnerClient(Channel selected, MetaRoute route, CoordinatorProcessFence owner, int maxAnchors) {
@@ -135,6 +143,44 @@ public final class ExecutionOwnerClient {
         });
     }
 
+    /** An expired or released term remains visible. An absent result is distinct from unavailable. */
+    public ReadMaintenanceTermResponse readMaintenanceTerm(Instant deadline) {
+        var request = ReadMaintenanceTermRequest.newBuilder().setRoute(MetaWireCodec.encodeRoute(route))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline.truncatedTo(ChronoUnit.MICROS))).build();
+        return unary(READ_TERM, request, MetaWireCodec.decodeInstant(request.getAbsoluteDeadline()), response -> {
+            switch (response.getResultCase()) {
+                case OBSERVATION -> {
+                    var cut = response.getObservation();
+                    require(cut.getRoute().equals(request.getRoute()) && cut.hasObservedAt() && cut.hasApplied(),
+                            "Wrong maintenance observation");
+                    requireApplied(cut.getApplied());
+                    Instant observed = requireObserved(cut.getObservedAt(), request.getAbsoluteDeadline());
+                    if (cut.hasTerm()) {
+                        var acquired = requireTerm(cut.getTerm(), cut.getApplied().getIndex());
+                        require(!acquired.isAfter(observed), "Maintenance acquired after observed cut");
+                    } else {
+                        require(cut.hasMissing(), "Missing maintenance observation outcome");
+                    }
+                }
+                case UNAVAILABLE -> requireUnavailable(response.getUnavailable());
+                default -> throw new IllegalArgumentException("Missing maintenance read result");
+            }
+        });
+    }
+
+    private static Instant requireTerm(MaintenanceTerm term, long applied) {
+        require(term.hasHolder() && term.hasEpoch() && term.getEpoch() > 0
+                && Long.compareUnsigned(term.getEpoch(), applied) <= 0
+                && term.hasAcquiredAt() && term.hasExpiresAt() && term.hasReleased(), "Incomplete maintenance term");
+        CoordinatorMembershipIntentCodec.requireFence(term.getHolder());
+        Instant acquired = MetaWireCodec.decodeInstant(term.getAcquiredAt());
+        Instant expires = MetaWireCodec.decodeInstant(term.getExpiresAt());
+        ExecutionOwnerIntentCodec.requireMicros(acquired);
+        ExecutionOwnerIntentCodec.requireMicros(expires);
+        require(acquired.isBefore(expires), "Empty maintenance term");
+        return acquired;
+    }
+
     /** Freeze one original typed operation and allow at most one submission. */
     public ExecutionOwnerOperation begin(ExecutionOwnerMutationRequest action, Instant originalDeadline) {
         action = MetaWireCodec.snapshot(action, ExecutionOwnerMutationRequest.parser());
@@ -152,6 +198,11 @@ public final class ExecutionOwnerClient {
 
     /** Local bounded suppression only, never an ownership or missing-receipt authority. */
     synchronized void claim(ExecutionOwnerOperation operation, String execution) {
+        if (operation.isMaintenance()) {
+            if (pendingTerm != null) throw new IllegalStateException("Original maintenance term still unresolved");
+            pendingTerm = operation;
+            return;
+        }
         if (pending.containsKey(execution) || !canClaim(operation, execution)) {
             throw new IllegalStateException(
                     "Original execution operation still unresolved or local pending bound reached");
@@ -172,6 +223,11 @@ public final class ExecutionOwnerClient {
     }
 
     synchronized void releaseClaim(ExecutionOwnerOperation operation, String execution) {
+        if (operation.isMaintenance()) {
+            if (pendingTerm != operation) throw new IllegalStateException("Different original maintenance operation");
+            pendingTerm = null;
+            return;
+        }
         if (!pending.remove(execution, operation)) {
             throw new IllegalStateException("Different original pending operation");
         }
@@ -240,6 +296,10 @@ public final class ExecutionOwnerClient {
                 && receipt.hasAppliedRevision() && receipt.getAppliedRevision() != 0
                 && Long.compareUnsigned(receipt.getAppliedRevision(), route.directoryRevision()) >= 0
                 && receipt.hasOwner() && receipt.getOwner().equals(owner), "Foreign exact execution receipt");
+        if (ExecutionOwnerIntentCodec.maintenance(original)) {
+            requireMaintenanceReceipt(original, receipt);
+            return;
+        }
         if (original.hasRenewOwned()) {
             if (receipt.hasOwnedLeaseCapacity()) return;
             require(receipt.hasRenewedOwned(), "Unexpected atomic renewal result");
@@ -260,6 +320,23 @@ public final class ExecutionOwnerClient {
         }
         require(receipt.hasAnchor(), "Missing exact individual execution receipt");
         requireIndividualReceipt(original, receipt.getAnchor());
+    }
+
+    private static void requireMaintenanceReceipt(ExecutionOwnerMutationRequest original,
+            ExecutionOwnerMutationReceipt receipt) {
+        require(receipt.hasMaintenance(), "Missing exact maintenance receipt");
+        var term = receipt.getMaintenance();
+        Instant acquired = requireTerm(term, receipt.getAppliedRevision());
+        require(acquired.isBefore(MetaWireCodec.decodeInstant(original.getAbsoluteDeadline())),
+                "Maintenance acquired after original deadline");
+        long epoch = switch (original.getActionCase()) {
+            case ACQUIRE_MAINTENANCE -> receipt.getAppliedRevision();
+            case RENEW_MAINTENANCE -> original.getRenewMaintenance().getEpoch();
+            case RELEASE_MAINTENANCE -> original.getReleaseMaintenance().getEpoch();
+            default -> throw new IllegalArgumentException("Unexpected maintenance receipt");
+        };
+        require(term.getHolder().equals(original.getOwner()) && term.getEpoch() == epoch
+                && term.getReleased() == original.hasReleaseMaintenance(), "Changed maintenance authority");
     }
 
     private void requireIndividualReceipt(ExecutionOwnerMutationRequest original,

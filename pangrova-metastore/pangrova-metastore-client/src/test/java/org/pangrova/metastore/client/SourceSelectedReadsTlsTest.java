@@ -13,8 +13,6 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.CatalogCellVerifier.CatalogState;
 import org.pangrova.metastore.client.CatalogCellVerifier.CatalogType;
@@ -901,8 +899,7 @@ final class SourceSelectedReadsTlsTest {
                         .setRoute(request.getOriginal().getRoute()).setApplied(log()).setObservedAt(at(Instant.now()))
                         .setCellRevision(7).setPurpose(request.getPurpose()).setPhase(mode == 1 ? 2 : 3)
                         .setTransferSha256(bytes("24".repeat(32)))
-                        .setCanonicalImmutableTarget(ByteString.copyFrom(ImmutableRootRefCodec.encodeTarget(target,
-                                4 * 1024 * 1024)))
+                        .setCanonicalImmutableTarget(ByteString.copyFrom(target.canonicalBytes(4 * 1024 * 1024)))
                         .setOriginalStartSha256(bytes(mode == 2 ? "25".repeat(32)
                                 : SourceCatalogIntentCodec.startSha256(original, STARTER)))
                         .setOriginalStartCertificateSha256(bytes(STARTER.certificate()))
@@ -910,10 +907,10 @@ final class SourceSelectedReadsTlsTest {
                         .setProviderPolicySha256(bytes(mode == 4 ? "26".repeat(32) : POLICY))
                         .setProviderAcceptanceSha256(bytes(ACCEPTANCE));
                 if (mode != 1) {
-                    var ref = new ObjectRef(target.target().acknowledged("original-version"),
+                    var ref = new TransferObject(target.target().acknowledged("original-version"),
                             mode == 3 ? "27".repeat(32) : target.contentSha256());
                     try (var buffer = new ByteArrayOutputStream(); var output = new DataOutputStream(buffer)) {
-                        ImmutableRootRefCodec.writeObject(output, ref);
+                        ref.encodeTo(output);
                         observation.setCanonicalAcknowledgedRef(ByteString.copyFrom(buffer.toByteArray()));
                     }
                 }
@@ -1037,7 +1034,7 @@ final class SourceSelectedReadsTlsTest {
     private static DraftIntent original() {
         var projection = new CatalogProjection("lake", "lance", "inc", CatalogType.CONNECTOR,
                 CatalogState.ACTIVE, CatalogUse.SERVING, 1, List.of("tenant"), Optional.empty(), Optional.empty());
-        var target = new ObjectTarget(new ExactObjectRevision.Target(StorageType.S3, "44".repeat(32),
+        var target = new TransferTarget(new ExactObjectRevision.Target(StorageType.S3, "44".repeat(32),
                 "private/config", 42), "15".repeat(32));
         var owner = new DdlOwner(new ExecutionAnchor("create-catalog", "coord", "inc", 3,
                 Instant.ofEpochSecond(1), Instant.ofEpochSecond(200)), "19".repeat(32), 1);

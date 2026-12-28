@@ -895,6 +895,7 @@ pub enum SnapshotRecordClass {
     SourceScopePolicy,
     SourceScopeRecord,
     ExecutionOwned,
+    ExecutionMaintenance,
     ExecutionBudget,
     RootBackup,
     ArchiveRoot,
@@ -911,6 +912,7 @@ pub enum SnapshotFutureBound {
     GenesisHistory,
     GroupRecoveryFloor,
     JournalProviderPolicy,
+    MaintenanceTerm,
     RootBackup,
     ArchiveRoot,
     ArchiveRetention,
@@ -1339,6 +1341,18 @@ pub const SNAPSHOT_RECORD_POLICIES: &[SnapshotRecordPolicy] = &[
         SnapshotFeatureRequirement::ExecutionOwner,
     ),
     snapshot_policy(
+        SnapshotRecordClass::ExecutionMaintenance,
+        RelativeValueVariant::ExecutionOwner,
+        false,
+        false,
+        false,
+        SnapshotFutureBound::MaintenanceTerm,
+        SnapshotScanRole::None,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::ExecutionOwner,
+    ),
+    snapshot_policy(
         SnapshotRecordClass::ExecutionBudget,
         RelativeValueVariant::ExecutionOwner,
         false,
@@ -1425,7 +1439,7 @@ pub const SNAPSHOT_RECORD_POLICIES: &[SnapshotRecordPolicy] = &[
 ];
 
 impl SnapshotRecordClass {
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::QueryJournalDedicated,
         Self::QueryJournalMetadata,
         Self::Route,
@@ -1452,6 +1466,7 @@ impl SnapshotRecordClass {
         Self::SourceScopePolicy,
         Self::SourceScopeRecord,
         Self::ExecutionOwned,
+        Self::ExecutionMaintenance,
         Self::ExecutionBudget,
         Self::RootBackup,
         Self::ArchiveRoot,
@@ -1540,6 +1555,9 @@ impl SnapshotRecordPolicy {
         use crate::storage::max_encoded_envelope_bytes;
         match self.future_bound {
             SnapshotFutureBound::Actual => Ok(actual_bytes),
+            SnapshotFutureBound::MaintenanceTerm => {
+                crate::execution::owner::MaintenanceTerm::maximum_bytes()
+            }
             SnapshotFutureBound::GenesisHistory => match value {
                 RelativeValue::Directory(d) => match &d.value {
                     crate::root::directory::DirectoryRelativeValue::GenesisHistory(h) => {
@@ -1625,6 +1643,7 @@ impl RelativeValue {
                 _ => C::SourceScopeRecord,
             },
             Self::ExecutionOwner(r) => match &r.value {
+                ExecutionRelativeValue::Maintenance(_) => C::ExecutionMaintenance,
                 ExecutionRelativeValue::Budget(_) => C::ExecutionBudget,
                 _ => C::ExecutionOwned,
             },
@@ -1696,7 +1715,7 @@ pub fn validate_relative_record(
             value,
         });
     }
-    if matches!(k.first(), Some(45..=49 | 53..=54)) {
+    if matches!(k.first(), Some(45..=49 | 53..=54 | 64)) {
         let record = crate::execution::owner::validate_relative_record(auxiliary, k, value)?;
         let scope_id = record.scope_id.clone();
         let revision = record.revision;

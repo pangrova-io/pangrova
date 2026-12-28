@@ -80,6 +80,12 @@ public final class SourceIssuerAuthorityClient {
         if (!SOURCE_SCOPE.equals(this.route.getScopeId())) throw new IllegalArgumentException("Wrong source scope");
     }
 
+    /** The journal must use the same issuer certificate and source cut as its current role proof. */
+    ReadRoute sourceRoute(Channel expected) {
+        if (channel != expected) throw new IllegalArgumentException("Different authentication issuer channel");
+        return route;
+    }
+
     /** Select this actual channel's current dedicated actor; no caller-supplied certificate. */
     public SourceAuthorityActorClient.VerifiedCurrentActor currentIssuerActor(Instant deadline,
             MetaCallDeadline workflow) {

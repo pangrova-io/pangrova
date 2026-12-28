@@ -5,8 +5,6 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -43,7 +41,7 @@ final class QueryJournalIntentCodecTest {
         assertThat(start).isEqualTo("d4069802703d7649c43fa8d78cd4525768a19976dda72722d714f00838a8b00f");
         assertThat(QueryJournalIntentCodec.startCommitment(selector, ACTOR, target, false,
                 DEADLINE.minusSeconds(1))).isNotEqualTo(start);
-        var ref = new ObjectRef(target.target().acknowledged("v1"), target.contentSha256());
+        var ref = new TransferObject(target.target().acknowledged("v1"), target.contentSha256());
         var terminalEvent = UUID.fromString("24242424-2424-2424-2424-242424242424");
         var terminalTarget = target(terminalEvent, "25".repeat(32));
         var terminal = new QueryJournalIntentCodec.TerminalDraft(OWNER, QueryJournalIntentCodec.TerminalState.FINISHED,
@@ -53,7 +51,8 @@ final class QueryJournalIntentCodecTest {
         assertThat(terminalSelector.draftSha256()).isEqualTo(
                 "c1a8bb9feb216cc6d689df2c691aa70a170ee7dfde8a65f0a84468da99322157");
         assertThat(terminalStart).isEqualTo("b49f85e7a7ad923e7b85daae85bc5fddd50fa18b212534e8f3c2aff5bd179844");
-        var terminalRef = new ObjectRef(terminalTarget.target().acknowledged("v2"), terminalTarget.contentSha256());
+        var terminalRef = new TransferObject(terminalTarget.target().acknowledged("v2"),
+                terminalTarget.contentSha256());
         var actions = List.of(
                 QueryJournalIntentCodec.reserve(draft, DEADLINE),
                 QueryJournalIntentCodec.start(selector, ACTOR, false, DEADLINE),
@@ -121,12 +120,12 @@ final class QueryJournalIntentCodecTest {
         var event = UUID.fromString("08080808-0808-0808-0808-080808080808");
         byte[] bytes = "original body".getBytes(StandardCharsets.UTF_8);
         var written = QueryJournalIntentCodec.providerTarget("journal", scope, StorageType.S3, "query", event, bytes);
-        var original = new ObjectRef(written.target().acknowledged("v1"), written.contentSha256());
+        var original = new TransferObject(written.target().acknowledged("v1"), written.contentSha256());
         var expected = QueryJournalIntentCodec.providerTarget("journal", scope, StorageType.S3, "query", event, original);
         assertThat(expected).isEqualTo(written);
         expected.requireMatches(original, bytes.length);
         var otherPath = new ExactObjectRevision.Target(StorageType.OSS, "35".repeat(32), "wrong/path", bytes.length);
-        var foreign = new ObjectRef(otherPath.acknowledged("v1"), original.contentSha256());
+        var foreign = new TransferObject(otherPath.acknowledged("v1"), original.contentSha256());
         var derived = QueryJournalIntentCodec.providerTarget("journal", scope, StorageType.S3, "query", event, foreign);
         assertThat(derived).isEqualTo(written);
         assertThatThrownBy(() -> derived.requireMatches(foreign, bytes.length))
@@ -213,9 +212,9 @@ final class QueryJournalIntentCodecTest {
                 OWNER, finished, new UUID(0, 0), 20_000, initial)).isInstanceOf(IllegalArgumentException.class);
     }
 
-    private static ObjectTarget target(UUID event, String sha) {
+    private static TransferTarget target(UUID event, String sha) {
         String key = "journal/" + Sha256Digests.sha256Hex("query".getBytes(StandardCharsets.UTF_8)) + "/"
                 + event.toString().replace("-", "") + "/" + sha + ".json";
-        return new ObjectTarget(new ExactObjectRevision.Target(StorageType.S3, "05".repeat(32), key, 42), sha);
+        return new TransferTarget(new ExactObjectRevision.Target(StorageType.S3, "05".repeat(32), key, 42), sha);
     }
 }

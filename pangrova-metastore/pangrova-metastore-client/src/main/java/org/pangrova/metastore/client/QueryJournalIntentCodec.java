@@ -4,8 +4,6 @@ import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
 import org.pangrova.metastore.client.QueryJournalAcceptedRecordCodec.AcceptedRecord;
 import org.pangrova.metastore.client.QueryJournalAcceptedRecordCodec.HistoricalOwner;
 
@@ -44,7 +42,7 @@ public final class QueryJournalIntentCodec {
     public record Draft(SourceCatalogIntentCodec.DdlOwner owner, SourceIssuerIntentCodec.Owner subject,
             String idempotencySha256, String requestFingerprint, String admissionSha256,
             Optional<String> assignmentStatementSha256, boolean explicitKey, long retentionMillis,
-            UUID eventId, long timestampMillis, String acceptanceSha256, ObjectTarget target) {
+            UUID eventId, long timestampMillis, String acceptanceSha256, TransferTarget target) {
         public Draft {
             Objects.requireNonNull(owner);
             Objects.requireNonNull(subject);
@@ -79,7 +77,7 @@ public final class QueryJournalIntentCodec {
     }
 
     public record TerminalDraft(SourceCatalogIntentCodec.DdlOwner owner, TerminalState state, UUID eventId,
-            long timestampMillis, ObjectTarget target) {
+            long timestampMillis, TransferTarget target) {
         public TerminalDraft {
             Objects.requireNonNull(owner);
             Objects.requireNonNull(state);
@@ -107,7 +105,7 @@ public final class QueryJournalIntentCodec {
         UUID eventId();
         String acceptanceSha256();
         byte[] canonicalBytes();
-        EncodedJournalIntent reserve(ObjectTarget target, Instant deadline);
+        EncodedJournalIntent reserve(TransferTarget target, Instant deadline);
 
         default boolean terminal() {
             return this instanceof TerminalFields;
@@ -150,11 +148,11 @@ public final class QueryJournalIntentCodec {
         }
 
         @Override
-        public EncodedJournalIntent reserve(ObjectTarget target, Instant deadline) {
+        public EncodedJournalIntent reserve(TransferTarget target, Instant deadline) {
             return QueryJournalIntentCodec.reserve(withTarget(target), deadline);
         }
 
-        public Draft withTarget(ObjectTarget target) {
+        public Draft withTarget(TransferTarget target) {
             return new Draft(owner, subject, idempotencySha256, requestFingerprint, admissionSha256,
                     assignmentStatementSha256, explicitKey, retentionMillis, eventId, timestampMillis,
                     acceptanceSha256, target);
@@ -181,7 +179,7 @@ public final class QueryJournalIntentCodec {
         }
 
         @Override
-        public EncodedJournalIntent reserve(ObjectTarget target, Instant deadline) {
+        public EncodedJournalIntent reserve(TransferTarget target, Instant deadline) {
             return reserveTerminal(new TerminalDraft(owner, state, eventId, timestampMillis, target), deadline);
         }
     }
@@ -197,7 +195,7 @@ public final class QueryJournalIntentCodec {
     }
 
     /** Exact query journal provider object target for one canonical event body. */
-    public static ObjectTarget providerTarget(String keyPrefix, String scopeSha256,
+    public static TransferTarget providerTarget(String keyPrefix, String scopeSha256,
             StorageType provider, String queryId, UUID eventId, byte[] content) {
         Objects.requireNonNull(content);
         return providerTarget(keyPrefix, scopeSha256, provider, queryId, eventId, content.length,
@@ -205,14 +203,14 @@ public final class QueryJournalIntentCodec {
     }
 
     /** Derive the expected target from policy and event identity, never the supplied object's path. */
-    public static ObjectTarget providerTarget(String keyPrefix, String scopeSha256,
-            StorageType provider, String queryId, UUID eventId, ObjectRef original) {
+    public static TransferTarget providerTarget(String keyPrefix, String scopeSha256,
+            StorageType provider, String queryId, UUID eventId, TransferObject original) {
         Objects.requireNonNull(original);
         return providerTarget(keyPrefix, scopeSha256, provider, queryId, eventId, original.revision().sizeBytes(),
                 original.contentSha256());
     }
 
-    private static ObjectTarget providerTarget(String keyPrefix, String scopeSha256, StorageType provider,
+    private static TransferTarget providerTarget(String keyPrefix, String scopeSha256, StorageType provider,
             String queryId, UUID eventId, long contentLength, String contentDigest) {
         AnchorIdentity.requireOrdinaryExecution(queryId);
         requireEvent(eventId);
@@ -228,7 +226,7 @@ public final class QueryJournalIntentCodec {
                 queryId.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         String event = eventId.toString().replace("-", "");
         String objectKey = keyPrefix + "/" + queryDigest + "/" + event + "/" + contentDigest + ".json";
-        return new ObjectTarget(new org.pangrova.common.file.ExactObjectRevision.Target(
+        return new TransferTarget(new org.pangrova.common.file.ExactObjectRevision.Target(
                 provider, scopeSha256, objectKey, contentLength), contentDigest);
     }
 
@@ -240,9 +238,10 @@ public final class QueryJournalIntentCodec {
     }
 
     /** The exact original reserve frame binds its selected target and stable draft digest. */
-    static void requireSelectedReserve(Selector selected, boolean terminal, ObjectTarget exactTarget, ByteString body) {
+    static void requireSelectedReserve(Selector selected, boolean terminal, TransferTarget exactTarget,
+            ByteString body) {
         byte[] raw = body.toByteArray();
-        byte[] target = ImmutableRootRefCodec.encodeTarget(exactTarget, MAX_OBJECT_BYTES);
+        byte[] target = exactTarget.canonicalBytes(MAX_OBJECT_BYTES);
         if (raw.length <= target.length || raw[0] != (terminal ? 7 : 2)
                 || !java.security.MessageDigest.isEqual(target,
                         java.util.Arrays.copyOfRange(raw, raw.length - target.length, raw.length))
@@ -291,13 +290,13 @@ public final class QueryJournalIntentCodec {
     }
 
     /** Exact original START semantic commitment bound to selected target and actor. */
-    public static String startCommitment(Selector selector, ProviderActor actor, ObjectTarget target,
+    public static String startCommitment(Selector selector, ProviderActor actor, TransferTarget target,
             boolean terminal, Instant originalStartDeadline) {
         var op = operationId(terminal ? 8 : 3, selector);
         return HexFormat.of().formatHex(hash(START_DOMAIN, encode(out -> {
             out.write(digestBytes(selector.draftSha256()));
             writeActor(out, actor);
-            out.write(ImmutableRootRefCodec.encodeTarget(target, MAX_OBJECT_BYTES));
+            out.write(target.canonicalBytes(MAX_OBJECT_BYTES));
             frame(out, op);
             SourceIssuerIntentCodec.writeInstant(out, originalStartDeadline);
         })));
@@ -305,7 +304,7 @@ public final class QueryJournalIntentCodec {
 
     /** Retains the original immutable version from the actual joined provider ACK. */
     public static EncodedJournalIntent acknowledge(Selector selector, ProviderActor actor, String startSha256,
-            ObjectTarget target, ObjectRef original, boolean terminal, Instant deadline) {
+            TransferTarget target, TransferObject original, boolean terminal, Instant deadline) {
         return action(terminal ? 9 : 4, selector, deadline, out -> {
             writeSelector(out, selector);
             writeActor(out, actor);
@@ -315,7 +314,8 @@ public final class QueryJournalIntentCodec {
 
     /** Independently verified original canonical event and exact version. */
     public static EncodedJournalIntent verify(Selector selector, ProviderActor actor, String startSha256,
-            ObjectTarget target, ObjectRef original, String observedDraftSha256, boolean terminal, Instant deadline) {
+            TransferTarget target, TransferObject original, String observedDraftSha256, boolean terminal,
+            Instant deadline) {
         if (!java.security.MessageDigest.isEqual(digestBytes(observedDraftSha256),
                 digestBytes(selector.draftSha256()))) {
             throw invalid();
@@ -412,12 +412,12 @@ public final class QueryJournalIntentCodec {
         new EventFields(value.owner(), value.subject(), value.idempotencySha256(), value.requestFingerprint(),
                 value.admissionSha256(), value.assignmentStatementSha256(), value.explicitKey(),
                 value.retentionMillis(), value.eventId(), value.timestampMillis(), value.acceptanceSha256()).write(out);
-        out.write(ImmutableRootRefCodec.encodeTarget(value.target(), MAX_OBJECT_BYTES));
+        out.write(value.target().canonicalBytes(MAX_OBJECT_BYTES));
     }
 
     private static void writeTerminal(DataOutputStream out, TerminalDraft value) throws IOException {
         writeTerminalFields(out, value.owner(), value.state(), value.eventId(), value.timestampMillis());
-        out.write(ImmutableRootRefCodec.encodeTarget(value.target(), MAX_OBJECT_BYTES));
+        out.write(value.target().canonicalBytes(MAX_OBJECT_BYTES));
     }
 
     /** Owner bytes followed by the state tag, event UUID and timestamp, all fixed width after the owner. */
@@ -451,11 +451,11 @@ public final class QueryJournalIntentCodec {
         out.writeLong(actor.enrollmentRevision());
     }
 
-    private static void writeOriginal(DataOutputStream out, String startSha256, ObjectTarget target,
-            ObjectRef original) throws IOException {
+    private static void writeOriginal(DataOutputStream out, String startSha256, TransferTarget target,
+            TransferObject original) throws IOException {
         target.requireMatches(original, MAX_OBJECT_BYTES);
         out.write(digestBytes(startSha256));
-        ImmutableRootRefCodec.writeObject(out, original);
+        original.encodeTo(out);
     }
 
     private static void requireEvent(UUID event) {

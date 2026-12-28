@@ -4,6 +4,8 @@ import org.pangrova.config.MetaDeploymentSettings;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.MetaClient;
 import org.pangrova.metastore.client.MetaClientConfig;
+import org.pangrova.metastore.client.SelectedMetaScope;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 
 import java.util.Objects;
 import java.util.Arrays;
@@ -29,6 +31,10 @@ public final class MetaClientDeployment implements AutoCloseable {
 
     public MetaClient client() { return client; }
     public MetaRoute route() { return route; }
+    /** Binds the initial root to this exact deployment channel. */
+    public SelectedMetaScope rootScope() {
+        return SelectedMetaScope.bind(client, MetaWireCodec.encodeRoute(route));
+    }
     public org.pangrova.metastore.client.MetaBackupAuthorityClient backupAuthority(
             String logicalId, String processIncarnation) {
         return client.backupAuthority(route, logicalId, processIncarnation);

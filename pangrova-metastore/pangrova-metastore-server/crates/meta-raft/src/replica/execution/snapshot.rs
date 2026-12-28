@@ -251,6 +251,7 @@ pub(in crate::replica) struct ExecutionAccounting {
     task_window_rows: u64,
     expected_task_window_rows: u64,
     released_task_records: u64,
+    maintenance_seen: bool,
     bytes: u64,
 }
 impl ExecutionAccounting {
@@ -351,6 +352,23 @@ impl ExecutionAccounting {
                 Some(&mut self.owners)
             }
             RelativeValue::ExecutionOwner(row) => match &row.value {
+                ExecutionRelativeValue::Maintenance(term) => {
+                    if let Some(term) = term {
+                        let key = state::clock_key(g, EXECUTION_OWNER_SCOPE).map_err(err)?;
+                        let (revision, floor) =
+                            state::decode_clock(&need(view, Family::State, &key)?).map_err(err)?;
+                        prior(revision, manifest)?;
+                        if term.acquired_at > floor || record.revision > revision {
+                            return Err(err(
+                                "maintenance term exceeds the committed execution clock",
+                            ));
+                        }
+                    }
+                    if std::mem::replace(&mut self.maintenance_seen, true) {
+                        return Err(err("duplicate maintenance term slot"));
+                    }
+                    None
+                }
                 ExecutionRelativeValue::Budget(v) => {
                     if v != &budget {
                         return Err(err("execution scan budget selected mismatch"));
@@ -537,6 +555,9 @@ impl ExecutionAccounting {
             ));
         }
         if let Some(b) = self.budget {
+            if !self.maintenance_seen {
+                return Err(err("execution scope missing maintenance term slot"));
+            }
             if self.released_task_records != b.released_task_records {
                 return Err(err("released task row count differs from committed budget"));
             }

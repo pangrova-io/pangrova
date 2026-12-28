@@ -31,6 +31,8 @@ public final class ExecutionOwnerOperation {
         return original.hasReserveCoordinatorWork() || original.hasExitCoordinatorWork();
     }
 
+    boolean isMaintenance() { return ExecutionOwnerIntentCodec.maintenance(original); }
+
     boolean isRenewal() { return original.hasRenewOwned(); }
 
     /** Local rejection leaves the original unsent. Once dispatched, it can only be resolved. */

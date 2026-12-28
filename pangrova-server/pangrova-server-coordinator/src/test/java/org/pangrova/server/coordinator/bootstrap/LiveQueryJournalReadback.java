@@ -7,20 +7,20 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
-import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.TransferObject;
 import org.pangrova.metastore.client.MetaCallDeadline;
-import org.pangrova.metastore.client.MetaClient;
 import org.pangrova.metastore.client.QueryJournalAcceptedRecordCodec.AcceptedRecord;
 import org.pangrova.metastore.client.QueryJournalAcceptedRecordCodec.HistoricalOwner;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient.RetainedCondition;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient.VerifiedAcceptance;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient.VerifiedAcceptedFrame;
+import org.pangrova.metastore.client.QueryJournalAuthorityClient;
 import org.pangrova.metastore.client.QueryJournalIntentCodec;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.EventFields;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.TerminalFields;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.TerminalState;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
+import org.pangrova.metastore.client.SourceIssuerAuthorityClient;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec;
 import org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment;
 import org.pangrova.protocol.meta.v1.QueryJournalProviderPolicyObservation;
@@ -87,14 +87,13 @@ public record LiveQueryJournalReadback(ExecutionAnchor grant, JournalEventContex
 
     public record Journal(AcceptedRecord record, long revision, QueryJournalProviderPolicyObservation policy) {}
 
-    public Journal verify(MetaRoute source, MetaRoute execution, CurrentCoordinatorEnrollment enrollment,
-            MetaClient issuer, MetaClient provider, JournalStorage objects) throws IOException {
+    public Journal verify(SourceIssuerAuthorityClient source, QueryJournalAuthorityClient reader,
+            QueryJournalAuthorityClient storage, CurrentCoordinatorEnrollment enrollment, JournalStorage objects)
+            throws IOException {
         assertEquals(versions, objects.versions());
-        var reader = issuer.queryJournalAuthority(execution);
-        var storage = provider.queryJournalAuthority(execution);
         var deadline = MetaCallDeadline.absoluteAfter(CALL);
         var workflow = MetaCallDeadline.start(deadline, CALL);
-        var issuerActor = issuer.sourceIssuerAuthority(source).currentIssuerActor(deadline, workflow);
+        var issuerActor = source.currentIssuerActor(deadline, workflow);
         var providerActor = storage.currentProviderActor(deadline, workflow);
         String key = QueryRequestFingerprint.keyDigest(selection.isPresent() ? ALTER_KEY : KEY);
         var conflict = reader.readAcceptance(source, SUBJECT, key, fingerprint("SHOW SCHEMAS"), issuerActor,
@@ -167,7 +166,7 @@ public record LiveQueryJournalReadback(ExecutionAnchor grant, JournalEventContex
     }
 
     private void requireOriginal(JournalStorage objects, VerifiedAcceptedFrame frame, MetaCallDeadline workflow,
-            UUID eventId, ObjectRef reference, byte[] content) {
+            UUID eventId, TransferObject reference, byte[] content) {
         var location = objects.location();
         var target = QueryJournalIntentCodec.providerTarget(location.baseKey(), location.revisionScopeSha256(),
                 location.profile().type(), grant.executionId(), eventId, content);

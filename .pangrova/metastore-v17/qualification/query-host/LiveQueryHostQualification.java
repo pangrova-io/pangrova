@@ -166,13 +166,16 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                 : LiveMetaQueryHost.verify(configuration(deployment, routes), storage,
                         process.coordinatorPort(), process.internalKey(), unresolved, process::verify);
         return new LiveQueryHostScenario.Publication<>(published.identity(), observation -> {
-            published.requireClosed(observation.issuer(), observation.source());
-            var show = published.journal().verify(observation.source(), observation.execution(),
-                    observation.enrollment(), observation.issuer(), observation.provider(), storage);
+            var source = observation.issuer().sourceIssuerAuthority(observation.source());
+            var reader = observation.issuer().queryJournalAuthority(observation.execution());
+            var provider = observation.provider().queryJournalAuthority(observation.execution());
+            published.requireClosed(source);
+            var show = published.journal().verify(source, reader, provider,
+                    observation.enrollment(), storage);
             assertEquals(routes.catalog().isPresent() && !routes.semantic(), published.alteration().isPresent());
             if (published.alteration().isEmpty()) return new Journals(show, Optional.empty());
-            var alteration = published.alteration().orElseThrow().verify(observation.source(), observation.execution(),
-                    observation.enrollment(), observation.issuer(), observation.provider(), storage);
+            var alteration = published.alteration().orElseThrow().verify(source, reader, provider,
+                    observation.enrollment(), storage);
             System.out.println("PASS ALTER original event pair, exact journal versions and physical retirement");
             return new Journals(show, Optional.of(alteration));
         }, (reader, journals) -> {

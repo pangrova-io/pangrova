@@ -1,8 +1,6 @@
 package org.pangrova.metastore.client;
 
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.ProviderEvent;
 import org.pangrova.protocol.meta.v1.QueryJournalProviderPolicyObservation;
 import org.pangrova.protocol.meta.v1.RootQueryJournalProviderPolicy;
@@ -36,7 +34,7 @@ final class LocalJournalObjects {
         assertEquals(policy.getMaximumEventBytes(), actual.getMaximumEventBytes());
     }
 
-    ObjectTarget target(ProviderEvent event) {
+    TransferTarget target(ProviderEvent event) {
         var scope = HexFormat.of().formatHex(policy.getProviderScopeSha256().toByteArray());
         var target = QueryJournalIntentCodec.providerTarget(policy.getExactKeyPrefix(), scope, StorageType.S3,
                 event.owner().anchor().executionId(), event.eventId(), event.canonicalBytes());
@@ -44,11 +42,11 @@ final class LocalJournalObjects {
         return target;
     }
 
-    ObjectRef putOriginal(ObjectTarget reserved, byte[] original) throws IOException {
+    TransferObject putOriginal(TransferTarget reserved, byte[] original) throws IOException {
         return storage.putOriginal(reserved, original);
     }
 
-    void requireOriginal(ProviderEvent event, ObjectRef actual) throws IOException {
+    void requireOriginal(ProviderEvent event, TransferObject actual) throws IOException {
         storage.requireOriginal(target(event), actual, event.canonicalBytes(), policy.getMaximumEventBytes());
     }
 

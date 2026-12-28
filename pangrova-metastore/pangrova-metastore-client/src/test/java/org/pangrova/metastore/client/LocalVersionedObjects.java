@@ -1,8 +1,6 @@
 package org.pangrova.metastore.client;
 
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
-import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -18,13 +16,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Test-only immutable storage. Each role has its own private root and exact versions. */
 record LocalVersionedObjects(Path root) {
-    private Path slot(ObjectTarget target) {
+    private Path slot(TransferTarget target) {
         var directory = root.resolve(target.target().objectKey()).normalize();
         assertTrue(directory.startsWith(root) && !directory.equals(root));
         return directory;
     }
 
-    ObjectRef putOriginal(ObjectTarget reserved, byte[] original) throws IOException {
+    TransferObject putOriginal(TransferTarget reserved, byte[] original) throws IOException {
         assertEquals(reserved.target().sizeBytes(), original.length);
         assertEquals(reserved.contentSha256(), Sha256Digests.sha256Hex(original));
         Path directory = slot(reserved);
@@ -40,10 +38,10 @@ record LocalVersionedObjects(Path root) {
             channel.force(true);
         }
         assertEquals(original.length, Files.size(file));
-        return new ObjectRef(reserved.target().acknowledged(version), reserved.contentSha256());
+        return new TransferObject(reserved.target().acknowledged(version), reserved.contentSha256());
     }
 
-    void requireOriginal(ObjectTarget target, ObjectRef actual, byte[] original, long limit) throws IOException {
+    void requireOriginal(TransferTarget target, TransferObject actual, byte[] original, long limit) throws IOException {
         target.requireMatches(actual, limit);
         String version = actual.revision().versionId();
         assertEquals(UUID.fromString(version).toString(), version);

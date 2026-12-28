@@ -44,6 +44,7 @@ use meta_protocol::{
 use meta_storage::{BatchLimits, Family, GroupDb, GroupDirectory};
 use openraft::storage::RaftStateMachine;
 use std::{fs, path::PathBuf, sync::Arc};
+mod maintenance;
 mod semantic;
 #[path = "../../../../testing/source_bootstrap.rs"]
 mod source_vectors;
@@ -2255,6 +2256,7 @@ async fn check_delayed_exit(
 
 #[derive(Debug)]
 enum JournalScenario {
+    Maintenance,
     Semantic,
     SharedReceiptReserve,
     RetirementHistory,
@@ -2535,7 +2537,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         &provider,
         match scenario {
             JournalScenario::RetirementHistory => MIN_EXECUTION_RECEIPTS + 3,
-            JournalScenario::Semantic => MIN_EXECUTION_RECEIPTS + 80,
+            JournalScenario::Semantic | JournalScenario::Maintenance => MIN_EXECUTION_RECEIPTS + 80,
             _ => MIN_EXECUTION_RECEIPTS,
         },
         if matches!(scenario, JournalScenario::Semantic) {
@@ -2545,6 +2547,30 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         },
     )
     .await;
+    if matches!(scenario, JournalScenario::Maintenance) {
+        let (mut owner, term) = Box::pin(maintenance::transfer(&db, &sm, f, apply_limits)).await;
+        let selected = sm.applied_state().await.unwrap();
+        drop(sm);
+        drop(db);
+        let identity = crate::replica::physical_identity(&place).unwrap();
+        let db = GroupDb::open_existing(&directory, &identity, batch).unwrap();
+        let mut sm = RaftReplica::claim(
+            db.clone(),
+            batch,
+            entry,
+            apply_limits,
+            snapshot,
+            runtime,
+            Arc::new(tokio::sync::Semaphore::new(2)),
+            &place,
+            provider,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sm.applied_state().await.unwrap(), selected);
+        Box::pin(maintenance::after_restart(&db, &sm, &mut owner, term)).await;
+        return;
+    }
     let g = generation(&db);
     let (_, source, _) = state::decode_route(&value(
         &db,
