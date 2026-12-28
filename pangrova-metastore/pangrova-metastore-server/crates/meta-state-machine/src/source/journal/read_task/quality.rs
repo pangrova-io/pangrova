@@ -39,7 +39,7 @@ pub(in crate::source) fn quality_expiry(
     let Some(floor) = selected_floor_deadline(selected, route, now, selected.applied)? else {
         return Ok(None);
     };
-    let Some(child_expiry) = borrowed(
+    let Some(child) = borrowed(
         selected,
         &owner.anchor,
         child_execution_id,
@@ -75,12 +75,12 @@ pub(in crate::source) fn quality_expiry(
         return Ok(None);
     }
     let expiry = owner_expiry(&owner, Some(&admission))
-        .min(child_expiry)
+        .min(child.anchor.expires_at)
         .min(floor);
     Ok((!selected.exhausted && expiry > now).then_some(expiry))
 }
 
-fn live_work(parent: &AnchorState, tenant: &str, now: InstantValue) -> bool {
+pub(super) fn live_work(parent: &AnchorState, tenant: &str, now: InstantValue) -> bool {
     let grant = &parent.anchor;
     !parent.retired
         && parent.recovery_drain_state == 0
@@ -97,13 +97,13 @@ fn live_work(parent: &AnchorState, tenant: &str, now: InstantValue) -> bool {
 
 /// Borrowing preserves the parent's single charge. The reverse binding is created
 /// once. A renewal changes the anchor revision without moving either tenant row.
-fn borrowed(
+pub(super) fn borrowed(
     selected: &mut Selected<'_, '_>,
     parent: &AnchorState,
     execution: &str,
     token: i64,
     now: InstantValue,
-) -> io::Result<Option<InstantValue>> {
+) -> io::Result<Option<AnchorState>> {
     let g = selected.generation;
     let grant = &parent.anchor;
     let Some((revision, child)) = selected.execution_anchor(execution, |a| {
@@ -120,7 +120,8 @@ fn borrowed(
     let Some(slot) = QuerySlot::for_anchor(parent) else {
         return Ok(None);
     };
-    if child.recovery_drain_state != 0
+    if child.retired
+        || child.recovery_drain_state != 0
         || child.coordinator_work.is_some()
         || child.anchor.acquired_at > now
         || child.anchor.expires_at <= now
@@ -155,7 +156,7 @@ fn borrowed(
     {
         return Ok(None);
     }
-    Ok(Some(child.anchor.expires_at))
+    Ok(Some(child))
 }
 
 #[cfg(test)]

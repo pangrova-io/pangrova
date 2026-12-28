@@ -63,3 +63,24 @@ pub const MAX_TASK_WINDOW_TASK_ID_CHARS: usize = 256;
 
 #[cfg(test)]
 mod tests;
+
+/// Two disjoint, single-use task purposes for borrowed quality reads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QualityReadStage {
+    Counts,
+    Samples,
+}
+
+impl QualityReadStage {
+    pub const fn window(self) -> &'static [u8] {
+        match self {
+            Self::Counts => b"quality-counts-output/v1",
+            Self::Samples => b"quality-samples-output/v1",
+        }
+    }
+    pub fn for_window(id: &[u8]) -> Option<Self> {
+        [Self::Counts, Self::Samples]
+            .into_iter()
+            .find(|stage| id == stage.window())
+    }
+}

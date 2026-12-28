@@ -53,6 +53,11 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
     record Authorized(CatalogSnapshot catalog, IcebergInputReader.Target target, Input input, Policy policy) {}
 
     static Authorized load(SelectedTableRead read, CoordinatorMetaCatalogAuthority.Access access) {
+        return load(read, access, Optional.empty());
+    }
+
+    static Authorized load(SelectedTableRead read, CoordinatorMetaCatalogAuthority.Access access,
+            Optional<IcebergInputReader.Child> child) {
         var key = read.name();
         var deployment = read.deployment();
         var catalog = access.catalog(key.catalog()).orElseThrow(MetaTableReadAuthorization::denied);
@@ -67,7 +72,7 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
         var snapshot = new IcebergInputReader.Snapshot(read.headRevision(), read.snapshot(), read.headSha256());
         var result = access.runtime().managedIcebergCatalogAuthority().inputs().read(target,
                 Optional.of(UUID.fromString(read.identity().formatTableUuid())), Optional.of(snapshot),
-                Optional.empty(), access.deadline(), access.workflow());
+                child, access.deadline(), access.workflow());
         if (!(result instanceof Input input)) throw denied();
         var policy = Policy.require(read, input);
         access.requireLive();

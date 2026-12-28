@@ -20,6 +20,12 @@ impl SignedReadTaskApproval {
     pub const MAX_BYTES: usize = 3072;
     const ICEBERG: &[u8] = b"\xffICE";
 
+    const QUALITY: &[u8] = b"\xffQUA";
+
+    pub fn is_quality(&self) -> bool {
+        self.raw.starts_with(Self::QUALITY)
+    }
+
     pub fn is_iceberg(&self) -> bool {
         self.raw.starts_with(Self::ICEBERG)
     }
@@ -37,11 +43,16 @@ impl SignedReadTaskApproval {
             return None;
         }
         let mut input = self.raw.as_slice();
-        let iceberg = if self.is_iceberg() {
+        let (iceberg, quality) = if self.is_quality() {
+            input = input.strip_prefix(Self::QUALITY)?;
+            let iceberg = iceberg_selection(&mut input)?;
+            let purpose = quality_selection(&mut input, intent)?;
+            (Some(Box::new(iceberg)), Some(purpose))
+        } else if self.is_iceberg() {
             input = input.strip_prefix(Self::ICEBERG)?;
-            Some(Box::new(iceberg_selection(&mut input)?))
+            (Some(Box::new(iceberg_selection(&mut input)?)), None)
         } else {
-            None
+            (None, None)
         };
         let tenant = text(&mut input)?;
         let principal = text(&mut input)?;
@@ -64,7 +75,9 @@ impl SignedReadTaskApproval {
             return None;
         }
         let prefix = self.raw.get(..self.raw.len().checked_sub(input.len())?)?;
-        let mut message = if iceberg.is_some() {
+        let mut message = if quality.is_some() {
+            b"pangrova.quality-read-task.v1\0".to_vec()
+        } else if iceberg.is_some() {
             b"pangrova.iceberg-read-task.v1\0".to_vec()
         } else {
             b"pangrova.table-free-task.v1\0".to_vec()
@@ -94,6 +107,7 @@ impl SignedReadTaskApproval {
         .ok()?;
         Some(ReadTaskApproval {
             iceberg,
+            quality,
             tenant,
             principal,
             acceptance_sha256,
@@ -108,18 +122,48 @@ impl SignedReadTaskApproval {
     }
 }
 
+fn number(input: &mut &[u8]) -> Option<u64> {
+    let value = u64::from_be_bytes(input.split_off(..8)?.try_into().ok()?);
+    (value > 0 && value <= i64::MAX as u64).then_some(value)
+}
+
+fn digest(input: &mut &[u8]) -> Option<[u8; 32]> {
+    let hash = input.split_off(..32)?.try_into().ok()?;
+    (hash != [0; 32]).then_some(hash)
+}
+
+fn quality_selection(
+    input: &mut &[u8],
+    intent: &WorkerExecutionProofIntent,
+) -> Option<meta_protocol::managed::iceberg::QualityTaskApproval> {
+    use meta_protocol::{managed::iceberg::QualityTaskApproval, task::window::QualityReadStage};
+    let parent = text(input)?;
+    let parent_token = i64::try_from(number(input)?).ok()?;
+    let rule_id = number(input)?;
+    let rule_revision = number(input)?;
+    if parent == intent.execution || parent_token >= intent.fencing_token || rule_id > rule_revision
+    {
+        return None;
+    }
+    let stage = match *input.split_off_first()? {
+        1 => QualityReadStage::Counts,
+        2 => QualityReadStage::Samples,
+        _ => return None,
+    };
+    Some(QualityTaskApproval {
+        parent,
+        parent_token,
+        rule_id,
+        rule_revision,
+        stage,
+        expression_sha256: digest(input)?,
+    })
+}
+
 fn iceberg_selection(
     input: &mut &[u8],
 ) -> Option<meta_protocol::managed::iceberg::IcebergTaskSelection> {
     use meta_protocol::managed::iceberg::{IcebergSnapshot, IcebergTaskSelection};
-    fn number(input: &mut &[u8]) -> Option<u64> {
-        let value = u64::from_be_bytes(input.split_off(..8)?.try_into().ok()?);
-        (value > 0 && value <= i64::MAX as u64).then_some(value)
-    }
-    fn digest(input: &mut &[u8]) -> Option<[u8; 32]> {
-        let hash = input.split_off(..32)?.try_into().ok()?;
-        (hash != [0; 32]).then_some(hash)
-    }
     // The Worker verifies the exact Substrait bytes before forwarding the
     // original seal. Both the plan hash and the seal are covered by the signature.
     digest(input)?;

@@ -46,22 +46,38 @@ import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.sha256;
 public final class ReadTaskWindow {
     /** Distinct window identities prevent a literal read from authorizing a split. */
     public static final class Source {
-        public static final Source TABLE_FREE = new Source(null);
+        public static final Source TABLE_FREE = new Source(null, "table-free-output/v1");
         private final DataSplit split;
 
-        private Source(DataSplit split) {
+        private final ByteString window;
+
+        private Source(DataSplit split, String id) {
             this.split = split;
+            this.window = ByteString.copyFromUtf8(id);
         }
 
         /** Keep the admitted source for the terminal Native report, including its original split ID. */
         public static Source iceberg(DataSplit split) {
+            return managed(split, "iceberg-read-output/v1");
+        }
+
+        /** A child has one exclusive task output, distinct from every foreground window. */
+        public static Source quality(DataSplit split, int purpose) {
+            return managed(split, switch (purpose) {
+                case 1 -> "quality-counts-output/v1";
+                case 2 -> "quality-samples-output/v1";
+                default -> throw new IllegalArgumentException("Unrecognized quality read purpose");
+            });
+        }
+
+        private static Source managed(DataSplit split, String window) {
             require(split.hasIcebergExactTableRoot(), "Missing Iceberg table root");
             ExactSourceReadContract.require(split);
-            return new Source(split);
+            return new Source(split, window);
         }
 
         public ByteString id() {
-            return ByteString.copyFromUtf8(split == null ? "table-free-output/v1" : "iceberg-read-output/v1");
+            return window;
         }
 
         private boolean matches(TaskReport report) {

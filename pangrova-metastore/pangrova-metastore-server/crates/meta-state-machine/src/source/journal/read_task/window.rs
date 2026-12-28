@@ -10,9 +10,13 @@ use meta_protocol::task::window::{
 pub(super) enum Issued {
     TableFree(u64),
     Iceberg(u64),
+    Quality(u64, meta_protocol::task::window::QualityReadStage),
 }
 impl Issued {
     pub(super) fn new(revision: u64, approval: &ReadTaskApproval) -> Self {
+        if let Some(q) = &approval.quality {
+            return Self::Quality(revision, q.stage);
+        }
         match &approval.iceberg {
             Some(_) => Self::Iceberg(revision),
             None => Self::TableFree(revision),
@@ -22,6 +26,7 @@ impl Issued {
         match self {
             Self::TableFree(r) => (r, b"table-free-output/v1"),
             Self::Iceberg(r) => (r, b"iceberg-read-output/v1"),
+            Self::Quality(r, stage) => (r, stage.window()),
         }
     }
 }

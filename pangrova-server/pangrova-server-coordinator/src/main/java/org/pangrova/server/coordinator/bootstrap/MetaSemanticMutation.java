@@ -1,7 +1,5 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import io.grpc.Status;
-import io.grpc.StatusRuntimeException;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.metastore.client.MetaCallDeadline;
@@ -25,7 +23,6 @@ import org.pangrova.semantic.api.version.SemanticViewVersion;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorMetaCatalogAuthority.SemanticStatement;
 
 import java.io.IOException;
-import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
@@ -33,7 +30,6 @@ import java.util.OptionalLong;
 
 /** One foreground statement and the original immutable-object transfer, with no replay of PUT. */
 final class MetaSemanticMutation {
-    private static final Duration ACK_TIMEOUT = Duration.ofSeconds(5);
     private final SemanticStatement selected;
     private final StatementExecutionContext context;
     private final MetaQueryJournalPublisher.InitialQueryEvent binding;
@@ -89,26 +85,8 @@ final class MetaSemanticMutation {
                 new SemanticDefinitionAuthorityClient.Create(prepared.target(), ifNotExists, actor));
         var reservation = commit(coordinator, intent, new SourceObjectTransfer.Reserve());
         if (reservation.getExisting()) return reservation;
-        requireCurrent();
-        var started = provider.mutate(intent, new SourceObjectTransfer.Start(), deadline, workflow);
-        if (started instanceof Unavailable unavailable) throw rejected(unavailable.reason());
-        if (!(started instanceof SourceObjectTransfer.Entered entered)) {
-            throw new IOException("Semantic definition transfer requires a new START");
-        }
-        String proof = entered.claimStart(intent, deadline, workflow);
-        requireCurrent();
-        var original = storage.submit(prepared, workflow);
-        // The provider owns the original ACK even if foreground authorization expired during the upload.
-        var custody = MetaCallDeadline.absoluteAfter(ACK_TIMEOUT);
-        var ack = submitOnce(provider, intent, new SourceObjectTransfer.Ack(proof, original),
-                custody, MetaCallDeadline.start(custody, ACK_TIMEOUT));
-        requireCommitted(ack);
-        requireCurrent();
-        var verified = storage.read(scope.tenant(), original, version.definitionSha256(),
-                workflow, this::requireCurrent);
-        if (!verified.equals(version.definitionJson())) throw new IOException("Original definition differs");
-        commit(provider, intent, new SourceObjectTransfer.Verify(proof, original));
-        return commit(coordinator, intent, new SourceObjectTransfer.Commit(proof, original));
+        return storage.objects().transfer(prepared, intent, provider, coordinator, deadline, workflow,
+                this::requireCurrent).getSemantic();
     }
 
     Optional<SemanticViewPublication> publish(SemanticViewVersion target, OptionalLong expectedEpoch,
@@ -118,7 +96,7 @@ final class MetaSemanticMutation {
             throw new AccessDeniedException("Semantic publication requires a validated target and original publisher");
         }
         var intent = attest(target, List.of(), new SemanticDefinitionAuthorityClient.Publish(expectedEpoch));
-        var result = submitOnce(coordinator, intent, new SemanticDefinitionAuthorityClient.PublishVersion(),
+        var result = coordinator.mutateOrResolve(intent, new SemanticDefinitionAuthorityClient.PublishVersion(),
                 deadline, workflow);
         requireCurrent();
         if (result instanceof Unavailable error && error.reason() == Reason.STALE_PUBLICATION_EPOCH) {
@@ -131,27 +109,9 @@ final class MetaSemanticMutation {
 
     private SourceSemanticOutcome commit(SemanticDefinitionAuthorityClient client, Intent intent, Action action) {
         requireCurrent();
-        var result = submitOnce(client, intent, action, deadline, workflow);
+        var result = client.mutateOrResolve(intent, action, deadline, workflow);
         requireCurrent();
         return requireCommitted(result);
-    }
-
-    /** Resolve only the original request after an uncertain reply. No retransmission or new START. */
-    private static SourceObjectTransfer.MutationResult submitOnce(
-            SemanticDefinitionAuthorityClient client, Intent intent, Action action,
-            Instant deadline, MetaCallDeadline workflow) {
-        try {
-            var result = client.mutate(intent, action, deadline, workflow);
-            if (!(result instanceof Unavailable error) || error.reason() != Reason.UNAVAILABLE) return result;
-        } catch (StatusRuntimeException failure) {
-            var code = failure.getStatus().getCode();
-            if (code != Status.Code.UNAVAILABLE && code != Status.Code.DEADLINE_EXCEEDED) throw failure;
-        }
-        workflow.requireLive();
-        var resolved = client.resolve(intent, action, deadline, deadline, workflow);
-        if (resolved instanceof Committed committed) return committed;
-        if (resolved instanceof Unavailable error) return error;
-        throw rejected(Reason.UNAVAILABLE);
     }
 
     private static SourceSemanticOutcome requireCommitted(SourceObjectTransfer.MutationResult result) {

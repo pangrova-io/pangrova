@@ -121,10 +121,7 @@ final class HighAvailabilityBootstrap {
         CoordinatorShutdownSequence.drainQueries(coordinator);
         stopQueryScheduling();
         CoordinatorShutdownSequence.stopHealthScheduler(healthScheduler, schedulerExecutor);
-        // BUG-D24 fix: close the HA service to release the leader lease,
-        // persist orphaned queries, and unregister from the coordinator registry.
-        // Without this, graceful shutdown leaves a stale lease (delaying failover),
-        // loses in-flight queries, and leaves a stale registry entry.
+        // The HA process owns the single bulk yield, after physical drain and scheduler termination.
         haService.close();
     }
 
@@ -147,7 +144,7 @@ final class HighAvailabilityBootstrap {
 
     private void startHA() {
         coordinator = new PangrovaCoordinator(
-                config.coordinatorId(), queryManager, workerManager, haService);
+                config.coordinatorId(), queryManager, workerManager);
         coordinator.start();
         if (queryOnly) {
             haService.start(config.coordinatorId());

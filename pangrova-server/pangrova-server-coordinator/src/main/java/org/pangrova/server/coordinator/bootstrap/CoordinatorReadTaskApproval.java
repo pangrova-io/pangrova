@@ -39,13 +39,9 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, Function<String
         var workflow = MetaCallDeadline.start(limit, Duration.ofSeconds(5));
         runtime.requireConfirmedReady(workflow);
         var state = states.apply(seal.getAttempt().getQueryOrJobId());
-        boolean managed = request.taskRequest().getSplitsCount() != 0;
-        var admission = managed ? MetaReadAdmission.require(state, tasks, request)
-                : MetaTableFreeReadTask.requireOriginal(state, tasks, request, seal);
-        var selected = managed ? requireIceberg(state, request, seal, admission.sql()) : ByteString.EMPTY;
-        var source = managed ? ReadTaskWindow.Source.iceberg(request.taskRequest().getSplits(0))
-                : ReadTaskWindow.Source.TABLE_FREE;
-        String commitment = state.journalAcceptanceSha256(admission);
+        var read = select(state, request, seal);
+        var source = read.source();
+        String commitment = read.commitment();
         var original = state.journalGrant();
         var current = runtime.currentReadOwner(original.executionId(), limit, workflow);
         var expires = approvalExpiry(original, current, limit);
@@ -62,22 +58,18 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, Function<String
             if (!digest.equals(enrollment.getCertificateSha256())) {
                 throw new IllegalStateException("Read approval requires the enrolled Coordinator certificate");
             }
-            var approval = ReadTaskApproval.sign(selected, runtime.rootRoute(), seal,
+            var approval = ReadTaskApproval.sign(read.selection(), runtime.rootRoute(), seal,
                     subject.getTenantId(),
                     subject.getPrincipal(), commitment, worker.workerId(), enrollment.getEnrollmentRevision(),
                     expires, leaf, PemMutualTls.privateKey(settings.privateKey()));
             runtime.requireConfirmedReady(workflow);
-            if (!state.journalAcceptanceSha256(admission).equals(commitment)
-                    || !Instant.now().isBefore(expires)) {
+            if (!Instant.now().isBefore(expires) || !read.same(select(state, request, seal))) {
                 throw new IllegalStateException("Original read admission expired during selection");
             }
             var expiry = approvalExpiry(original, current, Instant.ofEpochMilli(seal.getDeadlineEpochMs()));
             windows.issue(runtime, recovery, source, seal, subject.getTenantId(), expiry, expires, workflow);
             runtime.requireConfirmedReady(workflow);
-            var originalEvent = managed ? MetaReadAdmission.require(state, tasks, request)
-                    : MetaTableFreeReadTask.requireOriginal(state, tasks, request, seal);
-            if (!state.journalAcceptanceSha256(originalEvent).equals(commitment)
-                    || managed && !selected.equals(requireIceberg(state, request, seal, originalEvent.sql()))) {
+            if (!read.same(select(state, request, seal))) {
                 throw new IllegalStateException("Lost original read acceptance before send");
             }
             return approval;
@@ -86,20 +78,47 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, Function<String
         }
     }
 
-    private static ByteString requireIceberg(QueryStateMachine state, SubmitTaskRequest request,
-            TaskAdmissionSealRequest seal, String sql) {
+    private record Read(String commitment, ByteString selection, ReadTaskWindow.Source source) {
+        boolean same(Read other) {
+            return commitment.equals(other.commitment) && selection.equals(other.selection)
+                    && source.id().equals(other.source.id());
+        }
+    }
+
+    private Read select(QueryStateMachine state, SubmitTaskRequest request, TaskAdmissionSealRequest seal) {
+        var task = request.taskRequest();
+        if (task.getSplitsCount() == 0) {
+            var admission = MetaTableFreeReadTask.requireOriginal(state, tasks, request, seal);
+            return new Read(state.journalAcceptanceSha256(admission), ByteString.EMPTY,
+                    ReadTaskWindow.Source.TABLE_FREE);
+        }
         var evidence = MetaIcebergReadEvidence.require(state);
         var target = evidence.target();
-        var task = request.taskRequest();
-        var count = COUNT.matcher(sql);
         var digest = Sha256Digests.sha256().digest(task.getSubstraitPlan().toByteArray());
-        if (!count.matches() || !count.group(1).equalsIgnoreCase(evidence.split().getSourceId())
-                || !HexFormat.of().formatHex(digest).equals(evidence.planSha256())
+        if (!HexFormat.of().formatHex(digest).equals(evidence.planSha256())
                 || task.getSplitsCount() != 1 || !task.getSplits(0).equals(evidence.split())
                 || !CanonicalTaskAdmissionSeals.create(task).equals(seal)) {
             throw new IllegalStateException("Lost the original Iceberg query, split or plan");
         }
-        return ReadTaskApproval.iceberg(target, evidence.input(), task);
+        if (evidence.quality().isPresent()) {
+            MetaReadAdmission.requireIssued(state, tasks, request);
+            var quality = evidence.quality().orElseThrow();
+            if (!MetaQualityRead.current(state, states).orElseThrow().equals(quality.selection())) {
+                throw new SecurityException("Changed manual quality owner");
+            }
+            return new Read(quality.child().acceptanceSha256(),
+                    ReadTaskApproval.quality(target, evidence.input(), task, quality.child(),
+                            quality.purpose(), quality.expressionSha256()),
+                    ReadTaskWindow.Source.quality(evidence.split(), quality.purpose()));
+        }
+        var admission = MetaReadAdmission.require(state, tasks, request);
+        var count = COUNT.matcher(admission.sql());
+        if (!count.matches() || !count.group(1).equalsIgnoreCase(evidence.split().getSourceId())) {
+            throw new IllegalStateException("Lost the original Iceberg COUNT");
+        }
+        return new Read(state.journalAcceptanceSha256(admission),
+                ReadTaskApproval.iceberg(target, evidence.input(), task),
+                ReadTaskWindow.Source.iceberg(evidence.split()));
     }
 
     static Instant approvalExpiry(ExecutionAnchor original, ExecutionAnchor current, Instant limit) {

@@ -99,6 +99,66 @@ class IcebergReadTaskContractTest {
     }
 
     @Test
+    void qualityRequiresItsPhysicalPurposeExactBoundAndDeployment() throws Exception {
+        String digest = org.pangrova.common.crypto.Sha256Digests.sha256Hex("id > 0");
+        for (int purpose : List.of(1, 2)) {
+            var plan = IcebergQualityPlan.build(List.of("warehouse", "raw", "events"), "id", 0, purpose == 1);
+            var request = quality(plan);
+            var prefix = IcebergReadTaskContract.qualityPrefix(request, purpose, digest);
+            assertThat(prefix.size()).isEqualTo(76);
+            assertThat(prefix.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)).isTrue();
+            var proof = approval(prefix, purpose, digest);
+            assertThat(IcebergReadTaskContract.requireQuality(request, proof))
+                    .isEqualTo(CanonicalTaskAdmissionSeals.create(request));
+            assertThatThrownBy(() -> IcebergReadTaskContract.require(request, proof))
+                    .isInstanceOf(IllegalArgumentException.class);
+            var changed = IcebergQualityPlan.build(List.of("warehouse", "raw", "events"), "id", 1, purpose == 1);
+            for (var other : List.of(quality(changed), quality(plan.toBuilder().clearExtensionUrns().build()),
+                    task("count:"), request.toBuilder().setSplits(0, split("replaced")).build())) {
+                assertThatThrownBy(() -> IcebergReadTaskContract.requireQuality(other, proof))
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+            for (var invalid : List.of(approval(prefix, 3 - purpose, digest), approval(prefix, purpose, "ab".repeat(32)),
+                    proof.substring(0, 75), proof.substring(0, 200))) {
+                assertThatThrownBy(() -> IcebergReadTaskContract.requireQuality(request, invalid))
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+            assertThatThrownBy(() -> IcebergReadTaskContract.qualityPrefix(request, 3 - purpose, digest))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> IcebergReadTaskContract.qualityPrefix(request, purpose, "00".repeat(32)))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    private static TaskRequest quality(Plan plan) {
+        var request = task("count:").toBuilder().setSubstraitPlan(plan.toByteString())
+                .setSubstraitPlanChecksum(ProtocolChecksums.sha256(plan.toByteString()));
+        request.getAttemptBuilder().getExecutionOwnerBuilder().setFencingToken(2);
+        return request.build();
+    }
+
+    /** This boundary checks the physical contract. The opaque signature suffix belongs to the Meta verifier. */
+    private static ByteString approval(ByteString prefix, int purpose, String digest) throws java.io.IOException {
+        var bytes = new java.io.ByteArrayOutputStream();
+        var out = new java.io.DataOutputStream(bytes);
+        prefix.writeTo(out);
+        for (long value : List.of(1L, 1L, 1L, 2L, 1L)) out.writeLong(value);
+        out.write(new byte[64]);
+        for (String name : List.of("warehouse", "iceberg-inc", "raw", "events", "parent")) {
+            var utf8 = ByteString.copyFromUtf8(name);
+            out.writeInt(utf8.size());
+            utf8.writeTo(out);
+        }
+        out.writeLong(1);
+        out.writeLong(3);
+        out.writeLong(5);
+        out.writeByte(purpose);
+        out.write(HexFormat.of().parseHex(digest));
+        out.writeBytes("opaque-to-worker");
+        return ByteString.copyFrom(bytes.toByteArray());
+    }
+
+    @Test
     void onlyCountStarIsAdmissibleEvenBeforeAnyApprovalIsSigned() {
         var no = FunctionArgument.newBuilder().setValue(Expression.newBuilder()
                 .setLiteral(Expression.Literal.newBuilder().setBoolean(false)));

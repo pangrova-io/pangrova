@@ -5,6 +5,7 @@ use std::io;
 mod apply;
 mod attempt;
 mod custody;
+mod quality;
 mod selection;
 mod transition;
 

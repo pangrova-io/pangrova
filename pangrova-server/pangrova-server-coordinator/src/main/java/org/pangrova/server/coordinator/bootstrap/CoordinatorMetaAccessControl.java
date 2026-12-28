@@ -70,6 +70,17 @@ final class CoordinatorMetaAccessControl implements AccessControl {
     }
 
     @Override
+    public void checkQualityRun(UserIdentity user, String tenant, String catalog, String schema,
+            String table) {
+        requireTarget(catalog, schema, table);
+        var access = catalogs.qualityAccess(user, tenant, catalog, schema, false);
+        if (!access.canAccessSchema(catalog, schema) || !access.canSelectTable(catalog, schema, table)) {
+            throw new AuthorizationDeniedException("Missing quality run SELECT privilege");
+        }
+        access.requireLive();
+    }
+
+    @Override
     public void checkQualityRuleMetadata(UserIdentity user, String tenant, String catalog,
             String schema, String table, boolean mutation) {
         requireTarget(catalog, schema, table);

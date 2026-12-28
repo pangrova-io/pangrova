@@ -151,16 +151,18 @@ final class QueryBootstrap {
 
     private org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection metaCatalogProjection;
 
-    private java.util.Optional<SemanticDefinitionObjects> semanticDefinitions;
+    private java.util.Optional<MetaSourceObjects> sourceObjects;
+    private org.pangrova.transport.client.FlightResultFetcher qualityResults;
+    private org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner.Manual qualityReads;
 
     void configureMetaCatalogAuthority(
             org.pangrova.metadata.api.catalog.CatalogMetadataAuthority authority,
             org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection projection,
-            java.util.Optional<SemanticDefinitionObjects> definitions) {
+            java.util.Optional<MetaSourceObjects> definitions) {
         if (metaCatalogAuthority != null || queryManager != null) {
             throw new IllegalStateException("Meta catalog metadata authority must be bound before query startup");
         }
-        semanticDefinitions = java.util.Objects.requireNonNull(definitions, "definitions");
+        sourceObjects = java.util.Objects.requireNonNull(definitions, "definitions");
         metaCatalogProjection = java.util.Objects.requireNonNull(projection, "projection");
         metaCatalogAuthority = java.util.Objects.requireNonNull(authority, "authority");
     }
@@ -750,16 +752,22 @@ final class QueryBootstrap {
         selfIntelligence.initialize();
         selfIntelligence.wireIntoQueryDispatcher(queryDispatcher);
         runtimeFactory.configureTenantAdmission(queryManager, workerManager);
-        if (moduleBootstrap != null) {
+        if (moduleBootstrap != null || metaCatalogAuthority != null && metadataBootstrap == null) {
             var tls = config.shuffleTlsConfig();
             var resultSecurity = tls == null
                     ? org.pangrova.transport.client.security.ResultTransportSecurity.systemTrust(false)
                     : new org.pangrova.transport.client.security.ResultTransportSecurity(
                             true, tls.rootCa(), tls.certificateChain(), tls.privateKey());
-            moduleBootstrap.installQualityQueryRunner(queryManager, moduleBootstrap.getTenantResolver(),
-                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory(),
-                    resultSecurity, java.time.Duration.ofSeconds(config.queryTimeoutSeconds()),
-                    catalog == null ? null : catalog.tableGovernance());
+            var traces = new OtelExecutionTraceContextFactory();
+            var timeout = java.time.Duration.ofSeconds(config.queryTimeoutSeconds());
+            if (metaCatalogAuthority != null && metadataBootstrap == null) {
+                qualityResults = new org.pangrova.transport.client.FlightResultFetcher(resultSecurity);
+                qualityReads = org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner.manual(
+                        queryManager, traces, qualityResults, timeout);
+            } else {
+                moduleBootstrap.installQualityQueryRunner(queryManager, moduleBootstrap.getTenantResolver(),
+                        traces, resultSecurity, timeout, catalog == null ? null : catalog.tableGovernance());
+            }
         }
         durableRecovery.startObservedStaging(catalog);
         LOG.info("event=query_bootstrap_complete speculation={} embedding={}",
@@ -823,7 +831,7 @@ final class QueryBootstrap {
         queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (metaCatalogAuthority != null) {
             queryExecutionBootstrap.configureMetaCatalogAuthority(
-                    metaCatalogAuthority, metaCatalogProjection, semanticDefinitions);
+                    metaCatalogAuthority, metaCatalogProjection, sourceObjects, () -> qualityReads);
         }
         if (metaControlEpoch != null) {
             queryExecutionBootstrap.configureMetaTaskAuthority(metaControlEpoch,
@@ -967,6 +975,9 @@ final class QueryBootstrap {
                 CoordinatorShutdownSequence.stopCoordinatorTransport(controlPlaneResultServer));
         progress.step("control-buffer", () -> {
             if (controlPlaneResultBuffer != null) controlPlaneResultBuffer.close();
+        });
+        progress.step("manual-quality-fetcher", () -> {
+            if (qualityResults != null) qualityResults.close();
         });
         progress.step("generated-witness-fetcher", () -> {
             if (generatedInputWitnessFetcher != null) generatedInputWitnessFetcher.close();

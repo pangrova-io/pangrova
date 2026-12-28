@@ -79,3 +79,15 @@ impl IcebergTaskSelection {
         <[u8; 32]>::from(Sha256::digest(message)) == self.data_sha256
     }
 }
+
+/// Additional signed coordinates for a child task. Ownership, input,
+/// acceptance and the execution ID come from the common task and its seal.
+#[derive(Clone, Debug)]
+pub struct QualityTaskApproval {
+    pub parent: String,
+    pub parent_token: i64,
+    pub rule_id: u64,
+    pub rule_revision: u64,
+    pub stage: crate::task::window::QualityReadStage,
+    pub expression_sha256: [u8; 32],
+}

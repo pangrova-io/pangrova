@@ -13,6 +13,12 @@ import java.util.Set;
 @Experimental
 public interface TableAccessControl {
 
+    /** Admit a RUN statement. Each data read must independently authorize its selected physical input. */
+    default void checkQualityRun(UserIdentity user, String tenant, String catalog, String schema,
+            String table) {
+        checkCanSelectFromTable(user, catalog, schema, table);
+    }
+
     /** Access to a rule definition never grants data reads, including execution of the rule. */
     default void checkQualityRuleMetadata(UserIdentity user, String tenant, String catalog,
             String schema, String table, boolean mutation) {

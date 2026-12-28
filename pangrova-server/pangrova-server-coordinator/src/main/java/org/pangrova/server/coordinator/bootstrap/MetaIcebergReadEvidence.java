@@ -12,11 +12,12 @@ import java.util.Optional;
 /** Exact protected plan retained on the issuing query owner. No lookup by query ID alone. */
 record MetaIcebergReadEvidence(SelectedTableRead selection, IcebergInputReader.Target target,
         IcebergInputReader.Input input, String planSha256, DataSplit split,
-        Optional<SqlSessionState.Selection> session)
+        Optional<SqlSessionState.Selection> session, Optional<MetaQualityRead> quality)
         implements QueryStateMachine.SelectedReadPlan {
     MetaIcebergReadEvidence {
         Sha256Digests.requireSha256(planSha256, "plan");
-        if (!selection.tenant().equals(target.tenant()) || !selection.principal().equals(target.principal())
+        if (session.isPresent() && quality.isPresent()
+                || !selection.tenant().equals(target.tenant()) || !selection.principal().equals(target.principal())
                 || selection.authorizationRevision() != target.authorizationRevision()
                 || !selection.name().catalog().equals(target.catalog())
                 || !selection.deployment().incarnation().equals(target.incarnation())

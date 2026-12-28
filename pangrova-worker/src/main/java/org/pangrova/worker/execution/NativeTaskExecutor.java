@@ -352,8 +352,9 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
 
     private TaskRequest prepareOriginalLocalStorage(ValidatedTaskSubmission admission) {
         var request = admission.submission().taskRequest();
-        if (admission.submission().readApproval().startsWith(
-                org.pangrova.protocol.rest.task.SubmitTaskRequest.ICEBERG_READ_PREFIX)) {
+        var approval = admission.submission().readApproval();
+        if (approval.startsWith(org.pangrova.protocol.rest.task.SubmitTaskRequest.ICEBERG_READ_PREFIX)
+                || approval.startsWith(org.pangrova.protocol.rest.task.SubmitTaskRequest.QUALITY_READ_PREFIX)) {
             return org.pangrova.worker.catalog.WorkerNativeStorageTasks.prepareManagedIceberg(
                     admission.submission(), catalogRuntime, managedReadOwner);
         }

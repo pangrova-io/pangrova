@@ -1,5 +1,12 @@
 package org.pangrova.server.coordinator.governance;
 
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.query.api.journal.JournalEventContext;
+import org.pangrova.query.api.journal.QueryAcceptance;
+import org.pangrova.query.api.journal.QueryAcceptanceRequest;
+import org.pangrova.query.api.journal.QueryStateEvent;
+import org.pangrova.query.lifecycle.QueryStateMachine;
+import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ManualQualityRead;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.enums.ResultDisposition;
@@ -432,6 +439,151 @@ class CoordinatorQualityQueryRunnerTest {
                 .isInstanceOf(IllegalStateException.class);
     }
 
+    private CoordinatorQualityQueryRunner.Manual manual() {
+        return new CoordinatorQualityQueryRunner.Manual(gateway, new OtelExecutionTraceContextFactory(),
+                (endpoint, deadline) -> cursor, Duration.ofSeconds(2));
+    }
+
+    private static ExecutionAnchor parent() {
+        return new ExecutionAnchor("run", "coord", "inc", 11, Instant.now(), Instant.now().plusSeconds(60));
+    }
+
+    private static QuerySession original() {
+        var subject = new UserIdentity("quality-user", java.util.Set.of("quality"), Map.of("tenant_id", TENANT),
+                Instant.EPOCH);
+        return new QuerySession("run", Map.of(), subject, TENANT, Optional.empty(),
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(Map.of(), Map.of(), Map.of()), Map.of(), false,
+                java.util.OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+    }
+
+    private static DataQualityRule rule() {
+        return new DataQualityRule(17L, "positive", "catalog", "schema", "orders", "amount > 0",
+                Severity.ERROR, "msg", true, null, Instant.EPOCH, Instant.EPOCH,
+                new QualityExecutionIdentity("quality-user", TENANT), TABLE_ID);
+    }
+
+    @Test
+    void manualRunPinsBothReadsToAuthenticatedSubjectAndOneChargedParent() {
+        var parent = parent();
+        var original = original();
+        var rule = rule();
+        var checked = new ArrayList<QualityReadRequest>();
+        var reader = manual().forRule(parent, original, rule, 21L, checked::add);
+        var count = request(rule.checkExpression(), QualityQueryType.COUNTS);
+        var sample = request(rule.checkExpression(), QualityQueryType.SAMPLES);
+        var identity = rule.executionIdentity();
+        assertThat(reader.execute(count, identity).failedRows()).isEqualTo(2);
+        assertThat(gateway.session.userIdentity()).isSameAs(original.userIdentity());
+        assertThat(gateway.session.tenantId()).isEqualTo(TENANT);
+        var id = gateway.queryId;
+        assertThat(id).isNotEqualTo(parent.executionId());
+        cursor = new FakeCursor(List.of(column("id")), List.of(List.of(1L), List.of(2L)));
+        assertThat(reader.execute(sample, identity).sources()).isEqualTo(SOURCES);
+        assertThat(gateway.queryId).isNotIn(parent.executionId(), id);
+        assertThat(gateway.session.userIdentity()).isSameAs(original.userIdentity());
+        assertThat(gateway.session.sourceSnapshots()).containsExactlyEntriesOf(Map.of("catalog.schema.orders", 71L));
+        assertThat(checked).containsExactly(count, sample);
+        assertThat(gateway.parents).containsExactly(parent, parent);
+        assertThat(gateway.children).hasSize(2).allMatch(plan -> plan.parent().equals(parent));
+        assertThatThrownBy(() -> gateway.children.get(1).requireOriginal(gateway.queryId, gateway.sql, gateway.session))
+                .isInstanceOf(SecurityException.class);
+        assertThat(gateway.ordinary).isZero();
+        assertThat(gateway.terms).isEmpty();
+        assertThatThrownBy(() -> reader.execute(sample, identity)).isInstanceOf(GovernanceQueryException.class);
+    }
+
+    @Test
+    void manualRunRejectsIdentityExpressionTableParentAndRevisionSubstitution() {
+        var original = original();
+        var manual = manual();
+        var rule = rule();
+        var identity = rule.executionIdentity();
+        for (var changed : List.of(original.withQueryId("other"), original.withTenantId("other"),
+                original.withUserIdentity(new UserIdentity("other", java.util.Set.of(), Map.of(), Instant.EPOCH)))) {
+            assertThatThrownBy(() -> manual.forRule(parent(), changed, rule, 21L, request -> {}))
+                    .isInstanceOf(GovernanceQueryException.class);
+        }
+        var count = request(rule.checkExpression(), QualityQueryType.COUNTS);
+        for (var invalid : List.of(request("amount > 1", QualityQueryType.COUNTS),
+                request(rule.checkExpression(), QualityQueryType.SAMPLES),
+                new QualityReadRequest(17L, "catalog", "schema", "orders", new UUID(0, 2),
+                        rule.checkExpression(), QualityQueryType.COUNTS, Map.of()))) {
+            var reader = manual.forRule(parent(), original, rule, 21L, request -> {});
+            assertThatThrownBy(() -> reader.execute(invalid, identity)).isInstanceOf(GovernanceQueryException.class);
+        }
+        var other = manual.forRule(parent(), original, rule, 21L, request -> {});
+        assertThatThrownBy(() -> other.execute(count, new QualityExecutionIdentity("quality-user", "other")))
+                .isInstanceOf(GovernanceQueryException.class);
+        assertThat(gateway.parents).isEmpty();
+        var reader = manual.forRule(parent(), original, rule, 21L, request -> {});
+        reader.execute(count, identity);
+        var changed = new QualityReadRequest(17L, "catalog", "schema", "orders", TABLE_ID,
+                rule.checkExpression(), QualityQueryType.SAMPLES,
+                Map.of("catalog.schema.orders", new SourceSnapshot("iceberg", "72")));
+        assertThatThrownBy(() -> reader.execute(changed, identity)).isInstanceOf(GovernanceQueryException.class);
+        assertThat(gateway.parents).hasSize(1);
+    }
+
+    @Test
+    void manualRunRejectsRevocationBeforeTheSecondSubmission() {
+        var reader = manual().forRule(parent(), original(), rule(), 21L, request -> {
+            if (request.type() == QualityQueryType.SAMPLES) throw new SecurityException("revoked");
+        });
+        reader.execute(request("amount > 0", QualityQueryType.COUNTS), rule().executionIdentity());
+        assertThatThrownBy(() -> reader.execute(request("amount > 0", QualityQueryType.SAMPLES),
+                rule().executionIdentity())).isInstanceOf(SecurityException.class).hasMessage("revoked");
+        assertThat(gateway.parents).hasSize(1);
+        assertThat(gateway.ordinary).isZero();
+    }
+
+    @Test
+    void manualSelectionRequiresTheSingleOriginalParentReceiptAndAnUnchargedLocalChild() {
+        var parent = parent();
+        var runner = manual().forRule(parent, original(), rule(), 21L, request -> {});
+        var counts = request("amount > 0", QualityQueryType.COUNTS);
+        runner.execute(counts, rule().executionIdentity());
+        var plan = gateway.children.get(0);
+        var grant = new ExecutionAnchor(gateway.queryId, parent.ownerId(), parent.ownerIncarnation(),
+                parent.fencingToken() + 1, parent.acquiredAt(), parent.expiresAt());
+        var child = new QueryStateMachine(true, "quality-user");
+        child.setTenantId(TENANT);
+        child.bindSql(gateway.sql);
+        child.bindJournalGrant(grant);
+        assertThatThrownBy(() -> child.bindManualQualityRead(plan)).isInstanceOf(IllegalStateException.class);
+        child.journalEvent(QueryState.QUEUED, () -> new QueryStateEvent(
+                JournalEventContext.create(System.currentTimeMillis(), parent.ownerId()),
+                gateway.queryId, gateway.sql, null, QueryState.QUEUED.name()));
+        child.retainJournalOwnership();
+        child.bindManualQualityRead(plan);
+        assertThatThrownBy(() -> child.bindManualQualityRead(plan)).isInstanceOf(IllegalStateException.class);
+        assertThat(child.hasJournalPublisher()).isFalse();
+        assertThat(child.manualQualityRead()).containsSame(plan);
+        var accepted = new QueryStateMachine(true, "quality-user");
+        accepted.setTenantId(TENANT);
+        accepted.bindJournalGrant(parent);
+        assertThatThrownBy(() -> CoordinatorQualityQueryRunner.requireManualRead(child, accepted))
+                .isInstanceOf(SecurityException.class);
+        var receipt = QueryAcceptance.pending(new QueryAcceptanceRequest("quality-user",
+                "a".repeat(64), "b".repeat(64)), parent.executionId(), 30000);
+        var event = new QueryStateEvent(JournalEventContext.create(System.currentTimeMillis(), parent.ownerId()),
+                parent.executionId(), "RUN DATA QUALITY CHECK ON catalog.schema.orders", null,
+                QueryState.QUEUED.name(), null, receipt);
+        accepted.bindJournalPublisher(event, ignored -> true, new QueryStateMachine.TerminalPublisher() {
+            @Override public String acceptanceSha256() { return "c".repeat(64); }
+            @Override public void accept(QueryStateEvent terminal) { throw new AssertionError(); }
+        }, ignored -> {});
+        var selected = CoordinatorQualityQueryRunner.requireManualRead(child, accepted);
+        assertThat(selected.parent()).isEqualTo(parent);
+        assertThat(selected.acceptanceSha256()).isEqualTo("c".repeat(64));
+        assertThat(selected.child()).isEqualTo(grant);
+        assertThat(selected.request()).isEqualTo(counts);
+        assertThat(selected.ruleRevision()).isEqualTo(21);
+        accepted.bindJournalGrant(grant);
+        assertThatThrownBy(() -> CoordinatorQualityQueryRunner.requireManualRead(child, accepted))
+                .isInstanceOf(SecurityException.class);
+    }
+
     private static QualityReadRequest request(String expression, QualityQueryType type) {
         return new QualityReadRequest(17L, "catalog", "schema", "orders", TABLE_ID, expression, type,
                 type == QualityQueryType.SAMPLES ? SOURCES : Map.of());
@@ -468,6 +620,20 @@ class CoordinatorQualityQueryRunnerTest {
         int retireAfterChecks;
         int retirementChecks;
         int ordinary;
+        final List<ExecutionAnchor> parents = new ArrayList<>();
+        final List<ManualQualityRead> children = new ArrayList<>();
+
+        @Override
+        public QuerySubmissionResult submitQualityRead(String queryId, String sql, QuerySession session,
+                ExecutionAnchor parent, Optional<ManualQualityRead> manual) {
+            manual.ifPresent(plan -> {
+                plan.requireOriginal(queryId, sql, session);
+                children.add(plan);
+            });
+            parents.add(parent);
+            return capture(queryId, sql, session);
+        }
+
         ScheduledQualityRead read;
         final List<ScheduledQualityTerm> terms = new ArrayList<>();
 

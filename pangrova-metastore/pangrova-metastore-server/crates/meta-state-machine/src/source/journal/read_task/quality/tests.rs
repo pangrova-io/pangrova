@@ -115,7 +115,7 @@ fn both_directions_renewal_and_single_tenant_charge_share_one_read_budget() {
             assert_eq!(selected.raw.len(), 5);
             assert!(!selected.exhausted);
         }
-        result
+        result.map(|child| child.anchor.expires_at)
     };
     assert_eq!(observe(&parent, 4, 10, 5), None);
     let mut batch = AtomicBatch::new(limits);

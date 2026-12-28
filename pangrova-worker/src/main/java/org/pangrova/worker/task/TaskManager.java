@@ -378,6 +378,15 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             CanonicalTaskAdmissionSeals.validate(seal, seal.getAttempt().getTaskId());
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = authority.verify(seal);
+        } else if (approval.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.Quality reads) || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Manual quality requires its own Meta task authority");
+            }
+            var seal = IcebergReadTaskContract.requireQuality(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = reads.verifyQuality(seal, approval);
         } else if (approval.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX)) {
             if (!(authority instanceof TaskAdmissionAuthority.Iceberg reads) || request.copySourceRead() != null) {
                 throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,

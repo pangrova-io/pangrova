@@ -69,13 +69,10 @@ pub(super) fn plan_action(
     }
     // A borrowed query slot has no generic task authority. An expired
     // execution's successor can settle evidence, never open or dispatch work.
-    if (anchor.quality_parent.is_some() || anchor.recovery_drain_state != 0 || anchor.retired)
-        && !matches!(
-            intent.action,
-            TaskWindowAction::Complete { .. }
-                | TaskWindowAction::Cancel { .. }
-                | TaskWindowAction::CloseEmpty { .. }
-        )
+    if !super::quality::settling(&intent.action)
+        && (anchor.recovery_drain_state != 0
+            || anchor.retired
+            || !super::quality::permitted(view, g, anchor, intent, capacity)?)
     {
         return Ok(Err(TaskWindowRejection::PermissionDenied));
     }

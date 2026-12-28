@@ -11,7 +11,7 @@ pub use input::*;
 mod namespace;
 mod table;
 mod task;
-pub use task::IcebergTaskSelection;
+pub use task::{IcebergTaskSelection, QualityTaskApproval};
 #[cfg(test)]
 mod tests;
 

@@ -67,6 +67,37 @@ class PlanningCatalogTest {
     }
 
     @Test
+    void selectedQualityCountAndSamplesUseTheSameSingleWholeFileScan() {
+        var compiler = new org.pangrova.planner.analysis.SqlCompiler(planner(session),
+                new org.pangrova.planner.substrait.SubstraitConverter(),
+                new org.pangrova.planner.substrait.SubstraitPlanSerializer());
+        var counts = "SELECT COUNT(*) AS total_rows, COUNT(CASE WHEN id > 0 IS NOT TRUE THEN 1 ELSE NULL END)"
+                + " AS failed_rows FROM lake.sales.orders";
+        var samples = "SELECT * FROM lake.sales.orders WHERE id > 0 IS NOT TRUE LIMIT 10";
+        for (var sql : List.of(counts, samples)) {
+            var query = compiler.compileToPlannedQuery(sql);
+            var plan = compiler.fragmentQueryForCluster(query, 4, ignored -> 1, true);
+            assertThat(plan.stages()).hasSize(1);
+            var stage = plan.stages().get(0);
+            assertThat(stage.taskType()).isEqualTo("OUTPUT");
+            assertThat(stage.parallelism()).isOne();
+            var wire = stage.fragment().compileStagePlan(compiler, query.columnNames()).plan();
+            var input = wire.getRelations(0).getRoot().getInput();
+            if (sql.equals(counts)) {
+                assertThat(input.getAggregate().getMeasuresCount()).isEqualTo(2);
+                assertThat(input.getAggregate().getInput().getProject().getInput().hasRead()).isTrue();
+            } else {
+                assertThat(input.getFetch().getCountExpr().getLiteral().getI64()).isEqualTo(10);
+                assertThat(input.getFetch().getInput().getFilter().getInput().hasRead()).isTrue();
+            }
+        }
+        for (var sql : List.of(counts.replace("THEN 1", "THEN 2"), samples.replace("LIMIT 10", "LIMIT 11"))) {
+            var query = compiler.compileToPlannedQuery(sql);
+            assertThat(compiler.fragmentQueryForCluster(query, 4, ignored -> 1, true).stages()).hasSizeGreaterThan(1);
+        }
+    }
+
+    @Test
     void plansCountAgainstOneSignedSelectionWithoutRequiringListingPrivileges() {
         var selected = PlanningSnapshotSelectors.bind(session, Map.of("lake.sales.orders", 77L));
         var planner = planner(selected);
@@ -124,7 +155,7 @@ class PlanningCatalogTest {
     }
 
     private static ConnectorReadSelection selected(String uuid) {
-        var columns = List.of(new ConnectorTableMetadata.Column("id", PangrovaType.INTEGER, OptionalInt.of(1)));
+        var columns = List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT, OptionalInt.of(1)));
         var metadata = new ConnectorTableMetadata(new SchemaTableName("sales", "orders"),
                 List.of("id"), columns, Map.of());
         var identity = new TableIdentity(ConnectorFormat.ICEBERG.formatName(), uuid, "s3://bucket/orders", "schema_v1");

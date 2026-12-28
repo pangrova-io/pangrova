@@ -143,6 +143,20 @@ final class TaskWindowRecoveryTest {
     }
 
     @Test
+    void qualityWindowIsExclusiveToTheSignedReadPurpose() {
+        var split = physicalRead();
+        var counts = ReadTaskWindow.Source.quality(split, 1);
+        var samples = ReadTaskWindow.Source.quality(split, 2);
+        assertEquals("quality-counts-output/v1", counts.id().toStringUtf8());
+        assertEquals("quality-samples-output/v1", samples.id().toStringUtf8());
+        assertEquals("iceberg-read-output/v1", ReadTaskWindow.Source.iceberg(split).id().toStringUtf8());
+        assertThrows(IllegalArgumentException.class, () -> ReadTaskWindow.Source.quality(split, 0));
+        assertThrows(IllegalArgumentException.class, () -> ReadTaskWindow.Source.quality(split, 3));
+        assertThrows(IllegalArgumentException.class, () -> ReadTaskWindow.Source.quality(
+                split.toBuilder().clearIcebergExactTableRoot().build(), 1));
+    }
+
+    @Test
     void managedReadMustDrainItsSingleSelectedSourceAndSnapshot() throws Exception {
         try (var f = new Fixture()) {
             var deadline = now().plusSeconds(5);

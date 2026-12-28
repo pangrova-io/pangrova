@@ -330,3 +330,64 @@ impl SelectedSlots<'_, '_> {
         }
     }
 }
+
+/// Every new task operation must still own the original charge. The same
+/// batch guards the parent grant, reverse index and both tenant slot keys.
+pub(crate) fn quality_task_allowed(
+    view: &ReadView<'_>,
+    generation: u64,
+    previous: PersistedLogId,
+    bounds: (CommittedCapacity, ExecutionOwnerBudget),
+    child: &AnchorState,
+    now: meta_protocol::command::InstantValue,
+    batch: &mut AtomicBatch,
+) -> io::Result<bool> {
+    let Some(binding) = QualityChild::for_anchor(child) else {
+        return Ok(false);
+    };
+    let slots = SelectedSlots {
+        view,
+        generation,
+        previous,
+        capacity: bounds.0,
+        budget: bounds.1,
+    };
+    let Ok(parent) = slots.quality_parent(child, batch)? else {
+        return Ok(false);
+    };
+    if parent.anchor.expires_at <= now
+        || child.anchor.expires_at <= now
+        || child.anchor.fencing_token <= parent.anchor.fencing_token
+        || child.coordinator_work.is_some()
+        || child.recovery_drain_state != 0
+    {
+        return Ok(false);
+    }
+    let key = binding.key(generation).map_err(err)?;
+    let Some(raw) = view.read(Family::Auxiliary, &key).map_err(err)? else {
+        return Ok(false);
+    };
+    let (revision, current) = QualityChild::decode(&raw).map_err(err)?;
+    prior(revision, previous.index)?;
+    let duplicate = QuerySlot {
+        tenant_id: binding.tenant_id.clone(),
+        execution_id: binding.execution_id.clone(),
+    }
+    .key(generation)
+    .map_err(err)?;
+    if current != binding
+        || view
+            .read(Family::Auxiliary, &duplicate)
+            .map_err(err)?
+            .is_some()
+    {
+        return Ok(false);
+    }
+    batch
+        .compare(Family::Auxiliary, &key, Some(&raw))
+        .map_err(err)?;
+    batch
+        .compare(Family::Auxiliary, &duplicate, None)
+        .map_err(err)?;
+    Ok(true)
+}

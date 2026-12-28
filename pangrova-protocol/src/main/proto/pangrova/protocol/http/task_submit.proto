@@ -22,6 +22,8 @@ message TaskSubmission {
   bytes table_free_approval = 3;
   // Mutually exclusive with COPY and table-free selection. Domain-separated.
   bytes iceberg_read_approval = 4;
+  // Only a borrowed quality read with a signed parent, rule and input may use this purpose.
+  bytes quality_read_approval = 5;
 }
 
 message CopyTaskSubmission {

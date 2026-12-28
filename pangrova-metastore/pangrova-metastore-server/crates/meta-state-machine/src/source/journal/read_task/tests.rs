@@ -104,6 +104,7 @@ fn accepted_event_never_authorizes_another_principal_owner_assignment_or_termina
     let intent = intent();
     let approval = ReadTaskApproval {
         iceberg: None,
+        quality: None,
         tenant: "tenant".into(),
         principal: "reader".into(),
         acceptance_sha256: [1; 32],
@@ -231,7 +232,7 @@ fn one_pin_excludes_local_work_writes_windows_and_exhaustion() {
                 scan_bytes: 1024 * 1024,
             },
         );
-        if !no_other_work(&mut selected, anchor, &task).unwrap() {
+        if !no_other_work(&mut selected, anchor, &task, false).unwrap() {
             return false;
         }
         let dispatch = window::select(

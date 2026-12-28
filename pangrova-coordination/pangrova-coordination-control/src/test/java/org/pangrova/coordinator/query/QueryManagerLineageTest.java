@@ -2,7 +2,14 @@ package org.pangrova.coordinator.query;
 
 // behaviour: lineage.query-event-cardinality
 
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.governance.api.lineage.SourceSnapshot;
+import org.pangrova.query.api.journal.JournalEventContext;
+import org.pangrova.query.api.journal.QueryStateEvent;
+import org.pangrova.query.api.lineage.QueryLineageMetadata;
+import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ManualQualityRead;
 import org.pangrova.query.runtime.QueryManager;
+import java.time.Instant;
 import org.pangrova.query.runtime.QueryManagerContext;
 
 import org.pangrova.governance.api.enums.LineageEventType;
@@ -60,6 +67,43 @@ class QueryManagerLineageTest {
         if (emitter != null) {
             emitter.close();
         }
+    }
+
+    @Test
+    void completedManualChildRetainsItsOwnSnapshotWithoutPublishingLineage() {
+        var dispatcher = new QueryAuditDispatcher(null, null, buildOrchestrator(), null);
+        var now = Instant.now();
+        var parent = new ExecutionAnchor("run", "coord", "inc", 7, now, now.plusSeconds(60));
+        var grant = new ExecutionAnchor("count", "coord", "inc", 8, now, now.plusSeconds(30));
+        var state = new QueryStateMachine(true, "analyst");
+        state.bindJournalGrant(grant);
+        state.journalEvent(QueryState.QUEUED, () -> new QueryStateEvent(
+                JournalEventContext.create(now.toEpochMilli(), "coord"), "count", "SELECT COUNT(*) FROM lake.sales.orders",
+                null, QueryState.QUEUED.name()));
+        state.retainJournalOwnership();
+        state.resolveOwnership(true);
+        state.bindManualQualityRead(new ManualQualityRead() {
+            @Override public ExecutionAnchor parent() { return parent; }
+            @Override public void requireOriginal(String queryId, String sql, QuerySession session) {
+                throw new AssertionError("Freezing a completed read cannot submit it again");
+            }
+        });
+        var snapshot = new SourceSnapshot("iceberg", "71");
+        var input = new QueryLineageMetadata.Dataset("warehouse", "lake.sales.orders", List.of(), snapshot);
+        state.bindLineageMetadata(new QueryLineageMetadata(List.of(input), List.of()));
+        assertThat(dispatcher.terminalFact("count", state, QueryState.FINISHED)).isNull();
+        assertThat(state.terminalLineage()).isEmpty();
+        state.toFinisher().run();
+        assertThat(dispatcher.terminalFact("run", state, QueryState.FINISHED)).isNull();
+        assertThat(dispatcher.terminalFact("count", state, QueryState.CANCELLED)).isNull();
+        assertThat(state.terminalLineage()).isEmpty();
+        assertThat(dispatcher.terminalFact("count", state, QueryState.FINISHED)).isNull();
+        var fact = state.terminalLineage().orElseThrow();
+        assertThat(fact.queryId()).isEqualTo("count");
+        assertThat(fact.phase()).isEqualTo(LineageEventType.COMPLETE);
+        assertThat(fact.lineage().inputs()).containsExactly(input);
+        assertThat(dispatcher.terminalFact("count", state, QueryState.FINISHED)).isNull();
+        assertThat(state.terminalLineage()).containsSame(fact);
     }
 
     @Test

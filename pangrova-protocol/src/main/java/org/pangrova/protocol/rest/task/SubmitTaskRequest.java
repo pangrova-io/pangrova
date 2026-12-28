@@ -31,6 +31,7 @@ public final class SubmitTaskRequest {
 
     /** A reserved prefix outside the length range of a framed table-free tenant. */
     public static final ByteString ICEBERG_READ_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'I', 'C', 'E'});
+    public static final ByteString QUALITY_READ_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'Q', 'U', 'A'});
     private static final int SHA256_BYTES = 32;
     public static final int MAX_READ_APPROVAL_BYTES = 3072;
 
@@ -72,11 +73,15 @@ public final class SubmitTaskRequest {
         }
         var approval = envelope.getTableFreeApproval();
         var iceberg = envelope.getIcebergReadApproval();
-        if (approval.startsWith(ICEBERG_READ_PREFIX)
+        var quality = envelope.getQualityReadApproval();
+        if (approval.startsWith(ICEBERG_READ_PREFIX) || approval.startsWith(QUALITY_READ_PREFIX)
+                || !quality.isEmpty() && (!approval.isEmpty() || !iceberg.isEmpty()
+                        || !quality.startsWith(QUALITY_READ_PREFIX))
                 || !iceberg.isEmpty() && (!approval.isEmpty() || !iceberg.startsWith(ICEBERG_READ_PREFIX))) {
             throw new IllegalArgumentException("Conflicting task read purposes");
         }
         if (!iceberg.isEmpty()) approval = iceberg;
+        if (!quality.isEmpty()) approval = quality;
         if (!approval.isEmpty()) {
             if (!envelope.hasTask()) throw new IllegalArgumentException("Approval requires an ordinary task");
             requireReadTask(envelope.getTask(), approval);
@@ -165,6 +170,8 @@ public final class SubmitTaskRequest {
             requireReadTask(taskRequest, approval);
             if (approval.startsWith(ICEBERG_READ_PREFIX)) {
                 envelope.setIcebergReadApproval(approval);
+            } else if (approval.startsWith(QUALITY_READ_PREFIX)) {
+                envelope.setQualityReadApproval(approval);
             } else {
                 envelope.setTableFreeApproval(approval);
             }

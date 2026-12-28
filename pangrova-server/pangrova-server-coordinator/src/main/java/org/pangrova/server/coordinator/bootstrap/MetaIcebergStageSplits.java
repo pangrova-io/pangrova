@@ -21,13 +21,16 @@ import java.io.IOException;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner.ManualSelection;
 
 /** Rechecks one exact signed snapshot and admits only a single complete, unfiltered file. */
 record MetaIcebergStageSplits(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
         SecretResolver secrets) {
-    record Prepared(IcebergInputReader.Target target, Input input, QuerySplit split) {}
+    record Prepared(IcebergInputReader.Target target, Input input, QuerySplit split,
+                    Optional<MetaQualityRead> quality) {}
 
-    Prepared prepare(SplitSourceDescriptor source, QuerySession session) {
+    Prepared prepare(SplitSourceDescriptor source, QuerySession session, Optional<ManualSelection> manual) {
         var selected = source.relationAuthority().selected().orElseThrow();
         var binding = source.readBinding().orElseThrow();
         if (source.stableRowId() || source.constraint() == Constraint.NONE
@@ -38,7 +41,8 @@ record MetaIcebergStageSplits(CoordinatorMetaCatalogAuthority catalogs, MetaCata
             throw denied();
         }
         var access = catalogs.read(session.tenantId(), session.userIdentity().principal());
-        var checked = MetaTableReadAuthorization.load(selected, access);
+        var quality = manual.map(plan -> MetaQualityRead.select(plan, selected, access));
+        var checked = MetaTableReadAuthorization.load(selected, access, quality.map(MetaQualityRead::child));
         var input = checked.input();
         var members = requireRoster(input);
         var descriptor = projection.getCatalogDescriptor(selected.name().catalog()).filter(checked.catalog()::matches)
@@ -56,7 +60,7 @@ record MetaIcebergStageSplits(CoordinatorMetaCatalogAuthority catalogs, MetaCata
                     || wire.getLength() != data.revision().sizeBytes()) throw denied();
             access.requireLive();
             return new Prepared(checked.target(), input, QuerySplit.fromScanMetadata(wire, List.of(data.uri()),
-                    split.estimatedScanBytes(), split.estimatedScanRows()));
+                    split.estimatedScanBytes(), split.estimatedScanRows()), quality);
         } catch (IOException failure) {
             throw new CatalogBackendException("Cannot verify the selected Iceberg manifest closure", failure);
         }

@@ -139,7 +139,12 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
 
     @Override
     public QueryLineageFact terminalFact(String queryId, QueryStateMachine state, QueryState target) {
-        if (!lineageEnabled) {
+        // A completed manual child still needs the actual split revisions before the dispatch ledger is
+        // released. Without an emitter the frozen fact stays with this owner and never enters a journal.
+        if (!lineageEnabled && (target != QueryState.FINISHED || state.getState() != QueryState.FINISHED
+                || state.manualQualityRead().isEmpty() || !state.hasJournalOwnership()
+                || state.journalGrant() == null || !queryId.equals(state.journalGrant().executionId())
+                || state.lineageMetadata().inputs().size() != 1)) {
             LOG.debug("event=lineage_skip reason=governance_disabled queryId={}", queryId);
             return null;
         }
@@ -149,12 +154,15 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
             case CANCELLED -> LineageEventType.ABORT;
             default -> throw new IllegalArgumentException("Lineage requires a terminal query state");
         };
-        return state.freezeLineage(phase, () -> {
+        var terminal = state.freezeLineage(phase, () -> {
             String failureMessage = phase == LineageEventType.FAIL
                     ? state.getError().map(QueryFailure::message).orElse("unknown") : null;
-            return new QueryLineageFact(lineageEmitter.namespace(), queryId, phase,
-                    System.currentTimeMillis(), null, failureMessage, terminalLineage(queryId, state));
+            var lineage = terminalLineage(queryId, state);
+            String namespace = lineageEnabled ? lineageEmitter.namespace() : lineage.inputs().get(0).namespace();
+            return new QueryLineageFact(namespace, queryId, phase,
+                    System.currentTimeMillis(), null, failureMessage, lineage);
         });
+        return lineageEnabled ? terminal : null;
     }
 
     /** The captured logical lineage joined with the source revisions the dispatched splits pinned. */

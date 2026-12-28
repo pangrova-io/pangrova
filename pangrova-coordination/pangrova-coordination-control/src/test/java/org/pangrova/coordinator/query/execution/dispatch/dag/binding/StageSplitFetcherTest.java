@@ -23,7 +23,10 @@ import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.coordinator.query.execution.split.SplitFetcher;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
+import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore;
 import org.pangrova.planner.analysis.SplitSourceDescriptor;
@@ -118,7 +121,16 @@ class StageSplitFetcherTest {
         state.retainJournalOwnership();
         var table = new QualifiedTableName("lake", "public", "items");
         var frozen = externalSelection(17);
+        var lookups = new AtomicInteger();
         var registry = new CatalogRegistry(memoryTableStores(), null) {
+            @Override public CatalogDescriptor requireVisibleDescriptor(String name, String tenant) {
+                assertThat(name).isEqualTo(table.catalog());
+                assertThat(tenant).isEqualTo(query.tenantId());
+                lookups.incrementAndGet();
+                return new CatalogDescriptor(name, CatalogType.CONNECTOR, "iceberg",
+                        CatalogState.ACTIVE, Map.of(), "", Set.of(tenant));
+            }
+
             @Override public CatalogHandle getCatalog(String name) {
                 throw new AssertionError("Ordinary catalog must never open for a frozen external source");
             }
@@ -126,6 +138,7 @@ class StageSplitFetcherTest {
         try {
             assertThatThrownBy(() -> fetchExternal(registry, query, table, frozen))
                     .hasMessageContaining("Missing original policy-protected external Iceberg selection");
+            assertThat(lookups).hasValue(0);
             var collisionA = new QualifiedTableName("lake", "one.two", "three");
             var collisionB = new QualifiedTableName("lake", "one", "two.three");
             state.bindProtectedExternalReads(Map.of(
@@ -143,7 +156,9 @@ class StageSplitFetcherTest {
             assertThatThrownBy(() -> state.requireIssuedExternalTable(original, initial.tenantId(), "wrong-principal",
                     "lake", table.toString(), 17, membership)).hasMessageContaining("Missing original");
             assertThatThrownBy(() -> fetchExternal(registry, query, table, frozen))
-                    .hasMessageContaining("qualified Native dispatch");
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessage("Missing external Iceberg planner");
+            assertThat(lookups).hasValue(1);
             assertThatThrownBy(() -> fetchExternal(registry, query, table, externalSelection(18)))
                     .hasMessageContaining("Missing original policy-protected external Iceberg selection");
             var other = new QualifiedTableName("lake", "public", "other");
@@ -167,6 +182,7 @@ class StageSplitFetcherTest {
                     "lake", table.toString(), 17, membership)).hasMessageContaining("Missing original");
             assertThatThrownBy(() -> fetchExternal(registry, query, table, frozen))
                     .hasMessageContaining("Missing original policy-protected external Iceberg selection");
+            assertThat(lookups).hasValue(1);
         } finally {
             state.tryTransition(QueryState.CANCELLED);
             tracker.sealQueryIssuance(query.queryId());

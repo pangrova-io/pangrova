@@ -100,7 +100,8 @@ public final class StageSplitFetcher {
         var sources = sourcePlan.descriptors();
         if (sources.stream().anyMatch(source -> source.relationAuthority().selected().isPresent())) {
             if (sources.size() != 1 || materialization.isPresent() || writeMode != null || filter != null
-                    || !overrides.isEmpty() || fileGranularity != FileGranularity.WHOLE_OBJECT) {
+                    || !overrides.equals(session.sourceSnapshots())
+                    || fileGranularity != FileGranularity.WHOLE_OBJECT) {
                 throw new SecurityException("Selected table reads require one exact whole-file source");
             }
             var prepared = splitSource.prepareSelected(sources.get(0), session);

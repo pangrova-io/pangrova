@@ -29,7 +29,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 
-/** The only approved managed scan is a single whole-file COUNT over one exact snapshot. */
+/** A sealed managed scan selects one whole file and one physically verified operation. */
 @Internal
 public final class IcebergReadTaskContract {
     private static final int MAX_PLAN_BYTES = 65536;
@@ -41,7 +41,7 @@ public final class IcebergReadTaskContract {
     private static final SimpleExtensionDeclaration COUNT = SimpleExtensionDeclaration.newBuilder()
             .setExtensionFunction(SimpleExtensionDeclaration.ExtensionFunction.newBuilder()
                     .setFunctionAnchor(1).setExtensionUrnReference(1).setName("count:")).build();
-    private static final AggregateFunction COUNT_ALL = AggregateFunction.newBuilder()
+    static final AggregateFunction COUNT_ALL = AggregateFunction.newBuilder()
             .setFunctionReference(1)
             .setInvocation(AggregateFunction.AggregationInvocation.AGGREGATION_INVOCATION_ALL)
             .setPhase(AggregationPhase.AGGREGATION_PHASE_INITIAL_TO_RESULT)
@@ -62,6 +62,63 @@ public final class IcebergReadTaskContract {
 
     /** Bind a verified plan, physical object revision and snapshot in the signed domain. */
     public static ByteString prefix(TaskRequest task) {
+        var prefix = physical(task, SubmitTaskRequest.ICEBERG_READ_PREFIX);
+        requireCount(task.getSubstraitPlan(), task.getSplits(0).getSourceId());
+        return prefix;
+    }
+
+    /** Select the quality domain only after matching the exact physical predicate and result shape. */
+    public static ByteString qualityPrefix(TaskRequest task, int purpose, String expressionSha256) {
+        var prefix = physical(task, SubmitTaskRequest.QUALITY_READ_PREFIX);
+        IcebergQualityPlan.require(parse(task.getSubstraitPlan()), task.getSplits(0).getSourceId(),
+                purpose, expressionSha256);
+        return prefix;
+    }
+
+    /** The Worker verifies purpose and expression against the plan independently of the signed Meta proof. */
+    public static TaskAdmissionSealRequest requireQuality(TaskRequest task, ByteString approval) {
+        if (approval.size() > SubmitTaskRequest.MAX_READ_APPROVAL_BYTES || task.getSplitsCount() != 1
+                || !approval.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)) throw denied();
+        var buffer = approval.asReadOnlyByteBuffer();
+        // Prefix, authorization and catalog revisions, UUID, head revision, head SHA and roster SHA.
+        int offset = PREFIX_BYTES + 5 * Long.BYTES + 2 * 32;
+        if (buffer.remaining() <= offset) throw denied();
+        buffer.position(offset);
+        var split = task.getSplits(0);
+        String catalog = text(buffer);
+        String incarnation = text(buffer);
+        String schema = text(buffer);
+        String table = text(buffer);
+        String parent = text(buffer);
+        if (!catalog.equals(split.getCatalog().getCatalogName())
+                || !incarnation.equals(split.getCatalog().getCatalogIncarnationId())
+                || !String.join(".", catalog, schema, table).equals(split.getSourceId())
+                || parent.equals(task.getAttempt().getQueryOrJobId())
+                || buffer.remaining() <= 3 * Long.BYTES + Byte.BYTES + 32) {
+            throw denied();
+        }
+        long token = buffer.getLong();
+        long rule = buffer.getLong();
+        long revision = buffer.getLong();
+        int purpose = Byte.toUnsignedInt(buffer.get());
+        byte[] digest = new byte[32];
+        buffer.get(digest);
+        if (token <= 0 || token >= task.getAttempt().getExecutionOwner().getFencingToken()
+                || rule <= 0 || revision < rule
+                || !approval.startsWith(qualityPrefix(task, purpose, HexFormat.of().formatHex(digest)))) throw denied();
+        return CanonicalTaskAdmissionSeals.create(task);
+    }
+
+    private static String text(ByteBuffer buffer) {
+        if (buffer.remaining() < Integer.BYTES) throw denied();
+        int length = buffer.getInt();
+        if (length <= 0 || length > buffer.remaining()) throw denied();
+        ByteString value = ByteString.copyFrom(buffer, length);
+        if (!value.isValidUtf8() || value.toStringUtf8().isBlank()) throw denied();
+        return value.toStringUtf8();
+    }
+
+    private static ByteString physical(TaskRequest task, ByteString marker) {
         var attempt = task.getAttempt();
         var bytes = task.getSubstraitPlan();
         String policy = task.getSecurity().getPolicyContextHash();
@@ -80,9 +137,8 @@ public final class IcebergReadTaskContract {
                 .setExecutionOptions(TaskExecutionOptions.newBuilder().putSessionProperties(POLICY, policy)
                         .setDirectResultOutput(true)).build();
         if (!task.equals(expected)) throw denied();
-        requireCount(bytes, split.getSourceId());
         return ByteString.copyFrom(ByteBuffer.allocate(PREFIX_BYTES)
-                .put(SubmitTaskRequest.ICEBERG_READ_PREFIX.toByteArray())
+                .put(marker.toByteArray())
                 .put(expected.getSubstraitPlanChecksum().getDigest().toByteArray())
                 .put(revision(split)).putLong(split.getFileDetail().getIceberg().getSnapshotId()).array());
     }
@@ -114,13 +170,16 @@ public final class IcebergReadTaskContract {
         digest.update(bytes);
     }
 
-    private static void requireCount(ByteString bytes, String source) {
-        Plan plan;
+    private static Plan parse(ByteString bytes) {
         try {
-            plan = Plan.parseFrom(bytes);
+            return Plan.parseFrom(bytes);
         } catch (InvalidProtocolBufferException invalid) {
             throw new IllegalArgumentException("Invalid managed Iceberg plan", invalid);
         }
+    }
+
+    private static void requireCount(ByteString bytes, String source) {
+        var plan = parse(bytes);
         if (plan.getRelationsCount() != 1 || plan.getExtensionsCount() != 1
                 || plan.getExtensionUrnsCount() != 1 || !plan.getExtensionUrns(0).equals(AGGREGATES)
                 || !plan.getExtensions(0).equals(COUNT) || plan.hasAdvancedExtensions()
@@ -148,6 +207,6 @@ public final class IcebergReadTaskContract {
     }
 
     private static IllegalArgumentException denied() {
-        return new IllegalArgumentException("Expected one exact managed Iceberg COUNT task");
+        return new IllegalArgumentException("Expected one exact managed Iceberg read task");
     }
 }

@@ -29,6 +29,7 @@ pub struct ReadTaskApproval {
     pub worker_id: String,
     pub expires_at: InstantValue,
     pub iceberg: Option<Box<meta_protocol::managed::iceberg::IcebergTaskSelection>>,
+    pub quality: Option<meta_protocol::managed::iceberg::QualityTaskApproval>,
 }
 
 impl ReadTaskApproval {
@@ -38,15 +39,24 @@ impl ReadTaskApproval {
         accepted: &journal::QueryJournalAcceptance,
     ) -> bool {
         let owner = &accepted.original_owner;
-        accepted.terminal.is_none()
+        let valid_execution = match &self.quality {
+            None => owner.execution_id == intent.execution && owner.fence == intent.fencing_token,
+            Some(q) => {
+                self.iceberg.is_some()
+                    && owner.execution_id == q.parent
+                    && owner.fence == q.parent_token
+                    && q.parent != intent.execution
+                    && q.parent_token < intent.fencing_token
+            }
+        };
+        valid_execution
+            && accepted.terminal.is_none()
             && accepted.assignment_statement_sha256.is_none()
             && accepted.accepted.acceptance_sha256 == self.acceptance_sha256
             && accepted.subject.tenant == self.tenant
             && accepted.subject.principal == self.principal
-            && owner.execution_id == intent.execution
             && owner.owner_id == intent.owner_id
             && owner.owner_incarnation == intent.owner_incarnation
-            && owner.fence == intent.fencing_token
             && owner.coordinator_certificate_sha256 == self.coordinator_certificate_sha256
             && owner.coordinator_enrollment_revision == self.coordinator_enrollment_revision
     }
@@ -130,13 +140,14 @@ fn no_other_work(
     selected: &mut Selected<'_, '_>,
     anchor: &AnchorState,
     intent: &WorkerExecutionProofIntent,
+    borrowed: bool,
 ) -> io::Result<bool> {
     let g = selected.generation;
     let query = &intent.execution;
     if anchor.retired
         || anchor.recovery_drain_state != 0
         || anchor.coordinator_work.is_some()
-        || anchor.quality_parent.is_some()
+        || anchor.quality_parent.is_some() != borrowed
         || selected.subject(query.as_bytes())?.is_some()
         || selected
             .get(published::original_journal_key(g, query).map_err(err)?)?
@@ -215,7 +226,11 @@ pub fn read_accepted_task_authority(
         return Ok(None);
     };
     let max = policy.policy.maximum_event_bytes;
-    let Some((revision, record)) = selected_record(&mut selected, &intent.execution, max)? else {
+    let query = approval
+        .quality
+        .as_ref()
+        .map_or(&intent.execution, |q| &q.parent);
+    let Some((revision, record)) = selected_record(&mut selected, query, max)? else {
         return Ok(None);
     };
     let Some(accepted) = record.active_accepted() else {
@@ -245,14 +260,35 @@ pub fn read_accepted_task_authority(
     else {
         return Ok(None);
     };
-    if owner.anchor.query_tenant.as_deref() != Some(&accepted.subject.tenant)
-        || !no_other_work(&mut selected, &owner.anchor, intent)?
+    let borrowed = if approval.quality.is_some() {
+        if !quality::live_work(&owner.anchor, &approval.tenant, now)
+            || selected_record(&mut selected, &intent.execution, max)?.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(child) = quality::borrowed(
+            &mut selected,
+            &owner.anchor,
+            &intent.execution,
+            intent.fencing_token,
+            now,
+        )?
+        else {
+            return Ok(None);
+        };
+        Some(child)
+    } else {
+        None
+    };
+    let task_anchor = borrowed.as_ref().unwrap_or(&owner.anchor);
+    if task_anchor.query_tenant.as_deref() != Some(&accepted.subject.tenant)
+        || !no_other_work(&mut selected, task_anchor, intent, borrowed.is_some())?
     {
         return Ok(None);
     }
     let Some(dispatch) = window::select(
         &mut selected,
-        &owner.anchor,
+        task_anchor,
         &execution,
         intent,
         worker_sha256,
@@ -279,7 +315,7 @@ pub fn read_accepted_task_authority(
     let Some(admission) = current_admission(
         &mut selected,
         &execution,
-        &intent.execution,
+        query,
         &accepted.subject,
         now,
         provider,
@@ -288,6 +324,7 @@ pub fn read_accepted_task_authority(
         return Ok(None);
     };
     let expires_at = owner_expiry(&owner, Some(&admission))
+        .min(task_anchor.anchor.expires_at)
         .min(dispatch.expiry)
         .min(worker.expires_at)
         .min(approval.expires_at)
@@ -300,7 +337,15 @@ pub fn read_accepted_task_authority(
         return Ok(None);
     }
     if let Some(input) = &approval.iceberg {
-        if !iceberg::authorized(&mut selected, approval, input, now, expires_at)? {
+        if !iceberg::authorized(
+            &mut selected,
+            approval,
+            input,
+            &accepted.original_owner,
+            task_anchor,
+            now,
+            expires_at,
+        )? {
             return Ok(None);
         }
     }

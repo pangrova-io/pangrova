@@ -3,6 +3,7 @@ package org.pangrova.metastore.client;
 import com.google.protobuf.ByteString;
 import io.grpc.Channel;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.metastore.api.MetaRoute;
@@ -184,6 +185,24 @@ public abstract sealed class SourceObjectTransfer<I extends SourceObjectTransfer
             case UNAVAILABLE -> new Unavailable(SourceAuthorityChecks.requireReason(reply.getUnavailable()));
             default -> throw invalid("Absent source object mutation result");
         };
+    }
+
+    /** Resolve an uncertain submission by its original request. Only a fresh START grants provider I/O. */
+    public final MutationResult mutateOrResolve(I intent, A action, Instant deadline, MetaCallDeadline workflow) {
+        if (action instanceof Start) throw new IllegalArgumentException("START requires a direct response");
+        try {
+            var result = mutate(intent, action, deadline, workflow);
+            if (!(result instanceof Unavailable error)
+                    || error.reason() != SourceAuthorityUnavailable.Reason.UNAVAILABLE) return result;
+        } catch (StatusRuntimeException failure) {
+            var code = failure.getStatus().getCode();
+            if (code != Status.Code.UNAVAILABLE && code != Status.Code.DEADLINE_EXCEEDED) throw failure;
+        }
+        workflow.requireLive();
+        var resolved = resolve(intent, action, deadline, deadline, workflow);
+        if (resolved instanceof Committed committed) return committed;
+        if (resolved instanceof Unavailable error) return error;
+        return new Unavailable(SourceAuthorityUnavailable.Reason.UNAVAILABLE);
     }
 
     /** Read the exact operation outcome without granting provider I/O on replay. */

@@ -2211,7 +2211,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             var context = new StatementExecutionContext(new QueryStateMachine(), session.queryId(), session);
             var location = OriginalTaskHarness.location();
             var provider = new FrameObjectProvider();
-            var definitions = new SemanticDefinitionObjects(location, provider);
+            var definitions = new SemanticDefinitionObjects(new MetaSourceObjects(location, provider));
             var selected = new MetaSemanticViewStore(acl, Optional.of(definitions), context);
             var view = new SemanticViewId("tenant-a", "lake", "mixed", "metrics");
             meta.semanticResult = row -> row.setAbsent(SemanticAbsent.getDefaultInstance());
@@ -2293,6 +2293,9 @@ final class CoordinatorMetaRuntimeTlsTest {
             assertThatThrownBy(() -> control.checkQualityRuleMetadata(user, "tenant-b", "lake", "mixed", "orders", false))
                     .isInstanceOf(AccessDeniedException.class);
             assertThat(meta.aclReads).hasValue(1);
+            control.checkQualityRun(user, "tenant-a", "lake", "mixed", "orders");
+            assertThatThrownBy(() -> control.checkQualityRun(user, "tenant-b", "lake", "mixed", "orders"))
+                    .isInstanceOf(AccessDeniedException.class);
             meta.catalogAclRevision++;
             meta.catalogAclGrants = List.of(select, catalogGrant(3, "ALTER", "TABLE", "lake", "mixed", "orders", now));
             control.checkQualityRuleMetadata(user, "tenant-a", "lake", "mixed", "orders", false);
@@ -2301,6 +2304,8 @@ final class CoordinatorMetaRuntimeTlsTest {
             meta.catalogAclRevision++;
             meta.catalogAclGrants = List.of();
             meta.selectedSchemaAuthorized = false;
+            assertThatThrownBy(() -> control.checkQualityRun(user, "tenant-a", "lake", "mixed", "orders"))
+                    .isInstanceOf(AuthorizationDeniedException.class);
             assertThatThrownBy(() -> control.checkQualityRuleMetadata(user, "tenant-a", "lake", "mixed", "orders", false))
                     .isInstanceOf(AuthorizationDeniedException.class);
         }

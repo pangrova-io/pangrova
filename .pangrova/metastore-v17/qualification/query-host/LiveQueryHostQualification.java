@@ -1,6 +1,8 @@
 package org.pangrova.metastore.client;
 
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
@@ -68,7 +70,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             var scenario = new LiveQueryHostScenario<Journals>(
                     routes.frames().orElse(LiveMetaQueryHost.FRAMES).revisionScopeSha256(),
                     routes.catalog().orElse(LiveMetaQueryHost.CATALOG).revisionScopeSha256(),
-                    location.revisionScopeSha256(), location.baseKey(), semantic, remote, seed,
+                    location.revisionScopeSha256(), location.baseKey(), semantic, remote, qualityWorker, seed,
                     remote ? process::start : fixture -> worker.register(fixture.directory(), fixture.root(), fixture.registry(), fixture.worker(),
                             fixture.leafSha256(), fixture.fixtureInventory(), fixture.enroll()),
                     deployment -> start(deployment, routes, storage, bucket, worker, process, unresolved, schedule));
@@ -86,7 +88,8 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                 assertEquals(metadata.uuid(), saved.split("/")[0]);
                 System.out.println("PASS SQL quality identity matches exact native Iceberg metadata UUID");
             }
-            if (remote) verifyTaskWindow(Path.of(args[0]), frames, fault, unresolved);
+            if (qualityWorker) verifyMeasurement(Path.of(args[0]), frames);
+            else if (remote) verifyTaskWindow(Path.of(args[0]), frames, frames.versions(), fault, unresolved);
             if (semantic) {
                 var definitions = frames.versions();
                 assertEquals(1, definitions.size());
@@ -113,9 +116,42 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
         System.out.println("PASS independent Coordinator returned only the authenticated terminal history");
     }
 
-    private static void verifyTaskWindow(Path directory, VersionedTestBucket frames,
-            LostTaskWindowReplies fault, boolean unresolved) throws Exception {
+    private static void verifyMeasurement(Path directory, VersionedTestBucket frames) throws Exception {
         var versions = frames.versions();
+        assertEquals(7, versions.size());
+        var expected = Files.readString(directory.resolve("quality-measurement")).split("/");
+        var result = versions.stream().filter(it -> it.objectKey().contains("/governance/quality/"))
+                .findFirst().orElseThrow();
+        byte[] original = frames.readExact(result, Duration.ofSeconds(5));
+        var event = QualityResultAuthorityClient.eventSha256("tenant-a", expected[0], Long.parseLong(expected[1]));
+        assertEquals(frames.location().baseKey() + "/governance/quality/" + event + "/"
+                + Sha256Digests.sha256Hex(original) + ".bin", result.objectKey());
+        var json = CanonicalJsonMapper.readTree(new String(original, java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals("manual-quality-run-v1", json.required("format").asText());
+        assertEquals(expected[0], json.required("executionId").asText());
+        assertEquals(expected[1], json.required("rule").required("ruleId").asText());
+        assertEquals(expected[2], json.required("rule").required("tableId").asText());
+        assertEquals(expected[3], json.required("definitionSha256").asText());
+        assertEquals(5L, json.required("totalRows").asLong());
+        assertEquals(2L, json.required("failedRows").asLong());
+        assertEquals(false, json.required("passed").booleanValue());
+        assertEquals(1, json.required("sources").size());
+        var windows = new java.util.HashSet<String>();
+        var rosters = versions.stream().filter(it -> it.objectKey().contains("/roster/")).toList();
+        assertEquals(3, rosters.size());
+        for (var roster : rosters) {
+            String prefix = roster.objectKey().split("/roster/")[0] + "/";
+            var pair = versions.stream().filter(it -> it.objectKey().startsWith(prefix)).toList();
+            windows.add(verifyTaskWindow(directory, frames, pair, null, false));
+        }
+        assertEquals(java.util.Set.of("iceberg-read-output/v1", "quality-counts-output/v1",
+                "quality-samples-output/v1"), windows);
+        System.out.println("PASS three distinct drained windows and a single exact committed measurement after replay");
+    }
+
+    private static String verifyTaskWindow(Path directory, VersionedTestBucket frames,
+            java.util.List<ExactObjectRevision> versions, LostTaskWindowReplies fault, boolean unresolved)
+            throws Exception {
         assertEquals(unresolved ? 1 : 2, versions.size());
         var sealRef = versions.stream().filter(it -> it.objectKey().contains("/roster/")).findFirst().orElseThrow();
         var original = frames.readExact(sealRef, Duration.ofSeconds(5));
@@ -146,7 +182,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                         .doesNotContain("cancel", "complete", "report-start", "report-ack");
             }
             fault.verify(java.util.List.of(open, reserve, dispatch));
-            return;
+            return open.getWindowId().toStringUtf8();
         }
 
         var outputRef = versions.stream().filter(it -> it.objectKey().contains("/report/")).findFirst().orElseThrow();
@@ -168,6 +204,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                 ImmutableRootRefCodec.decodeObject(output.toByteArray(), 4 * 1024 * 1024));
         if (fault != null) fault.verify(java.util.List.of(open, reserve, dispatch, complete));
         System.out.println("PASS verified single Open, Reserve, Dispatch and Complete with both exact MinIO originals");
+        return open.getWindowId().toStringUtf8();
     }
 
     private static LiveQueryHostScenario.Publication<Journals> start(
@@ -206,7 +243,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             var remaining = all.stream().filter(version -> !version.equals(missing)).toList();
             boolean semantic = routes.semantic();
             int expected = process != null || routes.catalog().isPresent() ? 6 : 4;
-            assertEquals(routes.quality() ? (process == null ? 18 : 20) : semantic ? 16 : expected, original.size());
+            assertEquals(routes.quality() ? (process == null ? 18 : 22) : semantic ? 16 : expected, original.size());
             assertEquals(all.size() - 1, remaining.size());
             LiveHistoryProcess.verify(configuration(reader, routes), published, () -> {
                 assertEquals(all, bucket.versions());

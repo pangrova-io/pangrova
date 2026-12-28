@@ -613,12 +613,22 @@ final class RegistryClientTlsTest {
                     .setSelectedWorker(worker).setAttemptSha256(request.getAttemptSha256())
                     .setOriginalRequestSha256(request.getOriginalRequestSha256()).setAdmissionSealSha256(request.getAdmissionSealSha256())
                     .setOriginalControlEpoch(request.getOriginalControlEpoch());
+            if (!request.getQualityReadApproval().isEmpty()) {
+                assertTrue(request.getTableFreeApproval().isEmpty());
+                assertTrue(request.getIcebergReadApproval().isEmpty());
+                var digest = WorkerRegistryIntentCodec.sha256(request.getQualityReadApproval());
+                observation.setQualityReadApprovalSha256(digest);
+            }
             switch (malformed) {
                 case 1 -> observation.setSelectedWorker(worker.toBuilder().setFencingToken(worker.getFencingToken() + 1));
                 case 2 -> observation.setTaskRevision(41);
                 case 3 -> observation.setWorkerEnrollmentRevision(41);
                 case 4 -> observation.setExpiresAt(at(Instant.now().plusSeconds(60)));
                 case 5 -> observation.setOriginalControlEpoch(request.getOriginalControlEpoch() + 1);
+                case 6 -> observation.clearQualityReadApprovalSha256();
+                case 7 -> observation.setQualityReadApprovalSha256(ByteString.copyFromUtf8("z".repeat(32)));
+                case 8 -> observation.setIcebergReadApprovalSha256(observation.getQualityReadApprovalSha256());
+                case 9 -> observation.setTableFreeApprovalSha256(observation.getQualityReadApprovalSha256());
                 default -> { }
             }
             out.onNext(ReadWorkerExecutionAuthorityResponse.newBuilder().setObservation(observation).build());
@@ -1469,6 +1479,14 @@ final class RegistryClientTlsTest {
                     assertEquals(entry.getValue(), failure.getStatus().getCode());
                 }
                 assertEquals(15, f.taskProof.reads.get());
+                var quality = ByteString.copyFrom(new byte[]{(byte) 0xff, 'Q', 'U', 'A', 1});
+                f.taskProof.malformed = 0;
+                client.read(seal, renewed, Duration.ofSeconds(3), quality).requireFresh();
+                for (int malformed = 6; malformed <= 9; malformed++) {
+                    f.taskProof.malformed = malformed;
+                    assertThrows(RuntimeException.class, () -> client.read(seal, renewed, Duration.ofSeconds(3), quality));
+                }
+                assertEquals(20, f.taskProof.reads.get());
                 host.beginDrain();
                 assertThrows(IllegalStateException.class, host::currentReadyLease);
                 host.unregisterAfterDrain();

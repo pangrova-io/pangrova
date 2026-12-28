@@ -7,6 +7,10 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
 import org.pangrova.governance.api.enums.Severity;
 import org.pangrova.governance.api.quality.DataQualityRule;
+import org.pangrova.governance.api.quality.QualityCheckResult;
+import org.pangrova.governance.runtime.quality.ManualQualityMeasurement;
+import org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner;
+import org.pangrova.server.coordinator.governance.CoordinatorQualityStatements;
 import org.pangrova.governance.api.quality.QualityExecutionIdentity;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient;
 import org.pangrova.metastore.client.MetaCallDeadline;
@@ -28,26 +32,36 @@ import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
 import org.pangrova.server.coordinator.governance.QualityRuleStatements;
 
+import java.io.IOException;
 import java.time.Instant;
+import java.util.function.Supplier;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
-/** Definition operations on a Meta-managed Iceberg table. No data or scheduler authority. */
+/** Rule definitions and manual measurements on a Meta-managed Iceberg table. */
 final class MetaQualityRules {
     private static final int PAGE_SIZE = 64;
     private final CoordinatorMetaCatalogAuthority catalogs;
     private final MetaCatalogDeploymentProjection projection;
 
-    private MetaQualityRules(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection) {
+    private final Optional<MetaSourceObjects> storage;
+    private final Supplier<CoordinatorQualityQueryRunner.Manual> reads;
+
+    private MetaQualityRules(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
+            Optional<MetaSourceObjects> storage, Supplier<CoordinatorQualityQueryRunner.Manual> reads) {
+        this.storage = storage;
+        this.reads = reads;
         this.catalogs = catalogs;
         this.projection = projection;
     }
 
     static void register(MetadataExecutionFactory factory, CoordinatorMetaCatalogAuthority catalogs,
-            MetaCatalogDeploymentProjection projection) {
-        var tasks = new MetaQualityRules(catalogs, projection);
+            MetaCatalogDeploymentProjection projection, Optional<MetaSourceObjects> storage,
+            Supplier<CoordinatorQualityQueryRunner.Manual> reads) {
+        var tasks = new MetaQualityRules(catalogs, projection, storage, reads);
+        factory.registerTask(DataQualityStatement.Run.class, tasks::run);
         factory.registerTask(DataQualityStatement.Create.class, tasks::create);
         factory.registerTask(DataQualityStatement.Drop.class, tasks::drop);
         factory.registerTask(DataQualityStatement.Show.class, tasks::show);
@@ -107,6 +121,57 @@ final class MetaQualityRules {
         return QualityRuleStatements.rules(rows, StatementCategory.SHOW);
     }
 
+    private StatementResult run(DataQualityStatement.Run statement, StatementExecutionContext context) {
+        var binding = CoordinatorMetaSqlSessionAdmission.requireDdl(context);
+        var objects = storage.orElseThrow(() -> rejected(Reason.UNAVAILABLE));
+        var runner = Optional.ofNullable(reads.get()).orElseThrow(() -> rejected(Reason.UNAVAILABLE));
+        var initial = select(statement, context, false);
+        initial.access().runtime().qualityResultProvider().orElseThrow(() -> rejected(Reason.UNAVAILABLE));
+        var results = new ArrayList<QualityCheckResult>();
+        var rules = initial.list();
+        if (rules.size() > 1) {
+            throw new IllegalArgumentException("Manual measurement requires a single quality rule");
+        }
+        for (var rule : rules) {
+            var selected = current(statement, context, binding, initial, rule);
+            long revision = selected.ruleRevision();
+            var read = runner.forRule(binding.owner().anchor(), context.session(), rule, revision, request -> {
+                var live = current(statement, context, binding, initial, rule);
+                if (live.ruleRevision() != revision || request.ruleId() != rule.ruleId()
+                        || !rule.tableId().equals(request.tableId())) throw rejected(Reason.PERMISSION_DENIED);
+            });
+            var payload = ManualQualityMeasurement.execute(context.queryId(), rule.executionIdentity(), rule, read);
+            var fresh = current(statement, context, binding, initial, rule);
+            if (fresh.ruleRevision() != revision) throw rejected(Reason.PERMISSION_DENIED);
+            var authority = fresh.selection();
+            try {
+                new MetaQualityResults(objects, authority.access(), authority.scope(), authority.deadline())
+                        .publish(context, binding, rule, payload);
+            } catch (IOException failure) {
+                throw new PangrovaException(PangrovaErrorCode.METADATA_METASTORE_ERROR,
+                        "Quality result was not confirmed", failure);
+            }
+            results.add(payload.result());
+        }
+        return CoordinatorQualityStatements.runResult(results);
+    }
+
+    private record Current(Selection selection, long ruleRevision) {}
+
+    private Current current(DataQualityStatement.Run statement, StatementExecutionContext context,
+            MetaQueryJournalPublisher.InitialQueryEvent binding, Selection initial, DataQualityRule expected) {
+        if (!binding.equals(CoordinatorMetaSqlSessionAdmission.requireDdl(context))) {
+            throw rejected(Reason.PERMISSION_DENIED);
+        }
+        var fresh = select(statement, context, false);
+        if (!fresh.scope().equals(initial.scope()) || fresh.revision() != initial.revision()) {
+            throw rejected(Reason.PERMISSION_DENIED);
+        }
+        var page = fresh.lookup(expected.ruleName());
+        if (!expected.equals(fresh.row(page.rows().get(0)))) throw rejected(Reason.PERMISSION_DENIED);
+        return new Current(fresh, page.ruleRevision());
+    }
+
     private record Selection(Scope scope, long revision, CoordinatorMetaCatalogAuthority.Access access,
                              QualityRuleAuthorityClient client, Instant deadline) {
         DataQualityRule row(Rule rule) {
@@ -119,13 +184,18 @@ final class MetaQualityRules {
         }
 
         DataQualityRule find(String name) {
+            return row(lookup(name).rows().get(0));
+        }
+
+        QualityRuleAuthorityClient.Page lookup(String name) {
             access.requireLive();
             var result = client.find(scope, revision, name, deadline, access.workflow());
             if (result instanceof Unavailable error) throw rejected(error.reason());
             access.requireLive();
             var page = (QualityRuleAuthorityClient.Page) result;
             if (page.rows().isEmpty()) throw rejected(Reason.PERMISSION_DENIED);
-            return row(page.rows().get(0));
+            access.workflow().limit(page.expiresAt());
+            return page;
         }
 
         List<DataQualityRule> list() {

@@ -2,15 +2,21 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.enums.FileGranularity;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.query.execution.split.QuerySplit;
 import org.pangrova.coordinator.query.execution.split.StageSplitSource;
+import org.pangrova.governance.api.enums.QualityQueryType;
+import org.pangrova.governance.api.lineage.SourceSnapshot;
+import org.pangrova.governance.api.quality.QualityReadRequest;
 import org.pangrova.planner.analysis.PlanFragment;
+import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
 import org.pangrova.planner.analysis.SplitSourceDescriptor;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Function;
 
 /** Stage selection for the dedicated Meta host. An unbound table cannot be resolved by a live name. */
@@ -43,14 +49,42 @@ record MetaStageSplitSource(MetaIcebergStageSplits iceberg, Function<String, Que
                 admitted.requireQuery(session);
                 return admitted.state().selection();
             });
-            var prepared = iceberg.prepare(source, session);
+            var manual = MetaQualityRead.current(state, states);
+            var counted = requireSelection(session.sourceSnapshots(), selected.name(), selected.snapshot(),
+                    manual.map(plan -> plan.request()));
+            var prepared = iceberg.prepare(source, session, manual);
+            counted.ifPresent(snapshot -> {
+                var data = prepared.split().data();
+                if (!snapshot.equals(new SourceSnapshot(data.getConnectorId(), data.getSourceSnapshot()))) {
+                    throw new SecurityException("Sample source differs from the completed count");
+                }
+            });
             return new SelectedSplit(prepared.split(), bytes -> {
                 if (states.apply(session.queryId()) != state || owner.isClosed() || bytes.length == 0) {
                     throw new SecurityException("Selected stage no longer belongs to this query");
                 }
                 state.bindSelectedReadPlan(owner, new MetaIcebergReadEvidence(selected, prepared.target(),
-                        prepared.input(), Sha256Digests.sha256Hex(bytes), prepared.split().data(), revision));
+                        prepared.input(), Sha256Digests.sha256Hex(bytes), prepared.split().data(), revision,
+                        prepared.quality()));
             });
         }
+    }
+
+    /** Only a live sample child may carry the exact selector produced by the count child. */
+    static Optional<SourceSnapshot> requireSelection(Map<String, Long> selectors, QualifiedTableName table,
+            long snapshot, Optional<QualityReadRequest> manual) {
+        var samples = manual.filter(read -> read.type() == QualityQueryType.SAMPLES);
+        if (samples.isEmpty()) {
+            if (selectors.isEmpty()) return Optional.empty();
+            throw new SecurityException("Only quality samples may pin the exact counted snapshot");
+        }
+        String key = PlanningSnapshotSelectors.tableKey(table.catalog(), table.schema(), table.table());
+        var sources = samples.orElseThrow().sources();
+        var counted = sources.get(key);
+        if (!selectors.equals(Map.of(key, snapshot)) || sources.size() != 1 || counted == null
+                || !Long.toString(snapshot).equals(counted.identity()) || counted.connectorId() == null) {
+            throw new SecurityException("Sample selection differs from the completed count");
+        }
+        return Optional.of(counted);
     }
 }

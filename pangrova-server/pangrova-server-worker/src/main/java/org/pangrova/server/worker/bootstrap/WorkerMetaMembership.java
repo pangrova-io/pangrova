@@ -25,7 +25,7 @@ import java.util.concurrent.ScheduledExecutorService;
 
 /** Production Worker hard-membership adapter over the sole typed Meta mTLS channel. */
 final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAuthority.TableFree,
-        TaskAdmissionAuthority.Iceberg {
+        TaskAdmissionAuthority.Iceberg, TaskAdmissionAuthority.Quality {
     static final Duration LEASE = Duration.ofSeconds(30);
     static final Duration CALL_CAP = Duration.ofSeconds(5);
     static final Duration RENEWAL = Duration.ofSeconds(10);
@@ -88,8 +88,18 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
     }
 
     @Override
+    public TaskAdmissionProof verifyQuality(TaskAdmissionSealRequest seal, ByteString approval) {
+        if (approval == null || !approval.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Expected a manual quality read approval");
+        }
+        return readSelection(seal, approval);
+    }
+
+    @Override
     public TaskAdmissionProof verifyTableFree(TaskAdmissionSealRequest seal, ByteString approval) {
-        if (approval == null || approval.isEmpty() || approval.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX)) {
+        if (approval == null || approval.isEmpty() || approval.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX)
+                || approval.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Table-free Worker task approval is required");
         }

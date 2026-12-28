@@ -86,6 +86,12 @@ final class CoordinatorMetaFileAccessControl implements AccessControl {
     }
 
     @Override
+    public void checkQualityRun(UserIdentity user, String tenant, String catalog, String schema,
+            String table) {
+        delegate.checkQualityRun(user, tenant, catalog, schema, table);
+    }
+
+    @Override
     public void checkQualityRuleMetadata(UserIdentity user, String tenant, String catalog,
             String schema, String table, boolean mutation) {
         delegate.checkQualityRuleMetadata(user, tenant, catalog, schema, table, mutation);

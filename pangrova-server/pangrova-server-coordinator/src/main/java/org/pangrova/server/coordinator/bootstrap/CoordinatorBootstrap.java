@@ -558,7 +558,7 @@ public final class CoordinatorBootstrap {
             query.configureMetaCatalogAuthority(dedicatedMetaQuery() ? security.metaCatalogAuthority()
                     : new CoordinatorMetaCatalogAuthority(metaRuntime), metaCatalogProjection,
                     java.util.Optional.ofNullable(meta.sourceFrames())
-                            .map(route -> new SemanticDefinitionObjects(route, metaSourceFrameAccessor)));
+                            .map(route -> new MetaSourceObjects(route, metaSourceFrameAccessor)));
             var anchors = java.util.Objects.requireNonNull(metaExecutionAnchors, "Meta execution authority");
             query.configureMetaSqlSessionStore(new MetaSqlSessionMembership(
                     metaSqlSessionStore(metaRuntime, anchors::current),

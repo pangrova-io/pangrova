@@ -134,6 +134,7 @@ public final class LiveMetaQueryHost {
             assertThat(beforeDispatch).hasSize(alter ? 6 : 4).containsAll(journal.versions());
             assertThat(beforeDispatch).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             boolean remote = coordinatorPort != 0;
+            assertEquals(remote && setup.routes().quality(), setup.identity().qualityResultProvider().isPresent());
             if (remote) {
                 checkWorker.accept(worker);
                 // A Ready identity alone has no placement capacity before its exact telemetry sample.
@@ -158,7 +159,7 @@ public final class LiveMetaQueryHost {
             if (semantic) verifySemantic(issuer, port, storage, host, setup.directory());
             if (setup.routes().quality()) LiveQualityRuleSql.verify(issuer, port, setup.directory(), false, remote);
             var witnessed = storage.versions();
-            assertThat(witnessed).hasSize(versions.size() + (semantic ? 12 : setup.routes().quality() ? (remote ? 16 : 14) : 0)).containsAll(versions);
+            assertThat(witnessed).hasSize(versions.size() + (semantic ? 12 : setup.routes().quality() ? (remote ? 18 : 14) : 0)).containsAll(versions);
             assertThat(witnessed).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             var inventory = new LiveQueryJournalReadback(journal.grant(), journal.initial(), journal.terminal(),
                     journal.originalEndpoint(), journal.outcome(), witnessed, journal.selection());

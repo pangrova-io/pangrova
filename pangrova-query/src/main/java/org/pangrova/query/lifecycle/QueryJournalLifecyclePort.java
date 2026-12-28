@@ -27,6 +27,14 @@ public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
 
     void queued(String queryId, String sql, QuerySession session, QueryStateMachine state, ExecutionAnchor anchor);
 
+    /** A service-authored manual SQL child. The parent remains the sole durable journal admission. */
+    interface ManualQualityRead {
+        ExecutionAnchor parent();
+
+        /** Compare the rendered SQL and authenticated session before reserving the child. */
+        void requireOriginal(String queryId, String sql, QuerySession session);
+    }
+
     /** Immutable expected maintenance lease owner for scheduled quality admission. */
     record ScheduledQualityTerm(String holder, long epoch) {
         public ScheduledQualityTerm {

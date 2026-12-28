@@ -482,6 +482,10 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
                     definition.certificateChain().toString());
             settings.put("meta.client.semantic-definition-provider.private-key", definition.privateKey().toString());
         });
+        deployment.qualityProvider().ifPresent(result -> {
+            settings.put("meta.client.quality-result-provider.certificate-chain", result.certificateChain().toString());
+            settings.put("meta.client.quality-result-provider.private-key", result.privateKey().toString());
+        });
         return MetaDeploymentSettings.selectCoordinator(PangrovaConfiguration.fromYaml(settings)).orElseThrow();
     }
 }

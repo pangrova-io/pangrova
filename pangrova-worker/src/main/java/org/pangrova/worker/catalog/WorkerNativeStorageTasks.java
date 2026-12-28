@@ -20,6 +20,8 @@ import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.PhysicalProjecti
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.catalog.IcebergReadTaskContract;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.catalog.PaimonAcceptedSnapshotReadContract;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import java.util.LinkedHashMap;
@@ -75,14 +77,18 @@ public final class WorkerNativeStorageTasks {
 
     /** A verified managed scan needs the selected storage declaration, never a mutable SDK catalog. */
     @org.pangrova.common.api.annotation.Internal
-    public static TaskRequest prepareManagedIceberg(org.pangrova.protocol.rest.task.SubmitTaskRequest submission,
+    public static TaskRequest prepareManagedIceberg(SubmitTaskRequest submission,
             WorkerCatalogRuntime catalogs,
             org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner owner) {
         if (catalogs == null || owner == null || submission.copySourceRead() != null) {
             throw new IllegalStateException("Missing managed Iceberg read owner");
         }
         var request = submission.taskRequest();
-        org.pangrova.protocol.catalog.IcebergReadTaskContract.require(request, submission.readApproval());
+        if (submission.readApproval().startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)) {
+            IcebergReadTaskContract.requireQuality(request, submission.readApproval());
+        } else {
+            IcebergReadTaskContract.require(request, submission.readApproval());
+        }
         requireCurrent(request, owner);
         var split = request.getSplits(0);
         try (var lease = catalogs.leaseManagedIceberg(split, request.getSecurity().getTenantId())) {

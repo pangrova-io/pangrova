@@ -25,7 +25,7 @@ import static org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.post;
 import static org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.readState;
 
 /** Exercise authenticated rule SQL over HTTP and Flight in two separately admitted Coordinator processes. */
-record LiveQualityRuleSql(HttpClient client, String root, String member, String outsider) {
+record LiveQualityRuleSql(HttpClient client, String root, String member, String outsider, Path directory) {
     private static final String CREATE =
             "CREATE DATA QUALITY RULE positive ON lake.sales.orders CHECK (id > 0) SEVERITY WARNING";
     private static final String SHOW = "SHOW DATA QUALITY RULES ON lake.sales.orders";
@@ -33,7 +33,7 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
 
     static void verify(SignedOidcIssuer issuer, int port, Path directory, boolean restart, boolean remote) throws Exception {
         var sql = new LiveQualityRuleSql(HttpClient.newHttpClient(), "http://127.0.0.1:" + port + "/v1/",
-                issuer.token("pangrova", true, "lake-owner"), issuer.token("pangrova", true, "lake-owne"));
+                issuer.token("pangrova", true, "lake-owner"), issuer.token("pangrova", true, "lake-owne"), directory);
         var state = directory.resolve("quality-owner-binding");
         if (restart) {
             assertEquals(Files.readString(state), sql.executeRule("restart", SHOW, null));
@@ -47,6 +47,9 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
                 bearer(post(uri, "quality-session"), sql.member), 200), SqlSessionRevisionResponse.class);
         if (remote) assertEquals("5", sql.executeRule("count", "SELECT COUNT(*) FROM lake.sales.orders", session));
         var rule = sql.executeRule("create", CREATE, session);
+        if (remote) {
+            assertEquals(rule, sql.executeRule("run", "RUN DATA QUALITY CHECK ON lake.sales.orders", session));
+        }
         sql.executeRule("duplicate", CREATE, session);
         assertEquals(rule, sql.executeRule("show", SHOW, null));
         assertEquals(rule, sql.executeRule("drop", DROP, session));
@@ -79,7 +82,7 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
                 + " state=" + ready.state() + " error=" + ready.error());
         String binding = "";
         boolean denied = key.equals("duplicate");
-        if (key.equals("count") && ready.error() != null) {
+        if ((key.equals("count") || key.equals("run")) && ready.error() != null) {
             var cleanup = path + "?afterVersion=0&waitMs=5000&until=DRAINED";
             await().atMost(Duration.ofSeconds(25))
                     .until(() -> Boolean.TRUE.equals(readState(client, cleanup, member).drained()));
@@ -110,7 +113,18 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
                     assertTrue(rule > 0);
                     assertEquals("positive", cursor.value(1).toString());
                     var table = UUID.fromString(cursor.value(2).toString());
-                    assertEquals("WARNING", cursor.value(4).toString());
+                    if (key.equals("run")) {
+                        assertEquals("false", cursor.value(3).toString());
+                        assertEquals("5", cursor.value(4).toString());
+                        assertEquals("2", cursor.value(5).toString());
+                        assertThat(cursor.value(8).toString()).matches("[0-9a-f]{64}");
+                        assertThat(cursor.value(9).toString()).isNotBlank();
+                        Files.writeString(directory.resolve("quality-measurement"),
+                                accepted.queryId() + "/" + rule + "/" + table + "/" + cursor.value(8));
+                        System.out.println("PASS manual quality measured 5 rows, 2 failed, with rule and source");
+                    } else {
+                        assertEquals("WARNING", cursor.value(4).toString());
+                    }
                     binding = table + "/" + rule;
                 }
                 assertThat(cursor.next()).isFalse();

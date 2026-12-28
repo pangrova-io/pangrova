@@ -101,9 +101,13 @@ public final class CoordinatorQualityStatements {
 
     private StatementResult run(DataQualityStatement.Run statement, StatementExecutionContext context) {
         var parent = context.stateMachine() == null ? null : context.stateMachine().journalGrant();
-        var rows = governance.statementHandler().handleRunCheck(
-                        () -> authorize(statement, context.session()), readers.apply(parent))
-                .stream().map(result -> TypedRow.builder()
+        return runResult(governance.statementHandler().handleRunCheck(
+                () -> authorize(statement, context.session()), readers.apply(parent)));
+    }
+
+    /** The RUN response exposes a numeric source selector, never the private location of an observed object. */
+    public static StatementResult runResult(List<QualityCheckResult> results) {
+        var rows = results.stream().map(result -> TypedRow.builder()
                         .putLong("rule_id", result.ruleId()).putString("rule_name", result.ruleName())
                         .putString("table_id", result.tableId().toString())
                         .put("passed", new ColumnValue.BooleanValue(result.passed()))

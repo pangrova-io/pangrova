@@ -79,7 +79,11 @@ final class LiveMetaServerProcess implements AutoCloseable {
 
     void stopGracefully() throws Exception {
         if (!process.isAlive()) return;
-        process.destroy();
+        // Process.destroy() closes the Java pipe while the server is still draining.
+        // Signal the process without losing its final shutdown status and diagnostics.
+        if (!process.toHandle().destroy() && process.isAlive()) {
+            throw new AssertionError("Could not deliver SIGTERM to meta-server");
+        }
         if (!process.waitFor(20, TimeUnit.SECONDS)) {
             process.destroyForcibly();
             throw new AssertionError("meta-server did not exit cleanly on SIGTERM:\n" + output());

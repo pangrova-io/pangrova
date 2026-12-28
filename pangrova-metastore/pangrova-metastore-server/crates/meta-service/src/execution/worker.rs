@@ -17,12 +17,16 @@ fn task_approval(
     root: &meta_protocol::command::MetaScopeRoute,
     table_free: Vec<u8>,
     iceberg: Vec<u8>,
+    quality: Vec<u8>,
 ) -> Result<(Option<SignedReadTaskApproval>, Vec<u8>), ReadFailure> {
     let managed = !iceberg.is_empty();
-    if managed && !table_free.is_empty() {
-        return Err(ReadFailure::PermissionDenied);
-    }
-    let raw = if managed { iceberg } else { table_free };
+    let child = !quality.is_empty();
+    let raw = match (!table_free.is_empty(), managed, child) {
+        (false, false, true) => quality,
+        (false, true, false) => iceberg,
+        (_, false, false) => table_free,
+        _ => return Err(ReadFailure::PermissionDenied),
+    };
     if raw.is_empty() {
         return Ok((None, Vec::new()));
     }
@@ -34,7 +38,7 @@ fn task_approval(
         canonical_root_route: wire_route(root.clone()).encode_to_vec(),
         raw,
     };
-    if signed.is_iceberg() != managed {
+    if signed.is_iceberg() != managed || signed.is_quality() != child {
         return Err(ReadFailure::PermissionDenied);
     }
     Ok((Some(signed), digest))
@@ -81,15 +85,20 @@ impl ExecutionOwnerService {
                 .try_acquire()
                 .map_err(|_| ReadFailure::Unavailable)?;
             let deadline = ReadDeadline::for_request(self.clock.as_ref(), absolute)?;
-            let (approval, approval_digest) =
-                task_approval(&root, w.table_free_approval, w.iceberg_read_approval)?;
-            let (table_free_approval_sha256, iceberg_read_approval_sha256) = if approval
-                .as_ref()
-                .is_some_and(SignedReadTaskApproval::is_iceberg)
-            {
-                (Vec::new(), approval_digest)
-            } else {
-                (approval_digest, Vec::new())
+            let (approval, approval_digest) = task_approval(
+                &root,
+                w.table_free_approval,
+                w.iceberg_read_approval,
+                w.quality_read_approval,
+            )?;
+            let (
+                table_free_approval_sha256,
+                iceberg_read_approval_sha256,
+                quality_read_approval_sha256,
+            ) = match approval.as_ref() {
+                Some(a) if a.is_quality() => (Vec::new(), Vec::new(), approval_digest),
+                Some(a) if a.is_iceberg() => (Vec::new(), approval_digest, Vec::new()),
+                _ => (approval_digest, Vec::new(), Vec::new()),
             };
             // The state machine takes ownership of the task and its canonical
             // attempt body. Only these fixed-width fields are echoed.
@@ -130,6 +139,7 @@ impl ExecutionOwnerService {
                 original_control_epoch: Some(original_control_epoch),
                 table_free_approval_sha256,
                 iceberg_read_approval_sha256,
+                quality_read_approval_sha256,
             };
             if observation.encoded_len() > transport::WORKER_PROOF_BYTES {
                 return Err(ReadFailure::Unavailable);
@@ -160,20 +170,34 @@ mod tests {
             directory_revision: 2,
             authority_epoch: 3,
         };
-        let (old, hash) = task_approval(&root, Vec::new(), Vec::new()).unwrap();
+        let (old, hash) = task_approval(&root, Vec::new(), Vec::new(), Vec::new()).unwrap();
         let marker = b"\xffICE".to_vec();
-        assert!(task_approval(&root, marker.clone(), Vec::new()).is_err());
-        assert!(task_approval(&root, vec![1], marker.clone()).is_err());
-        assert!(task_approval(&root, Vec::new(), vec![1]).is_err());
-        assert!(task_approval(&root, Vec::new(), marker)
+        assert!(task_approval(&root, marker.clone(), Vec::new(), Vec::new()).is_err());
+        assert!(task_approval(&root, vec![1], marker.clone(), Vec::new()).is_err());
+        assert!(task_approval(&root, Vec::new(), vec![1], Vec::new()).is_err());
+        assert!(task_approval(&root, Vec::new(), marker, Vec::new())
             .unwrap()
             .0
             .unwrap()
             .is_iceberg());
+        let quality = b"\xffQUA".to_vec();
+        let (signed, hash_quality) = task_approval(&root, vec![], vec![], quality.clone()).unwrap();
+        assert!(signed.unwrap().is_quality());
+        assert_eq!(hash_quality, Sha256::digest(&quality).to_vec());
+        for (plain, ice, child) in [
+            (vec![1], vec![], quality.clone()),
+            (vec![], b"\xffICE".to_vec(), quality.clone()),
+            (vec![], quality.clone(), vec![]),
+            (quality, vec![], vec![]),
+            (vec![], vec![], b"\xffICE".to_vec()),
+            (vec![], vec![], vec![1]),
+        ] {
+            assert!(task_approval(&root, plain, ice, child).is_err());
+        }
         assert!(old.is_none() && hash.is_empty());
         for size in [1, SignedReadTaskApproval::MAX_BYTES] {
             let raw = vec![5; size];
-            let (signed, hash) = task_approval(&root, raw.clone(), Vec::new()).unwrap();
+            let (signed, hash) = task_approval(&root, raw.clone(), Vec::new(), Vec::new()).unwrap();
             let signed = signed.unwrap();
             assert_eq!(signed.raw, raw);
             assert_eq!(hash, Sha256::digest(&raw).to_vec());
@@ -186,6 +210,7 @@ mod tests {
             task_approval(
                 &root,
                 vec![1; SignedReadTaskApproval::MAX_BYTES + 1],
+                Vec::new(),
                 Vec::new()
             ),
             Err(ReadFailure::PermissionDenied)

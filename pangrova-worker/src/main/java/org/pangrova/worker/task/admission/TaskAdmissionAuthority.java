@@ -19,6 +19,11 @@ public interface TaskAdmissionAuthority {
      */
     TaskAdmissionProof verify(TaskAdmissionSealRequest seal);
 
+    /** A manual quality child must be joined to its original parent before execution. */
+    interface Quality extends TaskAdmissionAuthority {
+        TaskAdmissionProof verifyQuality(TaskAdmissionSealRequest seal, ByteString approval);
+    }
+
     /** Read-only membership proof for an approved Iceberg task on a single exact object version. */
     interface Iceberg extends TaskAdmissionAuthority {
         /** Verify the sealed original network read through the selected Worker membership. */

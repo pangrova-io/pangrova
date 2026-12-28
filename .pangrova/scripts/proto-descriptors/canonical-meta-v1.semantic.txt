@@ -1735,6 +1735,7 @@ file {
     field { name: "canonical_attempt_body" number: 13 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalAttemptBody" }
     field { name: "table_free_approval" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tableFreeApproval" }
     field { name: "iceberg_read_approval" number: 15 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "icebergReadApproval" }
+    field { name: "quality_read_approval" number: 16 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "qualityReadApproval" }
     oneof_decl { name: "_fencing_token" }
     oneof_decl { name: "_original_control_epoch" }
   }
@@ -1757,6 +1758,7 @@ file {
     field { name: "original_control_epoch" number: 15 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "originalControlEpoch" proto3_optional: true }
     field { name: "table_free_approval_sha256" number: 16 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tableFreeApprovalSha256" }
     field { name: "iceberg_read_approval_sha256" number: 17 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "icebergReadApprovalSha256" }
+    field { name: "quality_read_approval_sha256" number: 18 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "qualityReadApprovalSha256" }
     oneof_decl { name: "_task_revision" }
     oneof_decl { name: "_worker_enrollment_revision" }
     oneof_decl { name: "_worker_registration_revision" }

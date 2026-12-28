@@ -279,6 +279,27 @@ public class QueryStateMachine {
 
     public ExecutionAnchor journalGrant() { return journalGrant; }
 
+    private volatile QueryJournalLifecyclePort.ManualQualityRead manualQualityRead;
+
+    /** A borrowed child owns a local queued fact and a distinct anchor, never its parent's journal publisher. */
+    public synchronized void bindManualQualityRead(QueryJournalLifecyclePort.ManualQualityRead read) {
+        var parent = read.parent();
+        if (manualQualityRead != null || journalPublisher != null || journalGrant == null || !hasJournalOwnership()
+                || admissionJournalFact == null || admissionJournalFact.acceptance() != null
+                || !journalGrant.executionId().equals(admissionJournalFact.queryId())
+                || journalGrant.executionId().equals(parent.executionId())
+                || !journalGrant.ownerId().equals(parent.ownerId())
+                || !journalGrant.ownerIncarnation().equals(parent.ownerIncarnation())
+                || journalGrant.fencingToken() <= parent.fencingToken()) {
+            throw new IllegalStateException("Quality read requires the original borrowed child");
+        }
+        manualQualityRead = read;
+    }
+
+    public java.util.Optional<QueryJournalLifecyclePort.ManualQualityRead> manualQualityRead() {
+        return java.util.Optional.ofNullable(manualQualityRead);
+    }
+
     private volatile LiveReadCheckpointPermit liveReadCheckpointPermit;
 
     /** Installs only a confirmed original keyed admission, never a replayed receipt or a new execution. */

@@ -159,6 +159,20 @@ pub(crate) fn stage(
     if crate::execution::require_execution_policy(budget, snapshot).is_err() {
         return Ok(reject(TaskWindowRejection::Capacity));
     }
+    if anchor.quality_parent.is_some()
+        && !super::quality::settling(&intent.action)
+        && !crate::execution::quality_task_allowed(
+            view,
+            g,
+            before,
+            (snapshot, budget),
+            &anchor,
+            command.observed_at,
+            batch,
+        )?
+    {
+        return Ok(reject(TaskWindowRejection::PermissionDenied));
+    }
     let prepared = match transition::plan_action(
         view, g, prev, revision, command, &intent, &anchor, snapshot,
     )? {

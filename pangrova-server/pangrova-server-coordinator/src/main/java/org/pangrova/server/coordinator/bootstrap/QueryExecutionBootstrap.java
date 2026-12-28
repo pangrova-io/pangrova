@@ -1,4 +1,5 @@
 package org.pangrova.server.coordinator.bootstrap;
+import org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner;
 import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
 import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
 import org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority;
@@ -108,7 +109,8 @@ final class QueryExecutionBootstrap {
     private final org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
             generatedValueMaterialization;
     private final org.pangrova.query.api.write.WriteAuthorityResolver writeAuthoritySupplier;
-    private java.util.Optional<SemanticDefinitionObjects> semanticDefinitions;
+    private java.util.Optional<MetaSourceObjects> sourceObjects;
+    private java.util.function.Supplier<CoordinatorQualityQueryRunner.Manual> manualReads;
     private final java.util.function.Function<org.pangrova.coordinator.feature.FeatureSourceCompiler,
             org.pangrova.coordinator.feature.FeatureViewStatementService> featureViewServiceFactory;
     private final java.util.function.Function<org.pangrova.coordinator.feature.FeatureSourceCompiler,
@@ -137,11 +139,13 @@ final class QueryExecutionBootstrap {
 
     /** Selects the sole Meta catalog/ACL metadata authority before any SHOW execution. */
     void configureMetaCatalogAuthority(CatalogMetadataAuthority authority, MetaCatalogDeploymentProjection projection,
-            java.util.Optional<SemanticDefinitionObjects> definitions) {
+            java.util.Optional<MetaSourceObjects> objects,
+            java.util.function.Supplier<CoordinatorQualityQueryRunner.Manual> reads) {
         if (metaCatalogAuthority != null || metadataFactory != null) {
             throw new IllegalStateException("Meta catalog metadata authority is already configured");
         }
-        semanticDefinitions = Objects.requireNonNull(definitions, "definitions");
+        sourceObjects = Objects.requireNonNull(objects, "objects");
+        manualReads = Objects.requireNonNull(reads, "reads");
         metaCatalogProjection = Objects.requireNonNull(projection, "projection");
         metaCatalogAuthority = Objects.requireNonNull(authority, "authority");
     }
@@ -335,7 +339,8 @@ final class QueryExecutionBootstrap {
             }
             metadataFactory = new MetadataExecutionFactory(tasks);
             if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
-                MetaQualityRules.register(metadataFactory, authority, metaCatalogProjection);
+                MetaQualityRules.register(metadataFactory, authority, metaCatalogProjection,
+                        sourceObjects, manualReads);
             }
             registerSemanticViewTasks(metadataFactory);
             return statementDispatcher(resultSvc, reserveStatement, List.of(metadataFactory), List.of());
@@ -826,7 +831,8 @@ final class QueryExecutionBootstrap {
         var session = context.session();
         var selected = authority.semanticAccess(session.userIdentity(), session.tenantId());
         return SemanticViewService.forStatement(
-                new MetaSemanticViewStore(selected, semanticDefinitions, context), selected);
+                new MetaSemanticViewStore(selected, sourceObjects.map(SemanticDefinitionObjects::new), context),
+                selected);
     }
 
     private void registerSemanticViewTasks(MetadataExecutionFactory factory) {

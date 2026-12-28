@@ -36,7 +36,36 @@ public final class ReadTaskApproval {
     /** Pin an exact current discovery. Meta independently selects this same roster at Worker admission. */
     public static ByteString iceberg(IcebergInputReader.Target target, IcebergInputReader.Input input,
             TaskRequest task) {
-        var prefix = IcebergReadTaskContract.prefix(task);
+        return selected(target, input, task, IcebergReadTaskContract.prefix(task));
+    }
+
+    /** Bind the child's sealed plan to the accepted original parent's exact rule and purpose. */
+    public static ByteString quality(IcebergInputReader.Target target, IcebergInputReader.Input input,
+            TaskRequest task, IcebergInputReader.Child child, int purpose, String expressionSha256) {
+        var attempt = task.getAttempt();
+        var owner = attempt.getExecutionOwner();
+        var parent = child.parent().anchor();
+        if (!child.executionId().equals(attempt.getQueryOrJobId()) || child.token() != owner.getFencingToken()
+                || !parent.ownerId().equals(owner.getOwnerId())
+                || !parent.ownerIncarnation().equals(owner.getOwnerIncarnation())
+                || (purpose != 1 && purpose != 2) || !Sha256Digests.isSha256Hex(expressionSha256)) {
+            throw new IllegalArgumentException("Foreign quality task or rule");
+        }
+        var prefix = IcebergReadTaskContract.qualityPrefix(task, purpose, expressionSha256);
+        var managed = selected(target, input, task, prefix);
+        return ByteString.copyFrom(SourceCatalogIntentCodec.encode(out -> {
+            managed.writeTo(out);
+            text(out, parent.executionId());
+            out.writeLong(parent.fencingToken());
+            out.writeLong(child.ruleId());
+            out.writeLong(child.ruleRevision());
+            out.writeByte(purpose);
+            out.write(HexFormat.of().parseHex(expressionSha256));
+        }));
+    }
+
+    private static ByteString selected(IcebergInputReader.Target target, IcebergInputReader.Input input,
+            TaskRequest task, ByteString prefix) {
         var split = task.getSplits(0);
         var deployment = split.getCatalog();
         var table = input.table();
@@ -97,7 +126,8 @@ public final class ReadTaskApproval {
             var envelope = new ByteArrayOutputStream();
             var fields = new DataOutputStream(envelope);
             if (!selection.isEmpty()) {
-                if (!selection.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX)
+                if ((!selection.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX)
+                        && !selection.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX))
                         || selection.size() > SubmitTaskRequest.MAX_READ_APPROVAL_BYTES) {
                     throw new IllegalArgumentException("Invalid managed Iceberg read selection");
                 }
@@ -113,7 +143,7 @@ public final class ReadTaskApproval {
 
             var message = new ByteArrayOutputStream();
             var binding = new DataOutputStream(message);
-            binding.writeBytes(selection.isEmpty() ? "pangrova.table-free-task.v1" : "pangrova.iceberg-read-task.v1");
+            binding.writeBytes(domain(selection));
             binding.writeByte(0);
             frame(binding, MetaWireCodec.encodeRoute(MetaWireCodec.decodeRoute(root)).toByteArray());
             text(binding, attempt.getQueryOrJobId());
@@ -155,6 +185,12 @@ public final class ReadTaskApproval {
         } catch (GeneralSecurityException | IOException failure) {
             throw new IllegalStateException("Cannot sign the original read task", failure);
         }
+    }
+
+    private static String domain(ByteString selection) {
+        if (selection.isEmpty()) return "pangrova.table-free-task.v1";
+        return selection.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)
+                ? "pangrova.quality-read-task.v1" : "pangrova.iceberg-read-task.v1";
     }
 
     private static void text(DataOutputStream out, String value) throws IOException {

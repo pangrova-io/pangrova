@@ -137,3 +137,54 @@ fn altered_approval_truncation_trailing_data_and_unsupported_schemes_are_denied(
         }
     }
 }
+
+// Public Java 17 ReadTaskApproval.sign vectors: route, child attempt, seal digest,
+// and detached P-256 signatures for COUNTS and SAMPLES. No signing key is retained.
+#[test]
+fn quality_task_approvals_bind_parent_rule_predicate_and_physical_purpose() {
+    use meta_protocol::task::window::QualityReadStage;
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let mut lines = include_str!("quality.hex").lines().map(decode);
+    let route = lines.next().unwrap();
+    let attempt = lines.next().unwrap();
+    let intent = WorkerExecutionProofIntent {
+        owner_incarnation: "inc".into(),
+        fencing_token: 8,
+        original_control_epoch: 1,
+        attempt_sha256: Sha256::digest(&attempt).into(),
+        canonical_attempt_body: attempt,
+        request_sha256: [b'x'; 32],
+        seal_sha256: lines.next().unwrap().try_into().unwrap(),
+        ..task()
+    };
+    for stage in [QualityReadStage::Counts, QualityReadStage::Samples] {
+        let mut signed = SignedReadTaskApproval {
+            canonical_root_route: route.clone(),
+            raw: lines.next().unwrap(),
+        };
+        let verified = signed.verify(&intent, &provider).unwrap();
+        let q = verified.quality.unwrap();
+        assert_eq!(verified.iceberg.unwrap().snapshot.snapshot_id, 91);
+        assert_eq!(verified.acceptance_sha256, [4; 32]);
+        assert_eq!(q.parent, "parent");
+        assert_eq!((q.parent_token, q.rule_id, q.rule_revision), (7, 12, 13));
+        assert_eq!(q.stage, stage);
+        assert_eq!(
+            q.expression_sha256,
+            <[u8; 32]>::from(Sha256::digest(b"id > 0"))
+        );
+        let pos = signed
+            .raw
+            .windows(32)
+            .position(|b| b == q.expression_sha256)
+            .unwrap();
+        for i in [pos - 26, pos - 17, pos - 9, pos - 2, pos - 1, pos] {
+            signed.raw[i] ^= if i == pos - 1 { 3 } else { 1 };
+            assert!(signed.verify(&intent, &provider).is_none());
+            signed.raw[i] ^= if i == pos - 1 { 3 } else { 1 };
+        }
+        signed.raw[..4].copy_from_slice(b"\xffICE");
+        assert!(signed.verify(&intent, &provider).is_none());
+    }
+    assert!(lines.next().is_none());
+}

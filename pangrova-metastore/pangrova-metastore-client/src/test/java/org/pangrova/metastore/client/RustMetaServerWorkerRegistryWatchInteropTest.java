@@ -435,7 +435,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     new SourceBootstrapCodec.FramePolicy(1, frameScope, "private/source-frame",
                             15 | (host.filter(LiveQueryHostScenario::semantic).isPresent() ? 16 : 0)
                                     | (workload == Scenario.READ_TASK
-                                            || host.filter(LiveQueryHostScenario::taskWindows).isPresent() ? 32 : 0)),
+                                            || host.filter(LiveQueryHostScenario::taskWindows).isPresent() ? 32 : 0)
+                                    | (host.filter(LiveQueryHostScenario::qualityResults).isPresent() ? 64 : 0)),
                     new SourceBootstrapCodec.CatalogConfigPolicy(1, configScope, "private/catalog-config"),
                     Sha256Digests.sha256().digest(sourcePub), Sha256Digests.sha256().digest(sourcePub),
                     Sha256Digests.sha256().digest(sourcePub), Sha256Digests.sha256().digest(catalogPub),
@@ -585,7 +586,11 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                         .setExactKeyPrefix(prefix);
                 var configured = executionPolicy.toBuilder().setJournalProvider(provider);
                 if (host.isPresent()) {
-                    configured.setMaxAnchors(16).setMaxJournalRecords(64).setMaxJournalBytes(2 * 1024 * 1024);
+                    // The remote quality scenario retains COUNT and RUN plus two distinct child anchors
+                    // across restart. Reserve their durable identities separately from the active lease limit.
+                    int retained = 16 + (host.orElseThrow().qualityResults() ? 4 : 0);
+                    configured.setMaxAnchors(retained).setMaxProtections(retained)
+                            .setMaxJournalRecords(64).setMaxJournalBytes(2 * 1024 * 1024);
                 }
                 executionPolicy = configured.build();
             }
@@ -674,6 +679,15 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 var workerTls = new MetaClientConfig("localhost", userPort, "localhost",
                         CLUSTER, GROUP, authority.root(),
                         alphaId.certificateChain(), alphaId.privateKey(), userLeafHex);
+                Optional<TestTlsAuthority.Identity> results = Optional.empty();
+                if (host.orElseThrow().qualityResults()) {
+                    var result = authority.issueForMappedEndpoint("quality-result", "localhost", loopback);
+                    var leaf = HexFormat.of().parseHex(leafSha256Hex(result.certificateChain()));
+                    var role = RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_QUALITY_RESULT_PROVIDER;
+                    enroll(rootAdmin, actor(leaf, role, "quality", "inc-quality", null, List.of(SOURCE_SCOPE)),
+                            "enroll-quality-result", deadline(10));
+                    results = Optional.of(result);
+                }
                 var worker = new LiveQueryHostScenario.WorkerDeployment(work, rootRoute, workerRoute, workerTls,
                         HexFormat.of().formatHex(alphaLeaf), ByteString.copyFrom(inventory),
                         identity -> enroll(enrolled, actor(alphaLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER,
@@ -688,7 +702,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                             CLUSTER, GROUP, authority.root(),
                             hostId.certificateChain(), hostId.privateKey(), userLeafHex);
                     var deployment = new LiveQueryHostScenario.Deployment(work, rootRoute, coordinator, issuerId, journalId,
-                            catalogProvider, definition, identity -> enroll(enrolled, actor(hostLeaf,
+                            catalogProvider, definition, results, identity -> enroll(enrolled, actor(hostLeaf,
                                     RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
                                     identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
                                     "enroll-dedicated-host", deadline(10)));
@@ -722,11 +736,16 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     var admin = client(clients, authority, adminId, userPort, userLeafHex)
                             .rootRecoveryAuthority(rootRoute, adminRev);
                     live.history().verify(new LiveQueryHostScenario.Deployment(work, rootRoute, reader, issuerId, journalId,
-                            Optional.empty(), Optional.empty(), identity -> enroll(admin, actor(readerLeaf,
+                            Optional.empty(), Optional.empty(), Optional.empty(),
+                            identity -> enroll(admin, actor(readerLeaf,
                                     RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
                                     identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
                                     "enroll-history-reader", deadline(10))), original.journal());
                 }
+                // The reader and Worker have exited. Close the remaining seed, observer and
+                // enrollment channels before terminating the last owner of the authority.
+                clients.forEach(MetaClient::close);
+                clients.clear();
                 restarted.stopGracefully();
                 return;
             }

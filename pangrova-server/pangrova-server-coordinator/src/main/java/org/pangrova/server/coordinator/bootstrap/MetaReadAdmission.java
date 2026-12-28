@@ -21,10 +21,23 @@ final class MetaReadAdmission {
 
     static QueryStateEvent require(QueryStateMachine state, CoordinatorTaskTracker tracker,
             SubmitTaskRequest request) {
+        var event = requireIssued(state, tracker, request);
+        var task = request.taskRequest();
+        var security = task.getSecurity();
+        if (!state.hasJournalPublisher() || event.acceptance() == null
+                || !event.acceptance().principal().equals(security.getPrincipal())) throw denied();
+        var subject = new SourceIssuerIntentCodec.Owner(security.getTenantId(), security.getPrincipal());
+        requireFingerprint(event, subject, task.getSplitsCount() == 0
+                ? Optional.empty() : MetaIcebergReadEvidence.require(state).session());
+        return event;
+    }
+
+    static QueryStateEvent requireIssued(QueryStateMachine state, CoordinatorTaskTracker tracker,
+            SubmitTaskRequest request) {
         var task = request.taskRequest();
         var attempt = task.getAttempt();
         var security = task.getSecurity();
-        if (state == null || !state.hasJournalPublisher() || !state.hasJournalOwnership()
+        if (state == null || !state.hasJournalOwnership()
                 || !state.isOwnedBy(security.getPrincipal()) || !security.getTenantId().equals(state.getTenantId())
                 || request.copySourceRead() != null || !request.readApproval().isEmpty()
                 || !request.equals(tracker.getTaskRequest(attempt.getTaskId()))) {
@@ -42,13 +55,9 @@ final class MetaReadAdmission {
                 || !owner.getOwnerId().equals(event.context().coordinatorId())
                 || !owner.getOwnerId().equals(grant.ownerId())
                 || !owner.getOwnerIncarnation().equals(grant.ownerIncarnation())
-                || owner.getFencingToken() != grant.fencingToken()
-                || !event.acceptance().principal().equals(security.getPrincipal())) {
+                || owner.getFencingToken() != grant.fencingToken()) {
             throw denied();
         }
-        var subject = new SourceIssuerIntentCodec.Owner(security.getTenantId(), security.getPrincipal());
-        requireFingerprint(event, subject, task.getSplitsCount() == 0
-                ? Optional.empty() : MetaIcebergReadEvidence.require(state).session());
         return event;
     }
 

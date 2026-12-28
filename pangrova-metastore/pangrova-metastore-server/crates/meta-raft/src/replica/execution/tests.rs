@@ -2484,6 +2484,11 @@ async fn run_original_query_journal(scenario: JournalScenario) {
     };
     let features =
         1 | 4 | 8 | 32 | 64 | 128 | meta_protocol::managed::format::MANAGED_SOURCE_FEATURES | 1024;
+    let features = if matches!(scenario, JournalScenario::Parent) {
+        features | meta_protocol::task::window::FEATURE_TASK_WINDOW
+    } else {
+        features
+    };
     let entry = EntryLimits {
         max_entry_payload_bytes: 4 * 1024 * 1024 + 256,
         max_command_bytes: 4 * 1024 * 1024,

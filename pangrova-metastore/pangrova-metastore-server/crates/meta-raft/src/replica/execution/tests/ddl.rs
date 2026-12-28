@@ -99,7 +99,19 @@ pub(super) async fn submit(
     f: &mut QualifiedExecutionFixture,
     cmd: &SourceAuthorityCommand,
 ) -> TypedResponse {
-    apply(sm, &mut f.root, TypedCommand::SourceAuthority(cmd.clone())).await
+    // A direct apply would miss a dynamic command tag that the log cannot decode.
+    let typed = TypedCommand::SourceAuthority(cmd.clone());
+    let max = 4 * 1024 * 1024;
+    let encoded = typed.encode_payload(max).unwrap();
+    let decoded = TypedCommand::decode_payload(
+        &encoded,
+        typed.required_features(),
+        typed.activation_version(),
+        max,
+    )
+    .unwrap();
+    assert_eq!(decoded, typed);
+    apply(sm, &mut f.root, decoded).await
 }
 pub(super) fn receipt(response: TypedResponse) -> SourceAuthorityReceipt {
     let TypedResponse::SourceAuthority(receipt) = response else {

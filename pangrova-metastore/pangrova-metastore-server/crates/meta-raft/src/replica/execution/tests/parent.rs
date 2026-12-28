@@ -158,6 +158,13 @@ pub(super) fn exercise<'a>(
             .await,
             Reject::PermissionDenied,
         );
+        Box::pin(crate::replica::task::tests::quality::exercise(
+            f,
+            db,
+            sm,
+            &first.anchor,
+        ))
+        .await;
         let retired = f
             .operation(
                 db,

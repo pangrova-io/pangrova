@@ -106,6 +106,7 @@ public final class WorkerExecutionAuthorityClient {
         if (approval.size() > SubmitTaskRequest.MAX_READ_APPROVAL_BYTES) throw denied();
         approval = MetaWireCodec.snapshot(approval);
         boolean iceberg = approval.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX);
+        boolean quality = approval.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX);
         var approvalDigest = approval.isEmpty() ? ByteString.EMPTY
                 : ByteString.copyFrom(Sha256Digests.sha256().digest(approval.toByteArray()));
         if (!localLease.hasFence() || !localLease.hasRegistrationRevision()
@@ -161,8 +162,9 @@ public final class WorkerExecutionAuthorityClient {
                         .setCanonicalAttemptBody(attempt.toByteString())
                         .setOriginalRequestSha256(requestSha)
                         .setAdmissionSealSha256(sealSha)
-                        .setTableFreeApproval(iceberg ? ByteString.EMPTY : approval)
+                        .setTableFreeApproval(iceberg || quality ? ByteString.EMPTY : approval)
                         .setIcebergReadApproval(iceberg ? approval : ByteString.EMPTY)
+                        .setQualityReadApproval(quality ? approval : ByteString.EMPTY)
                         .setOriginalControlEpoch(attempt.getControlEpoch())
                         .setStatusDeadline(
                                 MetaWireCodec.encodeInstant(statusDeadline))
@@ -217,7 +219,8 @@ public final class WorkerExecutionAuthorityClient {
                 || !v.getAttemptSha256().equals(attemptSha)
                 || !v.getOriginalRequestSha256().equals(requestSha)
                 || !v.getAdmissionSealSha256().equals(sealSha)
-                || !v.getTableFreeApprovalSha256().equals(iceberg ? ByteString.EMPTY : approvalDigest)
+                || !v.getTableFreeApprovalSha256().equals(iceberg || quality ? ByteString.EMPTY : approvalDigest)
+                || !v.getQualityReadApprovalSha256().equals(quality ? approvalDigest : ByteString.EMPTY)
                 || !v.getIcebergReadApprovalSha256().equals(iceberg ? approvalDigest : ByteString.EMPTY)
                 || !v.hasOriginalControlEpoch()
                 || v.getOriginalControlEpoch() != attempt.getControlEpoch()

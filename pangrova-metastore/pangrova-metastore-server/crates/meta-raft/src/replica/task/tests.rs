@@ -37,6 +37,7 @@ use std::{
     },
 };
 use tokio::sync::Semaphore;
+pub(in crate::replica) mod quality;
 mod tenant;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 const FEATURES: u64 = 1

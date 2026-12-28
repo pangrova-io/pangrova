@@ -207,10 +207,20 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     /** Only the server's quality runner can submit its generated read under a suspended parent. */
     @org.pangrova.common.api.annotation.Internal
     public QuerySubmissionResult submitQualityRead(String queryId, String sql, QuerySession session,
-            ExecutionAnchor parentGrant) {
-        java.util.Objects.requireNonNull(parentGrant, "parentGrant");
+            ExecutionAnchor parentGrant, Optional<QueryJournalLifecyclePort.ManualQualityRead> manual) {
+        var borrowed = new BorrowedRead(parentGrant, manual);
+        manual.ifPresent(read -> read.requireOriginal(queryId, sql, session));
         return awaitSubmission(startSubmission(queryId, sql, session, null, null, null, false,
-                null, parentGrant, Optional.empty()));
+                null, borrowed, Optional.empty()));
+    }
+
+    private record BorrowedRead(ExecutionAnchor grant, Optional<QueryJournalLifecyclePort.ManualQualityRead> manual) {
+        private BorrowedRead {
+            java.util.Objects.requireNonNull(grant, "grant");
+            if (manual.isPresent() && !grant.equals(manual.orElseThrow().parent())) {
+                throw new IllegalArgumentException("Manual quality read changed its original parent");
+            }
+        }
     }
 
     private static QuerySubmissionResult awaitSubmission(QueryAsyncSubmission.Pending pending) {
@@ -303,7 +313,8 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             throw new IllegalArgumentException("Original readback requires a distinct child execution");
         }
         return startSubmission(queryId, diagnosticLabel, session, null, new OriginalWitnessChildRead(read),
-                null, false, null, parentGrant, Optional.empty()).receipt().minimalCompletionStage();
+                null, false, null, new BorrowedRead(parentGrant, Optional.empty()), Optional.empty())
+                .receipt().minimalCompletionStage();
     }
 
     private record OriginalWitnessChildRead(QueryExecutionPort.AdmittedRead read)
@@ -350,7 +361,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedOperation admittedOperation,
             SqlSessionState.Selection sqlSession, boolean authenticatedOrdinary,
             QueryJournalLifecyclePort.ScheduledQualityRead scheduledQuality,
-            ExecutionAnchor qualityParent, Optional<ForegroundAuthenticationProof> foregroundProof) {
+            BorrowedRead borrowed, Optional<ForegroundAuthenticationProof> foregroundProof) {
         checkNotNull(queryId, "queryId must not be null");
         checkNotNull(sql, "sql must not be null");
         checkNotNull(session, "session must not be null");
@@ -381,7 +392,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                     auditBridge.prepareSubmittedLineage(queryId, stateMachine.getSql(), submittedSession, stateMachine);
                 }
                 started = executeQuery(queryId, sql, submittedSession, stateMachine, acceptance,
-                        admittedOperation, sqlSession, authenticatedOrdinary, scheduledQuality, qualityParent,
+                        admittedOperation, sqlSession, authenticatedOrdinary, scheduledQuality, borrowed,
                         foregroundProof);
             } finally {
                 LogContext.restore(previousLogContext);
@@ -488,7 +499,8 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             QueryStateMachine sm, QueryAcceptanceRequest acceptanceRequest,
             QueryExecutionPort.AdmittedOperation admittedOperation, SqlSessionState.Selection sqlSession,
             boolean authenticatedOrdinary, QueryJournalLifecyclePort.ScheduledQualityRead scheduledQuality,
-            ExecutionAnchor qualityParent, Optional<ForegroundAuthenticationProof> foregroundProof) {
+            BorrowedRead borrowed, Optional<ForegroundAuthenticationProof> foregroundProof) {
+        var qualityParent = borrowed == null ? null : borrowed.grant();
         QuerySession enriched;
         boolean registered = false;
         QueryAcceptanceAdmission acceptanceAdmission = null;
@@ -605,6 +617,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                         ownership.anchor(), scheduledQuality);
             } else if (acceptanceRequest == null) {
                 journalLifecycle.queued(queryId, sm.getSql(), enriched, sm, ownership.anchor());
+                if (borrowed != null) borrowed.manual().ifPresent(sm::bindManualQualityRead);
             } else {
                 if (sqlSession != null) {
                     acceptanceAdmission = journalLifecycle.acceptSession(queryId, sql, enriched, sm,

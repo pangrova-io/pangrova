@@ -1560,6 +1560,29 @@ rule revision invalidates the continuation. Discard incomplete results
 when the server rejects a page. Execution results and audit history are
 outside these definition records.
 
+### Manual checks on a dedicated Meta QUERY host
+
+`RUN DATA QUALITY CHECK ON lake.sales.orders` resolves the caller's rules
+against the current catalog, table UUID and permission revision. It requires
+a dedicated `QualityResultProvider` and an enrolled source frame location.
+A manual check currently accepts at most one rule. Multiple rules are
+rejected before dispatch to avoid publishing a partial result.
+For the supported single-file Iceberg read, a count task measures total
+and failed rows. If any rows fail, a separate sample task reads the same
+snapshot. Each task has its own execution ID, signed purpose, window,
+roster and Native completion report. Both use the original RUN acceptance
+and its tenant allocation. An ordinary COUNT cannot stand in for either
+task. A changed table, expression, rule revision or actor stops the check.
+
+The Coordinator stores one result per tenant, RUN ID and rule ID. The
+provider reserves no extra query capacity. A fresh START allows one upload
+of the canonical measurement. The provider acknowledges the exact object
+version and verifies its bytes before the Coordinator commits the result.
+After an uncertain response the original phase can be queried. A replayed
+START cannot grant another upload. The result includes the rule digest
+and observed source revision. SQL exposes the numeric source selector
+without disclosing the private object path.
+
 ### Semantic View version records
 
 The Meta source group is the sole authority for Semantic View definitions,
