@@ -4708,7 +4708,6 @@ artifacts:
         - pangrova-file
         - pangrova-filesystem-api
         - pangrova-generation-api
-        - pangrova-metastore-client
         - pangrova-observability-sdk
         - pangrova-protocol
         - pangrova-security-access

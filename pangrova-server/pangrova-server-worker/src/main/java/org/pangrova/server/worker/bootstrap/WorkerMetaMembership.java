@@ -4,18 +4,16 @@ import com.google.protobuf.ByteString;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.config.MetaDeploymentSettings;
-import org.pangrova.metastore.client.WorkerExecutionAuthorityClient;
-import org.pangrova.metastore.client.WorkerMetaMembershipDeployment;
-import org.pangrova.server.bootstrap.MetaClientDeployment;
 import org.pangrova.protocol.meta.v1.ReportWorkerSoftTelemetryRequest;
 import org.pangrova.protocol.meta.v1.WorkerLease;
 import org.pangrova.protocol.meta.v1.WorkerProcessFence;
 import org.pangrova.protocol.meta.v1.WorkerSoftTelemetry;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.server.bootstrap.WorkerMetaSession;
+import org.pangrova.worker.bootstrap.membership.WorkerMembership;
 import org.pangrova.worker.enums.TaskAdmissionAuthorityReason;
 import org.pangrova.worker.exception.TaskAdmissionAuthorityException;
-import org.pangrova.worker.bootstrap.membership.WorkerMembership;
 import org.pangrova.worker.task.admission.TaskAdmissionAuthority;
 import org.pangrova.worker.task.admission.TaskAdmissionProof;
 
@@ -30,30 +28,15 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
     static final Duration CALL_CAP = Duration.ofSeconds(5);
     static final Duration RENEWAL = Duration.ofSeconds(10);
 
-    private final MetaClientDeployment deployment;
     private final ScheduledExecutorService scheduler;
-    private final WorkerMetaMembershipDeployment membership;
-    private final WorkerExecutionAuthorityClient executionAuthority;
-    private boolean closed;
+    private final WorkerMetaSession membership;
 
     WorkerMetaMembership(MetaDeploymentSettings.WorkerIdentity selected, ProcessIncarnationStore process) {
-        Objects.requireNonNull(selected, "selected");
-        Objects.requireNonNull(process, "process");
-        this.deployment = new MetaClientDeployment(selected.deployment());
-        ScheduledExecutorService created = null;
+        scheduler = ManagedExecutorFactory.newSingleThreadScheduledExecutor("worker-meta-membership");
         try {
-            deployment.client().requireLocalLeafSha256(selected.leafSha256());
-            created = ManagedExecutorFactory.newSingleThreadScheduledExecutor("worker-meta-membership");
-            this.scheduler = created;
-            this.membership = new WorkerMetaMembershipDeployment(deployment.client(), deployment.route(),
-                    process, LEASE, CALL_CAP, RENEWAL, created);
-            this.executionAuthority = deployment.client().workerExecutionAuthority(
-                    deployment.route(), membership.workerRegistryRoute());
+            membership = new WorkerMetaSession(selected, process, LEASE, CALL_CAP, RENEWAL, scheduler);
         } catch (RuntimeException failure) {
-            if (created != null) {
-                created.shutdownNow();
-            }
-            deployment.close();
+            scheduler.shutdownNow();
             throw failure;
         }
     }
@@ -100,11 +83,7 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
     private TaskAdmissionProof readSelection(TaskAdmissionSealRequest seal, ByteString approval) {
         Objects.requireNonNull(seal, "seal");
         try {
-            var lease = membership.currentReadyLease();
-            var selected = executionAuthority.read(seal, lease, CALL_CAP, approval);
-            selected.requireFresh();
-            membership.requireSameMembership(lease);
-            membership.currentReadyLease();
+            var selected = membership.readSelection(seal, approval);
             return new TaskAdmissionProof(selected.originalControlEpoch(), selected.expiresAt());
         } catch (io.grpc.StatusRuntimeException failure) {
             throw authorityFailure(failure);
@@ -145,28 +124,7 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
 
     @Override
     public void close() {
-        if (closed) {
-            return;
-        }
-        closed = true;
-        RuntimeException failure = null;
-        try {
-            membership.close();
-        } catch (RuntimeException e) {
-            failure = e;
-        }
+        membership.close();
         scheduler.shutdownNow();
-        try {
-            deployment.close();
-        } catch (RuntimeException e) {
-            if (failure == null) {
-                failure = e;
-            } else {
-                failure.addSuppressed(e);
-            }
-        }
-        if (failure != null) {
-            throw failure;
-        }
     }
 }

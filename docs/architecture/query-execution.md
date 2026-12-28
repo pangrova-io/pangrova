@@ -1144,7 +1144,16 @@ original task seal through Meta's task-selection authority using the exact
 current Ready lease and binds the returned original control epoch; legacy
 deployments keep the control epoch handshake. Unavailable, denied, stale or
 mismatched coordinator-side selection fails closed before network dispatch. The
-HTTP adapter retains the validated submission and its typed callback context
+Worker entry point implements the local membership and admission interfaces
+through one `WorkerMetaSession` in the server bootstrap module. That session
+pins the enrolled leaf before resolving the registry and owns the same
+authenticated channel for membership, telemetry and task verification.
+An unresolved registration keeps admission closed. Shutdown retains the
+channel and process ledger until the original outcome is resolved and any
+registered member retires after the physical task drain. Resolution never
+resends registration.
+
+The HTTP adapter retains the validated submission and its typed callback context
 together through task routing and Native task creation. Admission checks a compaction task against its
 JVM preparation grant. Relational execution and callbacks crossing JNI require a
 positive Native memory grant. For retained reads, admission checks the
