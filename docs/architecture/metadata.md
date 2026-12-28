@@ -1351,7 +1351,13 @@ or 1 MiB. Point lookups, index joins and the scan share a total selection
 budget. Exhaustion invalidates the result. The authority builds its
 privilege lookup from the complete selected role roster for this
 observation only, including wildcard scopes. Missing role records invalidate
-the observation.
+the observation. For repeated checks on a received catalog roster, the
+Java client uses the same observation's UTF-8 ordering for binary search.
+It combines namespace privileges by catalog, schema and table pattern.
+An exact table lookup checks up to eight combinations of explicit names
+and wildcards. Column-specific grants cannot authorize a whole table.
+The index lasts only for this observation. The complete original role
+roster is still required on this path.
 
 For a change, the state machine checks the complete previous row and its
 indexes, including their common revision. A key newly claimed by the row

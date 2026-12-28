@@ -8,9 +8,11 @@ import org.pangrova.metastore.client.SourceCatalogAclView.Privilege;
 import org.pangrova.metastore.client.SourceCatalogAclView.RoleGrants;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -33,7 +35,7 @@ final class SourceCatalogAclViewTest {
             List<Grant> grants, List<Catalog> catalogs) {
         return new Observation("tenant-a", "alice", 2, 9, AT, AT.plusSeconds(4), true,
                 allowedCatalogs, allowedSchemas, "member", List.of("reader"),
-                List.of(new RoleGrants("reader", grants)), catalogs, false, false);
+                new MetadataGrants(List.of(new RoleGrants("reader", grants))), catalogs, false, false);
     }
 
     @Test
@@ -229,6 +231,47 @@ final class SourceCatalogAclViewTest {
         assertTrue(noGrants.visibleCatalogNames().isEmpty());
         assertThrows(IllegalArgumentException.class, () -> new Observation("tenant-a", "alice", 2, 9,
                 AT, AT.plusSeconds(4), false, List.of(), List.of(), "member", List.of("reader"),
-                List.of(new RoleGrants("reader", List.of())), List.of(), false, false));
+                new MetadataGrants(List.of(new RoleGrants("reader", List.of()))), List.of(), false, false));
+    }
+
+    @Test
+    void indexedScopeChecksAgreeWithOriginalGrantsForAllObjectShapes() {
+        String[] patterns = {null, "*", "lake", "other"};
+        for (String privilege : List.of("SELECT", "ALL", "OWNER", "ALTER", "CREATE_TABLE", "SHOW_TABLES")) {
+            for (String kind : List.of("CATALOG", "SCHEMA", "TABLE", "MODEL", "STAGE")) {
+                for (String pattern : patterns) {
+                    var original = grant(1, privilege, kind, pattern, "*", null, null);
+                    var roster = new MetadataGrants(List.of(new RoleGrants("reader", List.of(original))));
+                    for (String check : List.of("SELECT", "ALTER", "CREATE_TABLE", "SHOW_TABLES")) {
+                        for (String table : new String[] {null, "events"}) {
+                            assertEquals(original.implies(check) && original.coversScope("lake", "raw", table),
+                                    roster.covers(check, "lake", "raw", table));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void sparseGrantsAndTheirRevocationAreScopedToOneRoster() {
+        for (int factor : List.of(1, 10, 100)) {
+            var unrelated = new ArrayList<Grant>();
+            for (int i = 1; i <= factor * 10; i++) {
+                unrelated.add(grant(i, "OWNER", "TABLE", "other", "raw", "table" + i, null));
+            }
+            var catalogs = List.of(catalog("lake", List.of()));
+            var denied = observation(List.of(), List.of(), unrelated, catalogs);
+            unrelated.add(grant(1001, "SELECT", "TABLE", "lake", "raw", "table512", null));
+            var selected = observation(List.of(), List.of(), unrelated, catalogs);
+            for (int i = 1; i <= 513; i++) {
+                assertEquals(i == 512, selected.canSelectTable("lake", "raw", "table" + i));
+                assertFalse(denied.canSelectTable("lake", "raw", "table" + i));
+            }
+            unrelated.remove(unrelated.size() - 1);
+            var revoked = observation(List.of(), List.of(), unrelated, catalogs);
+            assertFalse(revoked.canSelectTable("lake", "raw", "table512"));
+            assertTrue(selected.canSelectTable("lake", "raw", "table512"));
+        }
     }
 }

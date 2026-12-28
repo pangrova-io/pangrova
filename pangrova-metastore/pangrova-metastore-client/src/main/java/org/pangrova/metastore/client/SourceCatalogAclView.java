@@ -169,12 +169,16 @@ public final class SourceCatalogAclView {
                     || privilege.equals("ALL") && !required.equals("OWNER");
         }
 
+        boolean namespaceGrant() {
+            return (column == null || column.equals("*"))
+                    && Set.of("CATALOG", "SCHEMA", "TABLE").contains(objectType);
+        }
+
         boolean coversScope(String targetCatalog, String targetSchema, String targetTable) {
-            if (column != null && !column.equals("*")) return false;
-            if (!Set.of("CATALOG", "SCHEMA", "TABLE").contains(objectType)) return false;
-            return matchesScope(catalog, targetCatalog)
-                    && matchesScope(schema, targetSchema)
-                    && matchesScope(table, targetTable);
+            if (!namespaceGrant()) return false;
+            return matchesOrWild(catalog, targetCatalog)
+                    && matchesOrWild(schema, targetSchema)
+                    && matchesOrWild(table, targetTable);
         }
 
         boolean coversFileSpace(FileObject kind, String targetCatalog, String targetSchema,
@@ -233,7 +237,7 @@ public final class SourceCatalogAclView {
                               Instant observedAt, Instant expiresAt, boolean tenantActive,
                               List<String> allowedCatalogs, List<String> allowedSchemas,
                               String membershipRole, List<String> directRoles,
-                              List<RoleGrants> roleGrants, List<Catalog> catalogs,
+                              MetadataGrants grants, List<Catalog> catalogs,
                               boolean checked, boolean authorized) {
         public Observation {
             requireText(tenant, "tenant", MAX_TEXT);
@@ -250,7 +254,7 @@ public final class SourceCatalogAclView {
             directRoles = List.copyOf(Objects.requireNonNull(directRoles, "directRoles"));
             if (directRoles.isEmpty()) throw new IllegalArgumentException("Missing direct roles");
             requireSortedUnique(directRoles, MAX_TEXT, MAX_ROSTER);
-            roleGrants = List.copyOf(Objects.requireNonNull(roleGrants, "roleGrants"));
+            var roleGrants = grants.roles();
             if (roleGrants.size() != directRoles.size()) {
                 throw new IllegalArgumentException("Incomplete role grants");
             }
@@ -281,7 +285,17 @@ public final class SourceCatalogAclView {
         /** Exact tenant-visible serving catalog identity for one name. */
         public Optional<Catalog> findCatalog(String name) {
             if (name == null) return Optional.empty();
-            return catalogs.stream().filter(c -> c.name().equals(name)).findFirst();
+            int low = 0;
+            int high = catalogs.size();
+            while (low < high) {
+                int mid = (low + high) >>> 1;
+                Catalog candidate = catalogs.get(mid);
+                int order = utf8Compare(candidate.name(), name);
+                if (order == 0) return candidate.name().equals(name) ? Optional.of(candidate) : Optional.empty();
+                if (order < 0) low = mid + 1;
+                else high = mid;
+            }
+            return Optional.empty();
         }
 
         /** True when the catalog is current, serving and allowed for this tenant. */
@@ -319,14 +333,7 @@ public final class SourceCatalogAclView {
                 return false;
             }
             if (schema != null && !allowedSchemas.isEmpty() && !allowedSchemas.contains(schema)) return false;
-            for (RoleGrants role : roleGrants) {
-                for (Grant grant : role.grants()) {
-                    if (grant.implies(privilege) && grant.coversScope(catalog, schema, table)) {
-                        return true;
-                    }
-                }
-            }
-            return false;
+            return grants.covers(privilege, catalog, schema, table);
         }
 
         /** Exact FILE/Stage/storage-profile decision using the server-verified grant snapshot. */
@@ -338,7 +345,7 @@ public final class SourceCatalogAclView {
             }
             if (!allowedCatalogs.isEmpty() && !allowedCatalogs.contains(check.catalog())) return false;
             if (!allowedSchemas.isEmpty() && !allowedSchemas.contains(check.schema())) return false;
-            for (RoleGrants role : roleGrants) {
+            for (RoleGrants role : grants.roles()) {
                 for (Grant grant : role.grants()) {
                     if (grant.implies(check.privilege())
                             && grant.coversFileSpace(check.object(), check.catalog(), check.schema(),
@@ -351,7 +358,7 @@ public final class SourceCatalogAclView {
         }
 
         private boolean authorizedStorageProfile(String privilege, String profileName) {
-            for (RoleGrants role : roleGrants) {
+            for (RoleGrants role : grants.roles()) {
                 for (Grant grant : role.grants()) {
                     if (grant.coversStorageProfile(profileName)
                             && (grant.implies(privilege)
@@ -374,7 +381,7 @@ public final class SourceCatalogAclView {
         /** Match catalog administration grants only, excluding schema, table and column grants. */
         public boolean canAlterCatalog(String catalog) {
             if (catalog == null || catalog.isBlank() || findCatalog(catalog).isEmpty()) return false;
-            return roleGrants.stream().flatMap(role -> role.grants().stream())
+            return grants.roles().stream().flatMap(role -> role.grants().stream())
                     .anyMatch(grant -> "CATALOG".equals(grant.objectType()) && grant.implies("ALTER_CATALOG")
                             && grant.coversScope(catalog, null, null));
         }
@@ -481,7 +488,7 @@ public final class SourceCatalogAclView {
         var observation = new Observation(value.getTenant(), value.getPrincipal(),
                 value.getAuthorizationRevision(), value.getApplied().getIndex(), observed, expires,
                 value.getTenantActive(), value.getAllowedCatalogsList(), value.getAllowedSchemasList(),
-                value.getMembershipRole(), directRoles, roleGrants, catalogs,
+                value.getMembershipRole(), directRoles, new MetadataGrants(roleGrants), catalogs,
                 value.getChecked(), value.getAuthorized());
         if (metadataCheck != null) {
             observation.requireConsistent(metadataCheck);
@@ -527,11 +534,6 @@ public final class SourceCatalogAclView {
             }
             previous = value;
         }
-    }
-
-    private static boolean matchesScope(String pattern, String value) {
-        if (pattern == null || pattern.equals("*")) return true;
-        return pattern.equals(value);
     }
 
     private static boolean matchesOrWild(String pattern, String value) {
