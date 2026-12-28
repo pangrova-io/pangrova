@@ -38,6 +38,8 @@ const SCHEDULED_QUALITY_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadScheduledQualityRules";
 const ICEBERG_INPUT_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadIcebergInput";
+const QUALITY_RESULT_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadQualityResult";
 const QUALITY_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadQualityRules";
 pub(super) const QUALITY_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -46,7 +48,7 @@ const SEMANTIC_READ_PATH: &str =
 pub(super) const SEMANTIC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const REGISTER_TASK_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/RegisterOriginalSourceTask";
-const ORDINARY_BYTES: usize = 16 * 1024;
+pub(super) const ORDINARY_BYTES: usize = 16 * 1024;
 const SOURCE_REQUEST_BYTES: usize = MAX_SOURCE_COMMAND_BYTES + 4096;
 // Mutation and resolution return the same persisted SourceAuthorityReceipt.
 // Its codec allows a full source cell. Reserve 4 KiB for protobuf framing,
@@ -131,7 +133,7 @@ where
         let service = match req.uri().path() {
             MUTATE_PATH | RESOLVE_PATH => &mut self.receipt,
             FILE_REGISTRY_READ_PATH => &mut self.file_registry,
-            SELF_ACTOR_PATH | SQL_SESSION_READ_PATH => &mut self.ordinary,
+            SELF_ACTOR_PATH | SQL_SESSION_READ_PATH | QUALITY_RESULT_PATH => &mut self.ordinary,
             CATALOG_ACL_READ_PATH => &mut self.catalog_acl,
             ICEBERG_INPUT_PATH | QUALITY_READ_PATH | SCHEDULED_QUALITY_READ_PATH => {
                 &mut self.quality

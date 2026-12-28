@@ -123,6 +123,17 @@ impl QualityEvent {
         Ok(next)
     }
 
+    /// Only the exact verified version retained by a committed event is readable.
+    pub fn committed_reference(&self) -> Result<Vec<u8>, CodecError> {
+        let (Some(_), FrameTransferPhase::Verified { revision, .. }) =
+            (&self.committed, &self.phase)
+        else {
+            return Err(CodecError::Inconsistent);
+        };
+        let mut bytes = Vec::new();
+        revision.append(&mut bytes, MAX_QUALITY_RESULT_BYTES)?;
+        Ok(bytes)
+    }
     pub fn current(&self) -> PersistedLogId {
         self.committed
             .map(|(cut, _)| cut)
@@ -145,7 +156,7 @@ impl QualityEvent {
     ) -> Result<(), CodecError> {
         let initial = self.reserved_at.index;
         if self.request.event_sha256()? != self.event_sha256
-            || self.request.rule_id >= initial
+            || self.request.rule_revision >= initial
             || self.draft.provider_enrollment_revision >= initial
             || self.request.owner.coordinator_enrollment_revision >= initial
             || self.current().index != revision

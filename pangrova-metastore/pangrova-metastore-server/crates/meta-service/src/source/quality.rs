@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Coordinator-only reads of the selected principal's rule definitions.
+pub(super) mod result;
 pub(super) mod schedule;
 use super::{codec::failure, transport::QUALITY_RESPONSE_BYTES, SourceAuthorityService};
 use crate::codec::{invalid, required, route, time, wire_log, wire_route, wire_time};

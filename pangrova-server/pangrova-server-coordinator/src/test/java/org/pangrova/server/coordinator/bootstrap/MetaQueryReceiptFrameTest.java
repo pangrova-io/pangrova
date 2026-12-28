@@ -197,6 +197,32 @@ final class MetaQueryReceiptFrameTest {
         }
     }
 
+    @Test
+    void evidenceFitsOnlyAsAWholeAndCannotDisplaceABranchOrChangeTheReceipt() throws IOException {
+        var event = terminal(TerminalState.FINISHED);
+        var canonical = event.canonicalBytes();
+        var outcome = new QueryTerminalOutcome(ResultDisposition.NONE, null, new BranchSelection("lake.t", "v2"));
+        var audit = new MetaQueryAudit("SET [redacted]", 4, 2L, 1L, null, 0L, 19, Instant.ofEpochMilli(45), null);
+        var plain = MetaQueryReceiptFrame.terminal(event, outcome);
+        var complete = MetaQueryReceiptFrame.forPublication(event, outcome, audit, MetaQueryReceiptFrame.MAX_BYTES);
+        assertTrue(complete.length > plain.length);
+        assertArrayEquals(complete, MetaQueryReceiptFrame.forPublication(event, outcome, audit, complete.length));
+        for (int max : new int[] {plain.length, complete.length - 1}) {
+            var full = MetaQueryReceiptFrame.forPublication(event, outcome, audit, max);
+            assertArrayEquals(plain, full);
+            assertTrue(MetaQueryReceiptFrame.readTerminal(full, canonical).audit().isEmpty());
+            assertEquals(outcome, MetaQueryReceiptFrame.outcome(full, canonical));
+        }
+        assertEquals(audit, MetaQueryReceiptFrame.readTerminal(complete, canonical).audit().orElseThrow());
+        assertEquals(outcome, MetaQueryReceiptFrame.outcome(complete, canonical));
+        for (int length : new int[] {plain.length, complete.length - 1, complete.length + 1}) {
+            assertThrows(IOException.class,
+                    () -> MetaQueryReceiptFrame.readTerminal(Arrays.copyOf(complete, length), canonical));
+        }
+        var wrong = terminal(TerminalState.CANCELLED);
+        assertThrows(IOException.class, () -> MetaQueryReceiptFrame.readTerminal(complete, wrong.canonicalBytes()));
+    }
+
     private static TerminalFields terminal(TerminalState state) {
         return new TerminalFields(OWNER, state, new UUID(31, 32), 12_000, ACCEPTANCE);
     }

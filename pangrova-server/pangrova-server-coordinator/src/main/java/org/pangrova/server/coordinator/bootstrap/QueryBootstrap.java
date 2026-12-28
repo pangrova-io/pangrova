@@ -615,12 +615,15 @@ final class QueryBootstrap {
         this.metadataBootstrap = metadataBootstrap;
         this.moduleBootstrap = moduleBootstrap;
         this.metadataDataSource = metadataDataSource;
-        // Audit must survive restarts; the in-memory store drops entries at its
-        // size cap and loses everything on restart. Only dev/test setups without a
-        // metadata database fall back to it.
-        this.queryAuditServices = new QueryAuditServices(metadataDataSource != null
-                ? new org.pangrova.persistence.query.postgresql.audit.JdbcQueryAuditStore(metadataDataSource)
-                : new org.pangrova.persistence.query.memory.audit.InMemoryQueryAuditStore(), metricsProvider);
+        if (metaRuntime != null && metadataDataSource == null) {
+            this.queryAuditServices = new QueryAuditServices((id, access) ->
+                    java.util.Objects.requireNonNull(metaQueryJournal, "Meta journal").publisher()
+                            .profileHistory(id, access), metricsProvider);
+        } else {
+            this.queryAuditServices = new QueryAuditServices(metadataDataSource != null
+                    ? new org.pangrova.persistence.query.postgresql.audit.JdbcQueryAuditStore(metadataDataSource)
+                    : new org.pangrova.persistence.query.memory.audit.InMemoryQueryAuditStore(), metricsProvider);
+        }
         this.streamingBootstrap = streamingBootstrap;
         this.coordinationService = coordinationService;
         durableRecovery = new QueryDurableRecovery(

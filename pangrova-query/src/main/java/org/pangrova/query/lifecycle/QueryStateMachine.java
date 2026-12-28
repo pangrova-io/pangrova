@@ -1,5 +1,6 @@
 package org.pangrova.query.lifecycle;
 
+import org.pangrova.query.profiling.OperatorStatsSource;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.governance.api.enums.LineageEventType;
 import org.pangrova.query.api.audit.QueryAuditRecord;
@@ -578,7 +579,34 @@ public class QueryStateMachine {
     }
 
     /** Freezes the same audit record for local observation and durable persistence. */
-    public synchronized QueryAuditRecord freezeTerminalAudit(String queryId) {
+    public QueryAuditRecord freezeTerminalAudit(String queryId) {
+        return freezeTerminalAudit(queryId, null);
+    }
+
+    /** Capture measured attempt totals once, before any journal publication or observer can release them. */
+    public QueryAuditRecord freezeTerminalAudit(String queryId, OperatorStatsSource stats) {
+        var existing = terminalAudit;
+        if (existing != null) {
+            if (!existing.queryId().equals(queryId)) throw new IllegalArgumentException("Foreign query audit");
+            return existing;
+        }
+        var attempts = stats == null ? java.util.List.<OperatorStatsSource.Attempt>of() : stats.attemptStats(queryId);
+        Long cpuTimeMs = null;
+        Long spilledBytes = null;
+        for (var attempt : attempts) {
+            // Storage and delivery events can arrive before Velox creates any operators.
+            if (attempt.cpuTimeMs() != null) {
+                cpuTimeMs = cpuTimeMs == null ? attempt.cpuTimeMs() : Math.addExact(cpuTimeMs, attempt.cpuTimeMs());
+            }
+            for (var operator : attempt.operators()) {
+                spilledBytes = spilledBytes == null ? operator.spillBytes()
+                        : Math.addExact(spilledBytes, operator.spillBytes());
+            }
+        }
+        return retainTerminalAudit(queryId, attempts.size(), cpuTimeMs, spilledBytes);
+    }
+
+    private synchronized QueryAuditRecord retainTerminalAudit(String queryId, int attempts, Long cpu, Long spilled) {
         if (!isTerminal()) {
             throw new IllegalStateException("Query audit requires a terminal state");
         }
@@ -587,11 +615,13 @@ public class QueryStateMachine {
             var committed = committedWrite();
             // The stage registry is the Coordinator's own count, and a connector commit is the only place
             // an output row count is proven; every other quantity waits for retained Native attempt telemetry.
-            terminalAudit = QueryAuditRecord.terminal(queryId, auditPrincipal, sql, tenantId,
+            var record = QueryAuditRecord.terminal(queryId, auditPrincipal, sql, tenantId,
                     stageStates.size(), committed == null ? null : committed.rowsWritten(),
                     java.time.Duration.between(createdAt, completedAt).toMillis(), completedAt,
                     status.state() == QueryState.FINISHED);
+            terminalAudit = attempts == 0 ? record : record.withNativeTelemetry(attempts, cpu, spilled);
         }
+        if (!terminalAudit.queryId().equals(queryId)) throw new IllegalArgumentException("Foreign query audit");
         return terminalAudit;
     }
 

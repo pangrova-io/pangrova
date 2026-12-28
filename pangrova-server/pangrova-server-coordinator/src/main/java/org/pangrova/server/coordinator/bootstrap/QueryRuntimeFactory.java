@@ -177,7 +177,7 @@ final class QueryRuntimeFactory {
             QueryJournalLifecyclePort journal = org.pangrova.coordinator.query.QueryManagerCollaborators
                     .scheduledQualityJournal(stateJournal, audit, CoordinatorQualityQueryRunner::requireScheduledRead);
             if (dependencies.metaQueryJournal().isPresent()) {
-                journal = dependencies.metaQueryJournal().orElseThrow().open(journal);
+                journal = dependencies.metaQueryJournal().orElseThrow().open(journal, dependencies.operatorStats());
             }
             QueryManagerContext context = new QueryManagerContext(
                     queryDispatcher, dependencies.tracingProvider(), dependencies.metricsProvider(),

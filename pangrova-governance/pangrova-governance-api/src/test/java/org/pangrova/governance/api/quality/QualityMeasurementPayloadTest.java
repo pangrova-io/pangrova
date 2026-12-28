@@ -35,8 +35,8 @@ class QualityMeasurementPayloadTest {
         var encoded = capture(result);
         byte[] bytes = encoded.bytes();
         var read = verify(bytes);
-        assertThat(read.result()).isEqualTo(result);
-        assertThat(read.definitionSha256()).isEqualTo(result.measurement().definitionSha256());
+        assertThat(read.results().get(0)).isEqualTo(result);
+        assertThat(read.results().get(0).measurement().definitionSha256()).isEqualTo(result.measurement().definitionSha256());
         assertThat(read.contentSha256()).isEqualTo(Sha256Digests.sha256Hex(bytes));
         String text = new String(bytes, StandardCharsets.UTF_8);
         assertThat(text).containsSubsequence(TABLE, "\ue000.sales.orders", "𐀀.sales.orders");
@@ -45,32 +45,32 @@ class QualityMeasurementPayloadTest {
         versions.remove(TABLE);
         bytes[0] = 0;
         assertThat(read.bytes()).containsExactly(encoded.bytes());
-        assertThat(encoded.result().measurement().sources()).containsEntry(TABLE, VERSION);
+        assertThat(encoded.results().get(0).measurement().sources()).containsEntry(TABLE, VERSION);
     }
 
     @Test
     void changedAuthorityOrSourceCannotClaimTheOriginalMeasurement() {
         var encoded = capture(result(new Measurement(RULE, Map.of(TABLE, VERSION), false), false, 10, 2, "超限"));
         var bytes = encoded.bytes();
-        assertThat(verify(bytes).result()).isEqualTo(encoded.result());
+        assertThat(verify(bytes).results().get(0)).isEqualTo(encoded.results().get(0));
         for (var value : List.of(rule(42, UUID_A, "id > 0"), rule(41, UUID.randomUUID(), "id > 0"),
                 rule(41, UUID_A, "id > 1"))) {
-            assertThatThrownBy(() -> QualityMeasurementPayload.verify(bytes, ID, OWNER, value))
+            assertThatThrownBy(() -> QualityMeasurementPayload.verify(bytes, ID, OWNER, 50, List.of(value)))
                     .isInstanceOf(IllegalArgumentException.class);
         }
         for (var other : List.of(new QualityExecutionIdentity("reader", "tenant-a"),
                 new QualityExecutionIdentity("analyst", "tenant-b"))) {
-            assertThatThrownBy(() -> QualityMeasurementPayload.verify(bytes, ID, other, RULE))
+            assertThatThrownBy(() -> QualityMeasurementPayload.verify(bytes, ID, other, 50, List.of(RULE)))
                     .isInstanceOf(IllegalArgumentException.class);
         }
-        assertThatThrownBy(() -> QualityMeasurementPayload.verify(bytes, "run-18", OWNER, RULE))
+        assertThatThrownBy(() -> QualityMeasurementPayload.verify(bytes, "run-18", OWNER, 50, List.of(RULE)))
                 .isInstanceOf(IllegalArgumentException.class);
         String original = new String(bytes, StandardCharsets.UTF_8);
         for (String changed : List.of(original + " ", original + "{}", original.replace("\"23\"", "\"24\""),
                 original.replace("\"passed\":false", "\"passed\":false,\"passed\":false"),
                 original.replace(encoded.sourceSha256(), "a".repeat(64)),
-                original.replace(encoded.definitionSha256(), "b".repeat(64)),
-                original.replace("manual-quality-run-v1", "scheduled-quality-run-v1"),
+                original.replace(encoded.results().get(0).measurement().definitionSha256(), "b".repeat(64)),
+                original.replace("manual-quality-run-v2", "scheduled-quality-run-v1"),
                 original.replace("\"failedRows\":2", "\"failedRows\":0"),
                 original.replace("\"failedRows\":2", "\"failedRows\":\"2\""))) {
             assertThat(changed).isNotEqualTo(original);
@@ -109,12 +109,58 @@ class QualityMeasurementPayloadTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void completeBatchCommitsToTheRuleSetOrderAndOneSourceVector() {
+        var second = another(42);
+        var rules = List.of(RULE, second);
+        var first = result(new Measurement(RULE, Map.of(TABLE, VERSION), false), true, 2, 0, null);
+        var results = List.of(first, failed(second, VERSION, 2));
+        var batch = QualityMeasurementPayload.capture(ID, OWNER, 50, rules, results);
+        assertThat(batch.ruleIds()).containsExactly(41L, 42L);
+        assertThat(QualityMeasurementPayload.verify(batch.bytes(), ID, OWNER, 50, rules).results())
+                .containsExactlyElementsOf(results);
+        assertThatThrownBy(() -> verify(batch.bytes())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> QualityMeasurementPayload.verify(batch.bytes(), ID, OWNER, 51, rules))
+                .isInstanceOf(IllegalArgumentException.class);
+        for (var changed : List.of(List.of(first), List.of(first, first), List.of(first, failed(second, VERSION, 3)),
+                List.of(first, failed(second, new SourceSnapshot("iceberg", "24"), 2)))) {
+            assertThatThrownBy(() -> QualityMeasurementPayload.capture(ID, OWNER, 50, rules, changed))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
+    void rejectIncompleteOrForeignSelectionsBeforeReading() {
+        for (var invalid : List.of(List.<DataQualityRule>of(), List.of(RULE, RULE), List.of(another(43), RULE),
+                List.of(RULE, rule(42, UUID_A, "id > 3")), List.of(RULE, another(51)),
+                List.of(RULE, rule(42, UUID.randomUUID(), "id > 3")))) {
+            assertThatThrownBy(() -> QualityMeasurementPayload.requireSelection(ID, OWNER, 50, invalid))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        var rules = java.util.stream.LongStream.rangeClosed(1, 65).mapToObj(QualityMeasurementPayloadTest::another)
+                .toList();
+        QualityMeasurementPayload.requireSelection(ID, OWNER, 65, rules.subList(0, 64));
+        assertThatThrownBy(() -> QualityMeasurementPayload.requireSelection(ID, OWNER, 65, rules))
+                .hasMessageContaining("64");
+    }
+
+    private static DataQualityRule another(long id) {
+        return new DataQualityRule(id, "min" + id, "lake", "sales", "orders", "id > 1", Severity.WARNING,
+                null, true, null, AT, AT, OWNER, UUID_A);
+    }
+
+    private static QualityCheckResult failed(DataQualityRule rule, SourceSnapshot version, long rows) {
+        return new QualityCheckResult(0, rule.ruleId(), rule.ruleName(), rule.tableName(), rule.severity(),
+                AT.plusSeconds(1), false, rows, 1, 5, "failed", rule.tableId(),
+                new Measurement(rule, Map.of(TABLE, version), false));
+    }
+
     private static QualityMeasurementPayload capture(QualityCheckResult result) {
-        return QualityMeasurementPayload.capture(ID, OWNER, RULE, result);
+        return QualityMeasurementPayload.capture(ID, OWNER, 50, List.of(RULE), List.of(result));
     }
 
     private static QualityMeasurementPayload verify(byte[] bytes) {
-        return QualityMeasurementPayload.verify(bytes, ID, OWNER, RULE);
+        return QualityMeasurementPayload.verify(bytes, ID, OWNER, 50, List.of(RULE));
     }
 
     private static QualityCheckResult result(Measurement measured, boolean passed, long total, long failed, String error) {

@@ -24,6 +24,13 @@ public final class QueryAuditServices {
         profileService = new QueryProfileService(auditService, operatorStats);
     }
 
+    /** Terminal publication already owns persistence. Only a scoped historical read is installed here. */
+    public QueryAuditServices(QueryProfileService.History history, MetricsProvider metricsProvider) {
+        auditService = null;
+        operatorStats = new org.pangrova.coordinator.query.task.QueryOperatorStatsRegistry(metricsProvider);
+        profileService = new QueryProfileService(history, operatorStats);
+    }
+
     public QueryAuditService auditService() { return auditService; }
     public QueryProfileService profileService() { return profileService; }
 

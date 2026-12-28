@@ -15,7 +15,10 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
 import org.pangrova.protocol.meta.v1.SourceIntentKind;
 
+import java.io.DataOutputStream;
+import java.io.IOException;
 import java.time.Instant;
+import java.util.List;
 import java.util.HexFormat;
 
 import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
@@ -34,19 +37,41 @@ final class QualityResultIntentCodec {
 
     private QualityResultIntentCodec() {}
 
-    static String eventSha256(String tenant, String executionId, long ruleId) {
-        if (ruleId <= 0) throw new IllegalArgumentException("Invalid rule ID");
+    static void requireExecution(String executionId) {
+        encode(out -> text(out, executionId, 128));
+    }
+
+    static void requireSelection(long revision, List<Long> ids) {
+        if (ids.isEmpty() || ids.size() > 64) {
+            throw new IllegalArgumentException("Manual quality RUN requires between 1 and 64 rules");
+        }
+        long previous = 0;
+        for (long id : ids) {
+            if (id <= previous || id > revision) throw new IllegalArgumentException("Invalid quality rule selection");
+            previous = id;
+        }
+    }
+
+    private static void selection(DataOutputStream out, long revision, List<Long> ids) throws IOException {
+        requireSelection(revision, ids);
+        out.writeLong(revision);
+        out.writeShort(ids.size());
+        for (long id : ids) out.writeLong(id);
+    }
+
+    static String eventSha256(String tenant, String executionId, long revision, List<Long> ids) {
         QualityRuleIntentCodec.identifier(tenant, 256);
         return HexFormat.of().formatHex(hash(EVENT, encode(out -> {
             text(out, tenant, 256);
             text(out, executionId, 128);
-            out.writeLong(ruleId);
+            selection(out, revision, ids);
             out.writeByte(1); // manual RUN
         })));
     }
 
     private static String event(Intent intent) {
-        return eventSha256(intent.scope().tenant(), intent.owner().anchor().executionId(), intent.ruleId());
+        return eventSha256(intent.scope().tenant(), intent.owner().anchor().executionId(),
+                intent.ruleRevision(), intent.ruleIds());
     }
 
     static String statementSha256(Intent intent) {
@@ -54,21 +79,25 @@ final class QualityResultIntentCodec {
     }
 
     static SourceAuthorityMutationRequest request(ReadRoute route, Intent intent, Phase phase, Instant deadline) {
-        var operation = ByteString.copyFrom(hash(OPERATION, encode(out -> {
-            out.write(digestBytes(event(intent)));
-            out.writeByte(phase.tag());
-        })));
+        var operation = operation(event(intent), phase.tag());
         var encoded = SourcePublicationIntentCodec.command(SourceIntentKind.SOURCE_INTENT_KIND_QUALITY_RESULT_VALUE,
                 operation, body(intent, phase), deadline);
         return SourceAuthorityChecks.original(route, operation, encoded.intentSha256(), deadline)
                 .setQualityResult(encoded.envelope()).build();
     }
 
+    static ByteString operation(String event, int phase) {
+        return ByteString.copyFrom(hash(OPERATION, encode(out -> {
+            out.write(digestBytes(event));
+            out.writeByte(phase);
+        })));
+    }
+
     private static byte[] body(Intent intent, Phase phase) {
         return encode(out -> {
             out.writeByte(phase.tag());
             QualityRuleIntentCodec.writeScope(out, intent.owner(), intent.acceptanceSha256(), intent.scope());
-            out.writeLong(intent.ruleId());
+            selection(out, intent.ruleRevision(), intent.ruleIds());
             var target = new ObjectTarget(intent.target(), intent.contentSha256());
             out.write(ImmutableRootRefCodec.encodeTarget(target, MAX_BYTES));
             out.write(digestBytes(intent.sourceSha256()));
@@ -87,7 +116,8 @@ final class QualityResultIntentCodec {
             SourceAuthorityMutationReceipt receipt) {
         SourceAuthorityChecks.requireReceipt(request, receipt);
         var row = receipt.getQualityResult();
-        if (!receipt.hasQualityResult() || row.getAction() != phase.tag()
+        if (receipt.getAppliedRevision() <= intent.ruleRevision() || !receipt.hasQualityResult()
+                || row.getAction() != phase.tag()
                 || !SourceAuthorityChecks.digestMatches(event(intent), row.getEventSha256())
                 || !SourceAuthorityChecks.digestMatches(intent.contentSha256(), row.getContentSha256())
                 || row.hasStartSha256() == (phase instanceof Reserve)

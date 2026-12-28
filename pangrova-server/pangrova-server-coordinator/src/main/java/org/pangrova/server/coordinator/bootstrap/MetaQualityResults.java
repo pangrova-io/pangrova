@@ -12,11 +12,12 @@ import java.io.IOException;
 import java.time.Instant;
 import java.util.List;
 
-/** Publish one canonical result under its admitted RUN and exact rule identity. */
+/** Publish one complete measurement under the admitted RUN and its original selection. */
 record MetaQualityResults(MetaSourceObjects objects, CoordinatorMetaCatalogAuthority.Access access,
-        Scope scope, Instant expires) {
-    void publish(StatementExecutionContext context, MetaQueryJournalPublisher.InitialQueryEvent binding,
-            DataQualityRule rule, QualityMeasurementPayload payload) throws IOException {
+        Scope scope, long catalogRevision, Instant expires) {
+    QualityMeasurementPayload publish(StatementExecutionContext context,
+            MetaQueryJournalPublisher.InitialQueryEvent binding,
+            List<DataQualityRule> rules, QualityMeasurementPayload payload) throws IOException {
         var deadline = List.of(expires, binding.admissionExpiry(), binding.owner().anchor().expiresAt())
                 .stream().min(Instant::compareTo).orElseThrow();
         var workflow = access.workflow();
@@ -34,19 +35,38 @@ record MetaQualityResults(MetaSourceObjects objects, CoordinatorMetaCatalogAutho
                 () -> new IOException("Missing dedicated QualityResultProvider"));
         var actor = provider.requireProviderActor(provider.currentProviderActor(deadline, workflow), workflow);
         var verified = QualityMeasurementPayload.verify(payload.bytes(), context.queryId(),
-                rule.executionIdentity(), rule);
-        var event = QualityResultAuthorityClient.eventSha256(scope.tenant(), context.queryId(), rule.ruleId());
+                rules.get(0).executionIdentity(), payload.ruleRevision(), rules);
+        var event = QualityResultAuthorityClient.eventSha256(scope.tenant(), context.queryId(),
+                verified.ruleRevision(), verified.ruleIds());
         var path = "governance/quality/" + event + "/" + verified.contentSha256() + ".bin";
         var prepared = objects.prepare(path, verified.bytes(), verified.contentSha256(),
                 QualityMeasurementPayload.MAX_BYTES);
         var intent = new QualityResultAuthorityClient.Intent(binding.owner(), binding.acceptanceSha256(), scope,
-                rule.ruleId(), prepared.target(), verified.contentSha256(), verified.sourceSha256(), actor);
+                verified.ruleRevision(), verified.ruleIds(), prepared.target(), verified.contentSha256(),
+                verified.sourceSha256(), actor);
         CoordinatorMetaSqlSessionAdmission.attestQualityResult(
                 context.session().sqlSessionAdmission().orElseThrow(), runtime.sourceIssuerAuthority(),
                 intent, deadline, workflow);
         current.run();
         MetaSourceObjects.committed(coordinator.mutateOrResolve(intent, new SourceObjectTransfer.Reserve(),
                 deadline, workflow));
-        objects.transfer(prepared, intent, provider, coordinator, deadline, workflow, current);
+        var commit = objects.transfer(prepared, intent, provider, coordinator, deadline, workflow, current);
+        var observation = coordinator.read(scope, catalogRevision, context.queryId(), verified.ruleIds().get(0),
+                deadline, workflow);
+        if (!(observation instanceof QualityResultAuthorityClient.ReadResult.Committed stored)
+                || verified.ruleRevision() != stored.ruleRevision() || !verified.ruleIds().equals(stored.ruleIds())
+                || !commit.equals(stored.receipt()) || !stored.acceptanceSha256().equals(binding.acceptanceSha256())
+                || !verified.contentSha256().equals(stored.contentSha256())
+                || !verified.sourceSha256().equals(stored.sourceSha256())
+                || !path.equals(objects.location().requireRevisionPath(
+                        objects.provider().storageType(), stored.original()))) {
+            throw new IOException("Quality commit was not confirmed on the original rule");
+        }
+        workflow.limit(stored.expiresAt());
+        var bytes = objects.read(stored.original(), stored.contentSha256(), QualityMeasurementPayload.MAX_BYTES,
+                workflow, current);
+        current.run();
+        return QualityMeasurementPayload.verify(bytes, context.queryId(), rules.get(0).executionIdentity(),
+                payload.ruleRevision(), rules);
     }
 }

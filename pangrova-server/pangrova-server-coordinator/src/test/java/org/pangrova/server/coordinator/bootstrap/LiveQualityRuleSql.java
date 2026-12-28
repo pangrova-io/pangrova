@@ -47,15 +47,19 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
                 bearer(post(uri, "quality-session"), sql.member), 200), SqlSessionRevisionResponse.class);
         if (remote) assertEquals("5", sql.executeRule("count", "SELECT COUNT(*) FROM lake.sales.orders", session));
         var rule = sql.executeRule("create", CREATE, session);
-        if (remote) {
-            assertEquals(rule, sql.executeRule("run", "RUN DATA QUALITY CHECK ON lake.sales.orders", session));
-        }
         sql.executeRule("duplicate", CREATE, session);
         assertEquals(rule, sql.executeRule("show", SHOW, null));
         assertEquals(rule, sql.executeRule("drop", DROP, session));
         var replacement = sql.executeRule("replace", CREATE, session);
         assertEquals(rule.split("/")[0], replacement.split("/")[0]);
         assertTrue(Long.parseLong(replacement.split("/")[1]) > Long.parseLong(rule.split("/")[1]));
+        if (remote) {
+            var second = sql.executeRule("second", CREATE.replace("positive", "above_two").replace("> 0", "> 2"),
+                    session);
+            assertEquals(replacement.split("/")[0], second.split("/")[0]);
+            assertEquals(replacement + "/" + second.split("/")[1],
+                    sql.executeRule("run", "RUN DATA QUALITY CHECK ON lake.sales.orders", session));
+        }
         assertEquals("sales", sql.executeRule("schemas", "SHOW SCHEMAS FROM lake", session));
         assertEquals("orders", sql.executeRule("tables", "SHOW TABLES FROM lake.sales", session));
         Files.writeString(state, replacement);
@@ -77,7 +81,10 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
         var original = bearer(request, member);
         var accepted = json.readValue(execute(client, original, 200), SubmitQueryResponse.class);
         var path = query + accepted.queryId() + "/state";
-        var ready = readState(client, path + "?afterVersion=0&waitMs=5000&until=RESULT_OR_TERMINAL", member);
+        var wait = path + "?afterVersion=0&waitMs=5000&until=RESULT_OR_TERMINAL";
+        var ready = await().pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(250))
+                .atMost(Duration.ofSeconds(20)).until(() -> readState(client, wait, member),
+                        state -> state.resultEndpoint() != null || state.error() != null || state.drained());
         System.out.println("QUALITY key=" + key + " anonymous=401 outsider=403 query=" + accepted.queryId()
                 + " state=" + ready.state() + " error=" + ready.error());
         String binding = "";
@@ -111,21 +118,34 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
                 } else {
                     long rule = Long.parseLong(cursor.value(0).toString());
                     assertTrue(rule > 0);
-                    assertEquals("positive", cursor.value(1).toString());
+                    assertEquals(key.endsWith("second") ? "above_two" : "positive", cursor.value(1).toString());
                     var table = UUID.fromString(cursor.value(2).toString());
+                    binding = table + "/" + rule;
                     if (key.equals("run")) {
                         assertEquals("false", cursor.value(3).toString());
                         assertEquals("5", cursor.value(4).toString());
                         assertEquals("2", cursor.value(5).toString());
                         assertThat(cursor.value(8).toString()).matches("[0-9a-f]{64}");
                         assertThat(cursor.value(9).toString()).isNotBlank();
-                        Files.writeString(directory.resolve("quality-measurement"),
-                                accepted.queryId() + "/" + rule + "/" + table + "/" + cursor.value(8));
-                        System.out.println("PASS manual quality measured 5 rows, 2 failed, with rule and source");
+                        var firstDigest = cursor.value(8).toString();
+                        var source = cursor.value(9).toString();
+                        assertTrue(cursor.next());
+                        long second = Long.parseLong(cursor.value(0).toString());
+                        assertTrue(second > rule);
+                        assertEquals("above_two", cursor.value(1).toString());
+                        assertEquals(table.toString(), cursor.value(2).toString());
+                        assertEquals("false", cursor.value(3).toString());
+                        assertEquals("5", cursor.value(4).toString());
+                        assertEquals("3", cursor.value(5).toString());
+                        assertThat(cursor.value(8).toString()).matches("[0-9a-f]{64}").isNotEqualTo(firstDigest);
+                        assertEquals(source, cursor.value(9).toString());
+                        Files.writeString(directory.resolve("quality-measurement"), accepted.queryId()
+                                + "/" + rule + "/" + table + "/" + firstDigest + "/" + second + "/" + cursor.value(8));
+                        binding += "/" + second;
+                        System.out.println("PASS same snapshot, 5 rows, 2 and 3 failures on two ordered rules");
                     } else {
                         assertEquals("WARNING", cursor.value(4).toString());
                     }
-                    binding = table + "/" + rule;
                 }
                 assertThat(cursor.next()).isFalse();
                 System.out.println("QUALITY " + key + " binding=" + binding);
@@ -137,6 +157,7 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
                 .until(() -> Boolean.TRUE.equals(readState(client, drain, member).drained()));
         assertEquals(denied ? "FAILED" : "FINISHED", readState(client, path, member).state());
         assertEquals(accepted, json.readValue(execute(client, original, 200), SubmitQueryResponse.class));
+        if (key.equals("count")) Files.writeString(directory.resolve("audit-count-id"), accepted.queryId());
         return binding;
     }
 }

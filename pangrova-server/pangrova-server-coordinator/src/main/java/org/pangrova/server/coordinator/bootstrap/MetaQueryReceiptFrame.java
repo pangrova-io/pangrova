@@ -27,6 +27,7 @@ final class MetaQueryReceiptFrame {
     private static final int FORMAT = 0x50515201;
     private static final int INITIAL = 1;
     private static final int TERMINAL = 2;
+    private static final int TERMINAL_WITH_EVIDENCE = 3;
     // Format, kind, result disposition, error presence and branch presence.
     private static final int TERMINAL_HEADER = Integer.BYTES + 4;
 
@@ -46,6 +47,19 @@ final class MetaQueryReceiptFrame {
             out.writeBoolean(ticket != null);
             if (ticket != null) out.write(ticketDigest(ticket));
         });
+    }
+
+    /** Enrich the exact terminal only when the entire private evidence fits the selected object budget. */
+    static byte[] forPublication(TerminalFields event, QueryTerminalOutcome outcome, MetaQueryAudit audit,
+            int providerLimit) {
+        var receipt = forPublication(event, outcome, providerLimit);
+        var proof = audit.encode(Math.min(providerLimit, MAX_BYTES) - receipt.length);
+        if (proof.isEmpty()) return receipt;
+        var payload = proof.orElseThrow();
+        var content = Arrays.copyOf(receipt, receipt.length + payload.length);
+        content[event.canonicalBytes().length + Integer.BYTES] = TERMINAL_WITH_EVIDENCE;
+        System.arraycopy(payload, 0, content, receipt.length, payload.length);
+        return content;
     }
 
     /** Keep a failure publishable under the policy observed when its admission was committed. */
@@ -107,7 +121,15 @@ final class MetaQueryReceiptFrame {
     }
 
     static QueryTerminalOutcome outcome(byte[] content, byte[] event) throws IOException {
-        var in = open(content, event, TERMINAL);
+        return readTerminal(content, event).outcome();
+    }
+
+    record Terminal(QueryTerminalOutcome outcome, java.util.Optional<MetaQueryAudit> audit) {}
+
+    static Terminal readTerminal(byte[] content, byte[] event) throws IOException {
+        var offset = event.length + Integer.BYTES;
+        boolean hasEvidence = content.length > offset && content[offset] == TERMINAL_WITH_EVIDENCE;
+        var in = open(content, event, hasEvidence ? TERMINAL_WITH_EVIDENCE : TERMINAL);
         var disposition = flag(in) ? ResultDisposition.UNAVAILABLE : ResultDisposition.NONE;
         var error = flag(in) ? new QueryFailure(readText(in), readText(in), readText(in)) : null;
         BranchSelection branch = null;
@@ -116,8 +138,10 @@ final class MetaQueryReceiptFrame {
             if (table == null) throw new IOException("Missing branch table");
             branch = new BranchSelection(table, readText(in));
         }
+        var audit = hasEvidence ? java.util.Optional.of(MetaQueryAudit.decode(in.readAllBytes()))
+                : java.util.Optional.<MetaQueryAudit>empty();
         requireEnd(in);
-        return new QueryTerminalOutcome(disposition, error, branch);
+        return new Terminal(new QueryTerminalOutcome(disposition, error, branch), audit);
     }
 
     private static byte[] ticketDigest(String ticket) {

@@ -56,8 +56,8 @@ impl TaskGroup {
         }
     }
 
-    /// Spawn one host-owned task. The task receives a cancellation view and is
-    /// also raced against cancellation so no task can outlive its owner.
+    /// Spawn one host-owned task. The task must observe its cancellation view
+    /// and finish any work it already owns before the host deadline.
     pub fn spawn<Fut>(
         &self,
         name: &'static str,
@@ -80,6 +80,11 @@ impl TaskGroup {
             .tasks
             .lock()
             .map_err(|_| io::Error::other("host task registry unavailable"))?;
+        // Preparation cannot hold the registry lock. A concurrent drain may
+        // have closed registration and taken the last handle in the meantime.
+        if *self.inner.stop.borrow() {
+            return Err(io::Error::other("host task group already stopped"));
+        }
         let join = handle.spawn(task);
         tasks.push((name, join));
         Ok(())
@@ -87,7 +92,13 @@ impl TaskGroup {
 
     /// Signal every task and await its termination before `end`.
     pub async fn shutdown(&self, end: Instant) -> io::Result<()> {
-        let _ = self.inner.stop.send(true);
+        // A completed or empty group may have no watch receivers. Keep the
+        // closed state even then and never report another owner's drain as ours.
+        if self.inner.stop.send_replace(true) {
+            return Err(io::Error::other(
+                "host task group shutdown already requested",
+            ));
+        }
         let handles = match self.inner.tasks.lock() {
             Ok(mut tasks) => std::mem::take(&mut *tasks),
             Err(_) => return Err(io::Error::other("host task registry unavailable")),
@@ -152,6 +163,61 @@ mod tests {
         Arc,
     };
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn second_shutdown_cannot_claim_an_unfinished_drain() {
+        let group = TaskGroup::new();
+        let (stopping, started) = tokio::sync::oneshot::channel();
+        let (release, finished) = tokio::sync::oneshot::channel();
+        group
+            .spawn("drain", move |mut stop| async move {
+                stop.stopped().await;
+                stopping.send(()).unwrap();
+                finished.await.unwrap();
+            })
+            .unwrap();
+        let owner = group.clone();
+        let end = Instant::now() + Duration::from_secs(2);
+        let draining = tokio::spawn(async move { owner.shutdown(end).await });
+        started.await.unwrap();
+        assert!(group.shutdown(end).await.is_err());
+        assert!(!draining.is_finished());
+        release.send(()).unwrap();
+        draining.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_host_shutdown_permanently_closes_registration() {
+        let group = TaskGroup::new();
+        group
+            .shutdown(Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(group.spawn("late", |_| async {}).is_err());
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_task_preparation_cannot_lose_a_registration() {
+        let group = TaskGroup::new();
+        let pending = group.clone();
+        let (entered, preparing) = tokio::sync::oneshot::channel();
+        let (start, registered) = std::sync::mpsc::channel();
+        let task = tokio::task::spawn_blocking(move || {
+            pending.spawn("registering", move |mut stop| {
+                entered.send(()).unwrap();
+                registered.recv_timeout(Duration::from_secs(2)).unwrap();
+                async move { stop.stopped().await }
+            })
+        });
+        preparing.await.unwrap();
+        let shutdown = group
+            .shutdown(Instant::now() + Duration::from_secs(2))
+            .await;
+        start.send(()).unwrap();
+        let result = task.await.unwrap();
+        shutdown.unwrap();
+        assert!(result.is_err());
+    }
 
     #[tokio::test]
     async fn host_shutdown_signals_and_joins_every_task() {

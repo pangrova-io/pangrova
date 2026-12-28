@@ -2,6 +2,8 @@ package org.pangrova.coordinator.query;
 
 // behaviour: lineage.query-event-cardinality
 
+import org.pangrova.query.api.journal.QueryAcceptance;
+import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.governance.api.lineage.SourceSnapshot;
 import org.pangrova.query.api.journal.JournalEventContext;
@@ -67,6 +69,33 @@ class QueryManagerLineageTest {
         if (emitter != null) {
             emitter.close();
         }
+    }
+
+    @Test
+    void privateJournalRetainsObservedDataSetsWithoutAnExternalLineageEmitter() {
+        var dispatcher = new QueryAuditDispatcher(null, null, buildOrchestrator(), null);
+        var state = new QueryStateMachine(false, "analyst");
+        var now = Instant.now();
+        state.bindJournalGrant(new ExecutionAnchor("read", "coord", "inc", 7, now, now.plusSeconds(30)));
+        var request = new QueryAcceptanceRequest("analyst", "a".repeat(64), "b".repeat(64));
+        var accepted = QueryAcceptance.pending(request, "read", QueryAcceptance.DEFAULT_RETENTION_MS);
+        var event = new QueryStateEvent(JournalEventContext.create(now.toEpochMilli(), "coord"),
+                "read", "SELECT id FROM lake.sales.orders", null, "QUEUED", null, accepted);
+        state.bindJournalPublisher(event, ignored -> true, ignored -> {
+            throw new AssertionError("Collecting facts must not trigger a publication");
+        }, ignored -> { throw new AssertionError("No exit"); });
+        var dataset = new QueryLineageMetadata.Dataset("warehouse", "lake.sales.orders", List.of(),
+                new SourceSnapshot("iceberg", "71"));
+        state.bindLineageMetadata(new QueryLineageMetadata(List.of(dataset), List.of()));
+        state.toFinisher().run();
+        assertThat(dispatcher.terminalFact("another", state, QueryState.FINISHED)).isNull();
+        assertThat(dispatcher.terminalFact("read", state, QueryState.FAILED)).isNull();
+        var frozen = dispatcher.terminalFact("read", state, QueryState.FINISHED);
+        assertThat(frozen.lineage().inputs()).containsExactly(dataset);
+        assertThat(frozen.phase()).isEqualTo(LineageEventType.COMPLETE);
+        assertThat(state.lineageStart()).isNull();
+        assertThat(dispatcher.terminalFact("read", state, QueryState.FINISHED)).isSameAs(frozen);
+        dispatcher.emitAuditCompleted("read", state);
     }
 
     @Test

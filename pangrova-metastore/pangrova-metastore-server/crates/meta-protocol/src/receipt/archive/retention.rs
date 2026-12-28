@@ -273,20 +273,27 @@ impl ArchiveRoot {
         &self,
         limits: ArchiveLimits,
     ) -> Result<ArchiveAdmissionEvidence, CodecError> {
-        if self.count != 0 || self.index.is_some() {
-            return Err(CodecError::Inconsistent);
-        }
         ArchiveAdmissionEvidence::from_proof(
             &ArchiveAdmissionProof {
-                membership: ArchiveLookupProof {
-                    expected_root: self.commitment(limits)?,
-                    path: Proof::for_empty_tree(DOMAIN),
-                    leaf: None,
-                },
+                membership: self.empty_lookup_proof(limits)?,
                 archived_receipt_bytes: None,
             },
             limits,
         )
+    }
+
+    pub(super) fn empty_lookup_proof(
+        &self,
+        limits: ArchiveLimits,
+    ) -> Result<ArchiveLookupProof, CodecError> {
+        if self.count != 0 || self.index.is_some() {
+            return Err(CodecError::Inconsistent);
+        }
+        Ok(ArchiveLookupProof {
+            expected_root: self.commitment(limits)?,
+            path: Proof::for_empty_tree(DOMAIN),
+            leaf: None,
+        })
     }
 }
 #[derive(Clone, Debug)]

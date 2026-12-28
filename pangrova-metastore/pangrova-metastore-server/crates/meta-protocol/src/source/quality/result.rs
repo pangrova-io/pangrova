@@ -21,6 +21,41 @@ pub use crate::object::transfer::{
 };
 pub use event::*;
 
+#[derive(Clone, Debug)]
+pub struct QualityResultQuery {
+    pub scope: super::QualityScope,
+    pub execution_id: String,
+    pub rule_id: u64,
+}
+
+impl QualityResultQuery {
+    pub fn validate(&self) -> Result<(), CodecError> {
+        self.scope.validate()?;
+        opaque(self.execution_id.as_bytes())?;
+        positive(self.rule_id)
+    }
+}
+
+pub struct QualityResultRead {
+    pub valid_through: InstantValue,
+    pub state: QualityResultState,
+}
+
+pub enum QualityResultState {
+    Absent,
+    Pending(u64),
+    Committed {
+        receipt: Box<crate::source::publication::SourceAuthorityReceipt>,
+        canonical_object_ref: Vec<u8>,
+        acceptance_sha256: [u8; 32],
+        source_sha256: [u8; 32],
+        rule_revision: u64,
+        rule_ids: Vec<u64>,
+    },
+    Unavailable,
+}
+
+pub const MAX_RUN_RULES: usize = super::MAX_RULE_PAGE as usize;
 pub const RESULT_PURPOSE: u8 = 64;
 pub const MAX_QUALITY_RESULT_BYTES: u64 = 1024 * 1024;
 
@@ -31,19 +66,38 @@ pub struct QualityResultRequest {
     pub principal: String,
     pub authorization_revision: u64,
     pub target: QualityTarget,
-    pub rule_id: u64,
+    pub rule_revision: u64,
+    pub rule_ids: Vec<u64>,
 }
 
 impl QualityResultRequest {
+    fn append_selection(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+        positive(self.rule_revision)?;
+        if self.rule_ids.is_empty() || self.rule_ids.len() > MAX_RUN_RULES {
+            return Err(CodecError::Inconsistent);
+        }
+        p.extend(self.rule_revision.to_be_bytes());
+        p.extend((self.rule_ids.len() as u16).to_be_bytes());
+        let mut previous = 0;
+        for &id in &self.rule_ids {
+            if id <= previous || id > self.rule_revision {
+                return Err(CodecError::Inconsistent);
+            }
+            p.extend(id.to_be_bytes());
+            previous = id;
+        }
+        Ok(())
+    }
+
+    /// The complete set of immutable CREATE revisions shares one event and transfer.
     pub fn event_sha256(&self) -> Result<Hash, CodecError> {
         let mut bytes = b"PANGROVA-META-QUALITY-RESULT-EVENT-V17\0".to_vec();
         identifier(&self.target.tenant)?;
         framed(&mut bytes, self.target.tenant.as_bytes())?;
         opaque(self.owner.execution_id.as_bytes())?;
         framed(&mut bytes, self.owner.execution_id.as_bytes())?;
-        positive(self.rule_id)?;
-        bytes.extend(self.rule_id.to_be_bytes());
-        bytes.push(1); // manual RUN only
+        self.append_selection(&mut bytes)?;
+        bytes.push(1);
         Ok(Sha256::digest(bytes).into())
     }
 
@@ -56,9 +110,7 @@ impl QualityResultRequest {
         positive(self.authorization_revision)?;
         p.extend(self.authorization_revision.to_be_bytes());
         self.target.append(p)?;
-        positive(self.rule_id)?;
-        p.extend(self.rule_id.to_be_bytes());
-        Ok(())
+        self.append_selection(p)
     }
 
     fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
@@ -68,7 +120,14 @@ impl QualityResultRequest {
             principal: string(r, 1536)?,
             authorization_revision: r.u64()?,
             target: QualityTarget::read(r)?,
-            rule_id: r.u64()?,
+            rule_revision: r.u64()?,
+            rule_ids: {
+                let count = r.u16()? as usize;
+                if !(1..=MAX_RUN_RULES).contains(&count) {
+                    return Err(CodecError::Inconsistent);
+                }
+                (0..count).map(|_| r.u64()).collect::<Result<_, _>>()?
+            },
         })
     }
 }

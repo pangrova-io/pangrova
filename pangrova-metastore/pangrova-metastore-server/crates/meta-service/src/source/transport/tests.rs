@@ -120,6 +120,16 @@ impl SourceRpc for Probe {
             result: None,
         }))
     }
+
+    async fn read_quality_result(
+        &self,
+        _: Request<wire::ReadQualityResultRequest>,
+    ) -> Result<Response<wire::ReadQualityResultResponse>, Status> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        Ok(Response::new(wire::ReadQualityResultResponse {
+            result: None,
+        }))
+    }
     async fn read_semantic_view(
         &self,
         _: Request<wire::ReadSemanticViewRequest>,
@@ -548,6 +558,19 @@ async fn scheduled_quality_uses_bounded_request_and_quality_response_limits() {
     let entered = Arc::new(AtomicUsize::new(0));
     let (mut client, stop, task) =
         serve_probe(&entered, Default::default(), ORDINARY_BYTES * 2).await;
+    let oversized_result = wire::ReadQualityResultRequest {
+        execution_id: "q".repeat(ORDINARY_BYTES),
+        ..Default::default()
+    };
+    assert_eq!(
+        client
+            .read_quality_result(oversized_result)
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::OutOfRange
+    );
+    assert_eq!(entered.load(Ordering::SeqCst), 0);
     let request = |size| wire::ReadScheduledQualityRulesRequest {
         route: Some(wire::ReadRoute {
             group_id: vec![1; size],

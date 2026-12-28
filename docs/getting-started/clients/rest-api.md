@@ -79,7 +79,13 @@ that principal’s active queries. An available SVG profile requires a live loca
 The JSON profile uses the owning Coordinator's retained terminal audit record.
 It returns HTTP 404 until that record is available or after it leaves local retention.
 Use `?history=true` on either JSON profile endpoint to read durable audit history.
-The history lookup still requires the submitting principal.
+The history lookup requires the submitting principal. In a Meta deployment
+without a metadata database, it also requires current membership in the same
+tenant and a retained terminal receipt. The default window is ten minutes
+after completion. A missing or expired record returns HTTP 404. If the complete
+audit evidence exceeded the terminal object's size limit or cannot be verified,
+the lookup fails. A different Coordinator can return retained totals while
+the attempt list and execution graph remain local to the original Coordinator.
 
 The Java SDK exposes the existing JSON profile through an explicitly selected
 diagnostic source:

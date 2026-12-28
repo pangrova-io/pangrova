@@ -621,16 +621,9 @@ pub fn verify_hot_archive_disjoint<R: Read + Seek, P: AuthorizedSnapshotArchiveR
                 )
                 .map_err(err)?;
         }
-        let commitment = root.commitment(limits).map_err(err)?;
-        if transfer
-            .active
-            .receipt()
-            .is_some_and(|a| a.root_commitment != commitment)
-        {
-            return Err(invalid(
-                "snapshot current archive transfer differs from root",
-            ));
-        }
+        let commitment = root
+            .require_original_transfer(transfer, limits)
+            .map_err(err)?;
         if let Some(progress) = &scope.progress {
             if &progress.identity.route != route
                 || Some(progress.identity.policy) != scope.policy_hash
@@ -708,36 +701,43 @@ pub fn verify_hot_archive_disjoint<R: Read + Seek, P: AuthorizedSnapshotArchiveR
                 )
                 .map_err(err)?;
             let operation = receipt.operation_id().map_err(err)?;
-            provider
-                .require_current_scope(
-                    scope
-                        .route
-                        .as_ref()
-                        .ok_or_else(|| invalid("hot receipt route absent"))?,
+            // The selected canonical empty tree has no provider objects.
+            // Preserve both scope authorization cuts and the exact per-key
+            // Merkle check without opening an external witness for each row.
+            let proof = if root.count == 0 {
+                root.empty_lookup_proof(limits).map_err(err)?
+            } else {
+                provider
+                    .require_current_scope(
+                        scope
+                            .route
+                            .as_ref()
+                            .ok_or_else(|| invalid("hot receipt route absent"))?,
+                        root,
+                        manifest_sha256,
+                        last.ok_or_else(|| invalid("scope has no applied boundary"))?,
+                    )
+                    .map_err(err)?;
+                let mut reader = ChargedReader {
+                    inner: provider,
+                    budget,
+                    usage: &mut usage,
+                };
+                let path = read_original_path(
                     root,
-                    manifest_sha256,
-                    last.ok_or_else(|| invalid("scope has no applied boundary"))?,
+                    transfer,
+                    &rec.scope_id,
+                    operation,
+                    &mut reader,
+                    limits,
+                    PathReadLimits {
+                        max_page_reads: crate::index::DEPTH + 1,
+                        max_total_bytes: (crate::index::DEPTH as u64 + 1) * MAX_PAGE_BYTES as u64,
+                    },
                 )
                 .map_err(err)?;
-            let mut reader = ChargedReader {
-                inner: provider,
-                budget,
-                usage: &mut usage,
+                path.proof().map_err(err)?
             };
-            let path = read_original_path(
-                root,
-                transfer,
-                &rec.scope_id,
-                operation,
-                &mut reader,
-                limits,
-                PathReadLimits {
-                    max_page_reads: crate::index::DEPTH + 1,
-                    max_total_bytes: (crate::index::DEPTH as u64 + 1) * MAX_PAGE_BYTES as u64,
-                },
-            )
-            .map_err(err)?;
-            let proof = path.proof().map_err(err)?;
             if lookup(
                 root,
                 &rec.scope_id,
@@ -1195,6 +1195,28 @@ mod tests {
             reader,
         )
     }
+    #[test]
+    fn empty_archive_proves_every_operation_between_scope_checks_without_provider_reads() {
+        let (m, c, mut p) = fixture(&[b"live-a", b"live-b", b"live-c"], false, false);
+        let proof = verify(&m, &c, &mut p, proof_budget()).unwrap();
+        assert_eq!(proof.usage().hot_records, 3);
+        assert_eq!(proof.usage().page_reads, 0);
+        assert_eq!(p.reads, 0);
+        assert_eq!(p.checks, 2);
+        p.deny_after = Some(2);
+        assert!(proof
+            .consume_for_selector(&m, snapshot_limits(), &mut p)
+            .is_err());
+        assert_eq!(p.checks, 3);
+        for allowed in [0, 1] {
+            let (m, c, mut p) = fixture(&[b"live-a", b"live-b"], false, false);
+            p.deny_after = Some(allowed);
+            assert!(verify(&m, &c, &mut p, proof_budget()).is_err());
+            assert_eq!(p.checks, allowed + 1);
+            assert_eq!(p.reads, 0);
+        }
+    }
+
     #[test]
     fn exact_hot_roster_disjoint_and_manifest_binding() {
         let (m, c, mut p) = fixture(&[b"live-a", b"live-b"], true, false);

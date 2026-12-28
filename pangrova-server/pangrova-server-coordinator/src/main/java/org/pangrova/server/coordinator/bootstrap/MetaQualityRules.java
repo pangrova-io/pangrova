@@ -7,7 +7,7 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
 import org.pangrova.governance.api.enums.Severity;
 import org.pangrova.governance.api.quality.DataQualityRule;
-import org.pangrova.governance.api.quality.QualityCheckResult;
+import org.pangrova.governance.api.quality.QualityMeasurementPayload;
 import org.pangrova.governance.runtime.quality.ManualQualityMeasurement;
 import org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner;
 import org.pangrova.server.coordinator.governance.CoordinatorQualityStatements;
@@ -127,33 +127,33 @@ final class MetaQualityRules {
         var runner = Optional.ofNullable(reads.get()).orElseThrow(() -> rejected(Reason.UNAVAILABLE));
         var initial = select(statement, context, false);
         initial.access().runtime().qualityResultProvider().orElseThrow(() -> rejected(Reason.UNAVAILABLE));
-        var results = new ArrayList<QualityCheckResult>();
-        var rules = initial.list();
-        if (rules.size() > 1) {
-            throw new IllegalArgumentException("Manual measurement requires a single quality rule");
+        var page = initial.page(Optional.empty());
+        if (page.next().isPresent()) {
+            throw new IllegalArgumentException("Manual quality checks support at most "
+                    + QualityMeasurementPayload.MAX_RULES + " rules");
         }
-        for (var rule : rules) {
-            var selected = current(statement, context, binding, initial, rule);
-            long revision = selected.ruleRevision();
-            var read = runner.forRule(binding.owner().anchor(), context.session(), rule, revision, request -> {
-                var live = current(statement, context, binding, initial, rule);
-                if (live.ruleRevision() != revision || request.ruleId() != rule.ruleId()
-                        || !rule.tableId().equals(request.tableId())) throw rejected(Reason.PERMISSION_DENIED);
-            });
-            var payload = ManualQualityMeasurement.execute(context.queryId(), rule.executionIdentity(), rule, read);
-            var fresh = current(statement, context, binding, initial, rule);
-            if (fresh.ruleRevision() != revision) throw rejected(Reason.PERMISSION_DENIED);
-            var authority = fresh.selection();
-            try {
-                new MetaQualityResults(objects, authority.access(), authority.scope(), authority.deadline())
-                        .publish(context, binding, rule, payload);
-            } catch (IOException failure) {
-                throw new PangrovaException(PangrovaErrorCode.METADATA_METASTORE_ERROR,
-                        "Quality result was not confirmed", failure);
-            }
-            results.add(payload.result());
+        var rules = page.rows().stream().map(initial::row)
+                .sorted(java.util.Comparator.comparingLong(DataQualityRule::ruleId)).toList();
+        if (rules.isEmpty()) return CoordinatorQualityStatements.runResult(List.of());
+        var subject = rules.get(0).executionIdentity();
+        long revision = page.ruleRevision();
+        var payload = ManualQualityMeasurement.execute(context.queryId(), subject, revision, rules, rule ->
+                runner.forRule(binding.owner().anchor(), context.session(), rule, revision, request -> {
+                    var live = current(statement, context, binding, initial, rule);
+                    if (live.ruleRevision() != revision || request.ruleId() != rule.ruleId()
+                            || !rule.tableId().equals(request.tableId())) throw rejected(Reason.PERMISSION_DENIED);
+                }));
+        var fresh = current(statement, context, binding, initial, rules.get(0));
+        if (fresh.ruleRevision() != revision) throw rejected(Reason.PERMISSION_DENIED);
+        var authority = fresh.selection();
+        try {
+            var store = new MetaQualityResults(objects, authority.access(), authority.scope(),
+                    authority.revision(), authority.deadline());
+            return CoordinatorQualityStatements.runResult(store.publish(context, binding, rules, payload).results());
+        } catch (IOException failure) {
+            throw new PangrovaException(PangrovaErrorCode.METADATA_METASTORE_ERROR,
+                    "Quality result was not confirmed", failure);
         }
-        return CoordinatorQualityStatements.runResult(results);
     }
 
     private record Current(Selection selection, long ruleRevision) {}
@@ -198,15 +198,21 @@ final class MetaQualityRules {
             return page;
         }
 
+        QualityRuleAuthorityClient.Page page(Optional<QualityRuleAuthorityClient.Cursor> cursor) {
+            access.requireLive();
+            var result = client.read(scope, revision, cursor, PAGE_SIZE, deadline, access.workflow());
+            if (result instanceof Unavailable error) throw rejected(error.reason());
+            var page = (QualityRuleAuthorityClient.Page) result;
+            access.workflow().limit(page.expiresAt());
+            access.requireLive();
+            return page;
+        }
+
         List<DataQualityRule> list() {
             var rows = new ArrayList<DataQualityRule>();
             var cursor = Optional.<QualityRuleAuthorityClient.Cursor>empty();
             do {
-                access.requireLive();
-                var result = client.read(scope, revision, cursor, PAGE_SIZE, deadline, access.workflow());
-                if (result instanceof Unavailable error) throw rejected(error.reason());
-                var page = (QualityRuleAuthorityClient.Page) result;
-                access.workflow().limit(page.expiresAt());
+                var page = page(cursor);
                 for (var item : page.rows()) rows.add(row(item));
                 cursor = page.next();
             } while (cursor.isPresent());

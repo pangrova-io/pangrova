@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.query.profiling.OperatorStatsSource;
 import org.pangrova.common.client.query.SubmitQueryRequest;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.server.coordinator.http.request.QueryRequestFingerprint;
@@ -48,8 +49,8 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
             Objects.requireNonNull(currentGrant, "currentGrant");
         }
 
-        MetaQueryJournalLifecycle open(QueryJournalLifecyclePort local) {
-            return new MetaQueryJournalLifecycle(local, this);
+        MetaQueryJournalLifecycle open(QueryJournalLifecyclePort local, OperatorStatsSource stats) {
+            return new MetaQueryJournalLifecycle(local, this, stats);
         }
     }
 
@@ -61,7 +62,10 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
     private final BiPredicate<ExecutionAnchor, Instant> reserveStatement;
     private final Consumer<ExecutionAnchor> recordExit;
 
-    private MetaQueryJournalLifecycle(QueryJournalLifecyclePort local, Authority authority) {
+    private final OperatorStatsSource stats;
+
+    private MetaQueryJournalLifecycle(QueryJournalLifecyclePort local, Authority authority, OperatorStatsSource stats) {
+        this.stats = stats;
         this.currentGrant = authority.currentGrant();
         this.local = Objects.requireNonNull(local, "local");
         this.authentication = authority.authentication();
@@ -226,7 +230,7 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
         var admission = new QueryStateEvent(event, anchor.executionId(), state.getSql(), null,
                 QueryState.QUEUED.name(), state.lineageStart(), receipt);
         state.bindJournalPublisher(admission, grant -> reserveStatement.test(grant, binding.admissionExpiry()),
-                new JournalTerminal(binding, request), recordExit);
+                new JournalTerminal(binding, request, state), recordExit);
     }
 
     /** Per-query publication state lives exactly as long as its state machine.
@@ -237,8 +241,10 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
         private final ReservationAttempt attempt = new ReservationAttempt();
         private volatile boolean committed;
 
-        private JournalTerminal(InitialQueryEvent binding,
-                QueryAcceptanceRequest request) {
+        private final QueryStateMachine owner;
+
+        private JournalTerminal(InitialQueryEvent binding, QueryAcceptanceRequest request, QueryStateMachine owner) {
+            this.owner = owner;
             this.binding = binding;
             this.request = request;
         }
@@ -259,12 +265,14 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
             var state = TerminalState.valueOf(event.state());
             var id = event.context().eventId();
             long timestamp = event.context().timestampMs();
+            var audit = MetaQueryAudit.capture(owner.freezeTerminalAudit(event.queryId(), stats),
+                    binding.subject(), owner.lineageStart(), event);
             if (attempt.dispatched()) {
-                accepted.confirmTerminal(binding, request, state, id, timestamp, event.terminalOutcome());
+                accepted.confirmTerminal(binding, request, state, id, timestamp, event.terminalOutcome(), audit);
             } else {
                 var grant = currentGrant.apply(event.queryId()).orElseThrow(
                         () -> new IllegalStateException("Journal terminal requires the live original grant"));
-                accepted.terminal(binding, grant, state, id, timestamp, event.terminalOutcome(), attempt);
+                accepted.terminal(binding, grant, state, id, timestamp, event.terminalOutcome(), audit, attempt);
             }
             committed = true;
         }

@@ -548,6 +548,20 @@ impl RunningGroup {
         .await
     }
 
+    pub async fn read_quality_result(
+        &self,
+        route: MetaScopeRoute,
+        query: meta_protocol::source::quality::QualityResultQuery,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<
+        authority::CoordinatorMetadataRead<meta_protocol::source::quality::QualityResultRead>,
+        ReadFailure,
+    > {
+        authority::read_quality_result(&self.raft, route, query, certificate, deadline, clock).await
+    }
+
     pub async fn read_semantic_view(
         &self,
         route: MetaScopeRoute,

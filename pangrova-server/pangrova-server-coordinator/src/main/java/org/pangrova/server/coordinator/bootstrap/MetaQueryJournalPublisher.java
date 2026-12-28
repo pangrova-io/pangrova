@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.query.api.audit.QueryAuditRecord;
+import org.pangrova.query.lifecycle.TenantAdmissionPort.QueryAccess;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import org.pangrova.common.client.query.QueryOwnerEndpoint;
@@ -358,15 +360,47 @@ final class MetaQueryJournalPublisher {
         throw new QueryRejectedException("Meta query history is unavailable");
     }
 
+    /** A current tenant grant and exact provider redemption precede every retained profile object read. */
+    Optional<QueryAuditRecord> profileHistory(String queryId, QueryAccess access) {
+        access.requireCurrent();
+        var scope = access.tenant().orElseThrow(() -> new SecurityException("Missing tenant-bound profile identity"));
+        return readHistory(queryId, access.principal(), scope.tenantId(), (accepted, actor, selected) -> {
+            var record = accepted.record();
+            if (record.terminal().isEmpty()) return Optional.empty();
+            access.requireCurrent();
+            var workflow = selected.workflow();
+            var frames = redeem(accepted, actor, selected);
+            var content = transfer.readFrame(frames, true, workflow, () -> {
+                access.requireCurrent();
+                selected.requireCurrent().run();
+                authorities.providerJournal().requireProviderActor(actor, workflow);
+            });
+            var terminal = MetaQueryReceiptFrame.readTerminal(content, QueryJournalIntentCodec.terminalBytes(record));
+            var audit = terminal.audit().orElseThrow(
+                    () -> new QueryRejectedException("Query evidence exceeded the retained frame budget"));
+            access.requireCurrent();
+            frames.requireLive(workflow);
+            return Optional.of(audit.record(record.owner().queryId(), record.subject(),
+                    recordedState(record) == QueryState.FINISHED));
+        });
+    }
+
+    private QueryJournalAuthorityClient.VerifiedAcceptedFrame redeem(VerifiedAcceptance accepted,
+            VerifiedCurrentActor actor, MetaTenantMembership.Selection selected) throws IOException {
+        var result = authorities.providerJournal().redeemAcceptedFrame(
+                accepted, actor, selected.active().expiresAt(), selected.workflow());
+        if (!(result instanceof QueryJournalAuthorityClient.VerifiedAcceptedFrame frames)) {
+            throw new QueryRejectedException("Meta query receipt is unavailable");
+        }
+        return frames;
+    }
+
     Optional<ReceiptRecovery> recoverReceipt(String queryId, String principal, String claim, String ticket) {
         if (ticket == null || ticket.isBlank()) return Optional.empty();
         return readHistory(queryId, principal, claim, (accepted, actor, selected) -> {
             var workflow = selected.workflow();
             var provider = authorities.providerJournal();
-            var result = provider.redeemAcceptedFrame(accepted, actor, selected.active().expiresAt(), workflow);
-            if (!(result instanceof QueryJournalAuthorityClient.VerifiedAcceptedFrame frames)) {
-                throw new QueryRejectedException("Meta query receipt is unavailable");
-            }
+            var frames = redeem(accepted, actor, selected);
             Runnable current = () -> {
                 selected.requireCurrent().run();
                 provider.requireProviderActor(actor, workflow);
@@ -599,7 +633,7 @@ final class MetaQueryJournalPublisher {
 
     /** A renewed lease can bound new work. It cannot replace the accepted execution or its original process. */
     void terminal(InitialQueryEvent binding, ExecutionAnchor current, TerminalState state, UUID eventId,
-            long timestampMillis, QueryTerminalOutcome outcome, ReservationAttempt attempt) {
+            long timestampMillis, QueryTerminalOutcome outcome, MetaQueryAudit audit, ReservationAttempt attempt) {
         var original = binding.owner();
         var deadline = boundedDeadline(MetaCallDeadline.absoluteAfter(callTimeout), current.expiresAt());
         var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
@@ -614,7 +648,7 @@ final class MetaQueryJournalPublisher {
         }
         var fields = new TerminalFields(original, state, eventId, timestampMillis, binding.acceptanceSha256());
         try {
-            var content = MetaQueryReceiptFrame.forPublication(fields, outcome, binding.maximumEventBytes());
+            var content = MetaQueryReceiptFrame.forPublication(fields, outcome, audit, binding.maximumEventBytes());
             transfer.publishTerminal(fields, content, deadline, workflow, attempt);
         } catch (MetaQueryJournalTransfer.StepUnavailable failure) {
             throw unavailable(failure.getMessage(), failure.reason(), false);
@@ -631,7 +665,8 @@ final class MetaQueryJournalPublisher {
 
     /** After an uncertain result only the retained original pair can confirm publication. */
     void confirmTerminal(InitialQueryEvent binding, QueryAcceptanceRequest request,
-            TerminalState state, UUID eventId, long timestampMillis, QueryTerminalOutcome outcome) {
+            TerminalState state, UUID eventId, long timestampMillis, QueryTerminalOutcome outcome,
+            MetaQueryAudit audit) {
         try {
             var deadline = MetaCallDeadline.absoluteAfter(callTimeout);
             var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
@@ -664,7 +699,7 @@ final class MetaQueryJournalPublisher {
             transfer.requireReference(fields, MetaQueryReceiptFrame.initial(fields, ticket(request)),
                     initial.reference());
             var last = new TerminalFields(binding.owner(), state, eventId, timestampMillis, binding.acceptanceSha256());
-            var content = MetaQueryReceiptFrame.forPublication(last, outcome, binding.maximumEventBytes());
+            var content = MetaQueryReceiptFrame.forPublication(last, outcome, audit, binding.maximumEventBytes());
             transfer.requireReference(last, content, terminal.reference());
             accepted.requireLive(workflow);
         } catch (IOException | IllegalArgumentException | StatusRuntimeException failure) {

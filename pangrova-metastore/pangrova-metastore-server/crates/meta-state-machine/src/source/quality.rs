@@ -197,15 +197,7 @@ pub(super) fn authorize_result(
     let Some(table) = binding(selected, &request.target, &request.principal, false)? else {
         return Ok(None);
     };
-    let Some(rule) = selected.quality_rule(request.rule_id)? else {
-        return Ok(None);
-    };
-    Ok((rule.owner.matches(&request.target)
-        && rule.principal == request.principal
-        && rule.owner.root_sha256 == table.root_sha256
-        && rule.owner.catalog_revision <= table.catalog_revision
-        && rule.created_at <= now
-        && selected.quality_revision(&request.target)? >= request.rule_id
-        && !selected.exhausted)
+    Ok(selected
+        .matches_quality_batch(request, &table, now)?
         .then_some(auth))
 }

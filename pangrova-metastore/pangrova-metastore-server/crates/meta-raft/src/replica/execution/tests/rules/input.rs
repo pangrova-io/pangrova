@@ -222,8 +222,8 @@ impl Discovery<'_> {
             acceptance_sha256: run.acceptance_sha256,
             child_execution_id: anchor.execution_id,
             child_token: anchor.fencing_token,
-            rule_id: run.rule_id,
-            rule_revision: run.rule_id,
+            rule_id: run.rule_ids[0],
+            rule_revision: run.rule_revision,
         };
         let found = self.observe(f, &request).unwrap();
         assert_eq!(Some(found.snapshot.clone()), request.snapshot);

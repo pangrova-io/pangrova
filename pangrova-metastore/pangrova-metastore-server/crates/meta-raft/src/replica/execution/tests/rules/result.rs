@@ -7,7 +7,43 @@ use meta_protocol::{
     source::policy::source_scope_policy_key,
 };
 
+fn observe(
+    input: &input::Discovery<'_>,
+    f: &QualifiedExecutionFixture,
+    query: &QualityResultQuery,
+) -> Option<QualityResultState> {
+    let db = input.db;
+    let transport = transport_for_fixture(
+        db,
+        f,
+        RootActorRole::Coordinator,
+        input.route,
+        f.certificate,
+    );
+    let applied =
+        PersistedLogId::decode(&value(db, Family::HardState, state::LAST_APPLIED_KEY)).unwrap();
+    let membership = PersistedStoredMembership::decode(
+        &value(db, Family::HardState, state::APPLIED_MEMBERSHIP_KEY),
+        input.member,
+    )
+    .unwrap();
+    meta_state_machine::source::read_quality_result(
+        &db.read_view().unwrap(),
+        generation(db),
+        applied,
+        input.route,
+        query,
+        &transport,
+        time(&f.root, 5),
+        membership,
+        input.limits,
+    )
+    .unwrap()
+    .map(|v| v.state)
+}
+
 pub(super) struct Committed {
+    query: QualityResultQuery,
     cmd: SourceAuthorityCommand,
     event: [u8; 32],
     revision: u64,
@@ -17,10 +53,12 @@ pub(super) struct Committed {
 impl Committed {
     pub(super) async fn after_drop(
         &self,
-        db: &GroupDb,
+        input: &input::Discovery<'_>,
         sm: &RaftReplica,
         f: &mut QualifiedExecutionFixture,
     ) {
+        let db = input.db;
+        assert!(observe(input, f, &self.query).is_none());
         denied(submit(sm, f, &self.cmd).await);
         self.check(db);
     }
@@ -53,10 +91,10 @@ pub(super) async fn exercise(
     f: &mut QualifiedExecutionFixture,
     session: &Foreground<'_>,
     scope: &QualityScope,
-    rule_id: u64,
+    ids: &[u64],
     provider_enrollment_revision: u64,
     input: &input::Discovery<'_>,
-    selection: meta_protocol::managed::iceberg::IcebergInputRequest,
+    selection: Option<meta_protocol::managed::iceberg::IcebergInputRequest>,
 ) -> Committed {
     let db = session.db;
     let route = session.route;
@@ -66,15 +104,22 @@ pub(super) async fn exercise(
         &source_scope_policy_key(generation(db)).unwrap(),
     ))
     .unwrap();
+    let rule_id = ids[0];
+    let (serial, execution) = if ids.len() == 1 {
+        (87, "quality-run")
+    } else {
+        (90, "quality-batch")
+    };
     let (owner, admission, acceptance_sha256) =
-        session.begin(sm, f, 87, "quality-run".into()).await;
+        session.begin(sm, f, serial, execution.into()).await;
     let request = QualityResultRequest {
         owner,
         acceptance_sha256,
         principal: scope.principal.clone(),
         authorization_revision: scope.authorization_revision,
         target: scope.target.clone(),
-        rule_id,
+        rule_revision: *ids.last().unwrap(),
+        rule_ids: ids.to_vec(),
     };
     let event = request.event_sha256().unwrap();
     let body = br#"{"rows":3,"failed":1,"passed":false}"#;
@@ -124,8 +169,22 @@ pub(super) async fn exercise(
     .await;
     denied(submit(sm, f, &reserve).await);
     work(db, sm, f, &request.owner).await;
-    Box::pin(input.borrow(sm, f, &request, selection)).await;
+    if let Some(selection) = selection {
+        Box::pin(input.borrow(sm, f, &request, selection)).await;
+    }
+    let query = QualityResultQuery {
+        scope: scope.clone(),
+        execution_id: request.owner.execution_id.clone(),
+        rule_id,
+    };
+    assert!(matches!(
+        observe(input, f, &query),
+        Some(QualityResultState::Absent)
+    ));
     let reserved = receipt(submit(sm, f, &reserve).await);
+    assert!(
+        matches!(observe(input,f,&query),Some(QualityResultState::Pending(r)) if r==reserved.applied_revision)
+    );
     assert_eq!(receipt(submit(sm, f, &reserve).await), reserved);
     let mut forged = original.clone();
     forged.draft.source_sha256[0] ^= 1;
@@ -187,7 +246,10 @@ pub(super) async fn exercise(
     let commit = build(f, intent(QualityResultAction::Commit(proof.clone())));
     denied(submit(sm, f, &commit).await);
     let verify = build(f, intent(QualityResultAction::Verify(proof.clone())));
-    receipt(submit(sm, f, &verify).await);
+    let verified = receipt(submit(sm, f, &verify).await);
+    assert!(
+        matches!(observe(input,f,&query),Some(QualityResultState::Pending(r)) if r==verified.applied_revision)
+    );
     let committed = receipt(submit(sm, f, &commit).await);
     assert!(
         matches!(&committed.outcome,SourceOutcome::QualityResult(o) if o.action==5 && o.committed_at==Some(time(&f.root,5)) && o.content_sha256==content_sha256)
@@ -195,7 +257,50 @@ pub(super) async fn exercise(
     snapshot(sm, f).await;
     assert_eq!(receipt(submit(sm, f, &commit).await), committed);
     assert_eq!(receipt(submit(sm, f, &start).await), started);
+    let Some(QualityResultState::Committed {
+        receipt,
+        canonical_object_ref,
+        source_sha256,
+        acceptance_sha256: original_sha,
+        rule_revision,
+        rule_ids,
+    }) = observe(input, f, &query)
+    else {
+        panic!("committed result lost after restart")
+    };
+    assert_eq!(*receipt, committed);
+    assert_eq!(rule_revision, request.rule_revision);
+    assert_eq!(rule_ids, ids);
+    for &id in ids {
+        let mut member = query.clone();
+        member.rule_id = id;
+        let Some(QualityResultState::Committed {
+            receipt,
+            canonical_object_ref: original,
+            ..
+        }) = observe(input, f, &member)
+        else {
+            panic!("missing batch member")
+        };
+        assert_eq!(*receipt, committed);
+        assert_eq!(original, canonical_object_ref);
+    }
+    assert_eq!(source_sha256, original.draft.source_sha256);
+    assert_eq!(original_sha, acceptance_sha256);
+    assert!(canonical_object_ref.ends_with(&content_sha256));
+    for axis in 0..5 {
+        let mut changed = query.clone();
+        match axis {
+            0 => changed.scope.principal.push('x'),
+            1 => changed.scope.target.tenant.push('x'),
+            2 => changed.scope.target.table_uuid[0] ^= 1,
+            3 => changed.scope.authorization_revision += 1,
+            _ => changed.scope.catalog_revision += 1,
+        }
+        assert!(observe(input, f, &changed).is_none());
+    }
     let state = Committed {
+        query,
         cmd: commit,
         event,
         revision: committed.applied_revision,
@@ -203,4 +308,98 @@ pub(super) async fn exercise(
     };
     state.check(db);
     state
+}
+
+/// A later manual RUN publishes both rows once. Retirement of a sibling
+/// prevents reading its bytes through the surviving rule.
+pub(super) async fn batch(
+    sm: &mut RaftReplica,
+    f: &mut QualifiedExecutionFixture,
+    session: &Foreground<'_>,
+    scope: &QualityScope,
+    first: u64,
+    provider: u64,
+    input: &input::Discovery<'_>,
+) -> Committed {
+    let second = Box::pin(sibling(
+        sm,
+        f,
+        session,
+        scope,
+        89,
+        QualityMutation::Create(QualityDefinition {
+            name: "above".into(),
+            expression: "id > 1".into(),
+            severity: QualitySeverity::Error,
+            message: None,
+            schedule: None,
+        }),
+    ))
+    .await;
+    let result = Box::pin(exercise(
+        sm,
+        f,
+        session,
+        scope,
+        &[first, second],
+        provider,
+        input,
+        None,
+    ))
+    .await;
+    Box::pin(sibling(
+        sm,
+        f,
+        session,
+        scope,
+        91,
+        QualityMutation::Drop {
+            name: "above".into(),
+            rule_id: second,
+        },
+    ))
+    .await;
+    snapshot(sm, f).await;
+    result.after_drop(input, sm, f).await;
+    result
+}
+
+async fn sibling(
+    sm: &mut RaftReplica,
+    f: &mut QualifiedExecutionFixture,
+    session: &Foreground<'_>,
+    scope: &QualityScope,
+    serial: u8,
+    mutation: QualityMutation,
+) -> u64 {
+    let (owner, admission, acceptance_sha256) =
+        session.begin(sm, f, serial, format!("rule-{serial}")).await;
+    let intent = QualityIntent {
+        owner,
+        acceptance_sha256,
+        principal: scope.principal.clone(),
+        authorization_revision: scope.authorization_revision,
+        target: scope.target.clone(),
+        mutation,
+    };
+    attest(
+        session.db,
+        sm,
+        f,
+        session.route,
+        &admission,
+        session.issuer,
+        intent.statement_sha256().unwrap(),
+    )
+    .await;
+    work(session.db, sm, f, &intent.owner).await;
+    let op = intent.operation_id().unwrap();
+    let cmd = command(
+        session.db,
+        f,
+        session.route,
+        SourceIntent::Quality(Box::new(intent)),
+        op,
+    );
+    receipt(submit(sm, f, &cmd).await).applied_revision
 }

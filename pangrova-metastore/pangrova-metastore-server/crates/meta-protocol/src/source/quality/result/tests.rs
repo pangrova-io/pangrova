@@ -23,7 +23,8 @@ fn original() -> QualityResultIntent {
         acceptance_sha256: [2; 32],
         principal: "alice".into(),
         authorization_revision: 5,
-        rule_id: 7,
+        rule_revision: 7,
+        rule_ids: vec![4, 7],
         target: QualityTarget {
             tenant: "tenant".into(),
             catalog: "lake".into(),
@@ -89,7 +90,7 @@ fn changed_original_cannot_claim_another_event_for_the_same_execution() {
     assert_ne!(i.statement_sha256(), altered.statement_sha256());
     assert_ne!(digest(&i), digest(&altered));
     let mut changed = i.clone();
-    changed.request.rule_id += 1;
+    changed.request.rule_ids[0] += 1;
     assert_ne!(i.operation_id(), changed.operation_id());
     let mut changed = i.clone();
     changed.request.target.tenant = "another".into();
@@ -192,26 +193,51 @@ fn manual_run_has_one_event_and_distinct_phase_operations() {
     let mut i = original();
     assert_eq!(
         hex(&i.request.event_sha256().unwrap()),
-        "4b0ad8fe8907ec2ec28882fb6f6be664bc893068c07c42913ab31aef034a7964"
+        "9a6aabafbd014ca0b747a268d13f337207cb07c6b7850550a6f30aef880c4fa1"
     );
     for (action, op, expected) in [
         (
             QualityResultAction::Reserve,
-            "3ddf08c4e015eea2f5a2cebf1ce23c5d1c31529288477c7fbc95c52dd01f32db",
-            "f5a3034a6cebe6327a76da7b62a72ef65d45076c8d7545c3e1dbf9e1bb4b14f2",
+            "dd6ec30fa0fa8dc928ddcf3ae48746655cae45f25a6be9214d4d8847929fcc87",
+            "b2780525881e2b74635d820d975f5670d27802ca89442e3cc35d156a27c72fc9",
         ),
         (
             QualityResultAction::Start,
-            "e19bfe5478019e2dd35779f042760f0c073acd25faea3b6b63771218bc25f58e",
-            "283453676ed05b7af7d60b68f44d89a481e477d3fafc32d2890584b472d4dc7b",
+            "93e2f3ae5852bdc34ad6f3f02fb98145306665980ad316e87bee4121707a74a8",
+            "32702eaa9267cae8b748916a4cb8f4276058f90758094dac7c0b78c7bedf9f80",
         ),
     ] {
         i.action = action;
         assert_eq!(hex(&i.operation_id().unwrap().try_into().unwrap()), op);
         assert_eq!(
             hex(&i.statement_sha256().unwrap()),
-            "32a857a03b5b4fa5c021952513661846393768c5f9de70f910f1b8cce61202f5"
+            "a9616842cd97cfedcdac0d601503a9156e71d1dac9dff1bd107af6e836c5bedf"
         );
         assert_eq!(hex(&digest(&i)), expected);
     }
+}
+
+#[test]
+fn run_requires_a_complete_bounded_increasing_set_of_prior_rule_ids() {
+    let mut i = original();
+    for ids in [
+        vec![],
+        vec![0],
+        vec![4, 4],
+        vec![7, 4],
+        vec![4, 8],
+        vec![u64::MAX],
+    ] {
+        i.request.rule_ids = ids;
+        assert!(i.request.event_sha256().is_err());
+        assert!(i.statement_sha256().is_err());
+    }
+    i.request.rule_revision = 65;
+    i.request.rule_ids = (1..=64).collect();
+    let full = i.request.event_sha256().unwrap();
+    i.request.rule_revision = 64;
+    assert_ne!(i.request.event_sha256().unwrap(), full);
+    i.request.rule_revision = 65;
+    i.request.rule_ids.push(65);
+    assert!(i.request.event_sha256().is_err());
 }

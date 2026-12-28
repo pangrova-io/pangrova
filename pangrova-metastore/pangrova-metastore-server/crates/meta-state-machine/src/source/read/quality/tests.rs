@@ -130,6 +130,35 @@ fn caller_page_checks_name_order_cursor_ownership_revision_and_complete_final_pr
         };
         page(&mut selected, &scope, &table, &query, now)
     };
+    let matches = |rule_revision, rule_ids, records| {
+        let pinned = db.read_view().unwrap();
+        let mut selected = cut(&pinned, 10, records);
+        let request = QualityResultRequest {
+            owner: meta_protocol::source::publication::DdlExecutionOwner {
+                execution_id: "run".into(),
+                owner_id: "coordinator".into(),
+                owner_incarnation: "process".into(),
+                fence: 3,
+                coordinator_certificate_sha256: [1; 32],
+                coordinator_enrollment_revision: 1,
+            },
+            acceptance_sha256: [2; 32],
+            target: scope.target.clone(),
+            principal: scope.principal.clone(),
+            authorization_revision: scope.authorization_revision,
+            rule_revision,
+            rule_ids,
+        };
+        selected
+            .matches_quality_batch(&request, &table, now)
+            .unwrap()
+    };
+    assert!(matches(6, vec![3, 4, 6], 64));
+    assert!(!matches(7, vec![3, 4, 6], 64));
+    assert!(!matches(6, vec![3, 4, 6], 7));
+    assert!(!matches(6, vec![3, 4], 64));
+    assert!(!matches(6, vec![3, 4, 5], 64));
+    assert!(!matches(6, vec![4, 3, 6], 64));
     let first = read(None, None, 2, 64).unwrap().unwrap();
     assert_eq!(first.rule_revision, 6);
     assert_eq!(

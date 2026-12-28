@@ -11,7 +11,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.QualityResultAuthorityClient.ReadResult;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Committed;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Create;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Cursor;
@@ -23,6 +27,11 @@ import org.pangrova.metastore.client.QualityRuleAuthorityClient.Severity;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Unavailable;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.CommittedQualityResult;
+import org.pangrova.protocol.meta.v1.QualityResultObservation;
+import org.pangrova.protocol.meta.v1.ReadQualityResultRequest;
+import org.pangrova.protocol.meta.v1.ReadQualityResultResponse;
+import org.pangrova.protocol.meta.v1.SourceQualityResultOutcome;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
 import org.pangrova.protocol.meta.v1.ReadScheduledQualityRulesRequest;
@@ -75,6 +84,71 @@ final class QualityRuleAuthorityClientTlsTest {
     private static final CoordinatorProcessFence HOLDER = CoordinatorProcessFence.newBuilder()
             .setIdentity(CoordinatorProcessIdentity.newBuilder().setCoordinatorId("maint").setIncarnation("one"))
             .setGeneration(3).setToken(7).build();
+
+    @Test
+    void readsOnlyTheExactPublishedMeasurementAndNeverResumesAnIncompleteTransfer() throws Exception {
+        try (var fixture = new Fixture()) {
+            var client = SelectedMetaScope.bind(fixture.client, MetaWireCodec.encodeRoute(ROUTE))
+                    .qualityResultAuthority();
+            var source = fixture.service;
+            var end = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(20));
+            var event = QualityResultAuthorityClient.eventSha256("tenant", "run", 7, List.of(4L, 7L));
+            String content = "ab".repeat(32);
+            String key = "private/governance/quality/" + event + "/" + content + ".bin";
+            var original = new ExactObjectRevision(StorageType.S3, "45".repeat(32), key, "version", 1024);
+            var bytes = SourceCatalogIntentCodec.encode(out ->
+                    ImmutableRootRefCodec.writeObject(out, new ObjectRef(original, content)));
+            var marker = ByteString.copyFromUtf8("a".repeat(32));
+            var receipt = SourceAuthorityMutationReceipt.newBuilder()
+                    .setOperationId(QualityResultIntentCodec.operation(event, 5)).setIntentSha256(marker)
+                    .setOriginalDeadline(MetaWireCodec.encodeInstant(end)).setAppliedRevision(9)
+                    .setQualityResult(SourceQualityResultOutcome.newBuilder().setAction(5)
+                            .setStartSha256(marker).setCommittedAt(MetaWireCodec.encodeInstant(CREATED))
+                            .setEventSha256(ByteString.copyFrom(SourceCatalogIntentCodec.digestBytes(event)))
+                            .setContentSha256(ByteString.copyFrom(SourceCatalogIntentCodec.digestBytes(content))));
+            var committed = CommittedQualityResult.newBuilder().setReceipt(receipt)
+                    .setRuleRevision(7).addAllRuleIds(List.of(4L, 7L))
+                    .setCanonicalObjectRef(ByteString.copyFrom(bytes)).setAcceptanceSha256(marker).setSourceSha256(marker);
+            source.audit = row -> row.setCommitted(committed);
+            var observed = assertInstanceOf(ReadResult.Committed.class,
+                    client.read(SCOPE, 3, "run", 4, end, workflow(end)));
+            assertEquals(original, observed.original());
+            assertEquals(List.of(4L, 7L), observed.ruleIds());
+            assertEquals(7, observed.ruleRevision());
+            assertEquals(receipt.build(), assertInstanceOf(ReadResult.Committed.class,
+                    client.read(SCOPE, 3, "run", 7, end, workflow(end))).receipt());
+            assertEquals(receipt.build(), observed.receipt());
+            source.audit = row -> row.setPendingRevision(8);
+            assertInstanceOf(ReadResult.Pending.class, client.read(SCOPE, 3, "run", 4, end, workflow(end)));
+            source.audit = row -> row.setAbsent(true);
+            assertInstanceOf(ReadResult.Absent.class, client.read(SCOPE, 3, "run", 4, end, workflow(end)));
+            List<Consumer<QualityResultObservation.Builder>> invalid = List.of(
+                    row -> row.setAbsent(false), row -> row.setPendingRevision(4), row -> row.setPendingRevision(13),
+                    row -> row.getSelectionBuilder().setRuleId(7), row -> row.getSelectionBuilder().setPrincipal("bob"),
+                    row -> row.getSelectionBuilder().setExecutionId("other"), row -> row.clearRoute(),
+                    row -> row.setCommitted(committed.clone().clearCanonicalObjectRef()),
+                    row -> row.setCommitted(committed.clone().clearRuleIds()),
+                    row -> row.setCommitted(committed.clone().setRuleIds(0, 3)),
+                    row -> row.setCommitted(committed.clone().setRuleIds(1, 4)),
+                    row -> row.setCommitted(committed.clone().setRuleRevision(8)),
+                    row -> row.setCommitted(committed.clone().clearSourceSha256()),
+                    row -> row.setCommitted(committed.clone().clearAcceptanceSha256()),
+                    row -> row.setCommitted(committed.clone().setReceipt(receipt.clone().setAppliedRevision(13))),
+                    row -> row.setCommitted(committed.clone().setReceipt(receipt.clone().setOperationId(marker))));
+            for (var corrupt : invalid) {
+                source.audit = row -> {
+                    row.setCommitted(committed);
+                    corrupt.accept(row);
+                };
+                var failure = assertThrows(StatusRuntimeException.class,
+                        () -> client.read(SCOPE, 3, "run", 4, end, workflow(end)));
+                assertEquals(Status.Code.DATA_LOSS, failure.getStatus().getCode());
+            }
+            source.unavailable = SourceAuthorityUnavailable.Reason.PERMISSION_DENIED;
+            assertEquals(new ReadResult.Unavailable(source.unavailable),
+                    client.read(SCOPE, 3, "run", 4, end, workflow(end)));
+        }
+    }
 
     @Test
     void scheduledPagesBindTheTermAndNeverPassMissingRowsOffAsDeleted() throws Exception {
@@ -274,6 +348,26 @@ final class QualityRuleAuthorityClientTlsTest {
 
         volatile Consumer<ScheduledQualityRulesObservation.Builder> schedule = page -> {};
         volatile ReadScheduledQualityRulesRequest discovery;
+
+        volatile Consumer<QualityResultObservation.Builder> audit;
+
+        @Override
+        public void readQualityResult(ReadQualityResultRequest request, StreamObserver<ReadQualityResultResponse> out) {
+            var response = ReadQualityResultResponse.newBuilder();
+            if (unavailable != null) {
+                response.setUnavailable(SourceAuthorityUnavailable.newBuilder().setReason(unavailable));
+            } else {
+                var now = Instant.now();
+                var row = QualityResultObservation.newBuilder().setSelection(request).setRoute(request.getRoute())
+                        .setApplied(RaftLogId.newBuilder().setTerm(1).setNodeId(1).setIndex(12))
+                        .setObservedAt(MetaWireCodec.encodeInstant(now.minusMillis(1)))
+                        .setObservationExpiresAt(MetaWireCodec.encodeInstant(now.plusSeconds(3)));
+                audit.accept(row);
+                response.setObservation(row);
+            }
+            out.onNext(response.build());
+            out.onCompleted();
+        }
 
         @Override
         public void readScheduledQualityRules(ReadScheduledQualityRulesRequest request,

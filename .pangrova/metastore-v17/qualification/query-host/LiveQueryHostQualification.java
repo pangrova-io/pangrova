@@ -62,7 +62,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                     Optional.ofNullable(frames).map(VersionedTestBucket::location),
                     Optional.ofNullable(catalog).map(VersionedTestBucket::location), quality);
             var qualityTable = Optional.ofNullable(warehouse).map(LiveQualityTable::new);
-            var schedule = quality ? Optional.of(new LiveCatalogSeed.Schedule(bucket)) : Optional.<LiveCatalogSeed.Schedule>empty();
+            var schedule = quality ? Optional.of(new LiveCatalogSeed.Schedule(bucket, Optional.ofNullable(frames))) : Optional.<LiveCatalogSeed.Schedule>empty();
             Optional<LiveQueryHostScenario.CatalogSeed> seed =
                     Optional.ofNullable(catalog).map(seedBucket -> new LiveCatalogSeed(seedBucket, alter, qualityTable, schedule));
             var worker = new LiveWorkerMembership();
@@ -118,35 +118,43 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
 
     private static void verifyMeasurement(Path directory, VersionedTestBucket frames) throws Exception {
         var versions = frames.versions();
-        assertEquals(7, versions.size());
+        assertEquals(11, versions.size());
         var expected = Files.readString(directory.resolve("quality-measurement")).split("/");
         var result = versions.stream().filter(it -> it.objectKey().contains("/governance/quality/"))
                 .findFirst().orElseThrow();
         byte[] original = frames.readExact(result, Duration.ofSeconds(5));
-        var event = QualityResultAuthorityClient.eventSha256("tenant-a", expected[0], Long.parseLong(expected[1]));
+        var json = CanonicalJsonMapper.readTree(new String(original, java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals("manual-quality-run-v2", json.required("format").asText());
+        assertEquals(expected[0], json.required("executionId").asText());
+        var ids = java.util.List.of(Long.parseLong(expected[1]), Long.parseLong(expected[4]));
+        var event = QualityResultAuthorityClient.eventSha256("tenant-a", expected[0],
+                json.required("ruleRevision").asLong(), ids);
         assertEquals(frames.location().baseKey() + "/governance/quality/" + event + "/"
                 + Sha256Digests.sha256Hex(original) + ".bin", result.objectKey());
-        var json = CanonicalJsonMapper.readTree(new String(original, java.nio.charset.StandardCharsets.UTF_8));
-        assertEquals("manual-quality-run-v1", json.required("format").asText());
-        assertEquals(expected[0], json.required("executionId").asText());
-        assertEquals(expected[1], json.required("rule").required("ruleId").asText());
-        assertEquals(expected[2], json.required("rule").required("tableId").asText());
-        assertEquals(expected[3], json.required("definitionSha256").asText());
-        assertEquals(5L, json.required("totalRows").asLong());
-        assertEquals(2L, json.required("failedRows").asLong());
-        assertEquals(false, json.required("passed").booleanValue());
         assertEquals(1, json.required("sources").size());
-        var windows = new java.util.HashSet<String>();
+        var rows = json.required("measurements");
+        assertEquals(2, rows.size());
+        for (int i = 0; i < 2; i++) {
+            var row = rows.required(i);
+            assertEquals(ids.get(i).longValue(), row.required("rule").required("ruleId").asLong());
+            assertEquals(expected[2], row.required("rule").required("tableId").asText());
+            assertEquals(expected[3 + i * 2], row.required("definitionSha256").asText());
+            assertEquals(5L, row.required("totalRows").asLong());
+            assertEquals(2L + i, row.required("failedRows").asLong());
+            assertEquals(false, row.required("passed").booleanValue());
+        }
+        var windows = new java.util.ArrayList<String>();
         var rosters = versions.stream().filter(it -> it.objectKey().contains("/roster/")).toList();
-        assertEquals(3, rosters.size());
+        assertEquals(5, rosters.size());
         for (var roster : rosters) {
             String prefix = roster.objectKey().split("/roster/")[0] + "/";
             var pair = versions.stream().filter(it -> it.objectKey().startsWith(prefix)).toList();
             windows.add(verifyTaskWindow(directory, frames, pair, null, false));
         }
-        assertEquals(java.util.Set.of("iceberg-read-output/v1", "quality-counts-output/v1",
-                "quality-samples-output/v1"), windows);
-        System.out.println("PASS three distinct drained windows and a single exact committed measurement after replay");
+        org.assertj.core.api.Assertions.assertThat(windows).containsExactlyInAnyOrder(
+                "iceberg-read-output/v1", "quality-counts-output/v1", "quality-samples-output/v1",
+                "quality-counts-output/v1", "quality-samples-output/v1");
+        System.out.println("PASS five drained windows and one two-rule original after replay");
     }
 
     private static String verifyTaskWindow(Path directory, VersionedTestBucket frames,
@@ -243,7 +251,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             var remaining = all.stream().filter(version -> !version.equals(missing)).toList();
             boolean semantic = routes.semantic();
             int expected = process != null || routes.catalog().isPresent() ? 6 : 4;
-            assertEquals(routes.quality() ? (process == null ? 18 : 22) : semantic ? 16 : expected, original.size());
+            assertEquals(routes.quality() ? (process == null ? 18 : 24) : semantic ? 16 : expected, original.size());
             assertEquals(all.size() - 1, remaining.size());
             LiveHistoryProcess.verify(configuration(reader, routes), published, () -> {
                 assertEquals(all, bucket.versions());

@@ -5,7 +5,6 @@ import org.pangrova.query.api.audit.QueryAuditRecord;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.profiling.OperatorStatsSource;
 
-import java.util.List;
 import java.util.Optional;
 
 import org.pangrova.query.audit.QueryAuditEmitter;
@@ -58,25 +57,7 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
      * frozen facts joined with the Native attempt reports this process still retains.
      */
     private QueryAuditRecord freezeAudit(String queryId, QueryStateMachine state) {
-        var frozen = state.freezeTerminalAudit(queryId);
-        List<OperatorStatsSource.Attempt> attempts = operatorStats == null
-                ? List.of() : operatorStats.attemptStats(queryId);
-        if (attempts.isEmpty()) {
-            return frozen;
-        }
-        Long cpuTimeMs = null;
-        Long spilledBytes = null;
-        for (var attempt : attempts) {
-            // Storage and delivery events can arrive before Velox creates any operators.
-            if (attempt.cpuTimeMs() != null) {
-                cpuTimeMs = cpuTimeMs == null ? attempt.cpuTimeMs() : Math.addExact(cpuTimeMs, attempt.cpuTimeMs());
-            }
-            for (var operator : attempt.operators()) {
-                spilledBytes = spilledBytes == null ? operator.spillBytes()
-                        : Math.addExact(spilledBytes, operator.spillBytes());
-            }
-        }
-        return frozen.withNativeTelemetry(attempts.size(), cpuTimeMs, spilledBytes);
+        return state.freezeTerminalAudit(queryId, operatorStats);
     }
 
     @Override
@@ -139,9 +120,14 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
 
     @Override
     public QueryLineageFact terminalFact(String queryId, QueryStateMachine state, QueryState target) {
+        // Private journal evidence is independent of the optional governance delivery backend.
+        boolean observed = !lineageEnabled && state.hasJournalPublisher() && state.hasJournalOwnership()
+                && state.journalGrant() != null && queryId.equals(state.journalGrant().executionId())
+                && state.isTerminal() && target == state.getState()
+                && (!state.lineageMetadata().inputs().isEmpty() || !state.lineageMetadata().outputs().isEmpty());
         // A completed manual child still needs the actual split revisions before the dispatch ledger is
         // released. Without an emitter the frozen fact stays with this owner and never enters a journal.
-        if (!lineageEnabled && (target != QueryState.FINISHED || state.getState() != QueryState.FINISHED
+        if (!lineageEnabled && !observed && (target != QueryState.FINISHED || state.getState() != QueryState.FINISHED
                 || state.manualQualityRead().isEmpty() || !state.hasJournalOwnership()
                 || state.journalGrant() == null || !queryId.equals(state.journalGrant().executionId())
                 || state.lineageMetadata().inputs().size() != 1)) {
@@ -158,11 +144,12 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
             String failureMessage = phase == LineageEventType.FAIL
                     ? state.getError().map(QueryFailure::message).orElse("unknown") : null;
             var lineage = terminalLineage(queryId, state);
-            String namespace = lineageEnabled ? lineageEmitter.namespace() : lineage.inputs().get(0).namespace();
+            String namespace = lineageEnabled ? lineageEmitter.namespace()
+                    : (lineage.inputs().isEmpty() ? lineage.outputs() : lineage.inputs()).get(0).namespace();
             return new QueryLineageFact(namespace, queryId, phase,
                     System.currentTimeMillis(), null, failureMessage, lineage);
         });
-        return lineageEnabled ? terminal : null;
+        return lineageEnabled || observed ? terminal : null;
     }
 
     /** The captured logical lineage joined with the source revisions the dispatched splits pinned. */
@@ -187,7 +174,7 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
         QueryLineageFact fact = terminalFact(queryId, state, state.getState());
         QueryLineageMetadata lineage = terminalLineage(queryId, state);
         // Cleanup already published both facts for unjournaled work. The durable journal publishes owned facts.
-        if (fact != null && state.hasJournalOwnership()) {
+        if (lineageEnabled && fact != null && state.hasJournalOwnership()) {
             if (journalCommitsLineage && !state.hasJournalPublisher()) {
                 lineageEmitter.committedFactAvailable();
             } else {

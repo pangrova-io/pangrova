@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.query.api.audit.QueryAuditRecord;
 import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.client.query.SubmitQueryRequest;
 import org.pangrova.common.client.query.SubmitQueryResponse;
@@ -50,7 +51,8 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 /** Reopen the exact original SQL acceptance using only observations made independently of its storage read. */
 public record LiveQueryJournalReadback(ExecutionAnchor grant, JournalEventContext initial,
         JournalEventContext terminal, QueryOwnerEndpoint originalEndpoint, QueryTerminalOutcome outcome,
-        List<ExactObjectRevision> versions, Optional<SourceIssuerIntentCodec.Session> selection) {
+        List<ExactObjectRevision> versions, Optional<SourceIssuerIntentCodec.Session> selection,
+        QueryAuditRecord audit, Optional<String> countQuery) {
     static final String KEY = "show-catalogs-original";
     static final String ALTER_KEY = "alter-lake";
     static final String ALTER = "ALTER CATALOG lake SET PROPERTIES ('client.note' = 'edition-two')";
@@ -82,7 +84,8 @@ public record LiveQueryJournalReadback(ExecutionAnchor grant, JournalEventContex
         var expected = selection.isPresent() ? ResultDisposition.NONE : ResultDisposition.UNAVAILABLE;
         assertEquals(new QueryTerminalOutcome(expected, null, null), finished.terminalOutcome());
         return new LiveQueryJournalReadback(local.journalGrant(), accepted.context(), finished.context(),
-                receipt.ownerEndpoint(), finished.terminalOutcome(), versions, selection);
+                receipt.ownerEndpoint(), finished.terminalOutcome(), versions, selection,
+                local.terminalAudit().orElseThrow(), Optional.empty());
     }
 
     public record Journal(AcceptedRecord record, long revision, QueryJournalProviderPolicyObservation policy) {}
@@ -152,10 +155,51 @@ public record LiveQueryJournalReadback(ExecutionAnchor grant, JournalEventContex
         requireOriginal(objects, frame, workflow, accepted.eventId(), first.reference(),
                 MetaQueryReceiptFrame.initial(accepted, originalEndpoint.routeTicket()));
         requireOriginal(objects, frame, workflow, finished.eventId(), last.reference(),
-                MetaQueryReceiptFrame.terminal(finished, outcome));
+                MetaQueryReceiptFrame.forPublication(finished, outcome,
+                        new MetaQueryAudit(audit.sql(), audit.stageCount(), audit.nativeAttemptCount(),
+                                audit.nativeCpuTimeMs(), audit.nativeSpilledBytes(), audit.outputRows(),
+                                audit.wallTimeMs(), audit.completedAt(), null),
+                        Math.toIntExact(policy.getMaximumEventBytes())));
         frame.requireLive(workflow);
         assertEquals(versions, objects.versions());
+        if (countQuery.isPresent()) verifyDataset(source, reader, storage, objects, countQuery.orElseThrow());
         return new Journal(record, frame.observation().getPrimaryRevision(), policy);
+    }
+
+    private void verifyDataset(SourceIssuerAuthorityClient source, QueryJournalAuthorityClient reader,
+            QueryJournalAuthorityClient storage, JournalStorage objects, String id) throws IOException {
+        var deadline = MetaCallDeadline.absoluteAfter(CALL);
+        var workflow = MetaCallDeadline.start(deadline, CALL);
+        var issuer = source.currentIssuerActor(deadline, workflow);
+        var provider = storage.currentProviderActor(deadline, workflow);
+        var selected = reader.readQueryHistory(source, SUBJECT, id, issuer, storage, provider, deadline, workflow);
+        var accepted = assertInstanceOf(VerifiedAcceptance.class, selected, selected::toString);
+        assertEquals(Optional.of(true), accepted.executionRetired(workflow));
+        var redeemed = storage.redeemAcceptedFrame(accepted, provider, deadline, workflow);
+        var frame = assertInstanceOf(VerifiedAcceptedFrame.class, redeemed, redeemed::toString);
+        var record = frame.record();
+        assertEquals(id, record.owner().queryId());
+        assertEquals(SUBJECT, record.subject());
+        var last = record.terminal().orElseThrow();
+        assertEquals(TerminalState.FINISHED.tag(), last.state());
+        var location = objects.location();
+        var ref = last.reference();
+        var target = QueryJournalIntentCodec.providerTarget(location.baseKey(), location.revisionScopeSha256(),
+                location.profile().type(), id, last.eventId(), ref);
+        target.requireMatches(ref, frame.observation().getProviderPolicy().getMaximumEventBytes());
+        assertThat(versions).containsOnlyOnce(ref.revision());
+        var content = objects.readExact().apply(ref.revision(), Duration.ofNanos(frame.remainingNanos(workflow)));
+        assertEquals(ref.contentSha256(), Sha256Digests.sha256Hex(content));
+        var verified = MetaQueryReceiptFrame.readTerminal(content, QueryJournalIntentCodec.terminalBytes(record));
+        var facts = verified.audit().orElseThrow();
+        assertEquals("SELECT COUNT(*) FROM lake.sales.orders", facts.sql());
+        assertThat(facts.lineage().datasets().inputs()).singleElement().satisfies(input -> {
+            assertEquals("lake.sales.orders", input.name());
+            assertEquals("iceberg", input.sourceSnapshot().connectorId());
+            assertThat(input.sourceSnapshot().identity()).isNotBlank();
+        });
+        assertThat(facts.lineage().datasets().outputs()).isEmpty();
+        frame.requireLive(workflow);
     }
 
     private String fingerprint(String sql) {

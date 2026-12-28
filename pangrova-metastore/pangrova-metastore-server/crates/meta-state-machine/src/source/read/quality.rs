@@ -21,12 +21,28 @@ pub fn read_quality_rules(
     membership: PersistedStoredMembership,
     limits: crate::ApplyLimits,
 ) -> io::Result<Option<QualityRead>> {
-    if scope.validate().is_err() || query.validate().is_err() {
+    if query.validate().is_err() {
         return Ok(None);
     }
     let mut selected = Selected::at_prior(view, generation, applied, membership, limits);
-    let Some(valid_through) = selected_reader_deadline(&mut selected, target, transport, now)?
+    let Some((valid_through, table)) = authorized(&mut selected, target, scope, transport, now)?
     else {
+        return Ok(None);
+    };
+    page(&mut selected, scope, &table, query, valid_through)
+}
+
+pub(super) fn authorized(
+    selected: &mut Selected<'_, '_>,
+    target: &MetaScopeRoute,
+    scope: &QualityScope,
+    transport: &SourceTransportActor,
+    now: InstantValue,
+) -> io::Result<Option<(InstantValue, VerifiedTableRoot)>> {
+    if scope.validate().is_err() {
+        return Ok(None);
+    }
+    let Some(valid_through) = selected_reader_deadline(selected, target, transport, now)? else {
         return Ok(None);
     };
     if selected.acl(AclIdentity::AuthorizationRevision)?
@@ -34,13 +50,50 @@ pub fn read_quality_rules(
     {
         return Ok(None);
     }
-    let Some(table) = binding(&mut selected, &scope.target, &scope.principal, false)? else {
+    let Some(table) = binding(selected, &scope.target, &scope.principal, false)? else {
         return Ok(None);
     };
     if scope.catalog_revision != table.catalog_revision {
         return Ok(None);
     }
-    page(&mut selected, scope, &table, query, valid_through)
+    Ok(Some((valid_through, table)))
+}
+
+impl Selected<'_, '_> {
+    /// A signed RUN may neither omit a rule nor add another owner's rule. Reuse
+    /// the same ordered, bounded view as SHOW, including its index cross-checks.
+    pub(in crate::source) fn matches_quality_batch(
+        &mut self,
+        request: &QualityResultRequest,
+        table: &VerifiedTableRoot,
+        now: InstantValue,
+    ) -> io::Result<bool> {
+        let scope = QualityScope {
+            target: request.target.clone(),
+            principal: request.principal.clone(),
+            authorization_revision: request.authorization_revision,
+            catalog_revision: table.catalog_revision,
+        };
+        let query = QualityPageQuery {
+            exact_name: None,
+            after_name: None,
+            expected_rule_revision: None,
+            limit: MAX_RULE_PAGE,
+        };
+        let Some(rows) = page(self, &scope, table, &query, now)? else {
+            return Ok(false);
+        };
+        if rows.rule_revision != request.rule_revision
+            || rows.next_name.is_some()
+            || rows.rows.len() != request.rule_ids.len()
+            || rows.rows.iter().any(|r| r.created_at > now)
+        {
+            return Ok(false);
+        }
+        let mut ids: Vec<_> = rows.rows.iter().map(|r| r.owner.rule_id).collect();
+        ids.sort_unstable();
+        Ok(ids == request.rule_ids && !self.exhausted)
+    }
 }
 
 fn page(

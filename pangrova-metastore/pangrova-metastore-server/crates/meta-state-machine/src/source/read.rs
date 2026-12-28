@@ -3,6 +3,8 @@ mod input;
 pub(in crate::source) use input::select as select_iceberg_input;
 pub use input::{read_iceberg_input, IcebergInputContext};
 mod quality;
+mod result;
+pub use result::read_quality_result;
 mod schedule;
 pub use quality::read_quality_rules;
 pub use schedule::read_scheduled_quality_rules;

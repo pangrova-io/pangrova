@@ -321,10 +321,10 @@ pub(super) async fn exercise(
             journal_actor: journal_actor.clone(),
         },
         &scope,
-        rule_id,
+        &[rule_id],
         result_provider.unwrap(),
         &input,
-        selection.unwrap(),
+        Some(selection.unwrap()),
     ))
     .await;
     let discovery = schedule::Discovery {
@@ -343,6 +343,16 @@ pub(super) async fn exercise(
         issuer: &issuer,
         journal_actor,
     };
+    let batch = Box::pin(result::batch(
+        sm,
+        f,
+        &session,
+        &scope,
+        rule_id,
+        result_provider.unwrap(),
+        &input,
+    ))
+    .await;
     let (owner, original, acceptance_sha256) =
         session.begin(sm, f, 88, "quality-drop".into()).await;
     let drop = QualityIntent {
@@ -368,7 +378,7 @@ pub(super) async fn exercise(
     let remove = quality(f, &drop);
     let removed = receipt(submit(sm, f, &remove).await);
     assert_eq!(receipt(submit(sm, f, &remove).await), removed);
-    check.after_drop(db, sm, f).await;
+    check.after_drop(&input, sm, f).await;
     let empty = observed(f, &scope).unwrap();
     assert_eq!(empty.rule_revision, removed.applied_revision);
     assert!(empty.rows.is_empty());
@@ -391,7 +401,8 @@ pub(super) async fn exercise(
     assert!(observed(f, &scope).is_none());
     input.inspect(f, &scope, true);
     denied(submit(sm, f, &create).await);
-    check.after_drop(db, sm, f).await;
+    check.after_drop(&input, sm, f).await;
+    batch.after_drop(&input, sm, f).await;
     let mut current = scope.clone();
     current.target.table_uuid = [18; 16];
     assert_eq!(observed(f, &current).unwrap().rule_revision, 0);

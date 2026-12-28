@@ -120,6 +120,8 @@ service SourceAuthorityService {
   rpc ReadManagedIcebergCatalog(ReadManagedIcebergCatalogRequest) returns (ReadManagedIcebergCatalogResponse);
   rpc ReadScheduledQualityRules(ReadScheduledQualityRulesRequest) returns (ReadScheduledQualityRulesResponse);
   rpc ReadQualityRules(ReadQualityRulesRequest) returns (ReadQualityRulesResponse);
+  // Point read only. Returns neither samples nor any authority to execute a rule.
+  rpc ReadQualityResult(ReadQualityResultRequest) returns (ReadQualityResultResponse);
   rpc ReadSemanticView(ReadSemanticViewRequest) returns (ReadSemanticViewResponse);
   // Exact original task admission selection for one canonical network TaskRequest
   // and its externally uploaded immutable write/request frames. No new authority.
@@ -1145,6 +1147,48 @@ message ReadQualityRulesRequest {
   optional uint64 expected_rule_revision = 14;
   // An exact lookup excludes all cursors and requires limit = 1.
   optional string exact_name = 15;
+}
+
+message ReadQualityResultRequest {
+  ReadRoute route = 1;
+  string tenant = 2;
+  string principal = 3;
+  string catalog = 4;
+  string catalog_incarnation = 5;
+  uint64 catalog_revision = 6;
+  string schema = 7;
+  string table = 8;
+  bytes table_uuid = 9;
+  uint64 expected_authorization_revision = 10;
+  AnchorInstant absolute_deadline = 11;
+  string execution_id = 12;
+  uint64 rule_id = 13;
+}
+message CommittedQualityResult {
+  SourceAuthorityMutationReceipt receipt = 1;
+  bytes canonical_object_ref = 2;
+  bytes acceptance_sha256 = 3;
+  bytes source_sha256 = 4;
+  uint64 rule_revision = 5;
+  repeated uint64 rule_ids = 6;
+}
+message QualityResultObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  ReadQualityResultRequest selection = 5;
+  oneof state {
+    bool absent = 6;
+    uint64 pending_revision = 7;
+    CommittedQualityResult committed = 8;
+  }
+}
+message ReadQualityResultResponse {
+  oneof result {
+    QualityResultObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
 }
 
 message QualityRuleObservation {

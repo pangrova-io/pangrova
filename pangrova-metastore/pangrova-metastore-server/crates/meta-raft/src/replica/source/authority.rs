@@ -1502,6 +1502,40 @@ pub(crate) async fn read_quality_rules(
     Ok(result)
 }
 
+pub(crate) async fn read_quality_result(
+    root: &ActualRaft,
+    route: MetaScopeRoute,
+    query: meta_protocol::source::quality::QualityResultQuery,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<CoordinatorMetadataRead<meta_protocol::source::quality::QualityResultRead>, ReadFailure>
+{
+    let mut result = with_coordinator_metadata(
+        root,
+        route,
+        certificate,
+        deadline,
+        clock.clone(),
+        move |inner, view, selected, applied, observed, target, actor| {
+            meta_state_machine::source::read_quality_result(
+                view,
+                selected.generation,
+                applied,
+                target,
+                &query,
+                actor,
+                observed,
+                crate::codec::stored_from_library(&selected.applied.1),
+                inner.apply_limits,
+            )
+        },
+    )
+    .await?;
+    result.limit_publication(clock.as_ref(), result.value.valid_through)?;
+    Ok(result)
+}
+
 /// Select all data and grants from the same view and retain the shorter recovery floor.
 pub(crate) async fn read_semantic_view(
     root: &ActualRaft,

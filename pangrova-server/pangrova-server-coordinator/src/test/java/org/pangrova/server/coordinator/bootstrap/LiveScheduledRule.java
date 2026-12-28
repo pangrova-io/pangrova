@@ -94,6 +94,12 @@ public final class LiveScheduledRule {
         }
     }
 
+    public static String operation(QualityRuleAuthorityClient.Action action) {
+        String name = action instanceof QualityRuleAuthorityClient.Drop drop ? drop.name()
+                : ((QualityRuleAuthorityClient.Create) action).name();
+        return "schedule-rule-" + action.tag() + "-" + name;
+    }
+
     private long commit(QualityRuleAuthorityClient.Scope scope, QualityRuleAuthorityClient.Action action,
             String statement, AuthenticationManager manager, ForegroundAuthenticationProof proof) {
         var identity = member.expectedPrivatePeerFence().getIdentity();
@@ -103,7 +109,7 @@ public final class LiveScheduledRule {
         assertEquals(scope.tenant(), selected.active().tenant());
         var sql = sessions.open(new SqlSessionState.Owner(scope.tenant(), scope.principal()), Map.of(),
                 Duration.ofMinutes(5));
-        var id = "schedule-rule-" + action.tag();
+        var id = operation(action);
         var query = new QuerySession(id, Map.of(), principal, scope.tenant(), Optional.empty(),
                 new OtelExecutionTraceContextFactory().capture(), new QuerySession.SourceSelection(Map.of(),
                 Map.of(), Map.of()), Map.of(), false, OptionalLong.empty(), Optional.empty(), Optional.empty(),
@@ -123,6 +129,7 @@ public final class LiveScheduledRule {
                 admission.scopedRequestFingerprint(), null, false);
         var anchor = anchors.tryAcquireLimitedQuery(id, identity.getCoordinatorId(), identity.getIncarnation(),
                 Duration.ofSeconds(60), scope.tenant(), 1).orElseThrow().anchor();
+        long started = System.nanoTime();
         journal.accept(id, statement, query.withSqlSessionAdmission(admission), ticket, 600_000L, anchor,
                 requireCurrent);
         var initial = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admission);
@@ -135,8 +142,11 @@ public final class LiveScheduledRule {
         requireCurrent.run();
         var result = rules.mutate(intent, end, workflow);
         var committed = assertInstanceOf(QualityRuleAuthorityClient.Committed.class, result, result::toString);
-        journal.terminal(initial, anchor, TerminalState.FINISHED, UUID.randomUUID(), Instant.now().toEpochMilli(),
-                new QueryTerminalOutcome(ResultDisposition.NONE, null, null),
+        var finished = Instant.now();
+        var audit = new MetaQueryAudit(statement, 0, null, null, null, null,
+                Duration.ofNanos(System.nanoTime() - started).toMillis(), finished, null);
+        journal.terminal(initial, anchor, TerminalState.FINISHED, UUID.randomUUID(), finished.toEpochMilli(),
+                new QueryTerminalOutcome(ResultDisposition.NONE, null, null), audit,
                 new QueryJournalAuthorityClient.ReservationAttempt());
         anchors.recordCoordinatorExit(anchor);
         assertTrue(anchors.releaseLocallyDrainedQuery(anchor));

@@ -518,6 +518,18 @@ Only the internal all-voter collector can activate the group.
 
 ### Recovery command deadlines
 
+During shutdown the host closes background task registration and waits for
+the original task owners within the existing stop deadline. New tasks and a
+second drain cannot claim completion on behalf of running tasks. An expired
+stop deadline leaves the shutdown outcome unconfirmed.
+
+Archive verification still proves every hot operation absent from its selected
+archive. A committed empty tree has an explicit local Merkle proof. It needs
+no provider reads. The verifier checks the scope before and after the scan
+and again before publishing the selector. For a nonempty archive, it also
+checks the current grant for each provider path. Missing pages and revoked
+authorization prevent publication.
+
 `root-recover` holds an in-progress recovery task through the shutdown window so
 that the host can finish its outstanding provider acknowledgements. Wait for the
 committed recovery release before proceeding. For emergency administrator

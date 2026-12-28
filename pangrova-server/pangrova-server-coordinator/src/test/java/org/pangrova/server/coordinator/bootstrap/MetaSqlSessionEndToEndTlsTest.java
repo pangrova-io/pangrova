@@ -1,5 +1,10 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.protocol.meta.v1.ReadQueryJournalAcceptedFrameRequest;
+import org.pangrova.protocol.meta.v1.ReadQueryJournalAcceptedFrameResponse;
+import org.pangrova.protocol.meta.v1.QueryJournalAcceptedFrameObservation;
+import org.pangrova.query.lifecycle.TenantAdmissionPort.QueryAccess;
+import org.pangrova.query.profiling.QueryProfileService;
 import com.google.protobuf.ByteString;
 import io.grpc.Context;
 import io.grpc.Contexts;
@@ -185,6 +190,7 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -694,7 +700,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                 long providers = facts.providerReads.get();
                 String queryId = UUID.randomUUID().toString();
                 String sql = "SELECT 1";
-                var state = new QueryStateMachine();
+                var state = fixture.admissionOwner(queryId);
                 state.bindSql(sql);
                 var anchor = fixture.registerAnchor(queryId);
                 state.bindJournalGrant(anchor);
@@ -782,7 +788,7 @@ final class MetaSqlSessionEndToEndTlsTest {
             var proof = proof(issuer, fixture.authentication, queryId, request.requestFingerprint());
             var prepared = lifecycle.prepareOrdinary(ordinarySession(queryId, proof), request,
                     Optional.of(proof), false);
-            var state = new QueryStateMachine();
+            var state = fixture.admissionOwner(queryId);
             state.bindSql(sql);
             var anchor = fixture.registerAnchor(queryId);
             state.bindJournalGrant(anchor);
@@ -831,7 +837,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                     new InMemoryQueryStateJournal(), null);
             var lifecycle = new MetaQueryJournalLifecycle.Authority(fixture.provider,
                     id -> Optional.ofNullable(fixture.state.anchors.get(id)), fixture.authentication,
-                    anchors::reserveCoordinatorStatement, fixture.exits::add).open(local);
+                    anchors::reserveCoordinatorStatement, fixture.exits::add).open(local, null);
             lifecycle.setOwner(COORDINATOR_ID);
             String queryId = UUID.randomUUID().toString();
             String sql = "SELECT 1";
@@ -839,7 +845,7 @@ final class MetaSqlSessionEndToEndTlsTest {
             var proof = proof(issuer, fixture.authentication, queryId, request.requestFingerprint());
             var prepared = lifecycle.prepareOrdinary(ordinarySession(queryId, proof), request,
                     Optional.of(proof), false);
-            var state = new QueryStateMachine();
+            var state = fixture.admissionOwner(queryId);
             state.bindSql(org.pangrova.parser.syntax.SqlDiagnostics.forReporting(sql));
             var anchor = fixture.registerAnchor(queryId);
             state.bindJournalGrant(anchor);
@@ -861,7 +867,7 @@ final class MetaSqlSessionEndToEndTlsTest {
             var request = ordinaryRequest(fixture, sql);
             var proof = proof(issuer, fixture.authentication, queryId, request.requestFingerprint());
             var prepared = lifecycle.prepareOrdinary(ordinarySession(queryId, proof), request, Optional.of(proof), false);
-            var state = new QueryStateMachine();
+            var state = fixture.admissionOwner(queryId);
             state.bindSql(org.pangrova.parser.syntax.SqlDiagnostics.forReporting(sql));
             var anchor = fixture.registerAnchor(queryId);
             state.bindJournalGrant(anchor);
@@ -904,7 +910,7 @@ final class MetaSqlSessionEndToEndTlsTest {
             assertThat(fixture.state.anchors).isEmpty();
             assertThat(fixture.state.freezeWrites).hasValue(0);
 
-            var state = new QueryStateMachine();
+            var state = fixture.admissionOwner(queryId);
             state.bindSql(org.pangrova.parser.syntax.SqlDiagnostics.forReporting(sql));
             var anchor = fixture.registerAnchor(queryId);
             state.bindJournalGrant(anchor);
@@ -951,6 +957,32 @@ final class MetaSqlSessionEndToEndTlsTest {
             assertThat(lifecycle.latestQueryStateForPrincipal(queryId, PRINCIPAL)).contains("FINISHED");
             assertThat(lifecycle.lookupForPrincipal(queryId, PRINCIPAL, TENANT)).contains(QueryState.FINISHED);
             assertThat(journal.latestQueryEvent(queryId)).isEmpty();
+
+            var profiles = new QueryProfileService(fixture.provider::profileHistory, null);
+            var access = QueryAccess.scoped(PRINCIPAL, TENANT, fixture::requireReady);
+            int readsBefore = fixture.objects.reads.get();
+            var restored = profiles.getVisibleProfile(queryId, access, null, true).orElseThrow();
+            assertThat(restored.queryId()).isEqualTo(queryId);
+            assertThat(restored.sql()).isEqualTo(sql);
+            assertThat(restored.success()).isTrue();
+            assertThat(restored.totals().wallTimeMs()).isEqualTo(state.terminalAudit().orElseThrow().wallTimeMs());
+            assertThat(restored.totals().nativeCpuTimeMs()).isNull();
+            assertThat(fixture.objects.reads).hasValue(readsBefore + 1);
+            var changedTenant = QueryAccess.scoped(PRINCIPAL, "moved", fixture::requireReady);
+            assertThatThrownBy(() -> profiles.getVisibleProfile(queryId, changedTenant, null, true))
+                    .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+            var revoked = QueryAccess.scoped(PRINCIPAL, TENANT, () -> { throw new SecurityException("revoked"); });
+            assertThatThrownBy(() -> profiles.getVisibleProfile(queryId, revoked, null, true))
+                    .isInstanceOf(SecurityException.class);
+            assertThat(profiles.getVisibleProfile(UUID.randomUUID().toString(), access, null, true)).isEmpty();
+            assertThat(fixture.objects.reads).hasValue(readsBefore + 1);
+            fixture.objects.failOpen = true;
+            try {
+                assertThatThrownBy(() -> profiles.getVisibleProfile(queryId, access, null, true))
+                        .isInstanceOf(QueryRejectedException.class);
+            } finally {
+                fixture.objects.failOpen = false;
+            }
 
             // A retry is a new authenticated HTTP request. Its candidate ID must never be admitted.
             String retryId = UUID.randomUUID().toString();
@@ -1096,7 +1128,7 @@ final class MetaSqlSessionEndToEndTlsTest {
             var session = selected.query().withSqlSessionAdmission(selected.freeze(fixture.store));
             var request = fixture.acceptanceRequest(session, "session-key-1");
             String sql = "SET 'schema' = 'analytics'";
-            var state = new QueryStateMachine();
+            var state = fixture.admissionOwner(queryId);
             state.bindSql(org.pangrova.parser.syntax.SqlDiagnostics.forReporting(sql));
             state.bindJournalGrant(anchor);
             var journal = new org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal();
@@ -1109,7 +1141,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                         assertThat(expiry).isEqualTo(frozen.expiresAt());
                         assertThat(at(expiry)).isNotEqualTo(frozen.original().getAbsoluteDeadline());
                         return reservation.compareAndSet(null, grant);
-                    }, fixture.exits::add).open(local);
+                    }, fixture.exits::add).open(local, null);
             lifecycle.setOwner(COORDINATOR_ID);
             QueryAcceptanceAdmission accepted = lifecycle.acceptSession(queryId, sql, session, state,
                     request, 600_000L, anchor, fixture.tenant(session.userIdentity()));
@@ -1258,7 +1290,7 @@ final class MetaSqlSessionEndToEndTlsTest {
             var request = fixture.acceptanceRequest(session, "draining-" + queryId);
             var journal = new InMemoryQueryStateJournal();
             var lifecycle = fixture.lifecycle(journal);
-            var state = new QueryStateMachine();
+            var state = fixture.admissionOwner(queryId);
             state.bindSql(org.pangrova.parser.syntax.SqlDiagnostics.forReporting(sql));
             state.bindJournalGrant(anchor);
             assertThat(lifecycle.acceptSession(queryId, sql, session, state, request, 600_000L, anchor,
@@ -1331,7 +1363,7 @@ final class MetaSqlSessionEndToEndTlsTest {
             var request = fixture.acceptanceRequest(session, "expired-" + queryId);
             var journal = new InMemoryQueryStateJournal();
             var lifecycle = fixture.lifecycle(journal);
-            var state = new QueryStateMachine();
+            var state = fixture.admissionOwner(queryId);
             state.bindSql(org.pangrova.parser.syntax.SqlDiagnostics.forReporting(sql));
             state.bindJournalGrant(anchor);
             var tracker = new CoordinatorTaskTracker();
@@ -1411,14 +1443,14 @@ final class MetaSqlSessionEndToEndTlsTest {
             var selected = selectedRequest(issuer, fixture.authentication, queryId, opened.selection(), sql);
             var session = selected.query().withSqlSessionAdmission(selected.freeze(fixture.store));
             var request = fixture.acceptanceRequest(session, "session-" + queryId);
-            var state = new QueryStateMachine();
+            var state = fixture.admissionOwner(queryId);
             state.bindSql(org.pangrova.parser.syntax.SqlDiagnostics.forReporting(sql));
             state.bindJournalGrant(anchor);
             var journal = new org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal();
             var local = org.pangrova.coordinator.query.QueryManagerCollaborators.journal(journal, null);
             var lifecycle = new MetaQueryJournalLifecycle.Authority(fixture.provider,
                     id -> Optional.of(anchor), fixture.authentication,
-                    (grant, expiry) -> anchor.equals(grant), fixture.exits::add).open(local);
+                    (grant, expiry) -> anchor.equals(grant), fixture.exits::add).open(local, null);
             lifecycle.setOwner(COORDINATOR_ID);
             assertThat(lifecycle.acceptSession(queryId, sql, session, state, request, 600_000L, anchor,
                     fixture.tenant(session.userIdentity()))
@@ -1843,6 +1875,13 @@ final class MetaSqlSessionEndToEndTlsTest {
     }
 
     private final class Fixture implements AutoCloseable {
+        QueryStateMachine admissionOwner(String id) {
+            var owner = new QueryStateMachine(false, PRINCIPAL);
+            owner.setTenantId(TENANT);
+            state.terminalOwners.put(id, owner);
+            return owner;
+        }
+
         private final List<MetaCallDeadline> admissionChecks = new java.util.concurrent.CopyOnWriteArrayList<>();
         final TestTlsAuthority authority;
         final TestTlsAuthority.Identity serverId;
@@ -2052,7 +2091,7 @@ final class MetaSqlSessionEndToEndTlsTest {
 
         MetaQueryJournalLifecycle lifecycle(InMemoryQueryStateJournal journal) {
             var local = org.pangrova.coordinator.query.QueryManagerCollaborators.journal(journal, null);
-            var lifecycle = journalAuthority().open(local);
+            var lifecycle = journalAuthority().open(local, null);
             lifecycle.setOwner(COORDINATOR_ID);
             return lifecycle;
         }
@@ -2245,6 +2284,7 @@ final class MetaSqlSessionEndToEndTlsTest {
         }
         long nextApplied() { return applied.incrementAndGet(); }
         long nextRevision() { return revision.incrementAndGet(); }
+        final Map<String, QueryStateMachine> terminalOwners = new ConcurrentHashMap<>();
         QueryJournalProviderPolicyObservation policy() {
             String scope = policyScopeOverride == null ? location.revisionScopeSha256() : policyScopeOverride;
             return QueryJournalProviderPolicyObservation.newBuilder()
@@ -2924,6 +2964,15 @@ final class MetaSqlSessionEndToEndTlsTest {
             this.objects = objects;
         }
 
+        private MetaQueryAudit expectedAudit(String queryId) {
+            var row = state.terminalOwners.get(queryId).terminalAudit().orElseThrow();
+            assertThat(row.queryId()).isEqualTo(queryId);
+            assertThat(row.userId()).isEqualTo(PRINCIPAL);
+            assertThat(row.tenantId()).isEqualTo(TENANT);
+            return new MetaQueryAudit(row.sql(), row.stageCount(), row.nativeAttemptCount(), row.nativeCpuTimeMs(),
+                    row.nativeSpilledBytes(), row.outputRows(), row.wallTimeMs(), row.completedAt(), null);
+        }
+
         private boolean coordinatorCall() {
             return state.coordinatorLeaf.equals(CLIENT_LEAF.get()) && state.coordinatorEnrolled;
         }
@@ -3064,8 +3113,9 @@ final class MetaSqlSessionEndToEndTlsTest {
             var error = terminalState == QueryJournalIntentCodec.TerminalState.FAILED.tag()
                     ? new QueryFailure("EXECUTION_FAILED", "USER_ERROR", "[diagnostic omitted]") : null;
             var target = QueryJournalIntentCodec.providerTarget(location.baseKey(), location.revisionScopeSha256(),
-                    location.profile().type(), queryId, eventId, MetaQueryReceiptFrame.terminal(fields,
-                            new QueryTerminalOutcome(ResultDisposition.NONE, error, null)));
+                    location.profile().type(), queryId, eventId, MetaQueryReceiptFrame.forPublication(fields,
+                            new QueryTerminalOutcome(ResultDisposition.NONE, error, null),
+                            expectedAudit(queryId), Math.toIntExact(state.policy().getMaximumEventBytes())));
             Instant deadline = Instant.ofEpochSecond(request.getAbsoluteDeadline().getEpochSecond(),
                     request.getAbsoluteDeadline().getNano());
             var expected = fields.reserve(target, deadline);
@@ -3370,6 +3420,32 @@ final class MetaSqlSessionEndToEndTlsTest {
             out.onCompleted();
         }
 
+        private final Map<QueryJournalAcceptedFrameClaim, QueryJournalAcceptanceObservation> claims =
+                new ConcurrentHashMap<>();
+
+        @Override public void readQueryJournalAcceptedFrame(ReadQueryJournalAcceptedFrameRequest request,
+                StreamObserver<ReadQueryJournalAcceptedFrameResponse> out) {
+            var original = claims.get(request.getOriginalClaim());
+            var reply = ReadQueryJournalAcceptedFrameResponse.newBuilder();
+            if (original == null || !providerCall() || !state.tenantActive || !state.journalPolicyQualified
+                    || !state.ready() || !state.issuerEnrolled || !original.hasTerminal()) {
+                reply.setUnavailable(SourceAuthorityUnavailable.newBuilder()
+                        .setReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED));
+            } else {
+                var now = Instant.now().minusMillis(1);
+                reply.setObservation(QueryJournalAcceptedFrameObservation.newBuilder()
+                        .setSourceRoute(original.getSourceRoute()).setExecutionRoute(original.getExecutionRoute())
+                        .setApplied(log(state.nextApplied())).setPrimaryRevision(original.getPrimaryRevision())
+                        .setObservedAt(at(now)).setObservationExpiresAt(original.getObservationExpiresAt())
+                        .setOriginalReplayValidThrough(original.getOriginalReplayValidThrough())
+                        .setAccepted(original.getAccepted()).setTerminal(original.getTerminal())
+                        .setProviderPolicy(state.policy())
+                        .setCanonicalOriginalAcceptedBody(original.getCanonicalOriginalAcceptedBody()));
+            }
+            out.onNext(reply.build());
+            out.onCompleted();
+        }
+
         @Override public void readQueryJournalAcceptance(ReadQueryJournalAcceptanceRequest request,
                 StreamObserver<ReadQueryJournalAcceptanceResponse> out) {
             try {
@@ -3467,6 +3543,9 @@ final class MetaSqlSessionEndToEndTlsTest {
                             .setOriginalReplayValidThrough(horizon)
                             .setFrameClaim(claim.toBuilder().setOriginalReplayValidThrough(horizon)
                                     .setTerminalRefSha256(bytes(Sha256Digests.sha256().digest(terminalRef)))).build();
+                }
+                if (request.hasQueryId() && observation.hasTerminal()) {
+                    claims.put(observation.getFrameClaim(), observation);
                 }
                 out.onNext(ReadQueryJournalAcceptanceResponse.newBuilder().setObservation(observation).build());
             } catch (RuntimeException failure) {
@@ -3618,6 +3697,7 @@ final class MetaSqlSessionEndToEndTlsTest {
         final AtomicLong puts = new AtomicLong();
         final AtomicLong sequence = new AtomicLong();
         volatile boolean failPut;
+        final AtomicInteger reads = new AtomicInteger();
         volatile boolean failOpen;
         volatile boolean loseForegroundOnPut;
         volatile Runnable afterPut = () -> { };
@@ -3682,6 +3762,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                                     revision.versionId(), null, revision.versionId());
                         }
                         case "openRevisionRange" -> {
+                            reads.incrementAndGet();
                             readBudget = args.length == 5 ? (Duration) args[4] : Duration.ZERO;
                             if (failOpen) throw new IOException("fixture readback failed");
                             ObjectLocation route = (ObjectLocation) args[0];

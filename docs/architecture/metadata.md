@@ -1565,8 +1565,9 @@ outside these definition records.
 `RUN DATA QUALITY CHECK ON lake.sales.orders` resolves the caller's rules
 against the current catalog, table UUID and permission revision. It requires
 a dedicated `QualityResultProvider` and an enrolled source frame location.
-A manual check currently accepts at most one rule. Multiple rules are
-rejected before dispatch to avoid publishing a partial result.
+A manual check captures one page of at most 64 rules at a single revision.
+An additional page rejects the request before dispatch. The supported
+predicate compares a BIGINT field with a nonnegative integer using `>`.
 For the supported single-file Iceberg read, a count task measures total
 and failed rows. If any rows fail, a separate sample task reads the same
 snapshot. Each task has its own execution ID, signed purpose, window,
@@ -1574,8 +1575,12 @@ roster and Native completion report. Both use the original RUN acceptance
 and its tenant allocation. An ordinary COUNT cannot stand in for either
 task. A changed table, expression, rule revision or actor stops the check.
 
-The Coordinator stores one result per tenant, RUN ID and rule ID. The
-provider reserves no extra query capacity. A fresh START allows one upload
+The Coordinator stores one immutable result for the tenant, RUN ID,
+rule revision and ordered set of rule IDs. Member indexes and the event
+are committed together. A lookup through any member checks access to
+the complete selection. The Coordinator verifies the receipt and reads
+the exact committed version before exposing the SQL rows.
+The provider reserves no extra query capacity. A fresh START allows one upload
 of the canonical measurement. The provider acknowledges the exact object
 version and verifies its bytes before the Coordinator commits the result.
 After an uncertain response the original phase can be queried. A replayed

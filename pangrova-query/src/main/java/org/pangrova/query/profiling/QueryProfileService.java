@@ -11,7 +11,14 @@ import java.util.Optional;
 /** Publishes query audit totals and measured Native task-attempt profiles. */
 public final class QueryProfileService {
 
-    private final QueryAuditService auditService;
+    /** History sources receive the exact authenticated tenant scope, including its expiry check. */
+    @FunctionalInterface
+    public interface History {
+        /** Select a retained terminal record under the same caller that requested this profile. */
+        Optional<QueryAuditRecord> find(String queryId, QueryAccess access);
+    }
+
+    private final History historyReader;
     private final OperatorStatsSource operatorStats;
 
     public QueryProfileService(QueryAuditService auditService) {
@@ -20,7 +27,12 @@ public final class QueryProfileService {
 
     /** Creates a profile service backed by real Coordinator operator telemetry. */
     public QueryProfileService(QueryAuditService auditService, OperatorStatsSource operatorStats) {
-        this.auditService = auditService;
+        this((id, access) -> auditService.findByQueryId(id, access.principal()), operatorStats);
+    }
+
+    /** Read a journal-backed profile without consulting a process-local audit cache. */
+    public QueryProfileService(History historyReader, OperatorStatsSource operatorStats) {
+        this.historyReader = java.util.Objects.requireNonNull(historyReader);
         this.operatorStats = operatorStats;
     }
 
@@ -35,7 +47,7 @@ public final class QueryProfileService {
             boolean history) {
         if (owner != null && !access.permits(owner)) return Optional.empty();
         access.requireCurrent();
-        var record = history ? auditService.findByQueryId(queryId, access.principal())
+        var record = history ? historyReader.find(queryId, access)
                 : Optional.ofNullable(owner).flatMap(QueryStateMachine::terminalAudit);
         var visible = record.filter(row -> queryId.equals(row.queryId())
                 && access.permits(row.userId(), row.tenantId()));

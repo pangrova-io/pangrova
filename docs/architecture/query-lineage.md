@@ -35,6 +35,14 @@ event listener as the durable `query_events` history sink. Split-completion
 publication is not wired by production assembly; class presence there must not be
 interpreted as an enabled split audit pipeline.
 
+The Meta Query Journal can retain the observed input and output datasets
+inside a query's private terminal object, even when no lineage emitter is
+configured. Captured observations preserve their original roles, snapshots
+and input receipts. Start time is present only when a START fact exists.
+This evidence shares the receipt's size and retention limits. The JSON
+profile exposes the existing audit fields only. Dataset search and external
+lineage delivery still require the governance repository and outbox.
+
 Terminal inputs/outputs supplement admission metadata, as permitted by the OpenLineage
 object model. Dataset and column identifiers remain structured even when they contain
 dots. Existing direct, transformed and aggregate derivation categories are preserved;

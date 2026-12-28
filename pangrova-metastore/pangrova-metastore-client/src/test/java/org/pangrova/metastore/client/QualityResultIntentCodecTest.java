@@ -26,7 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class QualityResultIntentCodecTest {
-    private static final String EVENT = "4b0ad8fe8907ec2ec28882fb6f6be664bc893068c07c42913ab31aef034a7964";
+    private static final String EVENT = "9a6aabafbd014ca0b747a268d13f337207cb07c6b7850550a6f30aef880c4fa1";
     private static final Instant DEADLINE = Instant.ofEpochSecond(100);
     private static final ReadRoute ROUTE = ReadRoute.getDefaultInstance();
 
@@ -37,26 +37,39 @@ class QualityResultIntentCodecTest {
                 UUID.fromString("03030303-0303-0303-0303-030303030303"));
         var digest = "05".repeat(32);
         var key = "root/governance/quality/" + EVENT + "/" + digest + ".bin";
-        return new Intent(owner, "02".repeat(32), scope, 7,
+        return new Intent(owner, "02".repeat(32), scope, 7, List.of(4L, 7L),
                 new ExactObjectRevision.Target(StorageType.S3, "04".repeat(32), key, 2048),
                 digest, source, new ProviderActor("07".repeat(32), 4));
     }
 
     @Test
+    void rejectsPartialUnorderedAndOutOfRevisionSelections() {
+        for (var ids : List.of(List.<Long>of(), List.of(0L), List.of(4L, 4L), List.of(5L, 4L), List.of(8L))) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> QualityResultAuthorityClient.eventSha256("tenant", "run", 7, ids));
+        }
+        var tooMany = java.util.stream.LongStream.rangeClosed(1, 65).boxed().toList();
+        assertThrows(IllegalArgumentException.class,
+                () -> QualityResultAuthorityClient.eventSha256("tenant", "run", 65, tooMany));
+        assertNotEquals(EVENT, QualityResultAuthorityClient.eventSha256("tenant", "run", 7, List.of(7L)));
+        assertNotEquals(EVENT, QualityResultAuthorityClient.eventSha256("tenant", "run", 8, List.of(4L, 7L)));
+    }
+
+    @Test
     void matchesRustManualOriginalAndKeepsTheEventBoundAcrossPhases() {
-        assertEquals(EVENT, QualityResultAuthorityClient.eventSha256("tenant", "run", 7));
+        assertEquals(EVENT, QualityResultAuthorityClient.eventSha256("tenant", "run", 7, List.of(4L, 7L)));
         var intent = intent("06".repeat(32));
-        assertEquals("32a857a03b5b4fa5c021952513661846393768c5f9de70f910f1b8cce61202f5",
+        assertEquals("a9616842cd97cfedcdac0d601503a9156e71d1dac9dff1bd107af6e836c5bedf",
                 QualityResultAuthorityClient.statementSha256(intent));
         var reserve = QualityResultIntentCodec.request(ROUTE, intent, new Reserve(), DEADLINE);
         var start = QualityResultIntentCodec.request(ROUTE, intent, new Start(), DEADLINE);
-        assertEquals("3ddf08c4e015eea2f5a2cebf1ce23c5d1c31529288477c7fbc95c52dd01f32db",
+        assertEquals("dd6ec30fa0fa8dc928ddcf3ae48746655cae45f25a6be9214d4d8847929fcc87",
                 HexFormat.of().formatHex(reserve.getOperationId().toByteArray()));
-        assertEquals("f5a3034a6cebe6327a76da7b62a72ef65d45076c8d7545c3e1dbf9e1bb4b14f2",
+        assertEquals("b2780525881e2b74635d820d975f5670d27802ca89442e3cc35d156a27c72fc9",
                 HexFormat.of().formatHex(reserve.getIntentSha256().toByteArray()));
-        assertEquals("e19bfe5478019e2dd35779f042760f0c073acd25faea3b6b63771218bc25f58e",
+        assertEquals("93e2f3ae5852bdc34ad6f3f02fb98145306665980ad316e87bee4121707a74a8",
                 HexFormat.of().formatHex(start.getOperationId().toByteArray()));
-        assertEquals("283453676ed05b7af7d60b68f44d89a481e477d3fafc32d2890584b472d4dc7b",
+        assertEquals("32702eaa9267cae8b748916a4cb8f4276058f90758094dac7c0b78c7bedf9f80",
                 HexFormat.of().formatHex(start.getIntentSha256().toByteArray()));
         var changed = QualityResultIntentCodec.request(ROUTE, intent("08".repeat(32)), new Start(), DEADLINE);
         assertEquals(start.getOperationId(), changed.getOperationId());
@@ -76,6 +89,8 @@ class QualityResultIntentCodecTest {
                 .setOriginalDeadline(request.getAbsoluteDeadline()).setAppliedRevision(50)
                 .setOperationId(request.getOperationId()).setIntentSha256(request.getIntentSha256()).build();
         assertEquals(receipt, QualityResultIntentCodec.checked(request, original, phase, receipt));
+        assertThrows(StatusRuntimeException.class, () -> QualityResultIntentCodec.checked(
+                request, original, phase, receipt.toBuilder().setAppliedRevision(original.ruleRevision()).build()));
         for (var bad : List.of(outcome.toBuilder().clearStartSha256(),
                 outcome.toBuilder().setAction(1),
                 outcome.toBuilder().setStartSha256(outcome.getContentSha256()),

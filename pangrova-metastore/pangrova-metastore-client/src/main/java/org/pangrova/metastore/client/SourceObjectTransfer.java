@@ -32,8 +32,8 @@ public abstract sealed class SourceObjectTransfer<I extends SourceObjectTransfer
     private static final int MAX_FRAME = 512 * 1024;
     private final RootEnrollmentRole role;
     private final SourceAuthorityEntered.Kind kind;
-    private final Channel channel;
-    private final ReadRoute route;
+    final Channel channel;
+    final ReadRoute route;
     private final String localCertificate;
 
     SourceObjectTransfer(Channel channel, MetaRoute route, String localCertificate,

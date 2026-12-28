@@ -199,23 +199,26 @@ impl SourceSnapshotContext<'_, '_> {
             draft.provider_enrollment_revision,
             event.current(),
         )?;
-        match self
-            .optional_record(quality_rule_key(g, request.rule_id).map_err(err)?)?
-            .map(|r| r.value)
-        {
-            Some(SourceRelativeValue::Quality(QualityCell::Rule(rule)))
-                if rule.owner.matches(&request.target) && rule.principal == request.principal => {}
-            None => {
-                let (dropped, QualityCell::Retired(original)) =
-                    self.quality_row(quality_retired_key(g, request.rule_id).map_err(err)?)?
-                else {
-                    return Err(err("missing retained quality result owner"));
-                };
-                if dropped <= effect.index || !original.matches(&request.target) {
-                    return Err(err("quality result belongs to another rule generation"));
+        for &id in &request.rule_ids {
+            match self
+                .optional_record(quality_rule_key(g, id).map_err(err)?)?
+                .map(|r| r.value)
+            {
+                Some(SourceRelativeValue::Quality(QualityCell::Rule(rule)))
+                    if rule.owner.matches(&request.target)
+                        && rule.principal == request.principal => {}
+                None => {
+                    let (dropped, QualityCell::Retired(original)) =
+                        self.quality_row(quality_retired_key(g, id).map_err(err)?)?
+                    else {
+                        return Err(err("missing retained quality result owner"));
+                    };
+                    if dropped <= effect.index || !original.matches(&request.target) {
+                        return Err(err("quality result belongs to another rule generation"));
+                    }
                 }
+                _ => return Err(err("quality result ownership mismatch")),
             }
-            _ => return Err(err("quality result ownership mismatch")),
         }
         self.check_result_acceptance(event, effect)
     }

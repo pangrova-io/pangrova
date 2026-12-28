@@ -298,12 +298,13 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
                 java.util.UUID.fromString(metadata.uuid()));
         verified.requireLive();
         var client = coordinator.qualityRuleAuthority(source);
-        var result = client.read(scope, 1, Optional.empty(), 1, end, MetaCallDeadline.start(end, LIMIT));
+        var result = client.read(scope, 1, Optional.empty(), 2, end, MetaCallDeadline.start(end, LIMIT));
         assertTrue(result instanceof QualityRuleAuthorityClient.Page, result::toString);
         var rules = ((QualityRuleAuthorityClient.Page) result).rows();
-        assertEquals(1, rules.size());
-        assertEquals("positive", rules.get(0).definition().name());
-        var active = schedule.orElseThrow().verify(coordinator, reader, source, scope, rules.get(0).ruleId());
+        var work = schedule.orElseThrow();
+        assertEquals(work.frames.isPresent() ? 2 : 1, rules.size());
+        var ordinary = rules.stream().filter(r -> r.definition().name().equals("positive")).findFirst().orElseThrow();
+        var active = work.verify(coordinator, reader, source, scope, ordinary.ruleId());
         revokeReader.run();
         Schedule.denied(active);
         end = MetaCallDeadline.absoluteAfter(LIMIT);
@@ -323,7 +324,10 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
         private List<ExactObjectRevision> original;
         private List<ExactObjectRevision> versions = List.of();
 
-        Schedule(VersionedTestBucket journal) {
+        private final Optional<VersionedTestBucket> frames;
+
+        Schedule(VersionedTestBucket journal, Optional<VersionedTestBucket> frames) {
+            this.frames = frames;
             this.journal = journal;
         }
 
@@ -336,7 +340,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
         }
 
         List<ExactObjectRevision> versions() {
-            assertEquals(4, versions.size());
+            assertEquals(frames.isPresent() ? 6 : 4, versions.size());
             return versions;
         }
 
@@ -360,6 +364,34 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
                         SelectedMetaScope.bind(coordinator, MetaWireCodec.encodeRoute(source)),
                         SelectedMetaScope.bind(coordinator, MetaWireCodec.encodeRoute(execution)),
                         reader, issuer, provider, journal.location(), access);
+                var operations = new java.util.ArrayList<QualityRuleAuthorityClient.Action>();
+                if (frames.isPresent()) {
+                    var expected = java.nio.file.Files.readString(
+                            deployment.directory().resolve("quality-measurement")).split("/");
+                    long second = Long.parseLong(expected[4]);
+                    assertEquals(ordinaryId, Long.parseLong(expected[1]));
+                    var results = coordinator.qualityResultAuthority(source);
+                    var saved = assertInstanceOf(QualityResultAuthorityClient.ReadResult.Committed.class,
+                            measurement(results, scope, expected[0], ordinaryId));
+                    assertEquals(List.of(ordinaryId, second), saved.ruleIds());
+                    var other = assertInstanceOf(QualityResultAuthorityClient.ReadResult.Committed.class,
+                            measurement(results, scope, expected[0], second));
+                    assertEquals(saved.receipt(), other.receipt());
+                    assertEquals(saved.original(), other.original());
+                    assertEquals(saved.contentSha256(), other.contentSha256());
+                    var stored = frames.orElseThrow();
+                    assertEquals(stored.versions().stream().filter(v -> v.objectKey().contains("/governance/quality/"))
+                            .findFirst().orElseThrow(), saved.original());
+                    assertEquals(saved.contentSha256(), Sha256Digests.sha256Hex(stored.readExact(saved.original(), LIMIT)));
+                    var drop = new QualityRuleAuthorityClient.Drop("above_two", second);
+                    assertEquals(second, writer.mutate(scope, drop, "DROP DATA QUALITY RULE above_two ON lake.sales.orders", oidc));
+                    operations.add(drop);
+                    var denied = new QualityResultAuthorityClient.ReadResult.Unavailable(
+                            org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+                    assertEquals(denied, measurement(results, scope, expected[0], ordinaryId));
+                    assertEquals(denied, measurement(results, scope, expected[0], second));
+                    System.out.println("PASS restart read by either rule matched the original, DROP blocked both lookups");
+                }
                 var create = new QualityRuleAuthorityClient.Create("nightly", "id > 0",
                         QualityRuleAuthorityClient.Severity.WARNING, Optional.empty(), Optional.of("0 0 * * *"));
                 long id = writer.mutate(scope, create,
@@ -396,13 +428,15 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
                 assertTrue(retained.containsAll(initial));
                 versions = retained.stream().filter(item -> !initial.contains(item)).toList();
                 var recorded = new java.util.HashSet<ExactObjectRevision>();
-                for (var tag : List.of(create.tag(), new QualityRuleAuthorityClient.Drop("nightly", id).tag())) {
+                operations.add(create);
+                operations.add(new QualityRuleAuthorityClient.Drop("nightly", id));
+                for (var action : operations) {
                     var end = deadline();
                     var guard = MetaCallDeadline.start(end, LIMIT);
                     var signer = issuer.sourceIssuerAuthority(source);
                     var custody = provider.queryJournalAuthority(execution);
                     var history = issuer.queryJournalAuthority(execution).readQueryHistory(signer,
-                            new SourceIssuerIntentCodec.Owner(scope.tenant(), scope.principal()), "schedule-rule-" + tag,
+                            new SourceIssuerIntentCodec.Owner(scope.tenant(), scope.principal()), LiveScheduledRule.operation(action),
                             signer.currentIssuerActor(end, guard), custody, custody.currentProviderActor(end, guard),
                             end, guard);
                     var proof = assertInstanceOf(QueryJournalAuthorityClient.VerifiedAcceptance.class, history);
@@ -419,9 +453,15 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
                 assertEquals(Set.copyOf(versions()), recorded);
                 System.out.println("PASS scheduled rule horizon=" + cut.horizon() + " id=" + id
                         + " epoch=" + term.getEpoch() + "->" + next.getEpoch()
-                        + " old epoch rejected, exact lookup and DROP, four exact MinIO journal versions");
+                        + " old epoch rejected, exact lookup and DROP, exact MinIO journal versions=" + versions.size());
                 return current;
             }
+        }
+
+        private static QualityResultAuthorityClient.ReadResult measurement(QualityResultAuthorityClient results,
+                QualityRuleAuthorityClient.Scope scope, String executionId, long id) {
+            var end = deadline();
+            return results.read(scope, 1, executionId, id, end, MetaCallDeadline.start(end, LIMIT));
         }
 
         static void denied(QualityScheduleReader scan) {

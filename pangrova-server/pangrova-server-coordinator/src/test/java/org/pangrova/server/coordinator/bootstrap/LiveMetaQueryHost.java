@@ -159,10 +159,13 @@ public final class LiveMetaQueryHost {
             if (semantic) verifySemantic(issuer, port, storage, host, setup.directory());
             if (setup.routes().quality()) LiveQualityRuleSql.verify(issuer, port, setup.directory(), false, remote);
             var witnessed = storage.versions();
-            assertThat(witnessed).hasSize(versions.size() + (semantic ? 12 : setup.routes().quality() ? (remote ? 18 : 14) : 0)).containsAll(versions);
+            assertThat(witnessed).hasSize(versions.size() + (semantic ? 12 : setup.routes().quality() ? (remote ? 20 : 14) : 0)).containsAll(versions);
             assertThat(witnessed).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             var inventory = new LiveQueryJournalReadback(journal.grant(), journal.initial(), journal.terminal(),
-                    journal.originalEndpoint(), journal.outcome(), witnessed, journal.selection());
+                    journal.originalEndpoint(), journal.outcome(), witnessed, journal.selection(), journal.audit(),
+                    remote && setup.routes().quality()
+                            ? Optional.of(Files.readString(setup.directory().resolve("audit-count-id")))
+                            : Optional.empty());
             var alteration = session.alteration().map(receipt -> {
                 var local = host.getQueryManager().getStateMachine(receipt.queryId());
                 assertThat(local).isNotNull();
@@ -194,6 +197,27 @@ public final class LiveMetaQueryHost {
             var json = JsonMapperFactory.shared();
             assertEquals(json.valueToTree(Map.of("query_id", id, "state", "FINISHED")), json.readTree(body));
             assertThat(host.getQueryManager().getStateMachine(id)).isNull();
+            var profile = URI.create(base + "profile/" + id + "/json?history=true");
+            execute(client, HttpRequest.newBuilder(profile).GET(), 401);
+            execute(client, bearer(HttpRequest.newBuilder(profile).GET(), outsider), 403);
+            var retained = json.readTree(execute(client, bearer(HttpRequest.newBuilder(profile).GET(), member), 200));
+            assertEquals(id, retained.path("queryId").asText());
+            assertEquals("SHOW CATALOGS", retained.path("sql").asText());
+            assertThat(retained.path("success").asBoolean()).isTrue();
+            assertThat(retained.path("totals").path("wallTimeMs").asLong(-1)).isNotNegative();
+            assertThat(retained.has("tenantId") || retained.has("userId")).isFalse();
+            assertThat(host.getQueryManager().getStateMachine(id)).isNull();
+            if (setup.routes().quality() && Files.exists(setup.directory().resolve("audit-count-id"))) {
+                String count = Files.readString(setup.directory().resolve("audit-count-id"));
+                var lookup = URI.create(base + "profile/" + count + "/json?history=true");
+                assertThat(host.getQueryManager().getStateMachine(count)).isNull();
+                execute(client, bearer(HttpRequest.newBuilder(lookup).GET(), outsider), 403);
+                var audit = json.readTree(execute(client, bearer(HttpRequest.newBuilder(lookup).GET(), member), 200));
+                assertEquals(count, audit.path("queryId").asText());
+                assertEquals("SELECT COUNT(*) FROM lake.sales.orders", audit.path("sql").asText());
+                assertThat(audit.has("lineage") || audit.has("userId") || audit.has("tenantId")).isFalse();
+                assertThat(audit.path("attempts")).isEmpty();
+            }
             System.out.println("PASS history 401/403/404 and exact query_id plus FINISHED without local state");
             if (setup.routes().semantic()) {
                 String semantic = Files.readString(setup.directory().resolve("semantic-query-id"));

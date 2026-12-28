@@ -431,7 +431,10 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             byte[] configScope = host.map(scenario -> HexFormat.of().parseHex(scenario.catalogScope()))
                     .orElseGet(() -> fill(12));
             var summary = SourceBootstrapCodec.rosterSummary(sourceRows);
-            var sourcePolicy = new SourceBootstrapCodec.SourcePolicy(64, 1_048_576, 128, 64, 262_144,
+            // Two measured rules and their immutable selection, SQL receipts and retired
+            // sessions coexist with the independent post-restart schedule writer.
+            int sourceRowsLimit = host.filter(LiveQueryHostScenario::qualityResults).isPresent() ? 80 : 64;
+            var sourcePolicy = new SourceBootstrapCodec.SourcePolicy(sourceRowsLimit, 1_048_576, 128, 64, 262_144,
                     new SourceBootstrapCodec.FramePolicy(1, frameScope, "private/source-frame",
                             15 | (host.filter(LiveQueryHostScenario::semantic).isPresent() ? 16 : 0)
                                     | (workload == Scenario.READ_TASK
@@ -586,9 +589,11 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                         .setExactKeyPrefix(prefix);
                 var configured = executionPolicy.toBuilder().setJournalProvider(provider);
                 if (host.isPresent()) {
-                    // The remote quality scenario retains COUNT and RUN plus two distinct child anchors
-                    // across restart. Reserve their durable identities separately from the active lease limit.
-                    int retained = 16 + (host.orElseThrow().qualityResults() ? 4 : 0);
+                    // The remote quality scenario retains COUNT, RUN, a second CREATE and DROP,
+                    // plus four child anchors across restart. Keep the active lease limit unchanged.
+                    boolean remoteQuality = host.orElseThrow().qualityResults();
+                    int retained = 16 + (remoteQuality ? 8 : 0);
+                    if (remoteQuality) configured.setMaxTaskWindows(5);
                     configured.setMaxAnchors(retained).setMaxProtections(retained)
                             .setMaxJournalRecords(64).setMaxJournalBytes(2 * 1024 * 1024);
                 }

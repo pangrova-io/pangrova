@@ -25,18 +25,25 @@ catalog deployment, tenant membership and schema-wide `SELECT`. CREATE and
 DROP also require schema-wide `ALTER`. A grant attached only to a table name
 cannot establish rights over its current incarnation.
 
-For example, an owner can register and inspect a predicate, then remove it.
+With a dedicated quality result provider, the owner can also measure a
+predicate before removing it. The example uses a single-file managed Iceberg
+table with a BIGINT column named `id`.
 
 ```sql
 CREATE DATA QUALITY RULE positive ON lake.sales.orders CHECK (id > 0) SEVERITY WARNING;
 SHOW DATA QUALITY RULES ON lake.sales.orders;
+RUN DATA QUALITY CHECK ON lake.sales.orders;
 DROP DATA QUALITY RULE positive ON lake.sales.orders;
 ```
 
-This endpoint manages definitions only. It rejects a schedule and cannot
-execute `RUN DATA QUALITY CHECK` or enforce writes. Do not rely on these
-definitions for enforcement in a separate deployment. The dedicated endpoint
-does not read rules or results from the PostgreSQL governance store.
+The dedicated QUERY host uses Meta for definitions and measurements.
+It rejects scheduled definitions and does not enforce candidate writes.
+A manual read requires a signed, authorized snapshot, a Ready Worker
+with the Native runtime, and the versioned frame route described in
+[Coordinator configuration](../configuration/coordinator.md). The supported
+predicate compares a BIGINT field with a nonnegative integer using `>`.
+A row fails if the predicate is false or unknown. An unavailable source or
+unsupported plan fails the check without publishing a partial measurement.
 
 ### Maintenance discovery on Meta
 
@@ -56,8 +63,10 @@ previous holder's pending admission to launch a second query.
 
 ### Manual measurement records on Meta
 
-A manual measurement identifies one rule in one accepted execution for
-one tenant. The immutable payload includes the exact rule definition,
+One accepted execution measures up to 64 caller-owned rules in ascending
+rule ID order. The selection must fit in one page. An empty selection
+returns no rows. All measurements must agree on the source revisions
+and total row count. The immutable payload includes each rule definition,
 table UUID, execution identity, source revisions, counts and diagnostic
 result. A change of source revision or payload under the same logical
 event conflicts with the first reservation. The payload is limited to
@@ -71,8 +80,11 @@ authorize another upload. A provider can acknowledge an outstanding
 version after authority changes, but that acknowledgment alone cannot
 publish a result. Recovery verifies the event and execution index together.
 
-This storage protocol does not enable manual or scheduled evaluation on
-the dedicated QUERY endpoint.
+The Coordinator reads the committed batch through `ReadQualityResult`
+before returning the SQL rows. A lookup by any member rule checks the
+current table, owner and every rule in the batch. Dropping one rule
+prevents retrieval of the batch through a remaining rule. Recreating a
+rule under the same name never restores access to the old result.
 
 ### Governance service with a controlled table registry
 
@@ -335,8 +347,8 @@ SELECT * FROM system.lineage.path(
 
 > **SQL commands** include `CREATE DATA QUALITY RULE`, `DROP DATA QUALITY RULE`,
 > `SHOW DATA QUALITY RULES ON` and `RUN DATA QUALITY CHECK ON` in the ordinary
-> Coordinator statement dispatcher. Governance requires the durable metadata
-> datasource. Every command requires current active tenant membership and SELECT
+> Coordinator statement dispatcher. The controlled-table deployment uses its
+> durable metadata datasource. Every command requires current active tenant membership and SELECT
 > permission. CREATE and DROP also require ALTER TABLE. SHOW, RUN and DROP
 > apply only to rules owned by the caller's principal and tenant. Rule names
 > are unique within each tenant and stable table UUID. A duplicate cannot

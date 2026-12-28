@@ -7,16 +7,22 @@ import org.pangrova.governance.api.quality.QualityExecutionIdentity;
 import org.pangrova.governance.api.quality.QualityMeasurementPayload;
 import org.pangrova.governance.quality.executor.sql.SqlQualityRuleExecutor;
 
+import java.util.List;
+import java.util.function.Function;
+
 /** One previously authorized manual RUN. The parent-bound runner owns data access and split evidence. */
 @Internal
 public final class ManualQualityMeasurement {
     private ManualQualityMeasurement() {}
 
-    /** Evaluate one exact rule through the admitted query runner and require evidence before returning. */
+    /** Every rule belongs to one authorized selection. No intermediate object can be published. */
     public static QualityMeasurementPayload execute(String executionId, QualityExecutionIdentity subject,
-            DataQualityRule selected, GovernanceQueryRunner runner) {
-        QualityMeasurementPayload.requireSelection(executionId, subject, selected);
-        var result = QualityRuleEvaluation.execute(new SqlQualityRuleExecutor(runner), selected);
-        return QualityMeasurementPayload.capture(executionId, subject, selected, result);
+            long ruleRevision, List<DataQualityRule> selected,
+            Function<DataQualityRule, GovernanceQueryRunner> runner) {
+        var rules = List.copyOf(selected);
+        QualityMeasurementPayload.requireSelection(executionId, subject, ruleRevision, rules);
+        var results = rules.stream().map(rule -> QualityRuleEvaluation.execute(
+                new SqlQualityRuleExecutor(runner.apply(rule)), rule)).toList();
+        return QualityMeasurementPayload.capture(executionId, subject, ruleRevision, rules, results);
     }
 }

@@ -82,8 +82,14 @@ impl Selected<'_, '_> {
         &mut self,
         request: &QualityResultRequest,
     ) -> io::Result<Option<Box<QualityEvent>>> {
-        let key = quality_result_key(self.generation, &request.event_sha256().map_err(err)?)
-            .map_err(err)?;
+        self.quality_event_at(&request.event_sha256().map_err(err)?)
+    }
+
+    pub(in crate::source) fn quality_event_at(
+        &mut self,
+        event_key: &[u8; 32],
+    ) -> io::Result<Option<Box<QualityEvent>>> {
+        let key = quality_result_key(self.generation, event_key).map_err(err)?;
         let Some((revision, QualityCell::Result(event))) = self.table_cell(key)? else {
             return Ok(None);
         };

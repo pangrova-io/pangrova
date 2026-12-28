@@ -142,6 +142,14 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
         let (certificate, _permit) = self.admit(&request)?;
         quality::read(self, certificate, request.into_inner()).await
     }
+
+    async fn read_quality_result(
+        &self,
+        request: Request<wire::ReadQualityResultRequest>,
+    ) -> Result<Response<wire::ReadQualityResultResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        quality::result::read(self, certificate, request.into_inner()).await
+    }
     async fn read_semantic_view(
         &self,
         request: Request<wire::ReadSemanticViewRequest>,
