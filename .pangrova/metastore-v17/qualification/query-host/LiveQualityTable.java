@@ -20,6 +20,7 @@ import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
 import org.pangrova.filesystem.s3.object.VersionedTestBucket;
 
@@ -43,6 +44,9 @@ public final class LiveQualityTable {
     private static final int MAX_BYTES = 1024 * 1024;
     private final VersionedTestBucket bucket;
     private final Map<String, Original> originals = new LinkedHashMap<>();
+    private String manifestList;
+    private String manifest;
+    private String data;
     private String current;
     private long snapshotId;
 
@@ -52,7 +56,13 @@ public final class LiveQualityTable {
         this.bucket = bucket;
     }
 
-    public String warehouse() {
+    private String warehouse() {
+        String root = tableRoot();
+        assertTrue(root.endsWith("/sales/orders"));
+        return root.substring(0, root.length() - "/sales/orders".length());
+    }
+
+    private String tableRoot() {
         var location = bucket.location();
         return "s3://" + location.profile().bucket() + "/" + location.baseKey();
     }
@@ -68,6 +78,24 @@ public final class LiveQualityTable {
                 "native.storage.s3.secret-key", "${ENV:PANGROVA_QUALITY_SECRET}");
     }
 
+    public MetadataReceipt manifestList() {
+        return receipt(manifestList);
+    }
+
+    public MetadataReceipt manifest() {
+        return receipt(manifest);
+    }
+
+    public MetadataReceipt data() {
+        return receipt(data);
+    }
+
+    private MetadataReceipt receipt(String uri) {
+        var value = originals.get(uri);
+        return new MetadataReceipt(
+                uri, value.revision(), value.sha256());
+    }
+
     public ExactObjectRevision metadataRevision() {
         return originals.get(current).revision();
     }
@@ -80,7 +108,7 @@ public final class LiveQualityTable {
         assertTrue(originals.isEmpty());
         assertTrue(bucket.versions().isEmpty());
         var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
-        String root = warehouse() + "/sales/orders";
+        String root = tableRoot();
         try (var catalog = new InMemoryCatalog()) {
             catalog.initialize("lake", Map.of("warehouse", warehouse()));
             catalog.createNamespace(Namespace.of("sales"));
@@ -105,7 +133,10 @@ public final class LiveQualityTable {
             snapshotId = snapshot.snapshotId();
             var manifests = snapshot.allManifests(table.io());
             assertEquals(1, manifests.size());
-            for (var object : List.of(path, manifests.get(0).path(), snapshot.manifestListLocation(), before, current)) {
+            manifestList = snapshot.manifestListLocation();
+            manifest = manifests.get(0).path();
+            data = path;
+            for (var object : List.of(data, manifest, manifestList, before, current)) {
                 upload(table.io(), object);
             }
         }
@@ -113,8 +144,8 @@ public final class LiveQualityTable {
     }
 
     private void upload(FileIO source, String uri) throws IOException {
-        assertTrue(uri.startsWith(warehouse() + "/sales/orders/"));
-        String relative = uri.substring(warehouse().length() + 1);
+        assertTrue(uri.startsWith(tableRoot() + "/"));
+        String relative = uri.substring(tableRoot().length() + 1);
         try (var input = source.newInputFile(uri).newStream(); var access = bucket.newProvider()) {
             var bytes = input.readNBytes(MAX_BYTES + 1);
             assertTrue(bytes.length > 0 && bytes.length <= MAX_BYTES);
@@ -142,14 +173,14 @@ public final class LiveQualityTable {
             assertEquals(original.sha256(), Sha256Digests.sha256Hex(bytes));
             retained.put(entry.getKey(), original.revision());
         }
-        try (var exact = IcebergRetainedFileIO.open(warehouse(), bucket.location(), bucket.newProvider(),
+        try (var exact = IcebergRetainedFileIO.open(tableRoot(), bucket.location(), bucket.newProvider(),
                 retained, 64 * 1024, 8)) {
             assertThrows(IllegalArgumentException.class, () -> exact.newInputFile(current + ".unbound"));
             assertThrows(UnsupportedOperationException.class, () -> exact.newOutputFile(current));
             assertThrows(UnsupportedOperationException.class, () -> exact.deleteFile(current));
             var table = TableMetadataParser.read(exact, current);
             assertEquals(2, table.formatVersion());
-            assertEquals(warehouse() + "/sales/orders", table.location());
+            assertEquals(tableRoot(), table.location());
             assertEquals(1, table.previousFiles().size());
             var previousFile = table.previousFiles().get(0).file();
             assertThrows(IllegalArgumentException.class, () -> exact.requireRevision(current, retained.get(previousFile)));

@@ -779,6 +779,7 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
                             state.workerSelector(), outputStage));
                     return nativeReadReceiptPorts.bindNativeIndexResources(state.session().tenantId(), bound);
                 }, null);
+        fetched.selected().ifPresent(selected -> selected.bindPlan().accept(boundPlan.planBytes()));
         // Only the terminal stage owns the table write. Upstream stages must
         // produce their ExchangeRel shuffle output with a shuffle task binding.
         var writeConfig = queryContext == null

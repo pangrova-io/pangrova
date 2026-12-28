@@ -7,7 +7,24 @@ use meta_protocol::task::window::{
     TaskWindowSlot, TaskWindowState,
 };
 
-const OUTPUT: &[u8] = b"table-free-output/v1";
+pub(super) enum Issued {
+    TableFree(u64),
+    Iceberg(u64),
+}
+impl Issued {
+    pub(super) fn new(revision: u64, approval: &ReadTaskApproval) -> Self {
+        match &approval.iceberg {
+            Some(_) => Self::Iceberg(revision),
+            None => Self::TableFree(revision),
+        }
+    }
+    fn binding(self) -> (u64, &'static [u8]) {
+        match self {
+            Self::TableFree(r) => (r, b"table-free-output/v1"),
+            Self::Iceberg(r) => (r, b"iceberg-read-output/v1"),
+        }
+    }
+}
 
 /// A point lookup would miss a competing window or a second slot. Look ahead
 /// once and charge each selected physical record to the same read budget.
@@ -46,12 +63,13 @@ pub(super) fn select(
     route: &MetaScopeRoute,
     intent: &WorkerExecutionProofIntent,
     worker_sha256: [u8; 32],
-    accepted_revision: u64,
+    issued: Issued,
     now: InstantValue,
 ) -> io::Result<Option<Dispatch>> {
+    let (accepted_revision, window_id) = issued.binding();
     let identity = TaskWindowIdentity {
         execution_id: intent.execution.clone(),
-        window_id: OUTPUT.to_vec(),
+        window_id: window_id.to_vec(),
         attempt_number: 1,
     };
     let g = selected.generation;
@@ -95,7 +113,7 @@ pub(super) fn select(
     let (slot_revision, slot) = TaskWindowSlot::decode(raw).map_err(err)?;
     // Every slot transition writes the root. With one slot the two cuts are identical.
     if slot_revision != revision || slot.identity != identity || slot.slot_index != 0 {
-        return Err(err("table-free task window slot key or revision mismatch"));
+        return Err(err("read task window slot key or revision mismatch"));
     }
     root.validate_with_slots(std::slice::from_ref(&slot))
         .map_err(err)?;

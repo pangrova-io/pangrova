@@ -80,7 +80,7 @@ record LiveReadTask(MetaRoute root, MetaRoute execution, WorkerLease lease, Work
 
     private Active approval(EventFields fields, Instant end, WorkerExecutionAuthorityClient worker, WorkerLease lease) {
         var seal = seal(fields, end, lease);
-        var approval = TableFreeTaskApproval.sign(MetaWireCodec.encodeRoute(root),
+        var approval = ReadTaskApproval.sign(com.google.protobuf.ByteString.EMPTY, MetaWireCodec.encodeRoute(root),
                 seal, fields.subject().tenant(), fields.subject().principal(),
                 fields.acceptanceSha256(), lease.getFence().getIdentity().getWorkerId(),
                 fields.owner().enrollmentRevision(), end, leaf, key);
@@ -106,12 +106,12 @@ record LiveReadTask(MetaRoute root, MetaRoute execution, WorkerLease lease, Work
         var changed = seal.toBuilder().setDeadlineEpochMs(seal.getDeadlineEpochMs() - 1).build();
         new Active(worker, lease, changed, approval).requireDenied();
         // The enrolled signer may shorten approval, but cannot replace the roster seal.
-        var signedChange = TableFreeTaskApproval.sign(MetaWireCodec.encodeRoute(root),
+        var signedChange = ReadTaskApproval.sign(com.google.protobuf.ByteString.EMPTY, MetaWireCodec.encodeRoute(root),
                 changed, subject.tenant(), subject.principal(),
                 fields.acceptanceSha256(), workerId, fields.owner().enrollmentRevision(),
                 Instant.ofEpochMilli(changed.getDeadlineEpochMs()), leaf, key);
         new Active(worker, lease, changed, signedChange).requireDenied();
-        var wrongEvent = TableFreeTaskApproval.sign(MetaWireCodec.encodeRoute(root),
+        var wrongEvent = ReadTaskApproval.sign(com.google.protobuf.ByteString.EMPTY, MetaWireCodec.encodeRoute(root),
                 seal, subject.tenant(), subject.principal(),
                 "22".repeat(32), workerId, fields.owner().enrollmentRevision(), end, leaf, key);
         new Active(worker, lease, seal, wrongEvent).requireDenied();
@@ -129,7 +129,7 @@ record LiveReadTask(MetaRoute root, MetaRoute execution, WorkerLease lease, Work
 
     private void requireExpired(EventFields fields, Active active) {
         var expiry = Instant.now().plusMillis(500);
-        var shortProof = TableFreeTaskApproval.sign(MetaWireCodec.encodeRoute(root),
+        var shortProof = ReadTaskApproval.sign(com.google.protobuf.ByteString.EMPTY, MetaWireCodec.encodeRoute(root),
                 active.seal(), fields.subject().tenant(),
                 fields.subject().principal(), fields.acceptanceSha256(), lease.getFence().getIdentity().getWorkerId(),
                 fields.owner().enrollmentRevision(), expiry, leaf, key);

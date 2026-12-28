@@ -1734,6 +1734,7 @@ file {
     field { name: "status_deadline" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "statusDeadline" }
     field { name: "canonical_attempt_body" number: 13 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalAttemptBody" }
     field { name: "table_free_approval" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tableFreeApproval" }
+    field { name: "iceberg_read_approval" number: 15 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "icebergReadApproval" }
     oneof_decl { name: "_fencing_token" }
     oneof_decl { name: "_original_control_epoch" }
   }
@@ -1755,6 +1756,7 @@ file {
     field { name: "admission_seal_sha256" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "admissionSealSha256" }
     field { name: "original_control_epoch" number: 15 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "originalControlEpoch" proto3_optional: true }
     field { name: "table_free_approval_sha256" number: 16 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tableFreeApprovalSha256" }
+    field { name: "iceberg_read_approval_sha256" number: 17 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "icebergReadApprovalSha256" }
     oneof_decl { name: "_task_revision" }
     oneof_decl { name: "_worker_enrollment_revision" }
     oneof_decl { name: "_worker_registration_revision" }
@@ -3484,6 +3486,19 @@ file {
     oneof_decl { name: "_mask" }
   }
   message_type {
+    name: "IcebergReadMember"
+    field { name: "role" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.IcebergReadMember.Role" json_name: "role" }
+    field { name: "canonical_ref" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalRef" }
+    enum_type {
+      name: "Role"
+      value { name: "ROLE_UNSPECIFIED" number: 0 }
+      value { name: "MANIFEST_LIST" number: 1 }
+      value { name: "MANIFEST" number: 2 }
+      value { name: "DATA" number: 3 }
+      value { name: "DELETE" number: 4 }
+    }
+  }
+  message_type {
     name: "IcebergInputObservation"
     field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
     field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
@@ -3501,9 +3516,12 @@ file {
     field { name: "format_version" number: 16 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "formatVersion" }
     field { name: "row_filter" number: 10 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 2 json_name: "rowFilter" proto3_optional: true }
     field { name: "columns" number: 11 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IcebergReadColumn" json_name: "columns" }
+    field { name: "signed_roster_sha256" number: 17 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 3 json_name: "signedRosterSha256" proto3_optional: true }
+    field { name: "members" number: 18 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IcebergReadMember" json_name: "members" }
     oneof_decl { name: "provenance" }
     oneof_decl { name: "_previous_metadata_location" }
     oneof_decl { name: "_row_filter" }
+    oneof_decl { name: "_signed_roster_sha256" }
   }
   message_type {
     name: "ReadIcebergInputResponse"

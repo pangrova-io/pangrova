@@ -5,7 +5,7 @@ import io.grpc.StatusRuntimeException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.metastore.client.MetaCallDeadline;
-import org.pangrova.metastore.client.TableFreeTaskWindow;
+import org.pangrova.metastore.client.ReadTaskWindow;
 import org.pangrova.metastore.client.TaskWindowRecovery;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationReceipt;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
@@ -35,14 +35,15 @@ final class CoordinatorReadTaskWindows {
         tasks.addQueryRetirementListener(this::retire);
     }
 
-    void issue(CoordinatorMetaRuntime runtime, TaskWindowRecovery windows, TaskAdmissionSealRequest seal,
+    void issue(CoordinatorMetaRuntime runtime, TaskWindowRecovery windows, ReadTaskWindow.Source source,
+            TaskAdmissionSealRequest seal,
             String tenant, Instant expiry, Instant deadline, MetaCallDeadline workflow) throws IOException {
         String execution = seal.getAttempt().getQueryOrJobId();
         var custody = TaskWindowCustody.begin(admission, seal.getAttempt().getExecutionOwner().getOwnerIncarnation(),
                 execution);
         var roster = objects.put(custody, tenant, execution, TaskWindowObjects.Purpose.ROSTER, seal.toByteArray(),
                 workflow, () -> runtime.requireConfirmedReady(workflow));
-        var window = windows.tableFree(seal, roster.revision(), roster.sha256(), expiry);
+        var window = windows.readOutput(source, seal, roster.revision(), roster.sha256(), expiry);
         var pending = new Pending(runtime, windows, window, seal, tenant, custody);
         synchronized (outstanding) {
             if (outstanding.size() >= CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS
@@ -80,7 +81,7 @@ final class CoordinatorReadTaskWindows {
     private final class Pending {
         private final CoordinatorMetaRuntime runtime;
         private final TaskWindowRecovery windows;
-        private final TableFreeTaskWindow window;
+        private final ReadTaskWindow window;
         private final TaskAdmissionSealRequest seal;
         private final String tenant;
         private final TaskWindowCustody custody;
@@ -89,7 +90,7 @@ final class CoordinatorReadTaskWindows {
         private String terminalDigest;
         private volatile boolean released;
 
-        private Pending(CoordinatorMetaRuntime runtime, TaskWindowRecovery windows, TableFreeTaskWindow window,
+        private Pending(CoordinatorMetaRuntime runtime, TaskWindowRecovery windows, ReadTaskWindow window,
                 TaskAdmissionSealRequest seal, String tenant, TaskWindowCustody custody) {
             this.runtime = runtime;
             this.windows = windows;

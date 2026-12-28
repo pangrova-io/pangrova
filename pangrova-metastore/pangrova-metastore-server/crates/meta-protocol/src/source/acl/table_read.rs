@@ -32,6 +32,7 @@ pub struct IcebergReadPolicy {
     pub metadata_location: String,
     pub snapshot_id: u64,
     pub metadata: ImmutableObjectRef,
+    pub members: Vec<IcebergReadMember>,
     pub row_filter: Option<String>,
     pub columns: Vec<ReadColumn>,
 }
@@ -65,6 +66,7 @@ impl IcebergReadPolicy {
         framed(out, self.metadata_location.as_bytes())?;
         out.extend(self.snapshot_id.to_be_bytes());
         self.metadata.append(out, MAX_NATIVE_METADATA_BYTES)?;
+        self.append_members(out)?;
         option_text(out, &self.row_filter)?;
         out.extend((self.columns.len() as u16).to_be_bytes());
         let mut previous = 0;
@@ -104,6 +106,7 @@ impl IcebergReadPolicy {
             String::from_utf8(read_frame(r, MAX_LOCATION_BYTES)?).map_err(|_| CodecError::Utf8)?;
         let snapshot_id = r.u64()?;
         let metadata = ImmutableObjectRef::read(r, MAX_NATIVE_METADATA_BYTES)?;
+        let members = Self::read_members(r)?;
         let row_filter = read_option_text(r)?;
         let count = r.u16()? as usize;
         if !(1..=MAX_COLUMNS).contains(&count) {
@@ -129,6 +132,7 @@ impl IcebergReadPolicy {
             metadata_location,
             snapshot_id,
             metadata,
+            members,
             row_filter,
             columns,
         })
@@ -165,6 +169,7 @@ mod tests {
                 size_bytes: 512,
                 content_sha256: [9; 32],
             },
+            members: Vec::new(),
             row_filter: Some("id>3".into()),
             columns: vec![
                 ReadColumn {
@@ -183,6 +188,88 @@ mod tests {
         }
     }
 
+    fn covered() -> IcebergReadPolicy {
+        use IcebergReadRole::*;
+        let mut policy = original();
+        policy.members = [
+            (Data, "data/a.parquet"),
+            (Delete, "data/b.delete.parquet"),
+            (ManifestList, "metadata/list.avro"),
+            (Manifest, "metadata/part.avro"),
+        ]
+        .into_iter()
+        .map(|(role, name)| {
+            let id = role as u8;
+            IcebergReadMember {
+                role,
+                revision: ImmutableObjectRef {
+                    object_key: format!("warehouse/events/{name}"),
+                    version_id: format!("v{id}"),
+                    size_bytes: 100 + i64::from(id),
+                    content_sha256: [id; 32],
+                    ..policy.metadata.clone()
+                },
+            }
+        })
+        .collect();
+        policy
+    }
+
+    #[test]
+    fn iceberg_read_policy_signs_the_same_member_versions_as_java() {
+        assert!(original().roster_sha256().is_err());
+        let policy = covered();
+        let digest = policy.roster_sha256().unwrap();
+        assert_eq!(
+            crate::source::publication::hex(&digest),
+            "ecedfc760f4132b3e9e81c5ef7dfd27adb4edc9593778e19f9837b19925cd30f"
+        );
+        let cell = AclCell::IcebergRead(Box::new(policy.clone()));
+        let bytes = cell.encode(1).unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&bytes)),
+            "552dc75aacd04a55f7afaec93065fc5ca84b82ed3037450cc9bc936aebe31bdc"
+        );
+        assert_eq!(AclCell::decode(&bytes).unwrap(), (1, cell));
+        let differs = |change: fn(&mut IcebergReadPolicy)| {
+            let mut p = policy.clone();
+            change(&mut p);
+            assert_ne!(p.roster_sha256().unwrap(), digest);
+        };
+        differs(|p| p.snapshot_id += 1);
+        differs(|p| p.head_revision += 1);
+        differs(|p| p.table_uuid[0] ^= 1);
+        differs(|p| p.metadata.version_id.push('x'));
+        differs(|p| p.members[0].revision.version_id.push('x'));
+        differs(|p| p.members[0].revision.size_bytes += 1);
+        differs(|p| p.members[0].revision.content_sha256[0] ^= 1);
+        differs(|p| p.members[0].role = IcebergReadRole::Delete);
+        differs(|p| {
+            p.members.remove(1);
+        });
+    }
+
+    #[test]
+    fn iceberg_read_policy_denies_ambiguous_or_cross_table_membership() {
+        let reject = |change: fn(&mut IcebergReadPolicy)| {
+            let mut p = covered();
+            change(&mut p);
+            assert!(p.roster_sha256().is_err());
+            assert!(AclCell::IcebergRead(Box::new(p)).encode(1).is_err());
+        };
+        reject(|p| p.members[0].revision.object_key = "warehouse/events-old/data/a.parquet".into());
+        reject(|p| p.members[0].revision.provider = crate::object::ObjectProvider::Oss);
+        reject(|p| p.members[0].revision.scope_sha256[0] ^= 1);
+        reject(|p| p.members[0].revision.content_sha256 = [0; 32]);
+        reject(|p| p.members[1].revision = p.members[0].revision.clone());
+        reject(|p| p.members[3].revision = p.metadata.clone());
+        reject(|p| p.members[0].role = IcebergReadRole::ManifestList);
+        reject(|p| p.members[2].role = IcebergReadRole::Manifest);
+        reject(|p| p.members[3].role = IcebergReadRole::Data);
+        reject(|p| p.members.swap(0, 1));
+        reject(|p| p.members.resize(1025, p.members[0].clone()));
+    }
+
     #[test]
     fn iceberg_read_policy_matches_java_original_and_rejects_key_drift() {
         let cell = AclCell::IcebergRead(Box::new(original()));
@@ -194,7 +281,7 @@ mod tests {
         );
         assert_eq!(
             format!("{:x}", Sha256::digest(&raw)),
-            "706ca22592705bd62240c65ffa6366db07f4e09614d6bb78c392e486431ad743"
+            "f8a1f09bac0ab58e9faf342f40d50e312266e3c639b503db20e488faef5c7207"
         );
         assert_eq!(AclCell::decode(&raw).unwrap(), (1, cell));
         validate_source_relative_record(false, &key, &raw).unwrap();

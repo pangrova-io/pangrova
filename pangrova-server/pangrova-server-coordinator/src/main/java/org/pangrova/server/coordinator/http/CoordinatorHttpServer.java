@@ -337,19 +337,14 @@ public final class CoordinatorHttpServer {
 
     private static void registerCatalogRestResources(ResourceConfig config, CoordinatorHttpServerContext deps) {
         config.register(new OAuth2TokenResource());
-        if (deps.metadataService() != null) {
-            // The catalog endpoints act on the caller's identity and tenant, so they are only exposed
-            // when authentication, tenant resolution and authorization are all wired. Without them the
-            // endpoints are absent rather than anonymous, and the rest of the coordinator still starts.
-            if (deps.authenticationManager() != null && deps.tenantResolver() != null
-                    && deps.accessControl() != null) {
-                CatalogRestOperations operations =
-                        new CatalogRestOperations(deps.metadataService(), deps.accessControl());
-                config.register(new CatalogRestResource(operations, deps.tenantResolver()));
-            }
-            if (deps.internalAuthSecret() != null && !deps.internalAuthSecret().isBlank()) {
-                config.register(new CatalogDeploymentResource(deps.metadataService()));
-            }
+        if (deps.catalogDeployments() == null || deps.authenticationManager() == null) return;
+        if (deps.catalogDeployments() instanceof org.pangrova.metadata.api.resolution.MetadataService metadata
+                && deps.tenantResolver() != null && deps.accessControl() != null) {
+            var operations = new CatalogRestOperations(metadata, deps.accessControl());
+            config.register(new CatalogRestResource(operations, deps.tenantResolver()));
+        }
+        if (deps.internalAuthSecret() != null && !deps.internalAuthSecret().isBlank()) {
+            config.register(new CatalogDeploymentResource(deps.catalogDeployments()));
         }
     }
 

@@ -817,6 +817,20 @@ message IcebergReadColumn {
 
 // A missing policy or an unverified head is unavailable. Never project a
 // partial column roster. The held observation cannot authorize a Worker.
+// A signed SDK roster is separate from a native membership proof. Its entries
+// are canonical, ordered by object key and scoped to the exact metadata version.
+message IcebergReadMember {
+  enum Role {
+    ROLE_UNSPECIFIED = 0;
+    MANIFEST_LIST = 1;
+    MANIFEST = 2;
+    DATA = 3;
+    DELETE = 4;
+  }
+  Role role = 1;
+  bytes canonical_ref = 2;
+}
+
 message IcebergInputObservation {
   ReadRoute route = 1;
   RaftLogId applied = 2;
@@ -837,6 +851,8 @@ message IcebergInputObservation {
   uint32 format_version = 16;
   optional string row_filter = 10;
   repeated IcebergReadColumn columns = 11;
+  optional bytes signed_roster_sha256 = 17;
+  repeated IcebergReadMember members = 18;
 }
 
 message ReadIcebergInputResponse {

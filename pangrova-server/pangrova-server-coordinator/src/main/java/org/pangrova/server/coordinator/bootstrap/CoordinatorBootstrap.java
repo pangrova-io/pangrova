@@ -756,7 +756,8 @@ public final class CoordinatorBootstrap {
                 observability.tracingProvider(), security.authenticationManager(),
                 query.taskStatusReceiver(), query, query.workerManager(),
                 moduleBootstrap.getCdcLifecycleManager(), this,
-                metadataBootstrap != null ? metadataBootstrap.metadataService() : null);
+                dedicatedMetaQuery() ? new MetaWorkerCatalogLookup(metaRuntime, metaCatalogProjection)
+                        : metadataBootstrap != null ? metadataBootstrap.metadataService() : null);
     }
 
     org.pangrova.server.coordinator.http.endpoint.copy.CopySourceReadResource copySourceReadResource() {

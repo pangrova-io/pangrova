@@ -11,11 +11,18 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataObject;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
 import org.pangrova.connector.api.metadata.ManagedIcebergDeclaration;
+import org.pangrova.connector.api.metadata.SelectedTableRead;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.protocol.source.CanonicalConnectorSplit;
+import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 
 import java.net.URI;
@@ -73,7 +80,55 @@ class IcebergManagedDeclarationTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
-    private record Original(UUID uuid, String root, long snapshot, MetadataObject metadata) {}
+    private static final SourceCatalogDeclaration CATALOG = new SourceCatalogDeclaration(
+            new SourceCatalogDeployment("lake", "iceberg-inc", 1), "iceberg",
+            Map.of("type", "meta", "warehouse", "s3://bucket/lake", "native.storage.s3.region", "us-east-1",
+                    "native.storage.s3.endpoint", "https://storage.example.invalid",
+                    "native.storage.s3.path-style-access", "true", "native.storage.s3.tls-enabled", "true"),
+            java.util.Set.of("tenant-a"), new IcebergConnectorFactory().storageContract());
+
+    @Test
+    void bindsOneCompleteParquetSplitAndRejectsMembershipSubstitution() throws Exception {
+        var original = original();
+        var selected = decoder.bind(TABLE, original.uuid(), original.root(), original.snapshot(), FIELDS,
+                original.metadata());
+        var read = new SelectedTableRead("tenant-a", "lake-owner", 1, CATALOG.deployment(),
+                new QualifiedTableName("lake", "sales", "orders"),
+                selected.schemaIdentity().orElseThrow().tableIdentity(),
+                2, original.snapshot(), Sha256Digests.sha256Hex("head"), original.metadata().receipt());
+        var data = original.data();
+        var split = CanonicalConnectorSplit.from(decoder.planSingleFile(CATALOG, read, original.metadata(),
+                original.list(), original.manifest(), data));
+        assertThat(ExactSourceReadContract.require(split)).isEqualTo(data.revision());
+        assertThat(split.getStartOffset()).isZero();
+        assertThat(split.getLength()).isEqualTo(data.revision().sizeBytes());
+        assertThat(split.getIcebergExactTableRoot()).isEqualTo(original.root());
+        assertThat(split.getFileDetail().getIceberg().getSnapshotId()).isEqualTo(original.snapshot());
+        assertThat(split.getFileDetail().getIceberg().getDeleteFilesCount()).isZero();
+        assertThatThrownBy(() -> decoder.planSingleFile(CATALOG, read, original.metadata(),
+                original.manifest(), original.list(), data)).isInstanceOf(IllegalArgumentException.class);
+        var other = object(original.root() + "/data/other.parquet", "v3", new byte[100]).receipt();
+        assertThatThrownBy(() -> decoder.planSingleFile(CATALOG, read, original.metadata(),
+                original.list(), original.manifest(), other)).isInstanceOf(IllegalArgumentException.class);
+        var revision = data.revision();
+        var foreign = new ExactObjectRevision(StorageType.S3, Sha256Digests.sha256Hex("another route"),
+                revision.objectKey(), revision.versionId(), revision.sizeBytes());
+        assertThatThrownBy(() -> decoder.planSingleFile(CATALOG, read, original.metadata(), original.list(),
+                original.manifest(), new MetadataReceipt(data.uri(), foreign, data.sha256())))
+                .isInstanceOf(PangrovaException.class);
+        var copy = object(original.metadata().receipt().uri(), "version-2", original.metadata().bytes());
+        assertThatThrownBy(() -> decoder.planSingleFile(CATALOG, read, copy,
+                original.list(), original.manifest(), data)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private record Original(UUID uuid, String root, long snapshot, MetadataObject metadata,
+            MetadataObject list, MetadataObject manifest, MetadataReceipt data) {}
+
+    private static MetadataObject read(BaseTable table, String uri) throws Exception {
+        try (var input = table.io().newInputFile(uri).newStream()) {
+            return object(uri, "version-1", input.readAllBytes());
+        }
+    }
 
     private static Original original() throws Exception {
         try (var catalog = new InMemoryCatalog()) {
@@ -88,15 +143,18 @@ class IcebergManagedDeclarationTest {
                     .withFileSizeInBytes(100).withRecordCount(1).build()).commit();
             var current = table.operations().current();
             var uri = current.metadataFileLocation();
-            try (var input = table.io().newInputFile(uri).newStream()) {
-                return new Original(UUID.fromString(current.uuid()), current.location(),
-                        current.currentSnapshot().snapshotId(), object(uri, "version-1", input.readAllBytes()));
-            }
+            var snapshot = current.currentSnapshot();
+            return new Original(UUID.fromString(current.uuid()), current.location(), snapshot.snapshotId(),
+                    read(table, uri), read(table, snapshot.manifestListLocation()),
+                    read(table, snapshot.allManifests(table.io()).get(0).path()),
+                    object(table.location() + "/data/part.parquet", "v3", new byte[100]).receipt());
         }
     }
 
     private static MetadataObject object(String uri, String version, byte[] bytes) {
-        var revision = new ExactObjectRevision(StorageType.S3, Sha256Digests.sha256Hex("scope"),
+        var root = "s3://bucket/lake/sales/orders";
+        var route = IcebergStorageProfile.exactTableLocation(root, StorageType.S3, CATALOG.properties());
+        var revision = new ExactObjectRevision(StorageType.S3, route.revisionScopeSha256(),
                 URI.create(uri).getPath().substring(1), version, bytes.length);
         return new MetadataObject(new MetadataReceipt(uri, revision, Sha256Digests.sha256Hex(bytes)), bytes);
     }

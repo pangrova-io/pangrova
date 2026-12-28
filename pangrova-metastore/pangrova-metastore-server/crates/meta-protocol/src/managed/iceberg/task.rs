@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Signed coordinates for an ordinary single-file Iceberg read. Membership,
+//! privileges and exact metadata are always reselected by the authority.
+use super::{
+    IcebergInput, IcebergInputProvenance, IcebergInputRequest, IcebergReadPurpose, IcebergSnapshot,
+};
+use crate::source::acl::IcebergReadRole;
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, Debug)]
+pub struct IcebergTaskSelection {
+    pub authorization_revision: u64,
+    pub catalog: String,
+    pub catalog_incarnation: String,
+    pub catalog_revision: u64,
+    pub schema: String,
+    pub table: String,
+    pub table_uuid: [u8; 16],
+    pub snapshot: IcebergSnapshot,
+    pub roster_sha256: [u8; 32],
+    pub data_sha256: [u8; 32],
+}
+
+impl IcebergTaskSelection {
+    pub fn request(&self, tenant: &str, principal: &str) -> Option<IcebergInputRequest> {
+        let request = IcebergInputRequest {
+            tenant: tenant.into(),
+            principal: principal.into(),
+            authorization_revision: self.authorization_revision,
+            catalog: self.catalog.clone(),
+            catalog_incarnation: self.catalog_incarnation.clone(),
+            catalog_revision: self.catalog_revision,
+            schema: self.schema.clone(),
+            table: self.table.clone(),
+            table_uuid: Some(self.table_uuid),
+            snapshot: Some(self.snapshot.clone()),
+            purpose: IcebergReadPurpose::Select,
+        };
+        request.validate().ok()?;
+        Some(request)
+    }
+
+    /// The Worker can compare the exact revision in its physical split. The
+    /// separately signed roster pins the content digest and all SDK members.
+    pub fn admits(&self, input: &IcebergInput) -> bool {
+        let p = &input.policy;
+        if input.provenance != IcebergInputProvenance::SignedMetadata
+            || input.snapshot != self.snapshot
+            || input.table.table_uuid != self.table_uuid
+            || p.members.is_empty()
+            || p.row_filter.is_some()
+            || p.columns.is_empty()
+            || p.columns.iter().any(|c| !c.readable || c.mask.is_some())
+            || p.roster_sha256().ok() != Some(self.roster_sha256)
+        {
+            return false;
+        }
+        let mut files = p
+            .members
+            .iter()
+            .filter(|m| matches!(m.role, IcebergReadRole::Data | IcebergReadRole::Delete));
+        let Some(data) = files.next() else {
+            return false;
+        };
+        if data.role != IcebergReadRole::Data || files.next().is_some() {
+            return false;
+        }
+        let Ok(raw) = data.canonical_reference() else {
+            return false;
+        };
+        let Some(revision) = raw.strip_suffix(&data.revision.content_sha256) else {
+            return false;
+        };
+        let mut message = b"PANGROVA-ICEBERG-SPLIT-V1\0".to_vec();
+        if super::framed(&mut message, input.table.location.as_bytes()).is_err() {
+            return false;
+        }
+        message.extend(revision);
+        <[u8; 32]>::from(Sha256::digest(message)) == self.data_sha256
+    }
+}

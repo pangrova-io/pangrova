@@ -20,7 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** One authorization-only probe. No SubmitTask sender or Worker task owner exists in this fixture. */
-record LiveReadWindow(TaskWindowRecovery windows, TableFreeTaskWindow window, TaskWindowMutationRequest dispatch,
+record LiveReadWindow(TaskWindowRecovery windows, ReadTaskWindow window, TaskWindowMutationRequest dispatch,
         LocalVersionedObjects storage, Instant deadline) {
     private static final String SCOPE = "0b".repeat(32);
 
@@ -30,7 +30,7 @@ record LiveReadWindow(TaskWindowRecovery windows, TableFreeTaskWindow window, Ta
         var seal = current.seal();
         var storage = new LocalVersionedObjects(Files.createTempDirectory(directory, "private-task-window"));
         var ref = retain(storage, seal.getAttempt().getQueryOrJobId(), "roster", seal.toByteArray());
-        var window = windows.tableFree(seal, ref.revision(), ref.contentSha256(),
+        var window = windows.readOutput(ReadTaskWindow.Source.TABLE_FREE, seal, ref.revision(), ref.contentSha256(),
                 Instant.ofEpochMilli(seal.getDeadlineEpochMs()));
         var opened = window.open(operation(), deadline).submit();
         assertTrue(opened.getReceipt().hasOpened(), opened::toString);

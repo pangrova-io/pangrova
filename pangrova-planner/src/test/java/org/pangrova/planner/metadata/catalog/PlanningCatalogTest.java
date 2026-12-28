@@ -42,6 +42,31 @@ class PlanningCatalogTest {
             Optional.of("sales"), Map.of("tenant_id", "tenant", "queryId", "q"), Optional.of(catalog));
 
     @Test
+    void onlySelectedWholeTableCountCanRunInOneOutputStage() {
+        var selected = PlanningSnapshotSelectors.bind(session, Map.of("lake.sales.orders", 77L));
+        var compiler = new org.pangrova.planner.analysis.SqlCompiler(planner(selected),
+                new org.pangrova.planner.substrait.SubstraitConverter(),
+                new org.pangrova.planner.substrait.SubstraitPlanSerializer());
+        var query = compiler.compileToPlannedQuery("SELECT COUNT(*) FROM lake.sales.orders");
+        var plan = compiler.fragmentQueryForCluster(query, 4, ignored -> 1, true);
+        assertThat(plan.stages()).hasSize(1);
+        var stage = plan.stages().get(0);
+        assertThat(stage.taskType()).isEqualTo("OUTPUT");
+        assertThat(stage.parallelism()).isOne();
+        var wire = stage.fragment().compileStagePlan(compiler, query.columnNames()).plan();
+        var count = wire.getRelations(0).getRoot().getInput().getAggregate();
+        assertThat(count.getInput().getRead().getNamedTable().getNamesList())
+                .containsExactly("lake", "sales", "orders");
+        assertThat(count.getMeasures(0).getMeasure().getArguments(0).getValue().getLiteral().getBoolean()).isTrue();
+        for (String sql : List.of("SELECT COUNT(*) FROM lake.sales.orders WHERE id > 0",
+                "SELECT COUNT(DISTINCT id) FROM lake.sales.orders", "SELECT SUM(id) FROM lake.sales.orders")) {
+            var other = compiler.compileToPlannedQuery(sql);
+            assertThat(compiler.fragmentQueryForCluster(other, 4, ignored -> 1, true).stages())
+                    .as(sql).hasSizeGreaterThan(1);
+        }
+    }
+
+    @Test
     void plansCountAgainstOneSignedSelectionWithoutRequiringListingPrivileges() {
         var selected = PlanningSnapshotSelectors.bind(session, Map.of("lake.sales.orders", 77L));
         var planner = planner(selected);

@@ -8,7 +8,6 @@ import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
 import org.pangrova.protocol.v2.OrdinaryOssWritePolicy.ServerSideEncryption;
 import org.pangrova.protocol.v2.QualifiedManagedOssParquetRead;
 import org.pangrova.protocol.v2.TaskRequest;
-import org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner;
 
 import java.util.Map;
 
@@ -45,15 +44,6 @@ final class ManagedOssParquetRead {
         } finally {
             if (!transferred) declaration.close();
         }
-    }
-
-    static void requireCurrent(TaskRequest task, CurrentOwner owner) {
-        var attempt = task.getAttempt();
-        if (!owner.workerExecutionIdentity().toProto().equals(attempt.getWorkerExecutionIdentity())
-                || task.getDeadlineEpochMs() <= System.currentTimeMillis()) {
-            throw new IllegalStateException("Managed OSS read lost its original Worker or deadline");
-        }
-        owner.verifyCurrentOwner(attempt);
     }
 
     private void requireRoute(Map<String, String> raw) {

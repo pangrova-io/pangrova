@@ -11,7 +11,7 @@ import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
 import org.pangrova.server.coordinator.http.endpoint.AuthenticationFilter;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
-import org.pangrova.metadata.api.resolution.MetadataService;
+import org.pangrova.metadata.api.catalog.CatalogDeploymentLookup;
 import org.pangrova.protocol.rest.catalog.CatalogDeploymentResponse;
 
 /** Authenticated internal endpoint for exact catalog revision deployment. */
@@ -19,10 +19,10 @@ import org.pangrova.protocol.rest.catalog.CatalogDeploymentResponse;
 @Produces(MediaType.APPLICATION_JSON)
 public final class CatalogDeploymentResource {
 
-    private final MetadataService metadataService;
+    private final CatalogDeploymentLookup catalogDeployments;
 
-    public CatalogDeploymentResource(MetadataService metadataService) {
-        this.metadataService = java.util.Objects.requireNonNull(metadataService, "metadataService");
+    public CatalogDeploymentResource(CatalogDeploymentLookup catalogDeployments) {
+        this.catalogDeployments = java.util.Objects.requireNonNull(catalogDeployments, "catalogDeployments");
     }
 
     /** Returns deployment information for a catalog. */
@@ -38,7 +38,7 @@ public final class CatalogDeploymentResource {
                 || incarnation == null || incarnation.isBlank() || revision <= 0) {
             throw new NotFoundException();
         }
-        CatalogDescriptor descriptor = metadataService.findCatalogDescriptorRevision(
+        CatalogDescriptor descriptor = catalogDeployments.findCatalogDescriptorRevision(
                 catalog, incarnation, revision).orElseThrow(NotFoundException::new);
         return new CatalogDeploymentResponse(
                 descriptor.name(), descriptor.provider(), descriptor.incarnationId(),

@@ -214,7 +214,7 @@ class TaskResourceMetaAdmissionTest {
     }
 
     @Test
-    void tableFreeApprovalMustReachItsDedicatedAuthorityAndRemainOutsideTheSeal() throws Exception {
+    void readApprovalMustReachItsDedicatedAuthorityAndRemainOutsideTheSeal() throws Exception {
         try (var manager = TaskManager.forHttpWiringOnly()) {
             var authority = new ReadAuthority();
             manager.configureMetaTaskAdmission(authority);

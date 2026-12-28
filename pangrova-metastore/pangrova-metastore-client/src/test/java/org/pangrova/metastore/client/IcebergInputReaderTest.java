@@ -8,17 +8,23 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.SourceBootstrapCodec.ReadMember;
+import org.pangrova.metastore.client.SourceBootstrapCodec.ReadMemberKind;
+import org.pangrova.metastore.client.SourceBootstrapCodec.ReadSnapshot;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.IcebergInputObservation;
 import org.pangrova.protocol.meta.v1.IcebergInputSnapshot;
 import org.pangrova.protocol.meta.v1.IcebergMetadataSelection;
 import org.pangrova.protocol.meta.v1.IcebergReadColumn;
+import org.pangrova.protocol.meta.v1.IcebergReadMember;
 import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.ReadIcebergInputRequest;
 
 import java.time.Instant;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -53,6 +59,72 @@ class IcebergInputReaderTest {
                 .addColumns(IcebergReadColumn.newBuilder().setFieldId(3).setName("secret").setReadable(false));
         value.getSnapshotBuilder().setHeadSha256(IcebergInputReader.signedHead(value.build()));
         return value;
+    }
+
+    private static TransferObject object(String key, String version) {
+        return new TransferObject(new ExactObjectRevision(StorageType.S3, FILE.scopeSha256(), key, version, 250),
+                "ab".repeat(32));
+    }
+
+    private static ByteString reference(TransferObject object) {
+        return ByteString.copyFrom(SourceCatalogIntentCodec.encode(object::encodeTo));
+    }
+
+    private IcebergInputObservation.Builder signedRoster() {
+        var metadata = object("orders/metadata/v2.json", "v1");
+        var members = List.of(new ReadMember(ReadMemberKind.DATA, object("orders/data/a.parquet", "data")),
+                new ReadMember(ReadMemberKind.MANIFEST_LIST, object("orders/metadata/list.avro", "list")),
+                new ReadMember(ReadMemberKind.MANIFEST, object("orders/metadata/part.avro", "manifest")));
+        var snapshot = new ReadSnapshot(3, "s3://bucket/orders/metadata/v2.json", 21, metadata, members);
+        var uuid = UUID.fromString("abababab-abab-abab-abab-abababababab");
+        var value = observation().setMetadataLocation(snapshot.metadataLocation())
+                .setCanonicalMetadataRef(reference(metadata))
+                .setSignedRosterSha256(IcebergReadRoster.digest(uuid, snapshot));
+        for (var member : members) {
+            value.addMembers(IcebergReadMember.newBuilder().setRoleValue(member.kind().tag)
+                    .setCanonicalRef(reference(member.object())));
+        }
+        value.getSnapshotBuilder().setHeadSha256(IcebergInputReader.signedHead(value.build()));
+        return value;
+    }
+
+    @Test
+    void signedMembersStaySeparateFromNativeProofsAndRejectMissingOrReplacedVersions() {
+        var value = signedRoster();
+        var input = IcebergInputReader.decode(request, value.build(), deadline);
+        assertTrue(input.membershipSha256().isEmpty());
+        assertTrue(input.signedRosterSha256().isPresent());
+        assertEquals(3, input.members().size());
+        assertEquals(ReadMemberKind.DATA, input.members().get(0).kind());
+        assertEquals("data", input.members().get(0).object().versionId());
+        rejectRoster(v -> v.setMembershipSha256(DIGEST));
+        rejectRoster(v -> v.setTableLocation("s3://bucket/other"));
+        rejectRoster(v -> v.setMetadataLocation("s3://bucket/orders/metadata/nested/metadata/v2.json"));
+        rejectRoster(v -> v.clearMembers());
+        rejectRoster(v -> v.clearSignedRosterSha256());
+        rejectRoster(v -> v.clearSignedRosterSha256().clearMembers());
+        rejectRoster(v -> v.setSignedRosterSha256(DIGEST));
+        rejectRoster(v -> v.removeMembers(0));
+        rejectRoster(v -> v.getMembersBuilder(0).setRoleValue(0));
+        rejectRoster(v -> v.getMembersBuilder(0).setRoleValue(7));
+        rejectRoster(v -> v.getMembersBuilder(0).setRole(IcebergReadMember.Role.DELETE));
+        rejectRoster(v -> v.getMembersBuilder(0).setCanonicalRef(reference(object("orders/data/a.parquet", "old"))));
+        rejectRoster(v -> v.getMembersBuilder(0).setCanonicalRef(v.getMembers(1).getCanonicalRef()));
+        rejectRoster(v -> v.getMembersBuilder(0).clearCanonicalRef());
+    }
+
+    private void rejectRoster(Consumer<IcebergInputObservation.Builder> change) {
+        var value = signedRoster();
+        var pinned = request.toBuilder().setSnapshot(value.getSnapshot()).build();
+        change.accept(value);
+        if (value.hasSignedRosterSha256()) {
+            value.getSnapshotBuilder().setHeadSha256(IcebergInputReader.signedHead(value.build()));
+        }
+        assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                () -> IcebergInputReader.decode(request, value.build(), deadline)).getStatus().getCode());
+        assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                () -> IcebergInputReader.decode(pinned, value.setSelection(pinned).build(), deadline))
+                .getStatus().getCode());
     }
 
     @Test

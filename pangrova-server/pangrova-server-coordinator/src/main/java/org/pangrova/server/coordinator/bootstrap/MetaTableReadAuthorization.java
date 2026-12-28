@@ -3,6 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.metadata.SelectedTableRead;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
 import org.pangrova.metastore.client.IcebergInputReader;
 import org.pangrova.metastore.client.IcebergInputReader.Column;
 import org.pangrova.metastore.client.IcebergInputReader.Input;
@@ -46,6 +47,13 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
         if (access == null) {
             access = catalogs.read(read.tenant(), user.principal());
         }
+        selected.put(key, load(read, access).policy());
+    }
+
+    record Authorized(CatalogSnapshot catalog, IcebergInputReader.Target target, Input input, Policy policy) {}
+
+    static Authorized load(SelectedTableRead read, CoordinatorMetaCatalogAuthority.Access access) {
+        var key = read.name();
         var deployment = read.deployment();
         var catalog = access.catalog(key.catalog()).orElseThrow(MetaTableReadAuthorization::denied);
         if (!read.tenant().equals(access.tenant()) || read.authorizationRevision() != access.revision()
@@ -61,8 +69,9 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
                 Optional.of(UUID.fromString(read.identity().formatTableUuid())), Optional.of(snapshot),
                 Optional.empty(), access.deadline(), access.workflow());
         if (!(result instanceof Input input)) throw denied();
-        selected.put(key, Policy.require(read, input));
+        var policy = Policy.require(read, input);
         access.requireLive();
+        return new Authorized(catalog, target, input, policy);
     }
 
     record Policy(SelectedTableRead read, Optional<String> rowFilter, Map<String, Column> columns) {

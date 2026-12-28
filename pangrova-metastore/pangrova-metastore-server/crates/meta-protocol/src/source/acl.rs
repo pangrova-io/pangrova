@@ -8,8 +8,10 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
+mod read_members;
 mod scopes;
 mod table_read;
+pub use read_members::{IcebergReadMember, IcebergReadRole};
 pub use scopes::ScopePrivileges;
 pub use table_read::{IcebergReadPolicy, ReadColumn};
 

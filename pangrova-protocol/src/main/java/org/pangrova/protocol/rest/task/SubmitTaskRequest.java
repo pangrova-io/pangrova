@@ -29,13 +29,15 @@ public final class SubmitTaskRequest {
     /** Maximum encoded task body admitted by the Worker HTTP control endpoint. */
     public static final int MAX_HTTP_BODY_BYTES = 128 * 1024 * 1024;
 
+    /** A reserved prefix outside the length range of a framed table-free tenant. */
+    public static final ByteString ICEBERG_READ_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'I', 'C', 'E'});
     private static final int SHA256_BYTES = 32;
-    public static final int MAX_TABLE_FREE_APPROVAL_BYTES = 3072;
+    public static final int MAX_READ_APPROVAL_BYTES = 3072;
 
     private final TaskRequest taskRequest;
     private final CopySourceReadHttp.RedeemRequest copySourceRead;
     private final ByteString copyTaskBytes;
-    private final ByteString tableFreeApproval;
+    private final ByteString readApproval;
 
     private SubmitTaskRequest(TaskRequest taskRequest, ByteString copyTaskBytes,
                               CopySourceReadHttp.RedeemRequest copySourceRead) {
@@ -44,7 +46,7 @@ public final class SubmitTaskRequest {
 
     private SubmitTaskRequest(TaskRequest taskRequest, ByteString copyTaskBytes,
             CopySourceReadHttp.RedeemRequest copySourceRead, ByteString approval) {
-        this.tableFreeApproval = approval;
+        this.readApproval = approval;
         this.taskRequest = Objects.requireNonNull(taskRequest, "taskRequest must not be null");
         if (taskRequest.getSerializedSize() == 0) {
             throw new IllegalArgumentException("Canonical TaskRequest must not be empty");
@@ -69,6 +71,12 @@ public final class SubmitTaskRequest {
             throw new IllegalArgumentException("Unexpected fields in task submission");
         }
         var approval = envelope.getTableFreeApproval();
+        var iceberg = envelope.getIcebergReadApproval();
+        if (approval.startsWith(ICEBERG_READ_PREFIX)
+                || !iceberg.isEmpty() && (!approval.isEmpty() || !iceberg.startsWith(ICEBERG_READ_PREFIX))) {
+            throw new IllegalArgumentException("Conflicting task read purposes");
+        }
+        if (!iceberg.isEmpty()) approval = iceberg;
         if (!approval.isEmpty()) {
             if (!envelope.hasTask()) throw new IllegalArgumentException("Approval requires an ordinary task");
             requireReadTask(envelope.getTask(), approval);
@@ -117,7 +125,7 @@ public final class SubmitTaskRequest {
         if (taskRequest == bound) {
             return this;
         }
-        if (!tableFreeApproval.isEmpty()) {
+        if (!readApproval.isEmpty()) {
             throw new IllegalArgumentException("Cannot rebind a task after approval");
         }
         if (copySourceRead == null) {
@@ -132,30 +140,34 @@ public final class SubmitTaskRequest {
 
     /** Serializes the task once into the HTTP body. */
     public byte[] encode() {
-        return encode(tableFreeApproval);
+        return encode(readApproval);
     }
 
-    public ByteString tableFreeApproval() {
-        return tableFreeApproval;
+    public ByteString readApproval() {
+        return readApproval;
     }
 
     private static void requireReadTask(TaskRequest task, ByteString approval) {
-        if (approval.size() > MAX_TABLE_FREE_APPROVAL_BYTES
+        if (approval.size() > MAX_READ_APPROVAL_BYTES
                 || task.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ) {
-            throw new IllegalArgumentException("Invalid table-free task approval");
+            throw new IllegalArgumentException("Invalid task read approval");
         }
     }
 
     /** Attach a detached approval after final binding, leaving the Native request unchanged. */
     public byte[] encode(ByteString approval) {
-        if (!tableFreeApproval.isEmpty() && !tableFreeApproval.equals(approval)) {
+        if (!readApproval.isEmpty() && !readApproval.equals(approval)) {
             throw new IllegalArgumentException("Cannot replace task approval");
         }
         var envelope = TaskSubmission.newBuilder();
         if (!approval.isEmpty()) {
             if (copySourceRead != null) throw new IllegalArgumentException("COPY cannot carry a read approval");
             requireReadTask(taskRequest, approval);
-            envelope.setTableFreeApproval(approval);
+            if (approval.startsWith(ICEBERG_READ_PREFIX)) {
+                envelope.setIcebergReadApproval(approval);
+            } else {
+                envelope.setTableFreeApproval(approval);
+            }
         }
         if (copySourceRead == null) {
             return encodeEnvelope(envelope.setTask(taskRequest).build());
@@ -223,14 +235,14 @@ public final class SubmitTaskRequest {
         return this == other
                 || other instanceof SubmitTaskRequest that
                 && taskRequest.equals(that.taskRequest)
-                && tableFreeApproval.equals(that.tableFreeApproval)
+                && readApproval.equals(that.readApproval)
                 && Objects.equals(copySourceRead, that.copySourceRead)
                 && Objects.equals(copyTaskBytes, that.copyTaskBytes);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(taskRequest, copySourceRead, copyTaskBytes, tableFreeApproval);
+        return Objects.hash(taskRequest, copySourceRead, copyTaskBytes, readApproval);
     }
 
     @Override

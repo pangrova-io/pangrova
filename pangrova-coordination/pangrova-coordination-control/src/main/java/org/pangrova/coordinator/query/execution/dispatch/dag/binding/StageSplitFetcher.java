@@ -44,7 +44,12 @@ public final class StageSplitFetcher {
     }
 
     /** The enumerated splits and the exact compilation observations that admitted them. */
-    public record FetchedSplits(List<QuerySplit> splits, PreparedSources sources, boolean acceptsLateFilter) {
+    public record FetchedSplits(List<QuerySplit> splits, PreparedSources sources, boolean acceptsLateFilter,
+            Optional<StageSplitSource.SelectedSplit> selected) {
+        public FetchedSplits(List<QuerySplit> splits, PreparedSources sources, boolean acceptsLateFilter) {
+            this(splits, sources, acceptsLateFilter, Optional.empty());
+        }
+
         public FetchedSplits {
             splits = List.copyOf(splits);
             java.util.Objects.requireNonNull(sources, "Fetched stage splits require exact source observations");
@@ -93,6 +98,15 @@ public final class StageSplitFetcher {
         var fragment = plan.stagePlan().requireLiveFragment();
         var sourcePlan = fragment.prepareSplitSources();
         var sources = sourcePlan.descriptors();
+        if (sources.stream().anyMatch(source -> source.relationAuthority().selected().isPresent())) {
+            if (sources.size() != 1 || materialization.isPresent() || writeMode != null || filter != null
+                    || !overrides.isEmpty() || fileGranularity != FileGranularity.WHOLE_OBJECT) {
+                throw new SecurityException("Selected table reads require one exact whole-file source");
+            }
+            var prepared = splitSource.prepareSelected(sources.get(0), session);
+            sourcePlan.requireCurrent();
+            return new FetchedSplits(List.of(prepared.split()), sourcePlan, false, Optional.of(prepared));
+        }
         if (materialization.isPresent()) {
             if (!"INSERT".equals(writeMode)) {
                 throw new IllegalStateException("Materialization scan scope belongs only to its admitted INSERT");

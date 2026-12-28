@@ -516,7 +516,7 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
     }
 
     private byte[] selectedBody(SubmitTaskRequest stamped, WorkerInfo worker) {
-        if (!stamped.tableFreeApproval().isEmpty()) {
+        if (!stamped.readApproval().isEmpty()) {
             throw new IllegalStateException("Task selection must originate at dispatch");
         }
         MetaTaskSelectionEmitter emitter = metaTaskSelectionEmitter;

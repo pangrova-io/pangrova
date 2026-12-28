@@ -45,6 +45,20 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
     private static final Duration LIMIT = Duration.ofSeconds(10);
     private static final HexFormat HEX = HexFormat.of();
 
+    private static SourceBootstrapCodec.ReadMember member(SourceBootstrapCodec.ReadMemberKind role,
+            org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt receipt) {
+        return new SourceBootstrapCodec.ReadMember(role, new TransferObject(receipt.revision(), receipt.sha256()));
+    }
+
+    static List<SourceBootstrapCodec.ReadMember> members(LiveQualityTable table) {
+        return java.util.stream.Stream.of(
+                member(SourceBootstrapCodec.ReadMemberKind.MANIFEST_LIST, table.manifestList()),
+                member(SourceBootstrapCodec.ReadMemberKind.MANIFEST, table.manifest()),
+                member(SourceBootstrapCodec.ReadMemberKind.DATA, table.data()))
+                .sorted(java.util.Comparator.comparing(item -> item.object().revision().objectKey()))
+                .toList();
+    }
+
     @Override
     public Optional<SourceBootstrapCodec.Row> prepareReadPolicy() throws IOException {
         if (warehouse.isEmpty()) return Optional.empty();
@@ -58,7 +72,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
         var subject = new SourceBootstrapCodec.ReadSubject("lake-owner", 1, List.of("ddl"));
         var snapshot = new SourceBootstrapCodec.ReadSnapshot(ORDERS_HEAD, metadata.metadataFileLocation(),
                 metadata.currentSnapshot().snapshotId(), new TransferObject(original.metadataRevision(),
-                        original.metadataSha256()));
+                        original.metadataSha256()), members(original));
         var policy = SourceBootstrapCodec.aclIcebergRead("tenant-a", descriptor.name(), "sales", "orders",
                 descriptor.incarnationId(), java.util.UUID.fromString(metadata.uuid()), subject, snapshot,
                 Optional.empty(), columns);
@@ -218,6 +232,8 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
         assertEquals(List.of(new IcebergInputReader.Column(1, "id", true, Optional.empty())), input.columns());
         assertTrue(input.rowFilter().isEmpty());
         assertTrue(input.membershipSha256().isEmpty());
+        assertTrue(input.signedRosterSha256().isPresent());
+        assertEquals(members(original), input.members());
         System.out.println("PASS managed read policy matches exact version, snapshot and complete column roster");
         return row.headRevision();
     }
@@ -304,13 +320,16 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
         private LiveQueryHostScenario.Deployment deployment;
         private MetaRoute registry;
         private MetaRoute execution;
+        private List<ExactObjectRevision> original;
         private List<ExactObjectRevision> versions = List.of();
 
         Schedule(VersionedTestBucket journal) {
             this.journal = journal;
         }
 
-        void observe(LiveQueryHostScenario.Deployment deployment, LiveQueryHostScenario.Observation observed) {
+        void observe(LiveQueryHostScenario.Deployment deployment, LiveQueryHostScenario.Observation observed,
+                List<ExactObjectRevision> original) {
+            this.original = List.copyOf(original);
             this.deployment = deployment;
             registry = observed.registry();
             execution = observed.execution();
@@ -324,7 +343,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
         QualityScheduleReader verify(MetaClient coordinator, CoordinatorMembershipSession reader,
                 MetaRoute source, QualityRuleAuthorityClient.Scope scope, long ordinaryId) throws Exception {
             var initial = journal.versions();
-            assertEquals(18, initial.size());
+            assertEquals(original, initial);
             var fence = reader.expectedPrivatePeerFence();
             var owners = coordinator.executionOwner(execution, fence, 8);
             var authority = coordinator.qualityRuleAuthority(source);

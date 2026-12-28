@@ -19,6 +19,12 @@ public interface TaskAdmissionAuthority {
      */
     TaskAdmissionProof verify(TaskAdmissionSealRequest seal);
 
+    /** Read-only membership proof for an approved Iceberg task on a single exact object version. */
+    interface Iceberg extends TaskAdmissionAuthority {
+        /** Verify the sealed original network read through the selected Worker membership. */
+        TaskAdmissionProof verifyIceberg(TaskAdmissionSealRequest seal, ByteString approval);
+    }
+
     /** Only implementations with independent table-free approval verification may accept those tasks. */
     interface TableFree extends TaskAdmissionAuthority {
         /** Verifies the exact detached approval against the original network seal and current Ready membership. */

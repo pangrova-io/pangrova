@@ -1,0 +1,87 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.connector.api.metadata.Constraint;
+import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
+import org.pangrova.coordinator.query.execution.split.QuerySplit;
+import org.pangrova.metadata.api.exception.CatalogBackendException;
+import org.pangrova.metastore.client.IcebergInputReader;
+import org.pangrova.metastore.client.IcebergInputReader.Input;
+import org.pangrova.metastore.client.SourceBootstrapCodec.ReadMemberKind;
+import org.pangrova.planner.analysis.SplitSourceDescriptor;
+import org.pangrova.protocol.source.CanonicalConnectorSplit;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
+import org.pangrova.security.api.secret.SecretResolver;
+import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
+
+import java.io.IOException;
+import java.util.EnumMap;
+import java.util.List;
+import java.util.Map;
+
+/** Rechecks one exact signed snapshot and admits only a single complete, unfiltered file. */
+record MetaIcebergStageSplits(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
+        SecretResolver secrets) {
+    record Prepared(IcebergInputReader.Target target, Input input, QuerySplit split) {}
+
+    Prepared prepare(SplitSourceDescriptor source, QuerySession session) {
+        var selected = source.relationAuthority().selected().orElseThrow();
+        var binding = source.readBinding().orElseThrow();
+        if (source.stableRowId() || source.constraint() == Constraint.NONE
+                || !source.constraint().getDomains().isEmpty()
+                || binding.snapshotId().orElseThrow() != selected.snapshot()
+                || !selected.identity().equals(binding.schemaIdentity().orElseThrow().tableIdentity())
+                || !source.tableColumns().equals(binding.declaration().requireExactDeclaration().columns())) {
+            throw denied();
+        }
+        var access = catalogs.read(session.tenantId(), session.userIdentity().principal());
+        var checked = MetaTableReadAuthorization.load(selected, access);
+        var input = checked.input();
+        var members = requireRoster(input);
+        var descriptor = projection.getCatalogDescriptor(selected.name().catalog()).filter(checked.catalog()::matches)
+                .filter(MetaCatalogDeploymentProjection::managedIceberg).orElseThrow(MetaIcebergStageSplits::denied);
+        var originals = MetaIcebergOriginals.open(descriptor.properties(), secrets, access, input);
+        var data = members.get(ReadMemberKind.DATA);
+        originals.route().requireRevisionPath(StorageType.S3, data.revision());
+        var closure = originals.read(List.of(selected.metadata(), members.get(ReadMemberKind.MANIFEST_LIST),
+                members.get(ReadMemberKind.MANIFEST)));
+        try {
+            var split = MetaIcebergOriginals.decoder().planSingleFile(descriptor.sourceDeclaration(), selected,
+                    closure.get(0), closure.get(1), closure.get(2), data);
+            var wire = CanonicalConnectorSplit.from(split);
+            if (!data.revision().equals(ExactSourceReadContract.require(wire)) || wire.getStartOffset() != 0
+                    || wire.getLength() != data.revision().sizeBytes()) throw denied();
+            access.requireLive();
+            return new Prepared(checked.target(), input, QuerySplit.fromScanMetadata(wire, List.of(data.uri()),
+                    split.estimatedScanBytes(), split.estimatedScanRows()));
+        } catch (IOException failure) {
+            throw new CatalogBackendException("Cannot verify the selected Iceberg manifest closure", failure);
+        }
+    }
+
+    static Map<ReadMemberKind, MetadataReceipt> requireRoster(Input input) {
+        if (input.membershipSha256().isPresent() || input.signedRosterSha256().isEmpty() || input.members().size() != 3
+                || input.rowFilter().isPresent() || input.columns().stream().anyMatch(c -> c.mask().isPresent())) {
+            throw denied();
+        }
+        var root = input.table().location();
+        String bucket = StorageObjectScope.canonical("s3", root).getAuthority();
+        var members = new EnumMap<ReadMemberKind, MetadataReceipt>(ReadMemberKind.class);
+        for (var member : input.members()) {
+            var revision = member.object().revision();
+            if (member.kind() == ReadMemberKind.DELETE || revision.provider() != StorageType.S3
+                    || !revision.scopeSha256().equals(input.metadata().scopeSha256())) throw denied();
+            String uri = StorageObjectScope.object("s3", root, "s3://" + bucket + "/" + revision.objectKey());
+            var receipt = new MetadataReceipt(uri, revision, member.object().contentSha256());
+            if (members.put(member.kind(), receipt) != null) throw denied();
+        }
+        return Map.copyOf(members);
+    }
+
+    private static AuthorizationDeniedException denied() {
+        return new AuthorizationDeniedException("The authorized snapshot does not cover this single-file scan");
+    }
+}

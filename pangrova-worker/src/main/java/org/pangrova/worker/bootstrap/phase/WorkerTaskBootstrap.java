@@ -113,7 +113,7 @@ public final class WorkerTaskBootstrap {
                         retainedOrchestrationExecutor(config, ownership));
         TaskManager tm = new TaskManager(deps, config.workerId(), refs.admissionIncarnation(),
                 new org.pangrova.worker.task.TaskLifecycleMetrics(refs.workerMetrics()));
-        if (catalogOwner != null) catalogOwner.installManagedOssReadOwner(tm.currentAdmissionOwner());
+        if (catalogOwner != null) catalogOwner.installManagedReadOwner(tm.currentAdmissionOwner());
         if (refs.realtimeHistoryQualification().isPresent()) {
             if (ordinaryFileOwner == null) {
                 throw new IllegalStateException("No registered Native retained event read owner");

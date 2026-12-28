@@ -1,22 +1,24 @@
-//! Table-free reads reuse an open query admission, never an INSERT or local work grant.
+//! Network reads reuse an open query admission, never an INSERT or local work grant.
 //! The transport verifies the Coordinator signature over the complete task and approval.
 //! A Worker independently checks its exact request before executing the allowed plan.
 use super::*;
 use meta_protocol::{
     command::InstantValue,
     source::{
+        query::QueryOrigin,
         task::{decode_canonical_attempt, TaskFrameRole},
         transport::SourceTransportActor,
     },
     worker::{WorkerIdentity, WorkerLifecycle},
 };
 
+mod iceberg;
 mod quality;
 mod window;
 pub(in crate::source) use quality::quality_expiry;
 
 /// Additional signed fields. The same signature must cover every field of
-/// WorkerExecutionProofIntent and the table-free purpose, including all three digests.
+/// WorkerExecutionProofIntent and the selected purpose, including all three digests.
 #[derive(Clone, Debug)]
 pub struct ReadTaskApproval {
     pub tenant: String,
@@ -26,6 +28,7 @@ pub struct ReadTaskApproval {
     pub coordinator_enrollment_revision: u64,
     pub worker_id: String,
     pub expires_at: InstantValue,
+    pub iceberg: Option<Box<meta_protocol::managed::iceberg::IcebergTaskSelection>>,
 }
 
 impl ReadTaskApproval {
@@ -157,7 +160,7 @@ fn no_other_work(
     Ok(true)
 }
 
-/// Check an already authenticated table-free approval against one applied view.
+/// Check an already authenticated read approval against one applied view.
 /// This is never a fallback when a write selection or its signature failed.
 pub fn read_accepted_task_authority(
     view: &ReadView<'_>,
@@ -231,7 +234,7 @@ pub fn read_accepted_task_authority(
         return Ok(None);
     }
     if index != Some((revision, expected)) {
-        return Err(err("table-free task journal primary/index mismatch"));
+        return Err(err("read task journal primary/index mismatch"));
     }
     let Some(owner) = selected.ddl_owner_purpose(
         &accepted.original_owner,
@@ -253,7 +256,7 @@ pub fn read_accepted_task_authority(
         &execution,
         intent,
         worker_sha256,
-        revision,
+        window::Issued::new(revision, approval),
         now,
     )?
     else {
@@ -291,10 +294,15 @@ pub fn read_accepted_task_authority(
         .min(floor);
     if selected.exhausted
         || expires_at <= now
-        || admission.origin != meta_protocol::source::query::QueryOrigin::Ordinary
+        || !foreground_origin(admission.origin, approval.iceberg.is_some())
         || record.require_original_admission(&admission).is_err()
     {
         return Ok(None);
+    }
+    if let Some(input) = &approval.iceberg {
+        if !iceberg::authorized(&mut selected, approval, input, now, expires_at)? {
+            return Ok(None);
+        }
     }
     Ok(Some(SelectedWorkerExecutionProof {
         expires_at,
@@ -304,6 +312,16 @@ pub fn read_accepted_task_authority(
         execution_route: execution,
         worker_fence: worker.fence,
     }))
+}
+
+// The signed approval covers the exact original acceptance. Only a managed
+// scan can bind a frozen SQL session revision in addition to an ordinary read.
+fn foreground_origin(origin: QueryOrigin, managed: bool) -> bool {
+    match origin {
+        QueryOrigin::Ordinary => true,
+        QueryOrigin::Session { .. } => managed,
+        QueryOrigin::ScheduledQuality { .. } => false,
+    }
 }
 
 #[cfg(test)]

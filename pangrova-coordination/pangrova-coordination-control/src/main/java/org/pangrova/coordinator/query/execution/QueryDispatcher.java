@@ -659,7 +659,7 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                 deps.nativeReadReceiptPorts(),
                 lineageCapture),
                 buildStageHandlers(deps),
-                deps.indexAwareSplitFetcher(), deps.artifactBindingResolver(),
+                deps.stageSplitSource(), deps.artifactBindingResolver(),
                 deps.generatedValueReadResolver(), cancelTask);
     }
 

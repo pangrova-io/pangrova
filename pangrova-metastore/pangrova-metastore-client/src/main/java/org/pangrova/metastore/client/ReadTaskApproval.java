@@ -6,7 +6,10 @@ import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.catalog.IcebergReadTaskContract;
+import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.TaskRequest;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -23,15 +26,60 @@ import java.util.HexFormat;
 
 /** Detached approval for one sealed network read. Only the live Meta observation permits admission. */
 @Internal
-public final class TableFreeTaskApproval {
+public final class ReadTaskApproval {
     private static final int RSA_PSS_SHA256 = 0x0804;
     private static final int ECDSA_P256_SHA256 = 0x0403;
     private static final int ED25519 = 0x0807;
 
-    private TableFreeTaskApproval() {}
+    private ReadTaskApproval() {}
+
+    /** Pin an exact current discovery. Meta independently selects this same roster at Worker admission. */
+    public static ByteString iceberg(IcebergInputReader.Target target, IcebergInputReader.Input input,
+            TaskRequest task) {
+        var prefix = IcebergReadTaskContract.prefix(task);
+        var split = task.getSplits(0);
+        var deployment = split.getCatalog();
+        var table = input.table();
+        var snapshot = input.snapshot();
+        var files = input.members().stream().filter(m -> m.kind() == SourceBootstrapCodec.ReadMemberKind.DATA
+                || m.kind() == SourceBootstrapCodec.ReadMemberKind.DELETE).toList();
+        if (input.signedRosterSha256().isEmpty() || input.membershipSha256().isPresent()
+                || !Instant.now().isBefore(input.expiresAt()) || input.columns().isEmpty()
+                || input.rowFilter().isPresent() || input.columns().stream().anyMatch(c -> !c.readable()
+                        || c.mask().isPresent()) || files.size() != 1
+                || files.get(0).kind() != SourceBootstrapCodec.ReadMemberKind.DATA
+                || !files.get(0).object().revision().equals(ExactSourceReadContract.require(split))
+                || !task.getSecurity().getPrincipal().equals(target.principal())
+                || !task.getSecurity().getTenantId().equals(target.tenant())
+                || !deployment.getCatalogName().equals(target.catalog())
+                || !deployment.getCatalogIncarnationId().equals(target.incarnation())
+                || deployment.getCatalogRevision() != target.catalogRevision()
+                || !table.namespace().equals(target.schema()) || !table.table().equals(target.table())
+                || !input.uuid().toString().equals(table.tableUuid()) || table.headRevision() != snapshot.headRevision()
+                || !table.location().equals(split.getIcebergExactTableRoot())
+                || !split.getSourceId().equals(String.join(".", target.catalog(), target.schema(), target.table()))
+                || snapshot.snapshotId() != split.getFileDetail().getIceberg().getSnapshotId()) {
+            throw new IllegalArgumentException("Missing the exact admitted Iceberg source");
+        }
+        return ByteString.copyFrom(SourceCatalogIntentCodec.encode(out -> {
+            prefix.writeTo(out);
+            out.writeLong(target.authorizationRevision());
+            out.writeLong(target.catalogRevision());
+            out.writeLong(input.uuid().getMostSignificantBits());
+            out.writeLong(input.uuid().getLeastSignificantBits());
+            out.writeLong(snapshot.headRevision());
+            out.write(HexFormat.of().parseHex(snapshot.headSha256()));
+            out.write(HexFormat.of().parseHex(input.signedRosterSha256().orElseThrow()));
+            text(out, target.catalog());
+            text(out, target.incarnation());
+            text(out, target.schema());
+            text(out, target.table());
+        }));
+    }
 
     /** Sign one approved task with the enrolled Coordinator leaf and original admission commitment. */
-    public static ByteString sign(ReadRoute root, TaskAdmissionSealRequest seal, String tenant,
+    public static ByteString sign(ByteString selection, ReadRoute root, TaskAdmissionSealRequest seal,
+            String tenant,
             String principal, String acceptanceSha256, String workerId, long enrollmentRevision,
             Instant expiresAt, X509Certificate leaf, PrivateKey key) {
         var attempt = seal.getAttempt();
@@ -48,6 +96,13 @@ public final class TableFreeTaskApproval {
             leaf.checkValidity();
             var envelope = new ByteArrayOutputStream();
             var fields = new DataOutputStream(envelope);
+            if (!selection.isEmpty()) {
+                if (!selection.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX)
+                        || selection.size() > SubmitTaskRequest.MAX_READ_APPROVAL_BYTES) {
+                    throw new IllegalArgumentException("Invalid managed Iceberg read selection");
+                }
+                selection.writeTo(fields);
+            }
             text(fields, tenant);
             text(fields, principal);
             fields.write(HexFormat.of().parseHex(acceptanceSha256));
@@ -58,7 +113,7 @@ public final class TableFreeTaskApproval {
 
             var message = new ByteArrayOutputStream();
             var binding = new DataOutputStream(message);
-            binding.writeBytes("pangrova.table-free-task.v1");
+            binding.writeBytes(selection.isEmpty() ? "pangrova.table-free-task.v1" : "pangrova.iceberg-read-task.v1");
             binding.writeByte(0);
             frame(binding, MetaWireCodec.encodeRoute(MetaWireCodec.decodeRoute(root)).toByteArray());
             text(binding, attempt.getQueryOrJobId());
@@ -93,12 +148,12 @@ public final class TableFreeTaskApproval {
             fields.writeShort(scheme);
             fields.writeShort(signature.length);
             fields.write(signature);
-            if (envelope.size() > SubmitTaskRequest.MAX_TABLE_FREE_APPROVAL_BYTES) {
+            if (envelope.size() > SubmitTaskRequest.MAX_READ_APPROVAL_BYTES) {
                 throw new IllegalArgumentException("Task approval exceeds the wire limit");
             }
             return ByteString.copyFrom(envelope.toByteArray());
         } catch (GeneralSecurityException | IOException failure) {
-            throw new IllegalStateException("Cannot sign the original table-free task", failure);
+            throw new IllegalStateException("Cannot sign the original read task", failure);
         }
     }
 

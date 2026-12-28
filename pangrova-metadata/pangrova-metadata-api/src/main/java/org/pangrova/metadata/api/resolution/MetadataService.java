@@ -3,6 +3,7 @@ package org.pangrova.metadata.api.resolution;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.metadata.api.session.MetadataSessionContext;
 
+import org.pangrova.metadata.api.catalog.CatalogDeploymentLookup;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.object.QualifiedTableRef;
 import org.pangrova.metadata.api.object.TableMetadata;
@@ -16,7 +17,7 @@ import java.util.Optional;
  * Top-level metadata operations: catalog lifecycle, schema browsing, table resolution, and DDL.
  */
 @Experimental
-public interface MetadataService {
+public interface MetadataService extends CatalogDeploymentLookup {
 
     void createCatalog(MetadataSessionContext session, CatalogDescriptor descriptor);
 
@@ -33,13 +34,6 @@ public interface MetadataService {
 
     /** Reads current deployment authority. Empty means the catalog is absent. */
     Optional<CatalogDescriptor> getCatalogDescriptor(String catalogName);
-
-    /**
-     * Reads exactly one historical deployment. Empty means that revision does not exist.
-     * Propagate lookup failures and reject unavailable history explicitly.
-     */
-    Optional<CatalogDescriptor> findCatalogDescriptorRevision(
-            String catalogName, String incarnationId, long revision);
 
     List<String> listSchemas(MetadataSessionContext session, String catalogName);
 

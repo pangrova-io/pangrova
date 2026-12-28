@@ -1036,6 +1036,27 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         }
     }
 
+    CatalogControlLease leaseManagedIceberg(org.pangrova.protocol.v2.DataSplit split, String tenant) {
+        var binding = split.getCatalog();
+        var lease = catalogs.acquirePrivateDeclaration(binding, tenant, declaration -> {
+            var raw = declaration.properties();
+            if (!"iceberg".equals(declaration.provider()) || !"meta".equals(raw.get("type"))
+                    || raw.containsKey("catalog-impl")) {
+                throw new SecurityException("Managed read requires an explicit Meta Iceberg catalog");
+            }
+            org.pangrova.protocol.catalog.CatalogStorageRoutingContract.requireS3Routing(raw);
+            org.pangrova.common.file.StorageObjectScope.directory(
+                    "s3", raw.get("warehouse"), split.getIcebergExactTableRoot());
+        });
+        try {
+            var storage = NativeStorageScopeResolver.create(binding, tenant, lease.declaration().resolved());
+            return new CatalogControlLease(lease::close, storage);
+        } catch (RuntimeException | Error failure) {
+            lease.close();
+            throw failure;
+        }
+    }
+
     /** Materialized local output and range reads borrow only the original catalog's artifact warehouse. */
     CatalogControlLease leaseLocalArtifact(ArtifactStorageAuthority authority, SecurityContext security) {
         ArtifactStorageAuthorityContract.validate(authority);

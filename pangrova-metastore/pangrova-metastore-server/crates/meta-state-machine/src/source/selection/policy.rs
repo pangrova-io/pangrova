@@ -33,17 +33,28 @@ impl Selected<'_, '_> {
         let Some(AclCell::IcebergRead(policy)) = self.acl(id)? else {
             return Ok(None);
         };
+        // A signed roster derives its allowed keys from the final metadata directory.
+        // A nested table under the same prefix must never borrow its parent's identity.
+        let root = table.location.trim_end_matches('/');
+        let scoped = if policy.members.is_empty() {
+            policy
+                .metadata_location
+                .strip_prefix(root)
+                .is_some_and(|v| v.starts_with("/metadata/"))
+        } else {
+            policy
+                .metadata_location
+                .rsplit_once("/metadata/")
+                .is_some_and(|(r, _)| r == root)
+        };
         if self.exhausted
+            || !scoped
             || policy.authorization_revision != authorization_revision
             || policy.direct_roles != owned.direct_roles.roles
             || policy.table != table.table_identity()
             || policy.catalog_incarnation != table.catalog_incarnation
             || policy.head_revision != table.head_revision
             || policy.metadata_location != table.metadata_location
-            || !policy.metadata_location.starts_with(&format!(
-                "{}/metadata/",
-                table.location.trim_end_matches('/')
-            ))
         {
             return Ok(None);
         }

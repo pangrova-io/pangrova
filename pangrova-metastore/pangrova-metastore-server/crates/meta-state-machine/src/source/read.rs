@@ -1,5 +1,6 @@
 use super::*;
 mod input;
+pub(in crate::source) use input::select as select_iceberg_input;
 pub use input::{read_iceberg_input, IcebergInputContext};
 mod quality;
 mod schedule;

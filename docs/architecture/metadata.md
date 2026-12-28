@@ -1517,10 +1517,20 @@ then checks the UUID, root, snapshot and complete field IDs and names
 against the Iceberg metadata. The compiler carries that selection into
 the policy pass. The pass checks the same head and authority again before
 using any filter or mask. Incomplete column access rejects the declaration.
-An admitted declaration does not authorize file access. A signed metadata
-reference cannot replace a native file membership proof, and an invalid
-native head blocks selection. Quality child reads also require their own
-live execution, accepted parent and matching rule revision.
+
+File access requires additional proof. For a single unfiltered
+`SELECT COUNT(*) FROM catalog.schema.table`, the Coordinator follows
+the snapshot's exact manifest list and manifest to its one live Parquet
+file. It checks the signed object versions, lengths and digests and sends
+the whole file in one stage. Delete files, additional data files, row
+filters, masks and partial column grants block this execution path.
+
+The task window seals the request before dispatch. A separate Iceberg
+approval binds the plan, selected snapshot, file revision, issuer and
+execution owner. The Worker checks the plan shape and split against that
+approval and the live Meta authority before Native execution. A table-free
+approval cannot authorize this read. A quality child read additionally
+requires its own live execution, accepted parent and matching rule revision.
 
 ### Quality rules on managed Iceberg tables
 

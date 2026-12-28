@@ -45,7 +45,17 @@ import org.pangrova.protocol.meta.v1.TaskWindowSlotObservation;
 import org.pangrova.protocol.meta.v1.TaskWindowState;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.CompletionState;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.CoverageReport;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.FileFormat;
+import org.pangrova.protocol.v2.FileSplitDetail;
+import org.pangrova.protocol.v2.IcebergReadMode;
+import org.pangrova.protocol.v2.IcebergSplitDetail;
+import org.pangrova.protocol.v2.SourceSnapshotReport;
 import org.pangrova.protocol.v2.ErrorClass;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.ExecutionError;
@@ -112,9 +122,67 @@ final class TaskWindowRecoveryTest {
                         .setExpectedWorkUnits(1).setCompletedWorkUnits(1).setCoverageRatio(1.0)).build();
     }
 
-    private static TableFreeTaskWindow output(Fixture f, TaskAdmissionSealRequest seal) {
-        return f.recovery.tableFree(seal, object("roster", seal.getSerializedSize()),
+    private static ReadTaskWindow output(Fixture f, TaskAdmissionSealRequest seal) {
+        return f.recovery.readOutput(ReadTaskWindow.Source.TABLE_FREE, seal, object("roster", seal.getSerializedSize()),
                 Sha256Digests.sha256Hex(seal.toByteArray()), Instant.ofEpochMilli(seal.getDeadlineEpochMs()));
+    }
+
+    private static DataSplit physicalRead() {
+        var original = object("data/a.parquet", 380);
+        String location = "s3://bucket/" + original.objectKey();
+        var file = FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
+                .setIceberg(IcebergSplitDetail.newBuilder().setReadMode(IcebergReadMode.ICEBERG_READ_MODE_SNAPSHOT)
+                        .setSnapshotId(91).setDataFileSizeBytes(380));
+        var input = new DataSplitProtoCodec.FileSplitInput("iceberg", "lake.raw.events", "91", location, location,
+                0, 380, java.util.Map.of(), file.build());
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake").setConnectorProvider("iceberg")
+                .setCatalogIncarnationId("iceberg-inc").setCatalogRevision(1)
+                .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[32]));
+        var raw = DataSplitProtoCodec.buildFileSplit(input).toBuilder().setCatalog(catalog).build();
+        return ExactSourceReadContract.attachIceberg(raw, original, "s3://bucket/private");
+    }
+
+    @Test
+    void managedReadMustDrainItsSingleSelectedSourceAndSnapshot() throws Exception {
+        try (var f = new Fixture()) {
+            var deadline = now().plusSeconds(5);
+            var seal = originalSeal(deadline);
+            var split = physicalRead();
+            var source = ReadTaskWindow.Source.iceberg(split);
+            var window = f.recovery.readOutput(source, seal, object("roster", seal.getSerializedSize()),
+                    Sha256Digests.sha256Hex(seal.toByteArray()), Instant.ofEpochMilli(seal.getDeadlineEpochMs()));
+            var scope = SourceSnapshotReport.newBuilder().setSourceId(split.getSourceId())
+                    .setSnapshotId(split.getSourceSnapshot()).setExpectedWorkUnits(1).setCompletedWorkUnits(1).build();
+            var success = finished(seal);
+            var coverage = success.getCoverage().toBuilder().addSourceSnapshots(scope);
+            var completed = success.toBuilder().setCoverage(coverage).build();
+            var original = window.complete(OP, deadline, seal, completed, object("output", completed.getSerializedSize()),
+                    Sha256Digests.sha256Hex(completed.toByteArray())).original();
+            assertEquals(ByteString.copyFromUtf8("iceberg-read-output/v1"), original.getWindowId());
+            assertThrows(IllegalArgumentException.class, () -> output(f, seal).complete(OP, deadline, seal, completed,
+                    object("output", completed.getSerializedSize()), Sha256Digests.sha256Hex(completed.toByteArray())));
+            for (var changed : java.util.List.of(coverage.clone().clearSourceSnapshots(), coverage.clone()
+                    .addSourceSnapshots(scope), coverage.clone().setSourceSnapshots(0, scope.toBuilder()
+                            .setSourceId("lake.raw.other")), coverage.clone().setSourceSnapshots(0, scope.toBuilder()
+                            .setSnapshotId("92")), coverage.clone().setSourceSnapshots(0, scope.toBuilder()
+                            .setCompletedWorkUnits(0)))) {
+                var other = success.toBuilder().setCoverage(changed).build();
+                assertThrows(IllegalArgumentException.class, () -> window.complete(OP, deadline, seal, other,
+                        object("output", other.getSerializedSize()), Sha256Digests.sha256Hex(other.toByteArray())));
+            }
+            var failed = CoverageReport.newBuilder().setExpectedWorkUnits(1).addFailedWorkUnitIds(split.getSplitId())
+                    .setCompletionState(CompletionState.COMPLETION_STATE_PARTIAL)
+                    .addSourceSnapshots(scope.toBuilder().setCompletedWorkUnits(0));
+            var error = ExecutionError.newBuilder().setErrorClass(ErrorClass.ERROR_CLASS_INTERNAL)
+                    .setMessage("Scan failed").setCode("FAILED").setFailedComponent("read");
+            var report = success.toBuilder().setState(TaskState.TASK_STATE_FAILED).setCoverage(failed)
+                    .setError(error).build();
+            var cancel = window.cancel(OP, deadline, seal, report).original().getCancel();
+            assertEquals(WorkerRegistryIntentCodec.sha256(report.toByteString()), cancel.getDrainProofSha256());
+            failed.setFailedWorkUnitIds(0, "task");
+            assertThrows(IllegalArgumentException.class, () -> window.cancel(OP, deadline, seal,
+                    report.toBuilder().setCoverage(failed).build()));
+        }
     }
 
     @Test

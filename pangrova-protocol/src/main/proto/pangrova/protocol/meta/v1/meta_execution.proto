@@ -63,6 +63,8 @@ message ReadWorkerExecutionAuthorityRequest {
   bytes canonical_attempt_body = 13;
   // Nonempty selects signed table-free execution exclusively. Never implies write authority.
   bytes table_free_approval = 14;
+  // A sealed Iceberg read is never a constant task or a source write.
+  bytes iceberg_read_approval = 15;
 }
 
 message WorkerExecutionAuthorityObservation {
@@ -82,6 +84,7 @@ message WorkerExecutionAuthorityObservation {
   bytes admission_seal_sha256 = 14;
   optional uint64 original_control_epoch = 15;
   bytes table_free_approval_sha256 = 16;
+  bytes iceberg_read_approval_sha256 = 17;
 }
 
 message ReadWorkerExecutionAuthorityResponse {

@@ -31,7 +31,7 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
     private static final String SHOW = "SHOW DATA QUALITY RULES ON lake.sales.orders";
     private static final String DROP = "DROP DATA QUALITY RULE positive ON lake.sales.orders";
 
-    static void verify(SignedOidcIssuer issuer, int port, Path directory, boolean restart) throws Exception {
+    static void verify(SignedOidcIssuer issuer, int port, Path directory, boolean restart, boolean remote) throws Exception {
         var sql = new LiveQualityRuleSql(HttpClient.newHttpClient(), "http://127.0.0.1:" + port + "/v1/",
                 issuer.token("pangrova", true, "lake-owner"), issuer.token("pangrova", true, "lake-owne"));
         var state = directory.resolve("quality-owner-binding");
@@ -45,6 +45,7 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
         var uri = URI.create(sql.root + "sql-sessions");
         var session = JsonMapperFactory.shared().readValue(execute(sql.client,
                 bearer(post(uri, "quality-session"), sql.member), 200), SqlSessionRevisionResponse.class);
+        if (remote) assertEquals("5", sql.executeRule("count", "SELECT COUNT(*) FROM lake.sales.orders", session));
         var rule = sql.executeRule("create", CREATE, session);
         sql.executeRule("duplicate", CREATE, session);
         assertEquals(rule, sql.executeRule("show", SHOW, null));
@@ -78,6 +79,11 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
                 + " state=" + ready.state() + " error=" + ready.error());
         String binding = "";
         boolean denied = key.equals("duplicate");
+        if (key.equals("count") && ready.error() != null) {
+            var cleanup = path + "?afterVersion=0&waitMs=5000&until=DRAINED";
+            await().atMost(Duration.ofSeconds(25))
+                    .until(() -> Boolean.TRUE.equals(readState(client, cleanup, member).drained()));
+        }
         if (denied) {
             assertEquals("FAILED", ready.state());
             assertThat(ready.error()).isNotNull();
@@ -91,7 +97,10 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
             try (var fetcher = new FlightResultFetcher();
                     var cursor = fetcher.open(ready.resultEndpoint(), System.currentTimeMillis() + 10_000)) {
                 assertTrue(cursor.next());
-                if (key.startsWith("schemas") || key.startsWith("tables")) {
+                if (key.equals("count")) {
+                    assertThat(cursor.columns()).hasSize(1);
+                    binding = cursor.value(0).toString();
+                } else if (key.startsWith("schemas") || key.startsWith("tables")) {
                     assertThat(cursor.columns()).hasSize(1);
                     assertEquals(key.startsWith("tables") ? "table_name" : "schema_name",
                             cursor.columns().get(0).name());

@@ -60,7 +60,7 @@ pub fn read_iceberg_input(
     select(&mut selected, request, context.now, through)
 }
 
-fn select(
+pub(in crate::source) fn select(
     selected: &mut Selected<'_, '_>,
     request: &IcebergInputRequest,
     now: InstantValue,
@@ -162,6 +162,10 @@ fn resolve_snapshot(
         Some(SourceCell::IcebergHead(head)) => head,
         _ => return Ok(None),
     };
+    // Signed SDK entries cannot substitute for or attach to a native proof.
+    if !policy.members.is_empty() {
+        return Ok(None);
+    }
     let Some(accepted) = &head.accepted else {
         return Ok(None);
     };

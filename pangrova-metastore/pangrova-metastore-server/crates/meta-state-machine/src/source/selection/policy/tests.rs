@@ -66,6 +66,7 @@ fn signed() -> IcebergReadPolicy {
             size_bytes: 512,
             content_sha256: [9; 32],
         },
+        members: Vec::new(),
         row_filter: Some("id > 0".into()),
         columns: vec![ReadColumn {
             field_id: 1,
@@ -251,6 +252,44 @@ fn iceberg_read_policy_recovery_binds_current_roles_and_keeps_revoked_rows_inert
         ],
     );
     check(signed(), 1).unwrap();
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn iceberg_read_policy_denies_a_nested_table_sharing_a_parent_metadata_prefix() {
+    use meta_protocol::source::acl::{IcebergReadMember, IcebergReadRole};
+    let (path, db, limits) = source_test_db("iceberg-nested");
+    initialize(&db, limits);
+    let mut policy = signed();
+    let nested = "warehouse/events/metadata/nested";
+    policy.metadata.object_key = format!("{nested}/metadata/v2.metadata.json");
+    policy.metadata_location = format!("s3://bucket/{}", policy.metadata.object_key);
+    policy.members = [
+        (IcebergReadRole::ManifestList, "list.avro"),
+        (IcebergReadRole::Manifest, "manifest.avro"),
+    ]
+    .into_iter()
+    .map(|(role, name)| IcebergReadMember {
+        role,
+        revision: ImmutableObjectRef {
+            object_key: format!("{nested}/metadata/{name}"),
+            ..policy.metadata.clone()
+        },
+    })
+    .collect();
+    install(
+        &db,
+        limits,
+        [AclCell::IcebergRead(Box::new(policy.clone()))],
+    );
+    let pinned = db.read_view().unwrap();
+    let mut current = table();
+    current.metadata_location = policy.metadata_location.clone();
+    assert_eq!(read(&pinned, &current, 3, 6), None);
+    current.location = format!("s3://bucket/{nested}");
+    assert_eq!(read(&pinned, &current, 3, 6), Some(policy));
+    drop(pinned);
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
 }

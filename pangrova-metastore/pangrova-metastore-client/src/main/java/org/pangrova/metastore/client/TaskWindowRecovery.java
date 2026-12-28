@@ -77,9 +77,11 @@ public final class TaskWindowRecovery {
     }
 
     /** One sealed, single-output query. Never derive a read reservation from a write draft. */
-    public TableFreeTaskWindow tableFree(org.pangrova.protocol.v2.TaskAdmissionSealRequest seal,
+    public ReadTaskWindow readOutput(ReadTaskWindow.Source source,
+            org.pangrova.protocol.v2.TaskAdmissionSealRequest seal,
             org.pangrova.common.file.ExactObjectRevision revision, String verifiedSha256, Instant expiry) {
-        return new TableFreeTaskWindow(route, owner, seal, revision, verifiedSha256, expiry, this::operation);
+        return new ReadTaskWindow(source, route, owner, seal, revision, verifiedSha256, expiry,
+                this::operation);
     }
 
     /** Record the exact reserved attempt before sending any task bytes to its bound Worker. */

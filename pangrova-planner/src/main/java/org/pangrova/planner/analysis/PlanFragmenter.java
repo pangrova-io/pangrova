@@ -228,14 +228,17 @@ final class PlanFragmenter {
             }
             liveRead = !correlatedExecution && !(root instanceof TableModify) && !needsRetrievalReducer
                     && terminalPurpose == StageTerminalPurpose.QUERY_RESULT;
-            if (!correlatedExecution) {
+            // A selected COUNT owns one complete scan. Split preparation proves
+            // the exact whole object before this sole output can be dispatched.
+            boolean selectedCount = liveRead && selectedIcebergCount(root);
+            if (!correlatedExecution && !selectedCount) {
                 root = isolateMutationReads(enforceGlobalOperators(root, true));
             }
             // A TableModify emits rows for one fenced WRITE task, even though
             // Calcite describes its logical result as a single row count. An
             // exchange above it would carry the wrong schema and create an
             // additional writer for the same commit binding.
-            int parallelism = correlatedExecution || root instanceof TableModify
+            int parallelism = correlatedExecution || selectedCount || root instanceof TableModify
                     ? SINGLE_PARALLELISM : resolveStageParallelism(root);
             int computeStageId = createStage(root, parallelism, "COMPUTE");
             setPlan(computeStageId, rewrite(root, computeStageId, parallelism));
@@ -246,6 +249,21 @@ final class PlanFragmenter {
                 addOutputStage(computeStageId);
             }
             return build();
+        }
+
+        private static boolean selectedIcebergCount(RelNode root) {
+            if (!(root instanceof LogicalAggregate aggregate)
+                    || !(aggregate.getInput() instanceof TableScan scan)
+                    || !aggregate.getGroupSet().isEmpty() || aggregate.getGroupSets().size() != 1
+                    || aggregate.getAggCallList().size() != 1) return false;
+            var call = aggregate.getAggCallList().get(0);
+            if (call.getAggregation().getKind() != SqlKind.COUNT || !call.getArgList().isEmpty()
+                    || call.isDistinct() || call.isApproximate() || call.hasFilter()
+                    || !call.getCollation().getFieldCollations().isEmpty()) return false;
+            var table = PlanTable.require(scan).unwrap(MetadataResolvedTable.class);
+            return table != null && table.relationAuthority().flatMap(a -> a.selected())
+                    .filter(read -> ConnectorFormat.ICEBERG.formatName().equals(read.identity().format()))
+                    .isPresent();
         }
 
         // Published source revisions need a READ task with its own provider lease.

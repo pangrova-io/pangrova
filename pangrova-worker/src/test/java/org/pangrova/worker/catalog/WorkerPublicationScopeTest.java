@@ -86,13 +86,13 @@ class WorkerPublicationScopeTest {
             fences.requireHandshake();
             fences.observeEpoch(input.getAttempt().getControlEpoch());
             fences.verifyExecution("query", input.getAttempt().getExecutionOwner());
-            assertThatThrownBy(() -> ManagedOssParquetRead.requireCurrent(input, owner))
+            assertThatThrownBy(() -> WorkerNativeStorageTasks.requireCurrent(input, owner))
                     .isInstanceOf(IllegalStateException.class);
             var task = input.toBuilder().setAttempt(input.getAttempt().toBuilder()
                     .setWorkerExecutionIdentity(owner.workerExecutionIdentity().toProto())).build();
-            ManagedOssParquetRead.requireCurrent(task, owner);
+            WorkerNativeStorageTasks.requireCurrent(task, owner);
             fences.observeEpoch(input.getAttempt().getControlEpoch() + 1);
-            assertThatThrownBy(() -> ManagedOssParquetRead.requireCurrent(task, owner))
+            assertThatThrownBy(() -> WorkerNativeStorageTasks.requireCurrent(task, owner))
                     .isInstanceOf(org.pangrova.worker.exception.ControlEpochFenceException.class);
         } finally {
             process.closeAfterDrain(() -> {});

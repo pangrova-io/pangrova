@@ -103,6 +103,7 @@ fn exact_attempt_binds_both_processes_owner_and_epoch() {
 fn accepted_event_never_authorizes_another_principal_owner_assignment_or_terminal_query() {
     let intent = intent();
     let approval = ReadTaskApproval {
+        iceberg: None,
         tenant: "tenant".into(),
         principal: "reader".into(),
         acceptance_sha256: [1; 32],
@@ -207,7 +208,7 @@ fn one_pin_excludes_local_work_writes_windows_and_exhaustion() {
         authority_epoch: task.original_control_epoch,
     };
     let participant = participant(&task, &worker()).unwrap();
-    let check = |view: &ReadView<'_>, anchor: &AnchorState, scan_records: usize| {
+    let check_issued = |view: &ReadView<'_>, anchor: &AnchorState, scan_records: usize, issued| {
         let mut selected = selected_for_read(
             view,
             1,
@@ -233,8 +234,16 @@ fn one_pin_excludes_local_work_writes_windows_and_exhaustion() {
         if !no_other_work(&mut selected, anchor, &task).unwrap() {
             return false;
         }
-        let dispatch =
-            window::select(&mut selected, anchor, &route, &task, participant, 3, at(10)).unwrap();
+        let dispatch = window::select(
+            &mut selected,
+            anchor,
+            &route,
+            &task,
+            participant,
+            issued,
+            at(10),
+        )
+        .unwrap();
         if let Some(dispatch) = dispatch {
             assert_eq!(dispatch.revision, 9);
             assert_eq!(dispatch.expiry, at(50));
@@ -242,6 +251,9 @@ fn one_pin_excludes_local_work_writes_windows_and_exhaustion() {
         } else {
             false
         }
+    };
+    let check = |view: &ReadView<'_>, anchor: &AnchorState, scan_records| {
+        check_issued(view, anchor, scan_records, window::Issued::TableFree(3))
     };
     let (window_root, slot) = dispatched(&anchor, &route, &task, participant);
     let identity = window_root.identity.clone();
@@ -268,6 +280,12 @@ fn one_pin_excludes_local_work_writes_windows_and_exhaustion() {
     let pinned = db.read_view().unwrap();
     assert!(check(&pinned, &anchor, 64));
     assert!(!check(&pinned, &anchor, 1));
+    assert!(!check_issued(
+        &pinned,
+        &anchor,
+        64,
+        window::Issued::Iceberg(3)
+    ));
     for other in [
         AnchorState {
             retired: true,
@@ -499,4 +517,22 @@ fn roster_requires_explicit_purpose_and_selected_tenant_scope() {
     assert!(policy
         .require_task_roster("tenant", "execution", &roster)
         .is_err());
+}
+
+#[test]
+fn only_an_authenticated_managed_scan_can_use_a_frozen_session() {
+    let session = QueryOrigin::Session {
+        id: [7; 16],
+        revision: 4,
+    };
+    let scheduled = QueryOrigin::ScheduledQuality {
+        epoch: 3,
+        holder_generation: 1,
+        holder_token: 8,
+    };
+    for managed in [true, false] {
+        assert!(foreground_origin(QueryOrigin::Ordinary, managed));
+        assert_eq!(foreground_origin(session, managed), managed);
+        assert!(!foreground_origin(scheduled, managed));
+    }
 }

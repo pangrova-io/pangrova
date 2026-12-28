@@ -39,16 +39,19 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
         boolean unresolved = args.length == 2 && args[1].equals("--native-worker-unresolved");
         boolean loss = unresolved || args.length == 2 && args[1].equals("--native-worker-lost-replies");
         var fault = loss ? LostTaskWindowReplies.install(unresolved) : null;
-        boolean remote = loss || args.length == 2 && args[1].equals("--native-worker");
+        boolean qualityWorker = args.length == 2 && args[1].equals("--quality-worker");
+        boolean remote = loss || qualityWorker || args.length == 2 && args[1].equals("--native-worker");
         boolean alter = args.length == 2 && args[1].equals("--catalog-alter");
-        boolean quality = args.length == 2 && args[1].equals("--quality");
+        boolean quality = qualityWorker || args.length == 2 && args[1].equals("--quality");
         boolean semantic = args.length == 2 && args[1].equals("--semantic");
         if (!remote && !alter && !semantic && !quality && args.length != 1) throw new IllegalArgumentException("Unexpected qualification mode");
         LiveMetaQueryHost.verifyDedicatedStoreSelection();
         ensureDockerAvailable();
         try (var bucket = VersionedTestBucket.start("query-journal");
              var frames = semantic || remote ? VersionedTestBucket.start("source-frame") : null;
-             var warehouse = quality ? VersionedTestBucket.start("managed-iceberg",
+             var warehouse = quality ? VersionedTestBucket.start(
+                     org.pangrova.protocol.source.ExactSourceReadContract.ICEBERG_REVISION_PROFILE,
+                     "private/warehouse/sales/orders",
                      System.getenv("PANGROVA_QUALITY_ACCESS"), System.getenv("PANGROVA_QUALITY_SECRET")) : null;
              var catalog = alter || semantic || quality ? VersionedTestBucket.start("catalog-config") : null) {
             var location = bucket.location();
@@ -61,7 +64,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             Optional<LiveQueryHostScenario.CatalogSeed> seed =
                     Optional.ofNullable(catalog).map(seedBucket -> new LiveCatalogSeed(seedBucket, alter, qualityTable, schedule));
             var worker = new LiveWorkerMembership();
-            var process = remote ? new LiveWorkerProcess() : null;
+            var process = remote ? new LiveWorkerProcess(qualityWorker) : null;
             var scenario = new LiveQueryHostScenario<Journals>(
                     routes.frames().orElse(LiveMetaQueryHost.FRAMES).revisionScopeSha256(),
                     routes.catalog().orElse(LiveMetaQueryHost.CATALOG).revisionScopeSha256(),
@@ -178,7 +181,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                 : LiveMetaQueryHost.verify(configuration(deployment, routes), storage,
                         process.coordinatorPort(), process.internalKey(), unresolved, process::verify);
         return new LiveQueryHostScenario.Publication<>(published.identity(), observation -> {
-            schedule.ifPresent(value -> value.observe(deployment, observation));
+            schedule.ifPresent(value -> value.observe(deployment, observation, published.journal().versions()));
             var source = observation.issuer().sourceIssuerAuthority(observation.source());
             var reader = observation.issuer().queryJournalAuthority(observation.execution());
             var provider = observation.provider().queryJournalAuthority(observation.execution());
@@ -203,7 +206,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             var remaining = all.stream().filter(version -> !version.equals(missing)).toList();
             boolean semantic = routes.semantic();
             int expected = process != null || routes.catalog().isPresent() ? 6 : 4;
-            assertEquals(routes.quality() ? 18 : semantic ? 16 : expected, original.size());
+            assertEquals(routes.quality() ? (process == null ? 18 : 20) : semantic ? 16 : expected, original.size());
             assertEquals(all.size() - 1, remaining.size());
             LiveHistoryProcess.verify(configuration(reader, routes), published, () -> {
                 assertEquals(all, bucket.versions());

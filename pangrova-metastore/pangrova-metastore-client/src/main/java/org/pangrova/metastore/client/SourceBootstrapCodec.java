@@ -450,8 +450,33 @@ public final class SourceBootstrapCodec {
         }
     }
 
-    /** Current managed table pointer and its independently verified immutable metadata version. */
-    public record ReadSnapshot(long headRevision, String metadataLocation, long snapshotId, TransferObject metadata) {
+    public enum ReadMemberKind {
+        MANIFEST_LIST(1), MANIFEST(2), DATA(3), DELETE(4);
+
+        final int tag;
+
+        ReadMemberKind(int tag) {
+            this.tag = tag;
+        }
+
+        static ReadMemberKind fromTag(int tag) {
+            for (ReadMemberKind kind : values()) {
+                if (kind.tag == tag) return kind;
+            }
+            throw new IllegalArgumentException("Unknown signed Iceberg member role");
+        }
+    }
+
+    public record ReadMember(ReadMemberKind kind, TransferObject object) {
+        public ReadMember {
+            Objects.requireNonNull(kind);
+            if (object.contentSha256().equals(ZERO_DIGEST)) throw new IllegalArgumentException("Missing member digest");
+        }
+    }
+
+    /** A metadata-only declaration is explicit and conveys no file membership. */
+    public record ReadSnapshot(long headRevision, String metadataLocation, long snapshotId, TransferObject metadata,
+            List<ReadMember> members) {
         public ReadSnapshot {
             var revision = metadata.revision();
             if (headRevision <= 0 || snapshotId <= 0
@@ -460,6 +485,8 @@ public final class SourceBootstrapCodec {
                     || revision.scopeSha256().equals(ZERO_DIGEST) || metadata.contentSha256().equals(ZERO_DIGEST)) {
                 throw new IllegalArgumentException("Invalid Iceberg read snapshot");
             }
+            members = List.copyOf(members);
+            IcebergReadRoster.validate(metadata, members);
         }
 
         private void append(ByteArrayOutputStream payload) {
@@ -468,6 +495,7 @@ public final class SourceBootstrapCodec {
             writeU64(payload, snapshotId);
             try (var output = new DataOutputStream(payload)) {
                 metadata.encodeTo(output);
+                IcebergReadRoster.write(output, members);
             } catch (IOException failure) {
                 throw new UncheckedIOException(failure);
             }
@@ -769,7 +797,7 @@ public final class SourceBootstrapCodec {
         for (int i = 0; i < roleCount; i++) roles.add(CatalogCellVerifier.text(in));
         var subject = new ReadSubject(principal, revision, roles);
         var snapshot = new ReadSnapshot(in.readLong(), CatalogCellVerifier.text(in), in.readLong(),
-                TransferObject.read(in));
+                TransferObject.read(in), IcebergReadRoster.read(in));
         Optional<String> filter = readExpression(in);
         int count = in.readUnsignedShort();
         if (count > MAX_READ_COLUMNS) throw new IllegalArgumentException("Oversized Iceberg column roster");

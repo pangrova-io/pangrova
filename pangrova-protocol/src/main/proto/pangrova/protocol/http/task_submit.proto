@@ -20,6 +20,8 @@ message TaskSubmission {
   }
   // Detached from the Native task and its canonical seal. Forbidden on COPY.
   bytes table_free_approval = 3;
+  // Mutually exclusive with COPY and table-free selection. Domain-separated.
+  bytes iceberg_read_approval = 4;
 }
 
 message CopyTaskSubmission {

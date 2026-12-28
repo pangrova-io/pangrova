@@ -5,6 +5,7 @@ import org.pangrova.worker.task.admission.TaskAdmissionAuthority;
 import org.pangrova.worker.task.admission.TaskAdmissionProof;
 import org.pangrova.worker.task.admission.WorkerAdmissionFences;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.IcebergReadTaskContract;
 import org.pangrova.protocol.catalog.TableFreeReadTaskContract;
 import org.pangrova.protocol.enums.ReportedTaskState;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
@@ -356,7 +357,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
     }
 
     private static void requireDirectSubmission(SubmitTaskRequest request) {
-        if (!request.tableFreeApproval().isEmpty()) {
+        if (!request.readApproval().isEmpty()) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Detached task approval requires the selected Meta network admission");
         }
@@ -370,13 +371,22 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
                     "Network admission requires the selected Meta task authority");
         }
         var task = request.taskRequest();
-        var approval = request.tableFreeApproval();
+        var approval = request.readApproval();
         TaskAdmissionProof proof;
         if (approval.isEmpty()) {
             var seal = CanonicalTaskAdmissionSeals.create(task);
             CanonicalTaskAdmissionSeals.validate(seal, seal.getAttempt().getTaskId());
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = authority.verify(seal);
+        } else if (approval.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.Iceberg reads) || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Iceberg approvals require an independent Meta authority");
+            }
+            var seal = IcebergReadTaskContract.require(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = reads.verifyIceberg(seal, approval);
         } else {
             if (!(authority instanceof TaskAdmissionAuthority.TableFree reads)
                     || request.copySourceRead() != null) {

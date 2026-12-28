@@ -12,7 +12,7 @@ import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.coordinator.query.task.TaskStatusReceiver;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.persistence.coordination.api.membership.WorkerRegistry;
-import org.pangrova.metadata.api.resolution.MetadataService;
+import org.pangrova.metadata.api.catalog.CatalogDeploymentLookup;
 import org.pangrova.observability.noop.UnavailableProfiler;
 import org.pangrova.observability.profiling.ProfilerEndpoint;
 import org.pangrova.query.profiling.QueryProfileService;
@@ -42,7 +42,7 @@ final class HttpBootstrap {
     private final WorkerRegistry workerRegistry;
     private final CdcLifecycleManager cdcLifecycleManager;
     private final CoordinatorBootstrap coordinatorBootstrap;
-    private final MetadataService metadataService;
+    private final CatalogDeploymentLookup catalogDeployments;
     private final org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource;
     private final SqlSessionResource sqlSessionResource;
     private final org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource;
@@ -64,7 +64,7 @@ final class HttpBootstrap {
                   WorkerManager workerManager,
                   CdcLifecycleManager cdcLifecycleManager,
                   CoordinatorBootstrap coordinatorBootstrap,
-                  MetadataService metadataService) {
+                  CatalogDeploymentLookup catalogDeployments) {
         this.config = config;
         this.tracingProvider = tracingProvider;
         this.authenticationManager = authenticationManager;
@@ -77,7 +77,7 @@ final class HttpBootstrap {
         this.workerRegistry = queryBootstrap.workerRegistry();
         this.cdcLifecycleManager = cdcLifecycleManager;
         this.coordinatorBootstrap = coordinatorBootstrap;
-        this.metadataService = metadataService;
+        this.catalogDeployments = catalogDeployments;
         this.trainingDatasetsResource = queryBootstrap.trainingDatasetsResource();
         this.sqlSessionResource = queryBootstrap.sqlSessionResource(authenticationManager);
         this.stageImportsResource = queryBootstrap.stageImportsResource();
@@ -100,7 +100,7 @@ final class HttpBootstrap {
             var httpDeps = new CoordinatorHttpServerContext(
                     taskStatusReceiver, queryManager, tracingFilter,
                     authenticationManager, healthEndpoint, workerManager,
-                    profilerEndpoint, cdcLifecycleManager, queryProfileService, metadataService,
+                    profilerEndpoint, cdcLifecycleManager, queryProfileService, catalogDeployments,
                     config.internalAuthSecret(),
                     coordinatorBootstrap::currentCoordinatorEpoch,
                     coordinatorBootstrap.copySourceReadResource(),

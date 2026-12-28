@@ -4,6 +4,8 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.metastore.client.SourceBootstrapCodec.ReadColumn;
+import org.pangrova.metastore.client.SourceBootstrapCodec.ReadMember;
+import org.pangrova.metastore.client.SourceBootstrapCodec.ReadMemberKind;
 import org.pangrova.metastore.client.SourceBootstrapCodec.ReadSnapshot;
 import org.pangrova.metastore.client.SourceBootstrapCodec.ReadSubject;
 import org.pangrova.metastore.client.SourceBootstrapCodec.Row;
@@ -42,8 +44,55 @@ final class SourceBootstrapReadPolicyTest {
 
     private static Row policy(List<String> roles, byte[] metadata, List<ReadColumn> columns) {
         return SourceBootstrapCodec.aclIcebergRead("tenant", "lake", "raw", "events", "d1", TABLE_ID,
-                new ReadSubject("alex", 3, roles), new ReadSnapshot(2, URI, 19, reference("v2", metadata)),
+                new ReadSubject("alex", 3, roles), new ReadSnapshot(2, URI, 19, reference("v2", metadata), List.of()),
                 Optional.of("id>3"), columns);
+    }
+
+    private static ReadMember member(ReadMemberKind role, String key) {
+        int id = role.tag;
+        var revision = new ExactObjectRevision(StorageType.S3, "08".repeat(32),
+                "warehouse/events/" + key, "v" + id, 100 + id);
+        byte[] hash = new byte[32];
+        Arrays.fill(hash, (byte) id);
+        return new ReadMember(role, new TransferObject(revision, HexFormat.of().formatHex(hash)));
+    }
+
+    @Test
+    void canonicalMemberVersionsAndRolesMatchRustAndArePartOfTheSignedCell() throws NoSuchAlgorithmException {
+        var members = List.of(member(ReadMemberKind.DATA, "data/a.parquet"),
+                member(ReadMemberKind.DELETE, "data/b.delete.parquet"),
+                member(ReadMemberKind.MANIFEST_LIST, "metadata/list.avro"),
+                member(ReadMemberKind.MANIFEST, "metadata/part.avro"));
+        var metadata = reference("v2", metadata());
+        var snapshot = new ReadSnapshot(2, URI, 19, metadata, members);
+        Row original = SourceBootstrapCodec.aclIcebergRead("tenant", "lake", "raw", "events", "d1", TABLE_ID,
+                new ReadSubject("alex", 3, ROLES), snapshot, Optional.of("id>3"), List.of(ID, NAME));
+        assertEquals("ecedfc760f4132b3e9e81c5ef7dfd27adb4edc9593778e19f9837b19925cd30f",
+                HexFormat.of().formatHex(IcebergReadRoster.digest(TABLE_ID, snapshot).toByteArray()));
+        assertEquals("552dc75aacd04a55f7afaec93065fc5ca84b82ed3037450cc9bc936aebe31bdc",
+                HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(original.value())));
+        assertEquals(1, SourceBootstrapCodec.rosterSummary(List.of(original)).records());
+        var empty = new ReadSnapshot(2, URI, 19, metadata, List.of());
+        assertThrows(IllegalArgumentException.class, () -> IcebergReadRoster.digest(TABLE_ID, empty));
+    }
+
+    @Test
+    void rejectsOutOfScopeIncompleteOrAmbiguousRosters() {
+        var metadata = reference("v2", metadata());
+        var list = member(ReadMemberKind.MANIFEST_LIST, "metadata/list.avro");
+        var manifest = member(ReadMemberKind.MANIFEST, "metadata/part.avro");
+        var duplicate = member(ReadMemberKind.MANIFEST_LIST, "metadata/list-2.avro");
+        var foreign = new ExactObjectRevision(StorageType.S3, "08".repeat(32), "warehouse/events2/a", "v3", 103);
+        var other = new ReadMember(ReadMemberKind.DATA, new TransferObject(foreign, "09".repeat(32)));
+        var changedScope = new ExactObjectRevision(StorageType.S3, "11".repeat(32),
+                "warehouse/events/data/a", "v3", 103);
+        var changed = new ReadMember(ReadMemberKind.DATA, new TransferObject(changedScope, "09".repeat(32)));
+        for (var members : List.of(List.of(list), List.of(manifest), List.of(manifest, list),
+                List.of(list, list, manifest), List.of(duplicate, list, manifest), List.of(list, manifest, other),
+                List.of(changed, list, manifest), List.of(list, manifest, new ReadMember(ReadMemberKind.DATA, metadata)),
+                Collections.nCopies(1025, list))) {
+            assertThrows(IllegalArgumentException.class, () -> new ReadSnapshot(2, URI, 19, metadata, members));
+        }
     }
 
     @Test
@@ -54,7 +103,7 @@ final class SourceBootstrapReadPolicyTest {
         MessageDigest hash = MessageDigest.getInstance("SHA-256");
         assertEquals("14d14f617e01fcdf7a0d28730cde5ba22027d96ad180124d63579330bac2f700",
                 HexFormat.of().formatHex(hash.digest(original.relativeKey())));
-        assertEquals("706ca22592705bd62240c65ffa6366db07f4e09614d6bb78c392e486431ad743",
+        assertEquals("f8a1f09bac0ab58e9faf342f40d50e312266e3c639b503db20e488faef5c7207",
                 HexFormat.of().formatHex(hash.digest(original.value())));
         assertEquals(1, SourceBootstrapCodec.rosterSummary(List.of(original)).records());
         Row conflict = policy(ROLES, metadata, List.of(ID));
@@ -82,21 +131,22 @@ final class SourceBootstrapReadPolicyTest {
         assertThrows(IllegalArgumentException.class, () -> new ReadColumn(2, "\ud800", true, Optional.empty()));
         assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.aclIcebergRead("tenant", "lake",
                 "raw", "*", "d1", TABLE_ID, new ReadSubject("alex", 3, ROLES),
-                new ReadSnapshot(2, URI, 19, reference("v2", metadata())), Optional.empty(), List.of(ID)));
+                new ReadSnapshot(2, URI, 19, reference("v2", metadata()), List.of()),
+                Optional.empty(), List.of(ID)));
     }
 
     @Test
     void rejectsMisroutedRevisionsAndSignsTheExactVersionEvenWhenContentIsIdentical() {
         var ref = reference("v2", metadata());
-        assertThrows(IllegalArgumentException.class, () -> new ReadSnapshot(0, URI, 19, ref));
-        assertThrows(IllegalArgumentException.class, () -> new ReadSnapshot(2, URI, 0, ref));
+        assertThrows(IllegalArgumentException.class, () -> new ReadSnapshot(0, URI, 19, ref, List.of()));
+        assertThrows(IllegalArgumentException.class, () -> new ReadSnapshot(2, URI, 0, ref, List.of()));
         for (String uri : List.of(URI + "?version=v2", URI.replace("events", "other"),
                 URI.replace("s3://", "oss://"), URI.replace("s3://", "s3a://"))) {
-            assertThrows(IllegalArgumentException.class, () -> new ReadSnapshot(2, uri, 19, ref));
+            assertThrows(IllegalArgumentException.class, () -> new ReadSnapshot(2, uri, 19, ref, List.of()));
         }
         var current = policy(ROLES, metadata(), List.of(ID));
         var prior = SourceBootstrapCodec.aclIcebergRead("tenant", "lake", "raw", "events", "d1", TABLE_ID,
-                new ReadSubject("alex", 3, ROLES), new ReadSnapshot(2, URI, 19, reference("v1", metadata())),
+                new ReadSubject("alex", 3, ROLES), new ReadSnapshot(2, URI, 19, reference("v1", metadata()), List.of()),
                 Optional.of("id>3"), List.of(ID));
         org.junit.jupiter.api.Assertions.assertArrayEquals(current.relativeKey(), prior.relativeKey());
         org.junit.jupiter.api.Assertions.assertFalse(Arrays.equals(current.value(), prior.value()));

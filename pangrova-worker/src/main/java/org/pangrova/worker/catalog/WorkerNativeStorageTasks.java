@@ -63,6 +63,35 @@ public final class WorkerNativeStorageTasks {
         }
     }
 
+    static void requireCurrent(TaskRequest task,
+            org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner owner) {
+        var attempt = task.getAttempt();
+        if (!owner.workerExecutionIdentity().toProto().equals(attempt.getWorkerExecutionIdentity())
+                || task.getDeadlineEpochMs() <= System.currentTimeMillis()) {
+            throw new IllegalStateException("Managed read lost its original Worker or deadline");
+        }
+        owner.verifyCurrentOwner(attempt);
+    }
+
+    /** A verified managed scan needs the selected storage declaration, never a mutable SDK catalog. */
+    @org.pangrova.common.api.annotation.Internal
+    public static TaskRequest prepareManagedIceberg(org.pangrova.protocol.rest.task.SubmitTaskRequest submission,
+            WorkerCatalogRuntime catalogs,
+            org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner owner) {
+        if (catalogs == null || owner == null || submission.copySourceRead() != null) {
+            throw new IllegalStateException("Missing managed Iceberg read owner");
+        }
+        var request = submission.taskRequest();
+        org.pangrova.protocol.catalog.IcebergReadTaskContract.require(request, submission.readApproval());
+        requireCurrent(request, owner);
+        var split = request.getSplits(0);
+        try (var lease = catalogs.leaseManagedIceberg(split, request.getSecurity().getTenantId())) {
+            requireSplitLocations(request, split.getCatalog(), lease, null);
+            requireCurrent(request, owner);
+            return request.toBuilder().addWorkerLocalStorageBindings(lease.storageBinding()).build();
+        }
+    }
+
     /** Only the registered Worker may project its one local read grant for the original task. */
     @org.pangrova.common.api.annotation.Internal
     public static TaskRequest prepareManagedOssRead(TaskRequest request, WorkerCatalogRuntime catalogs,
@@ -82,15 +111,15 @@ public final class WorkerNativeStorageTasks {
                 CanonicalTaskRequests.requireTypedManagedOssExport(request);
             }
         }
-        ManagedOssParquetRead.requireCurrent(request, owner);
+        requireCurrent(request, owner);
         try (var lease = catalogs.leaseManagedOssRead(request)) {
             var storage = lease.storageBinding();
             ManagedOssParquetRead.requireExclusiveRole(storage);
             requireSplitLocations(request, storage.getCatalog(), lease, null);
-            ManagedOssParquetRead.requireCurrent(request, owner);
+            requireCurrent(request, owner);
             if (typed) {
                 var composed = prepare(request, catalogs, Optional.empty(), Optional.of(storage));
-                ManagedOssParquetRead.requireCurrent(request, owner);
+                requireCurrent(request, owner);
                 return composed;
             }
             return request.toBuilder().addWorkerLocalStorageBindings(storage).build();

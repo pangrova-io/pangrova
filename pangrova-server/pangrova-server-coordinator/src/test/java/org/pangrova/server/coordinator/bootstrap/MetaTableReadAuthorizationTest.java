@@ -36,7 +36,8 @@ class MetaTableReadAuthorizationTest {
     private Input input(UUID id, long snapshot, boolean readable) {
         var table = new Table("sales", "orders", id.toString(), root, receipt.uri(), null, 2, 2);
         return new Input(id, table, new Snapshot(2, snapshot, digest), receipt.revision(), receipt.sha256(),
-                Optional.empty(), Optional.of("id > 0"), List.of(new Column(1, "id", readable, Optional.empty()),
+                Optional.empty(), Optional.empty(), List.of(), Optional.of("id > 0"),
+                List.of(new Column(1, "id", readable, Optional.empty()),
                         new Column(2, "amount", true, Optional.of("0"))), Instant.now().plusSeconds(1));
     }
 

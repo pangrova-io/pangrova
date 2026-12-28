@@ -39,11 +39,11 @@ public final class VersionedTestBucket implements AutoCloseable {
     }
 
     public static VersionedTestBucket start(String purpose) {
-        return start(purpose, "version-test", UUID.randomUUID().toString());
+        return start(purpose, "private/" + purpose, "version-test", UUID.randomUUID().toString());
     }
 
     /** Share short-lived fixture credentials with the actual host through its configured secret resolver. */
-    public static VersionedTestBucket start(String purpose, String key, String secret) {
+    public static VersionedTestBucket start(String purpose, String directory, String key, String secret) {
         if (key == null || key.isBlank() || secret == null || secret.isBlank()) {
             throw new IllegalArgumentException("Missing temporary MinIO identity");
         }
@@ -62,7 +62,7 @@ public final class VersionedTestBucket implements AutoCloseable {
                         VersioningConfiguration.builder().status(BucketVersioningStatus.ENABLED).build()));
                 assertEquals(BucketVersioningStatus.ENABLED,
                         client.getBucketVersioning(request -> request.bucket(bucket)).status());
-                var location = ObjectLocation.forRoot(purpose, StorageType.S3, "s3://" + bucket + "/private/" + purpose,
+                var location = ObjectLocation.forRoot(purpose, StorageType.S3, "s3://" + bucket + "/" + directory,
                         endpoint, "us-east-1", Map.of("access-key-id", key, "secret-access-key", secret),
                         Map.of("path-style-access", "true"));
                 return new VersionedTestBucket(server, client, bucket, location);

@@ -1218,6 +1218,7 @@ artifacts:
       - org.pangrova.coordinator.query.execution.dispatch.task.storage
       - org.pangrova.coordinator.query.execution.dispatch.task.stream
       - org.pangrova.coordinator.query.execution.security
+      - org.pangrova.coordinator.query.execution.split
       - org.pangrova.coordinator.query.scheduling
       - org.pangrova.coordinator.query.security
       - org.pangrova.coordinator.query.session
@@ -2911,6 +2912,7 @@ artifacts:
       main:
         - pangrova-common
         - pangrova-connector-api
+        - pangrova-execution-api
         - pangrova-materialization-api
         - pangrova-metastore-jdbc-support
       test:

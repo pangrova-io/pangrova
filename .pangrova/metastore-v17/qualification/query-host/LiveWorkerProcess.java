@@ -36,12 +36,14 @@ final class LiveWorkerProcess {
     private static final String ID = "worker-alpha";
     private final String internalKey = UUID.randomUUID().toString();
     private final int coordinatorPort;
+    private final boolean qualityWorker;
     private final int workerPort;
     private ProcessIncarnationStore.Identity identity;
     private Process child;
     private LiveQueryHostScenario.WorkerDeployment original;
 
-    LiveWorkerProcess() throws IOException {
+    LiveWorkerProcess(boolean qualityWorker) throws IOException {
+        this.qualityWorker = qualityWorker;
         try (var coordinator = new ServerSocket(0, 1, InetAddress.getByName(HOST));
                 var worker = new ServerSocket(0, 1, InetAddress.getByName(HOST))) {
             coordinatorPort = coordinator.getLocalPort();
@@ -69,7 +71,9 @@ final class LiveWorkerProcess {
                 "--add-opens=java.base/java.util=ALL-UNNAMED", "-Djava.io.tmpdir=" + work,
                 "-cp", cp, "org.pangrova.server.worker.bootstrap.PangrovaWorkerMain", "--config", config.toString())
                 .directory(work.toFile()).redirectErrorStream(true).redirectOutput(output.toFile());
-        builder.environment().keySet().removeIf(key -> key.startsWith("PANGROVA_"));
+        var warehouse = java.util.Set.of("PANGROVA_QUALITY_ACCESS", "PANGROVA_QUALITY_SECRET");
+        builder.environment().keySet().removeIf(key -> key.startsWith("PANGROVA_")
+                && !(qualityWorker && warehouse.contains(key)));
         child = builder.start();
         boolean started = false;
         try {

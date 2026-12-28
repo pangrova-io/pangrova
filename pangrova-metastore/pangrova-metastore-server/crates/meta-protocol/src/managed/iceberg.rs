@@ -10,6 +10,8 @@ mod input;
 pub use input::*;
 mod namespace;
 mod table;
+mod task;
+pub use task::IcebergTaskSelection;
 #[cfg(test)]
 mod tests;
 

@@ -834,8 +834,14 @@ final class QueryBootstrap {
             var writes = stageImports.writeAdmission();
             if (writes != null) queryExecutionBootstrap.setStageImportWrites(writes);
         }
+        org.pangrova.coordinator.query.execution.split.StageSplitSource stageReads = indexedReads;
+        if (metadataBootstrap == null && metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority source) {
+            stageReads = new MetaStageSplitSource(
+                    new MetaIcebergStageSplits(source, metaCatalogProjection, secretResolver),
+                    id -> queryManager.getStateMachine(id));
+        }
         queryDispatcher = queryExecutionBootstrap.buildQueryDispatcher(workerManager, taskTracker,
-                compiler, taskScheduler, indexedReads, resolveCircuitBreaker(),
+                compiler, taskScheduler, stageReads, resolveCircuitBreaker(),
                         controlPlaneResultService,
                 cacheAffinityAssigner, speculativeStageHandler, stateJournal,
                 metaQueryJournal != null ? org.pangrova.query.lifecycle.QueryStateMachine::reserveJournalStatement

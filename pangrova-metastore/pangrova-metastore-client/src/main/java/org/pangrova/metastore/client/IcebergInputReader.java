@@ -5,6 +5,7 @@ import io.grpc.Channel;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.Table;
+import org.pangrova.metastore.client.SourceBootstrapCodec.ReadMember;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.IcebergInputObservation;
 import org.pangrova.protocol.meta.v1.IcebergInputSnapshot;
@@ -102,12 +103,14 @@ public final class IcebergInputReader {
 
     public record Column(int id, String name, boolean readable, Optional<String> mask) {}
 
-    /** Only native evidence carries a membership commitment. A signed pointer binds the metadata alone. */
+    /** Native membership, a signed SDK roster and metadata-only observations remain distinct. */
     public record Input(UUID uuid, Table table, Snapshot snapshot, ExactObjectRevision metadata, String metadataSha256,
-            Optional<String> membershipSha256, Optional<String> rowFilter, List<Column> columns, Instant expiresAt)
+            Optional<String> membershipSha256, Optional<String> signedRosterSha256, List<ReadMember> members,
+            Optional<String> rowFilter, List<Column> columns, Instant expiresAt)
             implements Result {
         public Input {
             columns = List.copyOf(columns);
+            members = List.copyOf(members);
         }
     }
 
@@ -173,8 +176,11 @@ public final class IcebergInputReader {
                             ? value.getPreviousMetadataLocation() : null,
                     value.getFormatVersion(), snapshot.headRevision());
             var membership = membership(value, metadata.contentSha256());
+            var members = IcebergReadRoster.decode(value, uuid,
+                    new TransferObject(metadata.revision(), metadata.contentSha256()));
+            var roster = members.isEmpty() ? Optional.<String>empty() : Optional.of(hex(value.getSignedRosterSha256()));
             return new Input(uuid, table, snapshot, metadata.revision(), metadata.contentSha256(), membership,
-                    expression(value.hasRowFilter(), value.getRowFilter()), fields, expires);
+                    roster, members, expression(value.hasRowFilter(), value.getRowFilter()), fields, expires);
         } catch (IOException | IllegalArgumentException malformed) {
             throw invalid("Invalid Iceberg input metadata or policy");
         }
@@ -226,6 +232,7 @@ public final class IcebergInputReader {
             out.writeLong(value.getSnapshot().getHeadRevision());
             out.writeLong(value.getSnapshot().getSnapshotId());
             value.getCanonicalMetadataRef().writeTo(out);
+            if (value.hasSignedRosterSha256()) value.getSignedRosterSha256().writeTo(out);
         });
         return ByteString.copyFrom(SourceCatalogIntentCodec.hash(
                 SourceCatalogIntentCodec.ascii("PANGROVA-SIGNED-ICEBERG-INPUT-V1\0"), body));

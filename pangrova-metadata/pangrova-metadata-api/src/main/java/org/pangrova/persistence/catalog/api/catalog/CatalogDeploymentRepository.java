@@ -3,6 +3,7 @@ package org.pangrova.persistence.catalog.api.catalog;
 import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.metadata.api.catalog.CatalogDeploymentLookup;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 
 import java.util.List;
@@ -18,7 +19,7 @@ import java.util.Optional;
  * The caller owns any injected shared resources; this port does not grant connection ownership.</p>
  */
 @Experimental
-public interface CatalogDeploymentRepository {
+public interface CatalogDeploymentRepository extends CatalogDeploymentLookup {
     void saveCatalogDescriptor(CatalogDescriptor descriptor);
 
     Optional<CatalogDescriptor> getCatalogDescriptor(String name);
@@ -27,13 +28,6 @@ public interface CatalogDeploymentRepository {
     default Optional<CatalogDeploymentIdentity> findCurrentDeployment(String name) {
         return getCatalogDescriptor(name).map(CatalogDescriptor::identity);
     }
-
-    /**
-     * Reads exactly the requested immutable deployment. Empty means it does not exist;
-     * an implementation without revision history must reject explicitly. Never return current
-     * deployment as a substitute for the requested incarnation/revision.
-     */
-    Optional<CatalogDescriptor> findCatalogDescriptorRevision(String name, String incarnationId, long revision);
 
     /**
      * Deletes only the captured deployment and appends its invalidation in the same transaction.

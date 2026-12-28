@@ -2,9 +2,11 @@ package org.pangrova.connector.api.metadata;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataObject;
+import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
+import java.io.IOException;
 import java.util.Map;
 import java.util.UUID;
 
@@ -18,4 +20,13 @@ public interface ManagedIcebergDeclaration {
      */
     ConnectorReadSelection bind(SchemaTableName table, UUID tableUuid, String tableRoot, long snapshotId,
             Map<Integer, String> fields, MetadataObject metadata);
+
+    /**
+     * Plan one whole, undeleted data file from the signed roster of this same managed declaration.
+     * The caller authenticates the complete roster and its roles before transferring the three exact
+     * metadata bodies. The Worker must enforce the exact data receipt before reading any rows.
+     */
+    ConnectorSplit planSingleFile(SourceCatalogDeclaration catalog, SelectedTableRead selected,
+            MetadataObject metadata, MetadataObject manifestList, MetadataObject manifest,
+            MetadataReceipt data) throws IOException;
 }

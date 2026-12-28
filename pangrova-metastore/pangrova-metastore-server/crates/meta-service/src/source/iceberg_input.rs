@@ -97,6 +97,32 @@ pub(super) async fn read(
         let canonical_metadata_ref = value
             .metadata_reference()
             .map_err(|_| ReadFailure::Unavailable)?;
+        let signed_roster_sha256 = if value.policy.members.is_empty() {
+            None
+        } else if value.provenance == IcebergInputProvenance::SignedMetadata {
+            Some(
+                value
+                    .policy
+                    .roster_sha256()
+                    .map_err(|_| ReadFailure::Unavailable)?
+                    .to_vec(),
+            )
+        } else {
+            return Err(ReadFailure::Unavailable);
+        };
+        let members = value
+            .policy
+            .members
+            .iter()
+            .map(|member| {
+                Ok(wire::IcebergReadMember {
+                    role: member.role as i32,
+                    canonical_ref: member
+                        .canonical_reference()
+                        .map_err(|_| ReadFailure::Unavailable)?,
+                })
+            })
+            .collect::<Result<Vec<_>, ReadFailure>>()?;
         let response = wire::ReadIcebergInputResponse {
             result: Some(Reply::Observation(wire::IcebergInputObservation {
                 route: Some(wire_route(read.route)),
@@ -115,6 +141,8 @@ pub(super) async fn read(
                     head_sha256: value.snapshot.head_sha256.to_vec(),
                 }),
                 canonical_metadata_ref,
+                signed_roster_sha256,
+                members,
                 provenance: Some(match value.provenance {
                     IcebergInputProvenance::SignedMetadata => Provenance::SignedMetadataSha256(
                         value.policy.metadata.content_sha256.to_vec(),

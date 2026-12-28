@@ -4,6 +4,11 @@ import org.pangrova.coordinator.testinfra.QueryManagerTestContexts;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import org.pangrova.common.client.constants.ApiVersion;
+import org.pangrova.metadata.api.catalog.CatalogDeploymentLookup;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
 import org.pangrova.coordinator.query.execution.QueryDispatcherContext;
@@ -52,7 +57,7 @@ class InternalRequestAuthenticationTest {
 
     private static final String SECRET = "super-internal-secret";
     private static final String HEARTBEAT = """
-            {"worker_id":"unregistered-auth-worker", "worker_execution_identity": {
+            {"worker_id":"unregistered-auth-worker", "memory_pressure":"NONE", "worker_execution_identity": {
                 "admission_domain_id":"00000000-0000-0000-0000-0000000000d1",
                 "incarnation_id":"00000000-0000-0000-0000-0000000000e1"}}
             """;
@@ -84,9 +89,15 @@ class InternalRequestAuthenticationTest {
             var receiverContext = TaskStatusReceiverContext.withoutSpeculation(
                     queryManager, taskTracker, workerManager, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal());
             var receiver = new TaskStatusReceiver(receiverContext);
+            var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
+                    Map.of("native.storage.s3.secret-key", "${ENV:KEY}"), "", java.util.Set.of("tenant"), "inc", 3);
+            CatalogDeploymentLookup deployments = (name, incarnation, revision) ->
+                    java.util.Optional.of(descriptor).filter(original -> original.name().equals(name)
+                            && original.incarnationId().equals(incarnation) && original.revision() == revision);
             var serverContext = new CoordinatorHttpServerContext(
                     receiver, queryManager, null, authManager, null, workerManager,
-                    null, null, null, null, SECRET, null, null, null, null, null, null, null, null, null, null, null, null);
+                    null, null, null, deployments, SECRET, null, null, null, null, null,
+                    null, null, null, null, null, null, null);
             httpServer = new CoordinatorHttpServer(0, serverContext);
             httpServer.start();
             baseUrl = "http://127.0.0.1:" + httpServer.getPort();
@@ -165,6 +176,27 @@ class InternalRequestAuthenticationTest {
         var response = post("/v1/worker/heartbeat", HEARTBEAT, "Bearer " + token);
         assertThat(response.statusCode()).isEqualTo(403);
         assertThat(response.body()).contains("ACCESS_DENIED", "USER_ERROR").doesNotContain(SECRET);
+    }
+
+    @Test
+    void exactDeploymentLookupOnlyServesInternalRequestsWithoutMetadataService() throws Exception {
+        var path = "/v1/internal/catalog-deployments/lake?incarnation=inc&revision=3";
+        var response = get(path, SECRET);
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.body()).contains("${ENV:KEY}", "tenant").doesNotContain(SECRET);
+        assertThat(get(path.replace("revision=3", "revision=4"), SECRET).statusCode()).isEqualTo(404);
+        assertThat(get(path.replace("=inc", "=old"), SECRET).statusCode()).isEqualTo(404);
+        assertThat(get(path, "invalid").statusCode()).isEqualTo(401);
+        var user = issuer.token("internal-auth-tests", true);
+        assertThat(get(path, user).statusCode()).isEqualTo(403);
+        assertThat(get("/v1/namespaces", user).statusCode()).isEqualTo(404);
+    }
+
+    private HttpResponse<String> get(String path, String token) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create(baseUrl + path))
+                .header(ApiVersion.HEADER_NAME, Integer.toString(ApiVersion.CURRENT))
+                .header("Authorization", "Bearer " + token).GET().build();
+        return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
     }
 
     private HttpResponse<String> post(String path, String body, String authHeader)

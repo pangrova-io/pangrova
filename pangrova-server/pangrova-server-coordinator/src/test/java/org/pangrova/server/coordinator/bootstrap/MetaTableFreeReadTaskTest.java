@@ -33,6 +33,7 @@ import org.pangrova.query.api.journal.QueryAcceptance;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 import org.pangrova.query.api.journal.QueryStateEvent;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -58,6 +59,24 @@ class MetaTableFreeReadTaskTest {
     private static final String POLICY = "pangrova.policy_context_hash";
     private static final ExecutionAnchor ANCHOR = new ExecutionAnchor(QUERY, "coordinator", "process", 5,
             Instant.now(), Instant.now().plusSeconds(30));
+
+    @Test
+    void managedReadMustKeepExactlyTheSessionOriginallyAccepted() {
+        String sql = "SELECT COUNT(*) FROM lake.sales.orders";
+        var subject = new SourceIssuerIntentCodec.Owner(TENANT, PRINCIPAL);
+        var revision = new SqlSessionState.Selection(UUID.randomUUID(), 1);
+        var origin = new SourceIssuerIntentCodec.Session(revision.sessionId(), revision.revision());
+        var event = accepted(sql, sql, origin, Map.of()).journalEvent(QueryState.QUEUED,
+                () -> { throw new AssertionError(); });
+        MetaReadAdmission.requireFingerprint(event, subject, Optional.of(revision));
+        assertThatThrownBy(() -> MetaReadAdmission.requireFingerprint(event, subject, Optional.empty()))
+                .isInstanceOf(IllegalStateException.class);
+        for (var other : List.of(new SqlSessionState.Selection(revision.sessionId(), 2),
+                new SqlSessionState.Selection(UUID.randomUUID(), 1))) {
+            assertThatThrownBy(() -> MetaReadAdmission.requireFingerprint(event, subject, Optional.of(other)))
+                    .isInstanceOf(IllegalStateException.class);
+        }
+    }
 
     @Test
     void emptyReadPassGrantsNoAccessToAnyRelationOrPolicy() {

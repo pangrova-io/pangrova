@@ -15,7 +15,7 @@ import java.util.function.Predicate;
 
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
-import org.pangrova.coordinator.indexing.IndexAwareSplitFetcher;
+import org.pangrova.coordinator.query.execution.split.StageSplitSource;
 import org.pangrova.coordinator.metadata.MetadataBootstrap;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
 import org.pangrova.coordinator.query.execution.dispatch.task.CtasTask;
@@ -213,7 +213,7 @@ final class QueryExecutionBootstrap {
 
     QueryDispatcher buildQueryDispatcher(
             WorkerManager wm, CoordinatorTaskTracker tt, SqlCompiler compilerTemplate,
-            TaskScheduler taskScheduler, IndexAwareSplitFetcher indexedReads,
+            TaskScheduler taskScheduler, StageSplitSource stageReads,
             CircuitBreakerPolicy circuitBreaker, CoordinatorResultService resultSvc,
             CacheAffinityAssigner cacheAffinityAssigner,
             SpeculativeStageHandler speculativeStageHandler,
@@ -291,7 +291,7 @@ final class QueryExecutionBootstrap {
                 shuffleSession, coordinationService,
                 coordinationService != null ? config.coordinatorId() : null,
                 stateJournal,
-                indexedReads,
+                stageReads,
                 embeddingModelRegistry, publishedReads, generatedValueReads,
                 nativeReadReceiptPorts);
         // Late-binding reference: MERGE and INSERT SELECT dispatch functions need

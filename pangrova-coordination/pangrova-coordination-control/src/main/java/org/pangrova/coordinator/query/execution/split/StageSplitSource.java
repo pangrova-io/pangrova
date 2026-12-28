@@ -16,6 +16,19 @@ import org.pangrova.planner.analysis.SplitSourceDescriptor;
  */
 @FunctionalInterface
 public interface StageSplitSource {
+    /** The final task plan must be recorded against the owner that prepared this exact split. */
+    record SelectedSplit(QuerySplit split, java.util.function.Consumer<byte[]> bindPlan) {
+        public SelectedSplit {
+            java.util.Objects.requireNonNull(split);
+            java.util.Objects.requireNonNull(bindPlan);
+        }
+    }
+
+    /** A selected physical relation must never fall through to a catalog lookup by name. */
+    default SelectedSplit prepareSelected(SplitSourceDescriptor source, QuerySession session) {
+        throw new SecurityException("No authority for selected physical reads");
+    }
+
     List<QuerySplit> fetchAndFilterSplits(
             PlanFragment fragment, List<SplitSourceDescriptor> sources, Map<String, Long> snapshotOverrides,
             QuerySession session, FileGranularity fileGranularity);

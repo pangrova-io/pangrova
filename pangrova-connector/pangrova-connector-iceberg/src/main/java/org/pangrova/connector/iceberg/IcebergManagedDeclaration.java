@@ -10,7 +10,10 @@ import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataObject;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
+import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.metadata.ManagedIcebergDeclaration;
+import org.pangrova.connector.api.metadata.SelectedTableRead;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
@@ -20,6 +23,7 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 
+import java.io.IOException;
 import java.util.HexFormat;
 import java.util.Map;
 import java.util.Optional;
@@ -54,6 +58,28 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
                 new ConnectorTableReadMetadata(declaration, TableDeclarationEvidence.EXACT), TableStatistics.UNKNOWN,
                 ReadSnapshotState.SNAPSHOT, OptionalLong.of(snapshotId), sourceIdentity(original, receipt),
                 Optional.of(schema), Optional.empty(), Optional.of(owner));
+    }
+
+    @Override
+    public ConnectorSplit planSingleFile(SourceCatalogDeclaration catalog, SelectedTableRead selected,
+            MetadataObject metadata, MetadataObject manifestList, MetadataObject manifest,
+            MetadataReceipt data) throws IOException {
+        if (!selected.deployment().equals(catalog.deployment()) || !selected.metadata().equals(metadata.receipt())
+                || !catalog.allowedTenants().isEmpty() && !catalog.allowedTenants().contains(selected.tenant())) {
+            throw new IllegalArgumentException("Missing selected managed Iceberg declaration");
+        }
+        var original = IcebergPublicationMetadata.read(
+                new InMemoryInputFile(selected.metadata().uri(), metadata.bytes()));
+        var snapshot = original.currentSnapshot();
+        if (selected.name().table().contains("$") || selected.name().table().isBlank()
+                || selected.name().schema().isBlank()
+                || !IcebergReadBinder.liveIdentity(original).equals(selected.identity())
+                || snapshot == null || snapshot.snapshotId() != selected.snapshot() || snapshot.schemaId() == null
+                || snapshot.schemaId() != original.currentSchemaId()) {
+            throw new IllegalArgumentException("Iceberg scan differs from the original table selection");
+        }
+        var name = new SchemaTableName(selected.name().schema(), selected.name().table());
+        return IcebergManagedSplit.plan(catalog, name, original, metadata, manifestList, manifest, data);
     }
 
     private static void requireHead(TableMetadata original, UUID tableUuid, String tableRoot, long snapshotId,

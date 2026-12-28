@@ -10,7 +10,7 @@ import org.pangrova.coordinator.query.task.TaskStatusReceiver;
 import org.pangrova.server.coordinator.http.endpoint.copy.CopySourceReadResource;
 import org.pangrova.server.coordinator.http.endpoint.SqlSessionResource;
 import org.pangrova.coordinator.worker.WorkerManager;
-import org.pangrova.metadata.api.resolution.MetadataService;
+import org.pangrova.metadata.api.catalog.CatalogDeploymentLookup;
 import org.pangrova.observability.profiling.ProfilerEndpoint;
 import org.pangrova.observability.api.metrics.MetricsProvider;
 import org.pangrova.query.profiling.QueryProfileService;
@@ -56,7 +56,7 @@ public record CoordinatorHttpServerContext(
         ProfilerEndpoint profilerEndpoint,
         CdcLifecycleManager cdcHandler,
         QueryProfileService queryProfileService,
-        MetadataService metadataService,
+        CatalogDeploymentLookup catalogDeployments,
         String internalAuthSecret,
         LongSupplier coordinatorEpochSupplier,
         CopySourceReadResource copySourceReadResource,

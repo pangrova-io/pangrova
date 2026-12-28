@@ -305,6 +305,14 @@ cleanup is required. Logical finish does not release a root; actual Worker
 drain and execution retirement are both required. This private JVM/SDK
 qualification is not a public Worker transport, Native route or cloud guarantee.
 
+A dedicated Meta QUERY Coordinator exposes the internal catalog deployment
+endpoint to authenticated Workers without a JDBC catalog registry. The Worker
+requests the exact catalog name, incarnation and revision carried by the split.
+For managed Iceberg on S3, the Coordinator serves the verified deployment with
+unresolved credential references. The Worker checks its tenant and configuration
+fingerprint and resolves those references locally. A different revision cannot
+stand in for a missing deployment. This lookup grants no public catalog routes.
+
 For the explicitly qualified in-process SDK Worker, the existing catalog
 deployment client authenticates to the existing catalog-deployment endpoint.
 The same tenant, unresolved fingerprint, locally resolved credential route and

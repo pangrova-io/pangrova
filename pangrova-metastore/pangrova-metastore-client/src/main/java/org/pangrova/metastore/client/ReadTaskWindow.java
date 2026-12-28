@@ -23,6 +23,9 @@ import org.pangrova.protocol.meta.v1.TaskWindowSinkContract;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
 import org.pangrova.protocol.v2.CompletionState;
 import org.pangrova.protocol.v2.ExecutionDrainState;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.SourceSnapshotReport;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskReportOrigin;
@@ -38,10 +41,41 @@ import java.util.function.Function;
 import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.require;
 import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.sha256;
 
-/** Exact single-output window for an already selected table-free admission. */
+/** Exact single-output window for an already selected read admission. */
 @Internal
-public final class TableFreeTaskWindow {
-    public static final ByteString ID = ByteString.copyFromUtf8("table-free-output/v1");
+public final class ReadTaskWindow {
+    /** Distinct window identities prevent a literal read from authorizing a split. */
+    public static final class Source {
+        public static final Source TABLE_FREE = new Source(null);
+        private final DataSplit split;
+
+        private Source(DataSplit split) {
+            this.split = split;
+        }
+
+        /** Keep the admitted source for the terminal Native report, including its original split ID. */
+        public static Source iceberg(DataSplit split) {
+            require(split.hasIcebergExactTableRoot(), "Missing Iceberg table root");
+            ExactSourceReadContract.require(split);
+            return new Source(split);
+        }
+
+        public ByteString id() {
+            return ByteString.copyFromUtf8(split == null ? "table-free-output/v1" : "iceberg-read-output/v1");
+        }
+
+        private boolean matches(TaskReport report) {
+            var coverage = report.getCoverage();
+            if (split == null) return coverage.getSourceSnapshotsCount() == 0;
+            if (!report.hasCoverage()) return report.getState() != TaskState.TASK_STATE_FINISHED;
+            var source = SourceSnapshotReport.newBuilder().setSourceId(split.getSourceId())
+                    .setSnapshotId(split.getSourceSnapshot()).setExpectedWorkUnits(1)
+                    .setCompletedWorkUnits(report.getState() == TaskState.TASK_STATE_FINISHED ? 1 : 0).build();
+            return coverage.getSourceSnapshotsCount() == 1 && source.equals(coverage.getSourceSnapshots(0));
+        }
+    }
+
+    private final Source source;
     private final TaskWindowMutationRequest identity;
     private final TaskWindowOwnerFence fence;
     private final TaskAdmissionSealRequest originalSeal;
@@ -51,12 +85,14 @@ public final class TableFreeTaskWindow {
     private final String task;
     private final Function<TaskWindowMutationRequest, TaskWindowRecovery.Operation> prepare;
 
-    TableFreeTaskWindow(ReadRoute route, CoordinatorProcessFence process, TaskAdmissionSealRequest input,
+    ReadTaskWindow(Source source, ReadRoute route, CoordinatorProcessFence process,
+            TaskAdmissionSealRequest input,
             ExactObjectRevision revision, String verifiedSha256, Instant expiry,
             Function<TaskWindowMutationRequest, TaskWindowRecovery.Operation> prepare) {
         require(input.getSerializedSize() <= 64 * 1024, "Oversized task seal");
         var seal = MetaWireCodec.snapshot(input, TaskAdmissionSealRequest.parser());
         originalSeal = seal;
+        this.source = source;
         var original = seal.getAttempt();
         task = original.getTaskId();
         CanonicalTaskAdmissionSeals.validate(seal, task);
@@ -67,14 +103,14 @@ public final class TableFreeTaskWindow {
                 && owner.getOwnerId().equals(process.getIdentity().getCoordinatorId())
                 && owner.getOwnerIncarnation().equals(process.getIdentity().getIncarnation())
                 && !expiry.isAfter(Instant.ofEpochMilli(seal.getDeadlineEpochMs())),
-                "Foreign table-free window");
+                "Foreign read window");
         var roster = sha256(seal.toByteString());
         require(revision.sizeBytes() == seal.getSerializedSize()
                 && HexFormat.of().formatHex(roster.toByteArray()).equals(verifiedSha256),
                 "Roster object is not the original task seal");
         var execution = original.getQueryOrJobId();
         identity = TaskWindowMutationRequest.newBuilder().setRoute(route).setOwner(process)
-                .setExecutionId(execution).setWindowId(ID).setWindowAttemptNumber(1).build();
+                .setExecutionId(execution).setWindowId(source.id()).setWindowAttemptNumber(1).build();
         fence = TaskWindowOwnerFence.newBuilder().setExecutionId(execution).setOwnerId(owner.getOwnerId())
                 .setOwnerIncarnation(owner.getOwnerIncarnation()).setFencingToken(owner.getFencingToken()).build();
         attempt = sha256(original.toByteString());
@@ -136,7 +172,7 @@ public final class TableFreeTaskWindow {
         require(coverage.getCompletionState() == CompletionState.COMPLETION_STATE_COMPLETE
                 && coverage.getExpectedWorkUnits() == 1 && coverage.getCompletedWorkUnits() == 1
                 && coverage.getCoverageRatio() == 1.0 && coverage.getFailedWorkUnitIdsCount() == 0
-                && !coverage.getAllWorkUnitsFailed(), "Incomplete table-free task coverage");
+                && !coverage.getAllWorkUnitsFailed(), "Incomplete read coverage");
         var exact = new ObjectRef(outputManifest, verifiedSha256);
         require(outputManifest.sizeBytes() == actual.getSerializedSize()
                 && HexFormat.of().formatHex(sha256(actual.toByteString()).toByteArray()).equals(verifiedSha256),
@@ -165,8 +201,9 @@ public final class TableFreeTaskWindow {
                     && coverage.getCoverageRatio() == 0.0
                     && (coverage.getAllWorkUnitsFailed() ? coverage.getFailedWorkUnitIdsCount() == 0
                             : coverage.getFailedWorkUnitIdsCount() == 1
-                                    && task.equals(coverage.getFailedWorkUnitIds(0))),
-                    "Inconsistent table-free task failure evidence");
+                                    && (source.split == null ? task : source.split.getSplitId())
+                                            .equals(coverage.getFailedWorkUnitIds(0))),
+                    "Inconsistent read failure evidence");
         }
         var cancellation = TaskWindowCancelAction.newBuilder().setOwnerFence(fence)
                 .setSlotIndex(0).setAttemptNumber(1).setAttemptId(attempt.substring(0, 16))
@@ -184,10 +221,10 @@ public final class TableFreeTaskWindow {
                 && !actual.hasCompactionStageReceipt() && !actual.hasArtifactWork()
                 && !actual.hasOutputManifestChecksum() && actual.getWinningAttemptId().isEmpty()
                 && actual.getCoverage().getUnknownFields().asMap().isEmpty()
-                && actual.getCoverage().getSourceSnapshotsCount() == 0
+                && source.matches(actual)
                 && actual.getCoverage().getArtifactsCount() == 0
                 && actual.getCoverage().getExactFallbacksCount() == 0,
-                "Foreign attempt or non-table-free task report");
+                "Foreign attempt or foreign source coverage");
         var receipt = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(actual);
         CanonicalExecutionDrainReports.decode(receipt.toByteArray(), originalSeal.getAttempt());
         return actual;

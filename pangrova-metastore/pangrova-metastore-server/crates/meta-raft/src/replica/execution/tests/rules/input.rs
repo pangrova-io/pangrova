@@ -6,7 +6,9 @@ use meta_protocol::{
         IcebergInput, IcebergInputProvenance, IcebergInputRequest, IcebergReadPurpose,
     },
     object::ImmutableObjectRef,
-    source::acl::{IcebergReadPolicy, ReadColumn, TableIdentity},
+    source::acl::{
+        IcebergReadMember, IcebergReadPolicy, IcebergReadRole, ReadColumn, TableIdentity,
+    },
 };
 use meta_state_machine::source::{read_iceberg_input, IcebergInputContext};
 
@@ -50,6 +52,24 @@ pub(super) fn sign_policy(page: &mut SourceBootstrapImportPage) {
             size_bytes: 380,
             content_sha256: [27; 32],
         },
+        members: [
+            (IcebergReadRole::Data, "data/a.parquet"),
+            (IcebergReadRole::ManifestList, "metadata/list.avro"),
+            (IcebergReadRole::Manifest, "metadata/part.avro"),
+        ]
+        .into_iter()
+        .map(|(role, key)| IcebergReadMember {
+            role,
+            revision: ImmutableObjectRef {
+                provider: ObjectProvider::S3,
+                scope_sha256: [23; 32],
+                object_key: format!("warehouse/17/{key}"),
+                version_id: format!("file-{}", role as u8),
+                size_bytes: 380,
+                content_sha256: [role as u8; 32],
+            },
+        })
+        .collect(),
         row_filter: None,
         columns: vec![ReadColumn {
             field_id: 1,
@@ -132,6 +152,28 @@ impl Discovery<'_> {
         assert_eq!(found.table.table_uuid, t.table_uuid);
         assert_eq!(found.policy.metadata.version_id, "metadata-17");
         assert_eq!(found.snapshot.snapshot_id, 91);
+        assert_eq!(found.policy.members.len(), 3);
+        verify_read_task(&found, &request);
+        let mut changed = found.policy.clone();
+        changed.members[0].revision.version_id.push('x');
+        assert_ne!(
+            changed.roster_sha256().unwrap(),
+            found.policy.roster_sha256().unwrap()
+        );
+        for mut policy in [changed, found.policy.clone()] {
+            if policy == found.policy {
+                policy.members.clear();
+            }
+            let header = meta_protocol::managed::iceberg::IcebergSnapshot::signed_metadata(
+                &found.table,
+                &policy,
+            )
+            .unwrap();
+            assert_ne!(header, found.snapshot);
+            let mut stale = request.clone();
+            stale.snapshot = Some(header);
+            assert!(self.observe(f, &stale).is_none());
+        }
         assert_eq!(found.policy.columns[0].name, "id");
         request.table_uuid = Some(found.table.table_uuid);
         request.snapshot = Some(found.snapshot.clone());
@@ -211,5 +253,53 @@ impl Discovery<'_> {
             }
             assert!(self.observe(f, &stale).is_none());
         }
+    }
+}
+
+// Shared with IcebergReadTaskContractTest. The exact object selected by the Worker
+// is only admissible when its complete signed roster has one data file and no deletes.
+fn verify_read_task(found: &IcebergInput, request: &IcebergInputRequest) {
+    use meta_protocol::managed::iceberg::IcebergTaskSelection;
+    let task = IcebergTaskSelection {
+        catalog: request.catalog.clone(),
+        catalog_revision: request.catalog_revision,
+        catalog_incarnation: request.catalog_incarnation.clone(),
+        authorization_revision: request.authorization_revision,
+        schema: request.schema.clone(),
+        table: request.table.clone(),
+        table_uuid: found.table.table_uuid,
+        snapshot: found.snapshot.clone(),
+        data_sha256: hex("e776416e434d3de1d4bd8b22dd4ec618cfcd235cab2614e2d85f69e529b2b7d0")
+            .try_into()
+            .unwrap(),
+        roster_sha256: found.policy.roster_sha256().unwrap(),
+    };
+    assert!(task.admits(found));
+    let replay = task.request(&request.tenant, &request.principal).unwrap();
+    assert_eq!(replay.table_uuid, Some(found.table.table_uuid));
+    assert_eq!(replay.snapshot.as_ref(), Some(&found.snapshot));
+    for change in 0..10 {
+        let mut other = found.clone();
+        let mut supplied = task.clone();
+        match change {
+            0 => other.policy.members[0].revision.version_id.push('x'),
+            1 => other.policy.members.clear(),
+            2 => other.policy.members[1].revision.content_sha256[0] ^= 1,
+            3 => other.policy.row_filter = Some("id > 0".into()),
+            4 => other.policy.columns[0].mask = Some("0".into()),
+            5 => other.policy.columns[0].readable = false,
+            6 => supplied.data_sha256[0] ^= 1,
+            7 => supplied.roster_sha256[0] ^= 1,
+            _ => {
+                let mut another = other.policy.members[0].clone();
+                another.revision.object_key.push('b');
+                if change == 9 {
+                    another.role = IcebergReadRole::Delete;
+                }
+                other.policy.members.insert(1, another);
+                supplied.roster_sha256 = other.policy.roster_sha256().unwrap();
+            }
+        }
+        assert!(!supplied.admits(&other));
     }
 }

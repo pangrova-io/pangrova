@@ -446,6 +446,36 @@ public class QueryStateMachine {
         connectorAuthority.bindOriginalInputDefinition(scope);
     }
 
+    /** Final bound physical plan retained for one protected source on this live admission. */
+    @org.pangrova.common.api.annotation.Internal
+    public interface SelectedReadPlan {
+        /** The immutable selection authorized by compilation. */
+        org.pangrova.connector.api.metadata.SelectedTableRead selection();
+    }
+
+    private SelectedReadPlan selectedReadPlan;
+
+    /** Admit the final protected stage only once, before task approval. */
+    public synchronized void bindSelectedReadPlan(
+            org.pangrova.connector.api.query.ConnectorQueryAuthority owner, SelectedReadPlan plan) {
+        if (connectorAuthority == null || connectorAuthority != owner || selectedReadPlan != null
+                || !isOwnedBy(plan.selection().principal()) || !plan.selection().tenant().equals(getTenantId())
+                || connectorAdmissionClosed() || journalGrant == null || !hasJournalOwnership()
+                || !connectorAuthority.queryId().equals(journalGrant.executionId())) {
+            throw new SecurityException("Selected read requires the original live query owner");
+        }
+        selectedReadPlan = plan;
+    }
+
+    /** Reacquire the plan only while its original grant is retained by this query. */
+    public synchronized SelectedReadPlan requireSelectedReadPlan() {
+        if (selectedReadPlan == null || connectorAdmissionClosed() || !hasJournalOwnership()
+                || journalGrant == null || !connectorAuthority.queryId().equals(journalGrant.executionId())) {
+            throw new SecurityException("Selected read owner is not live");
+        }
+        return selectedReadPlan;
+    }
+
     /** Freezes the authorized compilation's external read bindings on its original live query. */
     @org.pangrova.common.api.annotation.Internal
     public synchronized void bindProtectedExternalReads(java.util.Map<

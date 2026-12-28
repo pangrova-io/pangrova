@@ -2,6 +2,7 @@ package org.pangrova.coordinator.query.execution;
 
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.indexing.IndexAwareSplitFetcher;
+import org.pangrova.coordinator.query.execution.split.StageSplitSource;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.scheduler.placement.TaskScheduler;
 import org.pangrova.scheduler.speculation.SpeculativeStageHandler;
@@ -41,7 +42,7 @@ public record QueryDispatcherContext(
         HighAvailabilityCoordinationService haService,
         String coordinatorId,
         QueryStateJournal stateJournal,
-        IndexAwareSplitFetcher indexAwareSplitFetcher,
+        StageSplitSource stageSplitSource,
         org.pangrova.ai.control.embedding.EmbeddingModelRegistry
                 embeddingModelRegistry,
         org.pangrova.generation.publication.read.PublishedGenerationBindingResolver artifactBindingResolver,
@@ -61,14 +62,19 @@ public record QueryDispatcherContext(
             HighAvailabilityCoordinationService haService,
             String coordinatorId,
             QueryStateJournal stateJournal,
-            IndexAwareSplitFetcher indexAwareSplitFetcher,
+            StageSplitSource stageSplitSource,
             org.pangrova.ai.control.embedding.EmbeddingModelRegistry embeddingModelRegistry,
             org.pangrova.generation.publication.read.PublishedGenerationBindingResolver artifactBindingResolver,
             org.pangrova.coordinator.generation.read.GeneratedValueReadResolver generatedValueReadResolver) {
         this(compiler, security, scheduling, catalogRegistry, lineageEmitter, taskTimeoutSeconds,
                 adaptiveQueryConfig, shuffleLifecycleManager, haService, coordinatorId, stateJournal,
-                indexAwareSplitFetcher, embeddingModelRegistry, artifactBindingResolver, generatedValueReadResolver,
+                stageSplitSource, embeddingModelRegistry, artifactBindingResolver, generatedValueReadResolver,
                 new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts());
+    }
+
+    /** Only an indexed stage source can supply optional pruning hints. */
+    public IndexAwareSplitFetcher indexAwareSplitFetcher() {
+        return stageSplitSource instanceof IndexAwareSplitFetcher indexed ? indexed : null;
     }
 
     /** Compact constructor — validates required dependencies. */

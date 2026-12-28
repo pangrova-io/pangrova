@@ -83,7 +83,7 @@ public final class LiveMetaQueryHost {
             Supplier<ObjectStoreAccessorProvider> unusedProvider,
             Optional<ObjectLocation> frames, Optional<ObjectLocation> catalog, boolean quality) {
         public boolean semantic() {
-            return catalog.isPresent() && frames.isPresent();
+            return !quality && catalog.isPresent() && frames.isPresent();
         }
     }
 
@@ -150,15 +150,15 @@ public final class LiveMetaQueryHost {
                             + available.stream().map(WorkerInfo::availableMemoryBytes).toList());
                     return selected.size() == 1;
                 });
-                verifyWorkerQuery(issuer, port, storage, worker, unresolved);
+                if (!setup.routes().quality()) verifyWorkerQuery(issuer, port, storage, worker, unresolved);
             }
             var versions = storage.versions();
-            assertThat(versions).hasSize((remote ? 6 : 4) + (alter ? 2 : 0)).containsAll(beforeDispatch);
+            assertThat(versions).hasSize((remote && !setup.routes().quality() ? 6 : 4) + (alter ? 2 : 0)).containsAll(beforeDispatch);
             assertThat(versions).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             if (semantic) verifySemantic(issuer, port, storage, host, setup.directory());
-            if (setup.routes().quality()) LiveQualityRuleSql.verify(issuer, port, setup.directory(), false);
+            if (setup.routes().quality()) LiveQualityRuleSql.verify(issuer, port, setup.directory(), false, remote);
             var witnessed = storage.versions();
-            assertThat(witnessed).hasSize(versions.size() + (semantic ? 12 : setup.routes().quality() ? 14 : 0)).containsAll(versions);
+            assertThat(witnessed).hasSize(versions.size() + (semantic ? 12 : setup.routes().quality() ? (remote ? 16 : 14) : 0)).containsAll(versions);
             assertThat(witnessed).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             var inventory = new LiveQueryJournalReadback(journal.grant(), journal.initial(), journal.terminal(),
                     journal.originalEndpoint(), journal.outcome(), witnessed, journal.selection());
@@ -253,7 +253,7 @@ public final class LiveMetaQueryHost {
 
             removeVersion.run();
             if (setup.routes().quality()) {
-                LiveQualityRuleSql.verify(issuer, host.getHttpPort(), setup.directory(), true);
+                LiveQualityRuleSql.verify(issuer, host.getHttpPort(), setup.directory(), true, false);
             }
             if (setup.routes().semantic()) {
                 var after = bearer(HttpRequest.newBuilder(URI.create(base + "submit")), member)

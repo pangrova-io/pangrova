@@ -1,4 +1,4 @@
-//! Only the currently enrolled original Coordinator may approve a table-free task.
+//! Only the currently enrolled original Coordinator may approve a read task.
 //! The verified leaf hash is checked against the selected journal and enrollment.
 use super::{InstantValue, WorkerExecutionProofIntent};
 use meta_state_machine::source::ReadTaskApproval;
@@ -18,6 +18,11 @@ pub struct SignedReadTaskApproval {
 
 impl SignedReadTaskApproval {
     pub const MAX_BYTES: usize = 3072;
+    const ICEBERG: &[u8] = b"\xffICE";
+
+    pub fn is_iceberg(&self) -> bool {
+        self.raw.starts_with(Self::ICEBERG)
+    }
 
     pub(super) fn verify(
         &self,
@@ -32,6 +37,12 @@ impl SignedReadTaskApproval {
             return None;
         }
         let mut input = self.raw.as_slice();
+        let iceberg = if self.is_iceberg() {
+            input = input.strip_prefix(Self::ICEBERG)?;
+            Some(Box::new(iceberg_selection(&mut input)?))
+        } else {
+            None
+        };
         let tenant = text(&mut input)?;
         let principal = text(&mut input)?;
         let acceptance_sha256 = input.split_off(..32)?.try_into().ok()?;
@@ -53,7 +64,11 @@ impl SignedReadTaskApproval {
             return None;
         }
         let prefix = self.raw.get(..self.raw.len().checked_sub(input.len())?)?;
-        let mut message = Vec::from(&b"pangrova.table-free-task.v1\0"[..]);
+        let mut message = if iceberg.is_some() {
+            b"pangrova.iceberg-read-task.v1\0".to_vec()
+        } else {
+            b"pangrova.table-free-task.v1\0".to_vec()
+        };
         for value in [
             self.canonical_root_route.as_slice(),
             intent.execution.as_bytes(),
@@ -78,6 +93,7 @@ impl SignedReadTaskApproval {
         )
         .ok()?;
         Some(ReadTaskApproval {
+            iceberg,
             tenant,
             principal,
             acceptance_sha256,
@@ -90,6 +106,41 @@ impl SignedReadTaskApproval {
             },
         })
     }
+}
+
+fn iceberg_selection(
+    input: &mut &[u8],
+) -> Option<meta_protocol::managed::iceberg::IcebergTaskSelection> {
+    use meta_protocol::managed::iceberg::{IcebergSnapshot, IcebergTaskSelection};
+    fn number(input: &mut &[u8]) -> Option<u64> {
+        let value = u64::from_be_bytes(input.split_off(..8)?.try_into().ok()?);
+        (value > 0 && value <= i64::MAX as u64).then_some(value)
+    }
+    fn digest(input: &mut &[u8]) -> Option<[u8; 32]> {
+        let hash = input.split_off(..32)?.try_into().ok()?;
+        (hash != [0; 32]).then_some(hash)
+    }
+    // The Worker verifies the exact Substrait bytes before forwarding the
+    // original seal. Both the plan hash and the seal are covered by the signature.
+    digest(input)?;
+    let data_sha256 = digest(input)?;
+    let snapshot_id = number(input)?;
+    Some(IcebergTaskSelection {
+        data_sha256,
+        authorization_revision: number(input)?,
+        catalog_revision: number(input)?,
+        table_uuid: input.split_off(..16)?.try_into().ok()?,
+        snapshot: IcebergSnapshot {
+            head_revision: number(input)?,
+            snapshot_id,
+            head_sha256: digest(input)?,
+        },
+        roster_sha256: digest(input)?,
+        catalog: text(input)?,
+        catalog_incarnation: text(input)?,
+        schema: text(input)?,
+        table: text(input)?,
+    })
 }
 
 fn frame<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {

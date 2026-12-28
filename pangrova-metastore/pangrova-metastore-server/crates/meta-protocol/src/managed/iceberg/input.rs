@@ -154,6 +154,9 @@ impl IcebergSnapshot {
         policy
             .metadata
             .append(&mut buf, MAX_NATIVE_METADATA_BYTES)?;
+        if !policy.members.is_empty() {
+            buf.extend(policy.roster_sha256()?);
+        }
         Ok(Self {
             head_revision: table.head_revision,
             snapshot_id: policy.snapshot_id,

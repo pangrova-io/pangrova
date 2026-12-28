@@ -76,14 +76,14 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         if (generatedValueWrite != null) throw new IllegalStateException("Generated value writer already installed");
         generatedValueWrite = java.util.Objects.requireNonNull(qualification);
     }
-    private volatile org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner managedOssReadOwner;
+    private volatile org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner managedReadOwner;
 
     /** Borrow the same live execution fences as the task manager that admits this Worker. */
     @org.pangrova.common.api.annotation.Internal
-    public synchronized void installManagedOssReadOwner(
+    public synchronized void installManagedReadOwner(
             org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner owner) {
-        if (managedOssReadOwner != null) throw new IllegalStateException("Managed OSS read owner already installed");
-        managedOssReadOwner = java.util.Objects.requireNonNull(owner);
+        if (managedReadOwner != null) throw new IllegalStateException("Managed read owner already installed");
+        managedReadOwner = java.util.Objects.requireNonNull(owner);
     }
 
     @org.pangrova.common.api.annotation.Internal
@@ -352,6 +352,11 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
 
     private TaskRequest prepareOriginalLocalStorage(ValidatedTaskSubmission admission) {
         var request = admission.submission().taskRequest();
+        if (admission.submission().readApproval().startsWith(
+                org.pangrova.protocol.rest.task.SubmitTaskRequest.ICEBERG_READ_PREFIX)) {
+            return org.pangrova.worker.catalog.WorkerNativeStorageTasks.prepareManagedIceberg(
+                    admission.submission(), catalogRuntime, managedReadOwner);
+        }
         if (request.getSplitsList().stream().anyMatch(
                 org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec::isCandidate)) {
             var role = java.util.Optional.ofNullable(extentRead).orElseThrow(() ->
@@ -368,7 +373,7 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         if (request.getSplitsList().stream().anyMatch(
                 org.pangrova.protocol.source.ExactSourceReadContract::isManagedOssParquetRead)) {
             return org.pangrova.worker.catalog.WorkerNativeStorageTasks.prepareManagedOssRead(
-                    request, catalogRuntime, managedOssReadOwner);
+                    request, catalogRuntime, managedReadOwner);
         }
         if (request.getSplitsList().stream().anyMatch(split ->
                 split.getFileDetail().getScanPartition().hasExternalLance())) {
