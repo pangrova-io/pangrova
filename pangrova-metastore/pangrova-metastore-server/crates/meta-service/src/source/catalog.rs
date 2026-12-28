@@ -149,6 +149,17 @@ pub(super) async fn read_managed_iceberg(
                 namespace: v.namespace,
             }
         }
+        Query::TableById(v) => {
+            let table_uuid: [u8; 16] = v
+                .table_uuid
+                .as_slice()
+                .try_into()
+                .map_err(|_| invalid("managed Iceberg table UUID"))?;
+            if table_uuid == [0; 16] {
+                return Err(invalid("managed Iceberg table UUID"));
+            }
+            Q::TableById { table_uuid }
+        }
         Query::Table(v) => {
             if v.namespace.is_empty()
                 || v.namespace.len() > identifier

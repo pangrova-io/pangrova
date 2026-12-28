@@ -13,6 +13,8 @@ fn binding() -> ManagedIcebergTable {
     ManagedIcebergTable {
         tenant: "tenant-a".into(),
         catalog: "lake".into(),
+        catalog_incarnation: "inc".into(),
+        catalog_revision: 1,
         namespace: "raw".into(),
         table: "events".into(),
         table_uuid: [7; 16],
@@ -43,6 +45,8 @@ fn managed_iceberg_cancel_requires_new_location_and_nonzero_uuid() {
     let mut table = ManagedIcebergTable {
         tenant: "tenant-a".into(),
         catalog: "lake".into(),
+        catalog_incarnation: "inc".into(),
+        catalog_revision: 1,
         namespace: "raw".into(),
         table: "events".into(),
         table_uuid: [7; 16],
@@ -113,26 +117,28 @@ fn managed_iceberg_intent_and_outcome_roundtrip() {
 
 #[test]
 fn managed_iceberg_keys_order_namespaces_and_tables_by_exact_bytes() {
-    let a = namespace_key(1, "tenant-a", "lake", "raw").unwrap();
-    let b = namespace_key(1, "tenant-a", "lake", "raw2").unwrap();
+    let a = namespace_key(1, "tenant-a", "lake", "inc", "raw").unwrap();
+    let b = namespace_key(1, "tenant-a", "lake", "inc", "raw2").unwrap();
     assert!(a < b);
-    let t = table_key(1, "tenant-a", "lake", "raw", "events").unwrap();
-    assert!(t.starts_with(&table_prefix(1, "tenant-a", "lake", "raw").unwrap()));
+    let t = table_key(1, "tenant-a", "lake", "inc", "raw", "events").unwrap();
+    assert!(t.starts_with(&table_prefix(1, "tenant-a", "lake", "inc", "raw").unwrap()));
     assert_ne!(
-        namespace_prefix(1, "tenant-a", "lake").unwrap(),
-        namespace_key(1, "tenant-a", "lake", "raw").unwrap()
+        namespace_prefix(1, "tenant-a", "lake", "inc").unwrap(),
+        namespace_key(1, "tenant-a", "lake", "inc", "raw").unwrap()
     );
-    assert!(namespace_key(1, "tenant-a", "lake", "*").is_err());
+    assert!(namespace_key(1, "tenant-a", "lake", "inc", "*").is_err());
     assert!(
-        t < crate::state::prefix_upper_bound(&table_prefix(1, "tenant-a", "lake", "raw").unwrap())
-            .unwrap()
+        t < crate::state::prefix_upper_bound(
+            &table_prefix(1, "tenant-a", "lake", "inc", "raw").unwrap()
+        )
+        .unwrap()
     );
 }
 
 #[test]
 fn ordered_leaves_preserve_utf8_order_and_reject_non_names() {
-    let ns = |name| namespace_key(1, "tenant-a", "lake", name);
-    let table = |name| table_key(1, "tenant-a", "lake", "raw", name);
+    let ns = |name| namespace_key(1, "tenant-a", "lake", "inc", name);
+    let table = |name| table_key(1, "tenant-a", "lake", "inc", "raw", name);
     let names = ["a", "a ", "aa", "z", "é", "éa", "雪", "𐀀"];
     for pair in names.windows(2) {
         assert!(ns(pair[0]).unwrap() < ns(pair[1]).unwrap());
@@ -148,8 +154,8 @@ fn ordered_leaves_preserve_utf8_order_and_reject_non_names() {
         assert!(table(bad).is_err());
     }
     // The namespace in a table prefix is an exact parent, not a leaf.
-    let parent = table_prefix(1, "tenant-a", "lake", "a").unwrap();
-    assert!(!table_key(1, "tenant-a", "lake", "aa", "e")
+    let parent = table_prefix(1, "tenant-a", "lake", "inc", "a").unwrap();
+    assert!(!table_key(1, "tenant-a", "lake", "inc", "aa", "e")
         .unwrap()
         .starts_with(&parent));
 }
@@ -206,6 +212,7 @@ fn catalog_case(tag: u8) -> (ManagedIcebergCatalogIntent, ManagedIcebergCatalogO
         6 => RenameTable {
             namespace,
             table,
+            table_uuid,
             expected_head_revision: 7,
             expected_metadata_location: "s3://bucket/v1".into(),
             new_namespace: "clean".into(),
@@ -214,6 +221,7 @@ fn catalog_case(tag: u8) -> (ManagedIcebergCatalogIntent, ManagedIcebergCatalogO
         7 => DropTable {
             namespace,
             table,
+            table_uuid,
             expected_head_revision: 7,
             expected_metadata_location: "s3://bucket/v1".into(),
         },
@@ -276,7 +284,7 @@ fn unicode_namespace_matches_java_intent_digest() {
 }
 
 #[test]
-fn original_catalog_commands_and_receipts_keep_their_canonical_bytes() {
+fn catalog_commands_and_receipts_bind_original_uuid() {
     use sha2::{Digest, Sha256};
     let mut bytes = Sha256::new();
     for tag in 1..=7 {
@@ -304,10 +312,10 @@ fn original_catalog_commands_and_receipts_keep_their_canonical_bytes() {
         replay.require_outcome(&receipt.outcome).unwrap();
         bytes.update(archived);
     }
-    // Digest of all seven original requests and persisted receipts before the split.
+    // All seven requests and persisted receipts, including the UUID for RENAME and DROP.
     assert_eq!(
         format!("{:x}", bytes.finalize()),
-        "ce784f7396f6cf6101a01bf3574b3af15ee575d3059e85e76c55d364b81066ce"
+        "c48de1f7339fecfc8d2aeb2c12414589462240a1b5ccd51c531e7676439d1f66"
     );
 }
 
@@ -420,6 +428,8 @@ fn namespace_budgets_apply_to_utf8_content_and_canonical_sets() {
     let mut record = ManagedIcebergNamespace {
         tenant: "tenant-a".into(),
         catalog: "lake".into(),
+        catalog_incarnation: "inc".into(),
+        catalog_revision: 1,
         namespace: "ø".repeat(128),
         properties: (0..16)
             .map(|i| (format!("{i:02}"), "x".repeat(1022)))
@@ -455,7 +465,7 @@ fn namespace_budgets_apply_to_utf8_content_and_canonical_sets() {
     record.properties = Vec::new();
     record.namespace.push('x');
     assert!(record.append(&mut Vec::new()).is_err());
-    assert!(namespace_key(1, "tenant-a", "lake", &record.namespace).is_err());
+    assert!(namespace_key(1, "tenant-a", "lake", "inc", &record.namespace).is_err());
 }
 
 #[test]
@@ -484,13 +494,15 @@ fn namespace_removal_limit_is_identical_for_encode_and_decode() {
 }
 
 #[test]
-fn stored_bindings_use_ordered_keys_and_keep_original_cell_bytes() {
+fn stored_bindings_use_ordered_incarnation_keys_and_canonical_cell_bytes() {
     use crate::source::publication::validate_source_relative_record;
     use sha2::{Digest, Sha256};
     let mut bytes = Sha256::new();
     let namespace = ManagedIcebergNamespace {
         tenant: "tenant-a".into(),
         catalog: "lake".into(),
+        catalog_incarnation: "inc".into(),
+        catalog_revision: 1,
         namespace: "raw".into(),
         properties: properties(),
         revision: 5,
@@ -498,12 +510,12 @@ fn stored_bindings_use_ordered_keys_and_keep_original_cell_bytes() {
     for (record, prefix, name) in [
         (
             SourceCell::ManagedIcebergNamespace(Box::new(namespace)),
-            namespace_prefix(12, "tenant-a", "lake").unwrap(),
+            namespace_prefix(12, "tenant-a", "lake", "inc").unwrap(),
             "raw",
         ),
         (
             SourceCell::ManagedIcebergTable(Box::new(binding())),
-            table_prefix(12, "tenant-a", "lake", "raw").unwrap(),
+            table_prefix(12, "tenant-a", "lake", "inc", "raw").unwrap(),
             "events",
         ),
     ] {
@@ -521,7 +533,7 @@ fn stored_bindings_use_ordered_keys_and_keep_original_cell_bytes() {
         assert_eq!(restored, record);
         assert_eq!(restored.key(12).unwrap(), key);
 
-        // Keep the original golden digest over the previous keys and the
+        // Pin the digest over the deliberately rejected framed keys and the
         // current encoded values. The two layouts must never be admitted
         // together or change source budget accounting.
         let mut previous = prefix;
@@ -533,7 +545,7 @@ fn stored_bindings_use_ordered_keys_and_keep_original_cell_bytes() {
     }
     assert_eq!(
         format!("{:x}", bytes.finalize()),
-        "cd1eaa81cacd44f3fe9300fb34acdb057edc148531b8f45270ada416c84eb98c"
+        "474ba14906246ea1dc443cf37d4dcc251a6ea6c43a879e876bbe5920f9d5798d"
     );
 }
 
@@ -563,5 +575,79 @@ fn native_table_versions_agree_for_cells_and_mutations() {
             }
             assert_eq!(action.append(&mut Vec::new()).is_ok(), supported);
         }
+    }
+}
+
+#[test]
+fn exclusive_roots_collapse_aliases_and_retirement_drops_name_but_keeps_both_keys() {
+    let mut table = binding();
+    let live = table.identity();
+    let retired = table.retained().unwrap();
+    assert_eq!(live.uuid_key(7), retired.uuid_key(7));
+    assert_eq!(live.root_key(7), retired.root_key(7));
+    assert_ne!(live, retired);
+    for identity in [live, retired] {
+        for index in [
+            SourceCell::IcebergUuid(Box::new(identity.clone())),
+            SourceCell::IcebergRoot(Box::new(identity.clone())),
+        ] {
+            assert_eq!(
+                SourceCell::decode(&index.encode(11).unwrap()).unwrap(),
+                (11, index)
+            );
+        }
+    }
+    assert_eq!(
+        table_root_key(7, "file:///warehouse/table/").unwrap(),
+        table_root_key(7, "/warehouse/table").unwrap()
+    );
+    assert_eq!(
+        table_root_key(7, "file:/warehouse/table").unwrap(),
+        table_root_key(7, "/warehouse/table").unwrap()
+    );
+    assert_eq!(
+        table_root_key(7, "s3a://Bucket/warehouse/table/").unwrap(),
+        table_root_key(7, "s3://bucket/warehouse/table").unwrap()
+    );
+    assert_ne!(
+        table_root_key(7, "s3://bucket/Table").unwrap(),
+        table_root_key(7, "s3://bucket/table").unwrap()
+    );
+    for bad in [
+        "",
+        "/",
+        "file://bucket/path",
+        "s3://bucket",
+        "/a//b",
+        "/a/../b",
+        "/a/./b",
+        "s3://bucket/a%20b",
+        "s3://bucket/a?x",
+    ] {
+        table.location = bad.into();
+        assert!(table.validate().is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn rename_and_drop_commit_the_expected_uuid_in_intent_and_receipt() {
+    for tag in [6, 7] {
+        let (intent, mut receipt) = catalog_case(tag);
+        let original = digest(SourceIntent::ManagedIcebergCatalog(intent.clone()));
+        receipt.table_uuid = [9; 16];
+        assert!(!intent.matches_outcome(&receipt));
+        let mut changed = intent;
+        match &mut changed.action {
+            ManagedIcebergCatalogAction::RenameTable { table_uuid, .. }
+            | ManagedIcebergCatalogAction::DropTable { table_uuid, .. } => {
+                *table_uuid = receipt.table_uuid
+            }
+            _ => unreachable!(),
+        }
+        assert!(changed.matches_outcome(&receipt));
+        assert_ne!(
+            original,
+            digest(SourceIntent::ManagedIcebergCatalog(changed))
+        );
     }
 }

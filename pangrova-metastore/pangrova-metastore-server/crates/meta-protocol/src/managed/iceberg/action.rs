@@ -44,6 +44,7 @@ pub enum ManagedIcebergCatalogAction {
     RenameTable {
         namespace: String,
         table: String,
+        table_uuid: [u8; 16],
         expected_head_revision: u64,
         expected_metadata_location: String,
         new_namespace: String,
@@ -52,6 +53,7 @@ pub enum ManagedIcebergCatalogAction {
     DropTable {
         namespace: String,
         table: String,
+        table_uuid: [u8; 16],
         expected_head_revision: u64,
         expected_metadata_location: String,
     },
@@ -109,6 +111,7 @@ impl ManagedIcebergCatalogAction {
                 append_name(out, namespace)?;
                 append_name(out, table)?;
                 out.extend(uuid_bytes(*table_uuid)?);
+                super::identity::root_hash(root)?;
                 append_location(out, root)?;
                 append_location(out, metadata_location)?;
                 out.push(checked_format(*format_version)?);
@@ -134,6 +137,7 @@ impl ManagedIcebergCatalogAction {
             Self::RenameTable {
                 namespace,
                 table,
+                table_uuid,
                 expected_head_revision,
                 expected_metadata_location,
                 new_namespace,
@@ -141,6 +145,7 @@ impl ManagedIcebergCatalogAction {
             } => {
                 append_name(out, namespace)?;
                 append_name(out, table)?;
+                out.extend(uuid_bytes(*table_uuid)?);
                 out.extend(revision(*expected_head_revision)?.to_be_bytes());
                 append_location(out, expected_metadata_location)?;
                 append_name(out, new_namespace)?;
@@ -152,11 +157,13 @@ impl ManagedIcebergCatalogAction {
             Self::DropTable {
                 namespace,
                 table,
+                table_uuid,
                 expected_head_revision,
                 expected_metadata_location,
             } => {
                 append_name(out, namespace)?;
                 append_name(out, table)?;
+                out.extend(uuid_bytes(*table_uuid)?);
                 out.extend(revision(*expected_head_revision)?.to_be_bytes());
                 append_location(out, expected_metadata_location)?;
             }
@@ -225,6 +232,7 @@ impl ManagedIcebergCatalogAction {
             6 => Self::RenameTable {
                 namespace: read_name(r)?,
                 table: read_name(r)?,
+                table_uuid: r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?,
                 expected_head_revision: r.u64()?,
                 expected_metadata_location: read_location(r)?,
                 new_namespace: read_name(r)?,
@@ -233,6 +241,7 @@ impl ManagedIcebergCatalogAction {
             7 => Self::DropTable {
                 namespace: read_name(r)?,
                 table: read_name(r)?,
+                table_uuid: r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?,
                 expected_head_revision: r.u64()?,
                 expected_metadata_location: read_location(r)?,
             },

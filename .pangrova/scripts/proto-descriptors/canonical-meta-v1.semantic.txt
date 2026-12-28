@@ -3302,7 +3302,12 @@ file {
     field { name: "namespace" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergNamespaceQuery" oneof_index: 0 json_name: "namespace" }
     field { name: "list_tables" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergListTables" oneof_index: 0 json_name: "listTables" }
     field { name: "table" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergTableQuery" oneof_index: 0 json_name: "table" }
+    field { name: "table_by_id" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergTableByIdQuery" oneof_index: 0 json_name: "tableById" }
     oneof_decl { name: "query" }
+  }
+  message_type {
+    name: "ManagedIcebergTableByIdQuery"
+    field { name: "table_uuid" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tableUuid" }
   }
   message_type { name: "ManagedIcebergListNamespaces" }
   message_type {

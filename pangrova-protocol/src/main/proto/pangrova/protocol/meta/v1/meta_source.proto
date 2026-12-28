@@ -743,8 +743,11 @@ message ReadManagedIcebergCatalogRequest {
     ManagedIcebergNamespaceQuery namespace = 7;
     ManagedIcebergListTables list_tables = 8;
     ManagedIcebergTableQuery table = 9;
+    ManagedIcebergTableByIdQuery table_by_id = 10;
   }
 }
+
+message ManagedIcebergTableByIdQuery { bytes table_uuid = 1; }
 
 message ManagedIcebergListNamespaces {}
 

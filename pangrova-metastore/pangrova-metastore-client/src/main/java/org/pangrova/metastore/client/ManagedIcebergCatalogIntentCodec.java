@@ -104,12 +104,13 @@ public final class ManagedIcebergCatalogIntentCodec {
         @Override public int tag() { return 5; }
     }
 
-    public record RenameTable(String namespace, String table, long expectedHeadRevision,
+    public record RenameTable(String namespace, String table, UUID tableUuid, long expectedHeadRevision,
                               String expectedMetadataLocation, String newNamespace,
                               String newTable) implements Action {
         public RenameTable {
             identifier(namespace, "namespace");
             identifier(table, "table");
+            nonZero(tableUuid);
             if (expectedHeadRevision <= 0) throw invalid("expected head revision");
             checkLocation(expectedMetadataLocation, "expected metadata location");
             identifier(newNamespace, "new namespace");
@@ -121,11 +122,12 @@ public final class ManagedIcebergCatalogIntentCodec {
         @Override public int tag() { return 6; }
     }
 
-    public record DropTable(String namespace, String table, long expectedHeadRevision,
+    public record DropTable(String namespace, String table, UUID tableUuid, long expectedHeadRevision,
                             String expectedMetadataLocation) implements Action {
         public DropTable {
             identifier(namespace, "namespace");
             identifier(table, "table");
+            nonZero(tableUuid);
             if (expectedHeadRevision <= 0) throw invalid("expected head revision");
             checkLocation(expectedMetadataLocation, "expected metadata location");
         }
@@ -198,6 +200,7 @@ public final class ManagedIcebergCatalogIntentCodec {
         } else if (action instanceof RenameTable a) {
             bounded(out, a.namespace(), MAX_IDENTIFIER_BYTES);
             bounded(out, a.table(), MAX_IDENTIFIER_BYTES);
+            uuid(out, a.tableUuid());
             out.writeLong(a.expectedHeadRevision());
             writeLocation(out, a.expectedMetadataLocation());
             bounded(out, a.newNamespace(), MAX_IDENTIFIER_BYTES);
@@ -205,6 +208,7 @@ public final class ManagedIcebergCatalogIntentCodec {
         } else if (action instanceof DropTable a) {
             bounded(out, a.namespace(), MAX_IDENTIFIER_BYTES);
             bounded(out, a.table(), MAX_IDENTIFIER_BYTES);
+            uuid(out, a.tableUuid());
             out.writeLong(a.expectedHeadRevision());
             writeLocation(out, a.expectedMetadataLocation());
         } else {
@@ -346,15 +350,16 @@ public final class ManagedIcebergCatalogIntentCodec {
                     && SourceAuthorityChecks.nextRevision(commit.expectedHeadRevision(), head)
                     && location.equals(commit.nextMetadataLocation());
         }
-        return matchesRenameOrDrop(action, table, head, location);
+        return matchesRenameOrDrop(action, table, uuid, head, location);
     }
 
-    private static boolean matchesRenameOrDrop(Action action, String table, long head, String location) {
+    private static boolean matchesRenameOrDrop(Action action, String table, String uuid, long head, String location) {
         if (action instanceof RenameTable rename) {
-            return table.equals(rename.table()) && location.equals(rename.expectedMetadataLocation())
+            return table.equals(rename.table()) && uuid.equals(uuidHex(rename.tableUuid()))
+                    && location.equals(rename.expectedMetadataLocation())
                     && SourceAuthorityChecks.nextRevision(rename.expectedHeadRevision(), head);
         }
-        return action instanceof DropTable drop && table.equals(drop.table())
+        return action instanceof DropTable drop && table.equals(drop.table()) && uuid.equals(uuidHex(drop.tableUuid()))
                 && head == drop.expectedHeadRevision() && location.isEmpty();
     }
 

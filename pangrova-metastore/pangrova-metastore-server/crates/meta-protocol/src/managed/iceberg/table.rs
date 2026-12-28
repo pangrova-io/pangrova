@@ -49,6 +49,8 @@ pub(super) fn uuid_bytes(uuid: [u8; 16]) -> Result<[u8; 16], CodecError> {
 pub struct ManagedIcebergTable {
     pub tenant: String,
     pub catalog: String,
+    pub catalog_incarnation: String,
+    pub catalog_revision: u64,
     pub namespace: String,
     pub table: String,
     pub table_uuid: [u8; 16],
@@ -63,10 +65,12 @@ impl ManagedIcebergTable {
     pub(super) fn validate(&self) -> Result<(), CodecError> {
         require_name(&self.tenant)?;
         require_name(&self.catalog)?;
+        require_name(&self.catalog_incarnation)?;
+        revision(self.catalog_revision)?;
         require_name(&self.namespace)?;
         require_name(&self.table)?;
         uuid_bytes(self.table_uuid)?;
-        require_location(&self.location)?;
+        super::identity::root_hash(&self.location)?;
         require_location(&self.metadata_location)?;
         if let Some(previous) = &self.previous_metadata_location {
             require_location(previous)?;
@@ -79,9 +83,16 @@ impl ManagedIcebergTable {
 
     pub(crate) fn append(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
         self.validate()?;
-        for value in [&self.tenant, &self.catalog, &self.namespace, &self.table] {
+        for value in [
+            &self.tenant,
+            &self.catalog,
+            &self.catalog_incarnation,
+            &self.namespace,
+            &self.table,
+        ] {
             framed(out, value.as_bytes())?;
         }
+        out.extend(self.catalog_revision.to_be_bytes());
         out.extend(self.table_uuid);
         framed(out, self.location.as_bytes())?;
         framed(out, self.metadata_location.as_bytes())?;
@@ -100,8 +111,10 @@ impl ManagedIcebergTable {
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         let tenant = read_name(r)?;
         let catalog = read_name(r)?;
+        let catalog_incarnation = read_name(r)?;
         let namespace = read_name(r)?;
         let table = read_name(r)?;
+        let catalog_revision = r.u64()?;
         let table_uuid: [u8; 16] = r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?;
         let location = read_location(r)?;
         let metadata_location = read_location(r)?;
@@ -115,6 +128,8 @@ impl ManagedIcebergTable {
         let value = Self {
             tenant,
             catalog,
+            catalog_incarnation,
+            catalog_revision,
             namespace,
             table,
             table_uuid,

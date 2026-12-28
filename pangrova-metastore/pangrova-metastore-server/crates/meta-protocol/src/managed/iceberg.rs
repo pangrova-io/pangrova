@@ -5,6 +5,7 @@
 
 mod action;
 mod catalog;
+mod identity;
 mod namespace;
 mod table;
 #[cfg(test)]
@@ -15,6 +16,7 @@ pub use catalog::{
     managed_iceberg_prefix, namespace_key, namespace_prefix, next_revision, table_key,
     table_prefix, MAX_IDENTIFIER_BYTES,
 };
+pub use identity::{table_root_key, table_uuid_key, IcebergBinding, IcebergIdentity};
 pub use namespace::{
     require_property_budget, ManagedIcebergNamespace, MAX_PROPERTIES, MAX_PROPERTY_BYTES,
     MAX_PROPERTY_TOTAL_BYTES,
@@ -164,6 +166,7 @@ impl ManagedIcebergCatalogIntent {
                     && outcome.metadata_location == *next_metadata_location
             }
             RenameTable {
+                table_uuid,
                 namespace,
                 table,
                 new_namespace,
@@ -175,12 +178,14 @@ impl ManagedIcebergCatalogIntent {
                 // binds both destination components, including cross-namespace moves.
                 outcome.namespace == *namespace
                     && outcome.table == *table
+                    && outcome.table_uuid == *table_uuid
                     && next_revision(*expected_head_revision) == Ok(Some(outcome.head_revision))
                     && outcome.metadata_location == *expected_metadata_location
                     && !new_namespace.is_empty()
                     && !new_table.is_empty()
             }
             DropTable {
+                table_uuid,
                 namespace,
                 table,
                 expected_head_revision,
@@ -188,6 +193,7 @@ impl ManagedIcebergCatalogIntent {
             } => {
                 outcome.namespace == *namespace
                     && outcome.table == *table
+                    && outcome.table_uuid == *table_uuid
                     && outcome.head_revision == *expected_head_revision
                     && !expected_metadata_location.is_empty()
             }
@@ -203,6 +209,7 @@ pub enum ManagedIcebergCatalogQuery {
     Namespace { namespace: String },
     ListTables { namespace: String },
     Table { namespace: String, table: String },
+    TableById { table_uuid: [u8; 16] },
 }
 
 /// Complete bounded observation for one read purpose; no cross-cut cache.
@@ -226,13 +233,21 @@ impl ManagedIcebergCatalogRead {
         }
         for namespace in &self.namespaces {
             namespace.validate()?;
-            if namespace.catalog != self.catalog || namespace.tenant.is_empty() {
+            if namespace.catalog != self.catalog
+                || namespace.tenant.is_empty()
+                || namespace.catalog_incarnation != self.catalog_incarnation
+                || namespace.catalog_revision > self.catalog_revision
+            {
                 return Err(CodecError::Inconsistent);
             }
         }
         for table in &self.tables {
             table.validate()?;
-            if table.catalog != self.catalog || table.tenant.is_empty() {
+            if table.catalog != self.catalog
+                || table.tenant.is_empty()
+                || table.catalog_incarnation != self.catalog_incarnation
+                || table.catalog_revision > self.catalog_revision
+            {
                 return Err(CodecError::Inconsistent);
             }
         }

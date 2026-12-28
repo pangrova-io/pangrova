@@ -611,6 +611,8 @@ pub enum SourceCell {
     ManagedFormatJournal(Box<crate::managed::format::ManagedFormatJournal>),
     ManagedIcebergNamespace(Box<crate::managed::iceberg::ManagedIcebergNamespace>),
     ManagedIcebergTable(Box<crate::managed::iceberg::ManagedIcebergTable>),
+    IcebergUuid(Box<crate::managed::iceberg::IcebergIdentity>),
+    IcebergRoot(Box<crate::managed::iceberg::IcebergIdentity>),
     NativeNameCustody(Box<crate::managed::names::NativeNameCustody>),
     FileSpace(Box<crate::source::file::FileSpaceState>),
     FileSpaceName(Box<crate::source::file::FileSpaceNameIndex>),
@@ -643,6 +645,8 @@ impl SourceCell {
             | Self::TaskPlan(_)
             | Self::TaskFrame(_)
             | Self::ManagedIcebergNamespace(_)
+            | Self::IcebergUuid(_)
+            | Self::IcebergRoot(_)
             | Self::ManagedIcebergTable(_) => crate::managed::format::MANAGED_SOURCE_FEATURES,
             _ => FEATURE_SOURCE_PUBLICATION,
         }
@@ -728,6 +732,14 @@ impl SourceCell {
             }
             Self::ManagedIcebergNamespace(v) => {
                 p.push(19);
+                v.append(&mut p)?;
+            }
+            Self::IcebergUuid(v) => {
+                p.push(26);
+                v.append(&mut p)?;
+            }
+            Self::IcebergRoot(v) => {
+                p.push(27);
                 v.append(&mut p)?;
             }
             Self::ManagedIcebergTable(v) => {
@@ -816,6 +828,12 @@ impl SourceCell {
             19 => Self::ManagedIcebergNamespace(Box::new(
                 crate::managed::iceberg::ManagedIcebergNamespace::read(&mut r)?,
             )),
+            26 => Self::IcebergUuid(Box::new(crate::managed::iceberg::IcebergIdentity::read(
+                &mut r,
+            )?)),
+            27 => Self::IcebergRoot(Box::new(crate::managed::iceberg::IcebergIdentity::read(
+                &mut r,
+            )?)),
             20 => Self::ManagedIcebergTable(Box::new(
                 crate::managed::iceberg::ManagedIcebergTable::read(&mut r)?,
             )),
@@ -1006,16 +1024,20 @@ impl SourceCell {
             Self::ManagedFormatJournal(v) => {
                 original_journal_key(generation, &v.write.owner.execution_id)
             }
+            Self::IcebergUuid(v) => v.uuid_key(generation),
+            Self::IcebergRoot(v) => v.root_key(generation),
             Self::ManagedIcebergNamespace(v) => crate::managed::iceberg::namespace_key(
                 generation,
                 &v.tenant,
                 &v.catalog,
+                &v.catalog_incarnation,
                 &v.namespace,
             ),
             Self::ManagedIcebergTable(v) => crate::managed::iceberg::table_key(
                 generation,
                 &v.tenant,
                 &v.catalog,
+                &v.catalog_incarnation,
                 &v.namespace,
                 &v.table,
             ),

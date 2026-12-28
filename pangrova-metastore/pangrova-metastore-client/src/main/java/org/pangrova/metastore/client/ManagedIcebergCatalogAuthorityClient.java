@@ -198,6 +198,9 @@ public final class ManagedIcebergCatalogAuthorityClient {
         } else if (query instanceof ListTables value) {
             builder.setListTables(org.pangrova.protocol.meta.v1.ManagedIcebergListTables.newBuilder()
                     .setNamespace(value.namespace()).build());
+        } else if (query instanceof TableById id) {
+            builder.setTableById(org.pangrova.protocol.meta.v1.ManagedIcebergTableByIdQuery.newBuilder()
+                    .setTableUuid(id.bytes()).build());
         } else if (query instanceof LoadTable value) {
             builder.setTable(org.pangrova.protocol.meta.v1.ManagedIcebergTableQuery.newBuilder()
                     .setNamespace(value.namespace()).setTable(value.table()).build());
@@ -207,7 +210,7 @@ public final class ManagedIcebergCatalogAuthorityClient {
         return builder.build();
     }
 
-    public sealed interface Query permits ListNamespaces, NamespaceName, ListTables, LoadTable {}
+    public sealed interface Query permits ListNamespaces, NamespaceName, ListTables, LoadTable, TableById {}
 
     public record ListNamespaces() implements Query {}
 
@@ -217,6 +220,19 @@ public final class ManagedIcebergCatalogAuthorityClient {
 
     public record ListTables(String namespace) implements Query {
         public ListTables { requireIdentifier(namespace, "namespace"); }
+    }
+
+    public record TableById(UUID tableUuid) implements Query {
+        public TableById {
+            if (tableUuid == null || tableUuid.equals(new UUID(0, 0))) {
+                throw new IllegalArgumentException("Invalid managed Iceberg table UUID");
+            }
+        }
+
+        private ByteString bytes() {
+            return ByteString.copyFrom(java.nio.ByteBuffer.allocate(16)
+                    .putLong(tableUuid.getMostSignificantBits()).putLong(tableUuid.getLeastSignificantBits()).array());
+        }
     }
 
     public record LoadTable(String namespace, String table) implements Query {
@@ -347,6 +363,11 @@ public final class ManagedIcebergCatalogAuthorityClient {
             if (value.getNamespacesCount() != 0) return false;
             if (!value.getPresent()) return value.getTablesCount() == 0;
             return value.getTablesList().stream().allMatch(table -> table.getNamespace().equals(tables.namespace()));
+        }
+        if (query instanceof TableById id) {
+            if (value.getNamespacesCount() != 0) return false;
+            if (!value.getPresent()) return value.getTablesCount() == 0;
+            return value.getTablesCount() == 1 && value.getTables(0).getTableUuid().equals(id.bytes());
         }
         if (query instanceof LoadTable load) {
             if (value.getNamespacesCount() != 0) return false;

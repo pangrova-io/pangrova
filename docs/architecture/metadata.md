@@ -1642,14 +1642,47 @@ For a managed catalog, `MetaIcebergCatalog` implements the official Apache
 Iceberg 1.12.0 `org.apache.iceberg.BaseMetastoreCatalog`/`org.apache.iceberg.catalog.SupportsNamespaces` and
 `MetaIcebergTableOperations` extends `org.apache.iceberg.BaseMetastoreTableOperations`. The SDK
 continues to write and own metadata JSON, manifests, snapshots, history,
-statistics and data files in the warehouse; Meta stores only bounded namespace
-bindings and the per-table UUID, location, current/previous metadata-location
-pointer, format version and monotonic revision. These values use the canonical
-managed Iceberg catalog intent (SourceAuthority command discriminator 40,
-SourceCell tags 19/20, receipt outcome tag 19) with create/alter/drop namespace
-and create/commit/rename/drop table actions. Each mutation compares the expected
-namespace revision or the table UUID, head revision and current metadata
-location; a stale comparison returns a conflict without moving the pointer.
+statistics and data files in the warehouse. Meta stores bounded namespace
+bindings, the table UUID, storage root, current and previous metadata locations,
+format version, monotonic head revision and two reverse indexes. The managed
+Iceberg catalog uses SourceAuthority command discriminator 40 and receipt
+outcome tag 19. Namespace and table records use SourceCell tags 19 and 20.
+Both name keys include the tenant, catalog and catalog incarnation. Each
+record identifies the immutable catalog revision that authorized its last
+change.
+
+A table forms one logical row in the existing source state machine. The name
+is the primary key. The UUID and canonical storage root are unique across the
+source domain, including other tenants and catalogs. Their reverse indexes
+use SourceCell tags 26 and 27. The shared logical table planner checks the
+complete previous row and its indexes at one revision. The source writer
+charges every physical key and value to the source budget and applies the
+changes in a single Raft transaction. Concurrent creates for the same name,
+UUID or root have one winner. A conflicting create leaves no partial reservation. Commit,
+rename and drop require the original UUID, head revision and metadata
+location. A rename moves the name and both reverse references together.
+
+For root comparison, absolute local paths and their `file:/` and `file:///`
+forms share one identity. Object storage bucket names are case insensitive.
+The path retains its case. `s3a` and `s3n` use the `s3` identity. OSS roots
+remain distinct. Trailing separators do not change the identity. Relative
+paths, empty interior components, dot segments, percent escapes, queries,
+fragments and backslashes are rejected. The check compares complete root
+identities and does not resolve local filesystem symlinks.
+
+Dropping a table frees its name. Both indexes retain the UUID and root
+digest until native cleanup can be established by an authoritative protocol.
+Time, a missing name and local file absence cannot release either identity.
+There is currently no release operation. Recreating the same name therefore
+requires a fresh UUID and storage root. The connector appends a random UUID
+to the table name in its default warehouse path on creation. An explicit
+location must also be unclaimed. A retained pair still counts toward
+the source budget. Recovery validates the original managed catalog revision,
+the parent namespace, each live name and both indexes in the same generation.
+Live indexes must resolve back to exactly the same table and Raft revision.
+Retained indexes must agree with one another. A missing or mismatched
+counterpart prevents reopening the generation.
+
 The managed Iceberg catalog sends one namespace property change with
 both removals and updates against the revision used to classify the
 keys. Updates determine the final value when the same key appears in
@@ -1674,9 +1707,24 @@ state. Neither path resends the mutation.
 observation (exact catalog name, incarnation and revision; presence and
 canonical bounded namespace/table rosters) after verifying the enrolled active
 Coordinator actor, selected route and clock, active tenant membership and the
-action or read privilege at the exact catalog/schema/table scope. The Java
-client verifies the read cut, expiry, catalog identity and query shape before
-decoding. The connector-owner `ManagedTableCatalogAuthority` port is present
+action or read privilege for the requested scope. A UUID lookup resolves
+the current name in the selected catalog incarnation. Meta checks the
+principal's current SELECT authority on the resolved target and verifies
+both indexes against the primary record before returning metadata. A
+foreign, retired, unknown or unauthorized UUID yields no observation.
+A table roster requires SHOW_TABLES and discloses native pointers only
+when SELECT also applies.
+
+The original ACL can express a catalog or schema policy covering all tables,
+including an explicit table wildcard. A grant naming a single table has no
+native UUID. Such a name alone cannot authorize an Iceberg object created
+later under that name, even if the role roster has since changed. Managed
+Iceberg table operations therefore require a policy covering all tables
+in the corresponding scope. Rename checks both scopes. No grant is copied
+to a new UUID.
+
+The Java client verifies the read cut, expiry, catalog identity and query
+shape before decoding. The connector-owner `ManagedTableCatalogAuthority` port is present
 only for the verified internal descriptor and is propagated through the
 isolated connector host context. Metadata/DDL calls assert the authenticated
 session tenant and principal and propagate that actor scope to split planning

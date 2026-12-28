@@ -1,6 +1,7 @@
 //! Original source/security snapshot closure. Each record links to exact
 //! selected canonical records from the same inactive/pinned generation.
 //! No provider IO, current ACL replay override, or compatibility row parser.
+mod iceberg;
 mod semantic;
 
 use meta_protocol::{
@@ -897,31 +898,12 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     }
                 }
             }
-            SourceRelativeValue::Source(SourceCell::ManagedIcebergNamespace(n)) => {
-                let _ = n;
-            }
-            SourceRelativeValue::Source(SourceCell::ManagedIcebergTable(t)) => {
-                let key = meta_protocol::managed::iceberg::namespace_key(
-                    self.generation,
-                    &t.tenant,
-                    &t.catalog,
-                    &t.namespace,
-                )
-                .map_err(err)?;
-                let SourceCell::ManagedIcebergNamespace(namespace) = self.source(key)? else {
-                    return Err(err(
-                        "managed Iceberg table lacks selected namespace binding",
-                    ));
-                };
-                if namespace.tenant != t.tenant
-                    || namespace.catalog != t.catalog
-                    || namespace.namespace != t.namespace
-                {
-                    return Err(err(
-                        "managed Iceberg table namespace differs from selected binding",
-                    ));
-                }
-            }
+            SourceRelativeValue::Source(
+                cell @ (SourceCell::ManagedIcebergNamespace(_)
+                | SourceCell::ManagedIcebergTable(_)
+                | SourceCell::IcebergUuid(_)
+                | SourceCell::IcebergRoot(_)),
+            ) => self.check_iceberg(record.revision, cell)?,
             SourceRelativeValue::Source(SourceCell::Head(h)) => {
                 self.catalog_revision(&h.source)?;
                 if let Some(root) = &h.accepted {

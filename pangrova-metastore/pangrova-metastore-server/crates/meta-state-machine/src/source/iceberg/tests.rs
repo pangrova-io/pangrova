@@ -41,6 +41,8 @@ fn namespace(revision: u64, properties: Vec<(String, String)>) -> SourceCell {
     SourceCell::ManagedIcebergNamespace(Box::new(ManagedIcebergNamespace {
         tenant: "tenant".into(),
         catalog: "lake".into(),
+        catalog_incarnation: "lake-1".into(),
+        catalog_revision: 2,
         namespace: "raw".into(),
         revision,
         properties,
@@ -51,6 +53,8 @@ fn table(head_revision: u64) -> SourceCell {
     SourceCell::ManagedIcebergTable(Box::new(ManagedIcebergTable {
         tenant: "tenant".into(),
         catalog: "lake".into(),
+        catalog_incarnation: "lake-1".into(),
+        catalog_revision: 2,
         namespace: "raw".into(),
         table: "events".into(),
         table_uuid: [7; 16],
@@ -64,13 +68,21 @@ fn table(head_revision: u64) -> SourceCell {
 
 fn put(db: &GroupDb, limits: BatchLimits, cell: SourceCell) {
     let mut batch = AtomicBatch::new(limits);
-    batch
-        .put(
-            Family::State,
-            &cell.key(1).unwrap(),
-            &cell.encode(9).unwrap(),
-        )
-        .unwrap();
+    let records = match &cell {
+        SourceCell::ManagedIcebergTable(table) => {
+            crate::source::table::LogicalRow::records(table.as_ref())
+        }
+        _ => vec![cell],
+    };
+    for cell in records {
+        batch
+            .put(
+                Family::State,
+                &cell.key(1).unwrap(),
+                &cell.encode(9).unwrap(),
+            )
+            .unwrap();
+    }
     assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
 }
 
@@ -161,6 +173,7 @@ fn last_revision_can_be_reached_and_dropped_but_never_advanced() {
                 RenameTable {
                     namespace: "raw".into(),
                     table: "events".into(),
+                    table_uuid: [7; 16],
                     expected_head_revision: base,
                     expected_metadata_location: LOCATION.into(),
                     new_namespace: "raw".into(),
@@ -186,6 +199,7 @@ fn last_revision_can_be_reached_and_dropped_but_never_advanced() {
         let drop = DropTable {
             namespace: "raw".into(),
             table: "events".into(),
+            table_uuid: [7; 16],
             expected_head_revision: LAST,
             expected_metadata_location: LOCATION.into(),
         };
@@ -242,6 +256,55 @@ fn exhausted_revision_cannot_mask_a_corrupt_or_future_selected_row() {
                 .unwrap();
             assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
             assert!(decide(db, alter(LAST, vec![("key".into(), "v".into())], vec![])).is_err());
+        }
+    })
+}
+
+#[test]
+fn missing_wrong_or_stale_reverse_index_cannot_authorize_a_rename() {
+    with_db("damaged-index", |db, limits| {
+        put(db, limits, namespace(1, vec![]));
+        let rename = RenameTable {
+            namespace: "raw".into(),
+            table: "events".into(),
+            table_uuid: [7; 16],
+            expected_head_revision: 1,
+            expected_metadata_location: LOCATION.into(),
+            new_namespace: "raw".into(),
+            new_table: "renamed".into(),
+        };
+        let SourceCell::ManagedIcebergTable(mut row) = table(1) else {
+            unreachable!()
+        };
+        let indexes = identity::indexes(row.identity());
+        row.table = "foreign".into();
+        for (index, other) in indexes.into_iter().zip(identity::indexes(row.identity())) {
+            let key = index.key(1).unwrap();
+            assert_eq!(other.key(1).unwrap(), key);
+            for (replacement, stale) in [
+                (None, false),
+                (Some(other.encode(9).unwrap()), false),
+                (Some(index.encode(8).unwrap()), true),
+            ] {
+                put(db, limits, table(1));
+                let mut batch = AtomicBatch::new(limits);
+                if let Some(value) = replacement {
+                    batch.put(Family::State, &key, &value).unwrap();
+                } else {
+                    batch.delete(Family::State, &key).unwrap();
+                }
+                assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+                let decision = decide(db, rename.clone());
+                if stale {
+                    assert!(decision
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("revisions differ"));
+                } else {
+                    assert!(matches!(decision.unwrap(), PlanDecision::Conflict));
+                }
+            }
         }
     })
 }

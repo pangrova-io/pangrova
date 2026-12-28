@@ -125,6 +125,8 @@ pub(super) fn read_removals(r: &mut Cursor<'_>) -> Result<Vec<String>, CodecErro
 pub struct ManagedIcebergNamespace {
     pub tenant: String,
     pub catalog: String,
+    pub catalog_incarnation: String,
+    pub catalog_revision: u64,
     pub namespace: String,
     pub properties: Vec<(String, String)>,
     pub revision: u64,
@@ -134,6 +136,8 @@ impl ManagedIcebergNamespace {
     pub(super) fn validate(&self) -> Result<(), CodecError> {
         require_name(&self.tenant)?;
         require_name(&self.catalog)?;
+        require_name(&self.catalog_incarnation)?;
+        revision(self.catalog_revision)?;
         require_name(&self.namespace)?;
         require_property_budget(&self.properties)?;
         if !ordered(&self.properties) {
@@ -145,9 +149,15 @@ impl ManagedIcebergNamespace {
 
     pub(crate) fn append(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
         self.validate()?;
-        for name in [&self.tenant, &self.catalog, &self.namespace] {
+        for name in [
+            &self.tenant,
+            &self.catalog,
+            &self.catalog_incarnation,
+            &self.namespace,
+        ] {
             framed(out, name.as_bytes())?;
         }
+        out.extend(self.catalog_revision.to_be_bytes());
         write_properties(out, self.properties.iter())?;
         out.extend(self.revision.to_be_bytes());
         Ok(())
@@ -157,7 +167,9 @@ impl ManagedIcebergNamespace {
         let value = Self {
             tenant: read_name(r)?,
             catalog: read_name(r)?,
+            catalog_incarnation: read_name(r)?,
             namespace: read_name(r)?,
+            catalog_revision: revision(r.u64()?)?,
             properties: read_properties(r)?,
             revision: revision(r.u64()?)?,
         };

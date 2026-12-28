@@ -102,17 +102,18 @@ final class CoordinatorMetaIcebergCatalogAuthority implements ManagedTableCatalo
     }
 
     @Override
-    public Receipt renameTable(Actor actor, String namespace, String table, long expectedHeadRevision,
+    public Receipt renameTable(Actor actor, String namespace, String table, String tableUuid, long expectedHeadRevision,
                                String expectedMetadataLocation, String newNamespace, String newTable) {
         return mutate(actor, new ManagedIcebergCatalogIntentCodec.RenameTable(
-                namespace, table, expectedHeadRevision, expectedMetadataLocation, newNamespace, newTable));
+                namespace, table, UUID.fromString(tableUuid), expectedHeadRevision,
+                expectedMetadataLocation, newNamespace, newTable));
     }
 
     @Override
-    public Receipt dropTable(Actor actor, String namespace, String table, long expectedHeadRevision,
+    public Receipt dropTable(Actor actor, String namespace, String table, String tableUuid, long expectedHeadRevision,
                              String expectedMetadataLocation) {
         return mutate(actor, new ManagedIcebergCatalogIntentCodec.DropTable(
-                namespace, table, expectedHeadRevision, expectedMetadataLocation));
+                namespace, table, UUID.fromString(tableUuid), expectedHeadRevision, expectedMetadataLocation));
     }
 
     private Observation read(Actor actor, ManagedIcebergCatalogAuthorityClient.Query query) {

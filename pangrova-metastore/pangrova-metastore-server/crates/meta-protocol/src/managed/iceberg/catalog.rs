@@ -67,9 +67,10 @@ pub fn namespace_key(
     generation: u64,
     tenant: &str,
     catalog: &str,
+    incarnation: &str,
     namespace: &str,
 ) -> Result<Vec<u8>, CodecError> {
-    let mut key = namespace_prefix(generation, tenant, catalog)?;
+    let mut key = namespace_prefix(generation, tenant, catalog, incarnation)?;
     append_ordered_leaf(&mut key, namespace)?;
     Ok(key)
 }
@@ -78,10 +79,12 @@ pub fn namespace_prefix(
     generation: u64,
     tenant: &str,
     catalog: &str,
+    incarnation: &str,
 ) -> Result<Vec<u8>, CodecError> {
     let mut key = source_prefix(generation, 1)?;
     append_name(&mut key, tenant)?;
     append_name(&mut key, catalog)?;
+    append_name(&mut key, incarnation)?;
     Ok(key)
 }
 
@@ -89,10 +92,11 @@ pub fn table_key(
     generation: u64,
     tenant: &str,
     catalog: &str,
+    incarnation: &str,
     namespace: &str,
     table: &str,
 ) -> Result<Vec<u8>, CodecError> {
-    let mut key = table_prefix(generation, tenant, catalog, namespace)?;
+    let mut key = table_prefix(generation, tenant, catalog, incarnation, namespace)?;
     append_ordered_leaf(&mut key, table)?;
     Ok(key)
 }
@@ -101,11 +105,13 @@ pub fn table_prefix(
     generation: u64,
     tenant: &str,
     catalog: &str,
+    incarnation: &str,
     namespace: &str,
 ) -> Result<Vec<u8>, CodecError> {
     let mut key = source_prefix(generation, 2)?;
     append_name(&mut key, tenant)?;
     append_name(&mut key, catalog)?;
+    append_name(&mut key, incarnation)?;
     append_name(&mut key, namespace)?;
     Ok(key)
 }
@@ -114,7 +120,7 @@ pub fn managed_iceberg_prefix(generation: u64) -> Result<Vec<u8>, CodecError> {
     source_prefix(generation, 0)
 }
 
-fn source_prefix(generation: u64, kind: u8) -> Result<Vec<u8>, CodecError> {
+pub(super) fn source_prefix(generation: u64, kind: u8) -> Result<Vec<u8>, CodecError> {
     let mut key = crate::state::generation_prefix(generation)?;
     key.extend([32, 1]);
     framed(

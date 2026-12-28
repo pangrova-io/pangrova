@@ -142,7 +142,7 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
                     () -> client.mutate(commit, deadline, workflow(deadline))).getStatus().getCode());
 
             var rename = client.intent("tenant-a", "alice", "lake", "inc", 3,
-                    new ManagedIcebergCatalogIntentCodec.RenameTable("raw", "events", Long.MAX_VALUE,
+                    new ManagedIcebergCatalogIntentCodec.RenameTable("raw", "events", TABLE_ID, Long.MAX_VALUE,
                             current, "clean", "clicks"));
             f.service.catalogReceipt = receipt.setAction(6).setMetadataLocation(current).build();
             f.service.mutationMode = FixtureService.UNKNOWN_ACK;
@@ -381,6 +381,18 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
             assertEquals("file:///warehouse/raw/events/metadata/00001.metadata.json", table.metadataLocation());
             assertEquals("file:///warehouse/raw/events", table.location());
             IdentifierCheck.check(f.service.lastRead);
+            var byId = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Observation.class,
+                    client.read("tenant-a", "alice", "lake", "inc", 3,
+                            new ManagedIcebergCatalogAuthorityClient.TableById(TABLE_ID),
+                            deadline, workflow(deadline)));
+            assertEquals(observation.value(), byId.value());
+            assertEquals(ByteString.copyFrom(TABLE_UUID), f.service.lastRead.getTableById().getTableUuid());
+            assertThrows(IllegalArgumentException.class,
+                    () -> new ManagedIcebergCatalogAuthorityClient.TableById(new UUID(0, 0)));
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.read("tenant-a", "alice", "lake", "inc", 3,
+                            new ManagedIcebergCatalogAuthorityClient.TableById(new UUID(0, 1)),
+                            deadline, workflow(deadline))).getStatus().getCode());
             for (String bad : List.of("", table.metadataLocation())) {
                 f.service.previousLocation = bad;
                 assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
@@ -560,7 +572,8 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
                     observation.addNamespaces(ManagedIcebergNamespaceObservation.newBuilder()
                             .setNamespace(name).setRevision(1));
                 }
-            } else if (readMode == READ_WRONG_SHAPE || request.hasTable() || request.hasListTables()) {
+            } else if (readMode == READ_WRONG_SHAPE || request.hasTable()
+                    || request.hasTableById() || request.hasListTables()) {
                 observation.addTables(readMode == READ_WRONG_SHAPE
                         ? ManagedIcebergTableObservation.newBuilder()
                                 .setNamespace("raw").setTable("foreign")

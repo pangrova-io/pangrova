@@ -689,7 +689,7 @@ fn selected_acl_reader(
     Ok(now >= floor)
 }
 
-fn selected_reader_deadline(
+pub(super) fn selected_reader_deadline(
     selected: &mut Selected<'_, '_>,
     target: &MetaScopeRoute,
     transport: &meta_protocol::source::transport::SourceTransportActor,

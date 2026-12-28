@@ -314,6 +314,11 @@ fn write_source_cells(db: &GroupDb, fixture: &Fixture, cells: &[(Vec<u8>, Vec<u8
     let budget_key = source_domain_budget_key(g).unwrap();
     let (budget_revision, budget) =
         SourceDomainBudget::decode(&value(db, Family::State, &budget_key)).unwrap();
+    // Controlled setup replaces cells in the existing cut. Updating fixture
+    // rows must never invent a later Raft revision than the applied log.
+    let applied =
+        PersistedLogId::decode(&value(db, Family::HardState, state::LAST_APPLIED_KEY)).unwrap();
+    assert!(budget_revision <= applied.index);
     let mut batch = AtomicBatch::new(fixture.batch);
     let mut deltas = Vec::with_capacity(cells.len());
     for (key, raw, catalog) in cells {
@@ -331,7 +336,7 @@ fn write_source_cells(db: &GroupDb, fixture: &Fixture, cells: &[(Vec<u8>, Vec<u8
         .put(
             Family::State,
             &budget_key,
-            &next.encode(budget_revision + 1).unwrap(),
+            &next.encode(applied.index).unwrap(),
         )
         .unwrap();
     assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
@@ -709,8 +714,8 @@ async fn actual_managed_iceberg_lists_follow_utf8_name_order() {
     let mut bytes = 0;
     {
         let view = db.read_view().unwrap();
-        let schema_prefix = namespace_prefix(g, "tenant-a", "lake").unwrap();
-        let raw_prefix = table_prefix(g, "tenant-a", "lake", "raw").unwrap();
+        let schema_prefix = namespace_prefix(g, "tenant-a", "lake", "iceberg-inc").unwrap();
+        let raw_prefix = table_prefix(g, "tenant-a", "lake", "iceberg-inc", "raw").unwrap();
         for (prefix, is_table) in [(schema_prefix, false), (raw_prefix, true)] {
             let end = state::prefix_upper_bound(&prefix).unwrap();
             let mut cursor = view
@@ -726,13 +731,30 @@ async fn actual_managed_iceberg_lists_follow_utf8_name_order() {
                 assert_eq!(page.has_more, i + 1 < expected.len());
                 let row = &page.records[0];
                 let key = if is_table {
-                    table_key(g, "tenant-a", "lake", "raw", name).unwrap()
+                    table_key(g, "tenant-a", "lake", "iceberg-inc", "raw", name).unwrap()
                 } else {
-                    namespace_key(g, "tenant-a", "lake", name).unwrap()
+                    namespace_key(g, "tenant-a", "lake", "iceberg-inc", name).unwrap()
                 };
                 assert_eq!(row.key, key);
                 assert_eq!(view.read(Family::State, &key).unwrap().unwrap(), row.value);
                 bytes += (key.len() + row.value.len()) as u64;
+                if is_table {
+                    use meta_protocol::source::publication::SourceCell;
+                    let (version, SourceCell::ManagedIcebergTable(table)) =
+                        SourceCell::decode(&row.value).unwrap()
+                    else {
+                        panic!("expected managed table")
+                    };
+                    for index in [
+                        SourceCell::IcebergUuid(Box::new(table.identity())),
+                        SourceCell::IcebergRoot(Box::new(table.identity())),
+                    ] {
+                        let key = index.key(g).unwrap();
+                        let raw = view.read(Family::State, &key).unwrap().unwrap();
+                        assert_eq!(SourceCell::decode(&raw).unwrap(), (version, index));
+                        bytes += (key.len() + raw.len()) as u64;
+                    }
+                }
             }
             assert!(cursor
                 .next_page(1, fixture.apply.scan_bytes)
@@ -744,15 +766,15 @@ async fn actual_managed_iceberg_lists_follow_utf8_name_order() {
     let current = budget(&db);
     assert_eq!(
         current.used_records - initial.used_records,
-        2 * expected.len() as u64
+        4 * expected.len() as u64
     );
     assert_eq!(current.used_bytes - initial.used_bytes, bytes);
 
     // A previous-format key of identical size must fail the same validation
     // used for snapshot publication. A point lookup must never mistake it
     // for a missing binding in a successfully reopened generation.
-    let key = table_key(g, "tenant-a", "lake", "raw", "aa").unwrap();
-    let mut previous = table_prefix(g, "tenant-a", "lake", "raw").unwrap();
+    let key = table_key(g, "tenant-a", "lake", "iceberg-inc", "raw", "aa").unwrap();
+    let mut previous = table_prefix(g, "tenant-a", "lake", "iceberg-inc", "raw").unwrap();
     previous.extend(b"\0\x02aa");
     assert_eq!(key.len(), previous.len());
     let mut batch = AtomicBatch::new(fixture.batch);
@@ -943,6 +965,14 @@ async fn actual_managed_iceberg_apply_rechecks_coordinator_before_writing() {
 
         // Only HardState may advance. Compare both RocksDB families, including
         // the source clock, occupancy, namespace and original receipt indices.
+        assert!(read_state(
+            &db,
+            &fixture,
+            &f,
+            &route,
+            ManagedIcebergCatalogQuery::ListNamespaces
+        )
+        .is_none());
         let after = db.read_view().unwrap();
         for family in [StateFamily::State, StateFamily::Auxiliary] {
             let mut old = before
@@ -1060,6 +1090,24 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
     );
     assert_eq!(loaded.tables[0].head_revision, 1);
 
+    let by_id = ManagedIcebergCatalogQuery::TableById {
+        table_uuid: [7; 16],
+    };
+    assert_eq!(
+        read_state(&db, &fixture, &f, &route, by_id.clone()).unwrap(),
+        loaded
+    );
+    assert!(read_state(
+        &db,
+        &fixture,
+        &f,
+        &route,
+        ManagedIcebergCatalogQuery::TableById {
+            table_uuid: [8; 16]
+        }
+    )
+    .is_none());
+
     let commit = ManagedIcebergCatalogAction::CommitTable {
         namespace: "raw".into(),
         table: "events".into(),
@@ -1146,11 +1194,39 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
     let rename = ManagedIcebergCatalogAction::RenameTable {
         namespace: "raw".into(),
         table: "events".into(),
+        table_uuid: [7; 16],
         expected_head_revision: 2,
         expected_metadata_location: "/warehouse/lake/raw/events/metadata/00001.json".into(),
         new_namespace: "raw".into(),
         new_table: "events_v2".into(),
     };
+    let mut wrong = rename.clone();
+    let ManagedIcebergCatalogAction::RenameTable { table_uuid, .. } = &mut wrong else {
+        unreachable!()
+    };
+    *table_uuid = [8; 16];
+    let wrong = intent(&f, wrong);
+    let rejected = apply_intent(
+        &sm,
+        &mut f,
+        &db,
+        &route,
+        activation,
+        wrong,
+        b"foreign-rename",
+        4,
+    )
+    .await;
+    assert!(
+        matches!(
+            rejected,
+            TypedResponse::SourceAuthorityRejected {
+                reason: SourceAuthorityRejection::Conflict,
+                ..
+            }
+        ),
+        "{rejected:?}"
+    );
     let rename_intent = intent(&f, rename);
     let response = apply_intent(
         &sm,
@@ -1193,6 +1269,12 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
         "/warehouse/lake/raw/events/metadata/00001.json"
     );
     assert_eq!(listed.tables[0].head_revision, 3);
+    assert_eq!(
+        read_state(&db, &fixture, &f, &route, by_id.clone())
+            .unwrap()
+            .tables,
+        listed.tables
+    );
     assert!(
         meta_protocol::source::publication::SourceCell::ManagedIcebergTable(Box::new(
             listed.tables[0].clone(),
@@ -1206,9 +1288,37 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
     let drop_table = ManagedIcebergCatalogAction::DropTable {
         namespace: "raw".into(),
         table: "events_v2".into(),
+        table_uuid: [7; 16],
         expected_head_revision: 3,
         expected_metadata_location: "/warehouse/lake/raw/events/metadata/00001.json".into(),
     };
+    let mut wrong = drop_table.clone();
+    let ManagedIcebergCatalogAction::DropTable { table_uuid, .. } = &mut wrong else {
+        unreachable!()
+    };
+    *table_uuid = [8; 16];
+    let wrong = intent(&f, wrong);
+    let rejected = apply_intent(
+        &sm,
+        &mut f,
+        &db,
+        &route,
+        activation,
+        wrong,
+        b"foreign-drop_table",
+        4,
+    )
+    .await;
+    assert!(
+        matches!(
+            rejected,
+            TypedResponse::SourceAuthorityRejected {
+                reason: SourceAuthorityRejection::Conflict,
+                ..
+            }
+        ),
+        "{rejected:?}"
+    );
     let drop_table_intent = intent(&f, drop_table);
     let response = apply_intent(
         &sm,
@@ -1222,6 +1332,49 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
     )
     .await;
     assert!(matches!(response, TypedResponse::SourceAuthority(_)));
+    assert!(read_state(&db, &fixture, &f, &route, by_id.clone()).is_none());
+    // Neither a root alias nor the old UUID is a safe new native table.
+    for (op, uuid, root) in [
+        ("retained-uuid", [7; 16], "/warehouse/lake/raw/events-other"),
+        (
+            "retained-root",
+            [8; 16],
+            "file:///warehouse/lake/raw/events",
+        ),
+    ] {
+        let create = intent(
+            &f,
+            ManagedIcebergCatalogAction::CreateTable {
+                namespace: "raw".into(),
+                table: "events_v2".into(),
+                table_uuid: uuid,
+                location: root.into(),
+                metadata_location: format!("{root}/metadata/00000.json"),
+                format_version: 2,
+            },
+        );
+        let rejected = apply_intent(
+            &sm,
+            &mut f,
+            &db,
+            &route,
+            activation,
+            create,
+            op.as_bytes(),
+            4,
+        )
+        .await;
+        assert!(
+            matches!(
+                rejected,
+                TypedResponse::SourceAuthorityRejected {
+                    reason: SourceAuthorityRejection::Conflict,
+                    ..
+                }
+            ),
+            "{rejected:?}"
+        );
+    }
     let drop_namespace = ManagedIcebergCatalogAction::DropNamespace {
         namespace: "raw".into(),
         expected_revision: 1,
@@ -1543,4 +1696,274 @@ async fn actual_managed_iceberg_pointer_replicates_and_survives_restart() {
     assert_eq!(loaded.tables[0].head_revision, 2);
     drop(reopened);
     drop(db);
+}
+
+#[tokio::test]
+async fn actual_managed_iceberg_identity_is_exclusive_across_restart_and_recreation() {
+    use meta_protocol::managed::iceberg::{table_root_key, table_uuid_key};
+    use meta_protocol::source::publication::SourceCell;
+    let fixture = Fixture::new();
+    let (db, sm, mut f) = fixture.qualified().await;
+    let (route, activation) = source_route(&db);
+    install_managed_catalog(&db, &fixture);
+    let mut exact = original_grant(203, "ALL", "TABLE", "lake");
+    exact.schema = Some("raw".into());
+    exact.table = Some("events".into());
+    let children = AclCell::GrantChildren(meta_protocol::source::acl::GrantChildren {
+        parent: exact.id,
+        children: vec![],
+    });
+    write_source_cells(
+        &db,
+        &fixture,
+        &[(
+            children.identity().key(generation(&db)).unwrap(),
+            children.encode(1).unwrap(),
+            false,
+        )],
+    );
+    let wildcard = original_grant(1, "ALL", "CATALOG", "lake");
+    install_grants(&db, &fixture, vec![wildcard.clone(), exact.clone()]);
+    let create = |table: &str, uuid: u8, root: &str| ManagedIcebergCatalogAction::CreateTable {
+        namespace: "raw".into(),
+        table: table.into(),
+        table_uuid: [uuid; 16],
+        location: root.into(),
+        metadata_location: format!("{root}/metadata/1.json"),
+        format_version: 2,
+    };
+    let root = "/warehouse/lake/raw/events-a";
+    let replacement = "/warehouse/lake/raw/events-b";
+    let read = |db: &GroupDb, f: &QualifiedExecutionFixture, uuid: u8| {
+        read_state(
+            db,
+            &fixture,
+            f,
+            &route,
+            ManagedIcebergCatalogQuery::TableById {
+                table_uuid: [uuid; 16],
+            },
+        )
+    };
+    let remove = ManagedIcebergCatalogAction::DropTable {
+        namespace: "raw".into(),
+        table: "events".into(),
+        table_uuid: [7; 16],
+        expected_head_revision: 1,
+        expected_metadata_location: format!("{root}/metadata/1.json"),
+    };
+    for (op, action, accept) in [
+        (
+            "identity-ns",
+            ManagedIcebergCatalogAction::CreateNamespace {
+                namespace: "raw".into(),
+                properties: vec![],
+            },
+            true,
+        ),
+        ("identity-live", create("events", 7, root), true),
+        ("duplicate-uuid", create("foreign", 7, replacement), false),
+        ("duplicate-root", create("foreign", 8, root), false),
+        ("identity-drop", remove, true),
+        ("identity-recreate", create("events", 8, replacement), true),
+    ] {
+        // Freeze both contenders against the same selected view, then let Raft
+        // order them. The loser must leave neither a UUID nor a reserved root.
+        let contender = (op == "identity-live").then(|| {
+            command(
+                &db,
+                &f,
+                &route,
+                activation,
+                intent(&f, create("events", 8, replacement)),
+                b"same-name-loser".to_vec(),
+                4,
+            )
+        });
+        let action = intent(&f, action);
+        let result = apply_intent(
+            &sm,
+            &mut f,
+            &db,
+            &route,
+            activation,
+            action,
+            op.as_bytes(),
+            4,
+        )
+        .await;
+        if let Some(contender) = contender {
+            let second = apply_cmd(&sm, &mut f, contender).await;
+            assert!(
+                matches!(
+                    second,
+                    TypedResponse::SourceAuthorityRejected {
+                        reason: SourceAuthorityRejection::Conflict,
+                        ..
+                    }
+                ),
+                "{second:?}"
+            );
+            assert_eq!(read(&db, &f, 7).unwrap().tables[0].location, root);
+            assert!(read(&db, &f, 8).is_none());
+        }
+        if accept {
+            assert!(
+                matches!(result, TypedResponse::SourceAuthority(_)),
+                "{op}: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    TypedResponse::SourceAuthorityRejected {
+                        reason: SourceAuthorityRejection::Conflict,
+                        ..
+                    }
+                ),
+                "{op}: {result:?}"
+            );
+            assert_eq!(read(&db, &f, 7).unwrap().tables[0].table, "events");
+        }
+    }
+    drop((sm, db));
+    let (db, sm) = fixture.reopen().await.unwrap();
+    assert!(read(&db, &f, 7).is_none());
+    let current = read(&db, &f, 8).unwrap();
+    assert_eq!(current.tables[0].location, replacement);
+    assert_eq!(current.tables[0].head_revision, 1);
+    let g = generation(&db);
+    for key in [
+        table_uuid_key(g, [7; 16]).unwrap(),
+        table_root_key(g, root).unwrap(),
+    ] {
+        let (_, cell) = SourceCell::decode(&value(&db, Family::State, &key)).unwrap();
+        let (SourceCell::IcebergUuid(identity) | SourceCell::IcebergRoot(identity)) = cell else {
+            panic!("missing retention")
+        };
+        assert!(
+            matches!(*identity,meta_protocol::managed::iceberg::IcebergIdentity::Retained{table_uuid,..} if table_uuid==[7;16])
+        );
+    }
+    // A same-name catalog with another incarnation must not resolve a stale UUID.
+    let key = catalog_current_key(g, "lake").unwrap();
+    let (_, CatalogCell::Current(mut descriptor)) =
+        CatalogCell::decode(&value(&db, Family::State, &key)).unwrap()
+    else {
+        unreachable!()
+    };
+    let original = descriptor.clone();
+    descriptor.incarnation = "another-inc".into();
+    let set = |descriptor| {
+        write_source_cells(
+            &db,
+            &fixture,
+            &[(
+                key.clone(),
+                CatalogCell::Current(descriptor).encode(1).unwrap(),
+                true,
+            )],
+        )
+    };
+    set(descriptor);
+    assert!(read(&db, &f, 8).is_none());
+    set(original);
+    assert_eq!(read(&db, &f, 8).unwrap(), current);
+    // SHOW_TABLES alone must not expose a native metadata path through either query.
+    install_grants(
+        &db,
+        &fixture,
+        vec![original_grant(1, "SHOW_TABLES", "CATALOG", "lake")],
+    );
+    assert!(read(&db, &f, 8).is_none());
+    let list = read_state(
+        &db,
+        &fixture,
+        &f,
+        &route,
+        ManagedIcebergCatalogQuery::ListTables {
+            namespace: "raw".into(),
+        },
+    )
+    .unwrap();
+    assert!(list.present && list.tables.is_empty());
+    // This exact name grant predates both UUIDs. A role update cannot
+    // convert it to a grant for the new native object.
+    install_grants(&db, &fixture, vec![exact.clone()]);
+    assert!(
+        read(&db, &f, 8).is_none(),
+        "an old exact-name grant exposed the rebuilt table by ID"
+    );
+    assert!(read_state(
+        &db,
+        &fixture,
+        &f,
+        &route,
+        ManagedIcebergCatalogQuery::Table {
+            namespace: "raw".into(),
+            table: "events".into()
+        }
+    )
+    .is_none());
+    let drop_new = intent(
+        &f,
+        ManagedIcebergCatalogAction::DropTable {
+            namespace: "raw".into(),
+            table: "events".into(),
+            table_uuid: [8; 16],
+            expected_head_revision: 1,
+            expected_metadata_location: format!("{replacement}/metadata/1.json"),
+        },
+    );
+    let denied = apply_intent(
+        &sm,
+        &mut f,
+        &db,
+        &route,
+        activation,
+        drop_new,
+        b"drop-old-name",
+        4,
+    )
+    .await;
+    assert!(
+        matches!(
+            denied,
+            TypedResponse::SourceAuthorityRejected {
+                reason: SourceAuthorityRejection::PermissionDenied,
+                ..
+            }
+        ),
+        "{denied:?}"
+    );
+    let mut explicit = exact.clone();
+    explicit.table = Some("*".into());
+    install_grants(&db, &fixture, vec![explicit]);
+    assert_eq!(read(&db, &f, 8).unwrap(), current);
+    install_grants(&db, &fixture, vec![wildcard, exact]);
+    assert_eq!(read(&db, &f, 8).unwrap(), current);
+    drop((sm, db));
+    let (db, sm) = fixture.reopen().await.unwrap();
+    assert_eq!(read(&db, &f, 8).unwrap(), current);
+
+    // Individually valid same-size index from a stale revision cannot reopen.
+    let key = table_root_key(g, replacement).unwrap();
+    let (version, cell) = SourceCell::decode(&value(&db, Family::State, &key)).unwrap();
+    let mut batch = AtomicBatch::new(fixture.batch);
+    batch
+        .put(Family::State, &key, &cell.encode(version - 1).unwrap())
+        .unwrap();
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    drop((sm, db));
+    let error = fixture
+        .reopen()
+        .await
+        .err()
+        .expect("reject outdated root index");
+    assert!(
+        error
+            .to_string()
+            .contains("managed Iceberg row and index revision mismatch"),
+        "{error}"
+    );
 }

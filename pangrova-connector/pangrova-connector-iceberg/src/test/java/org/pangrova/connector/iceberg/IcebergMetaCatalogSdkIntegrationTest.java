@@ -249,8 +249,10 @@ class IcebergMetaCatalogSdkIntegrationTest {
             assertThat(created.headRevision()).isEqualTo(1);
             assertThat(created.formatVersion()).isEqualTo(2);
             assertThat(created.tableUuid()).isNotBlank();
-            assertThat(created.location()).isEqualTo(warehouse.toUri().toString().replaceAll("/$", "")
-                    + "/" + NAMESPACE + "/" + TABLE.name());
+            String prefix = warehouse.toUri().toString().replaceAll("/$", "")
+                    + "/" + NAMESPACE + "/" + TABLE.name() + "-";
+            assertThat(created.location()).startsWith(prefix);
+            assertThat(UUID.fromString(created.location().substring(prefix.length())).version()).isEqualTo(4);
             assertThat(created.previousMetadataLocation()).isNull();
             assertThat(Path.of(java.net.URI.create(created.metadataLocation()))).exists();
             assertThat(authority.storedFieldCount()).isEqualTo(8);
@@ -593,14 +595,16 @@ class IcebergMetaCatalogSdkIntegrationTest {
                     nextMetadataLocation, "applied");
         }
 
-        @Override public synchronized ManagedTableCatalogAuthority.Receipt renameTable(Actor actor, String namespace, String table,
-                                                          long expectedHeadRevision, String expectedMetadataLocation,
+        @Override public synchronized ManagedTableCatalogAuthority.Receipt renameTable(Actor actor,
+                String namespace, String table, String tableUuid,
+                  long expectedHeadRevision, String expectedMetadataLocation,
                                                           String newNamespace, String newTable) {
             check(actor);
             String oldKey = key(namespace, table);
             String newKey = key(newNamespace, newTable);
             var record = tbl.get(oldKey);
-            if (record == null || !ns.containsKey(newNamespace) || tbl.containsKey(newKey)
+            if (record == null || !record.tableUuid().equals(tableUuid)
+                    || !ns.containsKey(newNamespace) || tbl.containsKey(newKey)
                     || headRevisions.get(oldKey) != expectedHeadRevision
                     || !record.metadataLocation().equals(expectedMetadataLocation)) {
                 return ManagedTableCatalogAuthority.Receipt.conflict("rename");
@@ -616,12 +620,14 @@ class IcebergMetaCatalogSdkIntegrationTest {
                     next, record.metadataLocation(), "applied");
         }
 
-        @Override public synchronized ManagedTableCatalogAuthority.Receipt dropTable(Actor actor, String namespace, String table,
-                                                        long expectedHeadRevision, String expectedMetadataLocation) {
+        @Override public synchronized ManagedTableCatalogAuthority.Receipt dropTable(Actor actor,
+                String namespace, String table, String tableUuid,
+                long expectedHeadRevision, String expectedMetadataLocation) {
             check(actor);
             String key = key(namespace, table);
             var record = tbl.get(key);
-            if (record == null || headRevisions.get(key) != expectedHeadRevision
+            if (record == null || !record.tableUuid().equals(tableUuid)
+                    || headRevisions.get(key) != expectedHeadRevision
                     || !record.metadataLocation().equals(expectedMetadataLocation)) {
                 return ManagedTableCatalogAuthority.Receipt.conflict("drop table");
             }

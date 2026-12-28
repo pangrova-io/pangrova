@@ -108,7 +108,7 @@ final class MetaIcebergCatalog extends BaseMetastoreCatalog implements SupportsN
             throw new IllegalArgumentException("Managed Iceberg catalog supports one-level namespaces");
         }
         String base = stripTrailingSlash(warehouseLocation);
-        return base + "/" + namespace.level(0) + "/" + table.name();
+        return base + "/" + namespace.level(0) + "/" + table.name() + "-" + java.util.UUID.randomUUID();
     }
 
     @Override
@@ -148,8 +148,8 @@ final class MetaIcebergCatalog extends BaseMetastoreCatalog implements SupportsN
             throw new NoSuchTableException("Table does not exist: %s", from);
         }
         var current = observation.tables().get(0);
-        Receipt receipt = authority.renameTable(actor, fromNamespace, from.name(), current.headRevision(),
-                current.metadataLocation(), toNamespace, to.name());
+        Receipt receipt = authority.renameTable(actor, fromNamespace, from.name(), current.tableUuid(),
+                current.headRevision(), current.metadataLocation(), toNamespace, to.name());
         requireApplied(receipt, "rename " + from + " to " + to);
     }
 
@@ -163,7 +163,7 @@ final class MetaIcebergCatalog extends BaseMetastoreCatalog implements SupportsN
         }
         var current = observation.tables().get(0);
         Receipt receipt = authority.dropTable(actor, namespace, identifier.name(),
-                current.headRevision(), current.metadataLocation());
+                current.tableUuid(), current.headRevision(), current.metadataLocation());
         requireApplied(receipt, "drop table " + identifier);
         if (purge) {
             TableMetadata metadata = TableMetadataParser.read(fileIO, current.metadataLocation());

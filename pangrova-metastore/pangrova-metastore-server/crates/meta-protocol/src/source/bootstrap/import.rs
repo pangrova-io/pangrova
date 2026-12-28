@@ -102,6 +102,8 @@ impl SourceBootstrapCell {
                 | SourceCell::ManagedFormatJournal(_)
                 | SourceCell::NativeNameCustody(_)
                 | SourceCell::ManagedIcebergNamespace(_)
+                | SourceCell::IcebergRoot(_)
+                | SourceCell::IcebergUuid(_)
                 | SourceCell::ManagedIcebergTable(_),
             ) => return Err(CodecError::Inconsistent),
             Self::Source(SourceCell::TaskPlan(v)) if v.source.lance().is_err() => {

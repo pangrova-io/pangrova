@@ -124,10 +124,10 @@ public interface ManagedTableCatalogAuthority {
                         long expectedHeadRevision, String expectedMetadataLocation,
                         int formatVersion, String nextMetadataLocation);
 
-    Receipt renameTable(Actor actor, String namespace, String table, long expectedHeadRevision,
+    Receipt renameTable(Actor actor, String namespace, String table, String tableUuid, long expectedHeadRevision,
                         String expectedMetadataLocation, String newNamespace, String newTable);
 
-    Receipt dropTable(Actor actor, String namespace, String table, long expectedHeadRevision,
+    Receipt dropTable(Actor actor, String namespace, String table, String tableUuid, long expectedHeadRevision,
                       String expectedMetadataLocation);
 
     private static void requireText(String value, String name) {
