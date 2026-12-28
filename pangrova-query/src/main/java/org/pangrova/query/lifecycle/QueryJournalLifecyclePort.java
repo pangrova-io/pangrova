@@ -27,7 +27,7 @@ public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
 
     void queued(String queryId, String sql, QuerySession session, QueryStateMachine state, ExecutionAnchor anchor);
 
-    /** Immutable expected maintenance lease owner for scheduled JDBC quality admission. */
+    /** Immutable expected maintenance lease owner for scheduled quality admission. */
     record ScheduledQualityTerm(String holder, long epoch) {
         public ScheduledQualityTerm {
             if (holder == null || holder.isBlank() || epoch <= 0) {
@@ -37,8 +37,20 @@ public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
         }
     }
 
-    default void queuedScheduledQuality(String queryId, String sql, QuerySession session,
-            QueryStateMachine state, ExecutionAnchor anchor, ScheduledQualityTerm term) {
+    /** The scheduler owns this evidence. The term alone is never proof of the submitted query. */
+    interface ScheduledQualityRead {
+        ScheduledQualityTerm term();
+    }
+
+    /** Validate against the server-rendered read before writing any scheduled admission. */
+    @FunctionalInterface
+    interface ScheduledQualityVerifier {
+        String requireOriginal(ScheduledQualityRead read, String queryId, String originalSql, QuerySession session);
+    }
+
+    /** Compare the original SQL only in memory. Persist the reporting form from state. */
+    default void queuedScheduledQuality(String queryId, String originalSql, QuerySession session,
+            QueryStateMachine state, ExecutionAnchor anchor, ScheduledQualityRead read) {
         throw new UnsupportedOperationException("No durable scheduled quality admission");
     }
 

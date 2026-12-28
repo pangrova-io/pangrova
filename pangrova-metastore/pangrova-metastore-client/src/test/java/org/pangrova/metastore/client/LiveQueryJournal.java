@@ -29,6 +29,7 @@ import org.pangrova.metastore.client.SourceIssuerIntentCodec.OpenSession;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Owner;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Property;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.PropertyName;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec.ScheduledQuality;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.ExecutionAcquireFresh;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
@@ -126,6 +127,73 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
         var journal = new LiveQueryJournal(source, execution, objects, sql, ordinary, assignment, retained, revoked);
         journal.verifyRecords(owners, issuer, provider);
         return journal;
+    }
+
+    /** Hold the exact same registration across renewal and re-election. Only the epoch changes. */
+    static void verifyQuality(Path work, RootQueryJournalProviderPolicy policy, MetaRoute source, MetaRoute execution,
+            MetaClient coordinator, CoordinatorMembershipSession membership, MetaClient issuer, MetaClient provider)
+            throws IOException {
+        var objects = new LocalJournalObjects(work, policy);
+        var fence = membership.expectedPrivatePeerFence();
+        var owners = coordinator.executionOwner(execution, fence, 8);
+        var transfer = new LiveJournalTransfer(execution, coordinator, provider, objects);
+        var sessions = issuer.sourceIssuerAuthority(source);
+        var reader = issuer.queryJournalAuthority(execution);
+        var publisher = new Publisher(source, sessions, reader, membership, owners, transfer, Optional.empty(), work);
+        var initial = owners.begin(LiveMaintenanceTerm.acquisition("quality"), MetaCallDeadline.absoluteAfter(LIMIT))
+                .submit().getReceipt().getMaintenance();
+        assertEquals(fence, initial.getHolder());
+        var origin = new ScheduledQuality(initial.getEpoch(), fence.getGeneration(), fence.getToken());
+        var valid = publisher.begin("quality-current");
+        var identity = sessions.requireIssuerActor(SUBJECT, valid.actor(), valid.workflow());
+        var read = new FreezeQuery(identity, "quality-current", origin, RAW, List.of());
+        var ordinary = new FreezeQuery(identity, read.query(), new SourceIssuerIntentCodec.Ordinary(), RAW, List.of());
+        var renewed = owners.begin(LiveMaintenanceTerm.renew("quality-renew", initial), valid.deadline())
+                .submit().getReceipt().getMaintenance();
+        assertEquals(initial.getEpoch(), renewed.getEpoch());
+        assertEquals(fence, renewed.getHolder());
+        var completed = publisher.publish(valid, new Request(read, hash("quality-current-key"), valid.deadline(),
+                ordinary, ExitOrder.AFTER_TERMINAL), 0, Delivery.DIRECT);
+        System.out.println("PASS scheduled quality QUEUED under renewed maintenance epoch " + renewed.getEpoch()
+                + ", verified terminal and retirement for " + completed.accepted().owner().anchor().executionId());
+
+        var stale = publisher.begin("quality-stale");
+        var actor = sessions.requireIssuerActor(SUBJECT, stale.actor(), stale.workflow());
+        var second = new FreezeQuery(actor, "quality-stale", origin, RAW, List.of());
+        var request = new Request(second, hash("quality-stale-key"), stale.deadline(),
+                new FreezeQuery(actor, second.query(), new SourceIssuerIntentCodec.Ordinary(), RAW, List.of()),
+                ExitOrder.AFTER_TERMINAL);
+        var frozen = sessions.freeze(second, stale.deadline(), stale.workflow());
+        var authorization = assertInstanceOf(VerifiedAdmission.class, frozen, frozen::toString);
+        authorization.requireLive(stale.workflow());
+        var admission = authorization.admission();
+        var fields = request.event(stale.owner(), admission.admissionSha256(), admission.admittedAt());
+        var prepared = transfer.prepare(fields, 0, stale.deadline(), stale.workflow(), Delivery.DIRECT);
+        objects.requireObjectCount(3);
+        assertTrue(owners.begin(LiveMaintenanceTerm.release("quality-release", renewed), stale.deadline())
+                .submit().getReceipt().getMaintenance().getReleased());
+        var replacement = owners.begin(LiveMaintenanceTerm.acquisition("quality-replace"), stale.deadline())
+                .submit().getReceipt().getMaintenance();
+        assertTrue(replacement.getEpoch() > renewed.getEpoch());
+        assertEquals(fence, replacement.getHolder());
+        stale.workflow().requireLive();
+        var denied = transfer.coordinator().mutate(prepared.commit(), stale.workflow());
+        assertEquals(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED,
+                assertInstanceOf(Unavailable.class, denied, denied::toString).reason());
+        var pending = reader.readAcceptance(sessions, SUBJECT, request.key(), fields.requestFingerprint(),
+                stale.actor(), transfer.provider(), transfer.provider().currentProviderActor(stale.deadline(),
+                        stale.workflow()), stale.deadline(), stale.workflow());
+        assertEquals(QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_PENDING_HELD,
+                assertInstanceOf(RetainedCondition.class, pending, pending::toString).condition());
+        transfer.requireHeldInitial(prepared, stale.deadline(), stale.workflow());
+        objects.requireOriginal(fields, prepared.reference());
+        objects.requireObjectCount(3);
+        var blocked = owners.begin(tenantRequest("quality-contender"), stale.deadline()).submit();
+        assertEquals(ExecutionOwnerRejected.Reason.TENANT_CAPACITY, blocked.getRejected().getReason());
+        assertTrue(owners.begin(LiveMaintenanceTerm.release("quality-finish", replacement), stale.deadline())
+                .submit().getReceipt().getMaintenance().getReleased());
+        System.out.println("PASS scheduled quality stale QUEUED rejected after verification at "
+                + renewed.getEpoch() + " -> " + replacement.getEpoch() + ", original retained and slot still charged");
     }
 
     private record Request(FreezeQuery query, String key, Instant expiresAt, FreezeQuery otherOrigin,

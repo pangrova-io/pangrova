@@ -33,16 +33,48 @@ pub(super) async fn read_admission(
             .commitment()
             .map_err(|_| ReadFailure::Unavailable)?
             .to_vec();
-        let (origin, session_id, session_revision) = match a.origin {
+        let (
+            origin,
+            session_id,
+            session_revision,
+            maintenance_epoch,
+            holder_generation,
+            holder_token,
+        ) = match a.origin {
             QueryOrigin::Session { id, revision } => (
                 wire::SourceQueryOrigin::Session,
                 id.to_vec(),
                 Some(revision),
+                None,
+                None,
+                None,
             ),
-            QueryOrigin::Ordinary => (wire::SourceQueryOrigin::Ordinary, Vec::new(), None),
+            QueryOrigin::Ordinary => (
+                wire::SourceQueryOrigin::Ordinary,
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+            ),
+            QueryOrigin::ScheduledQuality {
+                epoch,
+                holder_generation,
+                holder_token,
+            } => (
+                wire::SourceQueryOrigin::ScheduledQuality,
+                Vec::new(),
+                None,
+                Some(epoch),
+                Some(holder_generation),
+                Some(holder_token),
+            ),
         };
         let result = R::Observation(wire::SourceQueryAdmissionObservation {
             origin: origin as i32,
+            maintenance_epoch,
+            holder_generation,
+            holder_token,
             route: Some(wire_route(v.route)),
             applied: Some(crate::codec::wire_log(v.applied)),
             observed_at: Some(wire_time(v.observed)),

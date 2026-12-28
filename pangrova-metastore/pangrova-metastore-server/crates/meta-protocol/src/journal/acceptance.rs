@@ -435,7 +435,7 @@ impl QueryJournalDraft {
         if self.subject != admission.owner
             || self.sql_admission_sha256 != admission.commitment()?
             || self.request_fingerprint != admission.scoped_request_fingerprint
-            || (admission.origin == QueryOrigin::Ordinary
+            || (!matches!(admission.origin, QueryOrigin::Session { .. })
                 && self.assignment_statement_sha256.is_some())
             || self.timestamp_ms < event_millis(admission.admitted_at)?
             || event >= admission.expires_at
@@ -2119,6 +2119,75 @@ mod tests {
         value.sql_admission_sha256 = admission.commitment().unwrap();
         value.assignment_statement_sha256 = None;
         (value, admission)
+    }
+
+    #[test]
+    fn scheduled_quality_binds_term_subject_and_sql_but_not_session_writes() {
+        let (mut value, mut admission) = ordinary();
+        let ordinary = admission.clone();
+        let scheduled = |epoch, holder_generation, holder_token| QueryOrigin::ScheduledQuality {
+            epoch,
+            holder_generation,
+            holder_token,
+        };
+        admission.origin = scheduled(13, 7, 9);
+        admission.scoped_request_fingerprint = admission
+            .origin
+            .scoped_fingerprint(&admission.owner, admission.raw_request_fingerprint);
+        assert_eq!(
+            meta_common::hex::encode_lower(&admission.scoped_request_fingerprint),
+            "76791bbcfb2509d98f969be198efd67aadf595b8273d1590821e9e55f6fe3638"
+        );
+        assert_eq!(
+            OriginalQueryAdmission::decode(&admission.encode(1).unwrap())
+                .unwrap()
+                .1,
+            admission
+        );
+        value.request_fingerprint = admission.scoped_request_fingerprint;
+        value.sql_admission_sha256 = admission.commitment().unwrap();
+        let records = restored_initial_records(&value);
+        for record in &records {
+            record.require_original_admission(&admission).unwrap();
+            assert!(record.require_original_admission(&ordinary).is_err());
+        }
+        for origin in [
+            scheduled(14, 7, 9),
+            scheduled(13, 8, 9),
+            scheduled(13, 7, 10),
+        ] {
+            let mut other = admission.clone();
+            other.origin = origin;
+            other.scoped_request_fingerprint =
+                origin.scoped_fingerprint(&other.owner, other.raw_request_fingerprint);
+            assert_ne!(
+                other.scoped_request_fingerprint,
+                admission.scoped_request_fingerprint
+            );
+            for record in &records {
+                assert!(record.require_original_admission(&other).is_err());
+            }
+        }
+        for origin in [
+            scheduled(0, 7, 9),
+            scheduled(-1, 7, 9),
+            scheduled(13, 0, 9),
+            scheduled(13, u64::MAX, 9),
+            scheduled(13, 7, 0),
+        ] {
+            let mut invalid = admission.clone();
+            invalid.origin = origin;
+            invalid.scoped_request_fingerprint =
+                origin.scoped_fingerprint(&invalid.owner, invalid.raw_request_fingerprint);
+            assert!(invalid.commitment().is_err());
+        }
+        assert!(admission.evidence().is_err());
+        value.assignment_statement_sha256 = fixture().0.assignment_statement_sha256;
+        for record in restored_initial_records(&value) {
+            assert!(record.require_original_admission(&admission).is_err());
+        }
+        admission.effective_properties_sha256 = [3; 32];
+        assert!(admission.commitment().is_err());
     }
 
     #[test]

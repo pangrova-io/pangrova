@@ -107,7 +107,7 @@ public final class SourceIssuerIntentCodec {
     }
 
     /** The origin describes one authenticated request. It does not grant authority to issue it. */
-    public sealed interface QueryOrigin permits Session, Ordinary {}
+    public sealed interface QueryOrigin permits Session, Ordinary, ScheduledQuality {}
 
     public record Session(UUID session, long revision) implements QueryOrigin {
         public Session {
@@ -118,6 +118,13 @@ public final class SourceIssuerIntentCodec {
 
     /** An authenticated foreground query without a selected SQL session. */
     public record Ordinary() implements QueryOrigin {}
+
+    /** An internal quality read under one exact maintenance holder registration and epoch. */
+    public record ScheduledQuality(long epoch, long holderGeneration, long holderToken) implements QueryOrigin {
+        public ScheduledQuality {
+            if (epoch <= 0 || holderGeneration <= 0 || holderToken <= 0) throw invalid();
+        }
+    }
 
     public record FreezeQuery(Issuer issuer, String query, QueryOrigin origin,
             String rawRequestSha256, List<Property> effectiveProperties) {
@@ -130,7 +137,7 @@ public final class SourceIssuerIntentCodec {
     }
 
     private static void requireProperties(QueryOrigin origin, List<Property> properties) {
-        if (Objects.requireNonNull(origin) instanceof Ordinary && !properties.isEmpty()) throw invalid();
+        if (!(Objects.requireNonNull(origin) instanceof Session) && !properties.isEmpty()) throw invalid();
     }
 
     private static void writeOrigin(DataOutputStream out, QueryOrigin origin) throws IOException {
@@ -140,6 +147,11 @@ public final class SourceIssuerIntentCodec {
             out.writeLong(selected.revision());
         } else if (origin instanceof Ordinary) {
             out.writeByte(2);
+        } else if (origin instanceof ScheduledQuality read) {
+            out.writeByte(3);
+            out.writeLong(read.epoch());
+            out.writeLong(read.holderGeneration());
+            out.writeLong(read.holderToken());
         } else {
             throw invalid();
         }
@@ -309,6 +321,9 @@ public final class SourceIssuerIntentCodec {
         if (origin instanceof Session selected) {
             prefix = "pangrova-sql-session-v1\0" + owner.tenant() + "\0"
                     + selected.session() + "\0" + selected.revision() + "\0";
+        } else if (origin instanceof ScheduledQuality read) {
+            prefix = "pangrova-scheduled-quality-v1\0" + owner.tenant() + "\0" + owner.principal() + "\0"
+                    + read.epoch() + "\0" + read.holderGeneration() + "\0" + read.holderToken() + "\0";
         } else if (origin instanceof Ordinary) {
             prefix = "pangrova-ordinary-query-v1\0" + owner.tenant() + "\0";
         } else {

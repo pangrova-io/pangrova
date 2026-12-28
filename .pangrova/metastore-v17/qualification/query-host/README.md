@@ -119,3 +119,21 @@ appears. The Coordinator's normal shutdown must refuse to retire and
 must retain the original admission lock. The standalone qualification JVM
 then exits after closing the external fixtures. Process termination does
 not prove recovery, takeover or release of the unresolved slot.
+
+Run with `--maintenance` to check maintenance leadership without starting
+a query or a Native Worker. Two Coordinators register over mTLS, install a
+catalog baseline and become Ready. A standalone test interceptor withholds
+the real Rust mutation reply and then the first status reply for each of
+acquire, renew and release. The actual election must recover the exact
+receipt without resubmitting. The fixture also checks that an expired
+original cannot displace a successor and that unrelated lease keys fail
+before any mutation.
+
+The same run checks the first journal event for a scheduled quality read
+using the actual issuer, journal provider and execution group. One read
+passes QUEUED under a renewed term, reaches a verified terminal event and
+retires. For the second read the provider has already acknowledged and
+verified the immutable object when the same process releases and reacquires
+the lease. Its new epoch cannot commit the old draft. The original remains
+pending, the bytes remain intact and the occupied tenant slot blocks a
+contender. These checks use test-local versioned objects and do not run SQL.

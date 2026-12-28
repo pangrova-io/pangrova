@@ -18,6 +18,8 @@ import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.error.QueryFailure;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.api.submission.QuerySubmissionResult;
+import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityRead;
+import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm;
 import org.pangrova.security.api.enums.TenantRole;
 import org.pangrova.security.api.enums.TenantStatus;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -188,8 +190,70 @@ class CoordinatorQualityQueryRunnerTest {
     }
 
     @Test
+    void scheduledPlanRejectsSubstitutionOfTheRenderedReadOrOriginalIdentity() {
+        var term = new ScheduledQualityTerm("leader-boot", 2L);
+        var request = request("amount > 0", QualityQueryType.SAMPLES);
+        cursor = new FakeCursor(List.of(column("id")), List.of(List.of(1L)));
+        runner.forScheduledTerm(term).execute(request, new QualityExecutionIdentity("quality-user", TENANT));
+        var original = gateway.read;
+        var session = gateway.session;
+        String sql = gateway.sql;
+        String id = gateway.queryId;
+        String raw = CoordinatorQualityQueryRunner.requireScheduledRead(original, id, sql,
+                session.withTraceContext(new OtelExecutionTraceContextFactory().capture()));
+        assertThat(raw).matches("[0-9a-f]{64}");
+        assertThat(raw).isEqualTo(ScheduledQualityFingerprint.of(term, request, sql, session));
+        assertThatThrownBy(() -> CoordinatorQualityQueryRunner.requireScheduledRead(() -> term, id, sql, session))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> CoordinatorQualityQueryRunner.requireScheduledRead(original, id, "SELECT 1", session))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> CoordinatorQualityQueryRunner.requireScheduledRead(original, "other", sql, session))
+                .isInstanceOf(IllegalArgumentException.class);
+        for (var changed : List.of(session.withQueryId("other"), session.withTenantId("other"),
+                session.withUserIdentity(new UserIdentity("other", java.util.Set.of(), Map.of(), Instant.EPOCH)),
+                session.withSourceSnapshots(Map.of("catalog.schema.orders", 72L)),
+                session.withSourceSnapshots(Map.of()))) {
+            assertThatThrownBy(() -> CoordinatorQualityQueryRunner.requireScheduledRead(original, id, sql, changed))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        var replacement = new QualityReadRequest(request.catalog(), request.schema(), request.table(),
+                new UUID(0, 2), request.expression(), request.type(), request.sources());
+        var changedSource = new QualityReadRequest(request.catalog(), request.schema(), request.table(),
+                TABLE_ID, request.expression(), request.type(),
+                Map.of("catalog.schema.orders", new SourceSnapshot("paimon", "71")));
+        assertThat(ScheduledQualityFingerprint.of(term, replacement, sql, session)).isNotEqualTo(raw);
+        assertThat(ScheduledQualityFingerprint.of(term, changedSource, sql, session)).isNotEqualTo(raw);
+        assertThat(ScheduledQualityFingerprint.of(new ScheduledQualityTerm("leader-boot", 3), request, sql, session))
+                .isNotEqualTo(raw);
+    }
+
+    @Test
+    void journalRequiresTheInstalledSchedulerAndTheOriginalAnchorBeforeAnyWrite() {
+        var term = new ScheduledQualityTerm("leader-boot", 2L);
+        runner.forScheduledTerm(term).execute(request("amount > 0", QualityQueryType.COUNTS),
+                new QualityExecutionIdentity("quality-user", TENANT));
+        var journal = new org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal();
+        var local = org.pangrova.coordinator.query.QueryManagerCollaborators.journal(journal, null);
+        var scheduled = org.pangrova.coordinator.query.QueryManagerCollaborators.scheduledQualityJournal(
+                journal, null, CoordinatorQualityQueryRunner::requireScheduledRead);
+        String id = gateway.queryId;
+        var state = new org.pangrova.query.lifecycle.QueryStateMachine();
+        var anchor = new org.pangrova.execution.api.ownership.ExecutionAnchor(
+                id, "owner", "boot", 1, Instant.EPOCH, Instant.ofEpochSecond(30));
+        assertThatThrownBy(() -> local.queuedScheduledQuality(id, gateway.sql, gateway.session,
+                state, anchor, gateway.read)).isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> scheduled.queuedScheduledQuality(id, gateway.sql, gateway.session,
+                state, anchor, () -> term)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> scheduled.queuedScheduledQuality("other", gateway.sql, gateway.session,
+                state, anchor, gateway.read)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("anchor");
+        assertThat(journal.latestQueryEvent(id)).isEmpty();
+        assertThat(state.hasJournalOwnership()).isFalse();
+    }
+
+    @Test
     void scheduledOccurrenceCarriesTheSameTermForCountAndSampleWhileOrdinaryStaysUnfenced() {
-        var term = new org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm("leader-boot", 2L);
+        var term = new ScheduledQualityTerm("leader-boot", 2L);
         var identity = new QualityExecutionIdentity("quality-user", TENANT);
         var scheduled = runner.forScheduledTerm(term);
         scheduled.execute(request("amount > 0", QualityQueryType.COUNTS), identity);
@@ -398,8 +462,8 @@ class CoordinatorQualityQueryRunnerTest {
         int retireAfterChecks;
         int retirementChecks;
         int ordinary;
-        final List<org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm> terms =
-                new ArrayList<>();
+        ScheduledQualityRead read;
+        final List<ScheduledQualityTerm> terms = new ArrayList<>();
 
         @Override
         public QuerySubmissionResult submit(String queryId, String sql, QuerySession session) {
@@ -409,8 +473,9 @@ class CoordinatorQualityQueryRunnerTest {
 
         @Override
         public QuerySubmissionResult submitScheduled(String queryId, String sql, QuerySession session,
-                org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm term) {
-            terms.add(term);
+                ScheduledQualityRead read) {
+            terms.add(read.term());
+            this.read = read;
             return capture(queryId, sql, session);
         }
 

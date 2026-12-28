@@ -173,6 +173,21 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
 
     private static <T> void qualify(Path temporary, Optional<LiveQueryHostScenario<T>> host, Scenario workload)
             throws Exception {
+        qualify(temporary, host, workload, Optional.empty());
+    }
+
+    @FunctionalInterface
+    interface MaintenanceElection {
+        void verify(ExecutionOwnerClient first, CoordinatorMembershipSession a,
+                ExecutionOwnerClient second, CoordinatorMembershipSession b);
+    }
+
+    static void qualifyElection(Path directory, MaintenanceElection election) throws Exception {
+        qualify(directory, Optional.empty(), Scenario.REGISTRY, Optional.of(election));
+    }
+
+    private static <T> void qualify(Path temporary, Optional<LiveQueryHostScenario<T>> host, Scenario workload,
+            Optional<MaintenanceElection> election) throws Exception {
         Path binary = locateMetaServerBinary();
         if (binary == null || !Files.isExecutable(binary)) {
             if (host.isPresent() || "1".equals(System.getenv("PANGROVA_REQUIRE_META_INTEROP"))) {
@@ -728,6 +743,16 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 return;
             }
             var coordSessionB = readyCoordinator(coordBClient, coordRoute, workload, "coordinator-b", "inc-two");
+            if (election.isPresent()) {
+                election.get().verify(
+                        coordAClient.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8), coordSessionA,
+                        coordBClient.executionOwner(execution, coordSessionB.expectedPrivatePeerFence(), 8), coordSessionB);
+                LiveQueryJournal.verifyQuality(work, executionSpec.getExecutionOwner().getJournalProvider(),
+                        sourceRoute, execution, coordAClient, coordSessionA, issuerClient, journalClient);
+                for (var active : clients) active.close();
+                server.stopGracefully();
+                return;
+            }
             LiveCoordinatorAuthority.verifyReady(alphaClient, coordRoute, coordSessionA);
             LiveCoordinatorAuthority.verifyForeignInstallation(coordBClient, coordRoute,
                     coordSessionB.expectedPrivatePeerFence(), coordSessionA);

@@ -14,6 +14,7 @@ import org.pangrova.metastore.client.SourceIssuerIntentCodec.Issuer;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Ordinary;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Property;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.PropertyName;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec.ScheduledQuality;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Session;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.SessionAction;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
@@ -551,6 +552,14 @@ public final class SourceIssuerAuthorityClient {
     }
 
     private static boolean matchesOrigin(FreezeQuery query, SourceQueryAdmissionObservation value) {
+        if (query.origin() instanceof ScheduledQuality read) {
+            return value.getOrigin() == SourceQueryOrigin.SOURCE_QUERY_ORIGIN_SCHEDULED_QUALITY
+                    && value.getSessionId().isEmpty() && !value.hasSessionRevision()
+                    && value.hasMaintenanceEpoch() && value.getMaintenanceEpoch() == read.epoch()
+                    && value.hasHolderGeneration() && value.getHolderGeneration() == read.holderGeneration()
+                    && value.hasHolderToken() && value.getHolderToken() == read.holderToken();
+        }
+        if (value.hasMaintenanceEpoch() || value.hasHolderGeneration() || value.hasHolderToken()) return false;
         if (query.origin() instanceof Session session) {
             return value.getOrigin() == SourceQueryOrigin.SOURCE_QUERY_ORIGIN_SESSION
                     && SourceIssuerIntentCodec.sessionId(session.session()).equals(value.getSessionId())
@@ -565,8 +574,8 @@ public final class SourceIssuerAuthorityClient {
             AnchorInstant expiresAt, ByteString sha256, MetaCallDeadline workflow) {
         try {
             var expiry = MetaWireCodec.decodeInstant(expiresAt);
-            if (query.origin() instanceof Ordinary && !expiry.equals(originalDeadline)) {
-                throw invalid("Ordinary admission changed the original freeze deadline");
+            if (!(query.origin() instanceof Session) && !expiry.equals(originalDeadline)) {
+                throw invalid("Sessionless admission changed the original freeze deadline");
             }
             return new VerifiedAdmission(new FrozenAdmission(query, MetaWireCodec.decodeInstant(admittedAt),
                     expiry, SourceAuthorityChecks.digest(sha256)), workflow);

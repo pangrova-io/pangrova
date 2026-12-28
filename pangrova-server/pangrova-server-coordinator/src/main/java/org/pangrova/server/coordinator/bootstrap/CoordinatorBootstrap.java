@@ -525,7 +525,9 @@ public final class CoordinatorBootstrap {
             moduleBootstrap.setBranchTtlCleanupTask(branchTtlCleanupTask);
             // In qualified combined deployments, the automatic scheduler must not run a
             // coordinator-local compaction before the shared Worker owner is installed.
-            if (compactionDeployment == null) startMaintenanceLeadership();
+            if (compactionDeployment == null && (metaDeployment == null || !config.role().isQuery())) {
+                startMaintenanceLeadership();
+            }
         }
         if (config.role().isQuery()) {
             startQueryAndHttp(meta);
@@ -609,7 +611,9 @@ public final class CoordinatorBootstrap {
         if (installedCompaction != null) {
             query.startQualifiedCompaction(installedCompaction, paimonCatalogFactory, icebergCompactionCatalogs,
                     nativeDatasetControl);
-            if (config.role().isMaintenance()) startMaintenanceLeadership();
+        }
+        if (config.role().isMaintenance() && (installedCompaction != null || metaRuntime != null)) {
+            startMaintenanceLeadership();
         }
         startCdcWorkerRuntime();
         http.start();
@@ -1061,13 +1065,19 @@ public final class CoordinatorBootstrap {
 
     private void startModules() {
         moduleBootstrap = new ModuleIntegrationBootstrap();
+        org.pangrova.persistence.coordination.api.lease.DistributedLease maintenanceLease = null;
         if (config.role().isMaintenance()) {
-            org.pangrova.persistence.coordination.api.lease.DistributedLease lease = ensureDistributedLease();
-            String processOwner = config.coordinatorId() + "/"
-                    + java.util.UUID.randomUUID();
-            maintenanceLeaderElection =
-                    new org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection(
-                            lease, processOwner);
+            if (metaDeployment != null) {
+                maintenanceLease = new MetaMaintenanceLease(this::metaAuthority);
+                maintenanceLeaderElection = org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection
+                        .afterRegistration(maintenanceLease,
+                                () -> MetaMaintenanceLease.holder(metaRuntime.currentProcessFence()));
+            } else {
+                maintenanceLease = ensureDistributedLease();
+                String processOwner = config.coordinatorId() + "/" + java.util.UUID.randomUUID();
+                maintenanceLeaderElection = new org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection(
+                        maintenanceLease, processOwner);
+            }
         }
         if (distributedLease != null) {
             moduleBootstrap.setDistributedLease(distributedLease);
@@ -1081,7 +1091,7 @@ public final class CoordinatorBootstrap {
             var metadata = java.util.Objects.requireNonNull(metadataBootstrap, "metadataBootstrap");
             var election = maintenanceLeaderElection;
             moduleBootstrap.startGovernance(config, metadataDataSource, metadata.columnTagEvents(),
-                    scheduledQualityTerm(config.role(), distributedLease, election));
+                    scheduledQualityTerm(config.role(), maintenanceLease, election));
             metadata.replayColumnTags();
         }
         moduleBootstrap.startResilience(config);
@@ -1181,13 +1191,8 @@ public final class CoordinatorBootstrap {
         }
         org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore executionAnchors;
         if (metaMode) {
-            metaExecutionAnchors = new MetaExecutionAnchorStore(workflow -> {
-                CoordinatorMetaRuntime runtime = metaRuntime;
-                if (runtime == null) {
-                    throw new IllegalStateException("Coordinator Meta runtime is not initialized");
-                }
-                return runtime.executionAnchorAuthority(CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS, workflow);
-            }, CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS, processStore.identity());
+            metaExecutionAnchors = new MetaExecutionAnchorStore(this::metaAuthority,
+                    CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS, processStore.identity());
             executionAnchors = metaExecutionAnchors;
         } else {
             executionAnchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(
@@ -1343,11 +1348,19 @@ public final class CoordinatorBootstrap {
         }
     }
 
+    private MetaExecutionAnchorStore.Authority metaAuthority(
+            org.pangrova.metastore.client.MetaCallDeadline workflow) {
+        var runtime = metaRuntime;
+        if (runtime == null) throw new IllegalStateException("Coordinator Meta runtime is not initialized");
+        return runtime.executionAnchorAuthority(CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS, workflow);
+    }
+
     static java.util.function.Supplier<java.util.Optional<ScheduledQualityTerm>> scheduledQualityTerm(
             CoordinatorDeploymentRole role, org.pangrova.persistence.coordination.api.lease.DistributedLease lease,
             org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection election) {
         if (role != CoordinatorDeploymentRole.COMBINED || election == null
-                || !(lease instanceof org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease)) {
+                || !(lease instanceof MetaMaintenanceLease
+                || lease instanceof org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease)) {
             return null;
         }
         return () -> {

@@ -18,6 +18,41 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class MaintenanceLeadershipBootstrapTest {
 
     @Test
+    void electionPinsExactlyOneRegisteredProcessAfterAdmission() {
+        var observations = new AtomicInteger();
+        var lease = new InMemoryDistributedLease();
+        var election = MaintenanceLeaderElection.afterRegistration(lease, () -> {
+            int n = observations.incrementAndGet();
+            if (n == 1) throw new IllegalStateException("not yet registered");
+            return "registered-" + n;
+        });
+        assertThat(observations).hasValue(0);
+        assertThatThrownBy(election::tryAcquireOrRenew).isInstanceOf(IllegalStateException.class);
+        assertThat(lease.currentHolder("maintenance-control")).isEmpty();
+        long epoch = election.acquireOrRenewEpoch().orElseThrow();
+        assertThat(election.holderId()).isEqualTo("registered-2");
+        assertThat(election.renewHeldEpoch(epoch)).isTrue();
+        assertThat(election.verifiedHeldEpoch()).hasValue(epoch);
+        assertThat(election.release()).isTrue();
+        assertThat(observations).hasValue(2);
+    }
+
+    @Test
+    void maintenanceAuthorityCannotServeTableOrFileLeases() {
+        var lease = new MetaMaintenanceLease(workflow -> {
+            throw new AssertionError("Unexpected execution group lookup");
+        });
+        for (String key : java.util.List.of("table-maintenance:42", "coordinator_leader")) {
+            assertThatThrownBy(() -> lease.currentHolder(key)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> lease.tryAcquire(key, "foreign", Duration.ofSeconds(1)))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> lease.tryRenew(key, "foreign", 1, Duration.ofSeconds(1)))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> lease.release(key, "foreign", 1)).isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void maintenanceLeadershipIsIndependentAndTransfersAfterRelease() {
         var lease = new InMemoryDistributedLease();
         var firstListener = new RecordingListener();

@@ -8,6 +8,7 @@ import org.pangrova.query.api.audit.QueryAuditSink;
 import org.pangrova.query.event.QueryEventDispatcher;
 import org.pangrova.query.lifecycle.QueryAdmissionPort;
 import org.pangrova.query.lifecycle.QueryAuditPort;
+import org.pangrova.query.lifecycle.QueryJournalLifecyclePort;
 import org.pangrova.query.lifecycle.TenantAdmissionPort;
 import org.pangrova.security.tenant.TenantQueryGuard;
 import org.pangrova.security.tenant.TenantUsage;
@@ -42,11 +43,18 @@ public final class QueryManagerCollaborators {
                 lineage, dispatcher, events, journalCommitsLineage, operatorStats);
     }
 
-    /** Wraps the process-selected durable journal for the query lifecycle. */
-    public static org.pangrova.query.lifecycle.QueryJournalLifecyclePort journal(
+    /** A host without an installed quality scheduler cannot admit scheduled reads. */
+    public static QueryJournalLifecyclePort journal(
             org.pangrova.persistence.query.api.state.QueryStateJournal journal,
             QueryAuditPort audit) {
-        return new QueryJournalLifecycle(journal, audit);
+        return new QueryJournalLifecycle(journal, audit, null);
+    }
+
+    /** The host that constructs quality reads supplies their sole verifier. */
+    public static QueryJournalLifecyclePort scheduledQualityJournal(
+            org.pangrova.persistence.query.api.state.QueryStateJournal journal, QueryAuditPort audit,
+            QueryJournalLifecyclePort.ScheduledQualityVerifier verifier) {
+        return new QueryJournalLifecycle(journal, audit, java.util.Objects.requireNonNull(verifier, "verifier"));
     }
 
     /** Binds tenant resolution and its live concurrent-query quota. */

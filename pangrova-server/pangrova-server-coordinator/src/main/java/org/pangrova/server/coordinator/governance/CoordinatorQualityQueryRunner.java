@@ -15,6 +15,7 @@ import org.pangrova.query.api.error.QueryFailure;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.api.submission.QuerySubmissionResult;
+import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityRead;
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -92,6 +93,37 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
         return (request, identity) -> executeRead(request, identity, term, null);
     }
 
+    /** Only the scheduler's own immutable plan can be signed as a scheduled read. */
+    public static String requireScheduledRead(ScheduledQualityRead read, String queryId, String originalSql,
+            QuerySession session) {
+        if (!(read instanceof ScheduledPlan plan) || !plan.session.queryId().equals(queryId)
+                || !plan.sql.equals(originalSql) || session == null
+                || !plan.session.withTraceContext(session.traceContext()).equals(session)) {
+            throw new IllegalArgumentException("Scheduled quality does not match the original read");
+        }
+        return plan.fingerprint;
+    }
+
+    /** Created only after resolving the persisted subject and verifying the target table. */
+    private static final class ScheduledPlan implements ScheduledQualityRead {
+        private final ScheduledQualityTerm term;
+        private final String sql;
+        private final QuerySession session;
+        private final String fingerprint;
+
+        private ScheduledPlan(ScheduledQualityTerm term, QualityReadRequest request, String sql, QuerySession session) {
+            this.term = term;
+            this.sql = sql;
+            this.session = session;
+            this.fingerprint = ScheduledQualityFingerprint.of(term, request, sql, session);
+        }
+
+        @Override
+        public ScheduledQualityTerm term() {
+            return term;
+        }
+    }
+
     /** Count and sample queries share the suspended parent's charge, never its execution identity. */
     public GovernanceQueryRunner forParent(ExecutionAnchor parent) {
         Objects.requireNonNull(parent, "parent");
@@ -131,7 +163,8 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
             if (parent != null) {
                 submission = queries.submitQualityRead(queryId, sql, session, parent);
             } else if (term != null) {
-                submission = queries.submitScheduled(queryId, sql, session, term);
+                submission = queries.submitScheduled(queryId, sql, session,
+                        new ScheduledPlan(term, request, sql, session));
             } else {
                 submission = queries.submit(queryId, sql, session);
             }
@@ -358,7 +391,7 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
             throw new UnsupportedOperationException("Quality parent admission unavailable");
         }
         default QuerySubmissionResult submitScheduled(String queryId, String sql, QuerySession session,
-                ScheduledQualityTerm term) {
+                ScheduledQualityRead read) {
             throw new UnsupportedOperationException("Scheduled quality transaction fence unavailable");
         }
         Optional<QueryState> state(String queryId);
@@ -378,8 +411,8 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
             return manager.submitQualityRead(queryId, sql, session, parent);
         }
         @Override public QuerySubmissionResult submitScheduled(String queryId, String sql, QuerySession session,
-                ScheduledQualityTerm term) {
-            return manager.submitScheduledQualityQuery(queryId, sql, session, term);
+                ScheduledQualityRead read) {
+            return manager.submitScheduledQualityQuery(queryId, sql, session, read);
         }
         @Override public Optional<QueryState> state(String queryId) { return manager.getQueryState(queryId); }
         @Override public Map<String, SourceSnapshot> sources(String queryId, QualityReadRequest request,

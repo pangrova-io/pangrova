@@ -12,6 +12,7 @@ import org.pangrova.query.api.submission.AsyncSubmitConfig;
 import org.pangrova.query.api.session.SqlSessionStore;
 import org.pangrova.persistence.query.postgresql.session.JdbcSqlSessionStore;
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort;
+import org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner;
 import org.pangrova.query.lifecycle.TenantAdmissionPort;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.query.runtime.QueryManagerContext;
@@ -174,7 +175,7 @@ final class QueryRuntimeFactory {
                     queryDispatcher, queryEvents, stateJournal.commitsLineageFacts(),
                     dependencies.operatorStats());
             QueryJournalLifecyclePort journal = org.pangrova.coordinator.query.QueryManagerCollaborators
-                    .journal(stateJournal, audit);
+                    .scheduledQualityJournal(stateJournal, audit, CoordinatorQualityQueryRunner::requireScheduledRead);
             if (dependencies.metaQueryJournal().isPresent()) {
                 journal = dependencies.metaQueryJournal().orElseThrow().open(journal);
             }

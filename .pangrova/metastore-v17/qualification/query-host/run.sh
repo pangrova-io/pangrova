@@ -10,7 +10,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 [[ "$META_SERVER_BIN" = /* && -x "$META_SERVER_BIN" && -s "$META_TEST_CLASSPATH_FILE" ]]
 cp="$("${PYTHON:-python3}" -B "$here/query_classpath.py" "$META_TEST_CLASSPATH_FILE")"
 if [[ "$#" -gt 0 ]]; then
-    [[ "$#" == 1 && ("$1" == "--native-worker" || "$1" == "--native-worker-lost-replies" || "$1" == "--native-worker-unresolved" || "$1" == "--catalog-alter" || "$1" == "--semantic") ]]
+    [[ "$#" == 1 && ("$1" == "--native-worker" || "$1" == "--native-worker-lost-replies" || "$1" == "--native-worker-unresolved" || "$1" == "--catalog-alter" || "$1" == "--semantic" || "$1" == "--maintenance") ]]
 fi
 if [[ "${1:-}" == "--native-worker" || "${1:-}" == "--native-worker-lost-replies" || "${1:-}" == "--native-worker-unresolved" ]]; then
     : "${META_WORKER_CLASSPATH_FILE:?independent Worker runtime classpath required}"
@@ -19,6 +19,14 @@ fi
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/pangrova-query-host.XXXXXXXX")"
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir "$tmp/classes" "$tmp/data"
+if [[ "${1:-}" == "--maintenance" ]]; then
+    "$JAVA_HOME/bin/javac" -encoding UTF-8 -proc:none --release 17 -cp "$cp" \
+        -d "$tmp/classes" "$here/LiveMaintenanceElection.java" "$here/LiveMaintenanceLeader.java"
+    export PANGROVA_REQUIRE_META_INTEROP=1
+    "$JAVA_HOME/bin/java" -Djava.io.tmpdir="$tmp" -Dpangrova.meta.server.bin="$META_SERVER_BIN" \
+        -cp "$tmp/classes:$cp" org.pangrova.metastore.client.LiveMaintenanceElection "$tmp/data"
+    exit
+fi
 "$JAVA_HOME/bin/javac" -encoding UTF-8 -proc:none --release 17 -cp "$cp" \
     -d "$tmp/classes" "$here/LiveQueryHostQualification.java" "$here/LostTaskWindowReplies.java" "$here/LiveHistoryProcess.java" "$here/LiveWorkerMembership.java" \
     "$here/LiveWorkerProcess.java" "$here/LiveCatalogSeed.java"

@@ -17,8 +17,16 @@ use meta_common::{digest::sha256 as digest, hex::encode_lower};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QueryOrigin {
-    Session { id: [u8; 16], revision: u64 },
+    Session {
+        id: [u8; 16],
+        revision: u64,
+    },
     Ordinary,
+    ScheduledQuality {
+        epoch: i64,
+        holder_generation: u64,
+        holder_token: i64,
+    },
 }
 impl QueryOrigin {
     fn append(self, out: &mut Vec<u8>) -> Result<(), CodecError> {
@@ -32,6 +40,23 @@ impl QueryOrigin {
                 out.extend(revision.to_be_bytes());
             }
             Self::Ordinary => out.push(2),
+            Self::ScheduledQuality {
+                epoch,
+                holder_generation,
+                holder_token,
+            } => {
+                if epoch <= 0
+                    || holder_generation == 0
+                    || holder_generation > i64::MAX as u64
+                    || holder_token <= 0
+                {
+                    return Err(CodecError::Bounds);
+                }
+                out.push(3);
+                out.extend(epoch.to_be_bytes());
+                out.extend(holder_generation.to_be_bytes());
+                out.extend(holder_token.to_be_bytes());
+            }
         }
         Ok(())
     }
@@ -42,6 +67,11 @@ impl QueryOrigin {
                 revision: input.u64()?,
             }),
             2 => Ok(Self::Ordinary),
+            3 => Ok(Self::ScheduledQuality {
+                epoch: input.u64()? as i64,
+                holder_generation: input.u64()?,
+                holder_token: input.u64()? as i64,
+            }),
             _ => Err(CodecError::NonCanonical),
         }
     }
@@ -54,6 +84,14 @@ impl QueryOrigin {
                 uuid_text(id),
                 revision,
                 request
+            ),
+            Self::ScheduledQuality {
+                epoch,
+                holder_generation,
+                holder_token,
+            } => format!(
+                "pangrova-scheduled-quality-v1\0{}\0{}\0{}\0{}\0{}\0{}",
+                owner.tenant, owner.principal, epoch, holder_generation, holder_token, request
             ),
             Self::Ordinary => format!("pangrova-ordinary-query-v1\0{}\0{}", owner.tenant, request),
         };
@@ -114,7 +152,7 @@ impl OriginalQueryAdmission {
                 != self
                     .origin
                     .scoped_fingerprint(&self.owner, self.raw_request_fingerprint)
-            || (self.origin == QueryOrigin::Ordinary
+            || (!matches!(self.origin, QueryOrigin::Session { .. })
                 && self.effective_properties_sha256 != SqlProperties(Vec::new()).commitment()?)
         {
             return Err(CodecError::Inconsistent);
@@ -223,7 +261,9 @@ impl FreezeQueryIntent {
         self.actor.append(p)?;
         opaque(&self.query_operation_id)?;
         require_hash(&self.raw_request_fingerprint)?;
-        if self.origin == QueryOrigin::Ordinary && !self.effective_properties.0.is_empty() {
+        if !matches!(self.origin, QueryOrigin::Session { .. })
+            && !self.effective_properties.0.is_empty()
+        {
             return Err(CodecError::Bounds);
         }
         framed(p, &self.query_operation_id)?;
@@ -258,7 +298,7 @@ pub fn plan_freeze(
     intent.append(&mut Vec::new())?;
     let owner = &intent.actor.owner;
     let expires_at = match (intent.origin, selected) {
-        (QueryOrigin::Ordinary, None) => deadline,
+        (QueryOrigin::Ordinary | QueryOrigin::ScheduledQuality { .. }, None) => deadline,
         (QueryOrigin::Session { id, revision }, Some((head, cell))) => {
             head.require_active(owner, id, revision, now)?;
             cell.append(&mut Vec::new())?;

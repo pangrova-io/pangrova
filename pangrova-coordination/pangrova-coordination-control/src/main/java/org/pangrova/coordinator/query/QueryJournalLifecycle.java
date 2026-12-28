@@ -35,8 +35,13 @@ final class QueryJournalLifecycle
     private volatile String coordinatorId;
     private final org.pangrova.query.lifecycle.QueryAuditPort audit;
 
-    QueryJournalLifecycle(QueryStateJournal journal) { this(journal, null); }
-    QueryJournalLifecycle(QueryStateJournal journal, org.pangrova.query.lifecycle.QueryAuditPort audit) {
+    private final ScheduledQualityVerifier scheduledVerifier;
+
+    QueryJournalLifecycle(QueryStateJournal journal) { this(journal, null, null); }
+
+    QueryJournalLifecycle(QueryStateJournal journal, org.pangrova.query.lifecycle.QueryAuditPort audit,
+            ScheduledQualityVerifier scheduledVerifier) {
+        this.scheduledVerifier = scheduledVerifier;
         this.journal = journal;
         this.audit = audit;
     }
@@ -77,11 +82,16 @@ final class QueryJournalLifecycle
     }
 
     @Override
-    public void queuedScheduledQuality(String queryId, String sql, QuerySession session, QueryStateMachine state,
-            ExecutionAnchor anchor, ScheduledQualityTerm term) {
-        java.util.Objects.requireNonNull(term, "term");
-        java.util.Objects.requireNonNull(anchor, "anchor");
-        queued(queryId, sql, session, state, anchor, term);
+    public void queuedScheduledQuality(String queryId, String originalSql, QuerySession session,
+            QueryStateMachine state, ExecutionAnchor anchor, ScheduledQualityRead read) {
+        if (scheduledVerifier == null) {
+            throw new UnsupportedOperationException("Scheduled quality admission is not configured");
+        }
+        if (anchor == null || !anchor.executionId().equals(queryId)) {
+            throw new IllegalArgumentException("Scheduled quality requires its original execution anchor");
+        }
+        scheduledVerifier.requireOriginal(read, queryId, originalSql, session);
+        queued(queryId, state.getSql(), session, state, anchor, java.util.Objects.requireNonNull(read.term()));
     }
 
     private void queued(String queryId, String sql, QuerySession session, QueryStateMachine state,

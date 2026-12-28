@@ -71,7 +71,9 @@ record LiveJournalTransfer(MetaRoute execution, MetaClient writer, MetaClient st
     QueryJournalAuthorityClient coordinator() { return writer.queryJournalAuthority(execution); }
     QueryJournalAuthorityClient provider() { return storage.queryJournalAuthority(execution); }
 
-    Published publish(ProviderEvent event, long previous, Instant deadline, MetaCallDeadline workflow,
+    record Prepared(TransferObject reference, OriginalReceipt custody, EncodedJournalIntent commit, long verified) {}
+
+    Prepared prepare(ProviderEvent event, long previous, Instant deadline, MetaCallDeadline workflow,
             Delivery delivery) throws IOException {
         var coordinator = coordinator();
         var provider = provider();
@@ -144,7 +146,18 @@ record LiveJournalTransfer(MetaRoute execution, MetaClient writer, MetaClient st
                 selector.draftSha256(), terminal, expiry);
         long verified = committed("VERIFY", provider.mutate(verify, workflow), acknowledged);
         var commit = QueryJournalIntentCodec.commit(selector, event.owner(), terminal, expiry);
-        var committed = publishReceipt(writer, commit, delivery, verified, workflow);
+        return new Prepared(reference, custody, commit, verified);
+    }
+
+    Published publish(ProviderEvent event, long previous, Instant deadline, MetaCallDeadline workflow,
+            Delivery delivery) throws IOException {
+        var ready = prepare(event, previous, deadline, workflow, delivery);
+        var coordinator = coordinator();
+        var commit = ready.commit();
+        var selector = commit.selector();
+        var expiry = commit.originalDeadline();
+        boolean terminal = event.terminal();
+        var committed = publishReceipt(writer, commit, delivery, ready.verified(), workflow);
         var otherDraft = new Selector(selector.queryId(), selector.eventId(), event.acceptanceSha256());
         committed.requireDenied(coordinator,
                 QueryJournalIntentCodec.commit(otherDraft, event.owner(), terminal, expiry), workflow);
@@ -154,7 +167,24 @@ record LiveJournalTransfer(MetaRoute execution, MetaClient writer, MetaClient st
                 expiry, workflow);
         requireTransferDenied(selector, terminal,
                 QueryJournalTransferPurpose.QUERY_JOURNAL_TRANSFER_ORIGINAL_STARTED_CUSTODY, expiry, workflow);
-        return new Published(reference, custody, committed);
+        return new Published(ready.reference(), ready.custody(), committed);
+    }
+
+    void requireHeldInitial(Prepared prepared, Instant deadline, MetaCallDeadline workflow) throws IOException {
+        var selector = prepared.commit().selector();
+        requireTransferDenied(selector, false,
+                QueryJournalTransferPurpose.QUERY_JOURNAL_TRANSFER_LIVE_ORIGINAL_OWNER, deadline, workflow);
+        var held = custodyRead(selector, false, prepared.verified(), deadline, workflow);
+        assertEquals(QueryJournalTransferPhase.QUERY_JOURNAL_TRANSFER_VERIFIED, held.observation().getPhase());
+        assertEquals(prepared.reference(), held.acknowledged().orElseThrow());
+        var forbidden = assertThrows(StatusRuntimeException.class, () -> held.requirePhysicalVerification(workflow));
+        assertEquals(Status.Code.DATA_LOSS, forbidden.getStatus().getCode());
+        prepared.custody().requireKnown(provider(), deadline, workflow);
+        var resolution = coordinator().resolve(prepared.commit(), deadline, workflow);
+        assertEquals(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED,
+                assertInstanceOf(Unavailable.class, resolution, resolution::toString).reason());
+        System.out.println("PASS previous epoch denied live transfer grant and commit receipt lookup, original custody "
+                + "remains VERIFIED at " + prepared.verified());
     }
 
     private VerifiedTransfer custodyRead(Selector selector, boolean terminal, long revision,

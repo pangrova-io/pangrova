@@ -390,12 +390,10 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                 new org.pangrova.coordinator.indexing.ddl.DeferredSnapshotPinProvider(
                         metadataStore, artifactBuildStore, accessorResolver));
 
-        String coordinatorId = configuredLeaderElection != null
-                ? configuredLeaderElection.holderId()
-                : java.lang.management.ManagementFactory.getRuntimeMXBean().getName();
         leaderElection = configuredLeaderElection != null
                 ? configuredLeaderElection
-                : new MaintenanceLeaderElection(distributedLease, coordinatorId);
+                : new MaintenanceLeaderElection(distributedLease,
+                        java.lang.management.ManagementFactory.getRuntimeMXBean().getName());
 
         if ((artifactBuildStore == null) != (artifactPublicationStore == null)) {
             throw new IllegalStateException(

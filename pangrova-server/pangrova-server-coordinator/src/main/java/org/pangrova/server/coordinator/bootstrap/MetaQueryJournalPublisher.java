@@ -266,6 +266,38 @@ final class MetaQueryJournalPublisher {
             QueryAcceptanceRequest request, ExecutionAnchor anchor, long retentionMs, Runnable requireCurrent) {
         var deadline = boundedDeadline(MetaCallDeadline.absoluteAfter(callTimeout), anchor.expiresAt());
         var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
+        return publishSessionless(subject, new SourceIssuerIntentCodec.Ordinary(), rawFingerprint, request, anchor,
+                retentionMs, requireCurrent, deadline, workflow);
+    }
+
+    record ScheduledEvent(InitialQueryEvent initial, QueryAcceptanceRequest request) {}
+
+    ScheduledEvent publishScheduled(QuerySession session, String raw, ExecutionAnchor anchor,
+            org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm term) {
+        var fence = authorities.process().currentProcessFence();
+        if (!MetaMaintenanceLease.holder(fence).equals(term.holder())) {
+            throw new SecurityException("Scheduled quality requires its original maintenance process");
+        }
+        var selected = authorities.tenants().resolve(session.userIdentity(), callTimeout);
+        if (!selected.active().tenant().equals(session.tenantId())) {
+            throw new SecurityException("Scheduled quality tenant changed");
+        }
+        var subject = new SourceIssuerIntentCodec.Owner(session.tenantId(), session.userIdentity().principal());
+        var origin = new SourceIssuerIntentCodec.ScheduledQuality(
+                term.epoch(), fence.getGeneration(), fence.getToken());
+        var scoped = SourceIssuerIntentCodec.scopedRequestCommitment(subject, origin, raw);
+        var key = org.pangrova.common.crypto.Sha256Digests.sha256Hex("scheduled-quality-v1\0" + anchor.executionId());
+        var request = new QueryAcceptanceRequest(subject.principal(), key, scoped, null, false);
+        var deadline = boundedDeadline(selected.active().expiresAt(), anchor.expiresAt());
+        var event = publishSessionless(subject, origin, raw, request, anchor, QueryAcceptance.DEFAULT_RETENTION_MS,
+                selected.requireCurrent(), deadline, selected.workflow());
+        return new ScheduledEvent(event, request);
+    }
+
+    private InitialQueryEvent publishSessionless(SourceIssuerIntentCodec.Owner subject,
+            SourceIssuerIntentCodec.QueryOrigin origin, String rawFingerprint, QueryAcceptanceRequest request,
+            ExecutionAnchor anchor, long retentionMs, Runnable requireCurrent, Instant deadline,
+            MetaCallDeadline workflow) {
         requireProcess(() -> authorities.requireReady().accept(workflow));
         var owner = authorities.process().requireOwner(
                 anchor, anchor.executionId(), deadline);
@@ -273,15 +305,15 @@ final class MetaQueryJournalPublisher {
         var actor = client.currentIssuerActor(deadline, workflow);
         var issuer = client.requireIssuerActor(subject, actor, workflow);
         var original = new SourceIssuerIntentCodec.FreezeQuery(issuer, anchor.executionId(),
-                new SourceIssuerIntentCodec.Ordinary(), rawFingerprint, List.of());
+                origin, rawFingerprint, List.of());
         requireCurrent.run();
         var result = client.freeze(original, deadline, workflow);
         if (!(result instanceof SourceIssuerAuthorityClient.VerifiedAdmission frozen)) {
-            throw new IllegalStateException("No current Meta admission for the foreground query");
+            throw new IllegalStateException("No current Meta admission for the submitted query");
         }
         frozen.requireLive(workflow);
         if (!original.equals(frozen.admission().original())) {
-            throw new IllegalStateException("Meta issued a different foreground query");
+            throw new IllegalStateException("Meta issued a different query admission");
         }
         try {
             return publishInitial(owner, frozen.admission(), request, retentionMs,
@@ -289,7 +321,8 @@ final class MetaQueryJournalPublisher {
         } catch (StatusRuntimeException failure) {
             switch (failure.getStatus().getCode()) {
                 case UNAVAILABLE, DEADLINE_EXCEEDED -> throw unavailable("publish_transport",
-                        SourceAuthorityUnavailable.Reason.UNAVAILABLE, true);
+                        SourceAuthorityUnavailable.Reason.UNAVAILABLE,
+                        origin instanceof SourceIssuerIntentCodec.Ordinary);
                 default -> throw failure;
             }
         } catch (IOException failure) {

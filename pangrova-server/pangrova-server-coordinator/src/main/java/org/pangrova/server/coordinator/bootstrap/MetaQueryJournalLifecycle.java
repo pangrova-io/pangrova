@@ -279,9 +279,18 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
         local.queued(queryId, sql, session, state, anchor);
     }
 
-    @Override public void queuedScheduledQuality(String queryId, String sql, QuerySession session,
-            QueryStateMachine state, ExecutionAnchor anchor, ScheduledQualityTerm term) {
-        local.queuedScheduledQuality(queryId, sql, session, state, anchor, term);
+    @Override public void queuedScheduledQuality(String queryId, String originalSql, QuerySession session,
+            QueryStateMachine state, ExecutionAnchor anchor, ScheduledQualityRead read) {
+        requireGrant(queryId, state, anchor);
+        requireOrdinary(session);
+        if (!session.tenantId().equals(state.getTenantId())) {
+            throw new SecurityException("Scheduled query tenant differs from its execution");
+        }
+        String raw = org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner
+                .requireScheduledRead(read, queryId, originalSql, session);
+        var event = accepted.publishScheduled(session, raw, anchor, read.term());
+        bind(state, event.initial(), event.request(),
+                QueryAcceptance.pending(event.request(), queryId, QueryAcceptance.DEFAULT_RETENTION_MS));
     }
 
     @Override public Optional<QueryAcceptance> findAcceptance(String principal, String idempotencyKeyDigest) {

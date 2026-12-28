@@ -61,17 +61,17 @@ record LiveMaintenanceTerm(MaintenanceTerm released, ExecutionOwnerMutationReque
                 .setOperationId(ByteString.copyFromUtf8("maintenance-" + operation));
     }
 
-    private static ExecutionOwnerMutationRequest acquisition(String operation) {
+    static ExecutionOwnerMutationRequest acquisition(String operation) {
         return action(operation).setAcquireMaintenance(
                 ExecutionAcquireMaintenance.newBuilder().setLeaseMillis(15000)).build();
     }
 
-    private static ExecutionOwnerMutationRequest renew(String operation, MaintenanceTerm term) {
+    static ExecutionOwnerMutationRequest renew(String operation, MaintenanceTerm term) {
         return action(operation).setRenewMaintenance(
                 ExecutionRenewMaintenance.newBuilder().setEpoch(term.getEpoch()).setLeaseMillis(15000)).build();
     }
 
-    private static ExecutionOwnerMutationRequest release(String operation, MaintenanceTerm term) {
+    static ExecutionOwnerMutationRequest release(String operation, MaintenanceTerm term) {
         return action(operation).setReleaseMaintenance(
                 ExecutionReleaseMaintenance.newBuilder().setEpoch(term.getEpoch())).build();
     }

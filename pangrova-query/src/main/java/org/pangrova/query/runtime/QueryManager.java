@@ -199,9 +199,9 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     /** Internal scheduled quality only; ordinary SQL never supplies a maintenance term. */
     @org.pangrova.common.api.annotation.Internal
     public QuerySubmissionResult submitScheduledQualityQuery(String queryId, String sql, QuerySession session,
-            QueryJournalLifecyclePort.ScheduledQualityTerm term) {
+            QueryJournalLifecyclePort.ScheduledQualityRead read) {
         return awaitSubmission(startSubmission(queryId, sql, session, null, null, null, false,
-                java.util.Objects.requireNonNull(term, "term"), null, Optional.empty()));
+                java.util.Objects.requireNonNull(read, "read"), null, Optional.empty()));
     }
 
     /** Only the server's quality runner can submit its generated read under a suspended parent. */
@@ -349,7 +349,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     private QueryAsyncSubmission.Pending startSubmission(String queryId, String sql, QuerySession session,
             QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedOperation admittedOperation,
             SqlSessionState.Selection sqlSession, boolean authenticatedOrdinary,
-            QueryJournalLifecyclePort.ScheduledQualityTerm scheduledQuality,
+            QueryJournalLifecyclePort.ScheduledQualityRead scheduledQuality,
             ExecutionAnchor qualityParent, Optional<ForegroundAuthenticationProof> foregroundProof) {
         checkNotNull(queryId, "queryId must not be null");
         checkNotNull(sql, "sql must not be null");
@@ -487,7 +487,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     private StartedSubmission executeQuery(String queryId, String sql, QuerySession session,
             QueryStateMachine sm, QueryAcceptanceRequest acceptanceRequest,
             QueryExecutionPort.AdmittedOperation admittedOperation, SqlSessionState.Selection sqlSession,
-            boolean authenticatedOrdinary, QueryJournalLifecyclePort.ScheduledQualityTerm scheduledQuality,
+            boolean authenticatedOrdinary, QueryJournalLifecyclePort.ScheduledQualityRead scheduledQuality,
             ExecutionAnchor qualityParent, Optional<ForegroundAuthenticationProof> foregroundProof) {
         QuerySession enriched;
         boolean registered = false;
@@ -506,6 +506,9 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             if (acceptanceRequest != null && admittedOperation instanceof QueryExecutionPort.AdmittedWrite
                     && !tenantId.equals(session.tenantId())) {
                 throw new QueryRejectedException("Accepted write requires the original authenticated tenant");
+            }
+            if (scheduledQuality != null && (tenant == null || !tenantId.equals(session.tenantId()))) {
+                throw new QueryRejectedException("Scheduled quality requires its original active tenant");
             }
             if (qualityParent != null && (!durableTenantCapacity || tenant == null
                     || !tenantId.equals(session.tenantId()))) {
@@ -586,7 +589,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             applyPendingCancellation(queryId, sm);
 
             if (scheduledQuality != null) {
-                journalLifecycle.queuedScheduledQuality(queryId, sm.getSql(), enriched, sm,
+                journalLifecycle.queuedScheduledQuality(queryId, sql, enriched, sm,
                         ownership.anchor(), scheduledQuality);
             } else if (acceptanceRequest == null) {
                 journalLifecycle.queued(queryId, sm.getSql(), enriched, sm, ownership.anchor());

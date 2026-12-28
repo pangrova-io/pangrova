@@ -491,7 +491,7 @@ impl Transition<'_> {
             }
             use meta_protocol::source::query::QueryOrigin;
             let session = match i.origin {
-                QueryOrigin::Ordinary => None,
+                QueryOrigin::Ordinary | QueryOrigin::ScheduledQuality { .. } => None,
                 QueryOrigin::Session { id, revision } => {
                     let Some(SqlSessionCell::Head(head)) =
                         selected.session(sql::sql_head_key(g, id).map_err(err)?)?

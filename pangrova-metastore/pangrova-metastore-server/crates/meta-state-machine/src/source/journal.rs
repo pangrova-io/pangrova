@@ -16,6 +16,7 @@ use meta_protocol::{
     storage::{PersistedLogId, PersistedStoredMembership},
 };
 use sha2::{Digest, Sha256};
+mod quality;
 mod read_task;
 pub use read_task::{read_accepted_task_authority, ReadTaskApproval};
 
@@ -71,6 +72,7 @@ struct SelectedJournalCommand {
     expected: published::DdlExecutionOwner,
     owned: Option<OwnedDdl>,
     admission: Option<OriginalQueryAdmission>,
+    initial_expiry: Option<meta_protocol::command::InstantValue>,
 }
 fn select_journal_command(
     selected: &mut Selected<'_, '_>,
@@ -193,6 +195,7 @@ fn select_journal_command(
     // New physical work, verification, and all published accepted events do.
     let mut owned = None;
     let mut admission = None;
+    let mut initial_expiry = None;
     if !cmd.intent.custody_only() {
         let purpose = if matches!(cmd.intent, QueryJournalIntent::Reserve(_)) {
             CoordinatorPurpose::NewQuery
@@ -233,6 +236,11 @@ fn select_journal_command(
             else {
                 return Ok(None);
             };
+            let Some(until) = quality::initial_expiry(selected, &current, &a, cmd.observed_at)?
+            else {
+                return Ok(None);
+            };
+            initial_expiry = Some(until);
             admission = Some(a);
         }
         owned = Some(current);
@@ -253,6 +261,7 @@ fn select_journal_command(
         expected,
         owned,
         admission,
+        initial_expiry,
     }))
 }
 fn owner_expiry(
@@ -283,7 +292,11 @@ pub fn qualify_query_journal_transport(
         return Ok(None);
     };
     let end = match facts.owned.as_ref() {
-        Some(current) => requested_until.min(owner_expiry(current, facts.admission.as_ref())),
+        Some(current) => requested_until.min(
+            facts
+                .initial_expiry
+                .unwrap_or_else(|| owner_expiry(current, None)),
+        ),
         None if cmd.intent.custody_only() => requested_until,
         None => return Ok(None),
     };
@@ -337,6 +350,7 @@ pub fn stage_query_journal(
         expected,
         owned,
         admission,
+        initial_expiry,
     }) = select_journal_command(&mut selected, cmd, prior_id, provider)?
     else {
         deny!()
@@ -359,6 +373,13 @@ pub fn stage_query_journal(
         cmd.archive_evidence.as_ref(),
         Some(batch),
     )?;
+    // The archive has already compared this exact clock on replay or denial.
+    // A scheduled admission may have also selected it to reject clock rollback.
+    // New operations retain their own clock comparison below.
+    if !matches!(&decision, AdmissionDecision::ProvenNewOperation) {
+        let clock = state::clock_key(g, EXECUTION_OWNER_SCOPE).map_err(err)?;
+        selected.raw.remove(&(Family::State, clock));
+    }
     match decision {
         AdmissionDecision::ExactReplay(OperationReceipt::QueryJournal(receipt)) => {
             if receipt.absolute_deadline != cmd.absolute_deadline
@@ -394,7 +415,8 @@ pub fn stage_query_journal(
         let Some(current) = owned.as_ref() else {
             deny!()
         };
-        let horizon = owner_expiry(current, admission.as_ref())
+        let horizon = initial_expiry
+            .unwrap_or_else(|| owner_expiry(current, None))
             .min(floor_deadline.ok_or_else(|| err("missing selected journal START floor"))?);
         if journal::require_start_deadline(cmd.observed_at, cmd.absolute_deadline, horizon).is_err()
         {
@@ -1455,7 +1477,11 @@ fn selected_transfer(
                 else {
                     return Ok(None);
                 };
-                expires = expires.min(admission.expires_at);
+                let Some(until) = quality::initial_expiry(&mut selected, &live, &admission, now)?
+                else {
+                    return Ok(None);
+                };
+                expires = expires.min(until);
             }
             valid_through = Some(expires);
         }
@@ -1909,7 +1935,10 @@ pub(super) fn permits_semantic_statement(
     let Some(accepted) = record.active_accepted() else {
         return Ok(false);
     };
-    if accepted.original_owner != request.owner
+    if matches!(
+        admission.origin,
+        meta_protocol::source::query::QueryOrigin::ScheduledQuality { .. }
+    ) || accepted.original_owner != request.owner
         || accepted.subject != request.subject()
         || accepted.accepted.acceptance_sha256 != request.acceptance_sha256
         || accepted.assignment_statement_sha256.is_some()

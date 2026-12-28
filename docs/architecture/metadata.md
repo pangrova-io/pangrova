@@ -1022,6 +1022,23 @@ of a previous request. An unresolved maintenance mutation blocks another
 term mutation on the same client while execution anchors can still renew.
 This API alone does not authorize a maintenance job to publish a result.
 
+A Coordinator configured for Meta membership takes its maintenance term
+only after registration. In a combined deployment, scheduled quality
+queries carry the original holder and epoch for both the count and the
+sample. The server verifies the generated SQL, execution identity, tenant
+and source snapshot selectors against the original plan. The issuer binds
+the request digest to that epoch and the holder's registration generation
+and token. A foreground request cannot supply this internal plan.
+
+The execution group checks the term and execution grant at initial journal
+reservation and again at commit. Losing leadership during object transfer
+prevents publication of a new queued event. Keep the exact operation,
+object version and tenant reservation until the outcome is resolved.
+An unknown transfer cannot be run again to free capacity. This control
+lease does not replace table publication fences or the file coordinator
+lease. Never run independent JDBC and Meta elections for the same set of
+maintenance jobs.
+
 When the Java Coordinator uses MetaServer for execution ownership, an
 unresolved acquisition must be checked against its original receipt.
 The current owner record alone cannot establish that the caller received

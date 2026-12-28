@@ -45,6 +45,7 @@ use meta_storage::{BatchLimits, Family, GroupDb, GroupDirectory};
 use openraft::storage::RaftStateMachine;
 use std::{fs, path::PathBuf, sync::Arc};
 mod maintenance;
+mod quality;
 mod semantic;
 #[path = "../../../../testing/source_bootstrap.rs"]
 mod source_vectors;
@@ -2256,6 +2257,7 @@ async fn check_delayed_exit(
 
 #[derive(Debug)]
 enum JournalScenario {
+    Quality(quality::Case),
     Maintenance,
     Semantic,
     SharedReceiptReserve,
@@ -2537,7 +2539,9 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         &provider,
         match scenario {
             JournalScenario::RetirementHistory => MIN_EXECUTION_RECEIPTS + 3,
-            JournalScenario::Semantic | JournalScenario::Maintenance => MIN_EXECUTION_RECEIPTS + 80,
+            JournalScenario::Quality(_)
+            | JournalScenario::Semantic
+            | JournalScenario::Maintenance => MIN_EXECUTION_RECEIPTS + 80,
             _ => MIN_EXECUTION_RECEIPTS,
         },
         if matches!(scenario, JournalScenario::Semantic) {
@@ -2675,7 +2679,14 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         panic!("actual original SQL head")
     };
     selected.active[0].require_head(&selected_head).unwrap();
-    let query = if semantic_provider.is_some() {
+    let quality = if let JournalScenario::Quality(case) = scenario {
+        Some(case)
+    } else {
+        None
+    };
+    let query = if quality.is_some() {
+        "actual-scheduled-quality"
+    } else if semantic_provider.is_some() {
         "actual-create-semantic"
     } else {
         "actual-set"
@@ -2684,12 +2695,20 @@ async fn run_original_query_journal(scenario: JournalScenario) {
     let freeze = FreezeQueryIntent {
         actor: issuer.clone(),
         query_operation_id: query.as_bytes().to_vec(),
-        origin: QueryOrigin::Session {
-            id: session,
-            revision: 0,
+        origin: if let Some(case) = quality {
+            Box::pin(quality::begin(&db, &sm, &mut f, case)).await
+        } else {
+            QueryOrigin::Session {
+                id: session,
+                revision: 0,
+            }
         },
         raw_request_fingerprint: [25; 32],
-        effective_properties: props,
+        effective_properties: if quality.is_some() {
+            SqlProperties(Vec::new())
+        } else {
+            props
+        },
     };
     let response = source_fixture_command(
         &db,
@@ -2774,7 +2793,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         idempotency_key_sha256: [28; 32],
         request_fingerprint: admission.scoped_request_fingerprint,
         sql_admission_sha256: admission.commitment().unwrap(),
-        assignment_statement_sha256: if semantic_provider.is_some() {
+        assignment_statement_sha256: if semantic_provider.is_some() || quality.is_some() {
             None
         } else {
             Some(journal::session_assignment_statement_sha256(&admission, &property).unwrap())
@@ -2807,6 +2826,15 @@ async fn run_original_query_journal(scenario: JournalScenario) {
     };
     let initial_reserved = selected_budget().reserved_count;
     let cmd = journal_fixture_command(&db, &f, QueryJournalIntent::Reserve(draft), 4, 50);
+    if quality == Some(quality::Case::WrongRegistration) {
+        assert!(matches!(
+            apply(&sm, &mut f.root, TypedCommand::QueryJournal(cmd)).await,
+            TypedResponse::ArchiveUnavailable { .. }
+        ));
+        assert!(db.read(Family::State, &selected_key).unwrap().is_none());
+        assert_eq!(selected_budget().reserved_count, initial_reserved);
+        return;
+    }
     crate::replica::query::journal::tests::assert_cold_actor(&sm, &cmd).await;
     // A real selected owner, not just the request, bounds a queued mutation
     // and disclosure of an existing receipt. No Raft state is changed here.
@@ -2831,6 +2859,9 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             .unwrap()
         };
         let end = select(cmd.absolute_deadline).unwrap();
+        if quality.is_some() {
+            assert_eq!(end, time(&f.root, 16));
+        }
         assert!(end > cmd.observed_at && end <= anchor.expires_at && end <= admission.expires_at);
         assert!(end < cmd.absolute_deadline);
         assert_eq!(select(cmd.observed_at), None);
@@ -3025,6 +3056,18 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         apply(&sm, &mut f.root, TypedCommand::QueryJournal(cmd)).await,
         TypedResponse::QueryJournal(_)
     ));
+    let commit_at = if let Some(case) = quality {
+        Box::pin(quality::before_commit(
+            &db,
+            &sm,
+            &mut f,
+            case,
+            admission.origin,
+        ))
+        .await
+    } else {
+        5
+    };
     let cmd = journal_fixture_command(
         &db,
         &f,
@@ -3033,14 +3076,47 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             owner: owner.clone(),
             terminal: false,
         },
-        5,
+        commit_at,
         50,
     );
+    if matches!(
+        quality,
+        Some(quality::Case::ChangedEpoch | quality::Case::Expired)
+    ) {
+        let before = value(&db, Family::State, &selected_key);
+        let prior = selected_budget().reserved_count;
+        assert!(cmd.observed_at < anchor.expires_at && cmd.observed_at < admission.expires_at);
+        assert!(matches!(
+            apply(&sm, &mut f.root, TypedCommand::QueryJournal(cmd)).await,
+            TypedResponse::ArchiveUnavailable { .. }
+        ));
+        assert_eq!(value(&db, Family::State, &selected_key), before);
+        assert_eq!(selected_budget().reserved_count, prior);
+        let (_, record) = QueryJournalRecord::decode(&before, 65536).unwrap();
+        assert!(record.active_accepted().is_none());
+        assert!(matches!(
+            record
+                .selected_transfer_observation(false, 65536)
+                .unwrap()
+                .phase,
+            FrameTransferPhase::Verified { .. }
+        ));
+        return;
+    }
     assert!(matches!(
         apply(&sm, &mut f.root, TypedCommand::QueryJournal(cmd)).await,
         TypedResponse::QueryJournal(_)
     ));
     assert_eq!(selected_budget().reserved_count, initial_reserved + 5);
+    if quality == Some(quality::Case::Current) {
+        let (_, record) =
+            QueryJournalRecord::decode(&value(&db, Family::State, &selected_key), 65536).unwrap();
+        let accepted = record.active_accepted().unwrap();
+        assert_eq!(accepted.original_owner, owner);
+        assert_eq!(accepted.subject, subject);
+        record.require_original_admission(&admission).unwrap();
+        return;
+    }
     if let Some(provider_revision) = semantic_provider {
         Box::pin(semantic::exercise(
             &db,

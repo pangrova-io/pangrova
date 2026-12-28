@@ -29,6 +29,7 @@ import org.pangrova.metastore.client.SourceIssuerIntentCodec.Ordinary;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Owner;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Property;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.PropertyName;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec.ScheduledQuality;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Session;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
@@ -107,6 +108,8 @@ final class SourceSelectedReadsTlsTest {
     private static final UUID SESSION = UUID.fromString("01010101-0101-0101-0101-010101010101");
     private static final FreezeQuery QUERY = new FreezeQuery(ISSUER, "create-catalog", new Session(SESSION, 0),
             "08".repeat(32), List.of(new Property(PropertyName.CATALOG, "lake")));
+    private static final FreezeQuery SCHEDULED = new FreezeQuery(ISSUER, "quality", new ScheduledQuality(13, 7, 9),
+            "02".repeat(32), List.of());
     private static final FreezeQuery ORDINARY = new FreezeQuery(ISSUER, "select", new Ordinary(),
             "09".repeat(32), List.of());
 
@@ -233,7 +236,7 @@ final class SourceSelectedReadsTlsTest {
             assertEquals(0, service.subjectWrites);
             // Even a self-consistent commitment to a different expiry must fail.
             for (int offset : List.of(-1, 1)) {
-                service.ordinaryExpiryOffsetNanos = offset;
+                service.sessionlessExpiryOffsetNanos = offset;
                 assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
                         () -> client.freeze(ORDINARY, original, workflow(original))).getStatus().getCode());
                 assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
@@ -244,9 +247,53 @@ final class SourceSelectedReadsTlsTest {
     }
 
     @Test
+    void scheduledQualityFreezeReadAndReplayRequireOneExactOriginalMaintenanceTerm() throws Exception {
+        try (var f = new Fixture()) {
+            var service = f.service;
+            service.selectedQuery = SCHEDULED;
+            var client = f.client.sourceIssuerAuthority(ROUTE);
+            Instant original = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(30));
+            Instant status = original.plusSeconds(5);
+            var frozen = assertInstanceOf(SourceIssuerAuthorityClient.VerifiedAdmission.class,
+                    client.freeze(SCHEDULED, original, workflow(original)));
+            assertEquals(original, frozen.admission().expiresAt());
+            assertEquals(SCHEDULED, frozen.admission().original());
+            var encoded = SourceIssuerIntentCodec.freeze(SCHEDULED, original);
+            IntentEnvelopeAssertions.assertEnvelope(service.lastFreeze.getFreezeQuery(), encoded.discriminator(),
+                    encoded.canonicalOriginalBody(), encoded.intentSha256());
+            var read = assertInstanceOf(SourceIssuerAuthorityClient.VerifiedAdmission.class,
+                    client.readAdmission(SCHEDULED, original, status, workflow(status)));
+            assertEquals(frozen.admission(), read.admission());
+            assertEquals(service.lastFreeze, service.lastRead.getOriginal());
+            assertThrows(IllegalArgumentException.class, () -> SourceIssuerIntentCodec.subjectCommitment(
+                    ISSUER, read.admission(), read.admission().admittedAt(), original, SUBJECT));
+            for (int offset : new int[]{-1, 1}) {
+                service.sessionlessExpiryOffsetNanos = offset;
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> client.freeze(SCHEDULED, original, workflow(original))).getStatus().getCode());
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> client.readAdmission(SCHEDULED, original, status, workflow(status))).getStatus().getCode());
+            }
+        }
+    }
+
+    @Test
     void observationsMustDeclareOneExactOriginWithoutInferringFromOptionalFields() throws Exception {
         try (var f = new Fixture()) {
+            rejectChanges(f, SCHEDULED, List.of(
+                    value -> value.setOrigin(SourceQueryOrigin.SOURCE_QUERY_ORIGIN_ORDINARY),
+                    value -> value.setSessionId(SourceIssuerIntentCodec.sessionId(SESSION)),
+                    value -> value.setSessionRevision(0),
+                    value -> value.clearMaintenanceEpoch(),
+                    value -> value.clearHolderGeneration(),
+                    value -> value.clearHolderToken(),
+                    value -> value.setMaintenanceEpoch(14),
+                    value -> value.setHolderGeneration(8),
+                    value -> value.setHolderToken(10)));
             rejectChanges(f, QUERY, List.of(
+                    value -> value.setMaintenanceEpoch(13),
+                    value -> value.setHolderGeneration(7),
+                    value -> value.setHolderToken(9),
                     value -> value.clearOrigin(),
                     value -> value.setOriginValue(255),
                     value -> value.setOrigin(SourceQueryOrigin.SOURCE_QUERY_ORIGIN_ORDINARY),
@@ -255,6 +302,9 @@ final class SourceSelectedReadsTlsTest {
                     value -> value.setSessionRevision(1),
                     value -> value.setSessionId(ByteString.copyFrom(new byte[16]))));
             rejectChanges(f, ORDINARY, List.of(
+                    value -> value.setMaintenanceEpoch(13),
+                    value -> value.setHolderGeneration(7),
+                    value -> value.setHolderToken(9),
                     value -> value.clearOrigin(),
                     value -> value.setOriginValue(255),
                     value -> value.setOrigin(SourceQueryOrigin.SOURCE_QUERY_ORIGIN_SESSION),
@@ -675,7 +725,7 @@ final class SourceSelectedReadsTlsTest {
         volatile SourceAuthorityMutationRequest lastSubject, lastFreeze;
         volatile FreezeQuery selectedQuery = QUERY;
         volatile ReadSourceQueryAdmissionRequest lastRead;
-        volatile int freezeWrites, ordinaryExpiryOffsetNanos;
+        volatile int freezeWrites, sessionlessExpiryOffsetNanos;
         volatile Consumer<SourceQueryAdmissionObservation.Builder> alterObservation = value -> {};
         volatile ReadSourceCatalogAclRequest lastCatalogAcl;
 
@@ -831,8 +881,8 @@ final class SourceSelectedReadsTlsTest {
         final Instant admitted = Instant.now().minusSeconds(1);
         final Instant expires = admitted.plusSeconds(60);
         private Instant admissionExpiry(SourceAuthorityMutationRequest original) {
-            return selectedQuery.origin() instanceof Ordinary
-                    ? MetaWireCodec.decodeInstant(original.getAbsoluteDeadline()).plusNanos(ordinaryExpiryOffsetNanos)
+            return !(selectedQuery.origin() instanceof Session)
+                    ? MetaWireCodec.decodeInstant(original.getAbsoluteDeadline()).plusNanos(sessionlessExpiryOffsetNanos)
                     : expires;
         }
 
@@ -986,6 +1036,11 @@ final class SourceSelectedReadsTlsTest {
                 value.setOrigin(SourceQueryOrigin.SOURCE_QUERY_ORIGIN_SESSION)
                         .setSessionId(SourceIssuerIntentCodec.sessionId(session.session()))
                         .setSessionRevision(session.revision());
+            } else if (query.origin() instanceof ScheduledQuality read) {
+                value.setOrigin(SourceQueryOrigin.SOURCE_QUERY_ORIGIN_SCHEDULED_QUALITY)
+                        .setMaintenanceEpoch(read.epoch())
+                        .setHolderGeneration(read.holderGeneration())
+                        .setHolderToken(read.holderToken());
             } else {
                 value.setOrigin(SourceQueryOrigin.SOURCE_QUERY_ORIGIN_ORDINARY);
             }

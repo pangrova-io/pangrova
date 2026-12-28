@@ -3138,8 +3138,14 @@ file {
     field { name: "effective_properties_sha256" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "effectivePropertiesSha256" }
     field { name: "admission_sha256" number: 15 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "admissionSha256" }
     field { name: "origin" number: 16 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.SourceQueryOrigin" json_name: "origin" }
+    field { name: "maintenance_epoch" number: 17 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 2 json_name: "maintenanceEpoch" proto3_optional: true }
+    field { name: "holder_generation" number: 18 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "holderGeneration" proto3_optional: true }
+    field { name: "holder_token" number: 19 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 4 json_name: "holderToken" proto3_optional: true }
     oneof_decl { name: "_cell_revision" }
     oneof_decl { name: "_session_revision" }
+    oneof_decl { name: "_maintenance_epoch" }
+    oneof_decl { name: "_holder_generation" }
+    oneof_decl { name: "_holder_token" }
   }
   message_type {
     name: "ReadSourceQueryAdmissionResponse"
@@ -3634,6 +3640,7 @@ file {
     value { name: "SOURCE_QUERY_ORIGIN_UNSPECIFIED" number: 0 }
     value { name: "SOURCE_QUERY_ORIGIN_SESSION" number: 1 }
     value { name: "SOURCE_QUERY_ORIGIN_ORDINARY" number: 2 }
+    value { name: "SOURCE_QUERY_ORIGIN_SCHEDULED_QUALITY" number: 3 }
   }
   enum_type {
     name: "SourceSqlSessionRejection"
