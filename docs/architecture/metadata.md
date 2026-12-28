@@ -1897,6 +1897,15 @@ and page source/sink resolution; an absent or foreign actor scope fails closed.
 No PostgreSQL `iceberg_tables` connection, metadata/manifest copy into Meta,
 dual write or local catalog fallback is used on this path.
 
+When a session carries an admitted query, nested calls, prepared creates
+and asynchronous commits retain the original query authority object,
+tenant and principal. A different authority with the same query ID cannot
+take its place. Each commit thread checks admission before starting work
+and holds its operation permit until the SDK action exits, even if the
+caller stops waiting. A distributed commit must match the recorded actor
+and, for an admitted query, its execution ID. An actor-only recovery
+session cannot borrow a foreground query permit.
+
 During signed bootstrap, the Java client checks that each ACL identity
 matches its storage key and that each catalog configuration uses the
 authorized provider, scope and object key. A single page must contain

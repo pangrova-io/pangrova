@@ -1,6 +1,12 @@
 package org.pangrova.connector.iceberg;
 
+import org.apache.iceberg.BaseMetadataTable;
 import org.apache.iceberg.BaseMetastoreCatalog;
+import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.ExpireSnapshots;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.SerializableTable;
+import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.catalog.Namespace;
@@ -93,6 +99,57 @@ final class MetaIcebergCatalog extends BaseMetastoreCatalog implements SupportsN
         } catch (IllegalStateException unavailable) {
             throw new ServiceUnavailableException("Managed Iceberg catalog unavailable: %s",
                     unavailable.getMessage());
+        }
+    }
+
+    @Override
+    public Table loadTable(TableIdentifier identifier) {
+        return managedTable(super.loadTable(identifier));
+    }
+
+    @Override
+    public Table registerTable(TableIdentifier identifier, String metadataFileLocation) {
+        return managedTable(super.registerTable(identifier, metadataFileLocation));
+    }
+
+    @Override
+    public TableBuilder buildTable(TableIdentifier identifier, Schema schema) {
+        return new BaseMetastoreCatalogTableBuilder(identifier, schema) {
+            @Override
+            public Table create() {
+                return managedTable(super.create());
+            }
+        };
+    }
+
+    private Table managedTable(Table table) {
+        if (table instanceof BaseMetadataTable) {
+            return table; // Read-only SDK metadata views have no expiration or mutation entry point.
+        }
+        if (!(table instanceof BaseTable base) || !(base.operations() instanceof MetaIcebergTableOperations)) {
+            throw new UnsupportedOperationException("Unexpected SDK table implementation for managed Meta Iceberg");
+        }
+        // Even a no-op SDK expiration refreshes the head before deleting files. A concurrent
+        // metadata-only expiration must never become a physical purge through that refresh.
+        return new ManagedTable(base, metricsReporter());
+    }
+
+    private static final class ManagedTable extends BaseTable {
+        private static final long serialVersionUID = 1L;
+
+        private ManagedTable(BaseTable base, org.apache.iceberg.metrics.MetricsReporter reporter) {
+            super(base.operations(), base.name(), reporter);
+        }
+
+        @Override
+        public ExpireSnapshots expireSnapshots() {
+            throw MetaIcebergTableOperations.unsupportedExpiration();
+        }
+
+        // BaseTable's serialization hook is package-private and is not inherited here.
+        @java.io.Serial
+        private Object writeReplace() {
+            return SerializableTable.copyOf(this);
         }
     }
 

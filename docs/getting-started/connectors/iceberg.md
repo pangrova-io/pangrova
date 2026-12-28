@@ -222,6 +222,19 @@ warehouse. Meta stores only small namespace bindings and the current/previous
 metadata-location pointer with a monotonic head revision. A concurrent
 writer whose expected pointer or revision is stale receives a commit conflict.
 
+On load and refresh, the SDK checks the table UUID, warehouse root,
+metadata location and format version against the catalog binding. Managed
+tables cannot move to a different root. A create or update acknowledgement
+must identify the submitted metadata location and expected next revision.
+A mismatch leaves the commit outcome unknown. Preserve the files and check
+the authoritative table state before attempting another operation.
+
+Keep `write.metadata.delete-after-commit.enabled` disabled. The managed
+catalog rejects automatic deletion of old metadata and direct SDK snapshot
+expiration, including transactional expiration. Use the connector's
+metadata-only expiration procedure to retire snapshots. It updates the
+catalog pointer and retains the physical files.
+
 For a Meta-managed table, SQL `DROP TABLE` removes the catalog binding.
 The connector checks the selected UUID, table root and metadata location
 before requesting the conditional removal. A stale handle cannot drop

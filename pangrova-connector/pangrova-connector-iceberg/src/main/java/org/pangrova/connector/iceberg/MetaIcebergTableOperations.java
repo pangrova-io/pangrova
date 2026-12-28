@@ -1,7 +1,11 @@
 package org.pangrova.connector.iceberg;
 
 import org.apache.iceberg.BaseMetastoreTableOperations;
+import org.apache.iceberg.MetadataUpdate;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.TableOperations;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
@@ -29,6 +33,7 @@ final class MetaIcebergTableOperations extends BaseMetastoreTableOperations {
     private long observedHeadRevision;
     private String observedMetadataLocation;
     private String observedTableUuid;
+    private ManagedTableCatalogAuthority.Table loaded;
 
     MetaIcebergTableOperations(MetaIcebergCatalog owner, TableIdentifier identifier) {
         this.owner = Objects.requireNonNull(owner, "owner");
@@ -53,6 +58,8 @@ final class MetaIcebergTableOperations extends BaseMetastoreTableOperations {
 
     @Override
     protected void doRefresh() {
+        // A failed explicit refresh must not make a subsequent current() serve stale data.
+        requestRefresh();
         var actor = owner.actor();
         var observation = owner.observe(() -> owner.authority().table(actor, namespace, table));
         if (!observation.present()) {
@@ -68,27 +75,93 @@ final class MetaIcebergTableOperations extends BaseMetastoreTableOperations {
                     identifier);
         }
         var record = observation.tables().get(0);
+        if (!namespace.equals(record.namespace()) || !table.equals(record.table())
+                || (observedTableUuid != null && !observedTableUuid.equals(record.tableUuid()))
+                || record.headRevision() < observedHeadRevision
+                || (record.headRevision() == observedHeadRevision
+                        && !record.metadataLocation().equals(observedMetadataLocation))) {
+            throw invalidBinding();
+        }
+        // Iceberg skips the loader for the current URI. Validate that binding as well.
+        if (record.metadataLocation().equals(currentMetadataLocation())
+                && (loaded == null || !loaded.location().equals(record.location())
+                        || loaded.formatVersion() != record.formatVersion())) {
+            throw invalidBinding();
+        }
+        refreshFromMetadataLocation(record.metadataLocation(), null, 0, location -> {
+            var metadata = TableMetadataParser.read(io(), location);
+            if (!record.tableUuid().equals(metadata.uuid()) || !record.location().equals(metadata.location())
+                    || record.formatVersion() != metadata.formatVersion()
+                    || !record.metadataLocation().equals(metadata.metadataFileLocation())) {
+                throw invalidBinding();
+            }
+            return metadata;
+        });
+        loaded = record;
         observedHeadRevision = record.headRevision();
         observedMetadataLocation = record.metadataLocation();
         observedTableUuid = record.tableUuid();
-        refreshFromMetadataLocation(record.metadataLocation());
+    }
+
+    private ServiceUnavailableException invalidBinding() {
+        return new ServiceUnavailableException("Invalid managed Iceberg metadata binding for %s", identifier);
+    }
+
+    @Override
+    public TableOperations temp(TableMetadata uncommitted) {
+        // A transaction can run expiration cleanup before committing the outer CAS.
+        requireNoExpiration(uncommitted);
+        return super.temp(uncommitted);
+    }
+
+    @Override
+    public void commit(TableMetadata base, TableMetadata metadata) {
+        requireNoExpiration(metadata);
+        super.commit(base, metadata);
+    }
+
+    private static void requireNoExpiration(TableMetadata metadata) {
+        // Neither the cleanup level nor a caller-supplied deletion callback is in TableMetadata.
+        if (metadata.changes().stream().anyMatch(MetadataUpdate.RemoveSnapshots.class::isInstance)) {
+            throw unsupportedExpiration();
+        }
+    }
+
+    static UnsupportedOperationException unsupportedExpiration() {
+        return new UnsupportedOperationException(
+                "Managed Meta Iceberg expiration requires the metadata-only maintenance procedure");
+    }
+
+    void commitMetadataOnlyExpiration(TableMetadata base, TableMetadata metadata) {
+        super.commit(base, metadata);
     }
 
     @Override
     protected void doCommit(TableMetadata base, TableMetadata metadata) {
         var actor = owner.actor();
-        boolean newTable = base == null;
-        String newMetadataLocation = writeNewMetadataIfRequired(newTable, metadata);
-        if (newTable) {
+        // BaseMetastoreTableOperations deletes evicted metadata immediately after a successful CAS.
+        // That history can still be referenced by readers or backups outside this SDK table.
+        if (metadata.propertyAsBoolean(TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED,
+                TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED_DEFAULT)) {
+            throw new UnsupportedOperationException("Managed Meta Iceberg catalogs cannot enable "
+                    + TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED);
+        }
+        if (base == null) {
             var namespaceObservation = owner.observe(() -> owner.authority().namespace(actor, namespace));
             if (!namespaceObservation.present()) {
                 throw new NoSuchNamespaceException("Cannot create table %s: namespace %s does not exist",
                         identifier, namespace);
             }
+            if (namespaceObservation.namespaces().size() != 1
+                    || !namespace.equals(namespaceObservation.namespaces().get(0).namespace())
+                    || metadata.uuid() == null) {
+                throw invalidBinding();
+            }
+            String newMetadataLocation = writeNewMetadataIfRequired(true, metadata);
             var receipt = owner.authority().createTable(actor, namespace, table,
                     metadata.uuid().toString(), metadata.location(), newMetadataLocation,
                     metadata.formatVersion());
-            requireApplied(receipt, "create table " + identifier);
+            requireApplied(receipt, "create table " + identifier, 1, newMetadataLocation);
             observedHeadRevision = receipt.headRevision();
             observedMetadataLocation = receipt.metadataLocation();
             observedTableUuid = metadata.uuid().toString();
@@ -103,15 +176,20 @@ final class MetaIcebergTableOperations extends BaseMetastoreTableOperations {
         if (metadata.uuid() == null || !metadata.uuid().toString().equals(observedTableUuid)) {
             throw new CommitFailedException("Cannot commit %s: table UUID changed", identifier);
         }
+        if (!base.location().equals(metadata.location())) {
+            throw new UnsupportedOperationException("Managed Iceberg tables cannot change their storage root");
+        }
+        String newMetadataLocation = writeNewMetadataIfRequired(false, metadata);
         var receipt = owner.authority().commitTable(actor, namespace, table, observedTableUuid,
                 observedHeadRevision, observedMetadataLocation, metadata.formatVersion(),
                 newMetadataLocation);
-        requireApplied(receipt, "commit table " + identifier);
+        requireApplied(receipt, "commit table " + identifier, observedHeadRevision + 1, newMetadataLocation);
         observedHeadRevision = receipt.headRevision();
         observedMetadataLocation = receipt.metadataLocation();
     }
 
-    private static void requireApplied(ManagedTableCatalogAuthority.Receipt receipt, String action) {
+    private static void requireApplied(ManagedTableCatalogAuthority.Receipt receipt, String action,
+            long expectedRevision, String expectedLocation) {
         if (receipt.outcome() == ManagedTableCatalogAuthority.Outcome.UNKNOWN) {
             // Iceberg cleans speculative manifests on ordinary service failures.
             // This pointer may already reference them, even after a lost reply.
@@ -119,5 +197,9 @@ final class MetaIcebergTableOperations extends BaseMetastoreTableOperations {
                     new IllegalStateException("Unconfirmed " + action + ": " + receipt.detail()));
         }
         MetaIcebergCatalog.requireApplied(receipt, action);
+        if (receipt.headRevision() != expectedRevision || !expectedLocation.equals(receipt.metadataLocation())) {
+            throw new CommitStateUnknownException(
+                    new IllegalStateException("Mismatched managed Iceberg receipt for " + action));
+        }
     }
 }

@@ -50,7 +50,7 @@ final class IcebergSnapshotExpiration {
         }
         var selected = new BaseTable(new StaticTableOperations(base, operations.io()), table.name());
         IcebergManifestCompatibility.requireAllRetained(selected);
-        var exact = new IcebergDeclarationTableOperations(operations, base, requireAuthority);
+        var exact = IcebergDeclarationTableOperations.forSnapshotExpiration(operations, base, requireAuthority);
         return new Prepared(configure(new BaseTable(exact, table.name()), retainLast, olderThanMs), exact);
     }
 

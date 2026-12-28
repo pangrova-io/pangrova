@@ -1,44 +1,65 @@
 package org.pangrova.connector.iceberg;
 
-import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority;
 import org.apache.iceberg.catalog.Catalog;
+import org.pangrova.common.concurrency.ThreadSafe;
+import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
+import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Actor;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
 
 import java.util.Objects;
 import java.util.function.Supplier;
 
-/**
- * Scoped per-call catalog session identity for the Meta-managed Iceberg
- * catalog. The SDK Catalog object is shared by the catalog owner, while each
- * metadata/DDL operation carries its own authenticated ConnectorSession.
- * No context is cached across calls or inherited by another session.
- */
+/** Per-call Meta catalog identity. Only a session with the original owner can enter its query. */
+@ThreadSafe
 public final class IcebergCatalogSessionScope {
-    private static final ThreadLocal<ManagedTableCatalogAuthority.Actor> CURRENT = new ThreadLocal<>();
+    private static final ThreadLocal<SessionAdmission> CURRENT = new ThreadLocal<>();
 
     private IcebergCatalogSessionScope() {}
 
-    /** Runs an action under the authenticated session actor and restores any enclosing scope. */
-    public static <T> T run(ConnectorSession session, Supplier<T> action) {
-        Objects.requireNonNull(action, "action");
-        ManagedTableCatalogAuthority.Actor actor = actor(session);
-        ManagedTableCatalogAuthority.Actor previous = CURRENT.get();
-        if (previous != null && !previous.equals(actor)) {
-            throw new SecurityException("Nested Iceberg catalog session differs from the active session");
+    private record SessionAdmission(Actor actor, ConnectorQueryAuthority owner, String queryId) {
+        private static SessionAdmission from(ConnectorSession session) {
+            if (session == null) {
+                throw new SecurityException("Managed Iceberg catalog operation requires a ConnectorSession");
+            }
+            String tenant = session.getProperties().get("tenant_id");
+            String principal = session.getUser();
+            if (tenant == null || tenant.isBlank() || principal == null || principal.isBlank()) {
+                throw new SecurityException(
+                        "Managed Iceberg catalog operation requires authenticated tenant_id and principal");
+            }
+            var query = session.getQueryAuthority().orElse(null);
+            return new SessionAdmission(new Actor(tenant, principal), query, query == null ? null : query.queryId());
         }
-        CURRENT.set(actor);
-        try {
-            return action.get();
-        } finally {
-            if (previous == null) {
-                CURRENT.remove();
-            } else {
-                CURRENT.set(previous);
+
+        private void requireLive() {
+            if (owner != null && (queryId == null || queryId.isBlank() || owner.isClosed()
+                    || !queryId.equals(owner.queryId()))) {
+                throw new SecurityException("Iceberg query admission closed or changed");
+            }
+        }
+
+        private void requireSame(SessionAdmission next) {
+            if (next == null || !actor.equals(next.actor) || owner != next.owner
+                    || !Objects.equals(queryId, next.queryId)) {
+                throw new SecurityException("Nested Iceberg catalog session differs from the active session");
+            }
+        }
+
+        private void requireCommit(DistributedWriteCommitContext context) {
+            if (!actor.tenant().equals(context.tenantId()) || !actor.principal().equals(context.principal())
+                    || owner != null && !queryId.equals(context.executionId())) {
+                throw new SecurityException("Iceberg catalog session differs from the original commit");
             }
         }
     }
 
-    /** Runs an action under the authenticated session actor and restores any enclosing scope. */
+    /** Runs an action under the authenticated session and restores any enclosing identical scope. */
+    public static <T> T run(ConnectorSession session, Supplier<T> action) {
+        return invoke(SessionAdmission.from(session), Objects.requireNonNull(action, "action"));
+    }
+
+    /** Runs an action under the authenticated session and restores any enclosing identical scope. */
     public static void run(ConnectorSession session, Runnable action) {
         run(session, () -> {
             action.run();
@@ -60,67 +81,52 @@ public final class IcebergCatalogSessionScope {
         else action.run();
     }
 
-    /** Requires an explicit authenticated actor scope for a Meta-managed catalog operation. */
-    public static ManagedTableCatalogAuthority.Actor requireCurrent() {
-        ManagedTableCatalogAuthority.Actor actor = CURRENT.get();
-        if (actor == null) {
+    /** Requires the explicitly scoped actor. An actor alone never supplies a query permit. */
+    public static Actor requireCurrent() {
+        var binding = CURRENT.get();
+        if (binding == null) {
             throw new SecurityException("Managed Iceberg catalog operation requires an authenticated session scope");
         }
-        return actor;
+        binding.requireLive();
+        return binding.actor();
     }
 
-    /** Returns the active actor when already inside a scope, or null outside one. */
-    public static ManagedTableCatalogAuthority.Actor currentOrNull() {
-        return CURRENT.get();
+    /** Binds a deferred SDK action to its original session without retaining a thread or an open permit. */
+    public static Runnable capture(Runnable action) {
+        return captureCommit(null, action);
     }
 
-    /** Runs an action under one explicit actor and restores any enclosing identical scope. */
-    public static <T> T run(ManagedTableCatalogAuthority.Actor actor, Supplier<T> action) {
-        Objects.requireNonNull(actor, "actor");
+    static Runnable captureCommit(DistributedWriteCommitContext context, Runnable action) {
         Objects.requireNonNull(action, "action");
-        ManagedTableCatalogAuthority.Actor previous = CURRENT.get();
-        if (previous != null && !previous.equals(actor)) {
-            throw new SecurityException("Nested Iceberg catalog session differs from the active session");
+        var binding = CURRENT.get();
+        if (binding != null) {
+            binding.requireLive();
+            if (context != null) binding.requireCommit(context);
         }
-        CURRENT.set(actor);
-        try {
-            return action.get();
-        } finally {
-            if (previous == null) {
-                CURRENT.remove();
-            } else {
-                CURRENT.set(previous);
-            }
-        }
-    }
-
-    /** Runs a runnable under one explicit actor and restores any enclosing identical scope. */
-    public static void run(ManagedTableCatalogAuthority.Actor actor, Runnable action) {
-        run(actor, () -> {
+        return () -> invoke(binding, () -> {
             action.run();
             return null;
         });
     }
 
-    /** Runs a captured action under its original actor; absent actor stays unscoped. */
-    public static void runCaptured(ManagedTableCatalogAuthority.Actor actor, Runnable action) {
-        if (actor == null) {
-            action.run();
-        } else {
-            run(actor, action);
+    private static <T> T invoke(SessionAdmission binding, Supplier<T> action) {
+        var active = CURRENT.get();
+        if (active != null) {
+            active.requireSame(binding);
+            active.requireLive();
+            return action.get();
         }
-    }
-
-    private static ManagedTableCatalogAuthority.Actor actor(ConnectorSession session) {
-        if (session == null) {
-            throw new SecurityException("Managed Iceberg catalog operation requires a ConnectorSession");
+        if (binding == null) return action.get();
+        binding.requireLive();
+        // A caller timing out or cancelling a Future does not mean the SDK operation has exited.
+        try (var permit = binding.owner() == null ? null : Objects.requireNonNull(binding.owner().enterOperation())) {
+            binding.requireLive();
+            CURRENT.set(binding);
+            try {
+                return action.get();
+            } finally {
+                CURRENT.remove();
+            }
         }
-        String tenant = session.getProperties().get("tenant_id");
-        String principal = session.getUser();
-        if (tenant == null || tenant.isBlank() || principal == null || principal.isBlank()) {
-            throw new SecurityException(
-                    "Managed Iceberg catalog operation requires authenticated tenant_id and principal");
-        }
-        return new ManagedTableCatalogAuthority.Actor(tenant, principal);
     }
 }

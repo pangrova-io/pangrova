@@ -19,6 +19,7 @@ final class IcebergDeclarationTableOperations implements TableOperations {
     private final IcebergOutputTableHandle handle;
     private final TableMetadata exactBase;
     private final Runnable requireAuthority;
+    private final boolean metadataOnlyExpiration;
     private TableMetadata acknowledgedMetadata;
 
     IcebergDeclarationTableOperations(TableOperations delegate, IcebergOutputTableHandle handle) {
@@ -26,14 +27,31 @@ final class IcebergDeclarationTableOperations implements TableOperations {
         this.handle = Objects.requireNonNull(handle, "handle");
         this.exactBase = null;
         this.requireAuthority = () -> {};
+        this.metadataOnlyExpiration = false;
     }
 
     IcebergDeclarationTableOperations(TableOperations delegate, TableMetadata exactBase, Runnable requireAuthority) {
+        this(delegate, exactBase, requireAuthority, false);
+    }
+
+    static IcebergDeclarationTableOperations forSnapshotExpiration(
+            TableOperations delegate, TableMetadata exactBase, Runnable requireAuthority) {
+        return new IcebergDeclarationTableOperations(delegate, exactBase, requireAuthority, true);
+    }
+
+    private IcebergDeclarationTableOperations(TableOperations delegate, TableMetadata exactBase,
+            Runnable requireAuthority, boolean metadataOnlyExpiration) {
+        this.metadataOnlyExpiration = metadataOnlyExpiration;
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.handle = null;
         this.exactBase = Objects.requireNonNull(exactBase, "exactBase");
         Objects.requireNonNull(exactBase.metadataFileLocation(), "exactBase metadata file");
         this.requireAuthority = Objects.requireNonNull(requireAuthority, "requireAuthority");
+    }
+
+    @Override
+    public TableOperations temp(TableMetadata uncommitted) {
+        return delegate instanceof MetaIcebergTableOperations ? delegate.temp(uncommitted) : this;
     }
 
     @Override
@@ -57,7 +75,11 @@ final class IcebergDeclarationTableOperations implements TableOperations {
         // A concurrent ALTER after checked(base) makes the backend CAS fail.
         // The SDK may retry a fresh data-only base, but checked(refresh())
         // rejects a changed declaration before any subsequent commit attempt.
-        delegate.commit(base, metadata);
+        if (metadataOnlyExpiration && delegate instanceof MetaIcebergTableOperations managed) {
+            managed.commitMetadataOnlyExpiration(base, metadata);
+        } else {
+            delegate.commit(base, metadata);
+        }
         acknowledgedMetadata = metadata;
     }
 
