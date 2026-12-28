@@ -767,6 +767,13 @@ proposal with an earlier timestamp would regress the registry clock.
 A proposal at or beyond the deadline cannot apply. This proof only clears
 the local block. It cannot authorize dispatch or certify physical exit.
 
+When an execution renewal overlaps shutdown, its caller can wait for the
+single membership transition already in flight. Waiting ends at the earlier
+of the original operation deadline and the previous lease expiry. Only a
+newer acknowledged revision of the same process fence can confirm the
+transition. A missing reply leaves the renewal unconfirmed even if a later
+lookup resolves it. Draining continues to block new admission.
+
 Acquisition, takeover, renewal and release commit the ownership change
 and its receipt together. An absent hot receipt only establishes absence
 when the archive is empty or the current archive root also proves that

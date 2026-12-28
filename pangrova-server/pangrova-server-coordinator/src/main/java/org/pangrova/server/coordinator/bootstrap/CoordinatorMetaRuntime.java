@@ -365,16 +365,28 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
 
     /** Exact execution-owner authority for the single Meta anchor store. */
     MetaExecutionAnchorStore.Authority executionAnchorAuthority(int maxAnchors, MetaCallDeadline workflow) {
-        // A selected renewal temporarily clears local admission. Join only that transition,
-        // outside the runtime monitor and within this operation's original budget.
         workflow.requireLive();
-        if (!registeredLeaseLive()) requireConfirmedReady(workflow);
-        synchronized (this) {
-            workflow.requireLive();
-            ExecutionOwnerClient owner = executionOwner(maxAnchors);
-            return new MetaExecutionAnchorStore.Authority(owner, session.expectedPrivatePeerFence(),
-                    java.util.Optional.of(session), this::requireConfirmedReady);
+        var selected = session;
+        if (selected == null || closed || retired) {
+            throw new IllegalStateException("Coordinator Meta execution membership unavailable");
         }
+        // Drain holds the runtime monitor across the membership RPC. Join only that
+        // selected transition under the caller's budget. Fresh grants still require Ready.
+        if (!registeredLeaseLive()) {
+            if (stopping) {
+                selected.requireConfirmedRegistration(workflow);
+            } else {
+                requireConfirmedReady(workflow);
+            }
+        }
+        var fence = selected.expectedPrivatePeerFence();
+        var owner = executionRoute.on(client).executionOwner(fence, maxAnchors);
+        workflow.requireLive();
+        if (selected != session || !registeredLeaseLive() || !fence.equals(selected.expectedPrivatePeerFence())) {
+            throw new IllegalStateException("Coordinator Meta execution authority changed");
+        }
+        return new MetaExecutionAnchorStore.Authority(owner, fence,
+                java.util.Optional.of(selected), this::requireConfirmedReady);
     }
 
     /** Original selected query-journal client on the same authenticated channel. */

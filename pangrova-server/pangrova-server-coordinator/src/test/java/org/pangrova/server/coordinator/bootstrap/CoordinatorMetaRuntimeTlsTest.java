@@ -3215,6 +3215,99 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     @Test
+    void existingAnchorJoinsDrainAndDrainingRenewalWithoutReopeningAdmission() throws Exception {
+        try (var fixture = new Fixture()) {
+            var runtime = fixture.runtime;
+            runtime.start(18080);
+            var first = runtime.executionAnchorAuthority(8, executionBudget());
+            var executor = ManagedExecutorFactory.newSingleThreadExecutor("execution-drain");
+            var waiter = ManagedExecutorFactory.newSingleThreadExecutor("execution-authority");
+            var entered = new CountDownLatch(1);
+            var drainRelease = new CountDownLatch(1);
+            var renewRelease = new CountDownLatch(1);
+            try {
+                fixture.coordinator.beforeDrainReply.set(() -> {
+                    entered.countDown();
+                    await().pollInterval(Duration.ofMillis(10)).atMost(Duration.ofSeconds(3))
+                            .until(() -> drainRelease.getCount() == 0);
+                });
+                var draining = executor.submit(runtime::beginDrain);
+                assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+                assertThat(runtime.registeredLeaseLive()).isFalse();
+                var budget = executionBudget();
+                var pending = waiter.submit(() -> runtime.executionAnchorAuthority(8, budget));
+                assertThatThrownBy(() -> pending.get(75, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+                assertThatThrownBy(() -> first.requireReady().accept(executionBudget()))
+                        .isInstanceOf(IllegalStateException.class);
+                drainRelease.countDown();
+                draining.get(2, TimeUnit.SECONDS);
+                assertThat(pending.get(2, TimeUnit.SECONDS).fence()).isEqualTo(first.fence());
+
+                holdNextRenewal(fixture, renewRelease);
+                var current = executionBudget();
+                var renewing = waiter.submit(() -> runtime.executionAnchorAuthority(8, current));
+                assertThatThrownBy(() -> renewing.get(75, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+                renewRelease.countDown();
+                var confirmed = renewing.get(2, TimeUnit.SECONDS);
+                assertThat(confirmed.client()).isSameAs(first.client());
+                assertThat(confirmed.fence()).isEqualTo(first.fence());
+                assertThatThrownBy(() -> confirmed.requireReady().accept(current))
+                        .isInstanceOf(IllegalStateException.class);
+            } finally {
+                drainRelease.countDown();
+                renewRelease.countDown();
+                executor.shutdownNow();
+                waiter.shutdownNow();
+                assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(waiter.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
+    @Test
+    void laterResolutionCannotReviveAnUnconfirmedDrainingRenewal() throws Exception {
+        try (var fixture = new Fixture()) {
+            var runtime = fixture.runtime;
+            runtime.start(18080);
+            runtime.beginDrain();
+            var first = runtime.executionAnchorAuthority(8, executionBudget());
+            var waiter = ManagedExecutorFactory.newSingleThreadExecutor("uncertain-drain-renewal");
+            var release = new CountDownLatch(1);
+            try {
+                holdNextRenewal(fixture, release);
+                var shortBudget = Duration.ofMillis(75);
+                var limited = MetaCallDeadline.start(MetaCallDeadline.absoluteAfter(shortBudget), shortBudget);
+                assertThatThrownBy(() -> runtime.executionAnchorAuthority(8, limited))
+                        .isInstanceOf(IllegalStateException.class);
+                fixture.coordinator.withholdRenewal = true;
+                int renewals = fixture.coordinator.renews.get();
+                var budget = executionBudget();
+                var pending = waiter.submit(() -> runtime.executionAnchorAuthority(8, budget));
+                assertThatThrownBy(() -> pending.get(75, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+                release.countDown();
+                assertThatThrownBy(() -> pending.get(1, TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(IllegalStateException.class);
+                await().atMost(Duration.ofSeconds(2)).until(() -> fixture.coordinator.renewalLookups.get() > 0);
+                assertThat(fixture.coordinator.renews).hasValue(renewals);
+                assertThatThrownBy(() -> runtime.executionAnchorAuthority(8, executionBudget()))
+                        .isInstanceOf(IllegalStateException.class);
+                fixture.coordinator.withholdRenewal = false;
+                await().pollInterval(Duration.ofMillis(10)).atMost(Duration.ofSeconds(2))
+                        .until(runtime::registeredLeaseLive);
+                assertThat(runtime.executionAnchorAuthority(8, executionBudget()).fence()).isEqualTo(first.fence());
+                assertThatThrownBy(() -> runtime.executionAnchorAuthority(8, limited))
+                        .isInstanceOf(io.grpc.StatusRuntimeException.class);
+                assertThat(runtime.readyLeaseLive()).isFalse();
+            } finally {
+                fixture.coordinator.withholdRenewal = false;
+                release.countDown();
+                waiter.shutdownNow();
+                assertThat(waiter.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
+    @Test
     void executionAuthorityRetainsTheOriginalFenceAndBudgetAcrossRenewal() throws Exception {
         try (var fixture = new Fixture()) {
             var runtime = fixture.runtime;
@@ -4307,6 +4400,7 @@ final class CoordinatorMetaRuntimeTlsTest {
         volatile boolean denyRetirement;
         volatile boolean unavailableRetirement;
         private CoordinatorMembershipMutationRequest lostRequest;
+        final AtomicReference<Runnable> beforeDrainReply = new AtomicReference<>();
         final AtomicReference<Runnable> beforeRenewalReply = new AtomicReference<>();
         volatile String enrolledIncarnation = INCARNATION;
         volatile CoordinatorProcessFence predecessor;
@@ -4410,6 +4504,8 @@ final class CoordinatorMetaRuntimeTlsTest {
                     current = receipt(request, CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING,
                             request.getBeginDrain().getExpected().getIdentity(), current.getRegistrationSha256(),
                             current.getRegistrationRevision(), 0L);
+                    Runnable held = beforeDrainReply.getAndSet(null);
+                    if (held != null) held.run();
                     if (loseDrainReply) {
                         lostRequest = request;
                         loseDrainReply = false;

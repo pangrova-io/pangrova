@@ -332,7 +332,9 @@ public final class CoordinatorMembershipSession {
         @GuardedBy("this")
         private boolean catalogReady;
         @GuardedBy("this")
-        private ReadyTransition transition;
+        private MembershipTransition transition;
+        @GuardedBy("this")
+        private MembershipTransition registration;
         @GuardedBy("this")
         private long epoch = 1;
 
@@ -356,7 +358,7 @@ public final class CoordinatorMembershipSession {
             requirePoll(expected, false);
             var previous = ready;
             long selected = invalidate();
-            if (previous != null) transition = new ReadyTransition(previous, selected);
+            if (previous != null) transition = new MembershipTransition(previous, selected);
             return selected;
         }
 
@@ -366,13 +368,20 @@ public final class CoordinatorMembershipSession {
             }
         }
 
-        synchronized void suspendForRpc(boolean renew) {
-            if (renew && ready != null) transition = new ReadyTransition(ready, 0);
+        synchronized void suspendForRpc(boolean renew, boolean drain) {
+            if ((renew || drain) && registered != null) {
+                registration = new MembershipTransition(registered, 0);
+            }
+            if (renew && ready != null) transition = new MembershipTransition(ready, 0);
             ready = null;
             registered = null;
         }
 
-        synchronized void finishRenewal() {
+        synchronized void finishMembershipChange() {
+            if (registration != null) {
+                registration.complete(registered);
+                registration = null;
+            }
             // A renewal concurrent with a changed interval cannot restore the old catalog cut.
             if (transition != null && (transition.installation == 0 || registered == null)) finishTransition();
         }
@@ -383,8 +392,7 @@ public final class CoordinatorMembershipSession {
 
         private void finishTransition() {
             if (transition != null) {
-                transition.confirmed = ready;
-                transition.completed.countDown();
+                transition.complete(ready);
                 transition = null;
             }
         }
@@ -404,31 +412,36 @@ public final class CoordinatorMembershipSession {
 
     // A waiter joins only an already selected renewal or a verified nonempty interval.
     // Failure completes it without a grant. Later resolution cannot revive that waiter.
-    private static final class ReadyTransition {
+    private static final class MembershipTransition {
         private final Admission previous;
         private final long installation;
         private final CountDownLatch completed = new CountDownLatch(1);
         private Admission confirmed;
 
-        ReadyTransition(Admission previous, long installation) {
+        MembershipTransition(Admission previous, long installation) {
             this.previous = previous;
             this.installation = installation;
+        }
+
+        void complete(Admission current) {
+            confirmed = current;
+            completed.countDown();
         }
 
         Admission await(MetaCallDeadline workflow) {
             long remaining = Math.min(previous.deadline().remainingNanos(), workflow.remainingNanos());
             try {
                 if (!completed.await(remaining, TimeUnit.NANOSECONDS)) {
-                    throw new IllegalStateException("Coordinator Ready transition wait expired");
+                    throw new IllegalStateException("Coordinator membership transition wait expired");
                 }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
-                throw new IllegalStateException("Coordinator Ready transition wait interrupted", interrupted);
+                throw new IllegalStateException("Coordinator membership transition wait interrupted", interrupted);
             }
             previous.deadline().requireLive();
             if (confirmed == null || !previous.fence().equals(confirmed.fence())
                     || Long.compareUnsigned(confirmed.revision(), previous.revision()) <= 0) {
-                throw new IllegalStateException("Original Coordinator Ready transition was not confirmed");
+                throw new IllegalStateException("Original Coordinator membership transition was not confirmed");
             }
             return confirmed;
         }
@@ -474,14 +487,23 @@ public final class CoordinatorMembershipSession {
 
     /** Recheck Ready for a tenant read or an accepted query, joining at most one selected transition. */
     public void requireConfirmedReady(MetaCallDeadline workflow) {
+        requireConfirmedAdmission(workflow, true);
+    }
+
+    /** Recheck an existing execution across one hard renewal or drain. Grants no new admission. */
+    public void requireConfirmedRegistration(MetaCallDeadline workflow) {
+        requireConfirmedAdmission(workflow, false);
+    }
+
+    private void requireConfirmedAdmission(MetaCallDeadline workflow, boolean ready) {
         Admission admitted;
-        ReadyTransition transition;
+        MembershipTransition selected;
         synchronized (gate) {
-            admitted = gate.ready;
-            transition = gate.transition;
+            admitted = ready ? gate.ready : gate.registered;
+            selected = ready ? gate.transition : gate.registration;
         }
-        if (admitted == null && transition != null) admitted = transition.await(workflow);
-        requireSourceAdmission(admitted, true, workflow);
+        if (admitted == null && selected != null) admitted = selected.await(workflow);
+        requireSourceAdmission(admitted, ready, workflow);
     }
 
     /**
@@ -502,7 +524,7 @@ public final class CoordinatorMembershipSession {
             return enter(base().setRenew(CoordinatorRenew.newBuilder().setExpected(current.getFence())
                     .setLeaseMillis(leaseMillis)).build(), deadline);
         } finally {
-            gate.finishRenewal();
+            gate.finishMembershipChange();
         }
     }
 
@@ -514,8 +536,12 @@ public final class CoordinatorMembershipSession {
                 && current.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY) {
             throw new IllegalStateException("Coordinator cannot begin another drain");
         }
-        return enter(base().setBeginDrain(CoordinatorBeginDrain.newBuilder().setExpected(current.getFence())).build(),
-                deadline);
+        try {
+            var drain = CoordinatorBeginDrain.newBuilder().setExpected(current.getFence());
+            return enter(base().setBeginDrain(drain).build(), deadline);
+        } finally {
+            gate.finishMembershipChange();
+        }
     }
 
     /** Retiring the registry member proves no physical query, task or provider drain. */
@@ -693,7 +719,7 @@ public final class CoordinatorMembershipSession {
 
     private CoordinatorMembershipReceipt enter(CoordinatorMembershipMutationRequest action, Instant deadline,
             Runnable beforeMutation, PendingCatalogInstall install) {
-        gate.suspendForRpc(action.hasRenew());
+        gate.suspendForRpc(action.hasRenew(), action.hasBeginDrain());
         // One cap covers both the exact enrollment round trip and mutation. A catalog workflow
         // may materialize for longer outside this monitor, but cannot monopolize hard renewal here.
         long started = monotonicClock.getAsLong();
