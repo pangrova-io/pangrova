@@ -8,6 +8,7 @@ use meta_protocol::storage::PersistedLogId;
 mod catalog_mutation;
 mod file_registry;
 mod managed;
+mod quality;
 mod semantic;
 mod session;
 mod task;
@@ -87,6 +88,32 @@ impl Transition<'_> {
         Ok(replay)
     }
 
+    fn admit_ddl(
+        &mut self,
+        selected: &mut Selected<'_, '_>,
+    ) -> Result<Option<Mutation>, PlanError> {
+        let cmd = self.cmd;
+        // live_freeze reads the shared source receipt budget to decode the old
+        // freeze receipt. The common gate (replay/conflict) or source writer
+        // (new mutation) owns the single comparison of that same pinned key.
+        // Keep the original freeze receipt and every other authority preimage.
+        let budget =
+            state::receipt_budget_key(selected.generation, SECURITY_SOURCE_PUBLICATION_SCOPE)
+                .map_err(err)?;
+        selected.raw.remove(&(Family::State, budget));
+        if let Some(receipt) = self.admit(selected)? {
+            if cmd.intent.require_outcome(&receipt.outcome).is_err() {
+                return Err(PlanError::Denied);
+            }
+            return Ok(Some(Mutation {
+                changes: Vec::new(),
+                receipt,
+                entered_now: false,
+            }));
+        }
+        Ok(None)
+    }
+
     pub(super) fn plan(&mut self, selected: &mut Selected<'_, '_>) -> Result<Mutation, PlanError> {
         match &self.cmd.intent {
             SourceIntent::Accept(i) => self.accept(selected, i),
@@ -101,6 +128,7 @@ impl Transition<'_> {
             SourceIntent::AttestSubject(subject) => self.attest_subject(selected, subject),
             SourceIntent::SqlSession(i) => self.sql_session(selected, i),
             SourceIntent::FreezeQuery(i) => self.freeze_query(selected, i),
+            SourceIntent::Quality(i) => self.quality_mutation(selected, i),
             SourceIntent::Semantic(i) => self.semantic_mutation(selected, i),
             SourceIntent::ManagedIcebergCatalog(i) => self.managed_iceberg_catalog(selected, i),
             SourceIntent::ManagedFormat(_)

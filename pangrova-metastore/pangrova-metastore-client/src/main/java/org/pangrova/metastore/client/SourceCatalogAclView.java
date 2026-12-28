@@ -323,6 +323,11 @@ public final class SourceCatalogAclView {
             return schema != null && table != null && authorizedScope("CREATE_TABLE", catalog, schema, table);
         }
 
+        /** A grant bound only to an old table name cannot authorize a replacement UUID. */
+        public boolean canAlterAllTables(String catalog, String schema) {
+            return schema != null && authorizedScope("ALTER", catalog, schema, null);
+        }
+
         public boolean canAlterTable(String catalog, String schema, String table) {
             return schema != null && table != null && authorizedScope("ALTER", catalog, schema, table);
         }

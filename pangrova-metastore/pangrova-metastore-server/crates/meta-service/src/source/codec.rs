@@ -263,6 +263,11 @@ pub(super) fn receipt(
             exclusive_namespace_sha256: exclusive_namespace_sha256.to_vec(),
             custody_root_sha256: custody_root_sha256.to_vec(),
         }),
+        SourceOutcome::Quality(outcome) => O::QualityRule(wire::SourceQualityRuleOutcome {
+            action: outcome.action.into(),
+            rule_id: outcome.rule_id,
+            committed_at: Some(wire_time(outcome.committed_at)),
+        }),
         SourceOutcome::Semantic(outcome) => O::Semantic(wire::SourceSemanticOutcome {
             action: outcome.action.into(),
             version: outcome.version,

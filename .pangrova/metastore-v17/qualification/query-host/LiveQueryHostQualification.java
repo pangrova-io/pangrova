@@ -40,20 +40,22 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
         var fault = loss ? LostTaskWindowReplies.install(unresolved) : null;
         boolean remote = loss || args.length == 2 && args[1].equals("--native-worker");
         boolean alter = args.length == 2 && args[1].equals("--catalog-alter");
+        boolean quality = args.length == 2 && args[1].equals("--quality");
         boolean semantic = args.length == 2 && args[1].equals("--semantic");
-        if (!remote && !alter && !semantic && args.length != 1) throw new IllegalArgumentException("Unexpected qualification mode");
+        if (!remote && !alter && !semantic && !quality && args.length != 1) throw new IllegalArgumentException("Unexpected qualification mode");
         LiveMetaQueryHost.verifyDedicatedStoreSelection();
         ensureDockerAvailable();
         try (var bucket = VersionedTestBucket.start("query-journal");
              var frames = semantic || remote ? VersionedTestBucket.start("source-frame") : null;
-             var catalog = alter || semantic ? VersionedTestBucket.start("catalog-config") : null) {
+             var warehouse = quality ? VersionedTestBucket.start("quality-warehouse") : null;
+             var catalog = alter || semantic || quality ? VersionedTestBucket.start("catalog-config") : null) {
             var location = bucket.location();
             var storage = new JournalStorage(location, bucket::versions, bucket::readExact);
             var routes = new Routes(location, bucket::newProvider, VersionedTestBucket::unusedProvider,
                     Optional.ofNullable(frames).map(VersionedTestBucket::location),
-                    Optional.ofNullable(catalog).map(VersionedTestBucket::location));
+                    Optional.ofNullable(catalog).map(VersionedTestBucket::location), quality);
             Optional<LiveQueryHostScenario.CatalogSeed> seed =
-                    Optional.ofNullable(catalog).map(seedBucket -> new LiveCatalogSeed(seedBucket, alter));
+                    Optional.ofNullable(catalog).map(seedBucket -> new LiveCatalogSeed(seedBucket, alter, Optional.ofNullable(warehouse)));
             var worker = new LiveWorkerMembership();
             var process = remote ? new LiveWorkerProcess() : null;
             var scenario = new LiveQueryHostScenario<Journals>(
@@ -70,6 +72,16 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                 assertEquals(0, refusal.getSuppressed().length);
             } else {
                 RustMetaServerWorkerRegistryWatchInteropTest.qualify(Path.of(args[0]), Optional.of(scenario));
+            }
+            if (quality) {
+                var versions = warehouse.versions();
+                assertEquals(1, versions.size());
+                var bytes = warehouse.readExact(versions.get(0), Duration.ofSeconds(5));
+                var metadata = org.apache.iceberg.TableMetadataParser.fromJson(
+                        new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
+                var saved = Files.readString(Path.of(args[0]).resolve("quality-owner-binding"));
+                assertEquals(metadata.uuid(), saved.split("/")[0]);
+                System.out.println("PASS SQL quality identity matches exact native Iceberg metadata UUID");
             }
             if (remote) verifyTaskWindow(Path.of(args[0]), frames, fault, unresolved);
             if (semantic) {
@@ -172,7 +184,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             published.requireClosed(source);
             var show = published.journal().verify(source, reader, provider,
                     observation.enrollment(), storage);
-            assertEquals(routes.catalog().isPresent() && !routes.semantic(), published.alteration().isPresent());
+            assertEquals(routes.catalog().isPresent() && !routes.semantic() && !routes.quality(), published.alteration().isPresent());
             if (published.alteration().isEmpty()) return new Journals(show, Optional.empty());
             var alteration = published.alteration().orElseThrow().verify(source, reader, provider,
                     observation.enrollment(), storage);
@@ -186,14 +198,14 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             var remaining = all.stream().filter(version -> !version.equals(missing)).toList();
             boolean semantic = routes.semantic();
             int expected = process != null || routes.catalog().isPresent() ? 6 : 4;
-            assertEquals(semantic ? 16 : expected, all.size());
+            assertEquals(routes.quality() ? 14 : semantic ? 16 : expected, all.size());
             assertEquals(all.size() - 1, remaining.size());
             LiveHistoryProcess.verify(configuration(reader, routes), published, () -> {
                 assertEquals(all, bucket.versions());
                 bucket.removeExact(missing);
                 assertEquals(remaining, bucket.versions());
             });
-            if (semantic) {
+            if (semantic || routes.quality()) {
                 org.assertj.core.api.Assertions.assertThat(bucket.versions())
                         .containsAll(remaining).hasSize(remaining.size() + 2);
             } else {

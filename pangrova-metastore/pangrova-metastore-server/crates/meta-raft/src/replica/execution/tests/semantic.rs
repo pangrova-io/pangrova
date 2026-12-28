@@ -1,23 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Real signed bootstrap, foreground attestation, accepted journal and coordinator work.
 //! The provider supplies a controlled exact version; this is not a cloud qualification.
+use super::ddl::*;
 use super::*;
 use meta_protocol::{
-    journal::{
-        acceptance::{JournalProviderActor, JournalTransfer, QueryJournalDraft},
-        command::JournalEventSelector,
-        provider::{query_journal_provider_key, QueryJournalProviderAuthority},
-    },
+    journal::acceptance::JournalProviderActor,
     object::{ImmutableObjectRef, ImmutableObjectTarget},
     source::{
         acl::{AclCell, AclIdentity, TableIdentity},
         bootstrap::import::SourceBootstrapCell,
         policy::source_scope_policy_key,
-        publication::{DdlExecutionOwner, SourceAuthorityReceipt},
+        publication::DdlExecutionOwner,
         query::OriginalQueryAdmission,
         semantic::*,
         session::SessionActor,
-        subject::SourceSubjectAttestation,
     },
 };
 use sha2::{Digest, Sha256};
@@ -65,84 +61,6 @@ async fn actual_semantic_definition_requires_a_live_attested_statement_and_exact
     Box::pin(run_original_query_journal(JournalScenario::Semantic)).await;
 }
 
-async fn work(
-    db: &GroupDb,
-    sm: &RaftReplica,
-    f: &mut QualifiedExecutionFixture,
-    owner: &DdlExecutionOwner,
-) {
-    let key = state::authoritative_anchor_key(generation(db), &owner.execution_id).unwrap();
-    let grant = AnchorState::decode(&value(db, Family::State, &key))
-        .unwrap()
-        .1;
-    let action = ExecutionAction::ReserveCoordinatorWork {
-        old: owner::ExpectedExecution {
-            owner_id: owner.owner_id.clone(),
-            owner_incarnation: owner.owner_incarnation.clone(),
-            token: owner.fence,
-            version: grant.version,
-        },
-        domain_id: "12345678-1234-4234-9234-123456789abc".into(),
-    };
-    let result = f
-        .operation(
-            db,
-            sm,
-            format!("work-{}", owner.execution_id).as_bytes(),
-            &owner.execution_id,
-            action,
-            5,
-            20,
-        )
-        .await;
-    assert!(
-        matches!(&result, TypedResponse::ExecutionOwner(_)),
-        "{result:?}"
-    );
-}
-
-async fn attest(
-    db: &GroupDb,
-    sm: &RaftReplica,
-    f: &mut QualifiedExecutionFixture,
-    route: &MetaScopeRoute,
-    admission: &OriginalQueryAdmission,
-    issuer: &SessionActor,
-    intent: &SemanticIntent,
-) {
-    let proof = admission.evidence().unwrap();
-    let subject = SourceSubjectAttestation {
-        tenant: admission.owner.tenant.clone(),
-        principal: admission.owner.principal.clone(),
-        issuer_certificate_sha256: issuer.issuer_certificate_sha256,
-        issuer_enrollment_revision: issuer.enrollment_revision,
-        query_operation_id: admission.query_operation_id.clone(),
-        session_id: proof.session_id,
-        session_revision: proof.session_revision,
-        original_query_admission_sha256: admission.commitment().unwrap(),
-        authenticated_at: admission.admitted_at,
-        admitted_at: admission.admitted_at,
-        expires_at: admission.expires_at,
-        statement_sha256: intent.statement_sha256().unwrap(),
-    };
-    let operation = subject.issuance_operation_id().unwrap();
-    let result = source_fixture_command(
-        db,
-        sm,
-        f,
-        route,
-        issuer.issuer_certificate_sha256,
-        SourceIntent::AttestSubject(subject),
-        operation,
-        5,
-    )
-    .await;
-    assert!(
-        matches!(&result, TypedResponse::SourceAuthority(_)),
-        "{result:?}"
-    );
-}
-
 fn command(
     db: &GroupDb,
     f: &QualifiedExecutionFixture,
@@ -163,40 +81,6 @@ fn command(
     };
     cmd.intent_sha256 = cmd.digest().unwrap();
     cmd
-}
-
-async fn submit(
-    sm: &RaftReplica,
-    f: &mut QualifiedExecutionFixture,
-    cmd: &SourceAuthorityCommand,
-) -> TypedResponse {
-    apply(sm, &mut f.root, TypedCommand::SourceAuthority(cmd.clone())).await
-}
-fn receipt(response: TypedResponse) -> SourceAuthorityReceipt {
-    let TypedResponse::SourceAuthority(receipt) = response else {
-        panic!("expected original semantic receipt, got {response:?}")
-    };
-    receipt
-}
-fn denied(response: TypedResponse) {
-    assert!(
-        matches!(response, TypedResponse::SourceAuthorityRejected { .. }),
-        "{response:?}"
-    );
-}
-
-async fn snapshot(sm: &mut RaftReplica, f: &mut QualifiedExecutionFixture) {
-    let rows = sm.qualification_records().await.unwrap();
-    let (_, membership) = sm.applied_state().await.unwrap();
-    let next = crate::replica::snapshot::fixture::admin::id(f.root.next_index);
-    let snapshot = sm
-        .fixture_snapshot(Some(next), membership, rows)
-        .await
-        .unwrap();
-    sm.install_snapshot(&snapshot.meta, snapshot.snapshot)
-        .await
-        .unwrap();
-    f.root.next_index += 1;
 }
 
 pub(super) async fn exercise(
@@ -277,7 +161,16 @@ pub(super) async fn exercise(
     let reserve = create(SemanticAction::Reserve);
     let reserve_cmd = command(db, f, route, reserve.clone());
     denied(submit(sm, f, &reserve_cmd).await);
-    attest(db, sm, f, route, &admission, &issuer, &reserve).await;
+    attest(
+        db,
+        sm,
+        f,
+        route,
+        &admission,
+        &issuer,
+        reserve.statement_sha256().unwrap(),
+    )
+    .await;
     denied(submit(sm, f, &reserve_cmd).await);
     work(db, sm, f, &owner).await;
     let mut forged = reserve.clone();
@@ -368,10 +261,12 @@ pub(super) async fn exercise(
         .unwrap()
         .is_none());
     let context = Publisher {
-        db,
-        route,
-        issuer: &issuer,
-        journal_actor,
+        session: Foreground {
+            db,
+            route,
+            issuer: &issuer,
+            journal_actor,
+        },
         original: &request,
     };
     for (serial, expected, epoch) in [(1, None, Some(1)), (2, None, None), (3, Some(1), Some(2))] {
@@ -398,10 +293,7 @@ pub(super) async fn exercise(
 }
 
 struct Publisher<'a> {
-    db: &'a GroupDb,
-    route: &'a MetaScopeRoute,
-    issuer: &'a SessionActor,
-    journal_actor: JournalProviderActor,
+    session: Foreground<'a>,
     original: &'a SemanticRequest,
 }
 
@@ -414,70 +306,11 @@ impl Publisher<'_> {
         expected_epoch: Option<u64>,
         definition_sha256: [u8; 32],
     ) -> SourceAuthorityCommand {
-        use meta_protocol::source::{
-            query::{FreezeQueryIntent, QueryOrigin},
-            session::{SqlProperties, SqlProperty},
-        };
-        let db = self.db;
-        let query = format!("publish-semantic-{serial}");
-        let freeze = FreezeQueryIntent {
-            actor: self.issuer.clone(),
-            query_operation_id: query.as_bytes().to_vec(),
-            origin: QueryOrigin::Session {
-                id: [23; 16],
-                revision: 0,
-            },
-            raw_request_fingerprint: Sha256::digest(query.as_bytes()).into(),
-            effective_properties: SqlProperties(vec![SqlProperty::Catalog("lake".into())]),
-        };
-        let operation = freeze.shared_operation_id().unwrap();
-        receipt(
-            source_fixture_command(
-                db,
-                sm,
-                f,
-                self.route,
-                self.issuer.issuer_certificate_sha256,
-                SourceIntent::FreezeQuery(freeze),
-                operation,
-                5,
-            )
-            .await,
-        );
-        let key =
-            meta_protocol::source::query::admission_key(generation(db), query.as_bytes()).unwrap();
-        let (_, admission) =
-            OriginalQueryAdmission::decode(&value(db, Family::State, &key)).unwrap();
-        let acquire = f
-            .operation(
-                db,
-                sm,
-                query.as_bytes(),
-                &query,
-                ExecutionAction::AcquireTenant {
-                    tenant_id: admission.owner.tenant.clone(),
-                    max_concurrent_queries: 32,
-                    lease_millis: 20_000,
-                },
-                5,
-                20,
-            )
+        let (owner, admission, acceptance_sha256) = self
+            .session
+            .begin(sm, f, serial, format!("publish-semantic-{serial}"))
             .await;
-        let TypedResponse::ExecutionOwner(owner) = acquire else {
-            panic!("expected publish owner: {acquire:?}")
-        };
-        let ExecutionOwnerOutcome::Anchor { anchor, .. } = owner.outcome else {
-            panic!("missing publish anchor")
-        };
-        let owner = DdlExecutionOwner {
-            execution_id: query,
-            owner_id: anchor.owner_id,
-            owner_incarnation: anchor.owner_incarnation,
-            fence: anchor.fencing_token,
-            coordinator_certificate_sha256: f.certificate,
-            coordinator_enrollment_revision: f.enrollment_revision,
-        };
-        let acceptance_sha256 = Box::pin(self.accept(sm, f, &owner, &admission, serial)).await;
+        let db = self.session.db;
         let intent = SemanticIntent {
             request: SemanticRequest {
                 owner: owner.clone(),
@@ -489,123 +322,17 @@ impl Publisher<'_> {
                 expected_epoch,
             },
         };
-        attest(db, sm, f, self.route, &admission, self.issuer, &intent).await;
-        work(db, sm, f, &owner).await;
-        command(db, f, self.route, intent)
-    }
-
-    async fn accept(
-        &self,
-        sm: &RaftReplica,
-        f: &mut QualifiedExecutionFixture,
-        owner: &DdlExecutionOwner,
-        admission: &OriginalQueryAdmission,
-        serial: u8,
-    ) -> [u8; 32] {
-        let db = self.db;
-        let actor = &self.journal_actor;
-        let (_, authority) = QueryJournalProviderAuthority::decode(&value(
+        attest(
             db,
-            Family::State,
-            &query_journal_provider_key(generation(db)).unwrap(),
-        ))
-        .unwrap();
-        let policy = authority.policy;
-        let query = &owner.execution_id;
-        let event_id = [serial; 16];
-        let content_sha256 = admission.scoped_request_fingerprint;
-        let hex = |b: &[u8]| b.iter().map(|v| format!("{v:02x}")).collect::<String>();
-        let target = ImmutableObjectTarget {
-            provider: policy.provider,
-            scope_sha256: policy.scope_sha256,
-            object_key: format!(
-                "{}/{}/{}/{}.json",
-                policy.key_prefix,
-                hex(&Sha256::digest(query.as_bytes())),
-                hex(&event_id),
-                hex(&content_sha256)
-            ),
-            size_bytes: 42,
-            content_sha256,
-        };
-        let acceptance_sha256 = Sha256::digest(event_id).into();
-        let draft = QueryJournalDraft {
-            owner: owner.clone(),
-            subject: admission.owner.clone(),
-            idempotency_key_sha256: Sha256::digest(query.as_bytes()).into(),
-            request_fingerprint: admission.scoped_request_fingerprint,
-            sql_admission_sha256: admission.commitment().unwrap(),
-            assignment_statement_sha256: None,
-            explicit_key: true,
-            retention_ms: 3_000,
-            event_id,
-            timestamp_ms: time(&f.root, 5).epoch_second as u64 * 1000,
-            acceptance_sha256,
-            target: target.clone(),
-        };
-        let selector = JournalEventSelector {
-            query_id: query.clone(),
-            event_id,
-            draft_sha256: draft.commitment(policy.maximum_event_bytes).unwrap(),
-        };
-        let start = QueryJournalIntent::Start {
-            selector: selector.clone(),
-            actor: actor.clone(),
-            terminal: false,
-        };
-        let start_sha256 = JournalTransfer::start_commitment(
-            selector.draft_sha256,
-            &start.operation_id().unwrap(),
-            actor,
-            &target,
-            time(&f.root, 15),
-            policy.maximum_event_bytes,
+            sm,
+            f,
+            self.session.route,
+            &admission,
+            self.session.issuer,
+            intent.statement_sha256().unwrap(),
         )
-        .unwrap();
-        let revision = ImmutableObjectRef {
-            provider: target.provider,
-            scope_sha256: target.scope_sha256,
-            object_key: target.object_key,
-            version_id: format!("published-{serial}"),
-            size_bytes: target.size_bytes,
-            content_sha256,
-        };
-        for op in [
-            QueryJournalIntent::Reserve(draft),
-            start,
-            QueryJournalIntent::Ack {
-                selector: selector.clone(),
-                actor: actor.clone(),
-                start_sha256,
-                revision: revision.clone(),
-                terminal: false,
-            },
-            QueryJournalIntent::Verify {
-                selector: selector.clone(),
-                actor: actor.clone(),
-                start_sha256,
-                revision,
-                observed_draft_sha256: selector.draft_sha256,
-                terminal: false,
-            },
-            QueryJournalIntent::Commit {
-                selector,
-                owner: owner.clone(),
-                terminal: false,
-            },
-        ] {
-            let enter = op.may_enter_io();
-            let cmd = journal_fixture_command(db, f, op, 5, 15);
-            let response = apply(sm, &mut f.root, TypedCommand::QueryJournal(cmd)).await;
-            assert!(
-                matches!(
-                    (enter, &response),
-                    (true, TypedResponse::QueryJournalEntered { .. })
-                        | (false, TypedResponse::QueryJournal(_))
-                ),
-                "{response:?}"
-            );
-        }
-        acceptance_sha256
+        .await;
+        work(db, sm, f, &owner).await;
+        command(db, f, self.session.route, intent)
     }
 }

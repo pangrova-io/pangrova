@@ -2,6 +2,7 @@
 //! selected canonical records from the same inactive/pinned generation.
 //! No provider IO, current ACL replay override, or compatibility row parser.
 mod iceberg;
+mod quality;
 mod semantic;
 
 use meta_protocol::{
@@ -391,6 +392,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             return Err(err("managed native authority requires qualified original SDK and external recovery proof"));
         }
         match &record.value {
+            SourceRelativeValue::Quality(cell) => self.check_quality(record.revision, cell)?,
             SourceRelativeValue::Semantic(cell) => self.check_semantic(record.revision, cell)?,
             SourceRelativeValue::Budget(b) => {
                 let expected = self.require_catalog_configuration(None)?.capacity;

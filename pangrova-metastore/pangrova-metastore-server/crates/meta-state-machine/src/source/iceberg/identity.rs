@@ -53,3 +53,49 @@ pub(super) fn plan_drop(
         revision,
     )
 }
+
+/// One point selection verifies the live name, parent, UUID and storage root. No raw
+/// pointer escapes unless all three records agree at the same committed revision.
+pub(in crate::source) fn resolve(
+    selected: &mut Selected<'_, '_>,
+    tenant: &str,
+    catalog: &str,
+    inc: &str,
+    catalog_revision: u64,
+    namespace: &str,
+    table: &str,
+    uuid: Option<[u8; 16]>,
+) -> io::Result<Option<ManagedIcebergTable>> {
+    let generation = selected.generation;
+    let key = table_key(generation, tenant, catalog, inc, namespace, table).map_err(err)?;
+    if let Some((version, value)) = decode_table(selected, key, catalog_revision)? {
+        if uuid.is_some_and(|uuid| uuid != value.table_uuid) {
+            return Err(err("managed Iceberg UUID differs from name binding"));
+        }
+        if decode_namespace(
+            selected,
+            namespace_key(generation, tenant, catalog, inc, namespace).map_err(err)?,
+            catalog_revision,
+        )?
+        .is_none()
+        {
+            if selected.exhausted {
+                return Ok(None);
+            }
+            return Err(err("managed Iceberg table lacks parent namespace"));
+        }
+        for index in identity::indexes(value.identity()) {
+            let key = index.key(generation).map_err(err)?;
+            if selected.table_cell::<SourceCell>(key)? != Some((version, index)) {
+                if selected.exhausted {
+                    return Ok(None);
+                }
+                return Err(err("managed Iceberg table index mismatch"));
+            }
+        }
+        return Ok(Some(value));
+    } else if uuid.is_some() && !selected.exhausted {
+        return Err(err("managed Iceberg UUID lacks a live binding"));
+    }
+    Ok(None)
+}

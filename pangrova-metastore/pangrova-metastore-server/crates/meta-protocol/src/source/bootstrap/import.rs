@@ -1060,6 +1060,7 @@ impl PendingSourceImportProof {
             record.value,
             crate::source::publication::SourceRelativeValue::Subject(_)
                 | crate::source::publication::SourceRelativeValue::Semantic(_)
+                | crate::source::publication::SourceRelativeValue::Quality(_)
         ) {
             return Err(CodecError::Inconsistent);
         }

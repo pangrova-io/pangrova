@@ -1,0 +1,290 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
+import io.grpc.stub.StreamObserver;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.QualityRuleAuthorityClient.Committed;
+import org.pangrova.metastore.client.QualityRuleAuthorityClient.Create;
+import org.pangrova.metastore.client.QualityRuleAuthorityClient.Cursor;
+import org.pangrova.metastore.client.QualityRuleAuthorityClient.Drop;
+import org.pangrova.metastore.client.QualityRuleAuthorityClient.Intent;
+import org.pangrova.metastore.client.QualityRuleAuthorityClient.Page;
+import org.pangrova.metastore.client.QualityRuleAuthorityClient.Scope;
+import org.pangrova.metastore.client.QualityRuleAuthorityClient.Severity;
+import org.pangrova.metastore.client.QualityRuleAuthorityClient.Unavailable;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.QualityRuleObservation;
+import org.pangrova.protocol.meta.v1.QualityRulesObservation;
+import org.pangrova.protocol.meta.v1.RaftLogId;
+import org.pangrova.protocol.meta.v1.ReadQualityRulesRequest;
+import org.pangrova.protocol.meta.v1.ReadQualityRulesResponse;
+import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest;
+import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
+import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
+import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
+import org.pangrova.protocol.meta.v1.SourceQualityRuleOutcome;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
+
+import java.net.InetSocketAddress;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.cert.CertificateFactory;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+final class QualityRuleAuthorityClientTlsTest {
+    @TempDir Path temporary;
+    private static final MetaRoute ROUTE = new MetaRoute(new byte[]{1}, new byte[]{2},
+            ByteString.copyFromUtf8("system/security-source-publication/v1").toByteArray(), 1, 1, 1);
+    private static final Scope SCOPE = new Scope("tenant", "alice", 7, "lake", "inc", "sales", "orders",
+            UUID.fromString("01234567-89ab-cdef-0123-456789abcdef"));
+    private static final Instant CREATED = Instant.now().minusSeconds(1).truncatedTo(ChronoUnit.MICROS);
+
+    @Test
+    void exactLookupDoesNotAcceptNeighboursOrPagination() throws Exception {
+        try (var fixture = new Fixture()) {
+            var client = fixture.api();
+            var service = fixture.service;
+            var end = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(10));
+            service.value = page -> page.addRows(row("mine", 9));
+            var found = assertInstanceOf(Page.class, client.find(SCOPE, 2, "mine", end, workflow(end)));
+            assertEquals(9, found.rows().get(0).ruleId());
+            assertEquals("mine", service.last.getExactName());
+            assertEquals(1, service.last.getLimit());
+            assertFalse(service.last.hasAfterName());
+            assertFalse(service.last.hasExpectedRuleRevision());
+            service.value = page -> page.clearRows();
+            var empty = assertInstanceOf(Page.class, client.find(SCOPE, 2, "missing", end, workflow(end)));
+            assertTrue(empty.rows().isEmpty());
+            service.value = page -> page.addRows(row("other", 9));
+            assertThrows(StatusRuntimeException.class, () -> client.find(SCOPE, 2, "mine", end, workflow(end)));
+            service.value = page -> page.addRows(row("mine", 9)).setNextName("mine");
+            assertThrows(StatusRuntimeException.class, () -> client.find(SCOPE, 2, "mine", end, workflow(end)));
+        }
+    }
+
+    @Test
+    void readBindsTableOwnerAndImmutablePageRevisionInUtf8Order() throws Exception {
+        try (var fixture = new Fixture()) {
+            var client = fixture.api();
+            var service = fixture.service;
+            var end = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(10));
+            var budget = workflow(end);
+            service.value = page -> page.addRows(row("\ue000", 9)).addRows(row("😀", 8)).setNextName("😀");
+            var first = assertInstanceOf(Page.class, client.read(SCOPE, 2, Optional.empty(), 2, end, budget));
+            assertFalse(service.last.hasAfterName());
+            assertFalse(service.last.hasExpectedRuleRevision());
+            assertEquals(new Cursor("😀", 10), first.next().orElseThrow());
+            assertEquals(Severity.WARNING, first.rows().get(0).definition().severity());
+            assertThrows(UnsupportedOperationException.class, first.rows()::clear);
+            service.value = page -> page.addRows(row("😁", 10));
+            var second = assertInstanceOf(Page.class, client.read(SCOPE, 2, first.next(), 2, end, workflow(end)));
+            assertEquals(10, second.ruleRevision());
+            assertEquals("😀", service.last.getAfterName());
+            assertEquals(10, service.last.getExpectedRuleRevision());
+            assertTrue(second.next().isEmpty());
+            service.value = page -> page.setRuleRevision(0);
+            var empty = assertInstanceOf(Page.class, client.read(SCOPE, 2, Optional.empty(), 1, end, workflow(end)));
+            assertEquals(0, empty.ruleRevision());
+            assertTrue(empty.rows().isEmpty());
+            service.unavailable = SourceAuthorityUnavailable.Reason.PERMISSION_DENIED;
+            var denied = client.read(SCOPE, 2, first.next(), 1, end, workflow(end));
+            assertEquals(service.unavailable, assertInstanceOf(Unavailable.class, denied).reason());
+            for (int size : List.of(0, 65)) {
+                assertThrows(IllegalArgumentException.class,
+                        () -> client.read(SCOPE, 2, Optional.empty(), size, end, workflow(end)));
+            }
+        }
+    }
+
+    @Test
+    void rejectsStaleIdentityAcrossWritesSkippedCursorsAndMalformedRows() throws Exception {
+        try (var fixture = new Fixture()) {
+            var client = fixture.api();
+            var end = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(20));
+            var cursor = Optional.of(new Cursor("a", 10));
+            List<Consumer<QualityRulesObservation.Builder>> changes = List.of(
+                    page -> page.setPrincipal("bob"), page -> page.setTenant("other"), page -> page.setSchema("raw"),
+                    page -> page.setCatalog("other"), page -> page.setCatalogIncarnation("recreated"),
+                    page -> page.setCatalogRevision(4), page -> page.setTable("altered"), page -> page.clearTableUuid(),
+                    page -> page.setAuthorizationRevision(9), page -> page.setRuleRevision(11),
+                    page -> page.setNextName("b"), page -> page.addRows(row("b", 9)).setNextName("b"),
+                    page -> page.addRows(row("b", 9)).addRows(row("c", 10)).setNextName("d"),
+                    page -> page.addRows(row("b", 9)).addRows(row("c", 9)),
+                    page -> page.addRows(row("😀", 8)).addRows(row("\ue000", 9)),
+                    page -> page.addRows(row("a", 8)), page -> page.addRows(row("b", 11)),
+                    page -> page.addRows(row("b", 9).setSeverity(0)), page -> page.addRows(row("b", 8).clearCreatedAt()),
+                    page -> page.addRows(row("c", 7).setMessage(" ")), page -> page.clearObservationExpiresAt(),
+                    page -> page.clearApplied(), page -> page.clearRoute(),
+                    page -> page.addRows(row("b", 1)).addRows(row("c", 2)).addRows(row("d", 3)));
+            for (var change : changes) {
+                fixture.service.value = change;
+                var failure = assertThrows(StatusRuntimeException.class,
+                        () -> client.read(SCOPE, 2, cursor, 2, end, workflow(end)));
+                assertEquals(Status.Code.DATA_LOSS, failure.getStatus().getCode());
+            }
+        }
+    }
+
+    @Test
+    void resolveUsesOnlyTheOriginalRequestWhenAReplyIsLost() throws Exception {
+        try (var fixture = new Fixture()) {
+            var api = fixture.api();
+            var end = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(10));
+            var anchor = new ExecutionAnchor("quality", "coord", "inc", 3, CREATED, end.plusSeconds(30));
+            var action = new Create("id", "id > 0", Severity.WARNING, Optional.empty(), Optional.empty());
+            var foreign = new Intent(new DdlOwner(anchor, "19".repeat(32), 1), "21".repeat(32), SCOPE, action);
+            assertEquals(Status.Code.PERMISSION_DENIED, assertThrows(StatusRuntimeException.class,
+                    () -> api.mutate(foreign, end, workflow(end))).getStatus().getCode());
+            var intent = new Intent(new DdlOwner(anchor, fixture.local, 1), "21".repeat(32), SCOPE, action);
+            var lost = assertThrows(StatusRuntimeException.class, () -> api.mutate(intent, end, workflow(end)));
+            assertEquals(Status.Code.UNAVAILABLE, lost.getStatus().getCode());
+            var status = end.plusSeconds(1);
+            var original = api.resolve(intent, end, status, workflow(status));
+            assertEquals(9, assertInstanceOf(Committed.class, original).receipt().getQualityRule().getRuleId());
+            assertEquals(fixture.service.original, fixture.service.lookup.getOriginal());
+            assertEquals(status, MetaWireCodec.decodeInstant(fixture.service.lookup.getStatusDeadline()));
+            assertEquals(1, fixture.service.mutations.get());
+            var drop = new Intent(intent.owner(), intent.acceptanceSha256(), SCOPE, new Drop("id", 9));
+            var result = api.mutate(drop, end, workflow(end));
+            assertEquals(10, assertInstanceOf(Committed.class, result).receipt().getAppliedRevision());
+            assertEquals(2, fixture.service.mutations.get());
+        }
+    }
+
+    private static QualityRuleObservation.Builder row(String name, long id) {
+        return QualityRuleObservation.newBuilder().setRuleName(name).setRuleId(id).setExpression("id > 0")
+                .setCreatedAt(MetaWireCodec.encodeInstant(CREATED)).setSeverity(2);
+    }
+
+    private static MetaCallDeadline workflow(Instant deadline) {
+        return MetaCallDeadline.start(deadline, Duration.ofSeconds(20));
+    }
+
+    private static final class FixtureService extends SourceAuthorityServiceGrpc.SourceAuthorityServiceImplBase {
+        volatile ReadQualityRulesRequest last;
+        volatile Consumer<QualityRulesObservation.Builder> value;
+        volatile SourceAuthorityUnavailable.Reason unavailable;
+        volatile SourceAuthorityMutationRequest original;
+        volatile ResolveSourceAuthorityRequest lookup;
+        final AtomicInteger mutations = new AtomicInteger();
+
+        @Override
+        public void readQualityRules(ReadQualityRulesRequest request, StreamObserver<ReadQualityRulesResponse> out) {
+            last = request;
+            var now = Instant.now();
+            var result = ReadQualityRulesResponse.newBuilder();
+            if (unavailable != null) {
+                result.setUnavailable(SourceAuthorityUnavailable.newBuilder().setReason(unavailable));
+            } else {
+                var page = QualityRulesObservation.newBuilder().setRoute(request.getRoute())
+                        .setApplied(RaftLogId.newBuilder().setTerm(1).setNodeId(1).setIndex(12))
+                        .setObservedAt(MetaWireCodec.encodeInstant(now.minusMillis(1)))
+                        .setObservationExpiresAt(MetaWireCodec.encodeInstant(now.plusSeconds(3)))
+                        .setTenant(request.getTenant()).setPrincipal(request.getPrincipal())
+                        .setCatalog(request.getCatalog()).setSchema(request.getSchema()).setTable(request.getTable())
+                        .setCatalogIncarnation(request.getCatalogIncarnation()).setTableUuid(request.getTableUuid())
+                        .setCatalogRevision(request.getCatalogRevision()).setRuleRevision(10)
+                        .setAuthorizationRevision(request.getExpectedAuthorizationRevision());
+                value.accept(page);
+                result.setObservation(page);
+            }
+            out.onNext(result.build());
+            out.onCompleted();
+        }
+
+        @Override
+        public void mutateSourceAuthority(SourceAuthorityMutationRequest request,
+                StreamObserver<SourceAuthorityMutationResponse> out) {
+            if (mutations.incrementAndGet() == 1) {
+                original = request;
+                out.onError(Status.UNAVAILABLE.asRuntimeException());
+                return;
+            }
+            out.onNext(SourceAuthorityMutationResponse.newBuilder().setReceipt(receipt(request, 2, 10)).build());
+            out.onCompleted();
+        }
+
+        @Override
+        public void resolveSourceAuthority(ResolveSourceAuthorityRequest request,
+                StreamObserver<ResolveSourceAuthorityResponse> out) {
+            lookup = request;
+            out.onNext(ResolveSourceAuthorityResponse.newBuilder().setReceipt(receipt(original, 1, 9)).build());
+            out.onCompleted();
+        }
+
+        private static SourceAuthorityMutationReceipt receipt(SourceAuthorityMutationRequest request,
+                int action, long revision) {
+            return SourceAuthorityMutationReceipt.newBuilder().setIntentSha256(request.getIntentSha256())
+                    .setOperationId(request.getOperationId()).setAppliedRevision(revision)
+                    .setOriginalDeadline(request.getAbsoluteDeadline()).setQualityRule(SourceQualityRuleOutcome.newBuilder()
+                            .setAction(action).setRuleId(9).setCommittedAt(MetaWireCodec.encodeInstant(CREATED))).build();
+        }
+    }
+
+    private final class Fixture implements AutoCloseable {
+        final TestTlsAuthority authority;
+        final io.grpc.Server server;
+        final MetaClient client;
+        final FixtureService service = new FixtureService();
+        final String local;
+
+        QualityRuleAuthorityClient api() {
+            return SelectedMetaScope.bind(client, MetaWireCodec.encodeRoute(ROUTE)).qualityRuleAuthority();
+        }
+
+        Fixture() throws Exception {
+            authority = new TestTlsAuthority(temporary);
+            var serverIdentity = authority.issue("meta", "localhost", false);
+            var clientIdentity = authority.issue("coordinator", "localhost", false);
+            local = fingerprint(clientIdentity.certificateChain());
+            var ssl = GrpcSslContexts.forServer(serverIdentity.certificateChain().toFile(),
+                    serverIdentity.privateKey().toFile()).trustManager(authority.root().toFile())
+                    .clientAuth(ClientAuth.REQUIRE).build();
+            server = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
+                    .sslContext(ssl).addService(service).build().start();
+            client = new MetaClient(new MetaClientConfig("localhost", server.getPort(), "localhost",
+                    new byte[]{1}, new byte[]{2},
+                    authority.root(), clientIdentity.certificateChain(), clientIdentity.privateKey(),
+                    fingerprint(serverIdentity.certificateChain())));
+        }
+
+        @Override public void close() throws Exception {
+            client.close();
+            server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            authority.close();
+        }
+    }
+
+    private static String fingerprint(Path path) throws Exception {
+        try (var input = Files.newInputStream(path)) {
+            return Sha256Digests.sha256Hex(CertificateFactory.getInstance("X.509").generateCertificate(input).getEncoded());
+        }
+    }
+}

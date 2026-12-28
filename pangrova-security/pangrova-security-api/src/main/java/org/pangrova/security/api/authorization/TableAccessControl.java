@@ -13,6 +13,13 @@ import java.util.Set;
 @Experimental
 public interface TableAccessControl {
 
+    /** Access to a rule definition never grants data reads, including execution of the rule. */
+    default void checkQualityRuleMetadata(UserIdentity user, String tenant, String catalog,
+            String schema, String table, boolean mutation) {
+        checkCanSelectFromTable(user, catalog, schema, table);
+        if (mutation) checkCanAlterTable(user, catalog, schema, table);
+    }
+
     void checkCanSelectFromTable(UserIdentity user, String catalog, String schema, String table);
 
     /**

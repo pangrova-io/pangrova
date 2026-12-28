@@ -27,7 +27,8 @@ record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String j
         void create(CoordinatorMembershipSession session, MetaRoute source, MetaRoute execution,
                 MetaClient coordinator, MetaClient issuer, MetaClient provider) throws Exception;
 
-        void verifyRestart(CoordinatorMembershipSession reader) throws Exception;
+        void verifyRestart(CoordinatorMembershipSession reader, MetaClient coordinator, MetaRoute source,
+                Runnable revokeReader) throws Exception;
     }
 
     record WorkerDeployment(Path directory, MetaRoute root, MetaRoute registry, MetaClientConfig worker,

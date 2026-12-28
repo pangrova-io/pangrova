@@ -44,9 +44,11 @@ use meta_protocol::{
 use meta_storage::{BatchLimits, Family, GroupDb, GroupDirectory};
 use openraft::storage::RaftStateMachine;
 use std::{fs, path::PathBuf, sync::Arc};
+mod ddl;
 mod maintenance;
 mod quality;
 mod quality_recovery;
+mod rules;
 mod semantic;
 #[path = "../../../../testing/source_bootstrap.rs"]
 mod source_vectors;
@@ -502,6 +504,7 @@ fn rebuild_source_roster(policy: &mut SourceScopePolicy, page: &mut SourceBootst
 pub(in crate::replica) enum SourceFixture {
     Standard,
     Semantic,
+    Rules(bool),
     IncompletePage,
     FullQuota,
     ImportedAdmission(fn() -> meta_protocol::source::query::OriginalQueryAdmission),
@@ -532,6 +535,9 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
         // evidence. Every current pending signature is freshly verified here.
         let (_, mut policy) = SourceScopePolicy::decode(&hex(source_vectors::POLICY)).unwrap();
         let mut page = SourceBootstrapImportPage::decode(&hex(source_vectors::PAGE)).unwrap();
+        if let SourceFixture::Rules(named) = source {
+            rules::configure(&mut policy, &mut page, named);
+        }
         if matches!(source, SourceFixture::Semantic) {
             semantic::configure(&mut policy, &mut page);
         }
@@ -579,7 +585,7 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
             | SourceFixture::IncompletePage
             | SourceFixture::ImportedAdmission(_)
             | SourceFixture::TenantLimits(_) => {}
-            SourceFixture::FullQuota | SourceFixture::Semantic => {
+            SourceFixture::FullQuota | SourceFixture::Semantic | SourceFixture::Rules(_) => {
                 source_spec.receipt_budget.max_count = 160
             }
             SourceFixture::ReceiptLimit(max) => {
@@ -921,6 +927,11 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
             cert,
             None,
             "",
+            if matches!(source, SourceFixture::Rules(_)) {
+                &["lake", "warehouse"]
+            } else {
+                &["lake"]
+            },
         )
         .await;
         if receipt_count < MIN_EXECUTION_RECEIPTS {
@@ -973,6 +984,7 @@ pub(in crate::replica) async fn qualify_execution_coordinator(
     cert: [u8; 32],
     expected: Option<CoordinatorFence>,
     operation_suffix: &str,
+    expected_catalogs: &[&str],
 ) -> QualifiedExecutionFixture {
     let active = |scope: &[u8]| {
         root.active_scopes
@@ -1070,6 +1082,7 @@ pub(in crate::replica) async fn qualify_execution_coordinator(
     assert_eq!(registered.lifecycle, CoordinatorLifecycle::Registered);
     let applied = id(root.next_index - 1);
     let g = generation(db);
+    let mut seen = Vec::new();
     let roster = {
         let view = db.read_view().unwrap();
         meta_state_machine::catalog::baseline::scan_current_catalogs(
@@ -1078,13 +1091,14 @@ pub(in crate::replica) async fn qualify_execution_coordinator(
             applied,
             apply_limits.scan_bytes,
             |descriptor, _| {
-                assert_eq!(descriptor.name, "lake");
+                seen.push(descriptor.name.clone());
                 Ok(())
             },
         )
         .unwrap()
     };
-    assert_eq!(roster.count, 1);
+    assert_eq!(seen, expected_catalogs);
+    assert_eq!(roster.count as usize, expected_catalogs.len());
     let wm = meta_protocol::watch::WatchWatermark::decode(&value(
         db,
         Family::State,
@@ -2261,6 +2275,7 @@ enum JournalScenario {
     Quality(quality::Case),
     Maintenance,
     Semantic,
+    Rules(bool),
     SharedReceiptReserve,
     RetirementHistory,
     DelayedExit,
@@ -2541,11 +2556,14 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         match scenario {
             JournalScenario::RetirementHistory => MIN_EXECUTION_RECEIPTS + 3,
             JournalScenario::Quality(_)
+            | JournalScenario::Rules(_)
             | JournalScenario::Semantic
             | JournalScenario::Maintenance => MIN_EXECUTION_RECEIPTS + 80,
             _ => MIN_EXECUTION_RECEIPTS,
         },
-        if matches!(scenario, JournalScenario::Semantic) {
+        if let JournalScenario::Rules(named) = scenario {
+            SourceFixture::Rules(named)
+        } else if matches!(scenario, JournalScenario::Semantic) {
             SourceFixture::Semantic
         } else {
             SourceFixture::Standard
@@ -2692,7 +2710,9 @@ async fn run_original_query_journal(scenario: JournalScenario) {
     } else {
         None
     };
-    let query = if quality.is_some() {
+    let query = if matches!(scenario, JournalScenario::Rules(_)) {
+        "actual-create-quality"
+    } else if quality.is_some() {
         "actual-scheduled-quality"
     } else if semantic_provider.is_some() {
         "actual-create-semantic"
@@ -2801,7 +2821,10 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         idempotency_key_sha256: [28; 32],
         request_fingerprint: admission.scoped_request_fingerprint,
         sql_admission_sha256: admission.commitment().unwrap(),
-        assignment_statement_sha256: if semantic_provider.is_some() || quality.is_some() {
+        assignment_statement_sha256: if semantic_provider.is_some()
+            || quality.is_some()
+            || matches!(scenario, JournalScenario::Rules(_))
+        {
             None
         } else {
             Some(journal::session_assignment_statement_sha256(&admission, &property).unwrap())
@@ -3139,6 +3162,23 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         assert_eq!(accepted.original_owner, owner);
         assert_eq!(accepted.subject, subject);
         record.require_original_admission(&admission).unwrap();
+        return;
+    }
+    if let JournalScenario::Rules(named) = scenario {
+        Box::pin(rules::exercise(
+            &db,
+            &mut sm,
+            &mut f,
+            &source,
+            owner,
+            admission,
+            issuer,
+            actor,
+            member,
+            apply_limits,
+            named,
+        ))
+        .await;
         return;
     }
     if let Some(provider_revision) = semantic_provider {

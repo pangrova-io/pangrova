@@ -7,16 +7,13 @@ import org.pangrova.governance.api.quality.QualityCheckResult;
 import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
 import org.pangrova.coordinator.query.execution.dispatch.PermissionChecker;
-import org.pangrova.governance.api.enums.QualityQueryType;
 import org.pangrova.governance.api.enums.Severity;
 import org.pangrova.governance.api.quality.DataQualityRule;
 import org.pangrova.governance.api.quality.QualityExecutionIdentity;
-import org.pangrova.governance.api.quality.QualityReadRequest;
 import org.pangrova.governance.runtime.GovernanceContext;
 import org.pangrova.governance.runtime.quality.GovernanceStatementHandler.RuleScope;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.parser.api.ast.statement.DataQualityStatement;
-import org.pangrova.parser.format.AstPrinter;
 import org.pangrova.query.api.enums.StatementCategory;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.dispatch.StatementExecutionContext;
@@ -38,12 +35,6 @@ import java.util.Objects;
 
 public final class CoordinatorQualityStatements {
     private static final SecureRandom RULE_IDS = new SecureRandom();
-    private static final List<String> RULE_COLUMNS = List.of("rule_id", "rule_name", "table_id",
-            "check_expression", "severity", "message", "enabled", "schedule");
-    private static final Map<String, PangrovaType> RULE_TYPES = Map.of("rule_id", PangrovaType.BIGINT,
-            "rule_name", PangrovaType.VARCHAR, "table_id", PangrovaType.VARCHAR,
-            "check_expression", PangrovaType.VARCHAR, "severity", PangrovaType.VARCHAR,
-            "message", PangrovaType.VARCHAR, "enabled", PangrovaType.BOOLEAN, "schedule", PangrovaType.VARCHAR);
     private static final List<String> CHECK_COLUMNS = List.of("rule_id", "rule_name", "table_id", "passed",
             "total_rows", "failed_rows", "execution_time_ms", "error_message",
             "rule_sha256", "source_version");
@@ -82,9 +73,8 @@ public final class CoordinatorQualityStatements {
 
     private StatementResult create(DataQualityStatement.Create statement, StatementExecutionContext context) {
         var target = authorize(statement, context.session());
-        String expression = new AstPrinter().print(statement.predicate());
-        QualityReadSql.render(new QualityReadRequest(target.catalog(), target.schema(), target.table(),
-                target.tableId(), expression, QualityQueryType.COUNTS, Map.of()));
+        String expression = QualityRuleStatements.expression(statement, target.catalog(), target.schema(),
+                target.table(), target.tableId());
         statement.schedule().ifPresent(governance.cronScheduler()::validateSchedule);
         Instant now = Instant.now();
         var rule = new DataQualityRule(RULE_IDS.nextLong(1L, Long.MAX_VALUE),
@@ -93,19 +83,20 @@ public final class CoordinatorQualityStatements {
                 statement.schedule().orElse(null), now, now, target.owner(), target.tableId());
         governance.statementHandler().handleCreateRule(rule);
         governance.cronScheduler().scheduleRule(rule);
-        return rules(List.of(rule), StatementCategory.DDL);
+        return QualityRuleStatements.rules(List.of(rule), StatementCategory.DDL);
     }
 
     private StatementResult drop(DataQualityStatement.Drop statement, StatementExecutionContext context) {
         var removed = governance.statementHandler().handleDropRule(
                 () -> authorize(statement, context.session()), statement.ruleName());
         governance.cronScheduler().cancelRule(removed.ruleId());
-        return rules(List.of(removed), StatementCategory.DDL);
+        return QualityRuleStatements.rules(List.of(removed), StatementCategory.DDL);
     }
 
     private StatementResult show(DataQualityStatement.Show statement, StatementExecutionContext context) {
         var target = authorize(statement, context.session());
-        return rules(governance.statementHandler().handleShowRules(target), StatementCategory.SHOW);
+        var rows = governance.statementHandler().handleShowRules(target);
+        return QualityRuleStatements.rules(rows, StatementCategory.SHOW);
     }
 
     private StatementResult run(DataQualityStatement.Run statement, StatementExecutionContext context) {
@@ -146,14 +137,5 @@ public final class CoordinatorQualityStatements {
                 target.catalog(), target.schema(), target.table());
         return new RuleScope(table.catalog(), table.schema(), table.table(), table.tableId(),
                 new QualityExecutionIdentity(session.userIdentity().principal(), resolved.tenantId()));
-    }
-
-    private static StatementResult rules(List<DataQualityRule> rules, StatementCategory category) {
-        var rows = rules.stream().map(rule -> TypedRow.builder().putLong("rule_id", rule.ruleId())
-                .putString("rule_name", rule.ruleName()).putString("table_id", rule.tableId().toString())
-                .putString("check_expression", rule.checkExpression()).putString("severity", rule.severity().name())
-                .putString("message", rule.message()).put("enabled", new ColumnValue.BooleanValue(rule.enabled()))
-                .putString("schedule", rule.schedule()).build()).toList();
-        return new StatementResult(rows, RULE_COLUMNS, null, category, RULE_TYPES);
     }
 }

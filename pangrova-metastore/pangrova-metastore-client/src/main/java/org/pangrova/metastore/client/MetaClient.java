@@ -203,6 +203,13 @@ public final class MetaClient implements AutoCloseable {
         return new SemanticViewAuthorityClient(selected.channel(), route);
     }
 
+    /** Quality rule authority bound to this Coordinator's source channel. */
+    QualityRuleAuthorityClient qualityRuleAuthority(MetaRoute route) {
+        requireRoute(route);
+        return new QualityRuleAuthorityClient(selected.channel(), route,
+                java.util.HexFormat.of().formatHex(selected.localLeafSha256().toByteArray()));
+    }
+
     /** Single-submission Semantic View mutations through this authenticated channel. */
     SemanticDefinitionAuthorityClient semanticDefinitionAuthority(MetaRoute route) {
         requireRoute(route);

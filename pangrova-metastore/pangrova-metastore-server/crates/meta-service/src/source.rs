@@ -8,6 +8,7 @@ mod catalog;
 mod codec;
 mod command;
 mod file;
+mod quality;
 mod semantic;
 mod session;
 mod task;
@@ -116,6 +117,13 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
     ) -> Result<Response<wire::ReadFileRegistryResponse>, Status> {
         let (certificate, _permit) = self.admit(&request)?;
         file::read(self, certificate, request.into_inner()).await
+    }
+    async fn read_quality_rules(
+        &self,
+        request: Request<wire::ReadQualityRulesRequest>,
+    ) -> Result<Response<wire::ReadQualityRulesResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        quality::read(self, certificate, request.into_inner()).await
     }
     async fn read_semantic_view(
         &self,

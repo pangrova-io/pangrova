@@ -29,6 +29,30 @@ class PermissionCheckerAuthorizationTest {
     private static final QuerySession SESSION = session("secured", "source_schema");
 
     @Test
+    void qualityDefinitionChecksStillRequireSelectAndAlterForMutations() {
+        var read = grant(Privilege.SELECT, "secured", "source_schema", "docs");
+        var alter = grant(Privilege.ALTER, "secured", "source_schema", "docs");
+        var parser = new AntlrSqlParser();
+        for (String sql : new String[]{"SHOW DATA QUALITY RULES ON docs", "RUN DATA QUALITY CHECK ON docs"}) {
+            var statement = parser.parse(sql);
+            assertThatCode(() -> PermissionChecker.check(statement, SESSION, accessControl(read)))
+                    .doesNotThrowAnyException();
+            assertThatThrownBy(() -> PermissionChecker.check(statement, SESSION, accessControl(alter)))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+        }
+        for (String sql : new String[]{"CREATE DATA QUALITY RULE positive ON docs CHECK (id > 0) SEVERITY ERROR",
+                "DROP DATA QUALITY RULE positive ON docs"}) {
+            var statement = parser.parse(sql);
+            assertThatThrownBy(() -> PermissionChecker.check(statement, SESSION, accessControl(read)))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            assertThatThrownBy(() -> PermissionChecker.check(statement, SESSION, accessControl(alter)))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            assertThatCode(() -> PermissionChecker.check(statement, SESSION, accessControl(read, alter)))
+                    .doesNotThrowAnyException();
+        }
+    }
+
+    @Test
     void viewsRequireExactCreateReplaceAndDropAuthority() {
         var parser = new AntlrSqlParser();
         var create = parser.parse("CREATE VIEW docs AS SELECT 1 AS id");

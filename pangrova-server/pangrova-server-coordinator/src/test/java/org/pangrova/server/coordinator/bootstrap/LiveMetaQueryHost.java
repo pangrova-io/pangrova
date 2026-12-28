@@ -81,7 +81,7 @@ public final class LiveMetaQueryHost {
     /** Each host owns its own provider. Only the parent process runs the independent inventory and byte checks. */
     public record Routes(ObjectLocation location, Supplier<ObjectStoreAccessorProvider> newProvider,
             Supplier<ObjectStoreAccessorProvider> unusedProvider,
-            Optional<ObjectLocation> frames, Optional<ObjectLocation> catalog) {
+            Optional<ObjectLocation> frames, Optional<ObjectLocation> catalog, boolean quality) {
         public boolean semantic() {
             return catalog.isPresent() && frames.isPresent();
         }
@@ -127,8 +127,8 @@ public final class LiveMetaQueryHost {
             int port = host.getHttpPort();
             assertThat(storage.versions()).isEmpty();
             boolean semantic = setup.routes().semantic();
-            boolean alter = setup.identity().catalogConfigProvider().isPresent() && !semantic;
-            var journal = verifyShowCatalogs(issuer, port, storage, host, alter || semantic);
+            boolean alter = setup.identity().catalogConfigProvider().isPresent() && !semantic && !setup.routes().quality();
+            var journal = verifyShowCatalogs(issuer, port, storage, host, alter || semantic || setup.routes().quality());
             var session = verifySessions(issuer, port, alter);
             var beforeDispatch = storage.versions();
             assertThat(beforeDispatch).hasSize(alter ? 6 : 4).containsAll(journal.versions());
@@ -156,8 +156,9 @@ public final class LiveMetaQueryHost {
             assertThat(versions).hasSize((remote ? 6 : 4) + (alter ? 2 : 0)).containsAll(beforeDispatch);
             assertThat(versions).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             if (semantic) verifySemantic(issuer, port, storage, host, setup.directory());
+            if (setup.routes().quality()) LiveQualityRuleSql.verify(issuer, port, setup.directory(), false);
             var witnessed = storage.versions();
-            assertThat(witnessed).hasSize(versions.size() + (semantic ? 12 : 0)).containsAll(versions);
+            assertThat(witnessed).hasSize(versions.size() + (semantic ? 12 : setup.routes().quality() ? 10 : 0)).containsAll(versions);
             assertThat(witnessed).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             var inventory = new LiveQueryJournalReadback(journal.grant(), journal.initial(), journal.terminal(),
                     journal.originalEndpoint(), journal.outcome(), witnessed, journal.selection());
@@ -251,6 +252,9 @@ public final class LiveMetaQueryHost {
             System.out.println("PASS SET assignment and signed receipt recovered after close and restart");
 
             removeVersion.run();
+            if (setup.routes().quality()) {
+                LiveQualityRuleSql.verify(issuer, host.getHttpPort(), setup.directory(), true);
+            }
             if (setup.routes().semantic()) {
                 var after = bearer(HttpRequest.newBuilder(URI.create(base + "submit")), member)
                         .header("Idempotency-Key", "semview-after-restart").header("Content-Type", "application/json")
@@ -596,7 +600,7 @@ public final class LiveMetaQueryHost {
         return JsonMapperFactory.shared().readValue(execute(client, request, 200), SubmitQueryResponse.class);
     }
 
-    private static QueryStatusResponse readState(HttpClient client, String path, String token) throws Exception {
+    static QueryStatusResponse readState(HttpClient client, String path, String token) throws Exception {
         var request = bearer(HttpRequest.newBuilder(URI.create(path)), token)
                 .header("X-Pangrova-Query-Observer", UUID.randomUUID().toString()).GET();
         return JsonMapperFactory.shared().readValue(execute(client, request, 200), QueryStatusResponse.class);
@@ -690,17 +694,17 @@ public final class LiveMetaQueryHost {
         return accepted;
     }
 
-    private static HttpRequest.Builder bearer(HttpRequest.Builder request, String token) {
+    static HttpRequest.Builder bearer(HttpRequest.Builder request, String token) {
         return request.header("Authorization", "Bearer " + token);
     }
 
-    private static HttpRequest.Builder post(URI endpoint, String key) {
+    static HttpRequest.Builder post(URI endpoint, String key) {
         String body = "{\"properties\":{},\"lifetime_ms\":300000}";
         return HttpRequest.newBuilder(endpoint).header("Content-Type", "application/json")
                 .header("Idempotency-Key", key).POST(HttpRequest.BodyPublishers.ofString(body));
     }
 
-    private static String execute(HttpClient client, HttpRequest.Builder request, int status) throws Exception {
+    static String execute(HttpClient client, HttpRequest.Builder request, int status) throws Exception {
         var response = client.send(request.timeout(CALL).build(), HttpResponse.BodyHandlers.ofString());
         assertEquals(status, response.statusCode(), response::body);
         return response.body();

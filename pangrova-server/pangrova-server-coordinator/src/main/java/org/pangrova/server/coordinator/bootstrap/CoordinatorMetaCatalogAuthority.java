@@ -66,6 +66,25 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
         return load(Optional.of(tenantId), principal, tenantId);
     }
 
+    /** Resolve just the selected catalog. Unversioned grants must cover the schema. */
+    Access qualityAccess(UserIdentity user, String tenant, String catalog, String schema, boolean mutation) {
+        if (user == null || user.principal() == null || user.principal().isBlank()
+                || tenant == null || tenant.isBlank()) {
+            throw new AccessDeniedException("Quality rules require an authenticated principal and tenant");
+        }
+        String claim = user.attributes().get("tenant_id");
+        if (claim != null && !claim.equals(tenant)) {
+            throw new AccessDeniedException("Quality rule tenant differs from the authenticated tenant");
+        }
+        var check = new SourceCatalogAclView.Check(SourceCatalogAclView.Privilege.SELECT, catalog, schema, null);
+        var access = load(Optional.of(tenant), user.principal(), tenant, Optional.of(check));
+        if (!access.evaluate(acl -> acl.authorized()
+                && (!mutation || acl.canAlterAllTables(catalog, schema)))) {
+            throw new AuthorizationDeniedException("Missing quality rule metadata privileges");
+        }
+        return access;
+    }
+
     /** One complete grant roster for the target and all source references of this statement. */
     SemanticStatement semanticAccess(UserIdentity user, String tenantId) {
         if (user == null || user.principal() == null || user.principal().isBlank()
@@ -80,9 +99,9 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
     }
 
     record SemanticStatement(UserIdentity actor, Access access) implements SemanticViewAccess {
-        long revision() { return access.evaluate(SourceCatalogAclView.Observation::authorizationRevision); }
-        Instant deadline() { return access.evaluate(SourceCatalogAclView.Observation::expiresAt); }
-        MetaCallDeadline workflow() { return access.workflow; }
+        long revision() { return access.revision(); }
+        Instant deadline() { return access.deadline(); }
+        MetaCallDeadline workflow() { return access.workflow(); }
 
         @Override
         public void requireActor(UserIdentity user, String tenantId) {
@@ -135,6 +154,11 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
     }
 
     private Access load(Optional<String> tenant, String principal, String claim) {
+        return load(tenant, principal, claim, Optional.empty());
+    }
+
+    private Access load(Optional<String> tenant, String principal, String claim,
+            Optional<SourceCatalogAclView.Check> check) {
         final CoordinatorMetaRuntime runtime = selected.get();
         if (runtime == null) {
             throw new CatalogBackendException("Meta catalog ACL authority is not initialized");
@@ -155,7 +179,7 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
         }
         try {
             var result = tenant.isPresent()
-                    ? client.readCatalogAcl(tenant.orElseThrow(), principal, Optional.empty(),
+                    ? client.readCatalogAcl(tenant.orElseThrow(), principal, check,
                             OptionalLong.empty(), deadline, workflow)
                     : client.readPrincipalCatalogAcl(principal, deadline, workflow);
             if (result instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl verified) {
@@ -191,6 +215,9 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
 
     static final class Access implements CatalogAccess {
         CoordinatorMetaRuntime runtime() { return runtime; }
+        long revision() { return evaluate(SourceCatalogAclView.Observation::authorizationRevision); }
+        Instant deadline() { return evaluate(SourceCatalogAclView.Observation::expiresAt); }
+        MetaCallDeadline workflow() { return workflow; }
         String tenant() { return evaluate(SourceCatalogAclView.Observation::tenant); }
 
         private final CoordinatorMetaRuntime runtime;

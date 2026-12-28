@@ -82,47 +82,20 @@ pub(super) fn authorize(
             );
         }
     }
-    let Some(owner) = selected.ddl_owner(&request.owner, route, now)? else {
-        return Ok(None);
-    };
-    if owner.anchor.query_tenant.as_deref() != Some(&id.tenant)
-        || owner.anchor.coordinator_work.as_ref().is_none_or(|w| {
-            w.exited
-                || w.token != request.owner.fence
-                || w.incarnation_id != request.owner.owner_incarnation
-        })
-    {
-        return Ok(None);
-    }
-    let Some((_, admission, receipt)) = read::live_freeze(selected, route, query.as_bytes(), now)?
+    let Some(authorization) = statement::authorize(
+        selected,
+        &request.owner,
+        request.acceptance_sha256,
+        subject,
+        request.authorization_revision,
+        route,
+        now,
+        provider,
+    )?
     else {
         return Ok(None);
     };
-    if admission.owner != request.subject()
-        || publication::require_freeze_outcome(&admission, &receipt).is_err()
-        || !journal::permits_semantic_statement(selected, request, &admission, now, provider)?
-    {
-        return Ok(None);
-    }
-    let Some(original) = load_subject(selected, query.as_bytes())? else {
-        return Ok(None);
-    };
-    if original.admission != admission || original.subject != subject {
-        return Ok(None);
-    }
-    let issuer = original.current(route, now)?;
-    let chain = SourceAuthorization {
-        expires_at: Some(owner.member_expires_at.min(owner.anchor.anchor.expires_at)),
-    };
-    let Some(authorization) = chain.with_subject(&issuer, &subject) else {
-        return Ok(None);
-    };
-    if selected.acl(AclIdentity::AuthorizationRevision)?
-        != Some(AclCell::AuthorizationRevision(
-            request.authorization_revision,
-        ))
-        || !read::semantic::visible_catalog(selected, &id.tenant, &id.catalog)?
-    {
+    if !read::semantic::visible_catalog(selected, &id.tenant, &id.catalog)? {
         return Ok(None);
     }
     let Some(owned) = load_acl(selected, &id.tenant, &request.principal)? else {

@@ -518,6 +518,13 @@ pub fn qualify_source_transport(
             }
             SourceAuthorization { expires_at: None }
         }
+        SourceIntent::Quality(i) => {
+            let Some((auth, _)) = quality::authorize(&mut selected, i, target, now, provider)?
+            else {
+                no!()
+            };
+            auth
+        }
         SourceIntent::Semantic(i) => {
             let Some(auth) = semantic::authorize(&mut selected, i, target, now, &policy, provider)?
             else {

@@ -4,7 +4,7 @@ use super::*;
 use meta_protocol::managed::iceberg::{namespace_key, table_key, IcebergIdentity};
 
 impl SourceSnapshotContext<'_, '_> {
-    fn iceberg_catalog(
+    pub(super) fn iceberg_catalog(
         &mut self,
         version: u64,
         tenant: &str,

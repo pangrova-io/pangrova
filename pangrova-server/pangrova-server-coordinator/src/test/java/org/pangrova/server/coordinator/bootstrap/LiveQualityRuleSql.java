@@ -1,0 +1,106 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.common.client.query.SqlSessionRevisionResponse;
+import org.pangrova.common.client.query.SubmitQueryResponse;
+import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.coordinator.testinfra.SignedOidcIssuer;
+import org.pangrova.transport.client.FlightResultFetcher;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Map;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.bearer;
+import static org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.execute;
+import static org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.post;
+import static org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.readState;
+
+/** Exercise authenticated rule SQL over HTTP and Flight in two separately admitted Coordinator processes. */
+record LiveQualityRuleSql(HttpClient client, String root, String member, String outsider) {
+    private static final String CREATE =
+            "CREATE DATA QUALITY RULE positive ON lake.sales.orders CHECK (id > 0) SEVERITY WARNING";
+    private static final String SHOW = "SHOW DATA QUALITY RULES ON lake.sales.orders";
+    private static final String DROP = "DROP DATA QUALITY RULE positive ON lake.sales.orders";
+
+    static void verify(SignedOidcIssuer issuer, int port, Path directory, boolean restart) throws Exception {
+        var sql = new LiveQualityRuleSql(HttpClient.newHttpClient(), "http://127.0.0.1:" + port + "/v1/",
+                issuer.token("pangrova", true, "lake-owner"), issuer.token("pangrova", true, "lake-owne"));
+        var state = directory.resolve("quality-owner-binding");
+        if (restart) {
+            assertEquals(Files.readString(state), sql.executeRule("restart", SHOW, null));
+            System.out.println("PASS quality SHOW after Rust and Coordinator restart retained the second rule");
+            return;
+        }
+        var uri = URI.create(sql.root + "sql-sessions");
+        var session = JsonMapperFactory.shared().readValue(execute(sql.client,
+                bearer(post(uri, "quality-session"), sql.member), 200), SqlSessionRevisionResponse.class);
+        var rule = sql.executeRule("create", CREATE, session);
+        sql.executeRule("duplicate", CREATE, session);
+        assertEquals(rule, sql.executeRule("show", SHOW, null));
+        assertEquals(rule, sql.executeRule("drop", DROP, session));
+        var replacement = sql.executeRule("replace", CREATE, session);
+        assertEquals(rule.split("/")[0], replacement.split("/")[0]);
+        assertTrue(Long.parseLong(replacement.split("/")[1]) > Long.parseLong(rule.split("/")[1]));
+        Files.writeString(state, replacement);
+        execute(sql.client, bearer(HttpRequest.newBuilder(URI.create(uri + "/" + session.sessionId()))
+                .DELETE(), sql.member), 204);
+    }
+
+    private String executeRule(String key, String statement, SqlSessionRevisionResponse session) throws Exception {
+        var json = JsonMapperFactory.shared();
+        var query = root + "query/";
+        var request = HttpRequest.newBuilder(URI.create(query + "submit")).header("Idempotency-Key", "quality-" + key)
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(session == null
+                        ? Map.of("query", statement)
+                        : Map.of("query", statement, "sql_session",
+                                Map.of("session_id", session.sessionId(), "revision", session.revision())))));
+        execute(client, request.copy(), 401);
+        execute(client, bearer(request.copy(), outsider), 403);
+        var original = bearer(request, member);
+        var accepted = json.readValue(execute(client, original, 200), SubmitQueryResponse.class);
+        var path = query + accepted.queryId() + "/state";
+        var ready = readState(client, path + "?afterVersion=0&waitMs=5000&until=RESULT_OR_TERMINAL", member);
+        System.out.println("QUALITY key=" + key + " anonymous=401 outsider=403 query=" + accepted.queryId()
+                + " state=" + ready.state() + " error=" + ready.error());
+        String binding = "";
+        boolean denied = key.equals("duplicate");
+        if (denied) {
+            assertEquals("FAILED", ready.state());
+            assertThat(ready.error()).isNotNull();
+            assertEquals(org.pangrova.common.enums.PangrovaErrorCode.METADATA_METASTORE_ERROR.getCode(),
+                    ready.error().errorCode());
+            assertThat(ready.error().message()).endsWith("CONFLICT");
+            assertThat(ready.resultEndpoint()).isNull();
+        } else {
+            assertThat(ready.error()).as("Quality rule SQL %s", key).isNull();
+            assertThat(ready.resultEndpoint()).isNotNull();
+            try (var fetcher = new FlightResultFetcher();
+                    var cursor = fetcher.open(ready.resultEndpoint(), System.currentTimeMillis() + 10_000)) {
+                assertTrue(cursor.next());
+                long rule = Long.parseLong(cursor.value(0).toString());
+                assertTrue(rule > 0);
+                assertEquals("positive", cursor.value(1).toString());
+                var table = UUID.fromString(cursor.value(2).toString());
+                assertEquals("WARNING", cursor.value(4).toString());
+                assertThat(cursor.next()).isFalse();
+                binding = table + "/" + rule;
+                System.out.println("QUALITY " + key + " binding=" + binding);
+            }
+        }
+        await().pollInterval(Duration.ofMillis(250)).atMost(Duration.ofSeconds(20))
+                .until(() -> Boolean.TRUE.equals(readState(client, path, member).drained()));
+        assertEquals(denied ? "FAILED" : "FINISHED", readState(client, path, member).state());
+        assertEquals(accepted, json.readValue(execute(client, original, 200), SubmitQueryResponse.class));
+        return binding;
+    }
+}

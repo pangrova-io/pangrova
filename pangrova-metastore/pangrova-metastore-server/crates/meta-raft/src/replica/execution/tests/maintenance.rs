@@ -75,6 +75,7 @@ pub(super) async fn transfer(
         [74; 32],
         None,
         "-maintenance",
+        &["lake"],
     )
     .await;
     let switch = |selected: &mut QualifiedExecutionFixture,

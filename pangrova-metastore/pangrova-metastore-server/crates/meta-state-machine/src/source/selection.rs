@@ -1,6 +1,7 @@
 //! Bounded reads at one pinned generation. All consumed preimages enter the same batch.
 use super::*;
 
+mod quality;
 mod semantic;
 
 pub(super) fn checked_acl(raw: &[u8], id: AclIdentity, previous: u64) -> io::Result<AclCell> {

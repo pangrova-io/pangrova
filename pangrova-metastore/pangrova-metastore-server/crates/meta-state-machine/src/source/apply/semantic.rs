@@ -34,23 +34,8 @@ impl Transition<'_> {
         {
             return Err(PlanError::Denied);
         }
-        // live_freeze reads the shared source receipt budget to decode the old
-        // freeze receipt. The common gate (replay/conflict) or source writer
-        // (new mutation) owns the single comparison of that same pinned key.
-        // Keep the original freeze receipt and every other authority preimage.
-        let budget =
-            state::receipt_budget_key(selected.generation, SECURITY_SOURCE_PUBLICATION_SCOPE)
-                .map_err(err)?;
-        selected.raw.remove(&(Family::State, budget));
-        if let Some(receipt) = self.admit(selected)? {
-            if cmd.intent.require_outcome(&receipt.outcome).is_err() {
-                return Err(PlanError::Denied);
-            }
-            return Ok(Mutation {
-                changes: Vec::new(),
-                receipt,
-                entered_now: false,
-            });
+        if let Some(replay) = self.admit_ddl(selected)? {
+            return Ok(replay);
         }
         let g = selected.generation;
         let revision = self.applied.index;

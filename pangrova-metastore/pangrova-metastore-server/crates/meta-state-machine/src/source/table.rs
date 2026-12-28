@@ -179,6 +179,16 @@ impl Selected<'_, '_> {
         &mut self,
         prefix: &[u8],
         limit: usize,
+        consume: impl FnMut(&mut Self, TablePage<C>) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        self.table_range_after(prefix, None, limit, consume)
+    }
+
+    pub(super) fn table_range_after<C: TableCell>(
+        &mut self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
         mut consume: impl FnMut(&mut Self, TablePage<C>) -> io::Result<()>,
     ) -> io::Result<bool> {
         use meta_storage::{Family, ScanStart, StateFamily};
@@ -186,9 +196,14 @@ impl Selected<'_, '_> {
             return Err(err("invalid logical range"));
         }
         let end = meta_protocol::state::prefix_upper_bound(prefix).map_err(err)?;
+        let start = match after {
+            Some(key) if key.starts_with(prefix) => ScanStart::Exclusive(key),
+            Some(_) => return Err(err("logical cursor outside selected prefix")),
+            None => ScanStart::Inclusive(prefix),
+        };
         let mut cursor = self
             .view
-            .state_cursor(StateFamily::State, ScanStart::Inclusive(prefix), Some(&end))
+            .state_cursor(StateFamily::State, start, Some(&end))
             .map_err(err)?;
         let mut remaining = limit;
         loop {

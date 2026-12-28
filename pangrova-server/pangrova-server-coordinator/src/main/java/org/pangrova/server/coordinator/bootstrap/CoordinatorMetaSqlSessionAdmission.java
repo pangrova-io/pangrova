@@ -102,6 +102,16 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
                 SourceCatalogIntentCodec.statementSha256(draft), expires, workflow);
     }
 
+    static void attestQualityRule(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
+            org.pangrova.metastore.client.QualityRuleAuthorityClient.Intent intent,
+            Instant expires, MetaCallDeadline workflow) {
+        if (!initialQueryEvent(selection).acceptanceSha256().equals(intent.acceptanceSha256())) {
+            throw new SecurityException("Quality rule admission changed");
+        }
+        attestDdl(selection, client, intent.owner(), intent.scope().tenant(), intent.scope().principal(),
+                intent.owner().anchor().executionId(), intent.statementSha256(), expires, workflow);
+    }
+
     static void attestSemantic(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
             SemanticDefinitionAuthorityClient.Intent intent, Instant expires, MetaCallDeadline workflow) {
         var binding = initialQueryEvent(selection);

@@ -1930,9 +1930,10 @@ pub(crate) fn permits_retirement(
 
 /// A parsed foreground DDL cannot be authorized by a session alone. Join its original
 /// admission to the accepted open journal and its exact idempotency index in this view.
-pub(super) fn permits_semantic_statement(
+pub(super) fn permits_ddl_statement(
     selected: &mut Selected<'_, '_>,
-    request: &meta_protocol::source::semantic::SemanticRequest,
+    owner: &published::DdlExecutionOwner,
+    acceptance_sha256: [u8; 32],
     admission: &OriginalQueryAdmission,
     now: meta_protocol::command::InstantValue,
     provider: &rustls::crypto::CryptoProvider,
@@ -1944,8 +1945,7 @@ pub(super) fn permits_semantic_statement(
         return Ok(false);
     };
     let max = policy.policy.maximum_event_bytes;
-    let Some((revision, record)) = selected_record(selected, &request.owner.execution_id, max)?
-    else {
+    let Some((revision, record)) = selected_record(selected, &owner.execution_id, max)? else {
         return Ok(false);
     };
     let Some(accepted) = record.active_accepted() else {
@@ -1954,9 +1954,9 @@ pub(super) fn permits_semantic_statement(
     if matches!(
         admission.origin,
         meta_protocol::source::query::QueryOrigin::ScheduledQuality { .. }
-    ) || accepted.original_owner != request.owner
-        || accepted.subject != request.subject()
-        || accepted.accepted.acceptance_sha256 != request.acceptance_sha256
+    ) || accepted.original_owner != *owner
+        || accepted.subject != admission.owner
+        || accepted.accepted.acceptance_sha256 != acceptance_sha256
         || accepted.assignment_statement_sha256.is_some()
         || record.require_original_admission(admission).is_err()
     {
@@ -1972,7 +1972,7 @@ pub(super) fn permits_semantic_statement(
         return Ok(false);
     }
     if index != Some((revision, expected)) {
-        return Err(err("semantic DDL journal primary/index mismatch"));
+        return Err(err("DDL journal primary/index mismatch"));
     }
     Ok(true)
 }

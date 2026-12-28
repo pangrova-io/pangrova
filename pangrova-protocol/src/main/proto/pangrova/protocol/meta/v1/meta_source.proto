@@ -117,6 +117,7 @@ service SourceAuthorityService {
   // Bounded current namespace/table bindings and metadata-location pointer for
   // one authenticated Coordinator actor. No native metadata or manifest bytes.
   rpc ReadManagedIcebergCatalog(ReadManagedIcebergCatalogRequest) returns (ReadManagedIcebergCatalogResponse);
+  rpc ReadQualityRules(ReadQualityRulesRequest) returns (ReadQualityRulesResponse);
   rpc ReadSemanticView(ReadSemanticViewRequest) returns (ReadSemanticViewResponse);
   // Exact original task admission selection for one canonical network TaskRequest
   // and its externally uploaded immutable write/request frames. No new authority.
@@ -172,6 +173,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_FILE_SPACE = 41;
   SOURCE_INTENT_KIND_STORAGE_PROFILE = 42;
   SOURCE_INTENT_KIND_SEMANTIC = 43;
+  SOURCE_INTENT_KIND_QUALITY_RULE = 44;
 }
 
 message SourceAuthorityMutationRequest {
@@ -196,6 +198,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope storage_profile = 22;
     IntentEnvelope managed_iceberg = 23;
     IntentEnvelope semantic = 24;
+    IntentEnvelope quality_rule = 25;
   }
 }
 
@@ -350,6 +353,14 @@ message SourceStorageProfileOutcome {
   bool changed = 3;
 }
 
+// The CREATE revision is the immutable rule ID. DROP identifies the
+// selected original even after a different rule reuses its name.
+message SourceQualityRuleOutcome {
+  uint32 action = 1; // 1 = CREATE, 2 = DROP
+  uint64 rule_id = 2;
+  AnchorInstant committed_at = 3;
+}
+
 message SourceSemanticOutcome {
   uint32 action = 1; // Reserve, Start, Ack, Verify, Commit, Publish (1 through 6).
   uint64 version = 2;
@@ -385,6 +396,7 @@ message SourceAuthorityMutationReceipt {
     SourceStorageProfileOutcome storage_profile = 25;
     ManagedIcebergCatalogOutcome managed_iceberg_catalog = 26;
     SourceSemanticOutcome semantic = 27;
+    SourceQualityRuleOutcome quality_rule = 28;
   }
 }
 
@@ -972,6 +984,63 @@ message SemanticViewObservation {
 message ReadSemanticViewResponse {
   oneof result {
     SemanticViewObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+// A bounded page of the authenticated principal's own rules. Native table UUIDs
+// are scoped by deployment. A continuation must retain both cut revisions.
+message ReadQualityRulesRequest {
+  ReadRoute route = 1;
+  string tenant = 2;
+  string principal = 3;
+  string catalog = 4;
+  string catalog_incarnation = 5;
+  uint64 catalog_revision = 6;
+  string schema = 7;
+  string table = 8;
+  bytes table_uuid = 9;
+  uint64 expected_authorization_revision = 10;
+  AnchorInstant absolute_deadline = 11;
+  uint32 limit = 12;
+  optional string after_name = 13;
+  optional uint64 expected_rule_revision = 14;
+  // An exact lookup excludes all cursors and requires limit = 1.
+  optional string exact_name = 15;
+}
+
+message QualityRuleObservation {
+  uint64 rule_id = 1;
+  string rule_name = 2;
+  string expression = 3;
+  uint32 severity = 4; // 1 = INFO, 2 = WARNING, 3 = ERROR
+  optional string message = 5;
+  optional string schedule = 6;
+  AnchorInstant created_at = 7;
+}
+
+message QualityRulesObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  string tenant = 5;
+  string principal = 6;
+  string catalog = 7;
+  string catalog_incarnation = 8;
+  uint64 catalog_revision = 9;
+  string schema = 10;
+  string table = 11;
+  bytes table_uuid = 12;
+  uint64 authorization_revision = 13;
+  uint64 rule_revision = 14;
+  repeated QualityRuleObservation rows = 15;
+  optional string next_name = 16;
+}
+
+message ReadQualityRulesResponse {
+  oneof result {
+    QualityRulesObservation observation = 1;
     SourceAuthorityUnavailable unavailable = 2;
   }
 }

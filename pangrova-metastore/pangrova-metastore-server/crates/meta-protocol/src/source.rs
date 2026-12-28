@@ -9,6 +9,7 @@ pub mod policy;
 pub mod prepare;
 pub mod publication;
 pub mod qualification;
+pub mod quality;
 pub mod query;
 pub mod semantic;
 pub mod session;

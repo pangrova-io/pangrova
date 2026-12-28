@@ -147,3 +147,17 @@ reports a conflict. Closing alone does not release capacity. Only a fenced
 claim and retirement make the tenant slot available again.
 After a Rust process restart, fresh mTLS clients resolve the original
 closure receipt and confirm both key outcomes and the retired owner.
+
+Run with `--quality` to exercise caller-owned rule definitions without a JDBC
+data source. The test publishes a managed Iceberg catalog using the source
+authority, writes actual Iceberg table metadata to a separate versioned MinIO
+bucket and checks the table by UUID. Authenticated SQL creates a rule, attempts
+a duplicate, lists and drops the original, then creates a replacement under
+the same name. The Flight rows must carry the native Iceberg UUID and a new
+rule ID after recreation. Anonymous and non-member submissions are denied.
+
+After restarting the Rust server the fixture reads the saved definition,
+revokes the audit Coordinator's enrollment and checks the same read is denied.
+A separately enrolled JVM then lists the replacement through SQL. This covers
+Coordinator revocation and persistence of rule definitions. It does not
+measure row checks, change a user's ACL, or exercise scheduled execution.

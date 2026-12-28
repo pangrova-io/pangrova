@@ -44,6 +44,7 @@ pub enum Kind {
     SourceDomainBudget = 52,
     SourceCatalogDescriptor = 50,
     SourceSemantic = 80,
+    SourceQuality = 82,
     SourceSqlQueryAdmission = 47,
     SourceSqlSession = 46,
     SourceSubjectAttestation = 45,

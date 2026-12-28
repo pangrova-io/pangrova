@@ -1375,6 +1375,7 @@ async fn ready_coordinator_cannot_issue_against_another_process_anchor() {
             [23; 32],
             expected,
             "-other",
+            &["lake"],
         )
         .await;
         let proposed = task_identity(&owner.execution_id, "another");

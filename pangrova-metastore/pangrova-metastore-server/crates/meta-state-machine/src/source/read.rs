@@ -1,4 +1,6 @@
 use super::*;
+mod quality;
+pub use quality::read_quality_rules;
 pub(super) mod semantic;
 pub use semantic::read_semantic_view;
 

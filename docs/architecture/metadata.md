@@ -1482,6 +1482,34 @@ same atomic apply batch as the receipt and applied position. An external
 object upload has its own recorded outcome. A restored generation must
 pass its domain's cross-record checks before it can serve reads.
 
+### Quality rules on managed Iceberg tables
+
+The source group owns the definition, its tenant and principal, the catalog
+incarnation, the native table UUID and the storage root digest. SQL names
+are resolved against the live Iceberg namespace, table and root indexes.
+Renaming a table preserves this identity. Recreating a name with a different
+UUID does not transfer rules to the new table.
+
+The authenticated Coordinator submits a typed quality rule intent through
+`SourceAuthorityService.MutateSourceAuthority`. Both CREATE and DROP bind
+the original accepted SQL event, the execution owner, the issuer's statement
+digest and the authorization revision. Resolve a lost reply with the
+original request. A changed definition cannot reuse that operation.
+
+The CREATE log revision is the immutable rule ID. Its primary row, unique
+name per tenant and table UUID, per-principal name index, table revision
+and receipt commit together. DROP compares the selected ID and name and
+retains the original owner. A later CREATE can reuse the name with a new
+ID. Recovery validates the index relationships before serving the snapshot.
+
+`SourceAuthorityService.ReadQualityRules` reads up to 64 definitions per
+page in UTF-8 name order. It scans the authenticated principal's index and
+checks the live table, ACL and stored records in the same view. Continue
+with the last name and table rule revision. A changed ACL, deployment or
+rule revision invalidates the continuation. Discard incomplete results
+when the server rejects a page. Execution results and audit history are
+outside these definition records.
+
 ### Semantic View version records
 
 The Meta source group is the sole authority for Semantic View definitions,

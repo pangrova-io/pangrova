@@ -8,9 +8,11 @@ mod file;
 mod iceberg;
 pub(crate) mod journal;
 mod publication;
+mod quality;
 pub(crate) mod read;
 mod selection;
 mod semantic;
+mod statement;
 mod table;
 pub(crate) mod worker;
 
@@ -35,7 +37,7 @@ pub use journal::{
 pub use meta_protocol::source::acl::{FileAclCheck, FileAclObject};
 pub use read::{
     read_catalog_acl, read_catalog_config_transfer, read_file_acl, read_managed_iceberg_catalog,
-    read_semantic_view, read_source_active_tenant, read_source_query_admission,
+    read_quality_rules, read_semantic_view, read_source_active_tenant, read_source_query_admission,
     read_source_sql_open_receipt, read_source_sql_session, CatalogAclCheck, EffectiveCatalogAcl,
     SourceActiveTenantRead, SourceSqlSessionRead,
 };

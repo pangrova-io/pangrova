@@ -31,12 +31,22 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Publish a first revision with the real SDK before a separately enrolled SQL process alters it. */
-record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter) implements LiveQueryHostScenario.CatalogSeed {
+record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<VersionedTestBucket> warehouse) implements LiveQueryHostScenario.CatalogSeed {
     private static final String QUERY = "catalog-create";
     private static final Duration LIMIT = Duration.ofSeconds(10);
     private static final HexFormat HEX = HexFormat.of();
 
-    private static CatalogDescriptor descriptor(long revision) {
+    private String warehouseUri() {
+        var location = warehouse.orElseThrow().location();
+        return "s3://" + location.profile().bucket() + "/" + location.baseKey();
+    }
+
+    private CatalogDescriptor descriptor(long revision) {
+        if (warehouse.isPresent()) {
+            return new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
+                    Map.of("type", "meta", "warehouse", warehouseUri()), "original",
+                    Set.of("tenant-a"), "iceberg-inc", revision, CatalogDeploymentUse.SERVING);
+        }
         var properties = revision == 1 ? Map.of("warehouse", "s3://bucket/lake")
                 : Map.of("warehouse", "s3://bucket/lake", "client.note", "edition-two");
         return new CatalogDescriptor("lake", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE, properties,
@@ -69,7 +79,9 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter) implements Liv
         var path = path(original, bytes);
         var projection = new CatalogProjection(original.name(), original.provider(), original.incarnationId(),
                 CatalogCellVerifier.CatalogType.CONNECTOR, CatalogCellVerifier.CatalogState.ACTIVE,
-                CatalogCellVerifier.CatalogUse.SERVING, 1, List.of("tenant-a"), Optional.empty(), Optional.empty());
+                CatalogCellVerifier.CatalogUse.SERVING, 1, List.of("tenant-a"), Optional.empty(),
+                warehouse.map(ignored -> new CatalogCellVerifier.NativeFormatOwner(true,
+                        com.google.protobuf.ByteString.copyFromUtf8("managed-iceberg"))));
         var fingerprint = CatalogDeploymentFingerprint.checksum(original.sourceDeclaration()).getDigest();
         try (var access = bucket.newProvider()) {
             var accessor = access.accessor(location.profile());
@@ -79,7 +91,9 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter) implements Liv
             var draft = new DraftIntent(QUERY, "tenant-a", "lake-owner", owner, Optional.empty(),
                     new CatalogDraft(projection, target, HEX.formatHex(fingerprint.toByteArray())));
             var subject = LiveCatalogChange.attest(issuer.sourceIssuerAuthority(source), draft,
-                    "CREATE CATALOG lake WITH (connector = 'lance', warehouse = 's3://bucket/lake')", end, workflow);
+                    warehouse.isPresent() ? "CREATE CATALOG lake WITH (connector = 'iceberg', type = 'meta', warehouse = '"
+                            + warehouseUri() + "')" : "CREATE CATALOG lake WITH (connector = 'lance', warehouse = 's3://bucket/lake')",
+                    end, workflow);
             var writer = new LiveCatalogChange.Writer(coordinator.sourceCatalogAuthority(source),
                     provider.sourceCatalogAuthority(source), draft, subject, observed, end, workflow);
             var saved = writer.save(new LiveCatalogChange.Storage() {
@@ -105,9 +119,48 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter) implements Liv
         assertTrue(current.getRetirementReady(), current::toString);
         var exit = owners.begin(LiveCoordinatorWork.retireRequest(current.getOwner(), "catalog").build(), end).submit();
         assertTrue(exit.hasReceipt() && exit.getReceipt().getAnchor().getRetired(), exit::toString);
+        if (warehouse.isPresent()) createQualityTable(coordinator.managedIcebergCatalogAuthority(source));
         session.beginDrain(end);
         assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, session.retire(end).getLifecycle());
         System.out.println("PASS initial catalog revision published through authenticated SDK and MinIO");
+    }
+
+    private void createQualityTable(ManagedIcebergCatalogAuthorityClient client) throws IOException {
+        var location = warehouse.orElseThrow().location();
+        String root = warehouseUri() + "/sales/orders";
+        var schema = new org.apache.iceberg.Schema(org.apache.iceberg.types.Types.NestedField.required(
+                1, "id", org.apache.iceberg.types.Types.LongType.get()));
+        var table = org.apache.iceberg.TableMetadata.newTableMetadata(schema,
+                org.apache.iceberg.PartitionSpec.unpartitioned(), root, Map.of("format-version", "2"));
+        var bytes = org.apache.iceberg.TableMetadataParser.toJson(table).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        String path = "sales/orders/metadata/00000-" + table.uuid() + ".metadata.json";
+        try (var access = warehouse.orElseThrow().newProvider()) {
+            var store = access.accessor(location.profile());
+            var planned = ReservedObjectTransfer.preflight(store, location, path, bytes.length,
+                    Sha256Digests.sha256Hex(bytes));
+            var actual = ReservedObjectTransfer.putOriginal(store, location, path, planned.target(),
+                    new ByteArrayInputStream(bytes), "application/json", LIMIT);
+            assertArrayEquals(bytes, warehouse.orElseThrow().readExact(actual, LIMIT));
+        }
+        var uuid = java.util.UUID.fromString(table.uuid());
+        for (var action : List.<ManagedIcebergCatalogIntentCodec.Action>of(
+                new ManagedIcebergCatalogIntentCodec.CreateNamespace("sales", Map.of()),
+                new ManagedIcebergCatalogIntentCodec.CreateTable("sales", "orders", uuid,
+                        root, warehouseUri() + "/" + path, 2))) {
+            var intent = client.intent("tenant-a", "lake-owner", "lake", "iceberg-inc", 1, action);
+            var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
+            var result = client.mutate(intent, com.google.protobuf.ByteString.copyFromUtf8("quality-" + action.tag()),
+                    deadline, MetaCallDeadline.start(deadline, LIMIT));
+            assertTrue(result instanceof ManagedIcebergCatalogAuthorityClient.Committed, result::toString);
+        }
+        var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
+        var result = client.read("tenant-a", "lake-owner", "lake", "iceberg-inc", 1,
+                new ManagedIcebergCatalogAuthorityClient.TableById(uuid), deadline, MetaCallDeadline.start(deadline, LIMIT));
+        assertTrue(result instanceof ManagedIcebergCatalogAuthorityClient.Observation, result::toString);
+        var row = ((ManagedIcebergCatalogAuthorityClient.Observation) result).value().tables().get(0);
+        assertEquals(table.uuid(), row.tableUuid());
+        assertEquals(warehouseUri() + "/" + path, row.metadataLocation());
+        System.out.println("PASS quality managed Iceberg UUID " + uuid + " matches exact MinIO metadata");
     }
 
     private static String path(CatalogDescriptor descriptor, byte[] bytes) {
@@ -116,7 +169,8 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter) implements Liv
     }
 
     @Override
-    public void verifyRestart(CoordinatorMembershipSession reader) throws IOException {
+    public void verifyRestart(CoordinatorMembershipSession reader, MetaClient coordinator, MetaRoute source,
+            Runnable revokeReader) throws IOException {
         var end = MetaCallDeadline.absoluteAfter(LIMIT);
         reader.register(end);
         var baseline = reader.readCatalogBaseline(
@@ -146,9 +200,40 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter) implements Liv
             }
         }
         reader.markReady(baseline, end);
-        reader.beginDrain(end);
-        assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, reader.retire(end).getLifecycle());
+        if (warehouse.isPresent()) {
+            verifyRevocation(coordinator, source, revokeReader);
+        } else {
+            reader.beginDrain(end);
+            assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, reader.retire(end).getLifecycle());
+        }
         System.out.println("PASS independent restart observed revision " + lastRevision + " and every exact MinIO version");
+    }
+
+    private void verifyRevocation(MetaClient coordinator, MetaRoute source, Runnable revokeReader) {
+        var end = MetaCallDeadline.absoluteAfter(LIMIT);
+        var acl = coordinator.sourceCatalogAuthority(source).readCatalogAcl("tenant-a", "lake-owner",
+                Optional.empty(), java.util.OptionalLong.empty(), end, MetaCallDeadline.start(end, LIMIT));
+        assertTrue(acl instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl, acl::toString);
+        var verified = (SourceCatalogAuthorityClient.VerifiedCatalogAcl) acl;
+        var store = warehouse.orElseThrow();
+        var bytes = store.readExact(store.versions().get(0), LIMIT);
+        var metadata = org.apache.iceberg.TableMetadataParser.fromJson(new String(bytes,
+                java.nio.charset.StandardCharsets.UTF_8));
+        var scope = new QualityRuleAuthorityClient.Scope("tenant-a", "lake-owner",
+                verified.observation().authorizationRevision(), "lake", "iceberg-inc", "sales", "orders",
+                java.util.UUID.fromString(metadata.uuid()));
+        verified.requireLive();
+        var client = coordinator.qualityRuleAuthority(source);
+        var result = client.read(scope, 1, Optional.empty(), 1, end, MetaCallDeadline.start(end, LIMIT));
+        assertTrue(result instanceof QualityRuleAuthorityClient.Page, result::toString);
+        var rules = ((QualityRuleAuthorityClient.Page) result).rows();
+        assertEquals(1, rules.size());
+        assertEquals("positive", rules.get(0).definition().name());
+        revokeReader.run();
+        var denied = client.read(scope, 1, Optional.empty(), 1, end, MetaCallDeadline.start(end, LIMIT));
+        assertEquals(new QualityRuleAuthorityClient.Unavailable(
+                org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason.PERMISSION_DENIED), denied);
+        System.out.println("PASS Rust quality read rejected the same Ready Coordinator after enrollment revocation");
     }
 
     static MetaDeploymentSettings.CoordinatorIdentity selectWriter(LiveQueryHostScenario.Deployment deployment) {

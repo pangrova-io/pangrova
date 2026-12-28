@@ -86,6 +86,10 @@ public final class SelectedMetaScope {
         return client.semanticViewAuthority(route);
     }
 
+    public QualityRuleAuthorityClient qualityRuleAuthority() {
+        return client.qualityRuleAuthority(route);
+    }
+
     public SemanticDefinitionAuthorityClient semanticDefinitionAuthority() {
         return client.semanticDefinitionAuthority(route);
     }

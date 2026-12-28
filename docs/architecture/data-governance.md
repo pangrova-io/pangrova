@@ -15,6 +15,31 @@ sidebar_label: "Data Governance"
 
 ## Stable ownership of quality definitions and results
 
+### Dedicated Meta QUERY
+
+On a Meta-managed Iceberg table, the dedicated QUERY Coordinator supports
+`CREATE DATA QUALITY RULE`, `SHOW DATA QUALITY RULES` and
+`DROP DATA QUALITY RULE` for the authenticated owner. The table ID in these
+results is the native Iceberg UUID. The Coordinator checks the current
+catalog deployment, tenant membership and schema-wide `SELECT`. CREATE and
+DROP also require schema-wide `ALTER`. A grant attached only to a table name
+cannot establish rights over its current incarnation.
+
+For example, an owner can register and inspect a predicate, then remove it.
+
+```sql
+CREATE DATA QUALITY RULE positive ON lake.sales.orders CHECK (id > 0) SEVERITY WARNING;
+SHOW DATA QUALITY RULES ON lake.sales.orders;
+DROP DATA QUALITY RULE positive ON lake.sales.orders;
+```
+
+This endpoint manages definitions only. It rejects a schedule and cannot
+execute `RUN DATA QUALITY CHECK` or enforce writes. Do not rely on these
+definitions for enforcement in a separate deployment. The dedicated endpoint
+does not read rules or results from the PostgreSQL governance store.
+
+### Governance service with a controlled table registry
+
 Production rule reads and saves use a stable controlled-table UUID. Catalog, schema
 and table names are diagnostic projections from the current registry. Rename keeps
 the rule; a new table under a released name cannot inherit it. A non-ACTIVE table or

@@ -78,6 +78,15 @@ impl SourceRpc for Probe {
             result: None,
         }))
     }
+    async fn read_quality_rules(
+        &self,
+        _: Request<wire::ReadQualityRulesRequest>,
+    ) -> Result<Response<wire::ReadQualityRulesResponse>, Status> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        Ok(Response::new(wire::ReadQualityRulesResponse {
+            result: None,
+        }))
+    }
     async fn read_semantic_view(
         &self,
         _: Request<wire::ReadSemanticViewRequest>,

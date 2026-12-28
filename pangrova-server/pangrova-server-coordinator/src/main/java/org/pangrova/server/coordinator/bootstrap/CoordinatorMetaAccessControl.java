@@ -69,6 +69,13 @@ final class CoordinatorMetaAccessControl implements AccessControl {
         return new AuthorizationDeniedException("Meta authorization does not cover " + capability);
     }
 
+    @Override
+    public void checkQualityRuleMetadata(UserIdentity user, String tenant, String catalog,
+            String schema, String table, boolean mutation) {
+        requireTarget(catalog, schema, table);
+        catalogs.qualityAccess(user, tenant, catalog, schema, mutation);
+    }
+
     // The standard read pass binds the authenticated subject even for a plan without relations.
     // Each actual table, metadata, filter and mask request must still fail closed here.
     @Override

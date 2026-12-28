@@ -51,6 +51,7 @@ pub(super) fn standby<'a>(
             [76; 32],
             None,
             "-quality-recovery",
+            &["lake"],
         )
         .await;
         standby.switch(&mut live);

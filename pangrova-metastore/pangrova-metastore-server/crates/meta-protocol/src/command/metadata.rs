@@ -126,6 +126,7 @@ pub fn source_dispatch_time_mut(command: &mut SourceAuthorityCommand) -> Option<
             | SourceIntent::ManagedIcebergCatalog(_)
             | SourceIntent::FileSpace(_)
             | SourceIntent::StorageProfile(_)
+            | SourceIntent::Quality(_)
             | SourceIntent::Semantic(_)
     ) {
         Some(&mut command.observed_at)

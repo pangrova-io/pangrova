@@ -590,7 +590,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             List<ByteString> coordScopes = List.of(COORD_SCOPE, executionScope, SOURCE_SCOPE, WORKER_SCOPE);
             enroll(rootAdmin, actor(coordALeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
                     "coordinator-a", "inc-one", null, coordScopes), "enroll-coord-a", deadline(10));
-            enroll(rootAdmin, actor(coordBLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+            var coordinatorB = enroll(rootAdmin, actor(coordBLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
                     "coordinator-b", "inc-two", null, coordScopes), "enroll-coord-b", deadline(10));
             var issuerLeaf = HexFormat.of().parseHex(leafSha256Hex(issuerId.certificateChain()));
             enroll(rootAdmin, actor(issuerLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER,
@@ -681,7 +681,10 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                         var audit = client(clients, authority, coordBId, userPort, userLeafHex);
                         var registration = coordinatorRegistration("coordinator-b", "inc-two");
                         var reader = audit.coordinatorMembership(coordRoute, registration, Duration.ofSeconds(180));
-                        host.orElseThrow().seed().orElseThrow().verifyRestart(reader);
+                        var authorityAfterRestart = client(clients, authority, adminId, userPort, userLeafHex)
+                                .rootRecoveryAuthority(rootRoute, adminRev);
+                        host.orElseThrow().seed().orElseThrow().verifyRestart(reader, audit, sourceRoute,
+                                () -> revokeActor(authorityAfterRestart, coordinatorB, "revoke-quality-reader"));
                     }
 
                     var readerId = authority.issueForMappedEndpoint("query-reader", "localhost", loopback);
@@ -773,7 +776,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 var task = LiveReadTask.create(rootRoute, workerRoute, execution, alpha, alphaClient, betaClient,
                         beta, () -> LiveWorkerAuthority.verifyPeers(coordAClient,
                                 coordSessionA.expectedPrivatePeerFence(), workerRoute, beta, betaLeaf, alphaLeaf,
-                                () -> revokeWorker(revoker, enrolledBeta)), coordinatorTls);
+                                () -> revokeActor(revoker, enrolledBeta, "revoke-worker-beta")), coordinatorTls);
                 LiveQueryJournal.verify(work, executionSpec.getExecutionOwner().getJournalProvider(),
                         sourceRoute, execution, coordAClient, coordSessionA, issuerClient, journalClient,
                         Optional.of(task));
@@ -1626,8 +1629,9 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         return builder.build();
     }
 
-    private static void revokeWorker(RootRecoveryAuthorityClient admin, RootRecoveryAuthorityClient.ActorReceipt actor) {
-        var operation = "revoke-worker-beta".getBytes(StandardCharsets.UTF_8);
+    private static void revokeActor(RootRecoveryAuthorityClient admin,
+            RootRecoveryAuthorityClient.ActorReceipt actor, String operationId) {
+        var operation = operationId.getBytes(StandardCharsets.UTF_8);
         var deadline = deadline(10);
         var result = admin.revoke(operation, actor.certificateSha256(), actor.appliedRevision(), deadline, call(deadline));
         var revoked = assertInstanceOf(RootRecoveryAuthorityClient.ActorReceipt.class, result, result::toString);

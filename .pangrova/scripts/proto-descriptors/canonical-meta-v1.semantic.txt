@@ -2857,6 +2857,7 @@ file {
     field { name: "storage_profile" number: 22 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "storageProfile" }
     field { name: "managed_iceberg" number: 23 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "managedIceberg" }
     field { name: "semantic" number: 24 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "semantic" }
+    field { name: "quality_rule" number: 25 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "qualityRule" }
     oneof_decl { name: "action" }
     reserved_range { start: 5 end: 10 }
   }
@@ -3034,6 +3035,12 @@ file {
     oneof_decl { name: "_profile" }
   }
   message_type {
+    name: "SourceQualityRuleOutcome"
+    field { name: "action" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "action" }
+    field { name: "rule_id" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "ruleId" }
+    field { name: "committed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "committedAt" }
+  }
+  message_type {
     name: "SourceSemanticOutcome"
     field { name: "action" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "action" }
     field { name: "version" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "version" }
@@ -3069,6 +3076,7 @@ file {
     field { name: "storage_profile" number: 25 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceStorageProfileOutcome" oneof_index: 0 json_name: "storageProfile" }
     field { name: "managed_iceberg_catalog" number: 26 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergCatalogOutcome" oneof_index: 0 json_name: "managedIcebergCatalog" }
     field { name: "semantic" number: 27 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSemanticOutcome" oneof_index: 0 json_name: "semantic" }
+    field { name: "quality_rule" number: 28 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceQualityRuleOutcome" oneof_index: 0 json_name: "qualityRule" }
     oneof_decl { name: "outcome" }
     oneof_decl { name: "_applied_revision" }
     reserved_range { start: 5 end: 10 }
@@ -3645,6 +3653,65 @@ file {
     field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityUnavailable" oneof_index: 0 json_name: "unavailable" }
     oneof_decl { name: "result" }
   }
+  message_type {
+    name: "ReadQualityRulesRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "tenant" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenant" }
+    field { name: "principal" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "principal" }
+    field { name: "catalog" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalog" }
+    field { name: "catalog_incarnation" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalogIncarnation" }
+    field { name: "catalog_revision" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "catalogRevision" }
+    field { name: "schema" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "schema" }
+    field { name: "table" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "table" }
+    field { name: "table_uuid" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tableUuid" }
+    field { name: "expected_authorization_revision" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "expectedAuthorizationRevision" }
+    field { name: "absolute_deadline" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "limit" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "limit" }
+    field { name: "after_name" number: 13 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "afterName" proto3_optional: true }
+    field { name: "expected_rule_revision" number: 14 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "expectedRuleRevision" proto3_optional: true }
+    field { name: "exact_name" number: 15 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 2 json_name: "exactName" proto3_optional: true }
+    oneof_decl { name: "_after_name" }
+    oneof_decl { name: "_expected_rule_revision" }
+    oneof_decl { name: "_exact_name" }
+  }
+  message_type {
+    name: "QualityRuleObservation"
+    field { name: "rule_id" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "ruleId" }
+    field { name: "rule_name" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "ruleName" }
+    field { name: "expression" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "expression" }
+    field { name: "severity" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "severity" }
+    field { name: "message" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "message" proto3_optional: true }
+    field { name: "schedule" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 1 json_name: "schedule" proto3_optional: true }
+    field { name: "created_at" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "createdAt" }
+    oneof_decl { name: "_message" }
+    oneof_decl { name: "_schedule" }
+  }
+  message_type {
+    name: "QualityRulesObservation"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "observation_expires_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observationExpiresAt" }
+    field { name: "tenant" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenant" }
+    field { name: "principal" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "principal" }
+    field { name: "catalog" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalog" }
+    field { name: "catalog_incarnation" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalogIncarnation" }
+    field { name: "catalog_revision" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "catalogRevision" }
+    field { name: "schema" number: 10 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "schema" }
+    field { name: "table" number: 11 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "table" }
+    field { name: "table_uuid" number: 12 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tableUuid" }
+    field { name: "authorization_revision" number: 13 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "authorizationRevision" }
+    field { name: "rule_revision" number: 14 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "ruleRevision" }
+    field { name: "rows" number: 15 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.QualityRuleObservation" json_name: "rows" }
+    field { name: "next_name" number: 16 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "nextName" proto3_optional: true }
+    oneof_decl { name: "_next_name" }
+  }
+  message_type {
+    name: "ReadQualityRulesResponse"
+    field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.QualityRulesObservation" oneof_index: 0 json_name: "observation" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
   enum_type {
     name: "SourceIntentKind"
     value { name: "SOURCE_INTENT_KIND_UNSPECIFIED" number: 0 }
@@ -3663,6 +3730,7 @@ file {
     value { name: "SOURCE_INTENT_KIND_FILE_SPACE" number: 41 }
     value { name: "SOURCE_INTENT_KIND_STORAGE_PROFILE" number: 42 }
     value { name: "SOURCE_INTENT_KIND_SEMANTIC" number: 43 }
+    value { name: "SOURCE_INTENT_KIND_QUALITY_RULE" number: 44 }
   }
   enum_type {
     name: "CatalogConfigTransferReadPurpose"
@@ -3719,6 +3787,7 @@ file {
     method { name: "ReadSourceSqlSession" input_type: ".pangrova.protocol.meta.v1.ReadSourceSqlSessionRequest" output_type: ".pangrova.protocol.meta.v1.ReadSourceSqlSessionResponse" }
     method { name: "ReadSourceCatalogAcl" input_type: ".pangrova.protocol.meta.v1.ReadSourceCatalogAclRequest" output_type: ".pangrova.protocol.meta.v1.ReadSourceCatalogAclResponse" }
     method { name: "ReadManagedIcebergCatalog" input_type: ".pangrova.protocol.meta.v1.ReadManagedIcebergCatalogRequest" output_type: ".pangrova.protocol.meta.v1.ReadManagedIcebergCatalogResponse" }
+    method { name: "ReadQualityRules" input_type: ".pangrova.protocol.meta.v1.ReadQualityRulesRequest" output_type: ".pangrova.protocol.meta.v1.ReadQualityRulesResponse" }
     method { name: "ReadSemanticView" input_type: ".pangrova.protocol.meta.v1.ReadSemanticViewRequest" output_type: ".pangrova.protocol.meta.v1.ReadSemanticViewResponse" }
     method { name: "RegisterOriginalSourceTask" input_type: ".pangrova.protocol.meta.v1.RegisterOriginalSourceTaskRequest" output_type: ".pangrova.protocol.meta.v1.SourceAuthorityMutationResponse" }
     method { name: "ReadFileRegistry" input_type: ".pangrova.protocol.meta.v1.ReadFileRegistryRequest" output_type: ".pangrova.protocol.meta.v1.ReadFileRegistryResponse" }

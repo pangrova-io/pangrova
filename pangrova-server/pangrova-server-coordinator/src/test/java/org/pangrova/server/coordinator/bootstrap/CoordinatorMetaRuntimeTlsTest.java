@@ -1426,6 +1426,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             out.onCompleted();
         }
 
+        volatile boolean selectedSchemaAuthorized;
         volatile List<SourceCatalogAclGrant> catalogAclGrants = List.of();
         volatile SourceCatalogAclCatalog catalogAclCatalog = SourceCatalogAclCatalog.newBuilder()
                 .setCatalogName("lake").setCatalogIncarnation("catalog-inc")
@@ -1500,7 +1501,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                     .addRoleGrants(SourceCatalogAclRole.newBuilder().setRole("reader")
                             .addAllGrants(catalogAclGrants))
                     .addCatalogs(catalogAclCatalog)
-                    .setChecked(checked).setAuthorized(false);
+                    .setChecked(checked).setAuthorized(checked && selectedSchemaAuthorized);
             var response = ReadSourceCatalogAclResponse.newBuilder().setObservation(observation).build();
             deliverAcl.accept(() -> {
                 out.onNext(response);
@@ -2115,6 +2116,43 @@ final class CoordinatorMetaRuntimeTlsTest {
             out.write(HexFormat.of().parseHex(digest));
         }
         return ByteString.copyFrom(bytes.toByteArray());
+    }
+
+    @Test
+    void qualityRuleScopeRequiresCurrentNamespaceAndNeverGrantsDataReads() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var authority = catalogReader(fixture);
+            var meta = fixture.sourceAuthority;
+            var control = new CoordinatorMetaFileAccessControl(new CoordinatorMetaFileAuthority(fixture.runtime),
+                    new CoordinatorMetaAccessControl(authority));
+            var user = new UserIdentity("alice", java.util.Set.of(), Map.of("tenant_id", "tenant-a"), Instant.EPOCH);
+            Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+            var select = catalogGrant(1, "SELECT", "SCHEMA", "lake", "mixed", null, now);
+            var alter = catalogGrant(2, "ALTER", "SCHEMA", "lake", "mixed", null, now);
+            meta.catalogAclGrants = List.of(select, alter);
+            meta.selectedSchemaAuthorized = true;
+            control.checkQualityRuleMetadata(user, "tenant-a", "lake", "mixed", "orders", true);
+            assertThat(meta.lastCatalogAcl.getPrivilege()).isEqualTo(SourceMetadataPrivilege.SOURCE_METADATA_PRIVILEGE_SELECT);
+            assertThat(meta.lastCatalogAcl.getCatalog()).isEqualTo("lake");
+            assertThat(meta.lastCatalogAcl.getSchema()).isEqualTo("mixed");
+            assertThat(meta.lastCatalogAcl.getTable()).isEmpty();
+            assertThatThrownBy(() -> control.checkCanSelectFromTable(user, "lake", "mixed", "orders"))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            assertThatThrownBy(() -> control.checkQualityRuleMetadata(user, "tenant-b", "lake", "mixed", "orders", false))
+                    .isInstanceOf(AccessDeniedException.class);
+            assertThat(meta.aclReads).hasValue(1);
+            meta.catalogAclRevision++;
+            meta.catalogAclGrants = List.of(select, catalogGrant(3, "ALTER", "TABLE", "lake", "mixed", "orders", now));
+            control.checkQualityRuleMetadata(user, "tenant-a", "lake", "mixed", "orders", false);
+            assertThatThrownBy(() -> control.checkQualityRuleMetadata(user, "tenant-a", "lake", "mixed", "orders", true))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            meta.catalogAclRevision++;
+            meta.catalogAclGrants = List.of();
+            meta.selectedSchemaAuthorized = false;
+            assertThatThrownBy(() -> control.checkQualityRuleMetadata(user, "tenant-a", "lake", "mixed", "orders", false))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+        }
     }
 
     @Test

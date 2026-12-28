@@ -34,6 +34,9 @@ const MANAGED_ICEBERG_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadManagedIcebergCatalog";
 pub(super) const MAX_MANAGED_ICEBERG_RESPONSE_BYTES: usize =
     meta_protocol::managed::iceberg::MAX_MANAGED_ICEBERG_RESPONSE_BYTES;
+const QUALITY_READ_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadQualityRules";
+pub(super) const QUALITY_RESPONSE_BYTES: usize = 1024 * 1024;
 const SEMANTIC_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadSemanticView";
 pub(super) const SEMANTIC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -52,6 +55,7 @@ pub struct SourceAuthorityTransport<T: SourceRpc> {
     source: SourceAuthorityServiceServer<T>,
     receipt: SourceAuthorityServiceServer<T>,
     catalog_acl: SourceAuthorityServiceServer<T>,
+    quality: SourceAuthorityServiceServer<T>,
     semantic: SourceAuthorityServiceServer<T>,
     managed_iceberg: SourceAuthorityServiceServer<T>,
     register: SourceAuthorityServiceServer<T>,
@@ -64,6 +68,7 @@ impl<T: SourceRpc> Clone for SourceAuthorityTransport<T> {
             source: self.source.clone(),
             receipt: self.receipt.clone(),
             catalog_acl: self.catalog_acl.clone(),
+            quality: self.quality.clone(),
             semantic: self.semantic.clone(),
             managed_iceberg: self.managed_iceberg.clone(),
             register: self.register.clone(),
@@ -89,6 +94,9 @@ impl<T: SourceRpc> SourceAuthorityTransport<T> {
             catalog_acl: SourceAuthorityServiceServer::from_arc(inner.clone())
                 .max_decoding_message_size(ORDINARY_BYTES)
                 .max_encoding_message_size(MAX_CATALOG_ACL_RESPONSE_BYTES),
+            quality: SourceAuthorityServiceServer::from_arc(inner.clone())
+                .max_decoding_message_size(ORDINARY_BYTES)
+                .max_encoding_message_size(QUALITY_RESPONSE_BYTES),
             semantic: SourceAuthorityServiceServer::from_arc(inner.clone())
                 .max_decoding_message_size(ORDINARY_BYTES)
                 .max_encoding_message_size(SEMANTIC_RESPONSE_BYTES),
@@ -121,6 +129,7 @@ where
             FILE_REGISTRY_READ_PATH => &mut self.file_registry,
             SELF_ACTOR_PATH | SQL_SESSION_READ_PATH => &mut self.ordinary,
             CATALOG_ACL_READ_PATH => &mut self.catalog_acl,
+            QUALITY_READ_PATH => &mut self.quality,
             SEMANTIC_READ_PATH => &mut self.semantic,
             MANAGED_ICEBERG_READ_PATH => &mut self.managed_iceberg,
             REGISTER_TASK_PATH => &mut self.register,

@@ -1,0 +1,364 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Real foreground journal, signed issuer and managed Iceberg catalog in one group.
+use super::{ddl::*, *};
+use meta_protocol::{
+    journal::acceptance::JournalProviderActor,
+    managed::{
+        format::ManagedNativeAuthority,
+        iceberg::{ManagedIcebergCatalogAction as Action, ManagedIcebergCatalogIntent},
+    },
+    source::{
+        acl::{AclCell, AclIdentity, GrantChildren},
+        bootstrap::import::SourceBootstrapCell as Cell,
+        catalog::CatalogCell,
+        publication::{hex as digest, DdlExecutionOwner},
+        quality::*,
+        query::OriginalQueryAdmission,
+        session::SessionActor,
+    },
+    storage::PersistedStoredMembership,
+};
+use sha2::{Digest, Sha256};
+
+pub(super) fn configure(
+    policy: &mut SourceScopePolicy,
+    page: &mut SourceBootstrapImportPage,
+    named: bool,
+) {
+    let mut catalog = page
+        .rows
+        .iter()
+        .find_map(|r| match r {
+            Cell::Catalog(CatalogCell::Current(c)) => Some(c.clone()),
+            _ => None,
+        })
+        .unwrap();
+    catalog.name = "warehouse".into();
+    catalog.incarnation = "iceberg-inc".into();
+    catalog.provider = "iceberg".into();
+    catalog.storage = None;
+    catalog.native_format_owner = Some(ManagedNativeAuthority::InternalMetaManaged {
+        namespace_id: b"warehouse".to_vec(),
+    });
+    catalog.content.content_sha256 = Sha256::digest(b"controlled quality catalog").into();
+    catalog.content.object_key = format!(
+        "{}/{}/{}/{}/{}.json",
+        policy.catalog_config_provider.key_prefix,
+        digest(&Sha256::digest(catalog.name.as_bytes()).into()),
+        digest(&Sha256::digest(catalog.incarnation.as_bytes()).into()),
+        catalog.revision,
+        digest(&catalog.content.content_sha256)
+    );
+    page.rows
+        .push(Cell::Catalog(CatalogCell::Revision(catalog.clone())));
+    page.rows.push(Cell::Catalog(CatalogCell::Current(catalog)));
+    let mut ids = vec![];
+    for row in &mut page.rows {
+        match row {
+            Cell::Acl(AclCell::Tenant(t)) => t.allowed_catalogs.push("warehouse".into()),
+            Cell::Acl(AclCell::RoleGrants(g)) => {
+                for privilege in ["CREATE_SCHEMA", "CREATE_TABLE", "DROP", "SELECT", "ALTER"] {
+                    let mut grant = g.grants[0].clone();
+                    grant.id += g.grants.len() as u64;
+                    grant.catalog = Some("warehouse".into());
+                    grant.privilege = privilege.into();
+                    grant.object_type = "SCHEMA".into();
+                    grant.table = None;
+                    if privilege == "CREATE_SCHEMA" {
+                        grant.schema = None;
+                        grant.object_type = "CATALOG".into();
+                    }
+                    if named && matches!(privilege, "SELECT" | "ALTER") {
+                        grant.table = Some("events".into());
+                        grant.object_type = "TABLE".into();
+                    }
+                    ids.push(grant.id);
+                    g.grants.push(grant);
+                }
+            }
+            _ => {}
+        }
+    }
+    for parent in ids {
+        page.rows
+            .push(Cell::Acl(AclCell::GrantChildren(GrantChildren {
+                parent,
+                children: vec![],
+            })))
+    }
+    rebuild_source_roster(policy, page);
+}
+
+#[tokio::test]
+async fn quality_requires_the_live_table_and_retains_the_definition_owner_after_drop() {
+    Box::pin(run_original_query_journal(JournalScenario::Rules(false))).await;
+}
+
+#[tokio::test]
+async fn quality_rejects_grants_on_a_name_without_a_stable_uuid() {
+    Box::pin(run_original_query_journal(JournalScenario::Rules(true))).await;
+}
+
+fn command(
+    db: &GroupDb,
+    f: &QualifiedExecutionFixture,
+    route: &MetaScopeRoute,
+    intent: SourceIntent,
+    operation_id: Vec<u8>,
+) -> SourceAuthorityCommand {
+    let mut cmd = SourceAuthorityCommand {
+        transport_actor: transport_for_fixture(
+            db,
+            f,
+            RootActorRole::Coordinator,
+            route,
+            f.certificate,
+        ),
+        route: route.clone(),
+        operation_id,
+        absolute_deadline: time(&f.root, 15),
+        intent,
+        intent_sha256: [0; 32],
+        observed_at: time(&f.root, 5),
+        activation_version: 1,
+        archive_evidence: Some(empty_evidence(db, SECURITY_SOURCE_PUBLICATION_SCOPE)),
+    };
+    cmd.intent_sha256 = cmd.digest().unwrap();
+    cmd
+}
+
+fn read(
+    db: &GroupDb,
+    f: &QualifiedExecutionFixture,
+    route: &MetaScopeRoute,
+    scope: &QualityScope,
+    member: MembershipLimits,
+    limits: ApplyLimits,
+) -> Option<QualityRead> {
+    let transport = transport_for_fixture(db, f, RootActorRole::Coordinator, route, f.certificate);
+    let applied =
+        PersistedLogId::decode(&value(db, Family::HardState, state::LAST_APPLIED_KEY)).unwrap();
+    let membership = PersistedStoredMembership::decode(
+        &value(db, Family::HardState, state::APPLIED_MEMBERSHIP_KEY),
+        member,
+    )
+    .unwrap();
+    meta_state_machine::source::read_quality_rules(
+        &db.read_view().unwrap(),
+        generation(db),
+        applied,
+        route,
+        scope,
+        &QualityPageQuery {
+            exact_name: None,
+            after_name: None,
+            expected_rule_revision: None,
+            limit: 64,
+        },
+        &transport,
+        time(&f.root, 5),
+        membership,
+        limits,
+    )
+    .unwrap()
+}
+
+pub(super) async fn exercise(
+    db: &GroupDb,
+    sm: &mut RaftReplica,
+    f: &mut QualifiedExecutionFixture,
+    route: &MetaScopeRoute,
+    owner: DdlExecutionOwner,
+    admission: OriginalQueryAdmission,
+    issuer: SessionActor,
+    journal_actor: JournalProviderActor,
+    member: MembershipLimits,
+    limits: ApplyLimits,
+    named: bool,
+) {
+    let (_, AclCell::AuthorizationRevision(authorization_revision)) = AclCell::decode(&value(
+        db,
+        Family::State,
+        &AclIdentity::AuthorizationRevision
+            .key(generation(db))
+            .unwrap(),
+    ))
+    .unwrap() else {
+        panic!("ACL missing")
+    };
+    let target = QualityTarget {
+        tenant: admission.owner.tenant.clone(),
+        catalog: "warehouse".into(),
+        catalog_incarnation: "iceberg-inc".into(),
+        schema: "raw".into(),
+        table: "events".into(),
+        table_uuid: [17; 16],
+    };
+    let scope = QualityScope {
+        target: target.clone(),
+        principal: admission.owner.principal.clone(),
+        authorization_revision,
+        catalog_revision: 1,
+    };
+    let managed = |f: &QualifiedExecutionFixture, action, op: &str| {
+        command(
+            db,
+            f,
+            route,
+            SourceIntent::ManagedIcebergCatalog(ManagedIcebergCatalogIntent {
+                coordinator_certificate_sha256: f.certificate,
+                tenant: target.tenant.clone(),
+                principal: scope.principal.clone(),
+                catalog: target.catalog.clone(),
+                catalog_incarnation: target.catalog_incarnation.clone(),
+                catalog_revision: 1,
+                action,
+            }),
+            op.as_bytes().to_vec(),
+        )
+    };
+    let create_table = |uuid| Action::CreateTable {
+        namespace: "raw".into(),
+        table: "events".into(),
+        table_uuid: [uuid; 16],
+        location: format!("/warehouse/{uuid}"),
+        metadata_location: format!("/warehouse/{uuid}/metadata/1.json"),
+        format_version: 2,
+    };
+    for cmd in [
+        managed(
+            f,
+            Action::CreateNamespace {
+                namespace: "raw".into(),
+                properties: vec![],
+            },
+            "raw",
+        ),
+        managed(f, create_table(17), "table-17"),
+    ] {
+        receipt(submit(sm, f, &cmd).await);
+    }
+    let quality = |f: &QualifiedExecutionFixture, i: &QualityIntent| {
+        command(
+            db,
+            f,
+            route,
+            SourceIntent::Quality(Box::new(i.clone())),
+            i.operation_id().unwrap(),
+        )
+    };
+    let intent = QualityIntent {
+        owner,
+        acceptance_sha256: [29; 32],
+        principal: scope.principal.clone(),
+        authorization_revision,
+        target: target.clone(),
+        mutation: QualityMutation::Create(QualityDefinition {
+            name: "positive".into(),
+            expression: "id > 0".into(),
+            severity: QualitySeverity::Error,
+            message: None,
+            schedule: None,
+        }),
+    };
+    let create = quality(f, &intent);
+    denied(submit(sm, f, &create).await);
+    attest(
+        db,
+        sm,
+        f,
+        route,
+        &admission,
+        &issuer,
+        intent.statement_sha256().unwrap(),
+    )
+    .await;
+    denied(submit(sm, f, &create).await);
+    work(db, sm, f, &intent.owner).await;
+    let observed =
+        |f: &QualifiedExecutionFixture, s: &QualityScope| read(db, f, route, s, member, limits);
+    if named {
+        denied(submit(sm, f, &create).await);
+        assert!(observed(f, &scope).is_none());
+        return;
+    }
+    let created = receipt(submit(sm, f, &create).await);
+    assert_eq!(receipt(submit(sm, f, &create).await), created);
+    let rule_id = created.applied_revision;
+    let rows = observed(f, &scope).unwrap();
+    assert_eq!(rows.rule_revision, rule_id);
+    assert_eq!(rows.rows.len(), 1);
+    assert_eq!(rows.rows[0].owner.rule_id, rule_id);
+    assert!(observed(
+        f,
+        &QualityScope {
+            authorization_revision: authorization_revision + 1,
+            ..scope.clone()
+        }
+    )
+    .is_none());
+    snapshot(sm, f).await;
+    assert_eq!(observed(f, &scope).unwrap(), rows);
+    let session = Foreground {
+        db,
+        route,
+        issuer: &issuer,
+        journal_actor,
+    };
+    let (owner, original, acceptance_sha256) =
+        session.begin(sm, f, 88, "quality-drop".into()).await;
+    let drop = QualityIntent {
+        owner,
+        acceptance_sha256,
+        mutation: QualityMutation::Drop {
+            name: "positive".into(),
+            rule_id,
+        },
+        ..intent.clone()
+    };
+    attest(
+        db,
+        sm,
+        f,
+        route,
+        &original,
+        &issuer,
+        drop.statement_sha256().unwrap(),
+    )
+    .await;
+    work(db, sm, f, &drop.owner).await;
+    let remove = quality(f, &drop);
+    let removed = receipt(submit(sm, f, &remove).await);
+    assert_eq!(receipt(submit(sm, f, &remove).await), removed);
+    let empty = observed(f, &scope).unwrap();
+    assert_eq!(empty.rule_revision, removed.applied_revision);
+    assert!(empty.rows.is_empty());
+    let erase = managed(
+        f,
+        Action::DropTable {
+            namespace: "raw".into(),
+            table: "events".into(),
+            table_uuid: [17; 16],
+            expected_head_revision: 1,
+            expected_metadata_location: "/warehouse/17/metadata/1.json".into(),
+        },
+        "drop-table",
+    );
+    receipt(submit(sm, f, &erase).await);
+    let replace = managed(f, create_table(18), "replaced-table");
+    receipt(submit(sm, f, &replace).await);
+    snapshot(sm, f).await;
+    assert!(observed(f, &scope).is_none());
+    denied(submit(sm, f, &create).await);
+    let mut current = scope.clone();
+    current.target.table_uuid = [18; 16];
+    assert_eq!(observed(f, &current).unwrap().rule_revision, 0);
+    let (at, retired) = QualityCell::decode(&value(
+        db,
+        Family::State,
+        &quality_retired_key(generation(db), rule_id).unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(at, removed.applied_revision);
+    assert_eq!(retired, QualityCell::Retired(rows.rows[0].owner.clone()));
+}

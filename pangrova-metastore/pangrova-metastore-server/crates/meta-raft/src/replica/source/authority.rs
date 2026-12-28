@@ -1378,6 +1378,55 @@ pub(crate) async fn read_catalog_acl(
     )
     .await
 }
+impl<T> CoordinatorMetadataRead<T> {
+    fn limit_publication(
+        &mut self,
+        clock: &dyn TrustedReadClock,
+        valid_through: InstantValue,
+    ) -> Result<(), ReadFailure> {
+        let limit = self.publication.continuation_until(clock, valid_through)?;
+        self.publication = metadata_publication(limit, limit.start_wall, clock)?;
+        self.expires_at = limit.absolute;
+        Ok(())
+    }
+}
+
+/// Select all data and grants from the same view and retain the shorter recovery floor.
+pub(crate) async fn read_quality_rules(
+    root: &ActualRaft,
+    route: MetaScopeRoute,
+    scope: meta_protocol::source::quality::QualityScope,
+    query: meta_protocol::source::quality::QualityPageQuery,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<CoordinatorMetadataRead<meta_protocol::source::quality::QualityRead>, ReadFailure> {
+    let mut result = with_coordinator_metadata(
+        root,
+        route,
+        certificate,
+        deadline,
+        clock.clone(),
+        move |inner, view, selected, applied, observed, target, actor| {
+            meta_state_machine::source::read_quality_rules(
+                view,
+                selected.generation,
+                applied,
+                target,
+                &scope,
+                &query,
+                actor,
+                observed,
+                crate::codec::stored_from_library(&selected.applied.1),
+                inner.apply_limits,
+            )
+        },
+    )
+    .await?;
+    result.limit_publication(clock.as_ref(), result.value.valid_through)?;
+    Ok(result)
+}
+
 /// Select all data and grants from the same view and retain the shorter recovery floor.
 pub(crate) async fn read_semantic_view(
     root: &ActualRaft,
@@ -1414,11 +1463,7 @@ pub(crate) async fn read_semantic_view(
         },
     )
     .await?;
-    let limit = result
-        .publication
-        .continuation_until(clock.as_ref(), result.value.valid_through)?;
-    result.publication = metadata_publication(limit, limit.start_wall, clock.as_ref())?;
-    result.expires_at = limit.absolute;
+    result.limit_publication(clock.as_ref(), result.value.valid_through)?;
     Ok(result)
 }
 

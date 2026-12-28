@@ -323,6 +323,9 @@ final class QueryExecutionBootstrap {
                         new MetaAlterCatalogTask(authority, metaCatalogProjection));
             }
             metadataFactory = new MetadataExecutionFactory(tasks);
+            if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
+                MetaQualityRules.register(metadataFactory, authority, metaCatalogProjection);
+            }
             registerSemanticViewTasks(metadataFactory);
             return statementDispatcher(resultSvc, reserveStatement, List.of(metadataFactory), List.of());
         }

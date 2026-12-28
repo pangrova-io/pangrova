@@ -147,7 +147,7 @@ fn clock_floor(selected: &Selected<'_, '_>, now: InstantValue) -> io::Result<boo
 /// UUID and a later role revision can be an unrelated revocation. Only an
 /// existing policy covering all tables at the selected scope can authorize a
 /// fresh binding. Passing no table to the ACL matches wildcard coverage only.
-fn covers_tables(
+pub(super) fn covers_tables(
     privileges: &ScopePrivileges<'_>,
     catalog: &str,
     namespace: Option<&str>,
@@ -791,32 +791,18 @@ pub(crate) fn read(
             if !permitted(Some(namespace), "SELECT") {
                 return Ok(None);
             }
-            let key = table_key(generation, tenant, catalog, inc, namespace, table).map_err(err)?;
-            if let Some((version, value)) = decode_table(&mut selected, key, descriptor.revision)? {
-                if uuid.is_some_and(|uuid| uuid != value.table_uuid) {
-                    return Err(err("managed Iceberg UUID differs from name binding"));
-                }
-                if decode_namespace(&mut selected, parent_key(namespace)?, descriptor.revision)?
-                    .is_none()
-                {
-                    if selected.exhausted {
-                        return Ok(None);
-                    }
-                    return Err(err("managed Iceberg table lacks parent namespace"));
-                }
-                for index in identity::indexes(value.identity()) {
-                    let key = index.key(generation).map_err(err)?;
-                    if selected.table_cell::<SourceCell>(key)? != Some((version, index)) {
-                        if selected.exhausted {
-                            return Ok(None);
-                        }
-                        return Err(err("managed Iceberg table index mismatch"));
-                    }
-                }
+            if let Some(value) = identity::resolve(
+                &mut selected,
+                tenant,
+                catalog,
+                inc,
+                descriptor.revision,
+                namespace,
+                table,
+                uuid,
+            )? {
                 read.present = true;
                 read.tables.push(value);
-            } else if uuid.is_some() && !selected.exhausted {
-                return Err(err("managed Iceberg UUID lacks a live binding"));
             }
         }
     }
