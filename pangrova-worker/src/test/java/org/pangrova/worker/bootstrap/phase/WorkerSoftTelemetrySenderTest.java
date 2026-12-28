@@ -3,6 +3,7 @@ package org.pangrova.worker.bootstrap.phase;
 import org.junit.jupiter.api.Test;
 import org.pangrova.config.enums.ShuffleMode;
 import org.pangrova.config.file.FileStorageConfig;
+import org.pangrova.protocol.meta.v1.ReportWorkerSoftTelemetryRequest;
 import org.pangrova.protocol.meta.v1.WorkerLease;
 import org.pangrova.protocol.meta.v1.WorkerLifecycle;
 import org.pangrova.protocol.meta.v1.WorkerProcessFence;
@@ -201,7 +202,7 @@ class WorkerSoftTelemetrySenderTest {
         }
 
         @Override
-        public void reportSoftTelemetry(WorkerLease expected, WorkerSoftTelemetry sample) {
+        public ReportWorkerSoftTelemetryRequest reportSoftTelemetry(WorkerLease expected, WorkerSoftTelemetry sample) {
             if (failReports) {
                 failures.incrementAndGet();
                 throw new io.grpc.StatusRuntimeException(io.grpc.Status.UNAVAILABLE);
@@ -210,6 +211,8 @@ class WorkerSoftTelemetrySenderTest {
                 sent.add(new ReportCall(expected, sample));
             }
             successes.incrementAndGet();
+            return ReportWorkerSoftTelemetryRequest.newBuilder()
+                    .setExpected(expected.getFence()).setSample(sample).build();
         }
 
         @Override

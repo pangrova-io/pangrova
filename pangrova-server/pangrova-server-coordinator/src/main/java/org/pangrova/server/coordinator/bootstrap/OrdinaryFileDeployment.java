@@ -46,7 +46,9 @@ final class OrdinaryFileDeployment {
                 PemMutualTls.context(tls.certificateChain(), tls.privateKey(), tls.rootCa()),
                 CoordinatorTaskResource.FileCustody.registered(roster.peers(), workers,
                         Duration.ofMillis(health.suspectThresholdMs()), exchange, paimonReads,
-                        icebergReads, multipart), externalProof);
+                        icebergReads, multipart), externalProof,
+                workers instanceof MetaWorkerRegistry meta ? java.util.Optional.of(meta::observeTelemetry)
+                        : java.util.Optional.empty());
     }
 
     static Roster readRoster(Path file) {

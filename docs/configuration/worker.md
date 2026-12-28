@@ -346,6 +346,23 @@ reads the current sample through `ReadWorkerSoftTelemetry`; absence remains a
 fail-closed empty sample for placement that requires a positive memory
 estimate.
 
+For a deployment with Meta Worker discovery and the private task mTLS
+listener, a Worker also sends the accepted sample to the Coordinator at
+`/v1/task/worker-telemetry`. It uses the host from `worker.coordinator-url`
+and the existing `worker.task.file-custody.coordinator-tls-port`. The
+private transport certificate must be the Worker leaf enrolled with Meta.
+The Coordinator checks the internal service token and verifies the TLS peer
+through `VerifyWorkerTelemetryPeer`. A FILE binding alone grants no
+telemetry access. The public HTTP port does not accept the sample.
+
+This shortens the time before placement observes a change in available
+memory, pressure or load. A direct report must match the current process
+fence and advance its sample sequence. A newer observation from Meta
+supersedes an older direct report. If the direct observation expires,
+placement cannot reuse an earlier memory estimate. A missing listener
+or rejected delivery does not interrupt Meta publication, renew membership
+or change task authorization.
+
 With Meta hard membership installed, the Worker verifies each original canonical task
 through the selected Meta task-selection authority on the same channel using its
 current Ready lease before any admission side effect. The legacy control-epoch fence

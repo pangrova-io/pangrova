@@ -28,6 +28,8 @@ import org.pangrova.server.coordinator.http.endpoint.TracingFilter;
 import org.pangrova.server.coordinator.http.endpoint.WebUiResource;
 import org.pangrova.server.coordinator.http.endpoint.WebUiStaticResource;
 import org.pangrova.server.coordinator.http.endpoint.WorkerResource;
+import org.pangrova.server.coordinator.http.endpoint.WorkerTelemetryResource;
+import org.pangrova.protocol.rest.task.WorkerTelemetryWire;
 import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogDeploymentResource;
 import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestOperations;
 import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResource;
@@ -107,6 +109,8 @@ public final class CoordinatorHttpServer {
         ResourceConfig config = buildResourceConfig(deps, statusWaits,
                 () -> getQueryOwnerEndpoint(ownerEndpointFactory), queryPeers, fileControl.map(FileControl::custody));
         fileControl.flatMap(FileControl::externalProofResource).ifPresent(config::register);
+        fileControl.flatMap(control -> control.telemetry().map(receiver ->
+                new WorkerTelemetryResource(control.port(), receiver))).ifPresent(config::register);
         handler.addServlet(new ServletHolder(new ServletContainer(config)), "/*");
     }
 
@@ -169,10 +173,11 @@ public final class CoordinatorHttpServer {
 
     /** Uses the existing server, resource, token check and PKI. The public connector keeps its prior behavior. */
     public record FileControl(int port, javax.net.ssl.SSLContext tls, CoordinatorTaskResource.FileCustody custody,
-            java.util.Optional<ExternalIcebergIssuedReadProofResource.OriginalRead> externalIcebergProof) {
+            java.util.Optional<ExternalIcebergIssuedReadProofResource.OriginalRead> externalIcebergProof,
+            java.util.Optional<WorkerTelemetryResource.Receiver> telemetry) {
         /** Existing production callers leave the optional private proof absent. */
         public FileControl(int port, javax.net.ssl.SSLContext tls, CoordinatorTaskResource.FileCustody custody) {
-            this(port, tls, custody, java.util.Optional.empty());
+            this(port, tls, custody, java.util.Optional.empty(), java.util.Optional.empty());
         }
 
         public FileControl {
@@ -180,6 +185,7 @@ public final class CoordinatorHttpServer {
             java.util.Objects.requireNonNull(tls);
             java.util.Objects.requireNonNull(custody);
             java.util.Objects.requireNonNull(externalIcebergProof);
+            java.util.Objects.requireNonNull(telemetry);
         }
 
         private java.util.Optional<ExternalIcebergIssuedReadProofResource> externalProofResource() {
@@ -212,6 +218,7 @@ public final class CoordinatorHttpServer {
                             || "/v1/task/realtime-event/proof".equals(http.getRequestURI())
                             || "/v1/task/paimon-original-read".equals(http.getRequestURI())
                             || "/v1/task/iceberg-original-read".equals(http.getRequestURI())
+                            || (telemetry.isPresent() && WorkerTelemetryWire.PATH.equals(http.getRequestURI()))
                             || (externalIcebergProof.isPresent()
                                     && ExternalIcebergIssuedReadProofResource.PATH.equals(http.getRequestURI()))
                             || org.pangrova.protocol.rest.task.GenerationMultipartWire.PATH

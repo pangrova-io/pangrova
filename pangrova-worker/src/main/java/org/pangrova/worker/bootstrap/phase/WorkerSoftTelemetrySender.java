@@ -63,7 +63,10 @@ final class WorkerSoftTelemetrySender implements AutoCloseable {
             WorkerLease lease = membership.currentReadyLease();
             if (lease == null || lease.getLifecycle() != WorkerLifecycle.WORKER_READY) return;
             HeartbeatRequest heartbeat = WorkerHeartbeatBootstrap.collectHeartbeatRequest(config, refs);
-            membership.reportSoftTelemetry(lease, sample(heartbeat, nextSequence()));
+            var report = membership.reportSoftTelemetry(lease, sample(heartbeat, nextSequence()));
+            if (membership.admissionOpen() && lease.equals(membership.currentReadyLease())) {
+                refs.offerWorkerTelemetry(report);
+            }
         } catch (RuntimeException advisoryFailure) {
             LOG.debug("event=worker_soft_telemetry_ignored workerId={} error={}",
                     config.workerId(), advisoryFailure.getMessage());

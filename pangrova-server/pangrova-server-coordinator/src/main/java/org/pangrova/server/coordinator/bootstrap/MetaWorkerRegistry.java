@@ -11,6 +11,7 @@ import org.pangrova.coordination.api.membership.WorkerRegistrationIdentity;
 import org.pangrova.coordination.api.membership.WorkerShuffleDeployment;
 import org.pangrova.coordination.api.membership.WorkerSnapshot;
 import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.RegistryDiscovery;
 import org.pangrova.metastore.client.WorkerPrivatePeerVerification;
@@ -48,7 +49,7 @@ import java.util.function.Supplier;
  * replace it only after the SDK has checked and acknowledged every page.
  */
 @org.pangrova.common.concurrency.ThreadSafe
-final class MetaWorkerRegistry implements FileCustodyPeerAuthority {
+final class MetaWorkerRegistry implements FileCustodyPeerAuthority, WorkerManager.LivePlacement {
 
     private static final Logger LOG = LoggerFactory.getLogger(MetaWorkerRegistry.class);
 
@@ -68,6 +69,18 @@ final class MetaWorkerRegistry implements FileCustodyPeerAuthority {
         this.shuffleDeployment = Objects.requireNonNull(shuffleDeployment, "shuffleDeployment");
         this.readyCoordinator = Objects.requireNonNull(readyCoordinator, "readyCoordinator");
         this.callBudget = Objects.requireNonNull(callBudget, "callBudget");
+    }
+
+    /** The private transport supplies the original peer leaf, independent of FILE authorization. */
+    boolean observeTelemetry(byte[] peer, org.pangrova.protocol.meta.v1.ReportWorkerSoftTelemetryRequest report) {
+        RegistryDiscovery selected;
+        synchronized (this) {
+            selected = discovery;
+        }
+        if (selected == null) return false;
+        var coordinator = readyCoordinator.get();
+        return selected.recordWorkerTelemetry(ByteString.copyFrom(peer), report,
+                MetaCallDeadline.absoluteAfter(callBudget)) && coordinator.equals(readyCoordinator.get());
     }
 
     /** No registration or discovery lock is held while Meta verifies the presented certificate. */
@@ -164,7 +177,8 @@ final class MetaWorkerRegistry implements FileCustodyPeerAuthority {
     }
 
     /** Current live authoritative ready Workers for placement. */
-    List<WorkerInfo> activeWorkerInfos() {
+    @Override
+    public List<WorkerInfo> activeWorkerInfos() {
         return activeWorkerInfos(Instant.now());
     }
 
@@ -189,11 +203,12 @@ final class MetaWorkerRegistry implements FileCustodyPeerAuthority {
         }
         List<WorkerInfo> result = new ArrayList<>(active.size());
         for (CachedWorker cached : active) {
-            if (cached.leaseExpiresAt().isAfter(now)) {
-                result.add(cached.info());
+            if (cached.member().lease().expiresAt().isAfter(now)) {
+                var latest = discovery.placementTelemetry(cached.member(), cached.polled());
+                result.add(cached.placement(latest));
             }
         }
-        return List.copyOf(result);
+        return discovery.selected().orElse(null) == current ? List.copyOf(result) : List.of();
     }
 
     @Override
@@ -249,13 +264,15 @@ final class MetaWorkerRegistry implements FileCustodyPeerAuthority {
     private List<CachedWorker> convert(Snapshot snapshot, Instant now, Optional<TelemetryRead> samples) {
         List<CachedWorker> converted = new ArrayList<>(snapshot.members().size());
         for (Member member : snapshot.members().values()) {
-            convert(member, now, samples).ifPresent(worker ->
-                    converted.add(new CachedWorker(worker, member.lease().expiresAt())));
+            if (member.transportFenced() || member.lease().lifecycle() != Lifecycle.READY
+                    || !member.lease().expiresAt().isAfter(now)) continue;
+            var polled = samples.flatMap(read -> telemetry(member, read));
+            convert(member, now, polled).ifPresent(worker -> converted.add(new CachedWorker(worker, member, polled)));
         }
         return List.copyOf(converted);
     }
 
-    private Optional<WorkerInfo> convert(Member member, Instant now, Optional<TelemetryRead> samples) {
+    private Optional<WorkerInfo> convert(Member member, Instant now, Optional<HeartbeatRequest> samples) {
         var lease = member.lease();
         if (lease.lifecycle() != Lifecycle.READY || member.transportFenced()
                 || !lease.expiresAt().isAfter(now)) {
@@ -273,8 +290,7 @@ final class MetaWorkerRegistry implements FileCustodyPeerAuthority {
             throw new IllegalArgumentException("Meta Worker capability inventory cannot be decoded", invalid);
         }
         CapabilityInventoryCodec.validate(inventory);
-        SoftSample sample = samples.flatMap(read -> telemetry(member, read))
-                .orElse(SoftSample.empty());
+        SoftSample sample = samples.map(MetaWorkerRegistry::softSample).orElse(SoftSample.empty());
         return Optional.of(new WorkerInfo(
                 member.workerId(), registration.getHost(), registration.getHttpPort(),
                 registration.getTransportPort(), registration.getResultPort(),
@@ -326,7 +342,7 @@ final class MetaWorkerRegistry implements FileCustodyPeerAuthority {
                 stage.getMaxSourceBytes(), Set.copyOf(stage.getAllowedMimeTypesList()));
     }
 
-    private static Optional<SoftSample> telemetry(Member member, TelemetryRead read) {
+    private static Optional<HeartbeatRequest> telemetry(Member member, TelemetryRead read) {
         try {
             Optional<HeartbeatRequest> current = read.selected().readWorkerTelemetry(member, read.deadline());
             if (current.isEmpty()) {
@@ -343,11 +359,7 @@ final class MetaWorkerRegistry implements FileCustodyPeerAuthority {
                     || sample.cpuUtilization() < 0.0 || sample.cpuUtilization() > 1.0) {
                 return Optional.empty();
             }
-            CacheCatalogSummary cache = sample.cachedFilePaths().isEmpty()
-                    ? null : new CacheCatalogSummary(sample.cachedFilePaths());
-            return Optional.of(new SoftSample(MemoryPressure.valueOf(sample.memoryPressure()),
-                    sample.cpuUtilization(), sample.inFlightTaskCount(),
-                    sample.availableMemoryBytes(), cache));
+            return current;
         } catch (RuntimeException invalid) {
             LOG.warn("event=meta_worker_telemetry_ignored workerId={} reason={}",
                     member.workerId(), invalid.getMessage());
@@ -380,5 +392,24 @@ final class MetaWorkerRegistry implements FileCustodyPeerAuthority {
         }
     }
 
-    private record CachedWorker(WorkerInfo info, Instant leaseExpiresAt) {}
+    private static SoftSample softSample(HeartbeatRequest sample) {
+        CacheCatalogSummary cache = sample.cachedFilePaths().isEmpty()
+                ? null : new CacheCatalogSummary(sample.cachedFilePaths());
+        return new SoftSample(MemoryPressure.valueOf(sample.memoryPressure()), sample.cpuUtilization(),
+                sample.inFlightTaskCount(), sample.availableMemoryBytes(), cache);
+    }
+
+    private record CachedWorker(WorkerInfo info, Member member, Optional<HeartbeatRequest> polled) {
+        WorkerInfo placement(Optional<HeartbeatRequest> latest) {
+            if (latest.equals(polled)) return info;
+            var sample = latest.map(MetaWorkerRegistry::softSample).orElse(SoftSample.empty());
+            return new WorkerInfo(info.workerId(), info.host(), info.httpPort(), info.transportPort(),
+                    info.resultServerPort(), info.healthState(), sample.pressure(), sample.cpuUtilization(),
+                    sample.inFlightTaskCount(), sample.availableMemoryBytes(), info.lastHeartbeat(),
+                    info.performanceScore(), info.resourcePoolId(), info.protocolVersion(), info.rackId(),
+                    info.dataLocality(), sample.cacheSummary(), info.admittedInventory(), info.copyTaskTlsPort(),
+                    info.workerExecutionIdentity(), info.shuffleDeployment(), info.cdcIngestSupported(),
+                    info.stagePreparation());
+        }
+    }
 }

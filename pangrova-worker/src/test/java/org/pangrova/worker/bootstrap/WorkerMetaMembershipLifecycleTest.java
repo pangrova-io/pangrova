@@ -1,6 +1,7 @@
 package org.pangrova.worker.bootstrap;
 
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
+import org.pangrova.protocol.meta.v1.ReportWorkerSoftTelemetryRequest;
 import org.pangrova.protocol.meta.v1.WorkerLease;
 import org.pangrova.protocol.meta.v1.WorkerProcessFence;
 import org.pangrova.protocol.meta.v1.WorkerSoftTelemetry;
@@ -226,8 +227,10 @@ class WorkerMetaMembershipLifecycleTest {
         }
 
         @Override
-        public void reportSoftTelemetry(WorkerLease expected, WorkerSoftTelemetry sample) {
+        public ReportWorkerSoftTelemetryRequest reportSoftTelemetry(WorkerLease expected, WorkerSoftTelemetry sample) {
             events.add("reportSoftTelemetry");
+            return ReportWorkerSoftTelemetryRequest.newBuilder()
+                    .setExpected(expected.getFence()).setSample(sample).build();
         }
 
         @Override

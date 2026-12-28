@@ -24,6 +24,7 @@ import org.pangrova.worker.catalog.CatalogResourceResolver;
 import org.pangrova.worker.write.NativeWriteExecutor;
 import org.pangrova.worker.task.TaskManager;
 import org.pangrova.worker.execution.WorkerExecutedTaskBackend;
+import org.pangrova.protocol.meta.v1.ReportWorkerSoftTelemetryRequest;
 import org.pangrova.worker.task.report.RemoteTaskStatusReporter;
 import org.pangrova.observability.sdk.metrics.runtime.NativeMetricsPublisher;
 
@@ -60,6 +61,7 @@ public final class WorkerComponentRefs {
     private TaskManager taskManager;
     private WorkerTaskOwnership taskOwnership;
     private Runnable closeStatusReporter;
+    private volatile java.util.function.Consumer<ReportWorkerSoftTelemetryRequest> telemetry;
     private java.util.Optional<OrdinaryPublicationControl.Transport> publicationTransport = java.util.Optional.empty();
     private java.util.Optional<org.pangrova.worker.dataset.NativeRealtimeEventControl.OriginalProof> eventProof =
             java.util.Optional.empty();
@@ -178,6 +180,7 @@ public final class WorkerComponentRefs {
     /** Retains the original status reporter and its private proof transports. */
     public void retainStatusReporter(RemoteTaskStatusReporter reporter) {
         closeStatusReporter = reporter::close;
+        telemetry = reporter::offerWorkerTelemetry;
         publicationTransport = reporter.ordinaryPublicationTransport();
         eventProof = reporter.realtimeEventProof();
         officialIndexProof = reporter.officialIndexProof();
@@ -653,9 +656,16 @@ public final class WorkerComponentRefs {
         scalarReadQualification.ifPresent(role -> role.requireInventory(actual));
     }
 
+    /** The sender borrows the private channel only for the lifetime of its owner. */
+    public void offerWorkerTelemetry(ReportWorkerSoftTelemetryRequest report) {
+        var offer = telemetry;
+        if (offer != null) offer.accept(report);
+    }
+
     /** Stops both original status reporting and its private publication transport. */
     public void closeStatusReporter() {
         if (closeStatusReporter == null) return;
+        telemetry = null;
         publicationTransport = java.util.Optional.empty();
         eventProof = java.util.Optional.empty();
         officialIndexProof = java.util.Optional.empty();

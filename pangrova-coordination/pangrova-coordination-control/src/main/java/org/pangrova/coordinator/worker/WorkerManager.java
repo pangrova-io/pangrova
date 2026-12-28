@@ -42,6 +42,11 @@ public final class WorkerManager {
     /** Registry whose Worker membership is owned outside Coordinator HTTP registration. */
     public interface ExternalWorkerRegistry extends WorkerRegistry {}
 
+    /** Live, local placement view. Reading it must never perform network or storage I/O. */
+    public interface LivePlacement extends ExternalWorkerRegistry {
+        List<WorkerInfo> activeWorkerInfos();
+    }
+
     private static final Logger LOG = LoggerFactory.getLogger(WorkerManager.class);
 
     private static final long DEFAULT_SUSPECT_THRESHOLD_MS = 20_000;
@@ -261,7 +266,17 @@ public final class WorkerManager {
         return result.get();
     }
 
+    /** Returns active placement candidates with live load observations for their installed identities. */
     public List<WorkerInfo> getActiveWorkers() {
+        if (registry instanceof LivePlacement live) {
+            return live.activeWorkerInfos().stream()
+                    .filter(worker -> {
+                        var installed = workers.get(worker.workerId());
+                        return installed != null && installed.healthState() == HealthState.ACTIVE
+                                && sameTopology(installed, worker);
+                    })
+                    .toList();
+        }
         return workers.values().stream()
                 .filter(w -> w.healthState() == HealthState.ACTIVE)
                 .toList();

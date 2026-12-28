@@ -26,34 +26,20 @@ final class RegistrySoftTelemetry {
     private static final long MAX_TOTAL_WEIGHT = 8L * 1024 * 1024;
     private final int maxWorkers;
     private final Map<String, Sample> samples = new LinkedHashMap<>();
-    private final Map<String, Pending> inFlight = new HashMap<>();
-    private long sequence;
-
-    // Only concurrent publications need this watermark after their advisory sample expires.
-    private static final class Pending {
-        private int active;
-        private long published;
-    }
-
-    private long invalidThrough;
+    private final Map<String, Latest> latest = new HashMap<>();
+    private long generation;
     private long retainedWeight;
 
-    private record Sample(HeartbeatRequest value, long sequence, Cut cut, Lease lease,
+    // Worker-issued sequence survives sample expiry. Only a different process can reset it.
+    private record Latest(WorkerRegistryWatchProjection.Fence fence, long sequence, boolean direct) {}
+
+    private record Sample(HeartbeatRequest value, Cut cut, Lease lease,
                           MetaCallDeadline budget, long weight) {}
 
     RegistrySoftTelemetry(int maxWorkers) { this.maxWorkers = Math.min(maxWorkers, MAX_WORKERS); }
 
-    long begin(String id) {
-        sequence = Math.incrementExact(sequence);
-        inFlight.computeIfAbsent(id, ignored -> new Pending()).active++;
-        return sequence;
-    }
-
-    void finish(String id) {
-        var pending = inFlight.get(id);
-        if (pending == null) throw new IllegalStateException("Unbalanced Worker telemetry publication");
-        if (--pending.active == 0) inFlight.remove(id);
-    }
+    // A completed reset discards an in-flight verification even when its roster looks identical.
+    long generation() { return generation; }
 
     // Conservative retained weights, not a promise about a particular JVM object layout.
     static long weight(HeartbeatRequest sample) {
@@ -79,16 +65,42 @@ final class RegistrySoftTelemetry {
         return bytes;
     }
 
-    boolean publish(HeartbeatRequest value, long received, long weight, Cut cut, Lease lease, Snapshot view,
+    private Latest latest(String id, Lease lease) {
+        var previous = latest.get(id);
+        return previous != null && previous.fence().equals(lease.fence()) ? previous : null;
+    }
+
+    void retain(Snapshot view) {
+        latest.entrySet().removeIf(entry -> {
+            var member = view.members().get(entry.getKey());
+            return member == null || !member.lease().fence().equals(entry.getValue().fence());
+        });
+    }
+
+    boolean pulled(String id, Lease lease, long workerSequence) {
+        var previous = latest(id, lease);
+        if (previous != null && previous.sequence() > workerSequence) return false;
+        latest.put(id, new Latest(lease.fence(), workerSequence, false));
+        var sample = samples.remove(id);
+        if (sample != null) retainedWeight -= sample.weight();
+        return true;
+    }
+
+    boolean supersedesPull(String id, Lease lease) {
+        var selected = latest(id, lease);
+        return selected != null && selected.direct();
+    }
+
+    boolean publish(HeartbeatRequest value, long originalGeneration, long workerSequence, long weight,
+            Cut cut, Lease lease, Snapshot view,
             MetaCallDeadline budget) {
-        if (received <= invalidThrough) return false;
-        var candidate = new Sample(value, received, cut, lease, budget, weight);
+        if (originalGeneration != generation) return false;
+        var candidate = new Sample(value, cut, lease, budget, weight);
         String id = value.workerId();
         if (!valid(id, candidate, view)) return false;
-        var pending = inFlight.get(id);
-        if (pending == null || received <= pending.published) return false;
+        var highest = latest(id, lease);
+        if (workerSequence <= 0 || highest != null && workerSequence <= highest.sequence()) return false;
         var previous = samples.get(id);
-        if (previous != null && previous.sequence() >= received) return false;
         long delta = weight - (previous == null ? 0 : previous.weight());
         if ((previous == null && samples.size() >= maxWorkers) || retainedWeight + delta > MAX_TOTAL_WEIGHT) {
             // Bound lock hold on every request, even with a large selected roster.
@@ -110,8 +122,8 @@ final class RegistrySoftTelemetry {
             }
         }
         budget.requireLive();
+        latest.put(id, new Latest(lease.fence(), workerSequence, true));
         samples.put(id, candidate);
-        pending.published = received;
         retainedWeight += delta;
         return true;
     }
@@ -128,7 +140,7 @@ final class RegistrySoftTelemetry {
     void clear() {
         samples.clear();
         retainedWeight = 0;
-        invalidThrough = sequence;
+        generation = Math.incrementExact(generation);
     }
 
     private static boolean valid(String id, Sample sample, Snapshot view) {
@@ -141,12 +153,14 @@ final class RegistrySoftTelemetry {
         var current = member == null ? null : member.lease();
         var observed = sample.lease();
         var cut = sample.cut();
-        return current != null && !member.transportFenced() && current.lifecycle() == Lifecycle.READY
+        var now = Instant.now();
+        return now.isBefore(observed.expiresAt()) && now.isBefore(cut.expiresAt())
+                && current != null && !member.transportFenced() && current.lifecycle() == Lifecycle.READY
                 && observed.lifecycle() == Lifecycle.READY && current.fence().equals(observed.fence())
                 && current.staticRevision() == observed.staticRevision()
                 && current.staticSha256().equals(observed.staticSha256())
                 && Long.compareUnsigned(current.revision(), observed.revision()) >= 0
                 && view.cut().route().equals(cut.route()) && view.cut().generation() == cut.generation()
-                && view.cut().activation() == cut.activation() && Instant.now().isBefore(current.expiresAt());
+                && view.cut().activation() == cut.activation() && now.isBefore(current.expiresAt());
     }
 }

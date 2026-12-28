@@ -7,6 +7,7 @@ import org.pangrova.protocol.meta.v1.ListWorkersRequest;
 import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.ReadRoute;
 import org.pangrova.protocol.meta.v1.ReadWorkerSoftTelemetryRequest;
+import org.pangrova.protocol.meta.v1.ReportWorkerSoftTelemetryRequest;
 import org.pangrova.protocol.meta.v1.StartWorkerList;
 import org.pangrova.protocol.meta.v1.WatchWorkersRequest;
 import org.pangrova.protocol.meta.v1.WorkerLease;
@@ -77,6 +78,12 @@ public final class RegistryDiscovery implements AutoCloseable {
         return closed ? Optional.empty() : projection.selected(Instant.now());
     }
 
+    private synchronized Snapshot completedView() {
+        var view = selected().orElseThrow();
+        soft.retain(view);
+        return view;
+    }
+
     private synchronized void invalidateSelectedViews() {
         projection.invalidate();
         soft.clear();
@@ -111,7 +118,7 @@ public final class RegistryDiscovery implements AutoCloseable {
                     if (!projection.listPage(cut, members, page.hasNextPageToken(), after, Instant.now())) {
                         throw new IllegalStateException("Registry List projection could not accept exact page");
                     }
-                    if (after.isPresent()) return selected().orElseThrow();
+                    if (after.isPresent()) return completedView();
                 }
             }
         } catch (RuntimeException failure) {
@@ -166,7 +173,7 @@ public final class RegistryDiscovery implements AutoCloseable {
                             }
                             session.acknowledge(page.getNext());
                             expected = next;
-                            if (!page.getHasMore()) return selected().orElseThrow();
+                            if (!page.getHasMore()) return completedView();
                         } catch (RuntimeException failure) {
                             invalidateSelectedViews();
                             throw failure;
@@ -208,52 +215,53 @@ public final class RegistryDiscovery implements AutoCloseable {
 
     /** Internal Coordinator receiver: same authenticated selected channel, no separately selected certificate map. */
     public boolean recordWorkerTelemetry(com.google.protobuf.ByteString originalLeaf,
-            org.pangrova.protocol.rest.worker.HeartbeatRequest sample, Instant deadline) {
+            ReportWorkerSoftTelemetryRequest report, Instant deadline) {
         if (!checkingTelemetry.tryAcquire()) return false;
         try {
-            return recordCheckedTelemetry(originalLeaf, sample, RegistrySoftTelemetry.weight(sample), deadline);
+            MetaWireCodec.requireKnown(report);
+            var original = RegistryReplyCodec.requireRoute(route, report.getRoute(), report.getAbsoluteDeadline());
+            if (!original.isAfter(Instant.now())) return false;
+            return recordCheckedTelemetry(originalLeaf, report, original.isBefore(deadline) ? original : deadline);
         } finally {
             checkingTelemetry.release();
         }
     }
 
     private boolean recordCheckedTelemetry(com.google.protobuf.ByteString originalLeaf,
-            org.pangrova.protocol.rest.worker.HeartbeatRequest sample, long weight, Instant deadline) {
-        var worker = sample.workerExecutionIdentity();
-        var expected = org.pangrova.protocol.meta.v1.WorkerProcessIdentity.newBuilder()
-                .setWorkerId(sample.workerId()).setAdmissionDomainId(worker.admissionDomainId())
-                .setIncarnationId(worker.incarnationId()).build();
-        final long received;
+            ReportWorkerSoftTelemetryRequest report, Instant deadline) {
+        var expected = report.getExpected().getIdentity();
+        var sample = WorkerSoftTelemetryCodec.toHeartbeat(report.getSample(), expected.getWorkerId(),
+                expected.getAdmissionDomainId(), expected.getIncarnationId());
+        long weight = RegistrySoftTelemetry.weight(sample);
+        final long generation;
         synchronized (this) {
             requireOpen();
-            if (selected().isEmpty()) return false;
-            received = soft.begin(sample.workerId());
+            var member = selected().map(view -> view.members().get(sample.workerId())).orElse(null);
+            if (member == null || member.transportFenced() || member.lease().lifecycle() != Lifecycle.READY
+                    || !member.lease().fence().wireFence().equals(report.getExpected())) return false;
+            generation = soft.generation();
         }
-        try {
-            var result = client.verifyWorkerTelemetryPeer(route,
-                    org.pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerRequest.newBuilder()
-                            .setRoute(MetaWireCodec.encodeRoute(route)).setOriginalLeafSha256(originalLeaf)
-                            .setExpected(expected).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build());
-            if (result instanceof WorkerTelemetryVerification.Unavailable unavailable) {
-                var status = unavailable.reason().getReason()
-                        == org.pangrova.protocol.meta.v1.WorkerUnavailable.Reason.PERMISSION_DENIED
-                        ? io.grpc.Status.PERMISSION_DENIED : io.grpc.Status.UNAVAILABLE;
-                throw status.withDescription("Worker soft telemetry peer not verified").asRuntimeException();
-            }
-            synchronized (this) {
-                requireOpen();
-                var view = selected();
-                if (view.isEmpty()) return false;
-                var proof = (WorkerTelemetryVerification.Verified) result;
-                var observation = proof.claim();
-                // No callbacks, network or user code under this lock. Close and local publication are ordered.
-                return soft.publish(sample, received, weight, cut(observation.getCut()), lease(observation.getLease()),
-                        view.orElseThrow(), proof.originalBudget());
-            }
-        } finally {
-            synchronized (this) {
-                soft.finish(sample.workerId());
-            }
+        var result = client.verifyWorkerTelemetryPeer(route,
+                org.pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerRequest.newBuilder()
+                        .setRoute(MetaWireCodec.encodeRoute(route)).setOriginalLeafSha256(originalLeaf)
+                        .setExpected(expected).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build());
+        if (result instanceof WorkerTelemetryVerification.Unavailable unavailable) {
+            var status = unavailable.reason().getReason()
+                    == org.pangrova.protocol.meta.v1.WorkerUnavailable.Reason.PERMISSION_DENIED
+                    ? io.grpc.Status.PERMISSION_DENIED : io.grpc.Status.UNAVAILABLE;
+            throw status.withDescription("Worker soft telemetry peer not verified").asRuntimeException();
+        }
+        synchronized (this) {
+            requireOpen();
+            var view = selected();
+            if (view.isEmpty()) return false;
+            var proof = (WorkerTelemetryVerification.Verified) result;
+            var observation = proof.claim();
+            // No callbacks, network or user code under this lock. Close and local publication are ordered.
+            if (!observation.getLease().getFence().equals(report.getExpected())) return false;
+            return soft.publish(sample, generation, report.getSample().getSampleSequence(), weight,
+                    cut(observation.getCut()), lease(observation.getLease()),
+                    view.orElseThrow(), proof.originalBudget());
         }
     }
 
@@ -303,10 +311,20 @@ public final class RegistryDiscovery implements AutoCloseable {
                         "Worker soft telemetry differs from exact selected member, lease or cut");
             }
             var registration = current.registration().registration();
-            return Optional.of(WorkerSoftTelemetryCodec.toHeartbeat(observation.getSample(),
+            var sample = WorkerSoftTelemetryCodec.toHeartbeat(observation.getSample(),
                     member.workerId(), registration.getIdentity().getAdmissionDomainId(),
-                    registration.getIdentity().getIncarnationId()));
+                    registration.getIdentity().getIncarnationId());
+            return soft.pulled(member.workerId(), lease, observation.getSample().getSampleSequence())
+                    ? Optional.of(sample) : Optional.empty();
         }
+    }
+
+    /** A newer direct report hides the prior polled value even after it expires. */
+    public synchronized Optional<org.pangrova.protocol.rest.worker.HeartbeatRequest> placementTelemetry(
+            Member member, Optional<org.pangrova.protocol.rest.worker.HeartbeatRequest> polled) {
+        var view = selected().orElse(null);
+        if (view == null || !member.equals(view.members().get(member.workerId()))) return Optional.empty();
+        return soft.supersedesPull(member.workerId(), member.lease()) ? soft.current(member.workerId(), view) : polled;
     }
 
     /** Latest local, advisory sample only if its hard topology and original time budget still match. */

@@ -213,6 +213,13 @@ import org.pangrova.protocol.meta.v1.ReadWorkerSoftTelemetryRequest;
 import org.pangrova.protocol.meta.v1.ReadWorkerSoftTelemetryResponse;
 import org.pangrova.protocol.meta.v1.WorkerMemoryPressure;
 import org.pangrova.protocol.meta.v1.WorkerSoftTelemetry;
+import org.pangrova.protocol.meta.v1.ReportWorkerSoftTelemetryRequest;
+import org.pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerRequest;
+import org.pangrova.protocol.meta.v1.VerifyWorkerTelemetryPeerResponse;
+import org.pangrova.protocol.meta.v1.WorkerTelemetryPeerGrant;
+import org.pangrova.protocol.rest.task.WorkerTelemetryWire;
+import org.pangrova.server.coordinator.http.CoordinatorHttpServer;
+import org.pangrova.server.coordinator.http.CoordinatorHttpServerContext;
 import org.pangrova.protocol.meta.v1.WorkerSoftTelemetryAbsent;
 import org.pangrova.protocol.meta.v1.WorkerSoftTelemetryObservation;
 import org.pangrova.protocol.meta.v1.WorkerTenantUsage;
@@ -379,6 +386,107 @@ final class CoordinatorMetaRuntimeTlsTest {
     private static MetaCallDeadline executionBudget() {
         var cap = Duration.ofSeconds(3);
         return MetaCallDeadline.start(MetaCallDeadline.absoluteAfter(cap), cap);
+    }
+
+    @Test
+    void directTelemetryReplacesOlderPlacementOnlyWithLiveWorkerLeafAndSequence() throws Exception {
+        try (var fixture = manualWorkerRefresh(); var auth = new AuthenticationManager(List.of())) {
+            var worker = fixture.authority.issue("telemetry", "localhost", false);
+            var service = fixture.workers;
+            service.expectedPeer = ByteString.copyFrom(HexFormat.of().parseHex(fingerprint(worker.certificateChain())));
+            var registry = fixture.runtime.workerRegistry();
+            var manager = new WorkerManager(20_000, 60_000, registry, NATIVE);
+            fixture.runtime.attachWorkerManager(manager);
+            var tasks = new CoordinatorTaskTracker();
+            var queries = org.pangrova.coordinator.testinfra.StatusOnlyQueryManagerFixture.create(manager, tasks);
+            var receiver = new org.pangrova.coordinator.query.task.TaskStatusReceiver(
+                    org.pangrova.coordinator.query.task.TaskStatusReceiverContext.withoutSpeculation(
+                            queries, tasks, manager,
+                            new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal()));
+            var context = new CoordinatorHttpServerContext(receiver, null, null, auth, null, manager,
+                    null, null, null, null, "private-telemetry", null, null, null, null, null, null, null, null,
+                    null, null, null, null);
+            var exchange = new OrdinaryFileCustodyExchange(id -> {
+                throw new AssertionError("No FILE request");
+            }, new NativeWriteCommitTracker(), ignored -> { throw new AssertionError("No FILE grant"); });
+            int port;
+            try (var socket = new java.net.ServerSocket(0)) {
+                port = socket.getLocalPort();
+            }
+            var tls = new org.pangrova.coordinator.transport.ShuffleTlsConfig(fixture.serverIdentity.certificateChain(),
+                    fixture.serverIdentity.privateKey(), fixture.authority.root(), "localhost");
+            var identity = service.member(Instant.now()).getRegistration().getIdentity();
+            var binding = new org.pangrova.coordination.api.membership.WorkerRegistrationIdentity(
+                    identity.getWorkerId(), identity.getAdmissionDomainId(), identity.getIncarnationId());
+            var roster = new OrdinaryFileDeployment.Roster(1, port,
+                    Map.of(fingerprint(fixture.issuerIdentity.certificateChain()), binding));
+            var control = OrdinaryFileDeployment.control(roster, tls, registry,
+                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), exchange,
+                    Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+            var server = new CoordinatorHttpServer(new InetSocketAddress("localhost", 0), context,
+                    null, null, Optional.of(control));
+            try {
+                server.start();
+                var client = telemetryClient(worker, fixture.authority.root());
+                var wrong = telemetryClient(fixture.issuerIdentity, fixture.authority.root());
+                var uri = URI.create("https://localhost:" + port + WorkerTelemetryWire.PATH);
+                var plain = URI.create("http://localhost:" + server.getPort() + WorkerTelemetryWire.PATH);
+                var empty = ReportWorkerSoftTelemetryRequest.getDefaultInstance();
+                assertThat(postTelemetry(client, plain, empty)).isEqualTo(404);
+                assertThat(postTelemetry(client, uri, empty)).isEqualTo(400);
+                var first = WorkerSoftTelemetry.newBuilder().setSampleSequence(1)
+                        .setMemoryPressure(WorkerMemoryPressure.WORKER_MEMORY_PRESSURE_LOW)
+                        .setAvailableMemoryBytes(1L << 30).build();
+                service.softSample = first;
+                fixture.runtime.start(server.getPort());
+                var selector = new org.pangrova.coordinator.scheduler.placement.DefaultWorkerSelector(manager,
+                        new org.pangrova.scheduler.placement.TaskScheduler(
+                                new org.pangrova.scheduler.strategies.placement.LoadBalancedStrategy(),
+                                tenant -> Optional.empty()), null, null);
+                assertThat(selector.select("tenant").availableMemoryBytes()).isEqualTo(1L << 30);
+                var report = ReportWorkerSoftTelemetryRequest.newBuilder()
+                        .setExpected(service.listed.getLease().getFence()).setRoute(service.cursor.getRoute())
+                        .setAbsoluteDeadline(at(Instant.now().plusSeconds(3)))
+                        .setSample(first.toBuilder().setAvailableMemoryBytes(0).setSampleSequence(2)).build();
+                assertThat(postTelemetry(wrong, uri, report)).isEqualTo(403);
+                var other = report.getExpected().toBuilder()
+                        .setIdentity(identity.toBuilder().setIncarnationId("00000000-0000-0000-0000-000000000003"));
+                assertThat(postTelemetry(client, uri, report.toBuilder().setExpected(other).build())).isEqualTo(403);
+                assertThat(selector.select("tenant").availableMemoryBytes()).isEqualTo(1L << 30);
+                assertThat(postTelemetry(client, uri, report)).isEqualTo(204);
+                assertThat(service.privateReads).hasValue(0);
+                assertThat(service.telemetryChecks).hasValue(2);
+                assertThat(service.watches).hasValue(0);
+                assertThatThrownBy(() -> selector.select("tenant"))
+                        .isInstanceOf(org.pangrova.scheduler.api.exception.NoAvailableWorkerException.class);
+                assertThat(postTelemetry(client, uri, report.toBuilder().setSample(first).build())).isEqualTo(403);
+                registry.refresh(Instant.now().plusSeconds(4));
+                assertThat(manager.getActiveWorkers().get(0).availableMemoryBytes()).isZero();
+                service.softSample = first.toBuilder().setSampleSequence(3).build();
+                registry.refresh(Instant.now().plusSeconds(4));
+                assertThat(selector.select("tenant").availableMemoryBytes()).isEqualTo(1L << 30);
+                assertThat(postTelemetry(client, uri, report)).isEqualTo(403);
+                assertThat(selector.select("tenant").availableMemoryBytes()).isEqualTo(1L << 30);
+            } finally {
+                server.stop();
+            }
+        }
+    }
+
+    private static HttpClient telemetryClient(TestTlsAuthority.Identity worker, Path root) {
+        return HttpClient.newBuilder().sslContext(org.pangrova.transport.http.tls.PemMutualTls.context(
+                worker.certificateChain(), worker.privateKey(), root)).build();
+    }
+
+    private static int postTelemetry(HttpClient client, URI uri, ReportWorkerSoftTelemetryRequest report)
+            throws Exception {
+        var request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(3))
+                .header(org.pangrova.common.client.constants.ApiVersion.HEADER_NAME,
+                        String.valueOf(org.pangrova.common.client.constants.ApiVersion.CURRENT))
+                .header("Authorization", "Bearer private-telemetry")
+                .header("Content-Type", org.pangrova.protocol.rest.task.TaskStatusWire.MEDIA_TYPE)
+                .POST(HttpRequest.BodyPublishers.ofByteArray(report.toByteArray())).build();
+        return client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
     }
 
     @Test
@@ -4183,6 +4291,29 @@ final class CoordinatorMetaRuntimeTlsTest {
         volatile WorkerSoftTelemetry softSample;
         final AnchorInstant memberRegisteredAt = at(Instant.now().minusMillis(20));
 
+        final AtomicInteger telemetryChecks = new AtomicInteger();
+
+        @Override
+        public void verifyWorkerTelemetryPeer(VerifyWorkerTelemetryPeerRequest request,
+                StreamObserver<VerifyWorkerTelemetryPeerResponse> out) {
+            telemetryChecks.incrementAndGet();
+            var response = VerifyWorkerTelemetryPeerResponse.newBuilder();
+            if (!"coordinator".equals(CLIENT_LEAF.get()) || !request.getOriginalLeafSha256().equals(expectedPeer)
+                    || !request.getExpected().equals(listed.getRegistration().getIdentity())) {
+                response.setUnavailable(WorkerUnavailable.newBuilder()
+                        .setReason(WorkerUnavailable.Reason.PERMISSION_DENIED));
+            } else {
+                var cut = WorkerReadCut.newBuilder().setRoute(request.getRoute()).setGeneration(1)
+                        .setActivationVersion(1).setApplied(log(5))
+                        .setObservedAt(at(Instant.now().minusMillis(10))).setExpiresAt(request.getAbsoluteDeadline());
+                response.setGrant(WorkerTelemetryPeerGrant.newBuilder().setCut(cut).setLease(listed.getLease())
+                        .setOriginalLeafSha256(expectedPeer).setRootApplied(log(5)).setRootEnrollmentRevision(3)
+                        .setRootAuthorityEpoch(1));
+            }
+            out.onNext(response.build());
+            out.onCompleted();
+        }
+
         final AtomicInteger privateReads = new AtomicInteger();
         volatile ByteString expectedPeer;
         volatile CoordinatorProcessFence expectedCaller;
@@ -4226,13 +4357,14 @@ final class CoordinatorMetaRuntimeTlsTest {
                     .setActivationVersion(1).setApplied(log(5))
                     .setObservedAt(at(now.minusMillis(10))).setExpiresAt(request.getAbsoluteDeadline()).build();
             var response = ReadWorkerSoftTelemetryResponse.newBuilder();
-            if (softSample == null) {
+            var sample = softSample;
+            if (sample == null) {
                 response.setAbsent(WorkerSoftTelemetryAbsent.newBuilder().setCut(cut)
                         .setWorkerId(request.getWorkerId()));
             } else {
                 response.setObservation(WorkerSoftTelemetryObservation.newBuilder().setCut(cut)
                         .setLease(member(now).getLease()).setWorkerId(request.getWorkerId())
-                        .setSample(softSample));
+                        .setSample(sample));
             }
             out.onNext(response.build());
             out.onCompleted();

@@ -1590,18 +1590,25 @@ final class RegistryClientTlsTest {
         }
     }
 
+    private static ReportWorkerSoftTelemetryRequest directSample(long sequence) {
+        return ReportWorkerSoftTelemetryRequest.newBuilder().setRoute(WIRE_ROUTE)
+                .setAbsoluteDeadline(expires()).setExpected(fence(registration("a", 2)))
+                .setSample(WorkerSoftTelemetry.newBuilder().setMemoryPressure(
+                        org.pangrova.protocol.meta.v1.WorkerMemoryPressure.WORKER_MEMORY_PRESSURE_LOW)
+                        .setAvailableMemoryBytes(128).setCpuUtilization(0.25).setInFlightTaskCount(2)
+                        .setSampleSequence(sequence)).build();
+    }
+
     @Test void discoveryUsesCurrentReadyMemberAndRejectsAnOlderSubsequentList() throws Exception {
         try (var f = new Fixture(); var discovery = f.client.registryDiscovery(ROUTE, 1, 1024 * 1024, 4,
                 8 * 1024 * 1024, Duration.ofSeconds(3))) {
             var leaf = WorkerRegistryIntentCodec.sha256(ByteString.copyFromUtf8("same original leaf"));
-            var original = identity("a", 2);
-            var id = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
-                    original.getAdmissionDomainId(), original.getIncarnationId());
-            var sample = new org.pangrova.protocol.rest.worker.HeartbeatRequest("a", "LOW", 0.25, 2, 128, id);
+            var sample = directSample(1);
             assertFalse(discovery.recordWorkerTelemetry(leaf, sample, Instant.now().plusSeconds(3)));
             discovery.resync(Instant.now().plusSeconds(3));
             assertTrue(discovery.recordWorkerTelemetry(leaf, sample, Instant.now().plusSeconds(3)));
-            assertEquals(sample, discovery.currentWorkerTelemetry("a").orElseThrow());
+            assertEquals(128, discovery.currentWorkerTelemetry("a").orElseThrow().availableMemoryBytes());
+            assertFalse(discovery.recordWorkerTelemetry(leaf, sample, Instant.now().plusSeconds(3)));
             assertTrue(discovery.currentWorkerTelemetry("b").isEmpty());
             f.service.changedStatic = true;
             discovery.follow(Instant.now().plusSeconds(3));
@@ -1618,10 +1625,7 @@ final class RegistryClientTlsTest {
         try (var f = new Fixture(); var discovery = f.client.registryDiscovery(ROUTE, 1, 1024 * 1024, 4,
                 8 * 1024 * 1024, Duration.ofSeconds(3))) {
             var leaf = WorkerRegistryIntentCodec.sha256(ByteString.copyFromUtf8("same original leaf"));
-            var original = identity("a", 2);
-            var id = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
-                    original.getAdmissionDomainId(), original.getIncarnationId());
-            var sample = new org.pangrova.protocol.rest.worker.HeartbeatRequest("a", "LOW", 0.25, 2, 128, id);
+            var sample = directSample(1);
             discovery.resync(Instant.now().plusSeconds(3));
             var executor = Executors.newSingleThreadExecutor();
             try {
@@ -1644,10 +1648,7 @@ final class RegistryClientTlsTest {
         try (var f = new Fixture(); var discovery = f.client.registryDiscovery(ROUTE, 1, 1024 * 1024, 4,
                 8 * 1024 * 1024, Duration.ofSeconds(4))) {
             var leaf = WorkerRegistryIntentCodec.sha256(ByteString.copyFromUtf8("same original leaf"));
-            var identity = identity("a", 2);
-            var process = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
-                    identity.getAdmissionDomainId(), identity.getIncarnationId());
-            var sample = new org.pangrova.protocol.rest.worker.HeartbeatRequest("a", "LOW", 0.25, 2, 128, process);
+            var sample = directSample(1);
             discovery.resync(Instant.now().plusSeconds(4));
             var executor = Executors.newSingleThreadExecutor();
             try {
@@ -1681,31 +1682,35 @@ final class RegistryClientTlsTest {
             assertThrows(IllegalArgumentException.class, () -> RegistrySoftTelemetry.weight(oversized));
             var state = new RegistrySoftTelemetry(4);
             var budget = MetaCallDeadline.start(Instant.now().plusSeconds(4), Duration.ofSeconds(4));
-            long earlier = state.begin("a");
-            long later = state.begin("a");
+            long earlier = state.generation();
+            long later = state.generation();
             var observed = Instant.now();
             var shortNanos = new java.util.concurrent.atomic.AtomicLong();
             var shorter = MetaCallDeadline.fromOriginalSample(observed.plusSeconds(2), Duration.ofNanos(100),
                     observed, 0, observed, () -> observed, shortNanos::get);
-            assertTrue(state.publish(current, later, RegistrySoftTelemetry.weight(current),
+            assertTrue(state.publish(current, later, 2, RegistrySoftTelemetry.weight(current),
                     view.cut(), member.lease(), view, shorter));
-            assertFalse(state.publish(old, earlier, RegistrySoftTelemetry.weight(old),
+            assertFalse(state.publish(old, earlier, 1, RegistrySoftTelemetry.weight(old),
                     view.cut(), member.lease(), view, budget));
             assertEquals(current, state.current("a", view).orElseThrow());
             // The later sample disappears while an older RPC still has an unexpired original budget.
             shortNanos.set(100);
             assertTrue(state.current("a", view).isEmpty());
             budget.requireLive();
-            assertFalse(state.publish(old, earlier, RegistrySoftTelemetry.weight(old),
+            assertFalse(state.publish(old, earlier, 1, RegistrySoftTelemetry.weight(old),
                     view.cut(), member.lease(), view, budget));
-            state.finish("a");
-            state.finish("a");
-            long beforeResync = state.begin("a");
+            assertFalse(state.pulled("a", member.lease(), 1));
+            assertTrue(state.supersedesPull("a", member.lease()));
+            assertTrue(state.publish(current, earlier, 3, RegistrySoftTelemetry.weight(current),
+                    view.cut(), member.lease(), view, budget));
+            assertTrue(state.pulled("a", member.lease(), 4));
+            assertFalse(state.supersedesPull("a", member.lease()));
+            assertTrue(state.current("a", view).isEmpty());
+            long beforeResync = state.generation();
             state.clear();
-            assertFalse(state.publish(old, beforeResync, RegistrySoftTelemetry.weight(old),
+            assertFalse(state.publish(old, beforeResync, 5, RegistrySoftTelemetry.weight(old),
                     view.cut(), member.lease(), view, budget));
             assertTrue(state.current("a", view).isEmpty());
-            state.finish("a");
         }
     }
 

@@ -161,7 +161,7 @@ public final class WorkerMetaMembershipDeployment implements AutoCloseable {
      * Report one bounded advisory sample for the exact same ongoing Ready lease.
      * Failures are surfaced to the advisory sender, never to hard fencing or admission.
      */
-    public void reportSoftTelemetry(WorkerLease expected, WorkerSoftTelemetry sample) {
+    public ReportWorkerSoftTelemetryRequest reportSoftTelemetry(WorkerLease expected, WorkerSoftTelemetry sample) {
         Objects.requireNonNull(expected, "expected");
         Objects.requireNonNull(sample, "sample");
         var current = requireHard().requireSameMembership(expected);
@@ -185,6 +185,7 @@ public final class WorkerMetaMembershipDeployment implements AutoCloseable {
         if (!response.hasAccepted()) {
             throw new IllegalStateException("Worker soft telemetry returned no acceptance");
         }
+        return request;
     }
 
     public void startRenewal(Runnable permanentFence) { requireHard().startRenewal(permanentFence); }
