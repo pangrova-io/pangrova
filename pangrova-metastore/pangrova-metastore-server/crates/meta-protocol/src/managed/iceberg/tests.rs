@@ -384,7 +384,7 @@ fn catalog_revision_never_wraps_or_exceeds_signed_long_range() {
         catalog_incarnation: "inc".into(),
         catalog_revision: max,
         present: false,
-        visible_namespaces: None,
+        visible_names: None,
         namespaces: Vec::new(),
         tables: Vec::new(),
     };
@@ -660,7 +660,8 @@ fn visible_names_are_canonical_and_cannot_be_mixed_with_catalog_records() {
         catalog_incarnation: "inc".into(),
         catalog_revision: 2,
         present: true,
-        visible_namespaces: Some(VisibleNamespaces {
+        visible_names: Some(VisibleNames {
+            namespace: None,
             authorization_revision: 3,
             names: vec!["a".into(), "aa".into(), "雪".into()],
         }),
@@ -674,21 +675,35 @@ fn visible_names_are_canonical_and_cannot_be_mixed_with_catalog_records() {
     for names in [
         vec!["aa".into(), "a".into()],
         vec!["a".into(), "a".into()],
-        vec![VisibleNamespaces::RESERVED.into()],
+        vec![VisibleNames::RESERVED.into()],
         vec!["*".into()],
         (0..=MAX_LIST_RECORDS).map(|i| format!("s{i:04}")).collect(),
     ] {
-        view.visible_namespaces.as_mut().unwrap().names = names;
+        view.visible_names.as_mut().unwrap().names = names;
         assert!(view.require_bounds().is_err());
     }
-    let projection = view.visible_namespaces.as_mut().unwrap();
+    let projection = view.visible_names.as_mut().unwrap();
     projection.names.pop();
     view.require_bounds().unwrap();
-    view.visible_namespaces.as_mut().unwrap().names.clear();
+    view.visible_names.as_mut().unwrap().names.clear();
     view.require_bounds().unwrap();
-    view.visible_namespaces
-        .as_mut()
-        .unwrap()
-        .authorization_revision = 0;
+    view.visible_names.as_mut().unwrap().authorization_revision = 0;
     assert!(view.require_bounds().is_err());
+}
+
+#[test]
+fn table_names_require_a_public_parent_and_exclude_both_internal_prefixes() {
+    let mut view = VisibleNames {
+        namespace: Some("sales".into()),
+        authorization_revision: 2,
+        names: vec!["orders".into()],
+    };
+    view.validate().unwrap();
+    for name in ["__PG_MAT_42", "__pg_dt_01", "__Pg_Dt_", ""] {
+        view.names[0] = name.into();
+        assert!(view.validate().is_err());
+    }
+    view.names.clear();
+    view.namespace = Some(VisibleNames::RESERVED.into());
+    assert!(view.validate().is_err());
 }

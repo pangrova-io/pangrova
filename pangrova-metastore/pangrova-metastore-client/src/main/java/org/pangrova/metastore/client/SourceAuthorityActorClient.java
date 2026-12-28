@@ -94,7 +94,7 @@ public final class SourceAuthorityActorClient {
                 case CAPACITY -> Status.RESOURCE_EXHAUSTED;
                 case CONFLICT -> Status.ABORTED;
                 case UNSUPPORTED -> Status.UNIMPLEMENTED;
-                case CLOCK_REGRESSION, STALE_ROUTE -> Status.FAILED_PRECONDITION;
+                case CLOCK_REGRESSION, STALE_ROUTE, STALE_PUBLICATION_EPOCH -> Status.FAILED_PRECONDITION;
                 case NO_QUORUM, ARCHIVE_UNAVAILABLE, UNAVAILABLE -> Status.UNAVAILABLE;
                 case REASON_UNSPECIFIED, UNRECOGNIZED -> throw SourceAuthorityChecks.invalid("Unknown actor response");
             };

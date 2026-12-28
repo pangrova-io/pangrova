@@ -94,6 +94,16 @@
         <Bug pattern="SE_BAD_FIELD"/>
     </Match>
     <Match>
+        <Class name="org.pangrova.protocol.meta.v1.ManagedIcebergNamespaceNames"/>
+        <Field name="names_" type="com.google.protobuf.LazyStringArrayList"/>
+        <Bug pattern="SE_BAD_FIELD"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.protocol.meta.v1.ManagedIcebergTableNames"/>
+        <Field name="names_" type="com.google.protobuf.LazyStringArrayList"/>
+        <Bug pattern="SE_BAD_FIELD"/>
+    </Match>
+    <Match>
         <Class name="org.pangrova.protocol.meta.v1.SourceCatalogAclCatalog"/>
         <Field name="allowedTenants_" type="com.google.protobuf.LazyStringArrayList"/>
         <Bug pattern="SE_BAD_FIELD"/>

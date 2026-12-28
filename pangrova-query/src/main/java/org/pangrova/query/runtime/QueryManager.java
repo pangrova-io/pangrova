@@ -556,6 +556,18 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                 lifecycleMetrics.recordRejection(AdmissionRejection.THROTTLED);
                 throw throttled;
             }
+            // Retiring a candidate still consumes durable execution history. Check the exact
+            // authenticated receipt first. A miss never authorizes a write: accept() still
+            // checks the winning operation under the acquired grant.
+            if (scopedRetry && ordinary.verifiedTenantId().filter(tenant.tenantId()::equals).isPresent()) {
+                tenant.requireCurrent();
+                var previous = ordinary.retained();
+                tenant.requireCurrent();
+                if (previous.isPresent()) {
+                    return replayWithFreshIdentity(queryId, sm, previous.orElseThrow(), acceptanceRequest,
+                            enriched, true, tenant);
+                }
+            }
             QueryExecutionPort.Ownership ownership;
             try {
                 if (tenant != null) tenant.requireCurrent();

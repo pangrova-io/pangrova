@@ -3424,6 +3424,7 @@ file {
     field { name: "table" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergTableQuery" oneof_index: 0 json_name: "table" }
     field { name: "table_by_id" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergTableByIdQuery" oneof_index: 0 json_name: "tableById" }
     field { name: "visible_namespaces" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergVisibleNamespaces" oneof_index: 0 json_name: "visibleNamespaces" }
+    field { name: "visible_tables" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergVisibleTables" oneof_index: 0 json_name: "visibleTables" }
     oneof_decl { name: "query" }
   }
   message_type {
@@ -3440,6 +3441,19 @@ file {
     name: "ManagedIcebergNamespaceNames"
     field { name: "authorization_revision" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "authorizationRevision" proto3_optional: true }
     field { name: "names" number: 2 label: LABEL_REPEATED type: TYPE_STRING json_name: "names" }
+    oneof_decl { name: "_authorization_revision" }
+  }
+  message_type {
+    name: "ManagedIcebergVisibleTables"
+    field { name: "authorization_revision" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "authorizationRevision" proto3_optional: true }
+    field { name: "namespace" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "namespace" }
+    oneof_decl { name: "_authorization_revision" }
+  }
+  message_type {
+    name: "ManagedIcebergTableNames"
+    field { name: "authorization_revision" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "authorizationRevision" proto3_optional: true }
+    field { name: "namespace" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "namespace" }
+    field { name: "names" number: 3 label: LABEL_REPEATED type: TYPE_STRING json_name: "names" }
     oneof_decl { name: "_authorization_revision" }
   }
   message_type {
@@ -3491,6 +3505,7 @@ file {
     field { name: "namespaces" number: 9 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergNamespaceObservation" json_name: "namespaces" }
     field { name: "tables" number: 10 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergTableObservation" json_name: "tables" }
     field { name: "visible_namespaces" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergNamespaceNames" json_name: "visibleNamespaces" }
+    field { name: "visible_tables" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergTableNames" json_name: "visibleTables" }
   }
   message_type {
     name: "ReadManagedIcebergCatalogResponse"

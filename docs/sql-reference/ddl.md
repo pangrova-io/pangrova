@@ -307,6 +307,18 @@ SHOW TABLES;
 SHOW TABLES IN prod.analytics;
 ```
 
+On the dedicated Meta QUERY endpoint, use `SHOW TABLES FROM lake.sales`
+or `SHOW TABLES IN lake.sales` for a Meta-managed Iceberg namespace.
+The result has one column, `table_name`, sorted by UTF-8 bytes. The
+caller needs `SHOW_TABLES` for the namespace. Only names covered by
+tenant access and a `SELECT` policy for all tables in that namespace
+are visible. An old grant tied only to a table name cannot establish
+access to a newly created table with that name.
+
+An existing namespace can return zero visible rows. A missing namespace,
+a changed authorization revision or a failed read stops the query.
+The listing grants no access to table data.
+
 ### DESCRIBE TABLE
 
 ```sql

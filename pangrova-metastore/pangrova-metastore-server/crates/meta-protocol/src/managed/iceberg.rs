@@ -206,25 +206,55 @@ impl ManagedIcebergCatalogIntent {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ManagedIcebergCatalogQuery {
     ListNamespaces,
-    VisibleNamespaces { authorization_revision: u64 },
-    Namespace { namespace: String },
-    ListTables { namespace: String },
-    Table { namespace: String, table: String },
-    TableById { table_uuid: [u8; 16] },
+    VisibleNamespaces {
+        authorization_revision: u64,
+    },
+    VisibleTables {
+        namespace: String,
+        authorization_revision: u64,
+    },
+    Namespace {
+        namespace: String,
+    },
+    ListTables {
+        namespace: String,
+    },
+    Table {
+        namespace: String,
+        table: String,
+    },
+    TableById {
+        table_uuid: [u8; 16],
+    },
 }
 
-/// A SQL projection contains only schema names authorized at this exact revision.
+/// A SQL projection contains only schema or table names authorized at this exact revision.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct VisibleNamespaces {
+pub struct VisibleNames {
+    /// Present only for a table projection in a single selected namespace.
+    pub namespace: Option<String>,
     pub authorization_revision: u64,
     pub names: Vec<String>,
 }
 
-impl VisibleNamespaces {
+impl VisibleNames {
     pub const RESERVED: &'static str = "__pangrova_materializations";
+
+    pub fn reserved_table(name: &str) -> bool {
+        ["__pg_mat_", "__pg_dt_"].iter().any(|prefix| {
+            name.get(..prefix.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+        })
+    }
 
     fn validate(&self) -> Result<(), CodecError> {
         revision(self.authorization_revision)?;
+        if let Some(namespace) = &self.namespace {
+            require_name(namespace)?;
+            if namespace == Self::RESERVED {
+                return Err(CodecError::Inconsistent);
+            }
+        }
         if self.names.len() > MAX_LIST_RECORDS {
             return Err(CodecError::Bounds);
         }
@@ -233,7 +263,10 @@ impl VisibleNamespaces {
         }
         for name in &self.names {
             require_name(name)?;
-            if name == Self::RESERVED {
+            if match &self.namespace {
+                Some(_) => Self::reserved_table(name),
+                None => name == Self::RESERVED,
+            } {
                 return Err(CodecError::Inconsistent);
             }
         }
@@ -248,7 +281,7 @@ pub struct ManagedIcebergCatalogRead {
     pub catalog_incarnation: String,
     pub catalog_revision: u64,
     pub present: bool,
-    pub visible_namespaces: Option<VisibleNamespaces>,
+    pub visible_names: Option<VisibleNames>,
     pub namespaces: Vec<ManagedIcebergNamespace>,
     pub tables: Vec<ManagedIcebergTable>,
 }
@@ -258,7 +291,7 @@ impl ManagedIcebergCatalogRead {
         require_name(&self.catalog)?;
         require_name(&self.catalog_incarnation)?;
         revision(self.catalog_revision)?;
-        if let Some(projection) = &self.visible_namespaces {
+        if let Some(projection) = &self.visible_names {
             if !self.present || !self.namespaces.is_empty() || !self.tables.is_empty() {
                 return Err(CodecError::Inconsistent);
             }

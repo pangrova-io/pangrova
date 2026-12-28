@@ -157,6 +157,9 @@ pub(super) async fn execution_mutate(
         Some(wire::execution_owner_mutation_response::Result::Unavailable(unavailable)) => {
             Err(100 + unavailable.reason)
         }
+        Some(wire::execution_owner_mutation_response::Result::ScheduledQualityScan(_)) => {
+            panic!("unexpected maintenance scan for execution owner budget mutation")
+        }
         None => panic!("ExecutionOwner response missing"),
     }
 }

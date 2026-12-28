@@ -2,6 +2,8 @@ package org.pangrova.protocol.descriptor;
 
 import com.google.protobuf.Message;
 import org.junit.jupiter.api.Test;
+import org.pangrova.protocol.meta.v1.ManagedIcebergNamespaceNames;
+import org.pangrova.protocol.meta.v1.ManagedIcebergTableNames;
 import org.pangrova.protocol.meta.v1.SourceCatalogAclCatalog;
 import org.pangrova.protocol.meta.v1.SourceCatalogAclObservation;
 import org.pangrova.protocol.meta.v1.WorkerRegistration;
@@ -35,6 +37,14 @@ class MetaGeneratedSerializationTest {
                 .addAllowedMimeTypes("application/octet-stream")
                 .build();
         verifyRoundTrip(original, WorkerStagePreparation.class);
+    }
+
+    @Test
+    void managedNamesSerializeOrderedUtf8ThroughProtobufPayload() throws Exception {
+        verifyRoundTrip(ManagedIcebergNamespaceNames.newBuilder().setAuthorizationRevision(3)
+                .addNames("sales").addNames("分析").build(), ManagedIcebergNamespaceNames.class);
+        verifyRoundTrip(ManagedIcebergTableNames.newBuilder().setAuthorizationRevision(3)
+                .setNamespace("sales").addNames("orders").addNames("订单").build(), ManagedIcebergTableNames.class);
     }
 
     @Test

@@ -8,6 +8,7 @@ import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority;
 import org.pangrova.metadata.api.exception.CatalogBackendException;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.ReadUnavailable;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.VisibleNamespaces;
+import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.VisibleTables;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.SourceCatalogAuthorityClient;
 import org.pangrova.metastore.client.SourceCatalogAclView;
@@ -69,19 +70,22 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
     }
 
     /** Select a target-only ACL. A SHOW grant does not imply SELECT on any of its schemas. */
-    Access schemaAccess(UserIdentity user, String tenant, String catalog) {
+    Access listingAccess(UserIdentity user, String tenant, String catalog, Optional<String> schema) {
         if (user == null || user.principal() == null || user.principal().isBlank()
                 || tenant == null || tenant.isBlank() || catalog == null || catalog.isBlank()) {
-            throw new AccessDeniedException("SHOW SCHEMAS requires a tenant, principal and catalog");
+            throw new AccessDeniedException("Catalog listing requires a tenant, principal and catalog");
         }
         String claim = user.attributes().get("tenant_id");
         if (claim != null && !claim.equals(tenant)) {
-            throw new AccessDeniedException("SHOW SCHEMAS requires the authenticated tenant");
+            throw new AccessDeniedException("Catalog listing requires the authenticated tenant");
         }
-        var check = new SourceCatalogAclView.Check(SourceCatalogAclView.Privilege.SHOW_SCHEMAS, catalog, null, null);
+        var privilege = schema.isPresent() ? SourceCatalogAclView.Privilege.SHOW_TABLES
+                : SourceCatalogAclView.Privilege.SHOW_SCHEMAS;
+        var check = new SourceCatalogAclView.Check(privilege, catalog, schema.orElse(null), null);
         var access = load(Optional.of(tenant), user.principal(), tenant, Optional.of(check));
-        if (!access.evaluate(SourceCatalogAclView.Observation::authorized) || !access.canShowSchemas(catalog)) {
-            throw new AccessDeniedException("SHOW_SCHEMAS privilege required");
+        if (!access.evaluate(SourceCatalogAclView.Observation::authorized) || !schema
+                .map(name -> access.canShowTables(catalog, name)).orElseGet(() -> access.canShowSchemas(catalog))) {
+            throw new AccessDeniedException(privilege + " privilege required");
         }
         return access;
     }
@@ -240,30 +244,42 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
         MetaCallDeadline workflow() { return workflow; }
         String tenant() { return evaluate(SourceCatalogAclView.Observation::tenant); }
 
-        List<String> visibleNamespaces(CatalogSnapshot catalog) {
+        List<String> visibleNames(CatalogSnapshot catalog, Optional<String> schema) {
             requireLive();
             try {
-                var result = runtime.managedIcebergCatalogAuthority().visibleNamespaces(tenant(),
-                        verified.observation().principal(), catalog.name(), catalog.incarnationId(), catalog.revision(),
-                        revision(), deadline(), workflow);
+                var actor = verified.observation().principal();
+                var client = runtime.managedIcebergCatalogAuthority();
+                var result = schema.isPresent()
+                        ? client.visibleTables(tenant(), actor, catalog.name(), schema.get(), catalog.incarnationId(),
+                                catalog.revision(), revision(), deadline(), workflow)
+                        : client.visibleNamespaces(tenant(), actor, catalog.name(), catalog.incarnationId(),
+                                catalog.revision(), revision(), deadline(), workflow);
                 if (result instanceof ReadUnavailable error) {
                     if (error.reason() == Reason.PERMISSION_DENIED) {
-                        throw new AccessDeniedException("Managed schema listing denied");
+                        throw new AccessDeniedException("Managed catalog listing denied");
                     }
-                    throw new CatalogBackendException("Managed schema listing unavailable: " + error.reason());
+                    throw new CatalogBackendException("Managed catalog listing unavailable: " + error.reason());
                 }
-                var names = (VisibleNamespaces) result;
-                workflow.limit(names.expiresAt());
+                List<String> names;
+                if (schema.isPresent() && result instanceof VisibleTables tables) {
+                    workflow.limit(tables.expiresAt());
+                    names = tables.names();
+                } else if (schema.isEmpty() && result instanceof VisibleNamespaces namespaces) {
+                    workflow.limit(namespaces.expiresAt());
+                    names = namespaces.names();
+                } else {
+                    throw new CatalogBackendException("Unexpected catalog projection");
+                }
                 requireLive();
-                return names.names();
+                return names;
             } catch (StatusRuntimeException rpc) {
                 var code = rpc.getStatus().getCode();
                 if (code == Status.Code.PERMISSION_DENIED || code == Status.Code.UNAUTHENTICATED) {
-                    throw new AccessDeniedException("Managed schema listing denied");
+                    throw new AccessDeniedException("Managed catalog listing denied");
                 }
-                throw new CatalogBackendException("Managed schema listing unavailable", rpc);
+                throw new CatalogBackendException("Managed catalog listing unavailable", rpc);
             } catch (IllegalStateException unavailable) {
-                throw new CatalogBackendException("Managed schema listing unavailable", unavailable);
+                throw new CatalogBackendException("Managed catalog listing unavailable", unavailable);
             }
         }
 

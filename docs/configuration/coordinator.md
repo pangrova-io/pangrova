@@ -323,6 +323,14 @@ current limit is 1,024 namespace records per catalog before filtering.
 Exceeding the scan or response budget fails the request without returning
 a partial list.
 
+`SHOW TABLES` on the same endpoint uses the selected catalog and schema
+with the same authorization and deployment checks. Meta verifies the
+namespace, current table bindings and their identity indexes in one read
+view. The response carries the authorized names, parent namespace and
+authorization revision. It omits physical locations, UUIDs, current
+heads and reserved materialization names. The limit is 1,024 scanned
+tables per namespace. Exceeding a read budget fails the entire listing.
+
 Worker discovery in Meta mode starts with a complete `ListWorkers` at one
 revision. The Coordinator follows the returned cursor with `WatchWorkers`
 and publishes each complete update to `WorkerManager`. A fresh observation
@@ -389,6 +397,14 @@ configured versioned object route. Terminal events use the same sequence
 with a distinct event identifier. The local query state retains the
 redacted admission and the exact terminal fact for cleanup. Meta is the
 only durable journal for these two events.
+
+For ordinary authenticated requests with an explicit idempotency key,
+the Coordinator checks the original tenant-bound receipt before reserving
+another execution anchor. A replay must match the principal, key digest
+and scoped request fingerprint. Membership must remain current through
+receipt delivery. A lookup miss proceeds through normal admission and
+the final journal check, so concurrent submissions cannot both publish
+the same request. An unavailable authority cannot establish a miss.
 
 Coordinators that serve receipt recovery must share the same query peer
 signing key and have access to the original versioned journal route. Retain

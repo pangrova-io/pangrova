@@ -29,6 +29,7 @@ final class ActorFailureAssertions {
                 Reason.ARCHIVE_UNAVAILABLE, Status.Code.UNAVAILABLE,
                 Reason.UNAVAILABLE, Status.Code.UNAVAILABLE);
         cases.forEach((reason, code) -> assertCode(read, unavailable(reason.getNumber()), code));
+        assertCode(read, unavailable(Reason.STALE_PUBLICATION_EPOCH.getNumber()), Status.Code.FAILED_PRECONDITION);
         assertCode(read, unavailable(0), Status.Code.DATA_LOSS);
         assertCode(read, unavailable(999), Status.Code.DATA_LOSS);
         assertCode(read, ReadCurrentSourceActorResponse.getDefaultInstance(), Status.Code.DATA_LOSS);

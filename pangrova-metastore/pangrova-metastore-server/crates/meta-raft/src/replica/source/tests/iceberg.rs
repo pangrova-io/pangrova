@@ -2003,6 +2003,40 @@ async fn visible_namespaces_pin_acl_and_project_only_selectable_names_after_reop
             "{reply:?}"
         );
     }
+    for (table, uuid) in [
+        ("orders", 4),
+        ("__PG_MAT_hidden", 5),
+        ("__pg_dt_hidden", 6),
+        ("events", 7),
+    ] {
+        let root = format!("/warehouse/lake/raw/{table}");
+        let create = intent(
+            &f,
+            ManagedIcebergCatalogAction::CreateTable {
+                namespace: "raw".into(),
+                table: table.into(),
+                table_uuid: [uuid; 16],
+                location: root.clone(),
+                metadata_location: format!("{root}/metadata/1.json"),
+                format_version: 2,
+            },
+        );
+        let reply = apply_intent(
+            &sm,
+            &mut f,
+            &db,
+            &route,
+            activation,
+            create,
+            table.as_bytes(),
+            4,
+        )
+        .await;
+        assert!(
+            matches!(reply, TypedResponse::SourceAuthority(_)),
+            "{reply:?}"
+        );
+    }
     drop((sm, db));
     let (db, _reopened) = fixture.reopen().await.unwrap();
     let visible = |authorization_revision| {
@@ -2020,25 +2054,50 @@ async fn visible_namespaces_pin_acl_and_project_only_selectable_names_after_reop
     assert!(visible(3).is_none());
     let current = visible(2).expect("authorized SQL projection");
     assert!(current.present && current.tables.is_empty() && current.namespaces.is_empty());
-    let projection = current.visible_namespaces.unwrap();
+    let projection = current.visible_names.unwrap();
     assert_eq!(projection.authorization_revision, 2);
     // The tenant allows only raw even with a catalog-wide SELECT.
     assert_eq!(projection.names, ["raw"]);
+    let tables = |name: &str, revision| {
+        read_state(
+            &db,
+            &fixture,
+            &f,
+            &route,
+            ManagedIcebergCatalogQuery::VisibleTables {
+                namespace: name.into(),
+                authorization_revision: revision,
+            },
+        )
+    };
+    assert!(tables("raw", 1).is_none());
+    assert!(tables("raw", 3).is_none());
+    assert!(tables("private", 2).is_none());
+    assert!(tables("__pangrova_materializations", 2).is_none());
+    let current = tables("raw", 2).expect("authorized table names");
+    assert!(current.present && current.tables.is_empty() && current.namespaces.is_empty());
+    let projection = current.visible_names.unwrap();
+    assert_eq!(projection.namespace.as_deref(), Some("raw"));
+    assert_eq!(projection.authorization_revision, 2);
+    assert_eq!(projection.names, ["events", "orders"]);
     let show = original_grant(2, "SHOW_SCHEMAS", "CATALOG", "lake");
     let mut one_table = original_grant(3, "SELECT", "TABLE", "lake");
     one_table.schema = Some("raw".into());
     one_table.table = Some("events".into());
-    install_grants(&db, &fixture, vec![show, one_table]);
-    assert!(visible(2)
+    let show_tables = original_grant(5, "SHOW_TABLES", "CATALOG", "lake");
+    install_grants(&db, &fixture, vec![show, one_table, show_tables]);
+    assert!(tables("raw", 2)
         .unwrap()
-        .visible_namespaces
+        .visible_names
         .unwrap()
         .names
         .is_empty());
+    assert!(visible(2).unwrap().visible_names.unwrap().names.is_empty());
     install_grants(
         &db,
         &fixture,
         vec![original_grant(4, "SELECT", "CATALOG", "lake")],
     );
     assert!(visible(2).is_none());
+    assert!(tables("raw", 2).is_none());
 }

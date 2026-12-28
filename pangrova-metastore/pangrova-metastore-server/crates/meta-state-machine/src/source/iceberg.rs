@@ -10,7 +10,7 @@ use meta_protocol::managed::iceberg::{
     namespace_key, namespace_prefix, next_revision, require_property_budget, table_key,
     table_prefix, table_uuid_key, IcebergIdentity, ManagedIcebergCatalogAction,
     ManagedIcebergCatalogIntent, ManagedIcebergCatalogOutcome, ManagedIcebergCatalogQuery,
-    ManagedIcebergCatalogRead, ManagedIcebergNamespace, ManagedIcebergTable, VisibleNamespaces,
+    ManagedIcebergCatalogRead, ManagedIcebergNamespace, ManagedIcebergTable, VisibleNames,
     MAX_LIST_RECORDS,
 };
 use meta_protocol::{
@@ -688,31 +688,44 @@ pub(crate) fn read(
         catalog_incarnation: inc.clone(),
         catalog_revision: descriptor.revision,
         present: false,
-        visible_namespaces: None,
+        visible_names: None,
         namespaces: vec![],
         tables: vec![],
     };
     let parent_key =
         |name: &str| namespace_key(generation, tenant, catalog, inc, name).map_err(err);
+    let projection = match query {
+        ManagedIcebergCatalogQuery::VisibleNamespaces {
+            authorization_revision,
+        } => Some((*authorization_revision, None)),
+        ManagedIcebergCatalogQuery::VisibleTables {
+            authorization_revision,
+            namespace,
+        } => {
+            if namespace == VisibleNames::RESERVED {
+                return Ok(None);
+            }
+            Some((*authorization_revision, Some(namespace.clone())))
+        }
+        _ => None,
+    };
+    if let Some((revision, namespace)) = projection {
+        if selected.acl(AclIdentity::AuthorizationRevision)?
+            != Some(AclCell::AuthorizationRevision(revision))
+        {
+            return Ok(None);
+        }
+        read.visible_names = Some(VisibleNames {
+            namespace,
+            authorization_revision: revision,
+            names: Vec::new(),
+        });
+    }
     match query {
         ManagedIcebergCatalogQuery::ListNamespaces
         | ManagedIcebergCatalogQuery::VisibleNamespaces { .. } => {
             if !permitted(None, "SHOW_SCHEMAS") {
                 return Ok(None);
-            }
-            if let ManagedIcebergCatalogQuery::VisibleNamespaces {
-                authorization_revision,
-            } = query
-            {
-                if selected.acl(AclIdentity::AuthorizationRevision)?
-                    != Some(AclCell::AuthorizationRevision(*authorization_revision))
-                {
-                    return Ok(None);
-                }
-                read.visible_namespaces = Some(VisibleNamespaces {
-                    authorization_revision: *authorization_revision,
-                    names: Vec::new(),
-                });
             }
             read.present = true;
             scan(
@@ -722,11 +735,11 @@ pub(crate) fn read(
                     let SourceCell::ManagedIcebergNamespace(value) = cell else {
                         return Err(err("invalid managed Iceberg namespace roster entry"));
                     };
-                    if let Some(projection) = &mut read.visible_namespaces {
+                    if let Some(projection) = &mut read.visible_names {
                         if value.catalog_revision > descriptor.revision {
                             return Err(err("managed Iceberg namespace ahead of selected catalog"));
                         }
-                        if value.namespace != VisibleNamespaces::RESERVED
+                        if value.namespace != VisibleNames::RESERVED
                             && permitted(Some(&value.namespace), "SELECT")
                         {
                             projection.names.push(value.namespace);
@@ -749,7 +762,8 @@ pub(crate) fn read(
                 read.namespaces.push(value);
             }
         }
-        ManagedIcebergCatalogQuery::ListTables { namespace } => {
+        ManagedIcebergCatalogQuery::ListTables { namespace }
+        | ManagedIcebergCatalogQuery::VisibleTables { namespace, .. } => {
             if !permitted(Some(namespace), "SHOW_TABLES") {
                 return Ok(None);
             }
@@ -781,11 +795,20 @@ pub(crate) fn read(
                                     return Err(err("managed Iceberg roster index mismatch"));
                                 }
                             }
-                            read.tables.push(*value);
+                            if let Some(projection) = &mut read.visible_names {
+                                if !VisibleNames::reserved_table(&value.table) {
+                                    projection.names.push(value.table);
+                                }
+                            } else {
+                                read.tables.push(*value);
+                            }
                         }
                         Ok(())
                     },
                 )?;
+            } else if read.visible_names.is_some() {
+                // A missing parent is not an authorized empty namespace.
+                return Ok(None);
             }
         }
         ManagedIcebergCatalogQuery::Table { .. } | ManagedIcebergCatalogQuery::TableById { .. } => {

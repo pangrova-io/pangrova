@@ -15,6 +15,7 @@ import org.pangrova.protocol.meta.v1.ManagedIcebergNamespaceObservation;
 import org.pangrova.protocol.meta.v1.ManagedIcebergProperty;
 import org.pangrova.protocol.meta.v1.ManagedIcebergTableObservation;
 import org.pangrova.protocol.meta.v1.ManagedIcebergVisibleNamespaces;
+import org.pangrova.protocol.meta.v1.ManagedIcebergVisibleTables;
 import org.pangrova.protocol.meta.v1.ReadManagedIcebergCatalogRequest;
 import org.pangrova.protocol.meta.v1.ReadManagedIcebergCatalogResponse;
 import org.pangrova.protocol.meta.v1.ReadRoute;
@@ -32,6 +33,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 /**
  * Bounded managed Iceberg catalog authority on the sole selected mTLS
@@ -46,6 +48,9 @@ public final class ManagedIcebergCatalogAuthorityClient {
     private static final int MAX_READ_FRAME = 4 * 1024 * 1024;
     private static final int MAX_REQUEST_FRAME = 16 * 1024;
     private static final int MAX_LIST_RECORDS = 1024;
+    // Wire invariants of VisibleNames. The catalog SDK does not depend on the SQL materialization API.
+    private static final String MATERIALIZATIONS = "__pangrova_materializations";
+    private static final Pattern INTERNAL_TABLE = Pattern.compile("__pg_(mat|dt)_", Pattern.CASE_INSENSITIVE);
     private static final long BYTE_MASK_LONG = 0xffL;
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final MethodDescriptor<ReadManagedIcebergCatalogRequest, ReadManagedIcebergCatalogResponse> READ =
@@ -85,8 +90,18 @@ public final class ManagedIcebergCatalogAuthorityClient {
         }
     }
 
+    public sealed interface VisibleTablesResult permits VisibleTables, ReadUnavailable {}
+
+    /** SQL-visible table names in the selected namespace, without storage or table identity fields. */
+    public record VisibleTables(List<String> names, Instant expiresAt) implements VisibleTablesResult {
+        public VisibleTables {
+            names = List.copyOf(names);
+            Objects.requireNonNull(expiresAt, "expiresAt");
+        }
+    }
+
     public record ReadUnavailable(SourceAuthorityUnavailable.Reason reason)
-            implements ReadResult, VisibleNamespacesResult {}
+            implements ReadResult, VisibleNamespacesResult, VisibleTablesResult {}
 
     /** Bounded observation returned by the server after cut/expiry verification. */
     public record ManagedObservation(boolean present, List<Namespace> namespaces, List<Table> tables) {
@@ -167,7 +182,7 @@ public final class ManagedIcebergCatalogAuthorityClient {
         if (response.hasUnavailable()) return unavailableRead(response.getUnavailable());
         Instant expires = requireObservation(response, catalog, catalogIncarnation, catalogRevision, absoluteDeadline);
         var value = response.getObservation();
-        if (value.hasVisibleNamespaces() || !shapeMatches(query, value)) {
+        if (value.hasVisibleNamespaces() || value.hasVisibleTables() || !shapeMatches(query, value)) {
             throw invalid("Managed Iceberg catalog observation purpose mismatch");
         }
         try {
@@ -193,21 +208,56 @@ public final class ManagedIcebergCatalogAuthorityClient {
         Instant expires = requireObservation(response, catalog, incarnation, catalogRevision, deadline);
         var value = response.getObservation();
         var visible = value.getVisibleNamespaces();
-        if (!value.getPresent() || value.getNamespacesCount() != 0 || value.getTablesCount() != 0
-                || !value.hasVisibleNamespaces() || !visible.hasAuthorizationRevision()
-                || visible.getAuthorizationRevision() != authorizationRevision
-                || visible.getNamesCount() > MAX_LIST_RECORDS) {
+        if (!value.hasVisibleNamespaces() || value.hasVisibleTables() || !visible.hasAuthorizationRevision()) {
             throw invalid("Invalid managed Iceberg namespace projection");
         }
-        String previous = null;
-        for (String name : visible.getNamesList()) {
-            requireNamespaceOrder(previous, name);
-            if ("__pangrova_materializations".equals(name)) throw invalid("Reserved Iceberg namespace");
-            previous = name;
-        }
+        requireProjection(value, authorizationRevision, visible.getAuthorizationRevision(), visible.getNamesList());
         var selected = new VisibleNamespaces(visible.getNamesList(), expires);
         workflow.limit(expires);
         return selected;
+    }
+
+    /** Read SQL names only. An absent namespace is never an authorized empty roster. */
+    public VisibleTablesResult visibleTables(String tenant, String principal, String catalog, String namespace,
+            String incarnation, long catalogRevision, long authorizationRevision,
+            Instant deadline, MetaCallDeadline workflow) {
+        if (authorizationRevision <= 0) throw new IllegalArgumentException("Invalid authorization revision");
+        if (!ManagedIcebergCatalogIntentCodec.validIdentifier(namespace) || MATERIALIZATIONS.equals(namespace)) {
+            throw new IllegalArgumentException("Invalid SQL namespace");
+        }
+        var request = readRequest(tenant, principal, catalog, incarnation, catalogRevision, deadline, workflow)
+                .setVisibleTables(ManagedIcebergVisibleTables.newBuilder().setNamespace(namespace)
+                        .setAuthorizationRevision(authorizationRevision)).build();
+        var response = MetaClient.unary(channel, READ, request, MAX_REQUEST_FRAME, workflow);
+        if (response.hasUnavailable()) return unavailableRead(response.getUnavailable());
+        Instant expires = requireObservation(response, catalog, incarnation, catalogRevision, deadline);
+        var value = response.getObservation();
+        var visible = value.getVisibleTables();
+        if (!value.hasVisibleTables() || value.hasVisibleNamespaces() || !visible.hasAuthorizationRevision()
+                || !namespace.equals(visible.getNamespace())) {
+            throw invalid("Invalid managed Iceberg table projection");
+        }
+        requireProjection(value, authorizationRevision, visible.getAuthorizationRevision(), visible.getNamesList());
+        var selected = new VisibleTables(visible.getNamesList(), expires);
+        workflow.limit(expires);
+        return selected;
+    }
+
+    private static void requireProjection(ManagedIcebergCatalogObservation value, long authorizationRevision,
+            long observedRevision, List<String> names) {
+        if (!value.getPresent() || value.getNamespacesCount() != 0 || value.getTablesCount() != 0
+                || observedRevision != authorizationRevision || names.size() > MAX_LIST_RECORDS) {
+            throw invalid("Invalid managed Iceberg name projection");
+        }
+        String previous = null;
+        for (String name : names) {
+            requireNameOrder(previous, name);
+            if (value.hasVisibleNamespaces()
+                    ? MATERIALIZATIONS.equals(name) : INTERNAL_TABLE.matcher(name).lookingAt()) {
+                throw invalid("Reserved managed Iceberg name");
+            }
+            previous = name;
+        }
     }
 
     private Instant requireObservation(ReadManagedIcebergCatalogResponse response, String catalog,
@@ -432,11 +482,11 @@ public final class ManagedIcebergCatalogAuthorityClient {
         return false;
     }
 
-    private static void requireNamespaceOrder(String previous, String name) {
-        requireIdentifier(name, "namespace");
+    private static void requireNameOrder(String previous, String name) {
+        requireIdentifier(name, "name");
         if (previous != null && Arrays.compareUnsigned(previous.getBytes(java.nio.charset.StandardCharsets.UTF_8),
                 name.getBytes(java.nio.charset.StandardCharsets.UTF_8)) >= 0) {
-            throw invalid("Noncanonical namespace roster");
+            throw invalid("Noncanonical managed Iceberg name roster");
         }
     }
 
@@ -447,7 +497,7 @@ public final class ManagedIcebergCatalogAuthorityClient {
         List<Namespace> namespaces = new ArrayList<>(value.getNamespacesCount());
         String previous = null;
         for (ManagedIcebergNamespaceObservation item : value.getNamespacesList()) {
-            requireNamespaceOrder(previous, item.getNamespace());
+            requireNameOrder(previous, item.getNamespace());
             previous = item.getNamespace();
             var properties = decodeProperties(item);
             namespaces.add(new Namespace(item.getNamespace(), properties, item.getRevision()));

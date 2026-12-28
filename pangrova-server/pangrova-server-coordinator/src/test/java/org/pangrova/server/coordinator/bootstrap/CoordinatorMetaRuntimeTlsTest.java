@@ -54,6 +54,7 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
 import org.pangrova.protocol.meta.v1.ManagedIcebergCatalogObservation;
 import org.pangrova.protocol.meta.v1.ManagedIcebergNamespaceNames;
+import org.pangrova.protocol.meta.v1.ManagedIcebergTableNames;
 import org.pangrova.protocol.meta.v1.ReadManagedIcebergCatalogRequest;
 import org.pangrova.protocol.meta.v1.ReadManagedIcebergCatalogResponse;
 import org.pangrova.protocol.meta.v1.ReadSourceCatalogAclRequest;
@@ -1447,11 +1448,19 @@ final class CoordinatorMetaRuntimeTlsTest {
                 var now = Instant.now().minusMillis(10);
                 var projection = ManagedIcebergNamespaceNames.newBuilder()
                         .setAuthorizationRevision(catalogAclRevision).addAllNames(visibleSchemas);
-                response.setObservation(ManagedIcebergCatalogObservation.newBuilder()
+                var observation = ManagedIcebergCatalogObservation.newBuilder()
                         .setRoute(request.getRoute()).setApplied(log(101))
                         .setObservedAt(at(now)).setObservationExpiresAt(at(now.plusSeconds(2)))
                         .setCatalog("lake").setCatalogIncarnation("catalog-inc").setCatalogRevision(7)
-                        .setPresent(true).setVisibleNamespaces(projection));
+                        .setPresent(true);
+                if (request.hasVisibleTables()) {
+                    observation.setVisibleTables(ManagedIcebergTableNames.newBuilder()
+                            .setNamespace(request.getVisibleTables().getNamespace())
+                            .setAuthorizationRevision(catalogAclRevision).addNames("events").addNames("orders"));
+                } else {
+                    observation.setVisibleNamespaces(projection);
+                }
+                response.setObservation(observation);
             }
             out.onNext(response.build());
             out.onCompleted();
@@ -2034,6 +2043,37 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     @Test
+    void managedTablesRequireShowAndSelectAtTheSameRevision() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var source = fixture.sourceAuthority;
+            var projection = schemaProjection(source, "meta");
+            var task = QueryExecutionBootstrap.managedTables(
+                    new CoordinatorMetaCatalogAuthority(fixture.runtime), projection);
+            var session = metadataSession("tenant-a");
+            var context = new StatementExecutionContext(new QueryStateMachine(), session.queryId(), session);
+            var sql = new org.pangrova.parser.api.ast.statement.ShowTablesStatement(List.of("lake", "raw"));
+            source.selectedSchemaAuthorized = false;
+            assertThatThrownBy(() -> task.execute(sql, context)).isInstanceOf(AccessDeniedException.class);
+            assertThat(source.namespaceRequest).isNull();
+            var now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+            source.catalogAclGrants = List.of(catalogGrant(1, "SHOW_TABLES", "SCHEMA", "lake", "raw", null, now),
+                    catalogGrant(2, "SELECT", "SCHEMA", "lake", "raw", null, now));
+            source.selectedSchemaAuthorized = true;
+            var rows = task.execute(sql, context);
+            assertThat(rows.columnNames()).containsExactly("table_name");
+            assertThat(rows.rows()).extracting(row -> row.getString("table_name")).containsExactly("events", "orders");
+            assertThat(source.lastCatalogAcl.getPrivilege())
+                    .isEqualTo(SourceMetadataPrivilege.SOURCE_METADATA_PRIVILEGE_SHOW_TABLES);
+            var query = source.namespaceRequest.getVisibleTables();
+            assertThat(query.getNamespace()).isEqualTo("raw");
+            assertThat(query.getAuthorizationRevision()).isEqualTo(11);
+            source.beforeNamespaceReply = () -> source.catalogAclRevision++;
+            assertThatThrownBy(() -> task.execute(sql, context)).isInstanceOf(CatalogBackendException.class);
+        }
+    }
+
+    @Test
     void managedSchemasPinTheActorRevisionAndNeverExposeAnUnselectedName() throws Exception {
         try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
             fixture.runtime.start(18080);
@@ -2082,7 +2122,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             var context = new StatementExecutionContext(new QueryStateMachine(), session.queryId(), session);
             var sql = new org.pangrova.parser.api.ast.ShowSchemasStatement("lake");
             var foreign = new UserIdentity("alice", java.util.Set.of(), Map.of("tenant_id", "tenant-b"), Instant.EPOCH);
-            assertThatThrownBy(() -> authority.schemaAccess(foreign, "tenant-a", "lake"))
+            assertThatThrownBy(() -> authority.listingAccess(foreign, "tenant-a", "lake", Optional.empty()))
                     .isInstanceOf(AccessDeniedException.class);
             assertThat(source.aclReads).hasValue(0);
             assertThatThrownBy(() -> task.execute(sql, context)).isInstanceOf(CatalogBackendException.class);

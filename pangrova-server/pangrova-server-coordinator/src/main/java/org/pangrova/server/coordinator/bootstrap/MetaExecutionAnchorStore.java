@@ -558,7 +558,11 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
                         throw new TenantCapacityExceededException(
                                 permit.getTenantId(), permit.getMaxConcurrentQueries());
                     }
-                    case CONFLICT, PROTECTED, CAPACITY -> List.of();
+                    case CONFLICT, PROTECTED, CAPACITY -> {
+                        LOG.warn("event=meta_execution_grant_denied executionId={} action={} reason={}",
+                                original.getExecutionId(), original.getActionCase(), reason);
+                        yield List.of();
+                    }
                     default -> throw new IllegalStateException("Meta execution owner rejected grant: " + reason);
                 };
             }

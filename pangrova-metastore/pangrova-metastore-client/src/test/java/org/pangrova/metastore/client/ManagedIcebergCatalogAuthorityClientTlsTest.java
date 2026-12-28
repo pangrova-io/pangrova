@@ -22,6 +22,7 @@ import org.pangrova.protocol.meta.v1.ManagedIcebergCatalogOutcome;
 import org.pangrova.protocol.meta.v1.ManagedIcebergNamespaceNames;
 import org.pangrova.protocol.meta.v1.ManagedIcebergNamespaceObservation;
 import org.pangrova.protocol.meta.v1.ManagedIcebergProperty;
+import org.pangrova.protocol.meta.v1.ManagedIcebergTableNames;
 import org.pangrova.protocol.meta.v1.ManagedIcebergTableObservation;
 import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.ReadManagedIcebergCatalogRequest;
@@ -352,6 +353,150 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
     }
 
     @Test
+    void sdkCatalogReadsRejectInjectedTableNamesEvenOnMatchingRows() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.managedIcebergCatalogAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(20);
+            f.service.projectedTables = tableNames(List.of("events"));
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.read("tenant-a", "alice", "lake", "inc", 3,
+                            new ManagedIcebergCatalogAuthorityClient.ListTables("raw"),
+                            deadline, workflow(deadline))).getStatus().getCode());
+        }
+    }
+
+    @Test
+    void visibleNamespacesRejectAnInjectedTableProjection() throws Exception {
+        try (var f = new Fixture()) {
+            f.service.projected = ManagedIcebergNamespaceNames.newBuilder()
+                    .setAuthorizationRevision(7).addNames("raw").build();
+            f.service.projectedTables = tableNames(List.of("events"));
+            assertInvalidProjection(f.client.managedIcebergCatalogAuthority(ROUTE), Instant.now().plusSeconds(20));
+        }
+    }
+
+    private static ManagedIcebergTableNames tableNames(List<String> names) {
+        return ManagedIcebergTableNames.newBuilder().setAuthorizationRevision(7)
+                .setNamespace("raw").addAllNames(names).build();
+    }
+
+    @Test
+    void visibleTablesBindParentAclAndReadBudgetWithoutReadingTableMetadata() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.managedIcebergCatalogAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(20);
+            var boundary = java.util.stream.IntStream.range(0, 1024).mapToObj(i -> "t" + (1000 + i)).toList();
+            for (var names : List.of(List.<String>of(), List.of("a", "aa", "é", "雪", "\uE000", "🌱"), boundary)) {
+                f.service.projectedTables = tableNames(names);
+                var budget = workflow(deadline);
+                var result = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.VisibleTables.class,
+                        client.visibleTables("tenant-a", "alice", "lake", "raw", "inc", 3, 7, deadline, budget));
+                assertEquals(names, result.names());
+                assertThrows(UnsupportedOperationException.class, () -> result.names().add("other"));
+                assertTrue(result.expiresAt().isAfter(Instant.now()));
+                assertTrue(budget.remainingNanos() <= Duration.ofSeconds(4).toNanos());
+                var request = f.service.lastRead;
+                assertEquals("tenant-a", request.getTenant());
+                assertEquals("alice", request.getPrincipal());
+                assertEquals("lake", request.getCatalog());
+                assertEquals(at(deadline), request.getAbsoluteDeadline());
+                assertTrue(request.hasVisibleTables());
+                assertFalse(request.hasListTables());
+                assertEquals("raw", request.getVisibleTables().getNamespace());
+                assertTrue(request.getVisibleTables().hasAuthorizationRevision());
+                assertEquals(7, request.getVisibleTables().getAuthorizationRevision());
+            }
+            f.service.readMode = FixtureService.READ_DENIED;
+            var denied = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.ReadUnavailable.class,
+                    client.visibleTables("tenant-a", "alice", "lake", "raw", "inc", 3, 7, deadline,
+                            workflow(deadline)));
+            assertEquals(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED, denied.reason());
+            assertEquals(4, f.service.reads.get());
+        }
+    }
+
+    @Test
+    void visibleTablesRejectAbsentForeignOrMixedProjections() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.managedIcebergCatalogAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(20);
+            for (String parent : List.of("", "*", "__pangrova_materializations", "é".repeat(129))) {
+                assertThrows(IllegalArgumentException.class, () -> client.visibleTables(
+                        "tenant-a", "alice", "lake", parent, "inc", 3, 7, deadline, workflow(deadline)));
+            }
+            for (long revision : List.of(0L, -1L)) {
+                assertThrows(IllegalArgumentException.class, () -> client.visibleTables(
+                        "tenant-a", "alice", "lake", "raw", "inc", 3, revision, deadline, workflow(deadline)));
+            }
+            assertEquals(0, f.service.reads.get());
+            assertInvalidTableProjection(client, deadline);
+            f.service.projected = ManagedIcebergNamespaceNames.newBuilder().setAuthorizationRevision(7).build();
+            assertInvalidTableProjection(client, deadline);
+            var empty = tableNames(List.of());
+            f.service.projectedTables = empty;
+            assertInvalidTableProjection(client, deadline);
+            f.service.projected = null;
+            f.service.absentRoster = true;
+            assertInvalidTableProjection(client, deadline);
+            f.service.absentRoster = false;
+            f.service.namespaceNames = List.of("raw");
+            assertInvalidTableProjection(client, deadline);
+            f.service.namespaceNames = List.of();
+            for (int mode : List.of(FixtureService.READ_WRONG_SHAPE, FixtureService.READ_WRONG_TENANT,
+                    FixtureService.READ_WRONG_INCARNATION, FixtureService.READ_WRONG_REVISION,
+                    FixtureService.READ_BAD_TIME, FixtureService.READ_EXPIRY_TOO_LONG, FixtureService.READ_EXPIRED)) {
+                f.service.readMode = mode;
+                assertInvalidTableProjection(client, deadline);
+            }
+            f.service.readMode = FixtureService.READ_OK;
+            for (var invalid : List.of(empty.toBuilder().clearNamespace(), empty.toBuilder().setNamespace("RAW"),
+                    empty.toBuilder().clearAuthorizationRevision(), empty.toBuilder().setAuthorizationRevision(0),
+                    empty.toBuilder().setAuthorizationRevision(6), empty.toBuilder().setAuthorizationRevision(8))) {
+                f.service.projectedTables = invalid.build();
+                assertInvalidTableProjection(client, deadline);
+            }
+        }
+    }
+
+    @Test
+    void visibleTablesRejectInternalGenerationsWithoutHidingOrdinarySimilarNames() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.managedIcebergCatalogAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(20);
+            for (String name : List.of("__pg_mat_", "__PG_MAT_uuid", "__pg_dt_old", "__Pg_Dt_")) {
+                f.service.projectedTables = tableNames(List.of(name));
+                assertInvalidTableProjection(client, deadline);
+            }
+            var names = List.of("__pg_dt", "__pg_mat", "user__pg_mat_x");
+            f.service.projectedTables = tableNames(names);
+            var result = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.VisibleTables.class,
+                    client.visibleTables("tenant-a", "alice", "lake", "raw", "inc", 3, 7, deadline,
+                            workflow(deadline)));
+            assertEquals(names, result.names());
+        }
+    }
+
+    @Test
+    void visibleTablesRejectMalformedDuplicateOversizedAndUnorderedNames() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.managedIcebergCatalogAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(20);
+            var oversized = java.util.stream.IntStream.range(0, 1025).mapToObj(i -> "t" + (1000 + i)).toList();
+            for (var names : List.of(List.of(""), List.of("*"), List.of("é".repeat(129)), List.of("aa", "a"),
+                    List.of("🌱", "\uE000"), List.of("a", "a"), oversized)) {
+                f.service.projectedTables = tableNames(names);
+                assertInvalidTableProjection(client, deadline);
+            }
+        }
+    }
+
+    private static void assertInvalidTableProjection(ManagedIcebergCatalogAuthorityClient client, Instant deadline) {
+        assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                () -> client.visibleTables("tenant-a", "alice", "lake", "raw", "inc", 3, 7, deadline,
+                        workflow(deadline))).getStatus().getCode());
+    }
+
+    @Test
     void visibleNamesBindTheAclAndCatalogWithoutReturningPropertiesOrTableLocations() throws Exception {
         try (var f = new Fixture()) {
             var client = f.client.managedIcebergCatalogAuthority(ROUTE);
@@ -571,6 +716,7 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
         static final int READ_BAD_TIME = 8;
         static final int READ_EXPIRED = 9;
         volatile ManagedIcebergNamespaceNames projected;
+        volatile ManagedIcebergTableNames projectedTables;
         volatile String previousLocation;
         volatile boolean absentRoster;
         volatile List<String> namespaceNames = List.of();
@@ -674,7 +820,9 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
             }
             if (readMode == READ_EXPIRED) observation.setObservationExpiresAt(at(now.plusMillis(1)));
             if (projected != null) observation.setVisibleNamespaces(projected);
-            if (request.hasVisibleNamespaces() && readMode != READ_WRONG_SHAPE && namespaceNames.isEmpty()) {
+            if (projectedTables != null) observation.setVisibleTables(projectedTables);
+            if ((request.hasVisibleNamespaces() || request.hasVisibleTables())
+                    && readMode != READ_WRONG_SHAPE && namespaceNames.isEmpty()) {
                 observation.setPresent(!absentRoster);
             } else if (!namespaceNames.isEmpty()) {
                 observation.setPresent(!absentRoster);

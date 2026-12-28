@@ -491,6 +491,27 @@ class QueryManagerDurableAcceptanceTest {
     }
 
     @Test
+    void exactDurableReplayDoesNotAllocateAnExecutionEvenWhenTenantHasCapacity() throws Exception {
+        var journal = new SessionJournal(Projection.REMOTE);
+        var issued = new AtomicInteger();
+        var dispatcher = new QueryManagerAsyncSubmitTest.SlowQueryDispatcher(new CountDownLatch(1), releaseFirst) {
+            @Override public Ownership acquireLimitedQueryOwnership(String queryId, String tenant, int limit) {
+                issued.incrementAndGet();
+                throw new AssertionError("A retained receipt cannot consume a durable anchor");
+            }
+        };
+        var manager = durableManager(journal, (user, usage) ->
+                VerifiedTenant.durable("tenant", 3, () -> {}, () -> {}), dispatcher);
+        var original = manager.submitAuthenticatedQueryAsync("retry", "SELECT 1", session("retry", "alice"),
+                acceptance("alice", FINGERPRINT), Optional.empty()).toCompletableFuture().get(5, TimeUnit.SECONDS);
+        assertThat(original.queryId()).isEqualTo("q-remote");
+        assertThat(journal.ordinaryReads).isOne();
+        assertThat(journal.ordinaryAdmissions).isZero();
+        assertThat(manager.getStateMachine("retry")).isNull();
+        assertThat(issued).hasValue(0);
+    }
+
+    @Test
     void ordinaryQuotaReplayUsesThePreparedAuthorityAndScopedFingerprint() throws Exception {
         var journal = new SessionJournal(Projection.REMOTE);
         var manager = sessionManager(journal);

@@ -763,6 +763,7 @@ message ReadManagedIcebergCatalogRequest {
     ManagedIcebergTableQuery table = 9;
     ManagedIcebergTableByIdQuery table_by_id = 10;
     ManagedIcebergVisibleNamespaces visible_namespaces = 11;
+    ManagedIcebergVisibleTables visible_tables = 12;
   }
 }
 
@@ -778,6 +779,18 @@ message ManagedIcebergVisibleNamespaces {
 message ManagedIcebergNamespaceNames {
   optional uint64 authorization_revision = 1;
   repeated string names = 2;
+}
+
+// SQL name projection never returns locations, UUIDs or head revisions.
+message ManagedIcebergVisibleTables {
+  optional uint64 authorization_revision = 1;
+  string namespace = 2;
+}
+
+message ManagedIcebergTableNames {
+  optional uint64 authorization_revision = 1;
+  string namespace = 2;
+  repeated string names = 3;
 }
 
 message ManagedIcebergNamespaceQuery { string namespace = 1; }
@@ -817,6 +830,7 @@ message ManagedIcebergCatalogObservation {
   repeated ManagedIcebergNamespaceObservation namespaces = 9;
   repeated ManagedIcebergTableObservation tables = 10;
   ManagedIcebergNamespaceNames visible_namespaces = 11;
+  ManagedIcebergTableNames visible_tables = 12;
 }
 
 message ReadManagedIcebergCatalogResponse {

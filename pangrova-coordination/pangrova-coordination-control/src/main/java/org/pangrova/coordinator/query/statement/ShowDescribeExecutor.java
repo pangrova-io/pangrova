@@ -134,10 +134,9 @@ public final class ShowDescribeExecutor {
      */
     public List<TypedRow> executeShowTables(ShowTablesStatement stmt, QuerySession context) {
         UserIdentity user = context.userIdentity();
-        List<String> parts = stmt.qualifiedName();
-        String catalog = parts.size() >= 2 ? parts.get(0) : SessionTableNames.defaultCatalog(context);
-        String schema = parts.size() >= 2 ? parts.get(1) : parts.get(0);
-        rejectReservedNamespace(schema, null);
+        var target = tableNamespace(stmt, context);
+        String catalog = target.catalog();
+        String schema = target.schema();
         CatalogAccess authority = currentAuthority(context);
         if (authority != null) {
             requireAuthorityCatalog(authority, catalog, context.tenantId());
@@ -147,20 +146,30 @@ public final class ShowDescribeExecutor {
                 catalogRegistry, catalog, session);
         List<SchemaTableName> tables = metadata.listTables(
                 session, Optional.of(schema));
-        tables = tables.stream()
-                .filter(t -> !InternalNamespace.isReservedTable(t.table()))
-                .toList();
-        if (authority != null) {
-            tables = tables.stream()
-                    .filter(t -> authority.canSelectTable(catalog, schema, t.table()))
-                    .toList();
-        } else if (accessControl != null && user != null) {
-            tables = tables.stream()
-                    .filter(t -> canSelectTable(user, catalog, schema, t.table()))
-                    .toList();
-        }
-        var rows = tables.stream().map(t -> TypedRow.builder().putString("table_name", t.table()).build()).toList();
+        var rows = tableRows(tables.stream().map(SchemaTableName::table).toList(), name -> authority != null
+                ? authority.canSelectTable(catalog, schema, name)
+                : accessControl == null || user == null || canSelectTable(user, catalog, schema, name));
         return checkedRows(authority, catalog, context.tenantId(), rows);
+    }
+
+    /** The namespace selected by SHOW TABLES after session default resolution. */
+    public record TableNamespace(String catalog, String schema) {}
+
+    /** Resolve the user-selected namespace before either catalog reader can access it. */
+    public static TableNamespace tableNamespace(ShowTablesStatement statement, QuerySession context) {
+        var parts = statement.qualifiedName();
+        if (parts.size() != 1 && parts.size() != 2) {
+            throw new IllegalArgumentException("SHOW TABLES requires a schema or catalog.schema");
+        }
+        String schema = parts.get(parts.size() - 1);
+        rejectReservedNamespace(schema, null);
+        return new TableNamespace(parts.size() == 2 ? parts.get(0) : SessionTableNames.defaultCatalog(context), schema);
+    }
+
+    /** Preserve authorized listing order and exclude internal generations on both SQL paths. */
+    public static List<TypedRow> tableRows(List<String> names, java.util.function.Predicate<String> visible) {
+        return names.stream().filter(name -> !InternalNamespace.isReservedTable(name)).filter(visible)
+                .map(name -> TypedRow.builder().putString("table_name", name).build()).toList();
     }
 
     private boolean canSelectTable(UserIdentity user, String catalog,

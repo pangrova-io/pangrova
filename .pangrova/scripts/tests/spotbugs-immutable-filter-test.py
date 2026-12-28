@@ -100,6 +100,14 @@ public final class ImmutableFilterBoundary {
         command(full, "org.pangrova.metastore.api.MetaRoute", "getDescriptor",
                 descriptorSignature, "MS_EXPOSE_REP", false);
         String strings = "Lcom/google/protobuf/LazyStringArrayList;";
+        for (String name : new String[]{"ManagedIcebergNamespaceNames", "ManagedIcebergTableNames"}) {
+            String message = generated + name;
+            candidateField(full, message, "names_", strings, "SE_BAD_FIELD", true);
+            candidateField(full, message + "$Builder", "names_", strings, "SE_BAD_FIELD", false);
+            candidateField(full, message, "namespace_", strings, "SE_BAD_FIELD", false);
+            candidateField(full, message, "names_", "Ljava/util/List;", "SE_BAD_FIELD", false);
+            candidateField(full, message, "names_", strings, "SE_BAD_FIELD_STORE", false);
+        }
         String registration = generated + "WorkerRegistration";
         String stage = generated + "WorkerStagePreparation";
         candidateField(full, registration, "dataLocality_", strings, "SE_BAD_FIELD", true);

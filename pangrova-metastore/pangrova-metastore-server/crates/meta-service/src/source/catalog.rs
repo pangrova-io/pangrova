@@ -125,40 +125,32 @@ pub(super) async fn read_managed_iceberg(
             "exact managed Iceberg catalog tenant/principal identity",
         ));
     }
+    let namespace = |name: String| {
+        if name.is_empty() || name.len() > identifier || name.contains('\0') {
+            return Err(invalid("managed Iceberg namespace identity"));
+        }
+        Ok(name)
+    };
+    let revision = |value: Option<u64>| {
+        value
+            .filter(|v| *v > 0 && *v <= i64::MAX as u64)
+            .ok_or_else(|| invalid("managed Iceberg authorization revision"))
+    };
     let query = match required(w.query, "exact managed Iceberg read query")? {
         Query::ListNamespaces(_) => Q::ListNamespaces,
-        Query::VisibleNamespaces(v) => {
-            let authorization_revision =
-                required(v.authorization_revision, "namespace authorization revision")?;
-            if authorization_revision == 0 || authorization_revision > i64::MAX as u64 {
-                return Err(invalid("namespace authorization revision"));
-            }
-            Q::VisibleNamespaces {
-                authorization_revision,
-            }
-        }
-        Query::Namespace(v) => {
-            if v.namespace.is_empty()
-                || v.namespace.len() > identifier
-                || v.namespace.contains('\0')
-            {
-                return Err(invalid("managed Iceberg namespace identity"));
-            }
-            Q::Namespace {
-                namespace: v.namespace,
-            }
-        }
-        Query::ListTables(v) => {
-            if v.namespace.is_empty()
-                || v.namespace.len() > identifier
-                || v.namespace.contains('\0')
-            {
-                return Err(invalid("managed Iceberg namespace identity"));
-            }
-            Q::ListTables {
-                namespace: v.namespace,
-            }
-        }
+        Query::VisibleNamespaces(v) => Q::VisibleNamespaces {
+            authorization_revision: revision(v.authorization_revision)?,
+        },
+        Query::VisibleTables(v) => Q::VisibleTables {
+            namespace: namespace(v.namespace)?,
+            authorization_revision: revision(v.authorization_revision)?,
+        },
+        Query::Namespace(v) => Q::Namespace {
+            namespace: namespace(v.namespace)?,
+        },
+        Query::ListTables(v) => Q::ListTables {
+            namespace: namespace(v.namespace)?,
+        },
         Query::TableById(v) => {
             let table_uuid: [u8; 16] = v
                 .table_uuid
@@ -232,6 +224,26 @@ pub(super) async fn read_managed_iceberg(
                 head_revision: t.head_revision,
             })
             .collect();
+        let (visible_namespaces, visible_tables) = match &value.visible_names {
+            Some(projection) => match &projection.namespace {
+                Some(namespace) => (
+                    None,
+                    Some(wire::ManagedIcebergTableNames {
+                        authorization_revision: Some(projection.authorization_revision),
+                        namespace: namespace.clone(),
+                        names: projection.names.clone(),
+                    }),
+                ),
+                None => (
+                    Some(wire::ManagedIcebergNamespaceNames {
+                        authorization_revision: Some(projection.authorization_revision),
+                        names: projection.names.clone(),
+                    }),
+                    None,
+                ),
+            },
+            None => (None, None),
+        };
         let response = wire::ReadManagedIcebergCatalogResponse {
             result: Some(R::Observation(wire::ManagedIcebergCatalogObservation {
                 route: Some(wire_route(v.route)),
@@ -242,12 +254,8 @@ pub(super) async fn read_managed_iceberg(
                 catalog_incarnation: value.catalog_incarnation.clone(),
                 catalog_revision: value.catalog_revision,
                 present: value.present,
-                visible_namespaces: value.visible_namespaces.as_ref().map(|projection| {
-                    wire::ManagedIcebergNamespaceNames {
-                        authorization_revision: Some(projection.authorization_revision),
-                        names: projection.names.clone(),
-                    }
-                }),
+                visible_namespaces,
+                visible_tables,
                 namespaces,
                 tables,
             })),

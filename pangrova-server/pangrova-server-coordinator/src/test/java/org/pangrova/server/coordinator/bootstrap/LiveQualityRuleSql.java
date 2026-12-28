@@ -38,6 +38,7 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
         if (restart) {
             assertEquals(Files.readString(state), sql.executeRule("restart", SHOW, null));
             assertEquals("sales", sql.executeRule("schemas-restart", "SHOW SCHEMAS IN lake", null));
+            assertEquals("orders", sql.executeRule("tables-restart", "SHOW TABLES IN lake.sales", null));
             System.out.println("PASS quality SHOW after Rust and Coordinator restart retained the second rule");
             return;
         }
@@ -52,6 +53,7 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
         assertEquals(rule.split("/")[0], replacement.split("/")[0]);
         assertTrue(Long.parseLong(replacement.split("/")[1]) > Long.parseLong(rule.split("/")[1]));
         assertEquals("sales", sql.executeRule("schemas", "SHOW SCHEMAS FROM lake", session));
+        assertEquals("orders", sql.executeRule("tables", "SHOW TABLES FROM lake.sales", session));
         Files.writeString(state, replacement);
         execute(sql.client, bearer(HttpRequest.newBuilder(URI.create(uri + "/" + session.sessionId()))
                 .DELETE(), sql.member), 204);
@@ -89,9 +91,10 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
             try (var fetcher = new FlightResultFetcher();
                     var cursor = fetcher.open(ready.resultEndpoint(), System.currentTimeMillis() + 10_000)) {
                 assertTrue(cursor.next());
-                if (key.startsWith("schemas")) {
+                if (key.startsWith("schemas") || key.startsWith("tables")) {
                     assertThat(cursor.columns()).hasSize(1);
-                    assertEquals("schema_name", cursor.columns().get(0).name());
+                    assertEquals(key.startsWith("tables") ? "table_name" : "schema_name",
+                            cursor.columns().get(0).name());
                     binding = cursor.value(0).toString();
                 } else {
                     long rule = Long.parseLong(cursor.value(0).toString());
