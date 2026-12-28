@@ -59,6 +59,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
             ByteString.copyFromUtf8("system/security-source-publication/v1");
     private static final ByteString EXECUTION_SCOPE =
             ByteString.copyFromUtf8("system/execution-owner/v1");
+    static final int MAX_EXECUTION_ANCHORS = 4096;
     private static final int MAX_PORT = 65_535;
     private static final int WORKER_PAGE_MEMBERS = 128;
     private static final int WORKER_PAGE_BYTES = 1_048_576;
@@ -306,8 +307,8 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     }
 
     /** HTTP coordinates from the one committed registration, available only under its current Ready lease. */
-    QueryOwnerEndpoint readyQueryOwner() {
-        requireLive();
+    QueryOwnerEndpoint readyQueryOwner(MetaCallDeadline workflow) {
+        requireConfirmedReady(workflow);
         return registeredQueryOwner;
     }
 
@@ -328,12 +329,12 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     }
 
     /** Re-read the live grant on the execution route before signing a remote read. */
-    ExecutionAnchor currentReadOwner(String executionId, Instant deadline) {
-        requireLive();
+    ExecutionAnchor currentReadOwner(String executionId, Instant deadline, MetaCallDeadline workflow) {
+        requireConfirmedReady(workflow);
         var live = client.readCurrentExecutionAnchor(executionRoute, executionId, deadline,
                 java.util.OptionalLong.empty()).orElseThrow(
                         () -> new IllegalStateException("Read execution no longer has a live owner"));
-        requireLive();
+        requireConfirmedReady(workflow);
         return live;
     }
 
@@ -491,7 +492,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         requireConfirmedReady(workflow);
     }
 
-    private void requireConfirmedReady(MetaCallDeadline workflow) {
+    void requireConfirmedReady(MetaCallDeadline workflow) {
         CoordinatorMembershipSession selected = session;
         if (selected == null || !started || stopping || closed || retired) {
             throw new IllegalStateException("Coordinator Meta authority is not Ready");

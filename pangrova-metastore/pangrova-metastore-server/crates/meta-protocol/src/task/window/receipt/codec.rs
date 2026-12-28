@@ -141,6 +141,14 @@ impl TaskWindowReceipt {
                 p.push(u8::from(*cancel_window));
                 p.push(u8::from(*proven_drain));
             }
+            TaskWindowReceiptOutcome::ClosedEmpty {
+                owner_fence,
+                opened_revision,
+            } => {
+                p.push(7);
+                owner_fence.append(p)?;
+                p.extend(opened_revision.to_be_bytes());
+            }
             TaskWindowReceiptOutcome::Replaced {
                 owner_fence,
                 slot_index,
@@ -240,6 +248,10 @@ impl TaskWindowReceipt {
                 new_attempt_number: r.u32()?,
                 new_attempt_id: read_attempt_id(r)?,
                 credit_cost: r.u64()?,
+            },
+            7 => TaskWindowReceiptOutcome::ClosedEmpty {
+                owner_fence: TaskWindowOwnerFence::read(r)?,
+                opened_revision: r.u64()?,
             },
             _ => return Err(CodecError::Kind),
         };

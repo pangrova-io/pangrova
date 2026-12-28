@@ -211,7 +211,12 @@ public final class LiveMetaQueryHost {
             ProcessIncarnationStore.Identity process;
             T result;
             var starter = ManagedExecutorFactory.newSingleThreadExecutor("rust-meta-query-host");
-            try {
+            // Preserve the first assertion if draining this process also fails.
+            try (AutoCloseable shutdown = host::shutdown;
+                    AutoCloseable stopStarter = () -> {
+                        starter.shutdownNow();
+                        assertThat(starter.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+                    }) {
                 var started = starter.submit(host::start);
                 process = await().atMost(CALL).ignoreException(IOException.class).until(() -> {
                     if (started.isDone()) {
@@ -242,13 +247,6 @@ public final class LiveMetaQueryHost {
                         .containsExactly("worker-alpha");
                 System.out.println("PASS real CoordinatorBootstrap Ready, Rust discovery and no JDBC authority");
                 result = verification.run(host, identity, issuer);
-            } finally {
-                starter.shutdownNow();
-                try {
-                    host.shutdown();
-                } finally {
-                    assertThat(starter.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
-                }
             }
             assertThat(host.isStarted()).isFalse();
             var next = ProcessIncarnationStore.open(ledger);

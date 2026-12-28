@@ -221,6 +221,16 @@ impl TaskWindowReceipt {
             {
                 Ok(())
             }
+            (
+                TaskWindowReceiptOutcome::ClosedEmpty {
+                    owner_fence,
+                    opened_revision,
+                },
+                TaskWindowAction::CloseEmpty {
+                    owner_fence: action_owner,
+                    opened_revision: action_revision,
+                },
+            ) if owner_fence == action_owner && opened_revision == action_revision => Ok(()),
             _ => Err(CodecError::Inconsistent),
         }
     }

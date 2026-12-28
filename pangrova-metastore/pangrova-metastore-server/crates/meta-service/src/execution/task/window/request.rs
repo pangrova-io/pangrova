@@ -192,6 +192,10 @@ pub(super) fn mutation(
                 )?)
             },
         },
+        A::CloseEmpty(action) => TaskWindowAction::CloseEmpty {
+            owner_fence: decode_owner_fence(action.owner_fence)?,
+            opened_revision: required(action.opened_revision, "task window opening revision")?,
+        },
         A::Replace(action) => TaskWindowAction::Replace {
             owner_fence: decode_owner_fence(action.owner_fence)?,
             slot_index: required(action.slot_index, "task window slot index")?,

@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.TableFreeTaskApproval;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
@@ -16,22 +17,32 @@ import java.nio.file.Files;
 import java.security.GeneralSecurityException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.function.Function;
 
 /** Issue a short-lived selection only for a retained read on the original Coordinator. */
 record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, Function<String, QueryStateMachine> states) {
+    // The original ordinary execution admits exactly one table-free output.
+    // Changing a Worker, task id or scheduler retry must not manufacture a new window.
+    private static final ByteString OUTPUT_WINDOW = ByteString.copyFromUtf8("table-free-output/v1");
+
     ByteString issue(CoordinatorMetaRuntime runtime, SubmitTaskRequest request, TaskAdmissionSealRequest seal,
             WorkerInfo worker) {
-        runtime.requireLive();
+        var limit = Instant.ofEpochMilli(Math.min(seal.getDeadlineEpochMs(), Instant.now().plusSeconds(5)
+                .toEpochMilli()));
+        var workflow = MetaCallDeadline.start(limit, Duration.ofSeconds(5));
+        runtime.requireConfirmedReady(workflow);
         var state = states.apply(seal.getAttempt().getQueryOrJobId());
         var admission = MetaTableFreeReadTask.requireOriginal(state, tasks, request, seal);
         String commitment = state.journalAcceptanceSha256(admission);
-        var limit = Instant.ofEpochMilli(Math.min(seal.getDeadlineEpochMs(), Instant.now().plusSeconds(5)
-                .toEpochMilli()));
         var original = state.journalGrant();
-        var current = runtime.currentReadOwner(original.executionId(), limit);
+        var current = runtime.currentReadOwner(original.executionId(), limit, workflow);
         var expires = approvalExpiry(original, current, limit);
+        workflow.limit(expires);
+        runtime.executionOwner(CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS).taskWindows()
+                .requireUnopened(original.executionId(), OUTPUT_WINDOW, 1, expires);
+        runtime.requireConfirmedReady(workflow);
         var enrollment = runtime.readCoordinatorEnrollment(expires);
         var settings = runtime.settings();
         var subject = request.taskRequest().getSecurity();
@@ -44,7 +55,7 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, Function<String
             var approval = TableFreeTaskApproval.sign(runtime.rootRoute(), seal, subject.getTenantId(),
                     subject.getPrincipal(), commitment, worker.workerId(), enrollment.getEnrollmentRevision(),
                     expires, leaf, PemMutualTls.privateKey(settings.privateKey()));
-            runtime.requireLive();
+            runtime.requireConfirmedReady(workflow);
             if (!state.journalAcceptanceSha256(admission).equals(commitment)
                     || !Instant.now().isBefore(expires)) {
                 throw new IllegalStateException("Original read admission expired during selection");

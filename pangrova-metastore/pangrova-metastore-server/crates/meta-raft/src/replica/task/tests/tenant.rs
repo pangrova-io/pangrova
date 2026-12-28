@@ -793,3 +793,253 @@ async fn failed_drained_attempt_cannot_close_over_other_work_or_rewrite_success(
     assert!(ready(&db, &f, "query-a", 13));
     sm.qualification_records().await.unwrap();
 }
+
+#[tokio::test]
+async fn close_empty_uses_the_open_receipt_before_at_and_after_expiry_and_survives_restart() {
+    for expires in [9, 10, 11] {
+        let fixture = Fixture::new();
+        let (db, sm, mut f) = fixture.qualified().await;
+        let grant = f
+            .operation(&db, &sm, b"grant", "query-a", request("tenant-a"), 4, 90)
+            .await;
+        let (anchor, old, _) = granted(&grant);
+        let owner = owner_fence(&anchor);
+        let id = task_identity("query-a", "never-issued");
+        let open = open_action(&f, &owner, 2, 3, 8, expires);
+        let opened =
+            receipt(submit(&mut f, &db, &sm, b"open", id.clone(), open.clone(), 5, 90).await);
+        let revision = opened.applied_revision;
+        let before = root_from_db(&db, &id);
+        assert_eq!(before.opened_revision, revision);
+        let held = budget_from_db(&db);
+        let close = |opened_revision| TaskWindowAction::CloseEmpty {
+            owner_fence: owner.clone(),
+            opened_revision,
+        };
+        let expected = close(revision);
+        let wrong = submit(
+            &mut f,
+            &db,
+            &sm,
+            b"stale",
+            id.clone(),
+            close(revision + 1),
+            8,
+            90,
+        )
+        .await;
+        assert_eq!(rejected(wrong), TaskWindowRejection::Conflict);
+        let reserve = reserve_action(
+            &owner,
+            1,
+            TaskWindowSinkContract::ExternalWrites,
+            [47; 16],
+            2,
+        );
+        if expires <= 10 {
+            let expired = submit(
+                &mut f,
+                &db,
+                &sm,
+                b"at-expiry",
+                id.clone(),
+                reserve.clone(),
+                expires,
+                90,
+            )
+            .await;
+            assert_eq!(rejected(expired), TaskWindowRejection::Expired);
+        }
+        assert_eq!(root_from_db(&db, &id), before);
+        assert_eq!(budget_from_db(&db), held);
+        assert!(!ready(&db, &f, "query-a", 10));
+
+        let closed = receipt(
+            submit(
+                &mut f,
+                &db,
+                &sm,
+                b"close",
+                id.clone(),
+                expected.clone(),
+                10,
+                90,
+            )
+            .await,
+        );
+        assert!(closed.released);
+        assert_eq!(closed.state, TaskWindowState::Cancelled);
+        assert_eq!(
+            closed.outcome,
+            meta_protocol::task::window::TaskWindowReceiptOutcome::ClosedEmpty {
+                owner_fence: owner.clone(),
+                opened_revision: revision,
+            }
+        );
+        let mut withdrawn = before;
+        withdrawn.released = true;
+        withdrawn.state = TaskWindowState::Cancelled;
+        assert_eq!(root_from_db(&db, &id), withdrawn);
+        let budget = budget_from_db(&db);
+        assert_eq!(
+            (
+                budget.task_windows,
+                budget.task_window_slots,
+                budget.task_window_credits
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(budget.released_task_records, 1);
+        assert_eq!(budget.bytes, held.bytes);
+        let late = submit(&mut f, &db, &sm, b"late", id.clone(), reserve, 10, 90).await;
+        assert_eq!(
+            rejected(late),
+            if expires > 10 {
+                TaskWindowRejection::WindowClosed
+            } else {
+                TaskWindowRejection::Expired
+            }
+        );
+        assert!(ready(&db, &f, "query-a", 10));
+        sm.qualification_records().await.unwrap();
+
+        drop(sm);
+        drop(db);
+        let (db, sm) = fixture.reopen().await;
+        let sm = sm.unwrap();
+        assert_eq!(
+            receipt(submit(&mut f, &db, &sm, b"open", id.clone(), open, 11, 90).await),
+            opened
+        );
+        assert_eq!(
+            receipt(
+                submit(
+                    &mut f,
+                    &db,
+                    &sm,
+                    b"close",
+                    id.clone(),
+                    expected.clone(),
+                    11,
+                    90
+                )
+                .await
+            ),
+            closed
+        );
+        assert_eq!(
+            rejected(
+                submit(
+                    &mut f,
+                    &db,
+                    &sm,
+                    b"close",
+                    id.clone(),
+                    close(revision + 1),
+                    11,
+                    90
+                )
+                .await
+            ),
+            TaskWindowRejection::Conflict
+        );
+        assert_eq!(
+            rejected(submit(&mut f, &db, &sm, b"other", id.clone(), expected, 11, 90).await),
+            TaskWindowRejection::WindowClosed
+        );
+        assert_eq!(budget_from_db(&db), budget);
+        assert_eq!(root_from_db(&db, &id), withdrawn);
+        let retired = f
+            .operation(
+                &db,
+                &sm,
+                b"retire",
+                "query-a",
+                ExecutionAction::Retire { old },
+                12,
+                90,
+            )
+            .await;
+        assert!(granted(&retired).2);
+        let admitted = f
+            .operation(&db, &sm, b"next", "query-b", request("tenant-a"), 13, 90)
+            .await;
+        assert!(!granted(&admitted).2);
+        sm.qualification_records().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn close_empty_cannot_erase_a_prior_reservation_even_if_no_credit_remains() {
+    let fixture = Fixture::new();
+    let (db, sm, mut f) = fixture.qualified().await;
+    let grant = f
+        .operation(&db, &sm, b"grant", "query-a", request("tenant-a"), 4, 90)
+        .await;
+    let owner = owner_fence(&granted(&grant).0);
+    let id = open_window(
+        &mut f, &db, &sm, &owner, "query-a", "reserved", 2, 2, 4, 10, 5,
+    )
+    .await;
+    let opened_revision = root_from_db(&db, &id).opened_revision;
+    let empty = TaskWindowAction::CloseEmpty {
+        owner_fence: owner.clone(),
+        opened_revision,
+    };
+    let reserve = reserve_action(
+        &owner,
+        1,
+        TaskWindowSinkContract::ExternalWrites,
+        [42; 16],
+        1,
+    );
+    receipt(submit(&mut f, &db, &sm, b"reserve", id.clone(), reserve, 6, 90).await);
+    assert_eq!(
+        rejected(
+            submit(
+                &mut f,
+                &db,
+                &sm,
+                b"late-close",
+                id.clone(),
+                empty.clone(),
+                7,
+                90
+            )
+            .await
+        ),
+        TaskWindowRejection::Conflict
+    );
+    let cancel = TaskWindowAction::Cancel {
+        owner_fence: owner,
+        slot_index: 1,
+        attempt_number: 1,
+        attempt_id: [42; 16],
+        request_checksum: [0; 32],
+        cancel_window: false,
+        proven_drain: false,
+        drain_proof_sha256: None,
+    };
+    let cancelled = receipt(submit(&mut f, &db, &sm, b"cancel", id.clone(), cancel, 8, 90).await);
+    assert_eq!(cancelled.credits_used, 0);
+    let before = root_from_db(&db, &id);
+    assert_eq!(
+        rejected(
+            submit(
+                &mut f,
+                &db,
+                &sm,
+                b"expired-close",
+                id.clone(),
+                empty,
+                11,
+                90
+            )
+            .await
+        ),
+        TaskWindowRejection::Conflict
+    );
+    assert_eq!(root_from_db(&db, &id), before);
+    assert!(!ready(&db, &f, "query-a", 11));
+    sm.qualification_records().await.unwrap();
+}

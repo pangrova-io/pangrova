@@ -133,6 +133,13 @@ impl TaskWindowAction {
                     }
                 }
             }
+            Self::CloseEmpty {
+                owner_fence,
+                opened_revision,
+            } => {
+                owner_fence.append(p)?;
+                p.extend(opened_revision.to_be_bytes());
+            }
             Self::Replace {
                 owner_fence,
                 slot_index,
@@ -260,6 +267,10 @@ impl TaskWindowAction {
                 new_attempt_number: r.u32()?,
                 new_attempt_id: read_attempt_id(r)?,
                 credit_cost: r.u64()?,
+            },
+            7 => Self::CloseEmpty {
+                owner_fence,
+                opened_revision: r.u64()?,
             },
             _ => return Err(CodecError::Kind),
         };

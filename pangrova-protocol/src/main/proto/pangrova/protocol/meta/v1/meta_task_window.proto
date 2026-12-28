@@ -146,6 +146,12 @@ message TaskWindowReplaceAction {
   optional uint64 credit_cost = 7;
 }
 
+// Withdraw the exact opening reservation before any attempt was ever issued.
+message TaskWindowCloseEmptyAction {
+  TaskWindowOwnerFence owner_fence = 1;
+  optional uint64 opened_revision = 2;
+}
+
 message TaskWindowMutationRequest {
   ReadRoute route = 1;
   bytes operation_id = 2;
@@ -163,6 +169,7 @@ message TaskWindowMutationRequest {
     TaskWindowCompleteAction complete = 13;
     TaskWindowCancelAction cancel = 14;
     TaskWindowReplaceAction replace = 15;
+    TaskWindowCloseEmptyAction close_empty = 16;
   }
 }
 
@@ -234,6 +241,11 @@ message TaskWindowReplacedOutcome {
   optional uint64 credit_cost = 7;
 }
 
+message TaskWindowClosedEmptyOutcome {
+  TaskWindowOwnerFence owner_fence = 1;
+  optional uint64 opened_revision = 2;
+}
+
 message TaskWindowMutationReceipt {
   bytes operation_id = 1;
   bytes intent_sha256 = 2;
@@ -257,6 +269,7 @@ message TaskWindowMutationReceipt {
     TaskWindowCompletedOutcome completed = 23;
     TaskWindowCancelledOutcome cancelled = 24;
     TaskWindowReplacedOutcome replaced = 25;
+    TaskWindowClosedEmptyOutcome closed_empty = 26;
   }
 }
 

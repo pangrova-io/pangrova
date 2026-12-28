@@ -97,6 +97,13 @@ public final class TaskWindowRecovery {
         return operation(copy);
     }
 
+    /** Withdraw an unissued window using its original Open receipt's applied revision. */
+    public Operation closeEmpty(TaskWindowMutationRequest draft) {
+        var copy = unsigned(draft);
+        require(copy.hasCloseEmpty(), "Expected a CloseEmpty");
+        return operation(copy);
+    }
+
     private static TaskWindowMutationRequest unsigned(TaskWindowMutationRequest draft) {
         requireSize(draft);
         var copy = MetaWireCodec.snapshot(draft, TaskWindowMutationRequest.parser());
@@ -109,6 +116,31 @@ public final class TaskWindowRecovery {
         var original = copy.toBuilder().setIntentSha256(digest(copy)).build();
         requireSize(original);
         return new Operation(original, workflow, 0);
+    }
+
+    /**
+     * Reject an initial issuance if its original window could already have been opened.
+     * Even a released window consumes its identity. Absence is never a dispatch grant.
+     */
+    public void requireUnopened(String executionId, ByteString windowId, int attempt, Instant deadline) {
+        var workflow = MetaCallDeadline.start(deadline, CAP);
+        AnchorIdentity.requireOrdinaryExecution(executionId);
+        windowId = MetaWireCodec.snapshot(windowId);
+        WorkerRegistryIntentCodec.requireOpaque(windowId);
+        require(attempt > 0, "Missing original window attempt");
+        ExecutionOwnerIntentCodec.requireMicros(deadline);
+        var input = ReadTaskWindowRequest.newBuilder().setRoute(route).setExecutionId(executionId)
+                .setWindowId(windowId).setWindowAttemptNumber(attempt)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build();
+        var response = MetaClient.unary(channel, READ, input, MAX_REQUEST, workflow);
+        workflow.requireLive();
+        switch (response.getResultCase()) {
+            case ABSENT -> { }
+            case OBSERVATION -> throw new IllegalStateException("Task window already issued");
+            case UNAVAILABLE -> throw new IllegalStateException(
+                    "Cannot establish task window absence: " + reason(response.getUnavailable()));
+            default -> throw new IllegalStateException("Missing task window selection");
+        }
     }
 
     /** One fresh read. An absent, unavailable, expired or changed slot produces no submission handle. */

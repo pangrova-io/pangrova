@@ -11,15 +11,19 @@ import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.metastore.client.task.ExternalWriteReservation;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.ExecutionAcquireFresh;
+import org.pangrova.protocol.meta.v1.ExecutionExpectedOwner;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
+import org.pangrova.protocol.meta.v1.ExecutionRetireOwner;
 import org.pangrova.protocol.meta.v1.RootExecutionOwnerScopePolicy;
 import org.pangrova.protocol.meta.v1.RootQueryJournalProviderPolicy;
 import org.pangrova.protocol.meta.v1.RootScopeArchivePolicy;
 import org.pangrova.protocol.meta.v1.TaskWindowDispatchAction;
 import org.pangrova.protocol.meta.v1.TaskWindowCancelAction;
+import org.pangrova.protocol.meta.v1.TaskWindowCloseEmptyAction;
 import org.pangrova.protocol.meta.v1.TaskWindowCompleteAction;
 import org.pangrova.protocol.meta.v1.TaskWindowDrainState;
 import org.pangrova.protocol.meta.v1.TaskWindowInterval;
+import org.pangrova.protocol.meta.v1.TaskWindowMutationReceipt;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
 import org.pangrova.protocol.meta.v1.TaskWindowOpenAction;
 import org.pangrova.protocol.meta.v1.TaskWindowOutcome;
@@ -65,7 +69,7 @@ final class LiveTaskWindowRecovery {
                 .setMaxTaskWindows(4).setMaxTaskWindowSlots(16).setMaxTaskWindowCredits(64).build();
     }
 
-    static void verify(MetaRoute route, MetaClient coordinator, MetaClient worker,
+    static ClosedWindow verify(MetaRoute route, MetaClient coordinator, MetaClient worker,
             CoordinatorProcessFence owner) throws Exception {
         var authority = coordinator.executionOwner(route, owner, 8);
         var acquire = ExecutionOwnerMutationRequest.newBuilder().setOperationId(ByteString.copyFromUtf8("window-owner"))
@@ -81,7 +85,9 @@ final class LiveTaskWindowRecovery {
         var operation = ByteString.copyFromUtf8("new-attempt");
         assertInstanceOf(TaskWindowRecovery.Absent.class,
                 recovery.prepare(expected, operation, bytes(3, 16), 1, deadline()));
-        seed(recovery, route, owner, fence);
+        recovery.requireUnopened(EXECUTION, WINDOW, 1, deadline());
+        var opening = seed(recovery, route, owner, fence);
+        assertThrows(IllegalStateException.class, () -> recovery.requireUnopened(EXECUTION, WINDOW, 1, deadline()));
         // A valid Worker certificate and a copied Coordinator fence cannot select a reservation.
         var denied = assertInstanceOf(TaskWindowRecovery.Unavailable.class,
                 worker.executionOwner(route, owner, 8).taskWindows()
@@ -107,6 +113,64 @@ final class LiveTaskWindowRecovery {
         var tampered = original.toBuilder().setOperationId(ByteString.copyFromUtf8("changed")).build();
         assertThrows(IllegalArgumentException.class, () -> recovery.resolve(tampered, deadline()));
         verifyDispatch(recovery, original, committed.getReceipt().getReplaced().getNewAttemptId(), fence);
+        return verifyCloseEmpty(authority, opening, fence);
+    }
+
+    record ClosedWindow(TaskWindowMutationRequest open, TaskWindowMutationReceipt opened,
+            TaskWindowMutationRequest close, TaskWindowMutationReceipt closed) {
+        void requirePersisted(ExecutionOwnerClient authority) {
+            var recovery = authority.taskWindows();
+            assertEquals(opened, recovery.resolve(open, deadline()).getReceipt());
+            assertEquals(closed, recovery.resolve(close, deadline()).getReceipt());
+            assertTrue(authority.read(EXECUTION, deadline()).getObservation().getOwner().getRetired());
+        }
+    }
+
+    private static ClosedWindow verifyCloseEmpty(ExecutionOwnerClient authority, TaskWindowMutationRequest template,
+            TaskWindowOwnerFence fence) throws IOException {
+        var recovery = authority.taskWindows();
+        var draft = template.toBuilder().setWindowId(ByteString.copyFromUtf8("empty-window"))
+                .setOperationId(ByteString.copyFromUtf8("open-empty"))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline()));
+        var open = recovery.begin(draft.build());
+        var opened = open.submit();
+        assertTrue(opened.getReceipt().hasOpened(), opened::toString);
+        assertFalse(authority.read(EXECUTION, deadline()).getObservation().getRetirementReady());
+        long revision = opened.getReceipt().getAppliedRevision();
+        var late = recovery.begin(draft.setOperationId(ByteString.copyFromUtf8("late-reservation"))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline()))
+                .setReserve(TaskWindowReserveAction.newBuilder().setOwnerFence(fence).setSlotIndex(0)
+                        .setTaskId(TASK).setSink(TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_EXTERNAL_WRITES)
+                        .setRosterEntrySha256(bytes(8, 32)).setCreditCost(1).setAttemptId(bytes(19, 16))).build());
+        var close = TaskWindowCloseEmptyAction.newBuilder().setOwnerFence(fence);
+        var wrong = recovery.closeEmpty(draft.setOperationId(ByteString.copyFromUtf8("stale-opening"))
+                .setCloseEmpty(close.setOpenedRevision(revision + 1)).build());
+        assertEquals(TaskWindowUnavailable.Reason.CONFLICT, wrong.submit().getUnavailable().getReason());
+        var exact = draft.setOperationId(ByteString.copyFromUtf8("close-empty"))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline()))
+                .setCloseEmpty(close.setOpenedRevision(revision)).build();
+        var withdrawal = recovery.closeEmpty(exact);
+        assertEquals(signed(exact, fence), withdrawal.original());
+        assertTrue(recovery.resolve(withdrawal.original(), deadline()).hasMissing());
+        var closed = withdrawal.submit();
+        assertTrue(closed.getReceipt().hasClosedEmpty(), closed::toString);
+        assertTrue(closed.getReceipt().getReleased());
+        assertEquals(revision, closed.getReceipt().getClosedEmpty().getOpenedRevision());
+        assertEquals(0, closed.getReceipt().getSlotsReserved());
+        assertThrows(IllegalStateException.class, withdrawal::submit);
+        assertEquals(TaskWindowUnavailable.Reason.WINDOW_CLOSED, late.submit().getUnavailable().getReason());
+
+        var current = authority.read(EXECUTION, deadline()).getObservation();
+        assertTrue(current.getRetirementReady(), current::toString);
+        var old = ExecutionExpectedOwner.newBuilder().setOwnerId(fence.getOwnerId())
+                .setOwnerIncarnation(fence.getOwnerIncarnation()).setFencingToken(fence.getFencingToken())
+                .setVersion(current.getOwner().getVersion());
+        var retire = ExecutionOwnerMutationRequest.newBuilder().setExecutionId(EXECUTION)
+                .setOperationId(ByteString.copyFromUtf8("retire-window-owner"))
+                .setRetireOwner(ExecutionRetireOwner.newBuilder().setExpected(old)).build();
+        var retired = authority.begin(retire, deadline()).submit();
+        assertTrue(retired.getReceipt().getAnchor().getRetired(), retired::toString);
+        return new ClosedWindow(open.original(), opened.getReceipt(), withdrawal.original(), closed.getReceipt());
     }
 
     private static void verifyDispatch(TaskWindowRecovery recovery, TaskWindowMutationRequest replaced,
@@ -219,8 +283,8 @@ final class LiveTaskWindowRecovery {
 
     private static Instant deadline() { return Instant.now().plusSeconds(4).truncatedTo(ChronoUnit.MICROS); }
 
-    private static void seed(TaskWindowRecovery recovery, MetaRoute route, CoordinatorProcessFence owner,
-            TaskWindowOwnerFence fence) throws Exception {
+    private static TaskWindowMutationRequest seed(TaskWindowRecovery recovery, MetaRoute route,
+            CoordinatorProcessFence owner, TaskWindowOwnerFence fence) throws Exception {
         var selected = MetaWireCodec.encodeRoute(route);
         var scope = TaskWindowScopeFence.newBuilder().setClusterIncarnation(selected.getClusterIncarnation())
                 .setGroupId(selected.getGroupId()).setScopeId(selected.getScopeId())
@@ -252,6 +316,13 @@ final class LiveTaskWindowRecovery {
         assertTrue(reserved.getReceipt().hasReserved(), reserved::toString);
         assertEquals(reserved.getReceipt(), recovery.resolve(reservation.original(), deadline()).getReceipt());
         assertThrows(IllegalStateException.class, reservation::submit);
+        var invalid = open.clone().setOperationId(ByteString.copyFromUtf8("withdraw-issued"))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline()))
+                .setCloseEmpty(TaskWindowCloseEmptyAction.newBuilder().setOwnerFence(fence)
+                        .setOpenedRevision(opened.getReceipt().getAppliedRevision()));
+        assertEquals(TaskWindowUnavailable.Reason.CONFLICT,
+                recovery.closeEmpty(invalid.build()).submit().getUnavailable().getReason());
+        return open.build();
     }
 
     static io.grpc.ManagedChannel setupChannel(MetaClientConfig tls) throws Exception {
@@ -289,6 +360,7 @@ final class LiveTaskWindowRecovery {
                 case OPEN -> 1;
                 case RESERVE -> 2;
                 case DISPATCH -> 3;
+                case CLOSE_EMPTY -> 7;
                 default -> throw new AssertionError("Unexpected fixture action");
             });
             frame(out, fence.getExecutionIdBytes());
@@ -311,6 +383,8 @@ final class LiveTaskWindowRecovery {
                 out.writeInt(action.getExpectedSlots());
                 out.writeLong(action.getExpiresAt().getEpochSecond());
                 out.writeInt(action.getExpiresAt().getNano());
+            } else if (input.hasCloseEmpty()) {
+                out.writeLong(input.getCloseEmpty().getOpenedRevision());
             } else if (input.hasDispatch()) {
                 var action = input.getDispatch();
                 out.writeInt(action.getSlotIndex());

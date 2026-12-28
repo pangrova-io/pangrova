@@ -80,7 +80,6 @@ public final class CoordinatorBootstrap {
 
     private static final Logger LOG = LoggerFactory.getLogger(CoordinatorBootstrap.class);
     private static final java.time.Duration EXECUTION_OWNER_LEASE_TTL = java.time.Duration.ofSeconds(30);
-    private static final int META_EXECUTION_ANCHOR_MAX_ANCHORS = 4096;
 
     private final CoordinatorBootstrapConfig config;
     private final Path admissionStateDirectory;
@@ -1179,8 +1178,8 @@ public final class CoordinatorBootstrap {
                 if (runtime == null) {
                     throw new IllegalStateException("Coordinator Meta runtime is not initialized");
                 }
-                return runtime.executionAnchorAuthority(META_EXECUTION_ANCHOR_MAX_ANCHORS);
-            }, META_EXECUTION_ANCHOR_MAX_ANCHORS, processStore.identity());
+                return runtime.executionAnchorAuthority(CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS);
+            }, CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS, processStore.identity());
             executionAnchors = metaExecutionAnchors;
         } else {
             executionAnchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(

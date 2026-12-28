@@ -10,6 +10,8 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.metastore.client.task.ExternalWriteReservation;
+import org.pangrova.metastore.client.task.TaskWindowChecks;
+import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
 import org.pangrova.protocol.meta.v1.RaftLogId;
@@ -18,6 +20,8 @@ import org.pangrova.protocol.meta.v1.ReadTaskWindowResponse;
 import org.pangrova.protocol.meta.v1.ResolveTaskWindowRequest;
 import org.pangrova.protocol.meta.v1.ResolveTaskWindowResponse;
 import org.pangrova.protocol.meta.v1.TaskWindowAttemptState;
+import org.pangrova.protocol.meta.v1.TaskWindowCloseEmptyAction;
+import org.pangrova.protocol.meta.v1.TaskWindowClosedEmptyOutcome;
 import org.pangrova.protocol.meta.v1.TaskWindowDispatchAction;
 import org.pangrova.protocol.meta.v1.TaskWindowMissing;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationReceipt;
@@ -38,6 +42,7 @@ import org.pangrova.protocol.meta.v1.TaskWindowState;
 import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.HexFormat;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -61,6 +66,117 @@ final class TaskWindowRecoveryTest {
     private static final RaftLogId APPLIED = RaftLogId.newBuilder().setTerm(1).setNodeId(0).setIndex(8).build();
 
     private static Instant now() { return Instant.now().truncatedTo(ChronoUnit.MICROS); }
+
+    @Test
+    void closeEmptyHasTheSameCanonicalCommitmentAsRust() {
+        var owner = CoordinatorProcessFence.newBuilder().setIdentity(CoordinatorProcessIdentity.newBuilder()
+                .setCoordinatorId("coordinator-a").setIncarnation("coord-inc")).setGeneration(1).setToken(3).build();
+        var fence = TaskWindowOwnerFence.newBuilder().setExecutionId("execution-a").setOwnerId("coordinator-a")
+                .setOwnerIncarnation("coord-inc").setFencingToken(9);
+        var draft = TaskWindowMutationRequest.newBuilder().setRoute(MetaWireCodec.encodeRoute(ROUTE)).setOwner(owner)
+                .setOperationId(ByteString.copyFromUtf8("op-empty")).setExecutionId("execution-a")
+                .setWindowId(ByteString.copyFromUtf8("window-a")).setWindowAttemptNumber(2)
+                .setAbsoluteDeadline(AnchorInstant.newBuilder().setEpochSecond(100).setNano(0))
+                .setCloseEmpty(TaskWindowCloseEmptyAction.newBuilder().setOwnerFence(fence).setOpenedRevision(21))
+                .build();
+        assertEquals("73a8c86d78a3d8233cd485d01954684d966ebe132168e53742489989e33517d8",
+                HexFormat.of().formatHex(TaskWindowIntentCodec.digest(draft, draft.getRoute(), owner).toByteArray()));
+    }
+
+    @Test
+    void closeEmptyRejectsUnboundOrChangedOpeningsBeforeAnyCall() throws Exception {
+        try (var f = new Fixture()) {
+            var open = f.open();
+            var fence = open.getOpen().getOwnerFence();
+            var action = TaskWindowCloseEmptyAction.newBuilder().setOwnerFence(fence).setOpenedRevision(7).build();
+            var draft = f.draft("close").setCloseEmpty(action).build();
+            assertThrows(IllegalArgumentException.class, () -> f.recovery.begin(draft));
+            assertThrows(IllegalArgumentException.class, () -> f.recovery.cancel(draft));
+            assertThrows(IllegalArgumentException.class, () -> f.recovery.closeEmpty(open));
+            for (var invalid : new TaskWindowCloseEmptyAction.Builder[] {
+                    action.toBuilder().clearOwnerFence(),
+                    action.toBuilder().setOwnerFence(fence.toBuilder().setOwnerIncarnation("other")),
+                    action.toBuilder().clearOpenedRevision(), action.toBuilder().setOpenedRevision(0)}) {
+                var bad = draft.toBuilder().setCloseEmpty(invalid).build();
+                assertThrows(IllegalArgumentException.class, () -> f.recovery.closeEmpty(bad));
+            }
+            var original = f.recovery.closeEmpty(draft).original();
+            assertThrows(IllegalArgumentException.class, () -> f.recovery.closeEmpty(original));
+            var different = original.toBuilder().setCloseEmpty(action.toBuilder().setOpenedRevision(8)).build();
+            assertThrows(IllegalArgumentException.class, () -> f.recovery.resolve(different, now().plusSeconds(4)));
+            f.requireNoCalls();
+        }
+    }
+
+    @Test
+    void closeEmptyOnlyAcceptsAReleasedZeroSlotReceiptAtANewerRevision() throws Exception {
+        try (var f = new Fixture()) {
+            var fence = f.open().getOpen().getOwnerFence();
+            var draft = f.draft("close").setCloseEmpty(TaskWindowCloseEmptyAction.newBuilder()
+                    .setOwnerFence(fence).setOpenedRevision(7)).build();
+            var pending = f.recovery.closeEmpty(draft);
+            var original = pending.original();
+            var outcome = TaskWindowClosedEmptyOutcome.newBuilder().setOwnerFence(fence).setOpenedRevision(7).build();
+            var result = TaskWindowMutationReceipt.newBuilder().setOperationId(original.getOperationId())
+                    .setIntentSha256(original.getIntentSha256()).setOriginalDeadline(original.getAbsoluteDeadline())
+                    .setOwner(OWNER).setExecutionId(EXPECTED.executionId()).setWindowId(EXPECTED.windowId())
+                    .setWindowAttemptNumber(1).setAppliedRevision(9).setState(TaskWindowState.TASK_WINDOW_STATE_CANCELLED)
+                    .setCoverageBitmap(ByteString.copyFrom(new byte[8])).setConfirmedFrontier(0)
+                    .setSlotsReserved(0).setCreditsUsed(0).setReleased(true).setClosedEmpty(outcome).build();
+            for (var bad : new TaskWindowMutationReceipt.Builder[] {
+                    result.toBuilder().clearClosedEmpty(),
+                    result.toBuilder().setClosedEmpty(outcome.toBuilder().clearOpenedRevision()),
+                    result.toBuilder().setClosedEmpty(outcome.toBuilder().setOpenedRevision(8)),
+                    result.toBuilder().setClosedEmpty(outcome.toBuilder().setOwnerFence(fence.toBuilder()
+                            .setFencingToken(9))),
+                    result.toBuilder().setAppliedRevision(7), result.toBuilder().setAppliedRevision(6),
+                    result.toBuilder().setState(TaskWindowState.TASK_WINDOW_STATE_COMPLETE),
+                    result.toBuilder().setReleased(false), result.toBuilder().setCreditsUsed(1),
+                    result.toBuilder().setSlotsReserved(1), result.toBuilder().clearSlotsReserved(),
+                    result.toBuilder().setCoverageBitmap(ByteString.copyFrom(ByteBuffer.allocate(8).putLong(0, 2)))}) {
+                var malformed = bad.build();
+                assertThrows(IllegalArgumentException.class, () -> TaskWindowChecks.requireReceipt(original, malformed));
+            }
+            f.service.reply.set(result);
+            assertEquals(result, pending.submit().getReceipt());
+            assertThrows(IllegalStateException.class, pending::submit);
+            assertEquals(result, f.recovery.resolve(original, now().plusSeconds(4)).getReceipt());
+            assertEquals(1, f.service.mutations.get());
+            assertEquals(1, f.service.resolutions.get());
+        }
+    }
+
+    @Test
+    void onlyExplicitAbsenceAllowsInitialSelection() throws Exception {
+        try (var f = new Fixture()) {
+            var id = EXPECTED.windowId();
+            var deadline = now().plusSeconds(4);
+            assertThrows(IllegalArgumentException.class,
+                    () -> f.recovery.requireUnopened("query", id, 0, deadline));
+            assertThrows(IllegalArgumentException.class,
+                    () -> f.recovery.requireUnopened("query", ByteString.EMPTY, 1, deadline));
+            assertEquals(0, f.service.reads.get());
+            assertThrows(IllegalStateException.class,
+                    () -> f.recovery.requireUnopened("query", id, 1, deadline));
+            f.service.view.updateAndGet(view -> view.toBuilder().setReleased(true).build());
+            assertThrows(IllegalStateException.class,
+                    () -> f.recovery.requireUnopened("query", id, 1, deadline));
+            f.service.selection.set(ReadTaskWindowResponse.getDefaultInstance());
+            assertThrows(IllegalStateException.class,
+                    () -> f.recovery.requireUnopened("query", id, 1, deadline));
+            f.service.selection.set(ReadTaskWindowResponse.newBuilder().setAbsent(
+                    org.pangrova.protocol.meta.v1.TaskWindowKnownAbsent.getDefaultInstance()).build());
+            f.recovery.requireUnopened("query", id, 1, deadline);
+            var selected = f.service.selected.get();
+            assertEquals("query", selected.getExecutionId());
+            assertEquals(id, selected.getWindowId());
+            assertEquals(1, selected.getWindowAttemptNumber());
+            assertEquals(MetaWireCodec.encodeRoute(ROUTE), selected.getRoute());
+            assertEquals(MetaWireCodec.encodeInstant(deadline), selected.getAbsoluteDeadline());
+            assertEquals(4, f.service.reads.get());
+            assertEquals(0, f.service.mutations.get());
+        }
+    }
 
     @Test
     void dispatchRejectsForeignOrIncompleteAttemptsBeforeAnyCall() throws Exception {
@@ -363,6 +479,8 @@ final class TaskWindowRecoveryTest {
     }
 
     private static final class Service extends TaskWindowServiceGrpc.TaskWindowServiceImplBase {
+        private final AtomicReference<ReadTaskWindowRequest> selected = new AtomicReference<>();
+        private final AtomicReference<ReadTaskWindowResponse> selection = new AtomicReference<>();
         private final AtomicInteger reads = new AtomicInteger();
         private final AtomicInteger mutations = new AtomicInteger();
         private final AtomicInteger resolutions = new AtomicInteger();
@@ -372,7 +490,9 @@ final class TaskWindowRecoveryTest {
 
         @Override public void readTaskWindow(ReadTaskWindowRequest read, StreamObserver<ReadTaskWindowResponse> out) {
             reads.incrementAndGet();
-            out.onNext(ReadTaskWindowResponse.newBuilder().setObservation(view.get()).build());
+            selected.set(read);
+            var result = selection.get();
+            out.onNext(result == null ? ReadTaskWindowResponse.newBuilder().setObservation(view.get()).build() : result);
             out.onCompleted();
         }
 

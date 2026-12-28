@@ -165,3 +165,83 @@ fn attempt_history_rejects_nonadjacent_duplicate_ids_at_the_limit() {
     history.attempts.push(attempt(5, 5, 1));
     assert_eq!(history.validate(), Err(CodecError::Bounds));
 }
+
+#[test]
+fn close_empty_commitment_and_receipt_bind_only_the_exact_opening() {
+    use super::{TaskWindowIntent, TaskWindowReceipt, TaskWindowReceiptOutcome, TaskWindowState};
+    let mut intent = open_intent(b"op-empty");
+    let close = |opened_revision| TaskWindowAction::CloseEmpty {
+        owner_fence: owner_fence(),
+        opened_revision,
+    };
+    intent.action = close(0);
+    assert_eq!(intent.encode_body(), Err(CodecError::Bounds));
+    intent.action = close(21);
+    let body = intent.encode_body().unwrap();
+    assert_eq!(body.len(), 147);
+    assert_eq!(
+        encode_lower(&intent.digest().unwrap()),
+        "73a8c86d78a3d8233cd485d01954684d966ebe132168e53742489989e33517d8"
+    );
+    assert_eq!(TaskWindowIntent::decode_body(&body).unwrap(), intent);
+    assert!(TaskWindowIntent::decode_body(&body[..body.len() - 1]).is_err());
+    let receipt = TaskWindowReceipt {
+        operation_id: intent.operation_id.clone(),
+        intent_sha256: intent.digest().unwrap(),
+        absolute_deadline: intent.absolute_deadline,
+        applied_revision: 23,
+        owner: intent.owner.clone(),
+        identity: intent.identity.clone(),
+        state: TaskWindowState::Cancelled,
+        coverage: TaskWindowCoverage::EMPTY,
+        confirmed_frontier: 0,
+        released: true,
+        credits_used: 0,
+        slots_reserved: 0,
+        outcome: TaskWindowReceiptOutcome::ClosedEmpty {
+            owner_fence: owner_fence(),
+            opened_revision: 21,
+        },
+    };
+    let bytes = receipt.encode(4096).unwrap();
+    assert_eq!(TaskWindowReceipt::decode(&bytes, 4096).unwrap(), receipt);
+    receipt.require_replay(&intent).unwrap();
+    for malformed in [
+        TaskWindowReceipt {
+            released: false,
+            ..receipt.clone()
+        },
+        TaskWindowReceipt {
+            applied_revision: 21,
+            ..receipt.clone()
+        },
+        TaskWindowReceipt {
+            credits_used: 1,
+            ..receipt.clone()
+        },
+        TaskWindowReceipt {
+            slots_reserved: 1,
+            ..receipt.clone()
+        },
+        TaskWindowReceipt {
+            confirmed_frontier: 1,
+            ..receipt.clone()
+        },
+        TaskWindowReceipt {
+            coverage: TaskWindowCoverage { bits: 1 },
+            ..receipt.clone()
+        },
+        TaskWindowReceipt {
+            state: TaskWindowState::Complete,
+            ..receipt.clone()
+        },
+    ] {
+        assert!(malformed.encode(4096).is_err());
+    }
+    intent.action = close(22);
+    let mismatched = TaskWindowReceipt {
+        intent_sha256: intent.digest().unwrap(),
+        ..receipt
+    };
+    assert!(mismatched.require_replay(&intent).is_err());
+}

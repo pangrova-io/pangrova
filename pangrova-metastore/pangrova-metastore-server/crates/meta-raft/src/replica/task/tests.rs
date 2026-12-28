@@ -1409,6 +1409,22 @@ async fn ready_coordinator_cannot_issue_against_another_process_anchor() {
         )
         .await;
         assert_eq!(rejected(response), TaskWindowRejection::StaleOwnerFence);
+        let close = TaskWindowAction::CloseEmpty {
+            owner_fence: owner.clone(),
+            opened_revision: original.opened_revision,
+        };
+        let response = submit(
+            &mut caller,
+            &db,
+            &sm,
+            b"foreign-close",
+            id.clone(),
+            close,
+            6,
+            100,
+        )
+        .await;
+        assert_eq!(rejected(response), TaskWindowRejection::StaleOwnerFence);
         assert_eq!(root_from_db(&db, &id), original);
         let key = task_window_root_key(generation(&db), &proposed).unwrap();
         assert!(db.read(Family::State, &key).unwrap().is_none());

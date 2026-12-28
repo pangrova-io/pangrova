@@ -1,4 +1,4 @@
-//! The six requested operations and their pre-apply validation rules.
+//! Window operations and their pre-apply validation rules.
 use super::attempt::TaskWindowSinkContract;
 use super::codec::{bound_text, manifest_ref_canonical_bytes, require_attempt_id, require_digest};
 use super::coverage::{TaskWindowCoverage, TaskWindowInterval};
@@ -74,6 +74,10 @@ pub enum TaskWindowAction {
         new_attempt_id: [u8; 16],
         credit_cost: u64,
     },
+    CloseEmpty {
+        owner_fence: TaskWindowOwnerFence,
+        opened_revision: u64,
+    },
 }
 impl TaskWindowAction {
     pub fn tag(&self) -> u8 {
@@ -84,6 +88,7 @@ impl TaskWindowAction {
             Self::Complete { .. } => 4,
             Self::Cancel { .. } => 5,
             Self::Replace { .. } => 6,
+            Self::CloseEmpty { .. } => 7,
         }
     }
     pub fn owner_fence(&self) -> &TaskWindowOwnerFence {
@@ -93,6 +98,7 @@ impl TaskWindowAction {
             | Self::Dispatch { owner_fence, .. }
             | Self::Complete { owner_fence, .. }
             | Self::Cancel { owner_fence, .. }
+            | Self::CloseEmpty { owner_fence, .. }
             | Self::Replace { owner_fence, .. } => owner_fence,
         }
     }
@@ -234,6 +240,13 @@ impl TaskWindowAction {
                 }
                 if let Some(proof) = drain_proof_sha256 {
                     require_digest(proof)?;
+                }
+            }
+            Self::CloseEmpty {
+                opened_revision, ..
+            } => {
+                if *opened_revision == 0 {
+                    return Err(CodecError::Bounds);
                 }
             }
             Self::Replace {

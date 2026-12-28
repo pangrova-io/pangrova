@@ -95,6 +95,10 @@ pub enum TaskWindowReceiptOutcome {
         new_attempt_id: [u8; 16],
         credit_cost: u64,
     },
+    ClosedEmpty {
+        owner_fence: TaskWindowOwnerFence,
+        opened_revision: u64,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -266,6 +270,26 @@ impl TaskWindowReceipt {
                 }
                 owner_fence.validate()?;
                 require_attempt_id(*attempt_id)?;
+            }
+            TaskWindowReceiptOutcome::ClosedEmpty {
+                owner_fence,
+                opened_revision,
+            } => {
+                owner_fence.validate()?;
+                if owner_fence.execution_id != self.identity.execution_id
+                    || owner_fence.owner_id != self.owner.identity.coordinator_id
+                    || owner_fence.owner_incarnation != self.owner.identity.incarnation
+                    || *opened_revision == 0
+                    || *opened_revision >= self.applied_revision
+                    || self.state != TaskWindowState::Cancelled
+                    || !self.released
+                    || self.coverage != TaskWindowCoverage::EMPTY
+                    || self.confirmed_frontier != 0
+                    || self.credits_used != 0
+                    || self.slots_reserved != 0
+                {
+                    return Err(CodecError::Inconsistent);
+                }
             }
             TaskWindowReceiptOutcome::Replaced {
                 owner_fence,

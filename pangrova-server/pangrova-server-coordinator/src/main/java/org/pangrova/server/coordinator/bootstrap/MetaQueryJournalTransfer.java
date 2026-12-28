@@ -46,14 +46,15 @@ final class MetaQueryJournalTransfer {
 
     private final QueryJournalAuthorityClient coordinator;
     private final QueryJournalAuthorityClient provider;
-    private final Runnable requireReady;
+    private final Consumer<MetaCallDeadline> requireReady;
     private final Consumer<MetaCallDeadline> requireExistingExecution;
     private final ObjectLocation location;
     private final ObjectStoreAccessorProvider accessorProvider;
     private final Duration custodyTimeout;
 
     MetaQueryJournalTransfer(QueryJournalAuthorityClient coordinator, QueryJournalAuthorityClient provider,
-            Runnable requireReady, Consumer<MetaCallDeadline> requireExistingExecution,
+            Consumer<MetaCallDeadline> requireReady,
+            Consumer<MetaCallDeadline> requireExistingExecution,
             ObjectLocation location,
             ObjectStoreAccessorProvider accessorProvider, Duration custodyTimeout) {
         this.coordinator = Objects.requireNonNull(coordinator);
@@ -87,7 +88,7 @@ final class MetaQueryJournalTransfer {
             Runnable requireCurrent)
             throws IOException {
         return publish(event, content, deadline, workflow, new ReservationAttempt(), () -> {
-            requireReady.run();
+            requireReady.accept(workflow);
             requireCurrent.run();
         });
     }
@@ -102,7 +103,7 @@ final class MetaQueryJournalTransfer {
             ReservationAttempt attempt, Runnable requireReservation) throws IOException {
         workflow.limit(deadline);
         boolean terminal = event.terminal();
-        Runnable requireLive = terminal ? requireReservation : requireReady;
+        Runnable requireLive = terminal ? requireReservation : () -> requireReady.accept(workflow);
         var target = target(event, content);
         String prefix = location.baseKey() + "/";
         String key = target.target().objectKey();

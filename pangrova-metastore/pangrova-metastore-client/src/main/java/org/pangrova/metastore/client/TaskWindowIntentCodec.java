@@ -68,6 +68,13 @@ final class TaskWindowIntentCodec {
                     owner(out, input, 6, input.getReplace().getOwnerFence());
                     replace(out, input.getReplace());
                 }
+                case CLOSE_EMPTY -> {
+                    var close = input.getCloseEmpty();
+                    owner(out, input, 7, close.getOwnerFence());
+                    require(close.hasOpenedRevision() && close.getOpenedRevision() != 0,
+                            "Missing task window opening revision");
+                    out.writeLong(close.getOpenedRevision());
+                }
                 default -> throw new IllegalArgumentException("Unsupported task window action");
             }
             return WorkerRegistryIntentCodec.sha256(ByteString.copyFrom(body.toByteArray()));

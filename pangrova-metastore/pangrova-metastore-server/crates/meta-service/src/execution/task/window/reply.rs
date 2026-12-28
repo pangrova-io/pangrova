@@ -164,6 +164,15 @@ pub(super) fn receipt(
                 proven_drain: Some(proven_drain),
             },
         ),
+        TaskWindowReceiptOutcome::ClosedEmpty {
+            owner_fence,
+            opened_revision,
+        } => wire::task_window_mutation_receipt::Outcome::ClosedEmpty(
+            wire::TaskWindowClosedEmptyOutcome {
+                owner_fence: Some(wire_owner_fence(owner_fence)),
+                opened_revision: Some(opened_revision),
+            },
+        ),
         TaskWindowReceiptOutcome::Replaced {
             owner_fence,
             slot_index,

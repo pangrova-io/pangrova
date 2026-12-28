@@ -56,7 +56,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Consumer;
-import java.util.function.Supplier;
+import java.util.function.Function;
 
 /**
  * Publishes ordinary foreground queries and selected SQL session queries.
@@ -74,9 +74,10 @@ final class MetaQueryJournalPublisher {
     private static final Duration MAX_CALL_TIMEOUT = Duration.ofSeconds(10);
 
     /** Exact selected channels/roles; never an inferred or fallback authority. */
-    record Authorities(MetaQueryOwner process, Runnable requireReady,
+    record Authorities(MetaQueryOwner process, Consumer<MetaCallDeadline> requireReady,
             Consumer<MetaCallDeadline> requireExistingExecution,
-            Supplier<QueryOwnerEndpoint> readyOwner, MetaRoute sourceRoute, SourceIssuerAuthorityClient issuer,
+            Function<MetaCallDeadline, QueryOwnerEndpoint> readyOwner, MetaRoute sourceRoute,
+            SourceIssuerAuthorityClient issuer,
             MetaTenantMembership tenants,
             QueryJournalAuthorityClient coordinatorJournal, QueryJournalAuthorityClient issuerJournal,
             QueryJournalAuthorityClient providerJournal) {
@@ -122,7 +123,7 @@ final class MetaQueryJournalPublisher {
         Objects.requireNonNull(location, "location");
         Objects.requireNonNull(accessorProvider, "accessorProvider");
         return new Authorities(MetaQueryOwner.from(runtime),
-                runtime::requireLive, runtime::requireExistingExecutionLease, runtime::readyQueryOwner,
+                runtime::requireConfirmedReady, runtime::requireExistingExecutionLease, runtime::readyQueryOwner,
                 runtime.sourceRoute(), runtime.sourceIssuerAuthority(),
                 new MetaTenantMembership(runtime.sourceCatalogAuthority(), runtime::requireTenantReady),
                 runtime.coordinatorQueryJournalAuthority(), runtime.issuerQueryJournalAuthority(),
@@ -152,9 +153,9 @@ final class MetaQueryJournalPublisher {
                 || !admitted.scopedRequestFingerprint().equals(request.requestFingerprint())) {
             throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         }
-        requireProcess(authorities.requireReady());
         Instant deadline = MetaCallDeadline.absoluteAfter(callTimeout);
         var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
+        requireProcess(() -> authorities.requireReady().accept(workflow));
         if (request.explicitKey()) {
             Optional<QueryAcceptanceAdmission> replay = replayAccepted(Optional.of(sql),
                     new SourceIssuerIntentCodec.Owner(owner.tenantId(), owner.principal()),
@@ -184,11 +185,12 @@ final class MetaQueryJournalPublisher {
                 || !request.principal().equals(session.userIdentity().principal())) {
             throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         }
-        requireProcess(authorities.requireReady());
         Instant deadline = MetaCallDeadline.absoluteAfter(callTimeout);
+        var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
+        requireProcess(() -> authorities.requireReady().accept(workflow));
         return replayAccepted(Optional.of(sql),
                 new SourceIssuerIntentCodec.Owner(session.tenantId(), request.principal()),
-                request, deadline, MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT))
+                request, deadline, workflow)
                 .map(QueryAcceptanceAdmission::acceptance);
     }
 
@@ -255,18 +257,18 @@ final class MetaQueryJournalPublisher {
 
     Optional<QueryAcceptance> retainedOrdinary(SourceIssuerIntentCodec.Owner subject, QueryAcceptanceRequest request) {
         if (!request.explicitKey()) return Optional.empty();
-        requireProcess(authorities.requireReady());
         var deadline = MetaCallDeadline.absoluteAfter(callTimeout);
         var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
+        requireProcess(() -> authorities.requireReady().accept(workflow));
         return replayAccepted(Optional.empty(), subject, request, deadline, workflow)
                 .map(QueryAcceptanceAdmission::acceptance);
     }
 
     InitialQueryEvent publishOrdinary(SourceIssuerIntentCodec.Owner subject, String rawFingerprint,
             QueryAcceptanceRequest request, ExecutionAnchor anchor, long retentionMs, Runnable requireCurrent) {
-        requireProcess(authorities.requireReady());
         var deadline = boundedDeadline(MetaCallDeadline.absoluteAfter(callTimeout), anchor.expiresAt());
         var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
+        requireProcess(() -> authorities.requireReady().accept(workflow));
         var owner = authorities.process().requireOwner(
                 anchor, anchor.executionId(), deadline);
         var client = authorities.issuer();
@@ -496,14 +498,14 @@ final class MetaQueryJournalPublisher {
                             HexFormat.of().formatHex(selected.getCertificateSha256().toByteArray()))) {
                 return Optional.empty();
             }
-            var endpoint = authorities.readyOwner().get();
+            var endpoint = authorities.readyOwner().apply(workflow);
             if (endpoint == null || endpoint.routeTicket() != null
                     || !endpoint.coordinatorId().equals(identity.getCoordinatorId())
                     || !endpoint.incarnation().equals(identity.getIncarnation())
                     || !fence.equals(process.currentProcessFence())) {
                 return Optional.empty();
             }
-            authorities.requireReady().run();
+            authorities.requireReady().accept(workflow);
             return Optional.of(endpoint);
         } catch (IllegalStateException unavailable) {
             return Optional.empty();

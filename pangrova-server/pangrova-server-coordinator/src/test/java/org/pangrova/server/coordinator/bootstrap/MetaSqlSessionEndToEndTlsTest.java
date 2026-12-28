@@ -1111,6 +1111,9 @@ final class MetaSqlSessionEndToEndTlsTest {
             lifecycle.setOwner(COORDINATOR_ID);
             QueryAcceptanceAdmission accepted = lifecycle.acceptSession(queryId, sql, session, state,
                     request, 600_000L, anchor, fixture.tenant(session.userIdentity()));
+            // Reservation, START, original PUT, readback and commit share the original request budget.
+            assertThat(fixture.admissionChecks).hasSizeGreaterThanOrEqualTo(5)
+                    .allSatisfy(check -> assertThat(check).isSameAs(fixture.admissionChecks.get(0)));
             assertThat(lifecycle.reserveCoordinatorStatement(state)).isTrue();
             assertThat(reservation.get()).isSameAs(anchor);
             assertThat(lifecycle.reserveCoordinatorStatement(state)).isFalse();
@@ -1838,6 +1841,7 @@ final class MetaSqlSessionEndToEndTlsTest {
     }
 
     private final class Fixture implements AutoCloseable {
+        private final List<MetaCallDeadline> admissionChecks = new java.util.concurrent.CopyOnWriteArrayList<>();
         final TestTlsAuthority authority;
         final TestTlsAuthority.Identity serverId;
         final TestTlsAuthority.Identity coordinatorId;
@@ -1926,8 +1930,12 @@ final class MetaSqlSessionEndToEndTlsTest {
                     CoordinatorMetaSqlSessionAdmission.issuerClient(issuer));
             store = new MetaSqlSessionStore(issuer, ignored -> Optional.empty(), admission);
             provider = new MetaQueryJournalPublisher(
-                    new MetaQueryJournalPublisher.Authorities(process, this::requireReady,
-                            this::requireExistingExecution, state::readyQueryOwner, sourceRoute, issuer,
+                    new MetaQueryJournalPublisher.Authorities(process, workflow -> {
+                        workflow.requireLive();
+                        admissionChecks.add(workflow);
+                        requireReady();
+                    },
+                            this::requireExistingExecution, ignored -> state.readyQueryOwner(), sourceRoute, issuer,
                             new MetaTenantMembership(coordinatorClient.sourceCatalogAuthority(sourceRoute),
                                     ignored -> requireReady()),
                             coordinatorClient.queryJournalAuthority(executionRoute),

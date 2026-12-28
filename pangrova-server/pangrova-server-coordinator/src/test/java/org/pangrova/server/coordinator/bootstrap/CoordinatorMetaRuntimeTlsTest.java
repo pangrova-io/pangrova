@@ -302,7 +302,8 @@ final class CoordinatorMetaRuntimeTlsTest {
             var active = new AtomicInteger();
             manager.addTopologyListener(workers -> active.set(workers.size()));
             fixture.runtime.attachWorkerManager(manager);
-            assertThatThrownBy(fixture.runtime::readyQueryOwner).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> fixture.runtime.readyQueryOwner(executionBudget()))
+                    .isInstanceOf(IllegalStateException.class);
             fixture.runtime.start(18080);
 
             // The hard transition must already be committed when start returns.
@@ -311,7 +312,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                     .isEqualTo(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_READY);
             await().atMost(Duration.ofSeconds(2)).until(fixture.runtime::readyLeaseLive);
             await().atMost(Duration.ofSeconds(2)).ignoreException(IllegalStateException.class)
-                    .untilAsserted(() -> assertThat(fixture.runtime.readyQueryOwner()).isEqualTo(
+                    .untilAsserted(() -> assertThat(fixture.runtime.readyQueryOwner(executionBudget())).isEqualTo(
                             new QueryOwnerEndpoint(COORDINATOR_ID, INCARNATION, "coordinator.example", 18080)));
             assertThat(fixture.runtime.workerRegistry().activeWorkerInfos()).hasSize(1);
             assertThat(manager.getActiveWorkers()).hasSize(1);
@@ -360,7 +361,8 @@ final class CoordinatorMetaRuntimeTlsTest {
 
             fixture.runtime.beginDrain();
             assertThat(fixture.runtime.readyLeaseLive()).isFalse();
-            assertThatThrownBy(fixture.runtime::readyQueryOwner).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> fixture.runtime.readyQueryOwner(executionBudget()))
+                    .isInstanceOf(IllegalStateException.class);
             await().atMost(Duration.ofSeconds(2)).until(fixture.runtime::registeredLeaseLive);
             assertThat(fixture.coordinator.current.getLifecycle())
                     .isEqualTo(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING);

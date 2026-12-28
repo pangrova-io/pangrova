@@ -4041,6 +4041,12 @@ file {
     oneof_decl { name: "_credit_cost" }
   }
   message_type {
+    name: "TaskWindowCloseEmptyAction"
+    field { name: "owner_fence" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowOwnerFence" json_name: "ownerFence" }
+    field { name: "opened_revision" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "openedRevision" proto3_optional: true }
+    oneof_decl { name: "_opened_revision" }
+  }
+  message_type {
     name: "TaskWindowMutationRequest"
     field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
     field { name: "operation_id" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
@@ -4056,6 +4062,7 @@ file {
     field { name: "complete" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowCompleteAction" oneof_index: 0 json_name: "complete" }
     field { name: "cancel" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowCancelAction" oneof_index: 0 json_name: "cancel" }
     field { name: "replace" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowReplaceAction" oneof_index: 0 json_name: "replace" }
+    field { name: "close_empty" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowCloseEmptyAction" oneof_index: 0 json_name: "closeEmpty" }
     oneof_decl { name: "action" }
     oneof_decl { name: "_window_attempt_number" }
     reserved_range { start: 9 end: 10 }
@@ -4148,6 +4155,12 @@ file {
     oneof_decl { name: "_credit_cost" }
   }
   message_type {
+    name: "TaskWindowClosedEmptyOutcome"
+    field { name: "owner_fence" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowOwnerFence" json_name: "ownerFence" }
+    field { name: "opened_revision" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "openedRevision" proto3_optional: true }
+    oneof_decl { name: "_opened_revision" }
+  }
+  message_type {
     name: "TaskWindowMutationReceipt"
     field { name: "operation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
     field { name: "intent_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
@@ -4169,6 +4182,7 @@ file {
     field { name: "completed" number: 23 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowCompletedOutcome" oneof_index: 0 json_name: "completed" }
     field { name: "cancelled" number: 24 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowCancelledOutcome" oneof_index: 0 json_name: "cancelled" }
     field { name: "replaced" number: 25 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowReplacedOutcome" oneof_index: 0 json_name: "replaced" }
+    field { name: "closed_empty" number: 26 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowClosedEmptyOutcome" oneof_index: 0 json_name: "closedEmpty" }
     oneof_decl { name: "outcome" }
     oneof_decl { name: "_applied_revision" }
     oneof_decl { name: "_window_attempt_number" }

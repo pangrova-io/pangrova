@@ -842,8 +842,8 @@ the existing execution budget, and an expiry. Only the bounded window root,
 slot outcomes, coverage bitmap/frontier and immutable manifest references are
 stored in Raft; complete plans, canonical task reports, output fragments and
 evidence remain in immutable data frames or manifests. The registered
-typed TaskWindow RPC service exposes Open, Reserve, Dispatch, Complete, Cancel and
-Replace transitions over mTLS with per-method pre-decode bounds, ReadDeadline,
+typed TaskWindow RPC service exposes Open, Reserve, Dispatch, Complete, Cancel,
+Replace and CloseEmpty over mTLS with per-method pre-decode bounds, ReadDeadline,
 try-acquire admission, idempotent receipt replay/resolve and no generic KV
 surface.
 
@@ -853,6 +853,31 @@ operation's `original()` before its single `submit()`. After a lost reply,
 use `resolve(original, statusDeadline)` with the saved request. A missing
 result grants no permission to resend or release credits. Replace requires
 a fresh read of the undispatched reservation through `prepare`.
+
+If a window opened but never issued a reservation, use `closeEmpty(draft)`
+with its original execution owner fence and the Open receipt's
+`applied_revision` as `opened_revision`. Use a distinct operation ID and
+retain the original request for resolution. Only the same authorized
+process can withdraw this unchanged window. Expiry alone does not return
+quota. CloseEmpty can succeed after expiry if the opening is still intact.
+A prior reservation prevents withdrawal even after its credits are
+returned. A successful withdrawal releases the window quota once, retains
+the cancelled root and rejects late reservations.
+
+The Coordinator checks the current Ready lease during initial query journal
+publication and before issuing a read approval. If a renewal is already
+underway, these checks can wait for that exact transition within both the
+prior lease and the request deadline. An unresolved renewal, a different
+process or an expired deadline stops the operation. Waiting does not
+repeat a provider write or extend the grant.
+
+Before signing a table-free output task the Coordinator reads window
+`table-free-output/v1`, attempt 1, under the original execution ID. A
+different Worker or task ID cannot reset this identity. An existing
+window (including a released one), an unavailable authority or a missing
+answer stops issuance. Only explicit absence allows the remaining checks
+to proceed. This read does not reserve a slot. The Worker independently
+checks for competing work at its own selected revision.
 
 Before sending task bytes, `taskWindows().dispatch(draft)` prepares the
 transition for the exact slot, attempt, Worker incarnation, task, plan

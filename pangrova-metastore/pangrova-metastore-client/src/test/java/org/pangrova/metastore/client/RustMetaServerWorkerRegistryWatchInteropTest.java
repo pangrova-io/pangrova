@@ -731,7 +731,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                         coordinatorTls, execution);
                 // Keep the original window probe before Worker registration. Its execution is independent
                 // of the journal and catalog scenarios and uses the same Ready Coordinator and raw Worker TLS.
-                LiveTaskWindowRecovery.verify(execution, coordAClient, alphaClient,
+                var window = LiveTaskWindowRecovery.verify(execution, coordAClient, alphaClient,
                         coordSessionA.expectedPrivatePeerFence());
                 var lease = Duration.ofSeconds(180);
                 var alpha = workerSession(alphaClient, workerRoute, "worker-alpha", DOMAIN, alphaInc, lease,
@@ -782,6 +782,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                         issuerAfter, journalAfter);
                 LiveTenantCapacity.requirePersisted(
                         coordAfter.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8));
+                window.requirePersisted(coordAfter.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8));
                 restarted.stopGracefully();
                 return;
             }
@@ -1357,7 +1358,21 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             MetaRoute route, RootSnapshotTarget target, RootSnapshotSlotObservation initial) {
         Instant end = deadline(10);
         var workflow = call(end);
-        var observed = readWorkerRoles(admin, route, end, workflow);
+        var result = admin.readRoleSlot(route, NoPending.EXPECTED, end, workflow);
+        // A pending floor advance fences NoPending reads. Observe its activation under the
+        // original deadline and require a new qualified role plus the matching voter grant.
+        boolean advancing = result instanceof RootRecoveryAuthorityClient.Unavailable;
+        while (result instanceof RootRecoveryAuthorityClient.Unavailable unavailable) {
+            assertEquals(RootRecoveryUnavailableReason.ROOT_RECOVERY_UNAVAILABLE_REASON_STALE_ROUTE,
+                    unavailable.reason());
+            java.util.concurrent.locks.LockSupport.parkNanos(Math.min(workflow.remainingNanos(),
+                    TimeUnit.MILLISECONDS.toNanos(100)));
+            assertFalse(Thread.currentThread().isInterrupted());
+            workflow.requireLive();
+            result = admin.readRoleSlot(route, NoPending.EXPECTED, end, workflow);
+        }
+        var observed = requireWorkerRoles(assertInstanceOf(SnapshotSlot.class, result).observation());
+        if (advancing) assertTrue(observed.getCurrent().hasQualifiedAdvance(), observed::toString);
         var previous = initial.getCurrent();
         var current = observed.getCurrent();
         assertEquals(initial.getOrdinaryScoped(), observed.getOrdinaryScoped());
@@ -1601,7 +1616,10 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
     private static RootSnapshotSlotObservation readWorkerRoles(RootRecoveryAuthorityClient admin, MetaRoute target,
             Instant deadline, MetaCallDeadline workflow) {
         var result = admin.readRoleSlot(target, NoPending.EXPECTED, deadline, workflow);
-        var observed = assertInstanceOf(SnapshotSlot.class, result, result::toString).observation();
+        return requireWorkerRoles(assertInstanceOf(SnapshotSlot.class, result, result::toString).observation());
+    }
+
+    private static RootSnapshotSlotObservation requireWorkerRoles(RootSnapshotSlotObservation observed) {
         assertFalse(observed.hasScopedArchive() || observed.hasPolicyRecordSha256() || observed.hasPending());
         var install = observed.getCurrent();
         assertTrue(install.getActive() && (install.hasQualified() || install.hasQualifiedAdvance()),

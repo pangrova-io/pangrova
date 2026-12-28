@@ -119,7 +119,7 @@ public final class TaskWindowChecks {
                 "Foreign task window receipt");
         long bits = coverage(receipt.getCoverageBitmap(), receipt.hasConfirmedFrontier(),
                 receipt.getConfirmedFrontier());
-        if (!original.hasComplete() && !original.hasCancel()) {
+        if (!original.hasComplete() && !original.hasCancel() && !original.hasCloseEmpty()) {
             require(receipt.getState() == TaskWindowState.TASK_WINDOW_STATE_OPEN
                     && !receipt.getReleased() && bits != -1L, "Expected an unreleased open window");
         }
@@ -130,6 +130,7 @@ public final class TaskWindowChecks {
             case COMPLETE -> TaskWindowCompletion.requireReceipt(original, receipt, bits);
             case CANCEL -> TaskWindowCancellation.requireReceipt(original, receipt, bits);
             case REPLACE -> requireReplaced(original, receipt);
+            case CLOSE_EMPTY -> requireClosedEmpty(original, receipt, bits);
             default -> throw new IllegalArgumentException("Unsupported task window receipt");
         }
     }
@@ -141,6 +142,20 @@ public final class TaskWindowChecks {
                 && fence.getOwnerId().equals(identity.getCoordinatorId())
                 && fence.getOwnerIncarnation().equals(identity.getIncarnation())
                 && fence.getFencingToken() > 0, "Foreign task window owner");
+    }
+
+    private static void requireClosedEmpty(TaskWindowMutationRequest original, TaskWindowMutationReceipt receipt,
+            long bits) {
+        var expected = original.getCloseEmpty();
+        var outcome = receipt.getClosedEmpty();
+        requireOwner(original, expected.getOwnerFence());
+        require(receipt.hasClosedEmpty() && outcome.getOwnerFence().equals(expected.getOwnerFence())
+                && outcome.hasOpenedRevision() && outcome.getOpenedRevision() != 0
+                && outcome.getOpenedRevision() == expected.getOpenedRevision()
+                && Long.compareUnsigned(receipt.getAppliedRevision(), outcome.getOpenedRevision()) > 0
+                && receipt.getState() == TaskWindowState.TASK_WINDOW_STATE_CANCELLED && receipt.getReleased()
+                && bits == 0 && receipt.getSlotsReserved() == 0 && receipt.getCreditsUsed() == 0,
+                "Inconsistent empty window withdrawal");
     }
 
     private static void requireOpened(TaskWindowMutationRequest original, TaskWindowMutationReceipt receipt,

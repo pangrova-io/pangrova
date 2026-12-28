@@ -62,8 +62,8 @@ pub(super) fn plan_action(
     {
         return Ok(Err(TaskWindowRejection::StaleOwnerFence));
     }
-    // A completion or proven drain may follow expiry, but no operation under
-    // this fence can precede its acquisition, even after recovering a clock.
+    // Settlement can follow expiry, but no operation under this fence can
+    // precede its acquisition, even after recovering a clock.
     if command.observed_at < anchor.anchor.acquired_at {
         return Ok(Err(TaskWindowRejection::ClockRegression));
     }
@@ -74,7 +74,9 @@ pub(super) fn plan_action(
         | TaskWindowAction::Complete { slot_index, .. }
         | TaskWindowAction::Cancel { slot_index, .. }
         | TaskWindowAction::Replace { slot_index, .. } => Some(*slot_index),
-        TaskWindowAction::Open { .. } | TaskWindowAction::Reserve { .. } => None,
+        TaskWindowAction::Open { .. }
+        | TaskWindowAction::Reserve { .. }
+        | TaskWindowAction::CloseEmpty { .. } => None,
     };
     let loaded = load_window(
         view,
@@ -170,7 +172,9 @@ pub(super) fn plan_action(
             }
             if !matches!(
                 action,
-                TaskWindowAction::Complete { .. } | TaskWindowAction::Cancel { .. }
+                TaskWindowAction::Complete { .. }
+                    | TaskWindowAction::Cancel { .. }
+                    | TaskWindowAction::CloseEmpty { .. }
             ) {
                 if !anchor_live {
                     return Ok(Err(TaskWindowRejection::Expired));
@@ -217,7 +221,33 @@ fn plan_existing(g: u64, window: LoadedWindow, action: &TaskWindowAction) -> Pla
     // With no outstanding credit a successful Cancel can only close the
     // root. It must still prove custody and compare the original report.
     let close_only = cancelling && root.credits_used == 0;
-    let (position, key, old, outcome) = match action {
+    let (selected_slot, outcome) = match action {
+        TaskWindowAction::CloseEmpty {
+            owner_fence,
+            opened_revision,
+        } => {
+            // The selected view validated the complete slot range. Only the
+            // original, unchanged Open can be withdrawn without an attempt.
+            if *opened_revision != root.opened_revision
+                || *opened_revision != snapshot.root_revision
+                || root.slots_reserved != 0
+                || !slots.is_empty()
+                || root.credits_used != 0
+                || root.coverage != TaskWindowCoverage::EMPTY
+                || root.confirmed_frontier != 0
+            {
+                return Ok(Err(TaskWindowRejection::Conflict));
+            }
+            root.state = TaskWindowState::Cancelled;
+            root.released = true;
+            (
+                None,
+                TaskWindowReceiptOutcome::ClosedEmpty {
+                    owner_fence: owner_fence.clone(),
+                    opened_revision: *opened_revision,
+                },
+            )
+        }
         TaskWindowAction::Reserve {
             owner_fence,
             slot_index,
@@ -279,7 +309,7 @@ fn plan_existing(g: u64, window: LoadedWindow, action: &TaskWindowAction) -> Pla
                 credit_cost: *credit_cost,
             };
 
-            (position, slot_key, None, outcome)
+            (Some((position, slot_key, None)), outcome)
         }
         TaskWindowAction::Open { .. } => {
             return Err(err("open action reached existing window planner"))
@@ -313,7 +343,10 @@ fn plan_existing(g: u64, window: LoadedWindow, action: &TaskWindowAction) -> Pla
                 }
                 root.released = all_custody;
             }
-            (selected.position, selected.key, Some(selected.raw), outcome)
+            (
+                Some((selected.position, selected.key, Some(selected.raw))),
+                outcome,
+            )
         }
     };
     // Validate once while every slot is present. Move just the changed slot
@@ -323,7 +356,7 @@ fn plan_existing(g: u64, window: LoadedWindow, action: &TaskWindowAction) -> Pla
     Ok(Ok(Prepared {
         root_key,
         root_old: Some(root_raw),
-        slot: Some(SlotWrite {
+        slot: selected_slot.map(|(position, key, old)| SlotWrite {
             key,
             old,
             new: (!close_only).then(|| slots.swap_remove(position)),

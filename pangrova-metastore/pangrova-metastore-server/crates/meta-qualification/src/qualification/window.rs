@@ -296,6 +296,13 @@ fn live_window_action(action: &TaskWindowAction) -> wire::task_window_mutation_r
                 .map(|value| value.to_vec())
                 .unwrap_or_default(),
         }),
+        TaskWindowAction::CloseEmpty {
+            owner_fence,
+            opened_revision,
+        } => A::CloseEmpty(wire::TaskWindowCloseEmptyAction {
+            owner_fence: Some(wire_window_owner_fence(owner_fence)),
+            opened_revision: Some(*opened_revision),
+        }),
         TaskWindowAction::Replace {
             owner_fence,
             slot_index,
