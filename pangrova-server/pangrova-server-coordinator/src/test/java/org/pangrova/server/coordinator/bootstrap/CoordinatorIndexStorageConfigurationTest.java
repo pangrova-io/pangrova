@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.config.PangrovaConfiguration;
+import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
+import org.pangrova.coordinator.generation.DurableGenerationPublisher;
 import org.pangrova.config.constants.CoordinatorOptions;
 
 import java.util.Map;
@@ -110,7 +112,8 @@ class CoordinatorIndexStorageConfigurationTest {
         var lease = new org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease();
 
         assertThatThrownBy(() -> new IndexingBootstrap(
-                "/var/lib/pangrova/native", lease, null, null, config))
+                "/var/lib/pangrova/native", new MaintenanceLeaderElection(lease, "index-config"),
+                        null, null, config, DurableGenerationPublisher.defaultSettings()))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("indexing.base-path");
     }
@@ -121,7 +124,9 @@ class CoordinatorIndexStorageConfigurationTest {
         var config = CoordinatorIndexingConfiguration.from(PangrovaConfiguration.fromYaml(Map.of()), root);
         var lease = new org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease();
 
-        try (var bootstrap = new IndexingBootstrap(root, lease, null, null, config)) {
+        try (var bootstrap = new IndexingBootstrap(root,
+                new MaintenanceLeaderElection(lease, "index-config"),
+                null, null, config, DurableGenerationPublisher.defaultSettings())) {
             assertThat(bootstrap).isNotNull();
         }
     }

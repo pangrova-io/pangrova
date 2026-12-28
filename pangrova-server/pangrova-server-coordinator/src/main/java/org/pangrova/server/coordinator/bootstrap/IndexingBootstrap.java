@@ -39,7 +39,6 @@ import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
 import org.pangrova.persistence.indexing.api.metadata.CacheEvent;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.common.lifecycle.ResourceCloser;
-import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.coordination.api.leadership.MaintenanceLeadershipListener;
 import org.pangrova.observability.api.metrics.MetricsProvider;
 import org.pangrova.security.api.authorization.AccessControl;
@@ -173,28 +172,7 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
     private org.pangrova.coordinator.generation.DurableGenerationPublisher.PollSettings artifactPublicationSettings =
             org.pangrova.coordinator.generation.DurableGenerationPublisher.defaultSettings();
 
-    /** Standalone bootstrap owns its election. A Coordinator lends its existing election instead. */
-    public IndexingBootstrap(
-            String baseIndexPath,
-            DistributedLease distributedLease,
-            GenerationJobStore artifactBuildStore,
-            GenerationPublicationStore artifactPublicationStore) {
-        this(baseIndexPath, distributedLease, artifactBuildStore, artifactPublicationStore, null);
-    }
-
-    /** Configure storage and lifecycle settings for a standalone indexing host. */
-    public IndexingBootstrap(
-            String baseIndexPath,
-            DistributedLease distributedLease,
-            GenerationJobStore artifactBuildStore,
-            GenerationPublicationStore artifactPublicationStore,
-            IndexingConfig indexingConfig) {
-        this(baseIndexPath, new MaintenanceLeaderElection(distributedLease,
-                        java.lang.management.ManagementFactory.getRuntimeMXBean().getName()),
-                artifactBuildStore, artifactPublicationStore, indexingConfig,
-                org.pangrova.coordinator.generation.DurableGenerationPublisher.defaultSettings(), true);
-    }
-
+    /** Index jobs borrow the process maintenance term and never elect or release its owner. */
     IndexingBootstrap(
             String baseIndexPath,
             MaintenanceLeaderElection leaderElection,
@@ -202,18 +180,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
             GenerationPublicationStore artifactPublicationStore,
             IndexingConfig indexingConfig,
             org.pangrova.coordinator.generation.DurableGenerationPublisher.PollSettings publicationSettings) {
-        this(baseIndexPath, leaderElection, artifactBuildStore, artifactPublicationStore, indexingConfig,
-                publicationSettings, false);
-    }
-
-    private IndexingBootstrap(
-            String baseIndexPath,
-            MaintenanceLeaderElection leaderElection,
-            GenerationJobStore artifactBuildStore,
-            GenerationPublicationStore artifactPublicationStore,
-            IndexingConfig indexingConfig,
-            org.pangrova.coordinator.generation.DurableGenerationPublisher.PollSettings publicationSettings,
-            boolean ownsElection) {
         if (baseIndexPath == null || baseIndexPath.isBlank()) {
             throw new IllegalStateException(
                     "IndexingBootstrap requires baseIndexPath but received null or blank value");
@@ -225,7 +191,7 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
         this.indexingConfig = indexingConfig == null
                 ? new IndexingConfig(baseIndexPath, true, null, null) : indexingConfig;
         this.maintenanceOwner = java.util.Objects.requireNonNull(leaderElection, "leaderElection");
-        this.leaderElection = ownsElection ? leaderElection : leaderElection.forElectedWork(() -> activeEpoch);
+        this.leaderElection = leaderElection.forElectedWork(() -> activeEpoch);
         this.artifactBuildStore = artifactBuildStore;
         this.artifactPublicationStore = artifactPublicationStore;
         this.artifactPublicationSettings = publicationSettings;
@@ -424,7 +390,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
         Duration buildTimeout = CoordinatorIndexingConfiguration.buildTimeout(indexingConfig);
         recoveryContext = new IndexCommitContext(metadataStore, buildServices, accessorResolver);
         var recovery = recoveryFor(leaderElection);
-        if (leaderElection == maintenanceOwner) recoverBeforeScheduling(recovery);
 
         long recoveryIntervalMinutes = buildTimeout.toMinutes() / 2;
         if (recoveryIntervalMinutes < 1) {
@@ -652,16 +617,14 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
      */
     @Override
     public synchronized void onLeaderElected() {
-        if (leaderElection != maintenanceOwner) {
-            long epoch = maintenanceOwner.verifiedHeldEpoch().orElseThrow(
-                    () -> new IllegalStateException("Index recovery requires elected maintenance leadership"));
-            // Keep periodic jobs fenced until recovery finishes under this exact term.
-            recoverBeforeScheduling(recoveryFor(maintenanceOwner.forElectedWork(() -> epoch)));
-            if (!maintenanceOwner.holdsEpoch(epoch)) {
-                throw new IllegalStateException("Maintenance term changed during index recovery");
-            }
-            activeEpoch = epoch;
+        long epoch = maintenanceOwner.verifiedHeldEpoch().orElseThrow(
+                () -> new IllegalStateException("Index recovery requires elected maintenance leadership"));
+        // Keep periodic jobs fenced until recovery finishes under this exact term.
+        recoverBeforeScheduling(recoveryFor(maintenanceOwner.forElectedWork(() -> epoch)));
+        if (!maintenanceOwner.holdsEpoch(epoch)) {
+            throw new IllegalStateException("Maintenance term changed during index recovery");
         }
+        activeEpoch = epoch;
         startSnapshotPinRecovery();
         startSchemaEvolutionRecovery();
         if (commitHandler != null) {
@@ -706,12 +669,7 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                 ResourceCloser.present(splitFilter, resource -> closeResource("SplitFilter", resource)),
                 ResourceCloser.present(buildCoordinator, resource -> closeResource("BuildCoordinator", resource)),
                 ResourceCloser.present(nativeIndexBuildService,
-                        org.pangrova.coordinator.indexing.ddl.DurableIndexBuildService::close),
-                () -> {
-                    if (leaderElection == maintenanceOwner) {
-                        leaderElection.release();
-                    }
-                });
+                        org.pangrova.coordinator.indexing.ddl.DurableIndexBuildService::close));
         LOG.info("event=indexing_shutdown_completed");
     }
 

@@ -273,7 +273,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
             new E2eWriteCommitFencer();
     // Additional resources that leak if not closed between test classes.
     private static volatile org.apache.arrow.memory.RootAllocator coordinatorArrowAllocator;
-    private static volatile org.pangrova.server.coordinator.bootstrap.IndexingBootstrap sharedIndexingBootstrap;
+    private static volatile org.pangrova.server.coordinator.bootstrap.CoordinatorIndexingFixture sharedIndexing;
     private static volatile org.pangrova.persistence.generation.api.job.GenerationJobStore
             sharedArtifactBuildStore;
     private static volatile org.pangrova.coordinator.generation.DurableGenerationDispatcher
@@ -1216,8 +1216,8 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
     protected static String e2eTenantId() { return E2E_TENANT_ID; }
 
     protected static org.pangrova.server.coordinator.bootstrap.IndexingBootstrap e2eIndexingBootstrap() {
-        return java.util.Objects.requireNonNull(sharedIndexingBootstrap,
-                "E2E indexing bootstrap must be initialized before index maintenance");
+        return java.util.Objects.requireNonNull(sharedIndexing,
+                "E2E indexing bootstrap must be initialized before index maintenance").indexing();
     }
 
     protected static org.pangrova.protocol.v2.CapabilityInventory e2eNativeCapabilityInventory() {
@@ -2111,8 +2111,9 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
 
     private static void closeE2ECoordination() {
         stopArtifactControlLoops();
-        closeQuietly(sharedIndexingBootstrap, "indexing_lifecycle");
-        sharedIndexingBootstrap = null;
+        var indexing = sharedIndexing;
+        sharedIndexing = null;
+        closeQuietly(indexing, "indexing_lifecycle");
         var coordination = e2eCoordinationService;
         e2eCoordinationService = null;
         if (coordination != null) {
@@ -2518,8 +2519,9 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
     }
 
     private static void validateArtifactSnapshot(GenerationJob job) {
-        if (sharedIndexingBootstrap != null) {
-            sharedIndexingBootstrap.validateSnapshotPin(job);
+        var indexing = sharedIndexing;
+        if (indexing != null) {
+            indexing.indexing().validateSnapshotPin(job);
             return;
         }
         if (GenerationOutputTypeIds.VECTOR_INDEX.equals(job.artifactType())
@@ -2592,19 +2594,26 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
             org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher statementDispatcher) {
         try {
             var indexMetadataStore = new org.pangrova.persistence.indexing.postgresql.metadata.JdbcIndexMetadataStore(stateStoreDataSource, TableWriteAuthorityFixture.create()::requireCurrent);
-            closeQuietly(sharedIndexingBootstrap, "indexing_lifecycle_rebuild");
-            sharedIndexingBootstrap = new org.pangrova.server.coordinator.bootstrap.IndexingBootstrap(
-                    tempDir.resolve("index-artifacts").toString(),
-                    new org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease(stateStoreDataSource),
+            var previous = sharedIndexing;
+            sharedIndexing = null;
+            if (previous != null) previous.close();
+            var host = new org.pangrova.server.coordinator.bootstrap.CoordinatorIndexingFixture(
+                    stateStoreDataSource, tempDir.resolve("index-artifacts").toString(),
                     sharedArtifactBuildStore, E2eGenerationPublications.router(stateStoreDataSource));
-            sharedIndexingBootstrap.start(indexMetadataStore,
-                    new org.pangrova.persistence.indexing.postgresql.build.JdbcIndexBuildClaimRepository(stateStoreDataSource),
-                    metadataBootstrap.catalogRegistry(),
-                    METRICS_PROVIDER, currentAccessControl);
-            sharedGeneratedValueCoordinator.bindCommitSubscription(
-                    sharedIndexingBootstrap.registerDurableCommitProcessor(sharedGeneratedValueCoordinator));
-            sharedIndexingBootstrap.onLeaderElected();
-            var indexExecutor = sharedIndexingBootstrap.getDdlExecutor();
+            var indexing = host.indexing();
+            try {
+                indexing.start(indexMetadataStore,
+                        new org.pangrova.persistence.indexing.postgresql.build.JdbcIndexBuildClaimRepository(stateStoreDataSource),
+                        metadataBootstrap.catalogRegistry(), METRICS_PROVIDER, currentAccessControl);
+                sharedGeneratedValueCoordinator.bindCommitSubscription(
+                        indexing.registerDurableCommitProcessor(sharedGeneratedValueCoordinator));
+                host.startLeadership();
+                sharedIndexing = host;
+            } catch (RuntimeException | Error failure) {
+                org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(failure, host);
+                throw failure;
+            }
+            var indexExecutor = indexing.getDdlExecutor();
 
             var metadataFactory = new org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory(
                     java.util.Map.of());
@@ -2618,13 +2627,13 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                     new org.pangrova.coordinator.query.execution.dispatch.task.AlterIndexTask(indexExecutor));
             statementDispatcher.registerFactory(metadataFactory);
 
-            var schemaEvolutionHandler = sharedIndexingBootstrap.getSchemaEvolutionHandler();
+            var schemaEvolutionHandler = indexing.getSchemaEvolutionHandler();
             if (sharedDdlExecutor != null && schemaEvolutionHandler != null) {
                 sharedDdlExecutor.setSchemaEvolutionHandler(schemaEvolutionHandler);
             }
 
             var indexAwareSplitFetcher = new org.pangrova.coordinator.indexing.IndexAwareSplitFetcher(
-                    metadataBootstrap.catalogRegistry(), sharedIndexingBootstrap.getSplitFilter(), indexMetadataStore, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
+                    metadataBootstrap.catalogRegistry(), indexing.getSplitFilter(), indexMetadataStore, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
 
             LOG.info("event=index_infrastructure_initialized_in_e2e executor_type={} pruning=enabled",
                     indexExecutor.getClass().getSimpleName());

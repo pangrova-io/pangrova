@@ -52,10 +52,16 @@ scalar artifacts. The Coordinator uses one validated root for scalar and Native
 artifact storage; conflicting bootstrap and indexing configuration roots are
 rejected. Native artifact staging must use a filesystem/object-store URI
 supported by the Worker. Production installations must isolate tenant access,
-configure retention and backups. Snapshot pin recovery runs only under verified
-maintenance leadership; demotion stops new recovery work, while a claimed
-operation can finish its exact ledger transition. Keep automatic maintenance disabled until
-the lifecycle gates pass. Schema V121 adopts already-published Native jobs that
+configure retention and backups.
+
+The Coordinator owns the single maintenance lease. Index services start without
+acquiring a second lease. At election, the Coordinator runs index recovery and
+checks that the same epoch still holds before enabling periodic work. Losing
+leadership stops new recovery work. An already claimed snapshot pin can finish
+its exact ledger transition. Closing index services leaves lease release to the
+Coordinator. Keep automatic maintenance disabled until the lifecycle gates pass.
+
+Schema V121 adopts already-published Native jobs that
 carry exact persisted dispatch authority as `INTENDED`; maintenance must acquire
 and validate their real connector pins before query retention can use them.
 Published jobs without that authority must be resubmitted before upgrade rather
